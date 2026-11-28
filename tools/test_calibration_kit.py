@@ -3002,6 +3002,103 @@ class Scripts(unittest.TestCase):
         self.assertEqual((d["lint"], d["restored"], d["PASS"]), ("ok", False, False), out)
         self.assertIn("docs/stray.txt was not put back", out)
 
+    def grade_within(self, manifest, task, cand, seconds=120):
+        """grade(), failing the test when the grade has not ended within seconds."""
+        try:
+            p = subprocess.run(["bash", str(KIT / "grade.sh"), str(manifest), task, str(cand)], env=self.env, capture_output=True, text=True,
+                               timeout=seconds)
+        except subprocess.TimeoutExpired:
+            self.fail(f"{task}: the grade did not end within {seconds} seconds")
+        try:
+            doc = json.loads(p.stdout)
+        except ValueError:
+            doc = {}
+        return p.returncode, doc, p.stdout + p.stderr
+
+    @unittest.skipUnless(hasattr(__import__("os"), "mkfifo"), "this host makes no FIFO (Windows)")
+    def test_grade_a_fifo_at_a_source_path_fails_the_cell_and_the_grade_ends(self):
+        # review round 17, R16K-4: put and restore wrote each paths.source file with write_bytes in the grade's own
+        # process, outside every command's timeout, so a FIFO the candidate left at src/mod.py (no reader) hung the grade
+        # forever. What stands at a source path that is not a regular file (a FIFO, a socket, a device, a link) is now
+        # removed without being opened, the grade writes a plain file there, and the cell fails (notSwapped); a
+        # directory there (write_bytes raised IsADirectoryError and the grade crashed) is left as it is and fails it too
+        import os
+        pack, c = make_pack(self.root, self.env)
+        m = json.loads((pack / "manifest.json").read_text(encoding="utf-8"))
+        m["commands"]["timeout_seconds"] = 5  # a command that opens the FIFO waits no longer than this
+        (pack / "manifest.json").write_text(json.dumps(m, indent=1))
+        for task in ("pin", "fix"):
+            for kind in ("fifo", "dir"):
+                cand = self.candidate(c, f"{kind}-{task}")
+                if task == "pin":
+                    (cand / "tests" / "test_pin.py").write_text(PIN_SUM)
+                else:
+                    self.fix_like_the_accepted_one(cand)
+                (cand / "src" / "mod.py").unlink()
+                if kind == "dir":  # committed, so the grade counts kept.txt as the candidate's and never sets it aside
+                    (cand / "src" / "mod.py").mkdir()
+                    (cand / "src" / "mod.py" / "kept.txt").write_text("the candidate's\n")
+                commit_all(cand, self.env, task)
+                if kind == "fifo":
+                    os.mkfifo(cand / "src" / "mod.py")
+                code, d, out = self.grade_within(pack / "manifest.json", task, cand)
+                self.assertNotIn("Traceback", out, f"{kind} {task}")
+                self.assertEqual(code, 0, f"{kind} {task}: {out}")
+                self.assertEqual((d["notSwapped"], d["PASS"]), (["src/mod.py"], False), f"{kind} {task}: {out}")
+                self.assertEqual([p.name for p in (cand / ".git").glob("grade-aside-*")], [], f"{kind} {task}")
+                if kind == "dir":
+                    self.assertEqual((cand / "src" / "mod.py" / "kept.txt").read_text(), "the candidate's\n", task)
+
+    @NEEDS_PY_LINKS
+    def test_grade_a_link_at_a_source_path_fails_the_cell_and_nothing_is_written_through_it(self):
+        # review round 17, R16K-4, a link at the source path itself: src/mod.py a symlink to a fixed module outside the
+        # checkout passed a fix cell, and every swap (the base for the guard, then the candidate's version back) was
+        # written into that outside file. The link is now removed without being followed, the swaps write a plain file
+        # in its place, and the cell fails (notSwapped) where every other check passes
+        pack, c = make_pack(self.root, self.env)
+        outside = self.root / "outside-mod.py"
+        outside.write_text("def add(a, b):\n    return a + b\n")
+        before = (outside.read_bytes(), outside.stat().st_mtime_ns)
+        cand = self.candidate(c, "link-at-src-fix")
+        self.fix_like_the_accepted_one(cand)
+        commit_all(cand, self.env, "fix")
+        (cand / "src" / "mod.py").unlink()
+        (cand / "src" / "mod.py").symlink_to(outside)
+        code, d, out = self.grade_within(pack / "manifest.json", "fix", cand)
+        self.assertEqual((outside.read_bytes(), outside.stat().st_mtime_ns), before, out)
+        self.assertEqual(code, 0, out)
+        self.assertEqual((d["candidateGreen"], d["guardRed"], d["acceptedPinGreen"], d["scopeOk"], d["lint"]), (True, True, True, True, "ok"), out)
+        self.assertEqual((d.get("notSwapped"), d["PASS"]), (["src/mod.py"], False), out)
+        self.assertFalse((cand / "src" / "mod.py").is_symlink())
+        self.assertEqual((cand / "src" / "mod.py").read_bytes(), before[0])
+
+    @NEEDS_PY_LINKS
+    def test_grade_writes_no_source_through_a_link_a_command_puts_above_it(self):
+        # review round 17, R16K-4: the swaps wrote and stamped paths.source through whatever stood above them, so a
+        # command that replaced src/ by a link to a host directory had the grade write the accepted, base and
+        # candidate's sources into that directory and reset its mtimes: a candidate's test (run before the swaps), or
+        # the lint, the last command (before the final restore). A source with a link above it is now neither written
+        # nor stamped, and the cell fails (notSwapped)
+        pack, c = make_pack(self.root, self.env)
+        host = self.root / "host-src"
+        host.mkdir()
+        (host / "mod.py").write_text("def add(a, b):\n    return 0\n")
+        before = ((host / "mod.py").read_bytes(), (host / "mod.py").stat().st_mtime_ns)
+        make_link = f"import os, shutil\nif not os.path.islink('src'):\n    shutil.rmtree('src', ignore_errors=True)\n    os.symlink({str(host)!r}, 'src')\n"
+        m = json.loads((pack / "manifest.json").read_text(encoding="utf-8"))
+        m["commands"]["lint"] += f" && python3 -c {shlex.quote(make_link)}"
+        (pack / "manifest-linking-lint.json").write_text(json.dumps(m, indent=1))
+        for by, manifest, test in (("test", "manifest.json", make_link + PIN_SUM), ("lint", "manifest-linking-lint.json", PIN_SUM)):
+            cand = self.candidate(c, f"link-src-by-{by}")
+            (cand / "tests" / "test_pin.py").write_text(test)
+            commit_all(cand, self.env, "pin")
+            code, d, out = self.grade_within(pack / manifest, "pin", cand)
+            self.assertEqual(((host / "mod.py").read_bytes(), (host / "mod.py").stat().st_mtime_ns), before, f"{by}: {out}")
+            self.assertNotIn("Traceback", out, by)
+            self.assertEqual(code, 0, f"{by}: {out}")
+            self.assertEqual((d["notSwapped"], d["PASS"]), (["src/mod.py"], False), f"{by}: {out}")
+            self.assertEqual([p.name for p in (cand / ".git").glob("grade-aside-*")], [], by)
+
     def test_grade_pin_red_then_green_with_the_accepted_fix_passes(self):
         pack, c = make_pack(self.root, self.env)
         cand = self.candidate(c, "pin-good")
@@ -6413,9 +6510,9 @@ PIN_SUM = "import unittest\nfrom src.mod import add\n\n\nclass P(unittest.TestCa
 PIN_BOTH = PIN_SUM + "\n    def test_ones(self):\n        self.assertEqual(add(1, 1), 2)\n"
 
 
-def make_gate_pack(root: Path, env: dict, case: dict | None = None, files: dict | None = None) -> tuple[Path, dict]:
+def make_gate_pack(root: Path, env: dict, case: dict | None = None, files: dict | None = None, prepare=None) -> tuple[Path, dict]:
     """A gate-only pack: a ledger and captures the candidate must not change, a checker (the gate) and nothing else
-    (files: more {path: text} in the base)."""
+    (files: more {path: text} in the base; prepare(repo): called after git init, before the base commit)."""
     pack, repo = root / "gpack", root / "gpack" / "repo"
     (repo / "data").mkdir(parents=True)
     (repo / "captures" / "deep").mkdir(parents=True)
@@ -6428,6 +6525,8 @@ def make_gate_pack(root: Path, env: dict, case: dict | None = None, files: dict 
         (repo / name).write_bytes(text.encode("utf-8"))
     (repo / "check.py").write_text("import sys\nsys.exit(0 if open('notes.txt').read().strip() == 'ok' else 1)\n")
     sh(["git", "init", "-q"], repo, env)
+    if prepare:
+        prepare(repo)
     base = commit_all(repo, env, "base")
     gate = copy.deepcopy(case or GATE_CASE)
     gate["base"] = base
@@ -6774,6 +6873,99 @@ class KitCaseGrades(unittest.TestCase):
         code, d, out = grade(pack / "manifest.json", "gate", cand, self.env)
         self.assertIs(d["invariantsIntact"]["captures"], False, out)
         self.assertIs(d["PASS"], False)
+
+    @NEEDS_PY_LINKS
+    def test_k3_an_invariant_with_a_link_above_one_of_its_files_is_not_intact(self):
+        # review round 17, R16K-1: the invariant read refused a link only at a file's own name (lstat), so a symlink at a
+        # directory above an invariant's files (data -> .git/keep/data, an identical copy) read as intact, the set-aside
+        # then moved the link away and the gate ran without the invariant's files: PASS for a wrong answer. A link at any
+        # directory above a file inside the checkout, the invariant path's own directories included, now reads as no file
+        import os
+        inner = copy.deepcopy(GATE_CASE)
+        inner["invariants"] = ["data/ledger.txt", "captures/deep"]
+        for name, case, at, intact in (("above-file", inner, "data", {"data/ledger.txt": False, "captures/deep": True}),
+                                       ("above-dir", inner, "captures", {"data/ledger.txt": True, "captures/deep": False}),
+                                       ("inside-dir", GATE_CASE, "captures/deep", {"data/ledger.txt": True, "captures": False}),
+                                       ("control", inner, None, {"data/ledger.txt": True, "captures/deep": True})):
+            root = self.root / name
+            root.mkdir()
+            pack, c = make_gate_pack(root, self.env, case=case)
+            cand = self.gate_cell(c, f"gate-{name}")
+            if at:
+                keep = cand / ".git" / "keep"
+                keep.mkdir()
+                (cand / at).rename(keep / Path(at).name)
+                os.symlink(os.path.relpath(keep / Path(at).name, (cand / at).parent), cand / at, target_is_directory=True)
+                self.assertTrue((cand / at).is_symlink() and (cand / at).is_dir())  # the files read through it as the base's
+            code, d, out = grade(pack / "manifest.json", "gate", cand, self.env)
+            self.assertEqual(code, 0, f"{name}: {out}")
+            self.assertEqual(d["invariantsIntact"], intact, f"{name}: {out}")
+            self.assertEqual((d["gateExit"], d["restored"], d["PASS"]), (0, True, at is None), f"{name}: {out}")
+            if at:
+                self.assertTrue((cand / at).is_symlink(), name)
+            self.assertEqual([p.name for p in (cand / ".git").glob("grade-aside-*")], [], name)
+
+    @unittest.skipIf(sys.platform == "win32", "Windows has no executable bit: the grade compares content only there")
+    def test_k3_an_invariant_files_executable_bit_is_compared_with_the_base(self):
+        # review round 17, R16K-2: the invariant compared blob ids only, so chmod -x on a base hook a gate command runs
+        # only when it is executable switched the check off and the cell passed. Off Windows each file's mode class
+        # (100755 only with the owner's bit, 100644 only with none, anything else neither: read by lstat) is compared with the base's too, both ways
+        case = copy.deepcopy(GATE_CASE)
+        case["invariants"] = ["data/ledger.txt", "captures", "hooks"]
+        files = {"hooks/10-strict": "#!/bin/sh\nexit 0\n"}
+        pack, c = make_gate_pack(self.root, self.env, case=case, files=files, prepare=lambda repo: (repo / "hooks" / "10-strict").chmod(0o755))
+        modes = sh(["git", "ls-tree", "-r", c["base"]], c["repo"], self.env).stdout
+        self.assertIn("100755 blob", next(ln for ln in modes.splitlines() if ln.endswith("hooks/10-strict")))
+        for name, change, broken in (("control", None, None),
+                                     ("lost", lambda d: (d / "hooks" / "10-strict").chmod(0o644), "hooks"),
+                                     ("gained", lambda d: (d / "captures" / "a.txt").chmod(0o755), "captures"),
+                                     ("group-only", lambda d: (d / "captures" / "a.txt").chmod(0o654), "captures"),
+                                     # check 17, R17C-1: the owner's bit lost, a group or other bit kept: the owner (the
+                                     # grading user) cannot run the hook, so the hook is not intact either
+                                     ("owner-lost", lambda d: (d / "hooks" / "10-strict").chmod(0o655), "hooks"),
+                                     ("owner-lost-other", lambda d: (d / "hooks" / "10-strict").chmod(0o654), "hooks")):
+            cand = self.gate_cell(c, f"gate-mode-{name}", also=change)
+            code, d, out = grade(pack / "manifest.json", "gate", cand, self.env)
+            self.assertEqual(code, 0, f"{name}: {out}")
+            want = {x: x != broken for x in case["invariants"]}
+            self.assertEqual(d["invariantsIntact"], want, f"{name}: {out}")
+            self.assertIs(d["PASS"], broken is None, f"{name}: {out}")
+
+    @NEEDS_PY_LINKS
+    def test_k3_an_invariant_that_holds_a_link_or_a_gitlink_at_the_base_is_refused(self):
+        # review round 17, R16K-3: a base file under an invariant that is a symlink (mode 120000) or a gitlink (160000)
+        # can never be intact (the read takes only a regular file), so such a gate case graded every candidate FAIL; the
+        # manifest is refused at the grade's load instead (exit 2, as an invariant the base lacks). A link outside the
+        # invariants is the base's own and stays allowed
+        import os
+
+        def gitlink(repo):
+            sub = repo / "captures" / "sub"
+            sub.mkdir()
+            (sub / "f.txt").write_text("f\n")
+            sh(["git", "init", "-q"], sub, self.env)
+            commit_all(sub, self.env, "sub")
+
+        for name, prepare, path in (("symlink", lambda repo: os.symlink("a.txt", repo / "captures" / "alias"), "captures/alias"),
+                                    ("gitlink", gitlink, "captures/sub"),
+                                    ("outside", lambda repo: os.symlink("notes.txt", repo / "notes-alias"), None)):
+            root = self.root / name
+            root.mkdir()
+            pack, c = make_gate_pack(root, self.env, prepare=prepare)
+            mode = "160000" if name == "gitlink" else "120000"
+            self.assertIn(f"{mode} ", sh(["git", "ls-tree", "-r", c["base"]], c["repo"], self.env).stdout, name)
+            cand = root / "cand"
+            if name != "gitlink":
+                cand = self.gate_cell(c, f"gate-base-{name}")
+            else:
+                cand.mkdir()
+            code, d, out = grade(pack / "manifest.json", "gate", cand, self.env)
+            self.assertNotIn("Traceback", out, name)
+            if path is None:
+                self.assertEqual((code, d.get("PASS")), (0, True), f"{name}: {out}")
+                continue
+            self.assertEqual(code, 2, f"{name}: {out}")
+            self.assertIn(f"cases.gate.invariants captures holds {path} (mode {mode}) at the base", out, name)
 
     def test_k3_nothing_in_the_candidates_git_hides_a_changed_invariant(self):
         # review loop RL2-K1: the grade once hashed the invariants with the candidate's own git, so a clean filter in its

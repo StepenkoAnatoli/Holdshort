@@ -144,6 +144,11 @@ the checkouts, the grades and the harness files stay outside it and outside ever
    itself (`setAside`, see the limits); the checkout's own `.git` stays and holds what is set aside, so the pack's
    runner must exclude `.git`, and a cell whose own `.git` is spelled any other way fails. A fix cell runs the accepted pin first, on the base tree, the candidate's
    sources and the accepted test only, then the candidate's tests, the guard and the lint.
+   The swaps of `paths.source` run in the grade's own process, outside every command's timeout, so they never write
+   through a link or into anything but a regular file: a source path with a link at a directory above it is left as it
+   is, and what stands at one that is not a regular file (a FIFO, a socket, a device, a link) is removed without being
+   opened, a directory left as it is; each is listed in `notSwapped` and fails the cell (review round 17, R16K-4: a FIFO
+   at `src/bounded.py` hung the grade).
    The review cells are graded by the run itself (grader, clustering, lenses).
 7. **Build.** `python3 tools/calibration/observations.py <journal> <run file> <pack dir>/manifest.json <grades dir>
    <evidence folder> --protocol <evidence folder>/protocol.json`. A cell void under rule 2 is re-run once: launch the
@@ -267,8 +272,11 @@ gate item per profile like a pin or fix item, with no grader agent. `grade.sh ga
 `commands.gate` exits 0 in the candidate's checkout, every `invariants` path holds the files and content it holds at
 the base, every `required_paths` path exists, and the candidate committed on top of the base commit; the grade carries
 `gateExit`, `invariantsIntact` and `requiredPresent` (each a `{path: bool}` map) and `committed`. An invariant is compared file by
-file with the base tree: every base file under the path must be there as a plain file that hashes as at the base, and
-no other file may be there that the base's `.gitignore` rules do not ignore (one that HEAD or the candidate's index
+file with the base tree: every base file under the path must be there as a plain file that hashes as at the base and,
+off Windows, has the base's executable bit (mode 100755 when the file's `lstat` mode has the owner's `0o100`, 100644 when it has none of `0o111`, and any other mode, a group or other bit without the owner's, equal to neither (check 17, R17C-1),
+against the base's mode: review round 17, R16K-2, a `chmod -x` on a hook the gate command runs only when it is
+executable switched a check off and the cell passed; Windows keeps no executable bit, so there only the content is
+compared), and no other file may be there that the base's `.gitignore` rules do not ignore (one that HEAD or the candidate's index
 holds counts even when ignored, and even when it is no longer on disk: HEAD is read against the base tree, so an
 ignored file committed and then unstaged still counts). The checkout is read as files by a git of the grade's own, not the candidate's: a fresh repository
 outside the checkout whose objects are the pack repository's, whose index is the base tree, whose attributes are the
@@ -295,8 +303,11 @@ graded as having no commit (exit 3) before any command runs (review loop RL15-J1
 the set-aside made its directory and moved the candidate's entries through the junction into its target, outside the
 checkout, in a base directory or in the pack repository's `.git`). What the grade reads from the candidate's `.git`
 (HEAD, the refs, `packed-refs`, the object directories and files, the index) and a gate's invariant files are read
-the same way: a link of any kind is not followed and reads as no file, so HEAD, a ref or an object behind one is no
-commit (exit 3), an index behind one is no index, and an invariant file behind one is not intact. Line endings are compared as the host's git
+the same way: a link of any kind is not followed and reads as no file, so HEAD, a ref or an object that is one is no
+commit (exit 3), an index that is one is no index, and an invariant file that is one, or that has one at any directory
+above it inside the checkout (the invariant path's own directories included), is not intact (review round 17, R16K-1:
+`checks/strict`, a symlink to an identical copy inside `.git`, read as intact, and the set-aside then moved it away from
+the gate command, which passed without the invariant's files). Line endings are compared as the host's git
 would store them, so a conversion the host makes reads as the same content. The same view gives every grade's
 `changed` (with the candidate's committed and staged files, and every file on disk the base lacks that the candidate's
 index holds) and `untracked` (such a file the index does not hold), so a tracked file marked skip-worktree or

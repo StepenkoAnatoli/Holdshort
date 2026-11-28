@@ -116,7 +116,10 @@ grader to read, so they say what the module must do, never how the accepted fix 
       (an added file the base's `.gitignore` rules ignore does not, unless the candidate committed it). The grade reads
       the checkout with a git of its own that applies the base tree's attributes and ignore rules and nothing in the
       candidate's `.git` (git 2.40+); no git runs on the candidate's `.git` as a repository, so no setting or program
-      its `.git/config` names applies in the grade. Each must exist at the base.
+      its `.git/config` names applies in the grade. Each must exist at the base and hold only regular files there:
+      the grade reads an invariant as regular files, so one whose base entries include a symlink (mode 120000) or a
+      gitlink (160000) could never read as intact, and the grade refuses the manifest (exit 2) when it loads it. Off
+      Windows each file's executable bit is compared with the base's mode too.
     - `cases.gate.required_paths`: paths that must exist in the checkout before the command runs. Every invariant and
       required path is relative: one rooted with `/` or `\`, with a drive letter or with a `..` segment is refused.
 - `paths`: what grade.sh reads in a candidate's checkout.
