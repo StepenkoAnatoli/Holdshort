@@ -1,7 +1,9 @@
-# Holdshort host adapter (MoonAliza build process)
+# Holdshort host adapter (Claude Code)
 
-`route.mjs` is the host side of [Holdshort](https://github.com/StepenkoAnatoli/Holdshort) (pinned at `fbe7bca`,
-skill 3.0.0) for this repository's build runs. Holdshort itself is a routing policy: advisory and stateless. It
+`route.mjs` is the host side of [Holdshort](https://github.com/StepenkoAnatoli/Holdshort) (pinned at `1f832be` since
+host-policy-7, skill 3.0.0; `fbe7bca` before). It is live here, in Holdshort's `hosts/claude-code/`, for Holdshort's
+own runs: its Outcome Ledger and trace sit beside it (`trace/`), and the run folders are under `docs/orchestration/`.
+MoonAliza is the subject of the host packs, which read it from a clone; the adapter does not run there. Holdshort itself is a routing policy: advisory and stateless. It
 says which route (direct, delegate, speculative, recommend-escalation, blocked), which profile (model and effort)
 and which isolation apply to a unit of work, and why. The **host** is this adapter plus the lead session. The host
 collects the inputs, enforces the decision, and keeps the Outcome Ledger. The adapter never dispatches anything
@@ -9,9 +11,9 @@ itself. Every output it prints carries `Advisory: recommendation only — no dis
 
 | File | What it is |
 |---|---|
-| `host-policy.json` | The host's declared inputs: harness, authorization, accounting mode, prices, categories, profiles with qualification evidence, economics constants, opt-ins. Edited only by the lead. Current revision: `host-policy-6` (calibration-first evidence: every qualification backed by a typed evidence entry, section 'Calibration-first evidence'; difficulty tiers enforced since `host-policy-5`, section 'Difficulty tiers'). |
+| `host-policy.json` | The host's declared inputs: harness, authorization, accounting mode, prices, categories, profiles with qualification evidence, economics constants, opt-ins. Edited only by the lead. Current revision: `host-policy-7` (`rate` reads a calibration task object's category and the gate task, section 'Calibration task categories'; calibration-first evidence since `host-policy-6`: every qualification backed by a typed evidence entry, section 'Calibration-first evidence'; difficulty tiers enforced since `host-policy-5`, section 'Difficulty tiers'). |
 | `route.mjs` | The adapter: CLI plus named exports. Node built-ins only. |
-| `route.test.mjs` | `node --test` suite, one test per Holdshort fixture it mirrors, plus the three golden hand-walked decisions. The base tests and the goldens run on `host-policy-1`, the usage-window and host-policy-2 tests on `host-policy-2`, the host-policy-3 tests on `host-policy-3`, the host-policy-4 tests on `host-policy-4`, the host-policy-5 tests on `host-policy-5` (the fixtures below), the live policy on its own tests. Since host-policy-6 the tests write the live policy's derivatives beside a copy of the committed store, because its typed references resolve against the policy file's directory. |
+| `route.test.mjs` | `node --test` suite, one test per Holdshort fixture it mirrors, plus the three golden hand-walked decisions. The base tests and the goldens run on `host-policy-1`, the usage-window and host-policy-2 tests on `host-policy-2`, the host-policy-3 tests on `host-policy-3`, the host-policy-4 tests on `host-policy-4`, the host-policy-5 tests on `host-policy-5`, the host-policy-6 tests on `host-policy-6` (the fixtures below), the live policy on its own tests. Since host-policy-6 the tests write the live policy's derivatives beside a copy of the committed store, because its typed references resolve against the policy file's directory. |
 | `trace/ledger.jsonl` | The Outcome Ledger: spec-v2 §10.5 records, append-only, never rewritten. |
 | `trace/decisions/<task>-<seq>.json` | One file per decision: the request, input and policy digests, the per-candidate gate walkthrough with reasons, the chosen profile, estimates vs accounting, the Brief. `hand-*.json` are the lead's hand-walked decisions from before the adapter existed. |
 | `trace/policies/host-policy-1.json` | The policy before revision 2, byte-identical to the one the hand-walked decisions and `sr-policy-2-1` were decided under. A test fixture, never edited: the goldens decide against it with `--policy`. It lives apart from `trace/decisions/`, whose `<task>-<seq>.json` names belong to decisions (a fixture there would block a task named `host-policy` at seq 1). `sr-policy-2-1`'s Brief names the fixture's first path, `trace/decisions/host-policy-1.json`; the decision file is a record and is not rewritten. |
@@ -19,8 +21,9 @@ itself. Every output it prints carries `Advisory: recommendation only — no dis
 | `trace/policies/host-policy-3.json` | The policy before revision 4, byte-identical to the one the `sr-policy-4` decisions were bound to (sha256 `43fc8d9a...`). A test fixture, never edited: the host-policy-3 assertions (its table, validation and routing, revision 3's routing consequence, its usage tests, `committed policy (ii)`) run on it, and the tests that read the ledger for it stop at its freeze instant (2026-10-18T09:07:43Z). |
 | `trace/policies/host-policy-4.json` | The policy before revision 5 (untiered), byte-identical to the one the `sr-policy-5` decision was bound to (sha256 `36094c90...`). A test fixture, never edited: the host-policy-4 assertions (its table, its routing, run 3's routing consequence, its rate tests) and the tiers tests' enforced derivatives run on it; the tests that read the ledger for it stop at its freeze instant (2026-10-18T18:56:28.087Z). |
 | `trace/policies/host-policy-5.json` | The policy before revision 6 (tiered, free-text production evidence), byte-identical to the one the `sr-policy-6` decisions were bound to (sha256 `47b14000...`). A test fixture, never edited: the host-policy-5 assertions (its table, its routing, the tiers section's routing consequence, its rate and dispatch tests) run on it. It carries no typed reference, so it loads from `trace/policies/`. |
+| `trace/policies/host-policy-6.json` | The policy before revision 7 (tiered, typed evidence, the renamed upstream block `holdshort`), byte-identical to the live policy when `sr-policy-7` started from it (sha256 `4dfbb063...`). A test fixture, never edited: the host-policy-6 assertions (its table, its typed support, its routing, the evidence section's routing consequence, ADR-0003's frozen copy) run on it. Its typed references resolve against the directory that holds `trace/` (the fixture-root rule, E1). |
 | `trace/outcomes/<task>-<seq>.json` | The §10.3 Outcome objects that outcome records point at. Since host-policy-6 also the outcome store the policy's typed production references resolve against (section 'Calibration-first evidence'). |
-| `trace/calibration-<n>/` | A graded calibration run: `observations.json` (per profile: the pin, fix and review grades and the tokens used), `results-table.md`, the lead's notes. Evidence for the qualification rules, read by `rate`, never written to the ledger. |
+| `trace/calibration-<n>/` | A graded calibration run: `observations.json` (per profile: the pin, fix and review grades, since run 4 a gate grade and each task's category, and the tokens used), `results-table.md`, the lead's notes. Evidence for the qualification rules, read by `rate`, never written to the ledger. |
 | `trace/usage.jsonl` | The usage readings (the subscription's five-hour and seven-day windows) pasted by the lead with `route.mjs usage`. Append-only, never rewritten, separate from the ledger. |
 | `trace/qualification-stats.json` | Derived by `rate`. Regenerated on every run, never hand-edited. |
 
@@ -512,6 +515,87 @@ Reservations:      $6.95 conservative all-in bound, estimate only (work $3.86 + 
 
 with `cc-fable-high` failing Gate 2 on `cc-fable-high not qualified for fix@T2 (holds fix@T1)`.
 
+## Calibration task categories (host-policy-7)
+
+Calibration run 4 grades cells for categories other than `pin-tests`, `fix` and `review`, and adds a gate case (its
+plan, R4-4..R4-6). The calibration kit (`tools/calibration/observations.py`, unit sr-kit-cases K1 and K3) writes the
+case's category into the observation: on the `pin`, `fix` and `gate` task objects, and for the review on
+`review-grade`, beside the review's tier. Before revision 7, `rate` mapped the tasks to categories by position, so a
+`build-core` cell would have printed as `fix` and a gate cell would not have been counted.
+
+**What `rate` reads.** For each graded task, a string `category` that is one of the policy's categories counts the
+grade under that category. The tier splits it as before (D8): `<category>@T2` and `<category>@T3`, T1 or no tier
+bare. The review's category and tier are read from `review-grade`. The tier falls back to the candidate's `review`
+object only when `review-grade` carries none. With no `category`, the fixed mapping applies, as it always has: pin to
+`pin-tests`, fix to `fix`, review to `review`. Runs 1-3 carry no category. Their `CALIBRATION` lines and the stats
+file's `calibration` section are byte for byte what revision 6's adapter printed, on the live policy and on every
+frozen revision (a test pins both).
+
+**What `rate` refuses.** A category the policy does not define, or a non-string one, refuses the run (exit 4, nothing
+written), never a silent fallback:
+
+- `calibration-1/observations.json: observation "haiku-high" pin.category "astrology" is not a category of the policy; refusing to rate (<path>)`
+- `calibration-1/observations.json: observation "haiku-high" review-grade.category 7 is not a string; refusing to rate (<path>)`
+
+The category is checked against the policy being rated. `host-policy-1` has no `pin-tests`, so a pin task object
+naming it is refused there, while a pin without a category still counts under `pin-tests` (the fixed mapping is not
+checked, so the old output does not move).
+
+**The gate task.** A `gate` task object is read like `pin` and `fix`: `score` true, false or null (ungraded), its
+`tier`, and its `category`. A gate that was not run (`null`) counts nothing. A gate task object has no fixed mapping,
+so a gate without a category refuses the run:
+
+- `calibration-1/observations.json: observation "haiku-high" gate.category is absent: a gate task object names its category (no positional mapping); refusing to rate (<path>)`
+
+**The lines.** Per profile, the fixed three categories come first in their old order (`pin-tests`, `fix`, `review`),
+then the policy's other categories in policy order, each with its tiers. A run-4 observation for cc-haiku-high with a
+`build-tests` pin, a `build-core@T2` fix, a `review@T2` review and a `docs-mechanical` gate prints:
+
+```
+CALIBRATION cc-haiku-high review@T2: 1 pass, 0 partial, 0 fail (calibration-1)
+CALIBRATION cc-haiku-high build-core@T2: 1 pass, 0 partial, 0 fail (calibration-1)
+CALIBRATION cc-haiku-high build-tests: 1 pass, 0 partial, 0 fail (calibration-1)
+CALIBRATION cc-haiku-high docs-mechanical: 1 pass, 0 partial, 0 fail (calibration-1)
+```
+
+**The grade entry is unchanged** (G3): `calibration-<n>: <category>[@T<k>] PASS|PARTIAL|FAIL (n=<k>)`. A policy may now
+cite `calibration-5: build-core PASS (n=1)`, and under `"evidence": "typed"` a PASS entry at the tier supports a
+`qualified-for` entry (E2, unchanged). As before, the counts never make a proposal; qualification from calibration is
+the lead's.
+
+**No routing change** (G4). Revision 7 is revision 6 plus three changes:
+
+- `"policy-revision": "host-policy-7"`;
+- `holdshort.revision` moves from `fbe7bca` to `1f832be`, the Holdshort main commit this unit started from;
+- the `research-collect` description (the Fetchproof rename, which renamed Research-Kit).
+
+Every `decide` assertion of revision 6 holds on revision 7. `computeDecision` agrees on every category at every
+declared tier (tested). The qualification table of revision 6 (below) is revision 7's: no profile changed.
+
+### How the policy-7 brief was applied (host-policy-7)
+
+Unit sr-policy-7 applied the lead's decisions:
+
+- **G1.** Revision 6 is frozen as `trace/policies/host-policy-6.json`: the live policy's bytes when the unit started
+  (sha256 `4dfbb063...`, the renamed block `holdshort`), never a pre-rename copy. The revision-6 tests run on the
+  fixture; the live policy's tests move to revision 7.
+- **G2.** `rate` reads each task object's `category` (`pin`, `fix`, `gate`; the review's on `review-grade`, the
+  lead's FU-4), falls back to the fixed mapping when it is absent, and refuses an undefined or non-string category and
+  a gate without one (exit 4, naming the observation and the key).
+- **G3.** The grade entry line is unchanged; E2 is unchanged.
+- **G4.** No routing change. The `holdshort.revision` binding moves to `1f832be`: `git merge-base` of the unit's branch
+  and `origin/main`, where the decision suite is `tests/holdshort_decisions.py`. Two citations stay at `fbe7bca`
+  and keep `tests/smart_router_decisions.py`, the file's name there: the heads of `route.mjs` and `route.test.mjs`,
+  which name what the code and tests mirror. The policy's prices source also stays at `fbe7bca`;
+  `tools/prices-2.json` is byte-identical at `1f832be`. The `research-collect` description becomes
+  "Fetchproof (formerly Research-Kit) collection and brief". The frozen host-policy-1..6 keep the old text. No check
+  outside `route.test.mjs` pinned either value.
+- **G5.** The tests cover G2's four branches: the positional fallback byte for byte, a category counted, an unknown or
+  non-string category refused, and a gate without a category refused. They also cover the fixture pin (G1), the
+  revision diff and routing (G4), and G3. Each guard was removed in a scratch copy, and each removal made a named test
+  fail (the unit's report).
+- **G6.** The head of this README says where the adapter is live and what MoonAliza is to it.
+
 ## Qualification table
 
 Status of every row: **host-declared, reviewer: lead, expires 2027-01-15**. The seven profiles whose qualifications
@@ -831,7 +915,7 @@ evidence') under the lead's decisions, which bind where the proposal leaves a ch
   store <dir> is outside the policy file's directory <dir>, and a reference cannot leave it (E1)` and the proposal
   carries no `references`.
 
-### The table (host-policy-6, generated from `host-policy.json`)
+### The table (host-policy-6, the `trace/policies/host-policy-6.json` fixture; host-policy-7 holds the same profiles)
 
 | Profile | Effort | Qualified for | Headroom tested | calibration-1 pin / fix / review | calibration-2 pin / fix / review | calibration-3 pin / fix / review | Typed references | Basis |
 |---|---|---|---|---|---|---|---|---|
@@ -1200,6 +1284,25 @@ the three-in-a-row downward rule, so a ratified downward change is not followed 
 older history (re-review finding SW-5). Ratify by editing the coefficient and `ratified-at` together. Pairs
 of readings with a unit in flight at either reading are skipped as `spanning` (SW-8): a unit's tokens are
 recorded whole at its outcome, so such a pair cannot say what they cost.
+
+## Policy findings (host-policy-7)
+
+Found while building revision 7 (unit sr-policy-7). The lead decides.
+
+1. **The kit and the adapter disagreed on where the review's tier sits.** D8 read the review's tier from the
+   candidate's `review` object. The kit writes it on `review-grade`, beside the review's category, and writes nothing
+   tiered on `review`. A run-4 review at T2 would have counted as T1 without a word. Revision 7 reads `review-grade`
+   (the lead's FU-4), with `review` as the fallback. No committed run carries a tier on either.
+2. **The fixed mapping is not checked against the policy.** `host-policy-1` has no `pin-tests`, yet `rate` under it has
+   always counted the pin task as `pin-tests`. Revision 7 checks a task object's own category against the policy and
+   leaves the fixed mapping unchecked. Checking it would change the output for runs 1-3 under `host-policy-1`, which G2
+   forbids.
+3. **The README title and the policy's `_comment` named MoonAliza as the host.** The title now says Claude Code (G6).
+   The policy's `_comment` still says "for the MoonAliza build process", because G4 allows only the three listed changes
+   to the policy. A later revision can reword it.
+4. **sr-policy-7's decision file is not on this branch.** The G1 test pins the fixture's digest as a literal. It also
+   checks any `trace/decisions/sr-policy-7-<seq>.json` that is present: the bound revision must be `host-policy-6` and
+   the bound digest must be the fixture's. Once the lead's decision is committed, that check is no longer vacuous.
 
 ## Policy findings (host-policy-6)
 

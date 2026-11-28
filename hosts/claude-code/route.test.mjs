@@ -4498,3 +4498,59 @@ test('G3: the grade entry form is unchanged - a policy may cite calibration-5: b
   const r = rate({ traceDir: calibrationTrace([run4Obs()]), policyPath: COMMITTED_POLICY_PATH, now: NOW });
   assert.ok(calibrationOf(r).includes('CALIBRATION cc-haiku-high build-core@T2: 1 pass, 0 partial, 0 fail (calibration-1)'));
 });
+
+// G5-G6: the README carries the revision-7 section, the applied decisions, the fixture row and the head paragraph
+test('README (G6): the head says the adapter is live in Holdshort hosts/claude-code/ for Holdshort\'s own runs, its ledger and trace beside it and the run folders under docs/orchestration/; MoonAliza is the host packs\' subject, read from a clone, not where it runs; pinned at the revision-7 binding', () => {
+  const readme = readFileSync(join(HERE, 'README.md'), 'utf8');
+  const head = readme.slice(readme.indexOf('\n\n') + 2, readme.indexOf('\n\n', readme.indexOf('\n\n') + 2)).replace(/\s+/g, ' ');
+  for (const s of [
+    `(pinned at \`${HP7_HOLDSHORT_REVISION}\` since host-policy-7, skill 3.0.0; \`fbe7bca\` before)`,
+    'It is live here, in Holdshort\'s `hosts/claude-code/`, for Holdshort\'s own runs:',
+    'its Outcome Ledger and trace sit beside it (`trace/`), and the run folders are under `docs/orchestration/`.',
+    'MoonAliza is the subject of the host packs, which read it from a clone; the adapter does not run there.'
+  ]) assert.ok(head.includes(s), `the head paragraph lacks: ${s}`);
+  assert.ok(!/MoonAliza build process/.test(readme.split('\n')[0]), 'the title no longer names MoonAliza as the host');
+  // the file table: the current revision and the new fixture row with its digest
+  assert.ok(readme.includes('Current revision: `host-policy-7`'));
+  const row = readme.split('\n').find((l) => l.startsWith('| `trace/policies/host-policy-6.json` |'));
+  assert.ok(row, 'the fixture row');
+  assert.ok(row.includes(`(sha256 \`${HP6_SHA256.slice(0, 8)}...\`)`) && row.includes('never edited'), row);
+});
+
+test('README (G5): Calibration task categories (host-policy-7) - the fixed mapping, the category on pin, fix and gate and on review-grade, each refusal as rate prints it, the gate rule, the line order, the unchanged grade entry, no routing change; G1-G6 applied; policy findings (host-policy-7)', () => {
+  const readme = readFileSync(join(HERE, 'README.md'), 'utf8');
+  const start = readme.indexOf('## Calibration task categories (host-policy-7)');
+  assert.ok(start >= 0 && start > readme.indexOf('## Calibration-first evidence (host-policy-6)') && start < readme.indexOf('## Qualification table'), 'the section, after revision 6\'s');
+  const section = readme.slice(start, readme.indexOf('\n## ', start + 1));
+  const flat = section.replace(/\s+/g, ' ');
+  // each refusal quoted as rate prints it, from a real run
+  const o = CAL3['haiku-high'];
+  const message = (obs) => { try { rate({ traceDir: calibrationTrace([obs]), policyPath: COMMITTED_POLICY_PATH, now: NOW }); } catch (e) { return e.message.replace(/ \(\/.*\)$/, ' (<path>)'); } return null; };
+  for (const m of [
+    message(run4Obs({ pin: { ...o.pin, category: 'astrology' } })),
+    message(run4Obs({ 'review-grade': { ...o['review-grade'], category: 7 } })),
+    message(run4Obs({ gate: { score: true, tier: 'T1' } }))
+  ]) {
+    assert.ok(m, 'rate refused');
+    assert.ok(section.includes(`\`${m}\``), `the section lacks the refusal ${m}`);
+  }
+  for (const s of [
+    'pin to `pin-tests`, fix to `fix`, review to `review`',
+    '`pin`, `fix` and `gate` task objects',
+    '`review-grade`',
+    'a non-string one',
+    'never a silent fallback',
+    'A gate task object has no fixed mapping',
+    'then the policy\'s other categories in policy order',
+    '`calibration-<n>: <category>[@T<k>] PASS|PARTIAL|FAIL (n=<k>)`',
+    '`calibration-5: build-core PASS (n=1)`',
+    'No routing change',
+    'byte for byte'
+  ]) assert.ok(flat.includes(s), `the section lacks: ${s}`);
+  const applied = readme.slice(readme.indexOf('### How the policy-7 brief was applied (host-policy-7)'));
+  assert.ok(readme.includes('### How the policy-7 brief was applied (host-policy-7)'));
+  for (const g of ['G1', 'G2', 'G3', 'G4', 'G5', 'G6']) assert.match(applied.slice(0, applied.indexOf('\n## ')), new RegExp(`\\n- \\*\\*${g}\\.\\*\\*`), g);
+  assert.ok(applied.slice(0, applied.indexOf('\n## ')).replace(/\s+/g, ' ').includes(`"${FETCHPROOF_DESCRIPTION}"`), 'G4 quotes the new description');
+  const fStart = readme.indexOf('## Policy findings (host-policy-7)');
+  assert.ok(fStart >= 0 && fStart < readme.indexOf('## Policy findings (host-policy-6)'), 'the revision-7 findings come first');
+});
