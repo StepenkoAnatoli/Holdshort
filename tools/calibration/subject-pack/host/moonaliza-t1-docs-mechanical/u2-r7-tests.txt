@@ -1,0 +1,199 @@
+# Lineage: the test log of the change in calibration/u2-r7.diff (pack moonaliza-t1-docs-mechanical, calibration run 4).
+# Two runs of `npx vitest run tests/github-account-store.test.ts --no-cache --configLoader runner --reporter=verbose`
+# (Node 24, vitest 5.0.1, Linux) in a checkout of this tree with its dependencies installed:
+#   run 1, red first: the tree with src/main/github-account-store.ts as before the change (the diff's old side), so
+#          the test file holds the change's two new tests and the module does not
+#   run 2, green: the tree as it is (the change applied)
+# Rewritten for the pack: the checkout's path to <checkout>, the store's temp directory to <tmp>/moonaliza-github-store-<id>,
+# each vault ref to <ref>; vitest's code frames (the source lines it quotes under an error) are left out.
+
+== run 1: red first (src/main/github-account-store.ts as before the change) ==
+
+ RUN  v5.0.1 <checkout>
+
+ ✓ |node| tests/github-account-store.test.ts > write order (4.3) > a refresh stages, writes the file, commits, sets live, retires the old refs, then rewrites the file 48ms
+ ✓ |node| tests/github-account-store.test.ts > write order (4.3) > a first sign-in writes once and retires nothing; a non-expiring token has one entry and null expiries 12ms
+ ✓ |node| tests/github-account-store.test.ts > write order (4.3) > an admit that refuses at step 1 stages nothing 3ms
+ ✓ |node| tests/github-account-store.test.ts > write order (4.3) > reads during replace keep working: live names committed refs until the new pair is committed (pre-mortem 1) 30ms
+ ✓ |node| tests/github-account-store.test.ts > failure kinds > a staging failure throws ReplaceFailure(false) and leaves no entry 16ms
+ ✓ |node| tests/github-account-store.test.ts > failure kinds > a file write failure throws ReplaceFailure(false), leaves no entry and keeps the previous account 27ms
+ ✓ |node| tests/github-account-store.test.ts > failure kinds > tokens the file cannot hold (a refresh token without its expiry) throw ReplaceFailure(false) and leave no entry 18ms
+ ✓ |node| tests/github-account-store.test.ts > failure kinds > a refresh whose commit fails throws ReplaceFailure(true): the file names the new refs and live is unchanged 44ms
+ ✓ |node| tests/github-account-store.test.ts > a sign-in rolls back a failed commit under the same lock (DC-11, GS-3) > commit 1 failing with the rollback written: ReplaceFailure(false), the previous account live and named, the new refs removed 34ms
+ ✓ |node| tests/github-account-store.test.ts > a sign-in rolls back a failed commit under the same lock (DC-11, GS-3) > commit 2 failing with the rollback written: ReplaceFailure(false), the previous account live and named, the new refs removed 28ms
+ ✓ |node| tests/github-account-store.test.ts > a sign-in rolls back a failed commit under the same lock (DC-11, GS-3) > a rollback whose write fails makes the new account live and returns it; a restart signs in with the same account 38ms
+ ✓ |node| tests/github-account-store.test.ts > a sign-in rolls back a failed commit under the same lock (DC-11, GS-3) > a rollback whose admit fails (a sign-out began) writes nothing and returns null; the sign-out leaves no account 41ms
+ ✓ |node| tests/github-account-store.test.ts > a sign-in rolls back a failed commit under the same lock (DC-11, GS-3) > a writer queued behind it runs after the rollback: the file and live agree on the refreshed account (GS-3) 37ms
+ ✓ |node| tests/github-account-store.test.ts > the retired list stays within 8 refs (DC-10) > refreshes whose step-7 write fails keep the file valid with at most 8 retired refs, and a reopen still reads the account; a clear writes at most 8 188ms
+ ✓ |node| tests/github-account-store.test.ts > the retired list stays within 8 refs (DC-10) > the refs the cap drops are tombstoned and removed, not only left out of the file (4.2) 125ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > durable when the tombstone persist succeeds and the file write fails; a restart reads no account 26ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > durable when the file write succeeds and the tombstone persist fails; a restart reads no account and leaves no entry 19ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > with both failing it retries once and returns not-durable; a restart with the on-disk index reads the account 22ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a retry whose file write lands makes the clear durable 21ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a retry whose tombstone persist lands makes the clear durable 32ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > durable when the prologue's tombstone persist landed and every later write fails: no retry, and a restart reads no account 31ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a clear with no account and only retired refs is durable when its file write fails (U2-R6) 28ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > GS-11: the tombstone persist succeeds and remove fails: durable, the file names the refs, and a restart deletes their files 24ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > GS-11 on a failing vault disk: the refs stay named, so the next start deletes entries the index never saw tombstoned 21ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a sign-out racing a sign-in past its file write, then a failing disk (every write fails): 'durable' only when the next start reads no account 40ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a sign-out racing a sign-in past its file write, then a failing disk (only the account file and the removals fail): 'durable' only when the next start reads no account 39ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a sign-out racing a refresh past its file write, then a failing disk (every write fails): 'durable' only when the next start reads no account 35ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a sign-out racing a refresh past its file write, then a failing disk (only the account file and the removals fail): 'durable' only when the next start reads no account 37ms
+ × |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a not-durable clear after a refresh whose commit failed on a full disk keeps the files: the next start signs in with the pair the file names 31ms
+   → ENOENT: no such file or directory, access '<tmp>/moonaliza-github-store-<id>/crash-1/vault/<ref>.bin'
+ × |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a not-durable sign-out of a sign-in whose rollback write failed on a full disk keeps the files: the next start signs in again 31ms
+   → ENOENT: no such file or directory, access '<tmp>/moonaliza-github-store-<id>/crash-1/vault/<ref>.bin'
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a clear with nothing to clear is durable and writes nothing; an unadmitted clear changes nothing 14ms
+ ✓ |node| tests/github-account-store.test.ts > open and finishStartup never throw (4.4, L-11) > missing reads as no account 4ms
+ ✓ |node| tests/github-account-store.test.ts > open and finishStartup never throw (4.4, L-11) > invalid JSON reads as no account 4ms
+ ✓ |node| tests/github-account-store.test.ts > open and finishStartup never throw (4.4, L-11) > oversized reads as no account 4ms
+ ✓ |node| tests/github-account-store.test.ts > open and finishStartup never throw (4.4, L-11) > an extra key reads as no account 5ms
+ ✓ |node| tests/github-account-store.test.ts > open and finishStartup never throw (4.4, L-11) > an extra account key reads as no account 6ms
+ ✓ |node| tests/github-account-store.test.ts > open and finishStartup never throw (4.4, L-11) > a refresh ref without its expiry reads as no account 7ms
+ ✓ |node| tests/github-account-store.test.ts > open and finishStartup never throw (4.4, L-11) > nine retired refs reads as no account 6ms
+ ✓ |node| tests/github-account-store.test.ts > open and finishStartup never throw (4.4, L-11) > a directory reads as no account 6ms
+ ✓ |node| tests/github-account-store.test.ts > open and finishStartup never throw (4.4, L-11) > a vault that rejects every call does not stop startup 18ms
+ ✓ |node| tests/github-account-store.test.ts > startup checks (4.4) > refs that are not committed read as no account 12ms
+ ✓ |node| tests/github-account-store.test.ts > startup checks (4.4) > a half-present pair is dropped, and its committed entry is deleted by the next start 26ms
+ ✓ |node| tests/github-account-store.test.ts > startup checks (4.4) > a half-present pair dropped while the vault disk fails stays named whole, so no committed entry outlives its file 31ms
+ ✓ |node| tests/github-account-store.test.ts > startup checks (4.4) > another non-empty client ID tombstones the refs, reads as no account and sets openedAppChanged (DC-15) 21ms
+ ✓ |node| tests/github-account-store.test.ts > startup checks (4.4) > an empty client ID keeps the account and its refs (D-7); the same client ID keeps it with a new signInId 25ms
+ ✓ |node| tests/github-account-store.test.ts > startup checks (4.4) > a retirement whose removal fails on a failing vault disk stays named, so the next start deletes it (4.3 step 7) 36ms
+ ✓ |node| tests/github-account-store.test.ts > startup checks (4.4) > retired refs left by an interrupted retirement are tombstoned at open and deleted by the reconcile 45ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > sign-in: a crash after staging, before the file write 46ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > sign-in: a crash after the file write, before commit 47ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > sign-in: a crash between the two commits (a failed commi… 45ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > sign-in: a crash after commit, before retiring 35ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > sign-in: a crash after retiring, before the step-7 write 53ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > refresh: a crash after staging, before the file write 43ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > refresh: a crash after the file write, before commit 44ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > refresh: a crash between the two commits (a failed commi… 54ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > refresh: a crash after commit, before retiring 44ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > refresh: a crash after retiring, before the step-7 write 31ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > a sign-in: a crash after its rollback write, before the new refs are removed 29ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > a sign-out: a crash after the prologue's tombstones, before its locked part 20ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > a sign-out: a crash after its file write, before the removals 22ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > a sign-out: a crash after the removals, before the last write 22ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > a sign-out during a sign-in's replace (after staging) leaves no live account and no orphan 37ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > a sign-out during a sign-in's replace (before commit) leaves no live account and no orphan 51ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > a sign-out during a sign-in's replace (while retiring) leaves no live account and no orphan 60ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > a sign-out during a refresh's replace (after staging) leaves no live account and no orphan 48ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > a sign-out during a refresh's replace (before commit) leaves no live account and no orphan 56ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > a sign-out during a refresh's replace (while retiring) leaves no live account and no orphan 42ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > a clear whose prologue ran before a sign-in was admitted leaves the new account live and named (DC-4) 40ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > the prologue revokes a grant synchronously 36ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > replaces are serialized per file: a second sign-in waits for the first, then retires it 81ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > setLogin for another sign-in is a no-op; after a refresh of the same sign-in it applies, and a later refresh keeps it (GS-10) 52ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > setLogin refuses a login the file schema would reject, and after a sign-out, without throwing 20ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > a sign-out that lands while setLogin is writing is not undone: no account in memory, in the file or in the vault (GS-10) 18ms
+ ✓ |node| tests/github-account-store.test.ts > two vault entries and no token on disk (S-1, S-2) > each token is its own vault entry, so redaction removes each one 9ms
+ ✓ |node| tests/github-account-store.test.ts > two vault entries and no token on disk (S-1, S-2) > the file and the vault directory hold no marker in UTF-8 or UTF-16LE; the login is the positive control 42ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a not-durable clear after a refresh whose commit failed on a full disk keeps the files: the next start signs in with the pair the file names
+Error: ENOENT: no such file or directory, access '<tmp>/moonaliza-github-store-<id>/crash-1/vault/<ref>.bin'
+ ❯ src/main/vault.ts:110:11
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯
+Serialized Error: { errno: -2, code: 'ENOENT', syscall: 'access', path: '<tmp>/moonaliza-github-store-<id>/crash-1/vault/<ref>.bin' }
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯
+
+ FAIL  |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a not-durable sign-out of a sign-in whose rollback write failed on a full disk keeps the files: the next start signs in again
+Error: ENOENT: no such file or directory, access '<tmp>/moonaliza-github-store-<id>/crash-1/vault/<ref>.bin'
+ ❯ src/main/vault.ts:110:11
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯
+Serialized Error: { errno: -2, code: 'ENOENT', syscall: 'access', path: '<tmp>/moonaliza-github-store-<id>/crash-1/vault/<ref>.bin' }
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  2 failed | 73 passed (75)
+   Start at  22:38:22
+   Duration  2.97s (tests 89%, transform 6%, import 5%)
+
+== run 2: green (the tree as it is) ==
+
+ RUN  v5.0.1 <checkout>
+
+ ✓ |node| tests/github-account-store.test.ts > write order (4.3) > a refresh stages, writes the file, commits, sets live, retires the old refs, then rewrites the file 58ms
+ ✓ |node| tests/github-account-store.test.ts > write order (4.3) > a first sign-in writes once and retires nothing; a non-expiring token has one entry and null expiries 9ms
+ ✓ |node| tests/github-account-store.test.ts > write order (4.3) > an admit that refuses at step 1 stages nothing 2ms
+ ✓ |node| tests/github-account-store.test.ts > write order (4.3) > reads during replace keep working: live names committed refs until the new pair is committed (pre-mortem 1) 31ms
+ ✓ |node| tests/github-account-store.test.ts > failure kinds > a staging failure throws ReplaceFailure(false) and leaves no entry 18ms
+ ✓ |node| tests/github-account-store.test.ts > failure kinds > a file write failure throws ReplaceFailure(false), leaves no entry and keeps the previous account 39ms
+ ✓ |node| tests/github-account-store.test.ts > failure kinds > tokens the file cannot hold (a refresh token without its expiry) throw ReplaceFailure(false) and leave no entry 18ms
+ ✓ |node| tests/github-account-store.test.ts > failure kinds > a refresh whose commit fails throws ReplaceFailure(true): the file names the new refs and live is unchanged 22ms
+ ✓ |node| tests/github-account-store.test.ts > a sign-in rolls back a failed commit under the same lock (DC-11, GS-3) > commit 1 failing with the rollback written: ReplaceFailure(false), the previous account live and named, the new refs removed 36ms
+ ✓ |node| tests/github-account-store.test.ts > a sign-in rolls back a failed commit under the same lock (DC-11, GS-3) > commit 2 failing with the rollback written: ReplaceFailure(false), the previous account live and named, the new refs removed 34ms
+ ✓ |node| tests/github-account-store.test.ts > a sign-in rolls back a failed commit under the same lock (DC-11, GS-3) > a rollback whose write fails makes the new account live and returns it; a restart signs in with the same account 37ms
+ ✓ |node| tests/github-account-store.test.ts > a sign-in rolls back a failed commit under the same lock (DC-11, GS-3) > a rollback whose admit fails (a sign-out began) writes nothing and returns null; the sign-out leaves no account 38ms
+ ✓ |node| tests/github-account-store.test.ts > a sign-in rolls back a failed commit under the same lock (DC-11, GS-3) > a writer queued behind it runs after the rollback: the file and live agree on the refreshed account (GS-3) 46ms
+ ✓ |node| tests/github-account-store.test.ts > the retired list stays within 8 refs (DC-10) > refreshes whose step-7 write fails keep the file valid with at most 8 retired refs, and a reopen still reads the account; a clear writes at most 8 247ms
+ ✓ |node| tests/github-account-store.test.ts > the retired list stays within 8 refs (DC-10) > the refs the cap drops are tombstoned and removed, not only left out of the file (4.2) 121ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > durable when the tombstone persist succeeds and the file write fails; a restart reads no account 30ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > durable when the file write succeeds and the tombstone persist fails; a restart reads no account and leaves no entry 23ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > with both failing it retries once and returns not-durable; a restart with the on-disk index reads the account 23ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a retry whose file write lands makes the clear durable 25ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a retry whose tombstone persist lands makes the clear durable 30ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > durable when the prologue's tombstone persist landed and every later write fails: no retry, and a restart reads no account 25ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a clear with no account and only retired refs is durable when its file write fails (U2-R6) 29ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > GS-11: the tombstone persist succeeds and remove fails: durable, the file names the refs, and a restart deletes their files 29ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > GS-11 on a failing vault disk: the refs stay named, so the next start deletes entries the index never saw tombstoned 22ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a sign-out racing a sign-in past its file write, then a failing disk (every write fails): 'durable' only when the next start reads no account 34ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a sign-out racing a sign-in past its file write, then a failing disk (only the account file and the removals fail): 'durable' only when the next start reads no account 32ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a sign-out racing a refresh past its file write, then a failing disk (every write fails): 'durable' only when the next start reads no account 28ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a sign-out racing a refresh past its file write, then a failing disk (only the account file and the removals fail): 'durable' only when the next start reads no account 38ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a not-durable clear after a refresh whose commit failed on a full disk keeps the files: the next start signs in with the pair the file names 34ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a not-durable sign-out of a sign-in whose rollback write failed on a full disk keeps the files: the next start signs in again 37ms
+ ✓ |node| tests/github-account-store.test.ts > clear durability (DC-6, GS-11) > a clear with nothing to clear is durable and writes nothing; an unadmitted clear changes nothing 14ms
+ ✓ |node| tests/github-account-store.test.ts > open and finishStartup never throw (4.4, L-11) > missing reads as no account 6ms
+ ✓ |node| tests/github-account-store.test.ts > open and finishStartup never throw (4.4, L-11) > invalid JSON reads as no account 6ms
+ ✓ |node| tests/github-account-store.test.ts > open and finishStartup never throw (4.4, L-11) > oversized reads as no account 6ms
+ ✓ |node| tests/github-account-store.test.ts > open and finishStartup never throw (4.4, L-11) > an extra key reads as no account 7ms
+ ✓ |node| tests/github-account-store.test.ts > open and finishStartup never throw (4.4, L-11) > an extra account key reads as no account 7ms
+ ✓ |node| tests/github-account-store.test.ts > open and finishStartup never throw (4.4, L-11) > a refresh ref without its expiry reads as no account 7ms
+ ✓ |node| tests/github-account-store.test.ts > open and finishStartup never throw (4.4, L-11) > nine retired refs reads as no account 7ms
+ ✓ |node| tests/github-account-store.test.ts > open and finishStartup never throw (4.4, L-11) > a directory reads as no account 7ms
+ ✓ |node| tests/github-account-store.test.ts > open and finishStartup never throw (4.4, L-11) > a vault that rejects every call does not stop startup 16ms
+ ✓ |node| tests/github-account-store.test.ts > startup checks (4.4) > refs that are not committed read as no account 12ms
+ ✓ |node| tests/github-account-store.test.ts > startup checks (4.4) > a half-present pair is dropped, and its committed entry is deleted by the next start 27ms
+ ✓ |node| tests/github-account-store.test.ts > startup checks (4.4) > a half-present pair dropped while the vault disk fails stays named whole, so no committed entry outlives its file 27ms
+ ✓ |node| tests/github-account-store.test.ts > startup checks (4.4) > another non-empty client ID tombstones the refs, reads as no account and sets openedAppChanged (DC-15) 14ms
+ ✓ |node| tests/github-account-store.test.ts > startup checks (4.4) > an empty client ID keeps the account and its refs (D-7); the same client ID keeps it with a new signInId 20ms
+ ✓ |node| tests/github-account-store.test.ts > startup checks (4.4) > a retirement whose removal fails on a failing vault disk stays named, so the next start deletes it (4.3 step 7) 33ms
+ ✓ |node| tests/github-account-store.test.ts > startup checks (4.4) > retired refs left by an interrupted retirement are tombstoned at open and deleted by the reconcile 35ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > sign-in: a crash after staging, before the file write 35ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > sign-in: a crash after the file write, before commit 34ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > sign-in: a crash between the two commits (a failed commi… 33ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > sign-in: a crash after commit, before retiring 43ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > sign-in: a crash after retiring, before the step-7 write 43ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > refresh: a crash after staging, before the file write 39ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > refresh: a crash after the file write, before commit 37ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > refresh: a crash between the two commits (a failed commi… 41ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > refresh: a crash after commit, before retiring 33ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > refresh: a crash after retiring, before the step-7 write 43ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > a sign-in: a crash after its rollback write, before the new refs are removed 32ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > a sign-out: a crash after the prologue's tombstones, before its locked part 24ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > a sign-out: a crash after its file write, before the removals 25ms
+ ✓ |node| tests/github-account-store.test.ts > crash windows (S-7, 4.5) > a sign-out: a crash after the removals, before the last write 27ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > a sign-out during a sign-in's replace (after staging) leaves no live account and no orphan 37ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > a sign-out during a sign-in's replace (before commit) leaves no live account and no orphan 29ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > a sign-out during a sign-in's replace (while retiring) leaves no live account and no orphan 38ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > a sign-out during a refresh's replace (after staging) leaves no live account and no orphan 28ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > a sign-out during a refresh's replace (before commit) leaves no live account and no orphan 30ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > a sign-out during a refresh's replace (while retiring) leaves no live account and no orphan 25ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > a clear whose prologue ran before a sign-in was admitted leaves the new account live and named (DC-4) 40ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > the prologue revokes a grant synchronously 16ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > replaces are serialized per file: a second sign-in waits for the first, then retires it 87ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > setLogin for another sign-in is a no-op; after a refresh of the same sign-in it applies, and a later refresh keeps it (GS-10) 58ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > setLogin refuses a login the file schema would reject, and after a sign-out, without throwing 17ms
+ ✓ |node| tests/github-account-store.test.ts > concurrency (L-6) > a sign-out that lands while setLogin is writing is not undone: no account in memory, in the file or in the vault (GS-10) 22ms
+ ✓ |node| tests/github-account-store.test.ts > two vault entries and no token on disk (S-1, S-2) > each token is its own vault entry, so redaction removes each one 11ms
+ ✓ |node| tests/github-account-store.test.ts > two vault entries and no token on disk (S-1, S-2) > the file and the vault directory hold no marker in UTF-8 or UTF-16LE; the login is the positive control 37ms
+
+ Test Files  1 passed (1)
+      Tests  75 passed (75)
+   Start at  22:38:19
+   Duration  2.89s (tests 87%, transform 8%, import 4%)

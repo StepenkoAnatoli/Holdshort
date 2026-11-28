@@ -19,6 +19,14 @@ pack's git repository with fixed identity, dates and messages, so the commit ids
 names on every host. The host builds that repository outside the kit's tree and copies `manifest.json` beside it, so
 `repository` (`repo`) resolves and the manifest's hash is the same on every host.
 
+Host packs live beside it under `host/<pack>/`. Two of them are gate-only packs for calibration run 4's T1 cells, one
+`gate` case each and no subject code: the `research-collect` pack (the review of a cached research corpus, graded by
+the vendored Research Kit's preflight and handoff and a checker kept in the checkout) and the `docs-mechanical` pack (a
+commit's five-part report written from its diff and test log, graded by a checker kept in the checkout). Each
+`make-repo.sh` builds its pack repository from the host's own clones as two root commits with fixed identity, dates
+and messages, each README says what the cell measures and what it does not, and each `WRONG-ANSWERS.md` lists the
+wrong answers the grade must fail.
+
 ## Isolation
 
 A candidate's checkout is a history-less tree of its case's base only (`historyless-checkout.sh`). The accepted fix, the
