@@ -66,6 +66,7 @@ checker itself is the operator's runbook §0 precondition.
 """
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
@@ -79,8 +80,10 @@ CHECKS = [
     ("decision_fixtures", [sys.executable, "tests/holdshort_decisions.py"]),
     ("test_reservation_fixtures", [sys.executable, "tools/test_reservation_fixtures.py"]),
     ("test_live_dispatcher", [sys.executable, "tools/test_live_dispatcher.py"]),
+    ("test_shadow_mode", [sys.executable, "tools/test_shadow_mode.py"]),
     ("test_dispatch_budget", [sys.executable, "tools/test_dispatch_budget.py"]),
     ("test_dispatch_adapter", [sys.executable, "tools/test_dispatch_adapter.py"]),
+    ("test_adapter_config", [sys.executable, "tools/test_adapter_config.py"]),
     ("test_gemini_adapter", [sys.executable, "tools/test_gemini_adapter.py"]),
     ("test_billing_qualification", [sys.executable, "tools/test_billing_qualification.py"]),
     ("test_offline_deepseek_adapter", [sys.executable, "tools/test_offline_deepseek_adapter.py"]),
@@ -96,6 +99,7 @@ CHECKS = [
     ("check_calibration_evidence", [sys.executable, "tools/check_calibration_evidence.py"]),
     ("test_qualification_table", [sys.executable, "tools/test_qualification_table.py"]),
     ("qualification_table", [sys.executable, "tools/qualification_table.py", "--check"]),
+    ("test_run_regression", [sys.executable, "tools/test_run_regression.py"]),
     ("test_install_hooks", [sys.executable, "tools/test_install_hooks.py"]),
     ("test_hook_wiring", [sys.executable, "tools/test_hook_wiring.py"]),
     ("test_strict_canary", [sys.executable, "tools/test_strict_canary.py"]),
@@ -133,14 +137,28 @@ CHECKS = [
     ("test_skill_adherence", [sys.executable, "tools/test_skill_adherence.py"]),
     ("test_conform_spec", [sys.executable, "tools/test_conform_spec.py"]),
     ("test_watch_app_db_secrets", [sys.executable, "tools/test_watch_app_db_secrets.py"]),
+    ("test_generic_host", [sys.executable, "tools/test_generic_host.py"]),
+    ("test_package_cli", [sys.executable, "tools/test_package_cli.py"]),
 ]
+
+
+# Each check runs without config given on a git command line; see tools/git_env.py.
+_spec = importlib.util.spec_from_file_location("git_env", TOOLS / "git_env.py")
+git_env = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(git_env)
+
+
+def check_env(environ=None) -> dict:
+    """The environment each check runs in: the caller's, minus command-line git config."""
+    return git_env.without_command_line_config(environ)
 
 
 def main() -> int:
     failures = []
+    env = check_env()
     for name, cmd in CHECKS:
         print(f"== {name} ==")
-        proc = subprocess.run(cmd, cwd=REPO_ROOT)
+        proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env)
         if proc.returncode == 0:
             print(f"   PASS (exit 0)")
         else:
