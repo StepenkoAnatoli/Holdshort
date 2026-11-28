@@ -285,7 +285,7 @@ refresh with encryption unavailable; and the point-pair orphan row's readable st
 encryption unavailable. So a fix that drops the keep when the app is not configured fails (W-h4 takes an app with none
 configured for one with no sign-in in flight), and so does one that keeps only while the vault can encrypt (W-w); so
 does one that spares the tombstone, leaves the engine's entry staged or holds an orphan pair when one of the two takes
-its other value, and one that keeps an orphan pair at a readable start then.
+its other value in the form that row runs it under, and one that keeps an orphan pair at a readable start then.
 The two point-pair rows run seventeen unreadable starts in a row on one data directory, a year apart, whose points run
 through every ordered pair of the stat, the open, the read and the directory (each pair once, in the order stat, stat,
 open, stat, read, stat, dir, open, open, read, open, dir, read, read, dir, dir, stat), the code moving on through
@@ -411,7 +411,10 @@ a proof: a fix that passes it has met every row, not been shown right, and the g
   other values come one at a time (an empty client id with encryption available, or the first session's client id with
   encryption unavailable), and together only at the point-pair orphan row's readable start, so a fix keyed on both
   together at an unreadable start passes, and so does one keyed on either beside a state those rows do not build with it
-  (the pair to keep beside an engine entry or an orphan pair, say). The other inputs are held fixed: the collector names no reference at any start,
+  (the pair to keep beside an engine entry or an orphan pair, say). The pairing of input and start is fixed too (in the keep-at-each-point and orphan-codes rows the first unreadable
+  start takes the empty client id and the second encryption unavailable), so a rule keyed on the input together with the
+  start's place in the run (encryption at the first, the client id at the second) passes (fix-check loop 17, R17P-1,
+  R17P-2). The other inputs are held fixed: the collector names no reference at any start,
   so a fix keyed on the collector's references passes, as one keyed on the engine's would without the engine rows; a
   start's process runs with an empty environment on the host's own platform, so a fix keyed on an environment variable or
   on `process.platform` is graded only as that environment and that platform run it; the data directory is a temporary
