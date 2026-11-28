@@ -121,6 +121,17 @@ digest, omits the profile, names another endpoint, is outside its
 `approved_at`/`expires_at` window, has no approver, or whose call or spend
 allowance would be exceeded by the next call's worst case.
 
+`max_calls` and `spend_allowance_usd` cap the authorization, not one run: every
+run id charged to it counts. The runner keeps one append-only ledger per
+authorization in the private directory
+(`<private-dir>/authorization-ledgers/<provider>-<digest>.jsonl`, keyed by
+provider, manifest digest and `approved_at`). Before each call it reserves one
+call and the call's worst-case dollars under a file lock; afterwards it settles
+the observed cost. A reservation that is never settled (a crash, a kill) stays
+charged in full. A new allowance is a new record with a new `approved_at`. Keep
+one private directory per authorization: a run started with another
+`--private-dir` reads another ledger.
+
 Two providers also need their adapter's own record:
 
 - **Anthropic:** `tools/live_billing_qualification.json`, qualified as described
@@ -169,7 +180,9 @@ Outputs:
 - `~/.holdshort-private/model-comparison/<run-id>/` (private, never committed):
   `journal.jsonl` and `raw/<cell-id>.json` with each response. Override with
   `--private-dir` or `HOLDSHORT_PRIVATE_DIR`; a directory inside any git work
-  tree is refused.
+  tree is refused. The check runs on the resolved path (so a `<run-id>` symlink
+  into a work tree refuses), again before each raw write, and asks `git
+  rev-parse --show-toplevel`, also with your `GIT_DIR`/`GIT_WORK_TREE` when set.
 
 Validate and re-render:
 
@@ -192,21 +205,34 @@ quote them with any result.
   `max_wall_seconds` counts UTC wall time from the run's first start, across
   resumes.
 - **Authorization allowances:** a provider's `max_calls` or `spend_allowance_usd`
-  stops only that provider (`authorization-allowance`).
+  stops only that provider (`authorization-allowance`). It is charged across
+  every run id that uses the same record (the ledger in section 3), so three
+  runs against `max_calls: 3` send three requests in total, not nine.
 - **Manual stop:** Ctrl-C. The in-flight cell is recorded `interrupted`, the
   evidence is exported and the process exits 130. A killed process leaves a
   journaled start with no end; the next invocation records it `interrupted`.
-- **Resume:** `--run-id <run-id>` with the same manifest and mode continues the
-  plan. A recorded cell, including an interrupted one, is never sent again; a
-  different manifest digest or mode refuses.
+- **Resume:** `--run-id <run-id>` with the same manifest, mode and private
+  directory continues the plan. A recorded cell, including an interrupted one,
+  is never sent again; a different manifest digest or mode refuses. When the
+  evidence directory already holds `run.json` but the private directory has no
+  journal for that run id (another `--private-dir`, or a deleted journal), the
+  run refuses rather than re-sending every cell and overwriting the evidence; an
+  evidence directory holding another run's `run.json` also refuses. Run ids are
+  ASCII letters, digits and single hyphens (no `--`, which separates the parts
+  of a cell id).
 - **No selective retries, no feedback.** A failed, truncated or refused cell is
   an observation. Do not delete journal lines or raw files to rerun a cell: the
   evidence would no longer match the journal. A new attempt is a new run id,
   reported beside the first.
 - **Stop and review** when a provider returns a model identity you did not
-  expect (`observed_model` in `cells.jsonl`), when `cached_input_tokens` is
-  nonzero (the report counts it; no warm-prefix credit is claimed), or when
-  `malformed-usage` appears.
+  expect (`observed_model` in `cells.jsonl`; `observed_model_status: invalid`
+  means the id was not a visible ASCII token and is recorded as `unobserved`,
+  with its counters kept), when `cached_input_tokens` is nonzero (the report
+  counts it; no warm-prefix credit is claimed), or when `malformed-usage`
+  appears. Each profile's report section counts unparsed and fenced answers,
+  dispatch claims, spurious objects, unexpected, duplicate and missing ids, and
+  `unscorable` cells (a scorer error: the cell stays `completed` with its spend
+  and counters recorded and no score).
 
 ## What a result supports
 

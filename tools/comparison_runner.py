@@ -24,12 +24,16 @@ Rules this runner enforces:
     against a worst-case reservation before each call (input bounded by the
     prompt's UTF-8 byte count, output by the declared ceiling, dollars by the
     pinned price row); a call whose usage stays unknown keeps its reservation;
+  * **authorization allowances** (a record's `max_calls`, `spend_allowance_usd`)
+    span every run id: a per-authorization ledger in the private root is
+    reserved before each send and settled after it (AuthorizationLedger);
   * **one usage_attribution record per sent call** (tools/usage_attribution.py):
     run id, cell id, requested and observed model, the packet digest, settings,
     the `utc+monotonic` clock over the `transport` boundary, and the counters
     the provider exposed (null otherwise);
   * **raw responses stay private**: they go to `<private-dir>/<run-id>/raw/`,
-    outside every git work tree (refused otherwise; default
+    outside every git work tree, judged on the resolved path and again before
+    each raw write (refused otherwise; default
     `~/.holdshort-private/model-comparison`, or `HOLDSHORT_PRIVATE_DIR`). The
     evidence directory receives only whitelisted metadata: `run.json`,
     `cells.jsonl`, `attribution.jsonl` and `report.md`.
@@ -49,6 +53,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -71,7 +76,8 @@ STATUSES = ("completed", "truncated", "failed", "refused", "interrupted", "not-r
 CELL_EXPORT_FIELDS = frozenset({
     "cell_id", "sequence", "repeat", "order_condition", "profile_id", "provider", "requested_model",
     "observed_model", "status", "reason_code", "reason", "packet_sha256", "prompt_sha256", "raw_sha256",
-    "score", "spend", "sent", "latency_ms"})
+    "observed_model_status", "score", "spend", "sent", "latency_ms"})
+LEDGER_DIR = "authorization-ledgers"
 
 
 class RunRefused(RuntimeError):
@@ -87,18 +93,80 @@ def default_private_dir(env=None) -> Path:
     return Path.home() / ".holdshort-private" / "model-comparison"
 
 
-def guard_private_dir(path: Path) -> Path:
-    """Refuse a private directory inside any git work tree (this repository included)."""
+_GIT_CHECKED: set = set()
+GIT_CONFIG_FILES = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")
+
+
+def _git_toplevel(directory: Path, env: dict):
+    """The work tree git itself reports for `directory`, or None (no tree, or no git installed)."""
+    try:
+        done = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=directory, env=env,
+                              capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    top = done.stdout.strip()
+    return Path(top).resolve() if done.returncode == 0 and top else None
+
+
+def _inside(path: Path, top: Path) -> bool:
+    try:
+        path.relative_to(top)
+    except ValueError:
+        return False
+    return True
+
+
+def _env_work_tree(env):
+    """The work tree the caller's GIT_WORK_TREE names, if any (git itself would not see it from
+    a directory with no repository, so it is checked directly)."""
+    value = env.get("GIT_WORK_TREE")
+    return Path(value).expanduser().resolve() if value else None
+
+
+def check_run_id(run_id) -> str:
+    """A run id: ASCII letters, digits and single hyphens. "--" separates the parts of a cell id."""
+    if (type(run_id) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,79}", run_id)
+            or "--" in run_id or run_id.endswith("-")):
+        raise RunRefused("run id must be 1-80 ASCII letters, digits and single hyphens, not ending in one")
+    return run_id
+
+
+def guard_private_dir(path: Path, env=None) -> Path:
+    """Refuse a private directory inside any git work tree (this repository included).
+
+    The path is resolved first, so a symlink into a work tree is judged by its target.
+    Besides a `.git` entry in any ancestor, git itself is asked (`rev-parse
+    --show-toplevel` from the nearest existing ancestor): once with every GIT_*
+    variable removed, which finds on-disk trees, and once more with the caller's
+    GIT_DIR / GIT_WORK_TREE when either is set, which finds a tree only they define.
+    """
     resolved = Path(path).expanduser().resolve()
     for parent in (resolved, *resolved.parents):
         if (parent / ".git").exists():
             raise RunRefused(f"private directory {resolved} is inside a git work tree ({parent}); raw "
                              "responses must stay outside tracked evidence")
-    try:
-        resolved.relative_to(REPO_ROOT.resolve())
-    except ValueError:
-        return resolved
-    raise RunRefused("private directory is inside this repository")
+    if _inside(resolved, REPO_ROOT.resolve()):
+        raise RunRefused("private directory is inside this repository")
+    env = os.environ if env is None else env
+    defined = {k: env[k] for k in ("GIT_DIR", "GIT_WORK_TREE") if env.get(k)}
+    work_tree = _env_work_tree(env)
+    if work_tree is not None and _inside(resolved, work_tree):
+        raise RunRefused(f"private directory {resolved} is inside the GIT_WORK_TREE work tree")
+    existing = next(p for p in (resolved, *resolved.parents) if p.is_dir())
+    memo = (str(existing), tuple(sorted(defined.items())))
+    if memo not in _GIT_CHECKED:
+        # no GIT_* repository or command-line setting; which config files git reads is kept
+        clean = {k: v for k, v in env.items() if not k.startswith("GIT_") or k in GIT_CONFIG_FILES}
+        for name in ("PATH", "HOME"):  # a caller's minimal env still finds git and its config
+            if name not in clean and os.environ.get(name):
+                clean[name] = os.environ[name]
+        for probe in (clean, {**clean, **defined} if defined else None):
+            top = None if probe is None else _git_toplevel(existing, probe)
+            if top is not None and _inside(resolved, top):
+                raise RunRefused(f"private directory {resolved} is inside a git work tree ({top}); raw "
+                                 "responses must stay outside tracked evidence")
+        _GIT_CHECKED.add(memo)
+    return resolved
 
 
 def _write_private(path: Path, data: bytes) -> str:
@@ -113,8 +181,9 @@ def _write_private(path: Path, data: bytes) -> str:
 class Journal:
     """Append-only private event log; the record of what was sent survives a crash."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, guard: Callable = None):
         self.path = path
+        self.guard = guard or (lambda directory: directory)
         self.events = []
         if path.exists():
             for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
@@ -125,6 +194,7 @@ class Journal:
                                      "cannot resume") from None
 
     def append(self, event: dict) -> None:
+        self.guard(self.path.parent)  # before mkdir: a swapped symlink must not get a directory either
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with open(self.path, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(event, sort_keys=True) + "\n")
@@ -140,6 +210,87 @@ class Journal:
 
     def starts(self) -> dict:
         return {e["cell_id"]: e for e in self.events if e["event"] == "start"}
+
+
+def _lock(handle) -> None:
+    try:
+        import fcntl
+    except ImportError:  # Windows: one run per authorization at a time (docs/MODEL_COMPARISON_RUNBOOK.md)
+        return
+    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+
+
+class AuthorizationLedger:
+    """Every call one authorization has paid for, across all run ids, in the private root.
+
+    One append-only file per authorization, keyed by provider + manifest digest +
+    approved_at, so a re-approved record (a new approved_at) starts a new ledger and
+    a new run id cannot reset the old one. Before a call a `reserve` line holds its
+    worst case (one call, the reservation's dollars); after it a `settle` line holds
+    what it cost. A reservation without a settlement (a crash, a kill) counts in full.
+    The check and the reservation happen under one exclusive file lock.
+    """
+
+    def __init__(self, root: Path, provider: str, manifest_sha256: str, approved_at: str, guard: Callable):
+        self.identity = {"provider": provider, "manifest_sha256": manifest_sha256, "approved_at": approved_at}
+        digest = hashlib.sha256(json.dumps(self.identity, sort_keys=True).encode("utf-8")).hexdigest()[:32]
+        self.path = Path(root) / LEDGER_DIR / f"{provider}-{digest}.jsonl"
+        self.guard = guard
+
+    def _read(self, handle) -> list:
+        handle.seek(0)
+        events = []
+        for number, line in enumerate(handle.read().splitlines(), 1):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                raise RunRefused(f"authorization ledger {self.path.name} line {number} is corrupt; it is kept "
+                                 "as found and no further call is charged to this authorization") from None
+            if {k: event.get(k) for k in self.identity} != self.identity:
+                raise RunRefused(f"authorization ledger {self.path.name} line {number} names another "
+                                 "authorization")
+            events.append(event)
+        return events
+
+    @staticmethod
+    def totals(events: list) -> dict:
+        """Calls and dollars charged: each cell's settlement, else its reservation."""
+        charged: dict = {}
+        for event in events:
+            slot = (event["run_id"], event["cell_id"])
+            if event["event"] == "settle" or slot not in charged:
+                charged[slot] = (event["calls"], event["usd"] or 0.0)
+        return {"calls": sum(c for c, _ in charged.values()), "usd": sum(u for _, u in charged.values())}
+
+    def _append(self, handle, event: dict) -> None:
+        handle.seek(0, os.SEEK_END)
+        handle.write(json.dumps({**self.identity, **event}, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+    def _open(self):
+        self.guard(self.path.parent)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return open(self.path, "a+", encoding="utf-8")
+
+    def reserve(self, record: dict, run_id: str, cell_id: str, usd) -> Optional[dict]:
+        """Charge the next call's worst case, or return the totals that refuse it (nothing written)."""
+        with self._open() as handle:
+            _lock(handle)
+            totals = self.totals(self._read(handle))
+            allowance = record["spend_allowance_usd"]
+            if totals["calls"] + 1 > record["max_calls"] or (
+                    allowance is not None and usd is not None and totals["usd"] + usd > allowance):
+                return totals
+            self._append(handle, {"event": "reserve", "run_id": run_id, "cell_id": cell_id, "calls": 1, "usd": usd})
+        return None
+
+    def settle(self, run_id: str, cell_id: str, calls: int, usd) -> None:
+        with self._open() as handle:
+            _lock(handle)
+            self._read(handle)
+            self._append(handle, {"event": "settle", "run_id": run_id, "cell_id": cell_id, "calls": calls,
+                                  "usd": usd})
 
 
 # --------------------------------------------------------------------------- pricing / limits
@@ -207,18 +358,21 @@ class Runner:
         self.authorization_dir = Path(authorization_dir)
         self.transport_options = transport_options or {}
         self.transport_factory = transport_factory or (self._live_transport if live else self._mock_transport)
-        self.private_root = guard_private_dir(private_dir or default_private_dir(self.env))
-        self.run_id = run_id or f"mc-{self.wall_fn().strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"
-        if type(self.run_id) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,79}", self.run_id):
-            raise RunRefused("run id must be 1-80 ASCII letters, digits and hyphens")
+        self.private_root = guard_private_dir(private_dir or default_private_dir(self.env), self.env)
+        self.run_id = check_run_id(
+            run_id or f"mc-{self.wall_fn().strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}")
         self.run_dir = self.private_root / self.run_id
+        self._guard(self.run_dir)  # a <root>/<run-id> symlink is judged by where it points
         default_evidence = (self.root / "docs" / "evidence" / "model-comparison" / self.run_id if live
                             else self.root / ".local" / "model-comparison" / self.run_id)
         self.evidence_dir = Path(evidence_dir or default_evidence)
-        self.journal = Journal(self.run_dir / "journal.jsonl")
+        self.journal = Journal(self.run_dir / "journal.jsonl", guard=self._guard)
         self.profiles = {p["profile_id"]: p for p in self.manifest["profiles"]}
         self._transports: dict = {}
         self._mock = None
+
+    def _guard(self, directory: Path) -> Path:
+        return guard_private_dir(directory, self.env)
 
     # -- transports
 
@@ -315,6 +469,7 @@ class Runner:
                 "repeat": cell["repeat"], "order_condition": cell["order_condition"],
                 "profile_id": profile["profile_id"], "provider": profile["provider"],
                 "requested_model": profile["model"], "observed_model": None, "packet_sha256": cp.body_sha256(body),
+                "observed_model_status": None,
                 "prompt_sha256": None, "raw_sha256": None, "score": None, "spend": None, "sent": False,
                 "latency_ms": None, "attribution": None, "reason_code": None, "reason": None}
 
@@ -328,22 +483,33 @@ class Runner:
         s = profile["settings"]
         return {"effort": s.get("reasoning_effort"), "reasoning": None, "max_output_tokens": s["max_output_tokens"]}
 
-    def _attribution(self, base, profile, observed, started, completed, counters, interrupted=False):
+    @staticmethod
+    def observed_identity(observed) -> tuple:
+        """(identifier for the record, status): an observed model id that is not a visible ASCII
+        token is recorded as `unobserved` with status `invalid`, never exported as text."""
+        if observed is None:
+            return "unobserved", "unobserved"
         try:
+            return ua._identifier(observed, "observed_model"), "observed"
+        except ua.AttributionError:
+            return "unobserved", "invalid"
+
+    def _attribution(self, base, profile, observed, started, completed, counters, interrupted=False):
+        identity, _ = self.observed_identity(observed)
+
+        def build(counters):
             return ua.observation(
                 run_id=self.run_id, task_id=base["cell_id"], policy_sha256=base["packet_sha256"],
-                requested_model=profile["model"], observed_model=observed or "unobserved",
+                requested_model=profile["model"], observed_model=identity,
                 started_at=started.isoformat(), completed_at=None if interrupted else completed.isoformat(),
                 counters=counters, clock="utc+monotonic", boundary="transport",
                 settings=self._settings_record(profile), interrupted=interrupted)
+        try:
+            return build(counters)
         except ua.AttributionError:
-            # malformed counters never reach the record as numbers; they stay unknown
-            return ua.observation(
-                run_id=self.run_id, task_id=base["cell_id"], policy_sha256=base["packet_sha256"],
-                requested_model=profile["model"], observed_model="unobserved", started_at=started.isoformat(),
-                completed_at=None if interrupted else completed.isoformat(), counters=None,
-                clock="utc+monotonic", boundary="transport", settings=self._settings_record(profile),
-                interrupted=interrupted)
+            # malformed counters never reach the record as numbers; they stay unknown. An invalid
+            # model id was already set aside above, so it cannot discard valid counters here.
+            return build(None)
 
     def _record_interrupted(self, start: dict) -> dict:
         cell = start["cell"]
@@ -355,6 +521,13 @@ class Runner:
                          "the run stopped while this request was in flight; it is never re-sent",
                          sent=True, attribution=record, prompt_sha256=start["prompt_sha256"],
                          spend={**start["reservation"], "basis": "reservation-kept-usage-unknown"})
+
+    def _score(self, text) -> tuple:
+        """(score, None), or (None, the error): a paid answer is recorded, never lost to a scorer bug."""
+        try:
+            return cp.score(text, self.key), None
+        except Exception as error:  # noqa: BLE001 - the cell ends `unscorable` with its spend recorded
+            return None, error
 
     def _call(self, cell: dict, base: dict, profile: dict, transport, prompt: str, reservation: dict, row):
         prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
@@ -379,11 +552,13 @@ class Runner:
                    "response": result.raw if result else (failure.raw if failure else None),
                    "text": result.text if result else None,
                    "error": None if failure is None else str(failure)}
-        raw_sha = _write_private(self.run_dir / "raw" / f"{base['cell_id']}.json",
-                                 json.dumps(raw_doc, sort_keys=True, default=str).encode("utf-8"))
+        raw_path = self.run_dir / "raw" / f"{base['cell_id']}.json"
+        self._guard(raw_path.parent)  # again at write time: the run directory may have been swapped
+        raw_sha = _write_private(raw_path, json.dumps(raw_doc, sort_keys=True, default=str).encode("utf-8"))
         sent = True if result else failure.sent
         counters = result.counters if result else failure.counters
         observed = result.observed_model if result else failure.observed_model
+        observed_id, observed_status = self.observed_identity(observed)
         record = self._attribution(base, profile, observed, started, completed, counters) if sent else None
         known = (record or {}).get("counters") or ct.null_counters()
         in_t, out_t = known["input_tokens"], known["output_tokens"]
@@ -394,13 +569,40 @@ class Runner:
         if not sent:
             spend = {"input_tokens": 0, "output_tokens": 0, "usd": 0.0, "basis": "not-sent"}
         common = dict(sent=sent, attribution=record, prompt_sha256=prompt_sha, raw_sha256=raw_sha, spend=spend,
-                      observed_model=observed, latency_ms=(record or {}).get("latency_ms"))
+                      observed_model=None if observed_status == "unobserved" else observed_id,
+                      observed_model_status=observed_status, latency_ms=(record or {}).get("latency_ms"))
         if result:
-            return self._end(base, "completed", None, None, score=cp.score(result.text, self.key), **common)
+            scored, error = self._score(result.text)
+            if error is not None:
+                return self._end(base, "completed", "unscorable",
+                                 f"the scorer raised {type(error).__name__}; the answer is kept privately",
+                                 score=None, **common)
+            return self._end(base, "completed", None, None, score=scored, **common)
         return self._end(base, failure.status, failure.reason, str(failure), **common)
+
+    def guard_evidence(self, header) -> None:
+        """Refuse to start over evidence this private directory has no journal for.
+
+        Evidence without a journal means another private directory (or a deleted journal):
+        starting afresh would re-send every cell and overwrite the exported record.
+        """
+        existing = self.evidence_dir / "run.json"
+        if not existing.exists():
+            return
+        try:
+            found = json.loads(existing.read_text(encoding="utf-8")).get("run_id")
+        except (OSError, ValueError, AttributeError):
+            found = None
+        if header is None:
+            raise RunRefused(f"{self.evidence_dir} already holds evidence for run {found!r} but this private "
+                             f"directory has no journal for {self.run_id!r}; resume with the private directory "
+                             "that holds it, or start a new run id with a new evidence directory")
+        if found != self.run_id:
+            raise RunRefused(f"{self.evidence_dir} holds evidence for run {found!r}, not {self.run_id!r}")
 
     def run(self) -> dict:
         header = self.journal.first("run-start")
+        self.guard_evidence(header)
         if header is None:
             header = {"event": "run-start", "run_id": self.run_id, "mode": "live" if self.live else "dry-run",
                       "manifest_id": self.manifest["manifest_id"], "manifest_sha256": self.manifest["manifest_sha256"],
@@ -415,22 +617,22 @@ class Runner:
             if cell_id not in ends:
                 ends[cell_id] = self._record_interrupted(start)
         totals = {"calls": 0, "input_tokens": 0, "output_tokens": 0, "usd": 0.0}
-        provider_totals: dict = {}
         for end in ends.values():
             settled = _settled(end)
             for name in totals:
                 totals[name] += settled[name]
-            pt = provider_totals.setdefault(end["provider"], {"calls": 0, "usd": 0.0})
-            pt["calls"] += settled["calls"]
-            pt["usd"] += settled["usd"]
         try:
-            self._run_cells(ends, totals, provider_totals, run_start)
+            self._run_cells(ends, totals, run_start)
         except KeyboardInterrupt:
             self.export()  # the interrupted cell is already journaled; the evidence says so
             raise
         return self.export()
 
-    def _run_cells(self, ends, totals, provider_totals, run_start) -> None:
+    def ledger(self, provider: str, record: dict) -> AuthorizationLedger:
+        return AuthorizationLedger(self.private_root, provider, self.manifest["manifest_sha256"],
+                                   record["approved_at"], self._guard)
+
+    def _run_cells(self, ends, totals, run_start) -> None:
         stop = None
         for cell in self.schedule:
             cell_id = self._cell_id(cell)
@@ -469,21 +671,23 @@ class Runner:
             if stop is not None:
                 self._end(base, "not-run", f"limit-{stop}", f"run limit {stop} stopped the plan before this cell")
                 continue
-            pt = provider_totals.setdefault(profile["provider"], {"calls": 0, "usd": 0.0})
+            ledger = None
             if self.live:
+                # the allowance spans every run id charged to this authorization, not this run alone
                 record = ct.load_authorization_record(profile["provider"], self.authorization_dir)
-                if pt["calls"] + 1 > record["max_calls"] or (
-                        record["spend_allowance_usd"] is not None and reservation["usd"] is not None
-                        and pt["usd"] + reservation["usd"] > record["spend_allowance_usd"]):
+                ledger = self.ledger(profile["provider"], record)
+                spent = ledger.reserve(record, self.run_id, cell_id, reservation["usd"])
+                if spent is not None:
                     self._end(base, "refused", "authorization-allowance",
-                              f"the {profile['provider']} authorization's call or spend allowance is exhausted")
+                              f"the {profile['provider']} authorization's call or spend allowance is exhausted "
+                              f"({spent['calls']} calls, ${spent['usd']:.4f} charged across its runs)")
                     continue
             end = self._call(cell, base, profile, transport, prompt, reservation, row)
             settled = _settled(end)
+            if ledger is not None:
+                ledger.settle(self.run_id, cell_id, settled["calls"], settled["usd"])
             for name in totals:
                 totals[name] += settled[name]
-            pt["calls"] += settled["calls"]
-            pt["usd"] += settled["usd"]
 
     # -- export
 

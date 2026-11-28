@@ -9,14 +9,14 @@
   61
  ],
  "status": "frozen",
- "frozen_at": "2026-11-28T22:46:13.380488+00:00",
+ "frozen_at": "2026-11-28T23:07:22.043835+00:00",
  "task_set": {
   "path": "tests/fixtures/model-comparison/tasks-v1.json",
   "sha256": "b9fd82bd7f349f6a6ca93b74fd14b8c5009e4c3905aac88343b4487039bbcb0a"
  },
  "answer_key": {
   "path": "tests/fixtures/model-comparison/answer-key-v1.json",
-  "sha256": "1f3756bff52fd340b94cad69b277b561d8f7f2df5d04b3e50cd6d7544cd93ab8"
+  "sha256": "8f1d9eaec56427f022738a743ed5aae26b6e5c5adb588092487f78138701ed9d"
  },
  "policy_sources": {
   "skills/holdshort/SKILL.md": "3c18b586bcf9981368cef58c27c419f74694c912a044646187307b6a13622d35",
@@ -270,5 +270,5 @@
   "Unresolved profiles (Gemini, local) are recorded refusals until the owner resolves them and freezes a new manifest.",
   "OpenAI rows are unpriced templates; live OpenAI cells refuse until a priced sheet is pinned."
  ],
- "manifest_sha256": "ad8493127d2220da19a36406ae9e69b5c435e4acaf58f360df75ab31f1b65065"
+ "manifest_sha256": "c8b2af112a28b184039a616333f9aac5d91e79aa9122af5aebcffb2e89796dcb"
 }

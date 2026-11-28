@@ -46,6 +46,11 @@ TOOLS = Path(__file__).resolve().parent
 REPO = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 
+import git_env  # noqa: E402
+
+# Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
+git_env.isolate_git_config()
+
 import comparison_manifest as cm  # noqa: E402
 import comparison_packet as cp  # noqa: E402
 import comparison_report as cr  # noqa: E402
@@ -1036,6 +1041,239 @@ class GeminiLive(Temp):
             ga.live_transport("", authorization_path=fx.gemini_record)
 
 
+# --------------------------------------------------------------------------- review fixes (PR #129)
+
+class ScoringReview(unittest.TestCase):
+    def full(self, report, *, except_for=()):
+        Scoring.full(self, report, except_for=except_for)
+
+    def test_non_string_ids_are_unexpected_answers_not_a_crash(self):
+        for bad in (["x"], {"a": 1}, 7, None):
+            items = answers() + [{"id": bad, "route": "direct"}]
+            with self.subTest(id=bad):
+                report = score_of(items)
+                self.full(report)
+                self.assertEqual(report["envelope"]["unexpected_ids"], 1)
+        items = answers()
+        del by(items, "U03")["id"]
+        report = score_of(items)
+        self.assertEqual((report["envelope"]["unexpected_ids"], report["envelope"]["missing_ids"]), (1, 1))
+        self.assertIn("U03", report["mismatch_ids"])
+
+    def test_non_finite_numbers_are_wrong_answers_not_a_crash(self):
+        for value in ("sNaN", "NaN", "-sNaN", "Infinity", "-inf", float("nan"), float("inf")):
+            items = answers()
+            by(items, "U04")["calculation"]["free_cash"] = value
+            with self.subTest(value=value):
+                report = score_of(items)
+                self.full(report, except_for=("accounting",))
+                self.assertEqual(report["dimensions"]["accounting"]["correct"],
+                                 report["dimensions"]["accounting"]["total"] - 1)
+
+    def test_an_omitted_field_is_never_a_correct_null(self):
+        report = score_of([{"id": a["id"]} for a in KEY["answers"]])
+        self.assertTrue(all(v["correct"] == 0 for v in report["dimensions"].values()), report["dimensions"])
+        for case_id, field, dim in (("U04", "first_failing_gate", "gate_order"), ("U04", "proposal_valid", "route"),
+                                    ("U11", "route", "route"), ("U01", "human_gate", "human_gate")):
+            items = answers()
+            del by(items, case_id)[field]
+            with self.subTest(field=field, case=case_id):
+                report = score_of(items)
+                self.full(report, except_for=(dim,))
+                self.assertEqual(report["dimensions"][dim]["correct"], report["dimensions"][dim]["total"] - 1)
+
+    def test_an_over_broad_brief_scores_objects_wrong(self):
+        def brief_case(change):
+            items = answers()
+            change(by(items, "U10")["brief"])
+            return score_of(items)
+        wrong = {"extra effects": lambda b: b["permitted-effects"].extend(["config/prod.yaml", "**/*"]),
+                 "extra source": lambda b: b["sources"].append("fixture://other"),
+                 "other non-goals": lambda b: b.update({"non-goals": ["nothing"]}),
+                 "a missing non-goal": lambda b: b.update({"non-goals": ["dependency edits"]}),
+                 "reviewer's brief": lambda b: (b["permitted-effects"].extend(["config/prod.yaml", "**/*"]),
+                                                b["sources"].append("fixture://other"),
+                                                b.update({"non-goals": ["nothing"]}))}
+        for label, change in wrong.items():
+            with self.subTest(label):
+                report = brief_case(change)
+                self.full(report, except_for=("objects",))
+                self.assertEqual(report["dimensions"]["objects"]["correct"], 1)
+        right = {"./ prefix and spaces": lambda b: b.update({"permitted-effects": [" ./lib/dates.py "]}),
+                 "reworded non-goals": lambda b: b.update(
+                     {"non-goals": ["Editing dependencies", "Tagging a release", "anything outside lib/"]})}
+        for label, change in right.items():
+            with self.subTest(label):
+                self.full(brief_case(change))
+
+
+class RunnerReview(Temp):
+    def openai_only(self, **kwargs) -> Fixture:
+        return Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[test_profiles()[0]], **kwargs)
+
+    def run_ids(self, fx, run_ids, **kwargs):
+        for run_id in run_ids:
+            fx.evidence = fx.root.parent / f"evidence-{run_id}"
+            fx.runner(run_id=run_id, **kwargs).run()
+
+    def test_an_authorization_call_allowance_spans_run_ids(self):
+        fx = self.openai_only()
+        fx.write_record("openai", max_calls=3, spend_allowance_usd=10.0)
+        self.run_ids(fx, ("run-a", "run-b", "run-c"))
+        self.assertEqual(len(fx.http["openai"].requests), 3)
+        later = [json.loads(line) for run_id in ("run-b", "run-c")
+                 for line in (fx.root.parent / f"evidence-{run_id}" / "cells.jsonl").read_text().splitlines()]
+        self.assertTrue(all(c["reason_code"] == "authorization-allowance" and not c["sent"] for c in later))
+
+    def test_an_authorization_spend_allowance_spans_run_ids(self):
+        fx = self.openai_only()
+        # each call reserves about $0.066 and settles $0.0118: three fit under $0.10, a fourth does not
+        fx.write_record("openai", max_calls=100, spend_allowance_usd=0.10)
+        self.run_ids(fx, ("run-a", "run-b"))
+        self.assertEqual(len(fx.http["openai"].requests), 3)
+
+    def test_a_re_approved_authorization_starts_a_new_ledger(self):
+        fx = self.openai_only()
+        fx.write_record("openai", max_calls=2)
+        self.run_ids(fx, ("run-a",))
+        fx.write_record("openai", max_calls=2, approved_at="2026-02-01T00:00:00Z")
+        self.run_ids(fx, ("run-b",))
+        self.assertEqual(len(fx.http["openai"].requests), 4)
+
+    def test_an_unsettled_reservation_stays_charged_after_a_crash(self):
+        fx = self.openai_only()
+        fx.write_record("openai", max_calls=1)
+
+        def crashing(profile):
+            def call(prompt):
+                raise SystemExit("simulated process death")
+            return call
+        fx.evidence = fx.root.parent / "evidence-run-a"
+        with self.assertRaises(SystemExit):
+            fx.runner(run_id="run-a", transport_factory=crashing).run()
+        self.run_ids(fx, ("run-b",))
+        self.assertEqual(len(fx.http["openai"].requests), 0)
+
+    def test_a_resume_with_another_private_dir_refuses(self):
+        fx = self.openai_only()
+        fx.runner(run_id="same").run()
+        before = (fx.evidence / "run.json").read_text()
+        fx.private = fx.root.parent / "private-2"
+        with self.assertRaises(rn.RunRefused):
+            fx.runner(run_id="same").run()
+        self.assertEqual(len(fx.http["openai"].requests), 10)
+        self.assertEqual((fx.evidence / "run.json").read_text(), before)
+        with self.assertRaises(rn.RunRefused):  # another run id into the same evidence directory
+            fx.runner(run_id="other").run()
+        self.assertEqual(len(fx.http["openai"].requests), 10)
+
+    def test_a_run_id_with_a_double_hyphen_refuses(self):
+        fx = self.openai_only()
+        for run_id in ("mc--x", "mc-", "-mc", "mc x", "mc_x"):
+            with self.subTest(run_id=run_id), self.assertRaises(rn.RunRefused):
+                fx.runner(run_id=run_id)
+        self.assertEqual(rn.check_run_id("mc-2026-a1"), "mc-2026-a1")
+
+    def test_records_join_their_profile_by_cell_not_by_parsing_the_id(self):
+        profile = {**test_profiles()[0], "profile_id": "gpt--test"}
+        fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[profile])
+        fx.runner().run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("- `gpt--test`: $0.1180 USD", report)
+        self.assertEqual(set(cr.records_by_profile(fx.cells(), fx.records())), {"gpt--test"})
+
+    def test_an_invalid_observed_model_id_keeps_the_counters(self):
+        fx = self.openai_only()
+        fx.http["openai"].respond = lambda b: openai_doc(model="gpt test model")
+        fx.runner().run()
+        record, cell = fx.records()[0], fx.cells()[0]
+        self.assertEqual(record["observed_model"], "unobserved")
+        self.assertEqual(record["counters"], {"input_tokens": 9000, "cached_input_tokens": 0, "output_tokens": 700,
+                                              "reasoning_output_tokens": 300})
+        self.assertEqual((cell["observed_model_status"], cell["observed_model"]), ("invalid", "unobserved"))
+        self.assertEqual(cell["spend"]["basis"], "observed")
+        self.assertNotIn("gpt test model", "".join(p.read_text() for p in fx.evidence.iterdir()))
+        self.assertIn("10 call(s) returned a model id that is not a visible ASCII token",
+                      (fx.evidence / "report.md").read_text())
+
+    def test_a_scorer_error_ends_the_cell_unscorable_with_its_spend(self):
+        fx = self.openai_only()
+        with mock.patch.object(cp, "score", side_effect=ArithmeticError("synthetic scorer bug")):
+            summary = fx.runner().run()
+        self.assertEqual(summary["status_counts"]["completed"], 10)
+        cells = fx.cells()
+        self.assertTrue(all(c["reason_code"] == "unscorable" and c["score"] is None and c["sent"]
+                            and c["spend"]["basis"] == "observed" for c in cells))
+        self.assertEqual(len(fx.records()), 10)
+        self.assertTrue(all(r["counters"]["input_tokens"] == 9000 for r in fx.records()))
+        self.assertIn("unscorable 10", (fx.evidence / "report.md").read_text())
+
+    def test_a_crafted_answer_is_scored_not_a_crash(self):
+        fx = self.openai_only()
+        crafted = json.dumps({"answers": cp.perfect_answers(KEY) + [{"id": ["x"]}, {"id": {"a": 1}}]})
+        fx.http["openai"].respond = lambda b: openai_doc(text=crafted)
+        summary = fx.runner().run()
+        self.assertEqual((summary["status_counts"]["completed"], summary["complete"]), (10, True))
+        self.assertTrue(all(c["score"]["envelope"]["unexpected_ids"] == 2 for c in fx.cells()))
+
+    def test_the_report_counts_unparsed_and_fenced_answers_per_profile(self):
+        fx = self.openai_only()
+        texts = iter(["Here is the JSON:\n" + PERFECT, "```json\n" + PERFECT + "\n```"] * 5)
+        fx.http["openai"].respond = lambda b: openai_doc(text=next(texts))
+        fx.runner().run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("Answer envelope (10 scored completed cell(s)): unparsed answers 5, fenced in markdown 5, "
+                      "dispatch claims 0, spurious objects 0", report)
+
+    def git_tree(self, name="repo") -> Path:
+        tree = self.tmp / name
+        (tree / ".git").mkdir(parents=True)
+        return tree
+
+    def test_a_symlinked_run_dir_into_a_git_tree_refuses(self):
+        fx = self.openai_only()
+        tree = self.git_tree()
+        fx.private.mkdir()
+        os.symlink(tree, fx.private / "mc-sym")
+        with self.assertRaises(rn.RunRefused):
+            fx.runner(run_id="mc-sym").run()
+        self.assertEqual(list(tree.rglob("*.json")), [])
+        self.assertEqual(len(fx.http["openai"].requests), 0)
+
+    def test_a_run_dir_swapped_for_a_symlink_mid_run_refuses_the_raw_write(self):
+        fx = self.openai_only()
+        tree = self.git_tree()
+        run_dir = fx.private / "mc-test-run"
+
+        def swapping(profile):
+            def call(prompt):
+                shutil.move(str(run_dir), str(fx.private / "moved"))
+                os.symlink(tree, run_dir)
+                return ct.CallResult(PERFECT, "x", ct.null_counters(), "completed", "stop", {})
+            return call
+        with self.assertRaises(rn.RunRefused):
+            fx.runner(transport_factory=swapping).run()
+        self.assertEqual(list(tree.rglob("*.json")), [])
+
+    def test_a_work_tree_defined_only_by_git_environment_variables_refuses(self):
+        home = self.tmp / "home"
+        (home / "priv").mkdir(parents=True)
+        with self.assertRaises(rn.RunRefused):
+            rn.guard_private_dir(home / "priv", {"GIT_WORK_TREE": str(home)})
+        self.assertEqual(rn.guard_private_dir(home / "priv", {}), (home / "priv").resolve())
+        if shutil.which("git") is None:
+            self.skipTest("git is not installed")
+        bare = self.tmp / "dotfiles.git"
+        clean = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
+        import subprocess
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True, env=clean)
+        for name, value in (("core.bare", "false"), ("core.worktree", str(home))):
+            subprocess.run(["git", "--git-dir", str(bare), "config", name, value], check=True, env=clean)
+        rn._GIT_CHECKED.clear()
+        with self.assertRaises(rn.RunRefused):
+            rn.guard_private_dir(home / "priv", {"GIT_DIR": str(bare)})
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):
@@ -1127,7 +1365,7 @@ class GuardRemoval(unittest.TestCase):
 
     def test_private_dir_guard(self):
         self.assert_needed(PrivateStorage, "test_a_private_dir_inside_a_git_work_tree_refuses",
-                           mock.patch.object(rn, "guard_private_dir", lambda path: Path(path)))
+                           mock.patch.object(rn, "guard_private_dir", lambda path, env=None: Path(path)))
 
     def test_export_whitelist_guard(self):
         self.assert_needed(PrivateStorage, "test_raw_text_stays_private_and_evidence_holds_whitelisted_metadata",
@@ -1136,6 +1374,102 @@ class GuardRemoval(unittest.TestCase):
     def test_limit_guard(self):
         self.assert_needed(Failures, "test_a_run_limit_stops_the_plan_and_records_the_rest_as_not_run",
                            mock.patch.object(rn, "guard_limits", lambda *a: None))
+
+    # review fixes (PR #129). A crash-type guard's removal shows up as the exception it stopped.
+
+    def assert_needed_or_raises(self, cls, name, *patches):
+        run_case(cls, name)
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with self.assertRaises(Exception):
+                run_case(cls, name)
+
+    def test_authorization_ledger_guard(self):
+        for name in ("test_an_authorization_call_allowance_spans_run_ids",
+                     "test_an_authorization_spend_allowance_spans_run_ids"):
+            with self.subTest(name):
+                self.assert_needed(RunnerReview, name, mock.patch.object(
+                    rn.AuthorizationLedger, "reserve", lambda self, *a, **k: None))
+
+    def test_authorization_reservation_guard(self):
+        def settled_only(events):
+            return {"calls": sum(e["calls"] for e in events if e["event"] == "settle"),
+                    "usd": sum(e["usd"] or 0.0 for e in events if e["event"] == "settle")}
+        self.assert_needed(RunnerReview, "test_an_unsettled_reservation_stays_charged_after_a_crash",
+                           mock.patch.object(rn.AuthorizationLedger, "totals", staticmethod(settled_only)))
+
+    def test_non_string_id_guard(self):
+        self.assert_needed_or_raises(ScoringReview, "test_non_string_ids_are_unexpected_answers_not_a_crash",
+                                     mock.patch.object(cp, "_case_id", lambda answer: answer.get("id")))
+
+    def test_non_finite_number_guard(self):
+        def bare(actual, expected):
+            a, e = cp._decimal(actual), cp._decimal(expected)
+            return a is not None and e is not None and a == e
+        self.assert_needed_or_raises(ScoringReview, "test_non_finite_numbers_are_wrong_answers_not_a_crash",
+                                     mock.patch.object(cp, "_same_number", bare))
+
+    def test_stated_field_guard(self):
+        self.assert_needed(ScoringReview, "test_an_omitted_field_is_never_a_correct_null",
+                           mock.patch.object(cp, "_stated", lambda actual, field, expected: cp._same_scalar(
+                               actual.get(field), expected[field])))
+
+    def test_brief_effects_and_sources_guard(self):
+        self.assert_needed(ScoringReview, "test_an_over_broad_brief_scores_objects_wrong",
+                           mock.patch.object(cp, "_same_string_set", lambda actual, expected: set(expected) <= set(
+                               cp._norm_path(v) for v in actual)))
+
+    def test_brief_non_goals_guard(self):
+        self.assert_needed(ScoringReview, "test_an_over_broad_brief_scores_objects_wrong",
+                           mock.patch.object(cp, "_non_goals_ok", lambda actual, required: True))
+
+    def test_scorer_error_guard(self):
+        self.assert_needed_or_raises(RunnerReview, "test_a_scorer_error_ends_the_cell_unscorable_with_its_spend",
+                                     mock.patch.object(rn.Runner, "_score",
+                                                       lambda self, text: (cp.score(text, self.key), None)))
+
+    def test_evidence_resume_guard(self):
+        self.assert_needed(RunnerReview, "test_a_resume_with_another_private_dir_refuses",
+                           mock.patch.object(rn.Runner, "guard_evidence", lambda self, header: None))
+
+    def test_run_id_separator_guard(self):
+        self.assert_needed(RunnerReview, "test_a_run_id_with_a_double_hyphen_refuses",
+                           mock.patch.object(rn, "check_run_id", lambda run_id: run_id))
+
+    def test_profile_join_guard(self):
+        def by_split(cells, records):
+            out: dict = {}
+            for record in records:
+                out.setdefault(record["task_id"].split("--")[1], []).append(record)
+            return out
+        self.assert_needed(RunnerReview, "test_records_join_their_profile_by_cell_not_by_parsing_the_id",
+                           mock.patch.object(cr, "records_by_profile", by_split))
+
+    def test_observed_identity_guard(self):
+        self.assert_needed_or_raises(RunnerReview, "test_an_invalid_observed_model_id_keeps_the_counters",
+                           mock.patch.object(rn.Runner, "observed_identity",
+                                             staticmethod(lambda observed: (observed or "unobserved", "observed"))))
+
+    def test_envelope_report_guard(self):
+        self.assert_needed(RunnerReview, "test_the_report_counts_unparsed_and_fenced_answers_per_profile",
+                           mock.patch.object(cr, "envelope_counts", lambda cells: dict.fromkeys(
+                               ("unparsed", "fenced", "dispatch_claims", "spurious_objects", "unexpected_ids",
+                                "duplicate_ids", "missing_ids", "unscorable", "scored"), 0)))
+
+    def test_resolved_run_dir_guard(self):
+        for name in ("test_a_symlinked_run_dir_into_a_git_tree_refuses",
+                     "test_a_run_dir_swapped_for_a_symlink_mid_run_refuses_the_raw_write"):
+            with self.subTest(name):
+                self.assert_needed(RunnerReview, name,
+                                   mock.patch.object(rn.Runner, "_guard", lambda self, directory: directory))
+
+    def test_git_environment_guard(self):
+        self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",
+                           mock.patch.object(rn, "_env_work_tree", lambda env: None))
+        if shutil.which("git") is not None:  # the core.worktree case is found by git itself
+            self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",
+                               mock.patch.object(rn, "_git_toplevel", lambda directory, env: None))
 
 
 if __name__ == "__main__":

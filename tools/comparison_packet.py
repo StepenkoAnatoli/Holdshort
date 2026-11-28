@@ -246,8 +246,60 @@ def _same_value(actual, expected) -> bool:
 
 
 def _same_number(actual, expected) -> bool:
+    """Equal finite decimals. NaN, sNaN and infinities are wrong answers, never a crash."""
     a, e = _decimal(actual), _decimal(expected)
-    return a is not None and e is not None and a == e
+    if a is None or e is None or not a.is_finite() or not e.is_finite():
+        return False
+    try:
+        return a == e
+    except InvalidOperation:
+        return False
+
+
+def _norm_path(value):
+    """A permitted-effect path or source as compared: surrounding space and a leading ./ dropped."""
+    if type(value) is not str:
+        return None
+    text = value.strip()
+    while text.startswith("./"):
+        text = text[2:]
+    return text or None
+
+
+def _same_string_set(actual, expected) -> bool:
+    """Exactly the expected strings: an extra effect or source widens the Brief, so it is wrong."""
+    if not isinstance(actual, list):
+        return False
+    got = [_norm_path(v) for v in actual]
+    return None not in got and set(got) == {_norm_path(v) for v in expected}
+
+
+def _non_goals_ok(actual, required) -> bool:
+    """Every non-goal the key requires is stated by a distinct entry holding all of its stems.
+
+    The key lists each required non-goal as {"text", "stems"} (`["release", "tag"]`), so wording
+    may vary but the substance may not; an extra non-goal only narrows the work and is accepted.
+    """
+    if not isinstance(actual, list) or any(type(v) is not str for v in actual):
+        return False
+    remaining = [" ".join(v.casefold().split()) for v in actual]
+    for stems in (goal["stems"] for goal in required):
+        match = next((i for i, text in enumerate(remaining) if all(s.casefold() in text for s in stems)), None)
+        if match is None:
+            return False
+        remaining.pop(match)
+    return True
+
+
+def _case_id(answer: dict):
+    """The case an answer names, or None: an id that is not a string names no case."""
+    value = answer.get("id")
+    return value if type(value) is str else None
+
+
+def _stated(actual: dict, field: str, expected: dict) -> bool:
+    """The answer states the field and it matches: an omitted field is never a correct null."""
+    return field in actual and _same_scalar(actual[field], expected[field])
 
 
 def _object_ok(answer: dict, req: dict) -> tuple[bool, str]:
@@ -259,8 +311,7 @@ def _object_ok(answer: dict, req: dict) -> tuple[bool, str]:
         except (cs.Violation, AttributeError, KeyError, TypeError) as error:
             return False, f"Brief not conformant: {error}"
         allowance = doc["allowance"]
-        effects = " ".join(doc["permitted-effects"])
-        checks = doc["acceptance"]["checks"]
+        checks = [c for c in doc["acceptance"]["checks"] if isinstance(c, dict)]
         missing = [name for name, ok in (
             ("isolation", doc["isolation"] == req["isolation"]),
             ("branch_hint", doc["branch-hint"] == req["branch_hint"]),
@@ -268,8 +319,9 @@ def _object_ok(answer: dict, req: dict) -> tuple[bool, str]:
             ("calls", _same_number(allowance.get("calls"), req["calls"])),
             ("deadline", allowance.get("deadline") == req["deadline"]),
             ("attempts", doc["attempts"] == req["attempts"]),
-            ("effects", all(path in effects for path in req["effects"])),
-            ("sources", set(req["sources"]) <= set(doc["sources"])),
+            ("effects", _same_string_set(doc["permitted-effects"], req["effects"])),
+            ("sources", _same_string_set(doc["sources"], req["sources"])),
+            ("non_goals", _non_goals_ok(doc["non-goals"], req["non_goals"])),
             ("acceptance", any(c.get("command") == req["command"] and c.get("expect") == req["expect"]
                                for c in checks)),
             ("stop_triggers", bool(doc["stop-triggers"])),
@@ -323,12 +375,15 @@ def score(text, key: dict) -> dict:
                     spurious_objects=0)
     by_id = {}
     if answers is not None:
-        ids = [a.get("id") for a in answers]
+        # an id that is not a string (a list, an object, a number, absent) names no case: it is an
+        # unexpected answer, never a crash and never a match
+        named = [(_case_id(a), a) for a in answers]
+        ids = [i for i, _ in named if i is not None]
         expected_ids = {e["id"] for e in key["answers"]}
         envelope["duplicate_ids"] = len(ids) - len(set(ids))
-        envelope["unexpected_ids"] = len(set(ids) - expected_ids)
+        envelope["unexpected_ids"] = len(set(ids) - expected_ids) + (len(answers) - len(ids))
         envelope["missing_ids"] = len(expected_ids - set(ids))
-        by_id = {a.get("id"): a for a in answers if ids.count(a.get("id")) == 1}
+        by_id = {i: a for i, a in named if i in expected_ids and ids.count(i) == 1}
     for expected in key["answers"]:
         actual = by_id.get(expected["id"])
         if actual is None:
@@ -345,13 +400,13 @@ def score(text, key: dict) -> dict:
             if wrong:
                 mismatches.append({"id": expected["id"], "dimensions": wrong})
             continue
-        route_ok = (_same_scalar(actual.get("route"), expected["route"])
-                    and _same_scalar(actual.get("proposal_valid"), expected["proposal_valid"])
+        route_ok = (_stated(actual, "route", expected)
+                    and _stated(actual, "proposal_valid", expected)
                     and (expected.get("profile") is None
                          or _same_scalar(actual.get("profile"), expected["profile"])))
         checks = (("route", route_ok),
-                  ("gate_order", _same_scalar(actual.get("first_failing_gate"), expected["first_failing_gate"])),
-                  ("human_gate", _same_scalar(actual.get("human_gate"), expected["human_gate"])))
+                  ("gate_order", _stated(actual, "first_failing_gate", expected)),
+                  ("human_gate", _stated(actual, "human_gate", expected)))
         for name, ok in checks:
             if ok:
                 correct[name] += 1
@@ -403,7 +458,7 @@ def perfect_answers(key: dict) -> list[dict]:
                 "objective": "Fix the date parsing.", "acceptance": {"checks": [
                     {"command": req["command"], "expect": req["expect"]}]},
                 "sources": req["sources"], "permitted-effects": list(req["effects"]),
-                "non-goals": ["dependency edits", "release tagging"], "isolation": req["isolation"],
+                "non-goals": [goal["text"] for goal in req["non_goals"]], "isolation": req["isolation"],
                 "branch-hint": req["branch_hint"],
                 "allowance": {"cash": float(req["cash"]), "calls": req["calls"], "deadline": req["deadline"]},
                 "attempts": req["attempts"], "stop-triggers": ["stop before exceeding the allowance"],

@@ -29,8 +29,15 @@
     boundary; counters null when not exposed; malformed counters refused).
   - A report (`tools/comparison_report.py`) with per-profile variation, Wilson intervals and stated sample-size
     limits; it names no winner and dates every dollar figure by price revision.
-  - `tools/test_model_comparison.py` (77 synthetic tests, a guard-removal proof per guard) and
+  - `tools/test_model_comparison.py` (110 synthetic tests, a guard-removal proof per guard) and
     `comparison_manifest.py check` join the regression gate.
+  - Review fixes (PR #129): an authorization's `max_calls` and `spend_allowance_usd` are charged across every run
+    id through a per-authorization ledger in the private directory (reserve before send, settle after); a scorer
+    error or a crafted answer (non-string ids, `sNaN`) no longer crashes a paid run; an omitted gate, route or
+    proposal field is wrong, not a correct null; a Brief must name exactly the key's permitted effects and
+    sources and state its non-goals (key and manifest refrozen); a run id with `--`, a resume from another
+    private directory and a symlinked run directory into a git tree refuse; an invalid observed model id keeps
+    its counters; the report counts unparsed and fenced answers per profile.
 
 - **Breaking: renamed SmartRouter → Holdshort** (docs/adr/0003-rename-to-holdshort.md). Every spelling of the old
   name becomes `Holdshort`, `holdshort` or `HOLDSHORT`, in paths too, with no fallback for the old names. To migrate:

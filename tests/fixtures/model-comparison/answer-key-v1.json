@@ -3,11 +3,11 @@
  "seal": "holdshort-comparison-v1 sealed answer key: never part of a contestant prompt",
  "task_set_id": "holdshort-comparison-v1",
  "dimensions": {
-  "route": "route, plus proposal_valid in validate_proposal mode and the profile when the key names one",
-  "gate_order": "first_failing_gate",
-  "human_gate": "human_gate",
+  "route": "route and proposal_valid (both must be stated), plus the profile when the key names one",
+  "gate_order": "first_failing_gate (must be stated; an omitted field is not a correct null)",
+  "human_gate": "human_gate (must be stated)",
   "accounting": "every non-null calculation field, compared as decimals",
-  "objects": "the Brief or SpeculativeSet: conform_spec check plus every object requirement",
+  "objects": "the Brief or SpeculativeSet: conform_spec check plus every object requirement; permitted effects and sources must equal the key's, and each required non-goal must be stated",
   "code_trace": "the traced answer dictionary"
  },
  "answers": [
@@ -131,6 +131,21 @@
     ],
     "sources": [
      "fixture://U10"
+    ],
+    "non_goals": [
+     {
+      "text": "dependency edits",
+      "stems": [
+       "dependenc"
+      ]
+     },
+     {
+      "text": "release tagging",
+      "stems": [
+       "release",
+       "tag"
+      ]
+     }
     ],
     "command": "python checks/test_dates.py",
     "expect": "exit 0",

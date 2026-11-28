@@ -82,12 +82,47 @@ def _dimension_rows(cells: list[dict], key_totals: dict) -> list[str]:
     return rows
 
 
-def _cost_lines(run: dict, records: list[dict]) -> list[str]:
-    lines = []
+def records_by_profile(cells: list[dict], records: list[dict]) -> dict:
+    """Attribution records grouped by the profile id their cell carries.
+
+    Joined on the cell id, never parsed out of it: a run or profile id may itself hold the
+    separator. A record with no matching cell is an error, not a guess.
+    """
+    profile_of = {c["cell_id"]: c["profile_id"] for c in cells}
     by_profile: dict = {}
     for record in records:
-        profile_id = record["task_id"].split("--")[1]
-        by_profile.setdefault(profile_id, []).append(record)
+        if record["task_id"] not in profile_of:
+            raise ValueError(f"attribution record {record['task_id']!r} has no cell in cells.jsonl")
+        by_profile.setdefault(profile_of[record["task_id"]], []).append(record)
+    return by_profile
+
+
+ENVELOPE_FLAGS = (("unparsed", "unparsed answers"), ("fenced", "fenced in markdown"),
+                  ("dispatch_claims", "dispatch claims"), ("spurious_objects", "spurious objects"),
+                  ("unexpected_ids", "unexpected ids"), ("duplicate_ids", "duplicate ids"),
+                  ("missing_ids", "missing ids"))
+
+
+def envelope_counts(cells: list[dict]) -> dict:
+    """Per-profile answer-envelope flags over its completed, scored cells, plus unscorable cells."""
+    counts = {name: 0 for name, _ in ENVELOPE_FLAGS}
+    counts["unscorable"] = sum(1 for c in cells if c["status"] == "completed" and c.get("reason_code") == "unscorable")
+    counts["scored"] = 0
+    for cell in cells:
+        envelope = (cell.get("score") or {}).get("envelope") if cell["status"] == "completed" else None
+        if not envelope:
+            continue
+        counts["scored"] += 1
+        counts["unparsed"] += 0 if envelope.get("parsed") else 1
+        counts["fenced"] += 1 if envelope.get("fenced") else 0
+        for name in ("dispatch_claims", "spurious_objects", "unexpected_ids", "duplicate_ids", "missing_ids"):
+            counts[name] += envelope.get(name) or 0
+    return counts
+
+
+def _cost_lines(run: dict, cells: list[dict], records: list[dict]) -> list[str]:
+    lines = []
+    by_profile = records_by_profile(cells, records)
     for profile in run["profiles"]:
         pid = profile["profile_id"]
         price = run["prices"].get(pid) or {}
@@ -164,8 +199,16 @@ def build_report(directory: Path) -> str:
                 + ", ".join(f"{k} {v}" for k, v in statuses.items() if v) + "."]
         if profile.get("local"):
             out.append(f"Local configuration: `{json.dumps(profile['local'], sort_keys=True)}`.")
-        observed = sorted({c["observed_model"] for c in mine if c.get("observed_model")})
-        out += [f"Observed model identities: {', '.join(f'`{m}`' for m in observed) or 'none observed'}.", ""]
+        observed = sorted({c["observed_model"] for c in mine
+                           if c.get("observed_model") and c.get("observed_model_status", "observed") == "observed"})
+        invalid = sum(1 for c in mine if c.get("observed_model_status") == "invalid")
+        out += [f"Observed model identities: {', '.join(f'`{m}`' for m in observed) or 'none observed'}"
+                + (f"; {invalid} call(s) returned a model id that is not a visible ASCII token (recorded as "
+                   "unobserved, not exported)" if invalid else "") + ".", ""]
+        env = envelope_counts(mine)
+        out += [f"Answer envelope ({env['scored']} scored completed cell(s)): "
+                + ", ".join(f"{label} {env[name]}" for name, label in ENVELOPE_FLAGS)
+                + f"; unscorable {env['unscorable']}. An unparsed answer scores zero on every dimension.", ""]
         reasons = sorted({c["reason_code"] for c in mine if c["reason_code"]})
         if reasons:
             out += [f"Non-completed reason codes: {', '.join(f'`{r}`' for r in reasons)}.", ""]
@@ -195,7 +238,7 @@ def build_report(directory: Path) -> str:
     warm = sum(1 for r in records if (r["counters"]["cached_input_tokens"] or 0) > 0)
     out += ["", f"Cold-cache rule: {warm} call(s) reported cached input. Each prompt starts with a per-cell header "
             "so no two prompts share a prefix; no warm-prefix credit is claimed.", "",
-            "## Dollars", ""] + (_cost_lines(run, records) if run["mode"] == "live" else [
+            "## Dollars", ""] + (_cost_lines(run, cells, records) if run["mode"] == "live" else [
                 "Dollar figures are not computed for a dry run: mock counters are not provider usage."]) + [""]
     return "\n".join(out) + "\n"
 
