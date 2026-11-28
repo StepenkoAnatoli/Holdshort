@@ -19,6 +19,16 @@ pack's git repository with fixed identity, dates and messages, so the commit ids
 names on every host. The host builds that repository outside the kit's tree and copies `manifest.json` beside it, so
 `repository` (`repo`) resolves and the manifest's hash is the same on every host.
 
+Host packs live beside it under `host/<pack>/`. Two of them carry calibration run 4's T1 cells for the measured host's
+build categories, from its GitHub sign-in: a `fix` case at T1 with the category `build-core` (a stated rule, one source
+file, one test file in the shipped harness, the map sentence), and a `pin` case at T1 with the category `build-tests`
+and three `mutants`, one per stated rule of a module whose shipped tests already pin them. A pin is red at its base by
+rule, so that pack's base is the shipped tree with all three rules' guards removed, and the accepted source is the
+shipped module. Neither carries host code but the build-tests pack's three mutant patches: each `make-repo.sh` builds
+the pack repository from the host's own clone under fixed identity, dates and messages, so the ids are the ones its
+manifest names. Each README says what the cell measures and what it does not, and each `WRONG-ANSWERS.md` lists the
+wrong answers the grade must fail.
+
 ## Isolation
 
 A candidate's checkout is a history-less tree of its case's base only (`historyless-checkout.sh`). The accepted fix, the

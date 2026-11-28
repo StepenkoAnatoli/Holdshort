@@ -4913,7 +4913,15 @@ class Docs(unittest.TestCase):
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         unreleased = changelog.split("## Unreleased", 1)[1].split("\n## ", 1)[0]
         lines = [ln for ln in unreleased.splitlines() if "tools/calibration/" in ln]
-        self.assertEqual(len(lines), 2)
+        # the kit, the shared pack and one line per host pack (sr-packs-t1 M7: the two T1 build packs of part A)
+        names = ("- **Calibration kit**", "- **Shared synthetic subject pack**", "- **Host subject pack moonaliza-t1-build-core**",
+                 "- **Host subject pack moonaliza-t1-build-tests**")
+        for name in names:
+            self.assertEqual(sum(ln.startswith(name) for ln in lines), 1, name)
+        self.assertEqual([ln[:60] for ln in lines if not ln.startswith(names) and not ln.startswith("- **Host subject pack ")], [])
+        for pack in ("moonaliza-t1-build-core", "moonaliza-t1-build-tests"):
+            [host] = [ln for ln in lines if ln.startswith(f"- **Host subject pack {pack}**")]
+            self.assertIn(f"tools/calibration/subject-pack/host/{pack}/", host)
         kit = [ln for ln in lines if ln.startswith("- **Calibration kit**")]
         self.assertEqual(len(kit), 1)
         self.assertIn("calibration-first-onboarding", kit[0])
