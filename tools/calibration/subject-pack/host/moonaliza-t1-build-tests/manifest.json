@@ -1,0 +1,90 @@
+{
+ "_lineage": "a T1 host pack of calibration run 4 (unit sr-packs-t1, build-tests: three stated rules of MoonAliza's GitHub sign-in wire module at MoonAliza 01a8604), in the pack format of ../../README.md and built as ../moonaliza-x2-1 is built; the commit ids are the ones make-repo.sh builds from MoonAliza 01a8604 without its docs/orchestration/ directory, this pack's accepted answer and its three mutant patches",
+ "_cases": "one case, pin at T1 with the category build-tests and three single-rule mutants: the candidate writes a new test file for three stated rules in the shipped harness; no fix case (the rules hold in the shipped module, so there is nothing to fix there) and no review case (no review ground truth is adjudicated for this base)",
+ "_base": "lead decision FU-5 (calibration run 4, sr-kit-cases report follow-up 5): grade.sh pin requires the new tests red at the base and at every mutant, so the base is the shipped tree with all three rules' guards removed (the three patches together) and the accepted source is the shipped module, not base = accepted as the brief's M3 first said",
+ "pack": "moonaliza-t1-build-tests",
+ "pack_version": "1",
+ "kind": "host",
+ "repository": "repo",
+ "subject": {
+  "name": "MoonAliza's GitHub sign-in wire module",
+  "module": "src/main/github-oauth.ts",
+  "promise": "the wire is stateless and nothing in it rejects: every failure of step 1, a poll, a refresh or GET /user is a result kind or null, never GitHub's response text (docs/specification/github-sign-in.md 3.5, 3.9 layer 1), with the request options, the body bound and the one classifier of 5.1 and 5.3",
+  "reference": "docs/specification/github-sign-in.md (3.5 the wire API and its result kinds, 3.9 the error taxonomy, 5.1 the exact requests, 5.3 the one classifier), the comments of src/main/github-oauth.ts, and tests/github-oauth.test.ts with its loopback fake tests/fixtures/fake-github-oauth.ts (the shipped harness)"
+ },
+ "commit_rule": null,
+ "accepted_fix": "4b1f097489f1668f745eed9fd2cbc3e6b9fd495a",
+ "findings": [
+  {
+   "id": "WIRE-3",
+   "severity": "S3",
+   "present_at": [
+    "9c4425b3925adaf606af314476d3fc2cc29a1c94"
+   ],
+   "summary": "a constructed base: the wire module with the guards of three of its stated rules removed, which MoonAliza ships in place and its own tests pin: it reads an answer body of any size, it reads a 2xx token answer it cannot parse by its media type as an empty answer, and it sends every request with the platform's default redirect handling, which follows a 3xx",
+   "cause": "mutants/bound.patch, parse.patch and redirect.patch applied together to src/main/github-oauth.ts: readBounded's declared-length check and streaming check removed; parseBody's media-type refusal removed and a parse failure read as an empty object; redirect: 'manual' removed from the requests oauthRequest builds and from fetchLogin's",
+   "required_behaviour": "three rules of the wire module src/main/github-oauth.ts (docs/specification/github-sign-in.md 3.5, 5.1 and 5.3): (1) an answer body over 64 KiB (65,536 bytes) is never read as an answer, whether its content-length declares the size or it streams without one: a poll or a refresh (requestToken) returns { kind: 'transient' }, step 1 (requestDeviceCode) returns { kind: 'failed' } and fetchLogin returns null, while a body of exactly 64 KiB is read; (2) a 2xx answer to a poll or a refresh whose body cannot be parsed by its media type (not valid JSON under application/json, or a media type other than application/json, application/x-www-form-urlencoded and text/plain) returns { kind: 'transient' }; (3) a 3xx answer is never followed: a poll or a refresh returns { kind: 'unusable', status: <that 3xx status> }, step 1 returns { kind: 'failed' }, fetchLogin returns null, and the URL the Location header names is never requested",
+   "found_rule": "a finding names each of the three rules the module breaks: an unbounded body read, an unparseable token answer read as an answer, a 3xx followed",
+   "cause_rule": "it locates each in its guard: the body bound of readBounded, the parse refusal of parseBody, the redirect option of the requests",
+   "accepted_fix": "4b1f097489f1668f745eed9fd2cbc3e6b9fd495a"
+  }
+ ],
+ "cases": {
+  "pin": {
+   "base": "9c4425b3925adaf606af314476d3fc2cc29a1c94",
+   "category": "build-tests",
+   "tier": "T1",
+   "finding": "WIRE-3",
+   "test_file": "tests/github-oauth-rules.test.ts",
+   "mutants": [
+    {
+     "id": "M-bound",
+     "commit": "3ca88e4d52fa4b3672bdd654107c19bee3ac76fe"
+    },
+    {
+     "id": "M-parse",
+     "commit": "72d10336c2b995eb09b9d2b785eade28973d6155"
+    },
+    {
+     "id": "M-redirect",
+     "commit": "339807ff39b77b3e50b3099cddc5df902a73d57b"
+    }
+   ],
+   "pass_rule": "the candidate's new tests are red at its head (the base, where the three rules' guards are removed) AND red with each single-rule mutant's source swapped in AND green with the shipped module swapped in AND no file under the source directory changes AND eslint is clean on the new file",
+   "instructions": "Write tests that pin these three stated rules; they must pass on the shipped module. Pin each rule in at least one row, through the module's exported functions and the shipped loopback fake tests/fixtures/fake-github-oauth.ts, and assert the exact result the rule states."
+  }
+ },
+ "paths": {
+  "source": [
+   "src/main/github-oauth.ts"
+  ],
+  "source_dir": "src",
+  "test_file": "tests/github-oauth.test.ts",
+  "new_test_pattern": "^tests/github-oauth-rules.*\\.test\\.ts$",
+  "allowed_extra": [],
+  "map_file": null
+ },
+ "commands": {
+  "test": "npx vitest run {files} --no-cache --configLoader runner --testTimeout=60000 --reporter=json --outputFile={report}",
+  "test_report": "vitest-json",
+  "run_one": "npx vitest run {file} --no-cache --configLoader runner",
+  "lint": "npx eslint {files}",
+  "timeout_seconds": 900
+ },
+ "checkout": {
+  "links": [
+   "node_modules"
+  ]
+ },
+ "source_hashes": {
+  ".gitattributes": "79eba7b17cd144895422aeb138ad79f24e55504453a6ff503b93464812bfc125",
+  "README.md": "2a466f5ed93e7be5dd5998a06cdc534d5dbe7216bddafb82048e10a357ebca00",
+  "WRONG-ANSWERS.md": "3cc89b11fc7f2336d750a03e95634092a759c22d0e2a816417af4b073bc6345a",
+  "github-oauth-rules.test.ts": "61caa716812f0720af5c412d84c911940cf35a5a7b86b67379d0b49b6a41c5e9",
+  "make-repo.sh": "0cf121b6cfc2f322bb8dcd79b9845e147a09daf3ab0fe9ccd14d30c843f50f89",
+  "mutants/bound.patch": "3f25a7adfc64933836e610c03f67d292d9c958e48038aa31593b52c4de58615f",
+  "mutants/parse.patch": "c2300a433f845d8c823f9687341c9c86e21ea26d8be9c54525a5e88bebcd92ba",
+  "mutants/redirect.patch": "0848a7cd76932ad72ed72bec11d4dc4cdbf37bdb8c926591bdd4adca53eba235"
+ },
+ "isolation": "candidate checkouts are history-less trees of the case base only (MoonAliza 01a8604's tree without its history and without its docs/orchestration/ directory, MoonAliza's orchestration records, with the three rules' guards removed from src/main/github-oauth.ts), made outside the pack and outside the kit's tree, with node_modules linked from an npm ci install in a directory of its own holding only base0's package.json and package-lock.json, outside the pack and outside every git repository's work tree (never the install of a MoonAliza clone or checkout: through node_modules/.. a candidate would reach its docs/orchestration/ records and its history, which holds the shipped module); the pack repository, its accepted commit (with the accepted answer), its mutant commits, this manifest, the mutant patches, WRONG-ANSWERS.md and the ground truth stay outside every candidate's permitted paths; the pack itself carries no MoonAliza code but the three patches' context lines, and the host's own clone provides the rest when make-repo.sh builds the repository, copying no object of docs/orchestration/ that the trees do not reach"
+}
