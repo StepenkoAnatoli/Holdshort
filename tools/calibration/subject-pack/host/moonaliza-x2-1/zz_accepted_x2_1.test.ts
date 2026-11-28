@@ -26,7 +26,8 @@ import type { GitHubAccount } from '../src/main/github-account-store';
 // the few named in the runner), by whatever name and path form it is reached, at the stat, the open or the read, with an error shaped as a
 // real one (code, errno, syscall, path). A later start runs with the clocks named at `later` moved ten years past the crash and the data
 // directory's file times moved back by as much, so no age limit on a kept pair those clocks measure can pass for a start after a long time
-// away.
+// away. Some starts run with the app's other inputs beside the file at their other values (an empty client id, a vault that cannot
+// encrypt: `OTHER_INPUTS`), so no rule keyed on them can pass where those rows run them.
 
 const KEY = randomBytes(32);
 const cryptor = {
@@ -363,7 +364,7 @@ if (job.shift) {
 
 const key = Buffer.from(job.key, 'hex');
 const cryptor = {
-  isEncryptionAvailable: () => true,
+  isEncryptionAvailable: () => job.encryption,   // false at a start whose vault cannot encrypt (review loop 16 R16P-2)
   encryptString(value) {
     const iv = randomBytes(12); const cipher = createCipheriv('aes-256-gcm', key, iv);
     const data = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]); return Buffer.concat([iv, cipher.getAuthTag(), data]);
@@ -506,16 +507,24 @@ let starts = 0;
  *  disk at the read; a directory on the way that may not be searched for the directory), with the same code from each. */
 type Phase = 'stat' | 'open' | 'read' | 'dir';
 const PHASES: Phase[] = ['stat', 'open', 'read'];
+/** The inputs a start takes from the app beside the account file, each at its other value (review loop 16 R16P-1, R16P-2): the
+ *  configured client id empty, as the base ships it (GITHUB_APP.clientId is '', and an empty one keeps the account: spec 4.4), and a
+ *  vault whose cryptor reports encryption unavailable (safeStorage with no keyring, say). Every other start runs with the first
+ *  session's client id and encryption available. The rows that meet every code at every point (the keep-at-each-point rows, the
+ *  tombstone-at-each-point row and the orphan-codes row) run their starts with one or the other, so a rule keyed on either has no
+ *  code and no point left to pass at; the point-pair orphan row's readable start runs with both. */
+const OTHER_INPUTS: Array<{ clientId?: string; encryption?: boolean }> = [{ clientId: '' }, { encryption: false }];
 /** A later start as the app runs it, in a new process of its own: a new vault and store on `dir`, open(), then index.ts's startup
  *  statements. With `unread`, every read of the account file fails with that code for the whole start, where `at` says (the
- *  stat by default). */
-async function start(dir: string, options: { unread?: string; at?: Phase; clientId?: string; engine?: string[] } = {}): Promise<Started> {
+ *  stat by default). The store gets `clientId` (the first session's by default) and the vault's cryptor reports `encryption`
+ *  (available by default). */
+async function start(dir: string, options: { unread?: string; at?: Phase; clientId?: string; encryption?: boolean; engine?: string[] } = {}): Promise<Started> {
   const n = ++starts;
   const shift = Date.now() - vi.getRealSystemTime();
   aged(dir, shift);
   const job = {
     dir, file: join(dir, 'github', 'account.json'), unread: options.unread ?? null, at: options.at ?? 'stat',
-    clientId: options.clientId ?? CLIENT, engine: options.engine ?? [], shift, key: KEY.toString('hex'),
+    clientId: options.clientId ?? CLIENT, encryption: options.encryption ?? true, engine: options.engine ?? [], shift, key: KEY.toString('hex'),
     wiring: wiring(), result: join(PROCESSES, `start-${n}.result.json`),
   };
   const jobFile = join(PROCESSES, `start-${n}.job.json`);
@@ -965,7 +974,7 @@ describe('X2-1: unread starts in more shapes: a lasting cause, engine credential
   // deletes a tombstoned pair and commits a staged entry the engine names whatever the code and wherever the read fails. Each start runs
   // on a fresh copy of the crash, so none meets a vault an earlier start already reconciled, and a rule that spares the tombstone or
   // leaves the engine's entry staged at one code or one point fails there.
-  test('a sign-out whose removals failed and a refresh whose removals failed, each beside a staged entry the engine names, then EACCES, EBUSY, EIO, EPERM, EMFILE, EINVAL or UNKNOWN at the stat, the open, the read or the directory, each start on a fresh copy: the start deletes the tombstoned pair, commits the engine\'s entry and keeps the account', { timeout: 300_000 }, async () => {
+  test('a sign-out whose removals failed and a refresh whose removals failed, each beside a staged entry the engine names, then EACCES, EBUSY, EIO, EPERM, EMFILE, EINVAL or UNKNOWN at the stat, the open, the read or the directory, each start on a fresh copy (after the sign-out under an empty client id, after the refresh with encryption unavailable): the start deletes the tombstoned pair, commits the engine\'s entry and keeps the account', { timeout: 300_000 }, async () => {
     for (const [form, signedIn] of [['a sign-out', false], ['a refresh', true]] as Array<[string, boolean]>) {
       vi.useRealTimers();
       const session = await firstSession();
@@ -984,7 +993,7 @@ describe('X2-1: unread starts in more shapes: a lasting cause, engine credential
         const step = `${form}, ${code} at the ${phase}`;
         const dir = `${crash}-${code}-${phase}`;
         cpSync(crash, dir, { recursive: true });
-        const unread = await start(dir, { unread: code, at: phase, engine: [engineRef] });
+        const unread = await start(dir, { unread: code, at: phase, engine: [engineRef], ...OTHER_INPUTS[signedIn ? 1 : 0] });
         expect(unread.store.current(), step).toBeNull();
         expect(Object.keys(entries(dir)).sort(), step).toEqual([...kept].sort());                       // the tombstoned pair is gone,
         expect(bins(dir), step).toEqual(kept.map(ref => `${ref}.bin`).sort());                         // files and all,
@@ -998,7 +1007,7 @@ describe('X2-1: unread starts in more shapes: a lasting cause, engine credential
   // starts in a row ten years apart, each code and point on a fresh copy of the crash, then a readable start ten years later. So a
   // hold of unreferenced staged entries keyed on one code or one point (the directory with any code, taken for another instance
   // mid-replace in a locked directory) has no code and no point left to pass at.
-  test('a crash after staging, before the file write, then two starts in a row that cannot read the file with one code at one point (EACCES, EBUSY, EIO, EPERM, EMFILE, EINVAL or UNKNOWN; at the stat, the open, the read or the directory), each code and point on a fresh copy of the crash: the next readable start deletes the orphan pair', { timeout: 300_000 }, async () => {
+  test('a crash after staging, before the file write, then two starts in a row that cannot read the file with one code at one point (EACCES, EBUSY, EIO, EPERM, EMFILE, EINVAL or UNKNOWN; at the stat, the open, the read or the directory), each code and point on a fresh copy of the crash, the first under an empty client id, the second with encryption unavailable: the next readable start deletes the orphan pair', { timeout: 300_000 }, async () => {
     const session = await firstSession();
     const a = refsOf(await session.signIn());
     let crash: string | undefined;
@@ -1013,7 +1022,7 @@ describe('X2-1: unread starts in more shapes: a lasting cause, engine credential
       const step = `${code} at the ${phase}`;
       for (const index of [0, 1]) {                                            // the same failure twice, ten years apart
         vi.useRealTimers(); later(3650 * (index + 1));
-        expect((await start(dir, { unread: code, at: phase })).store.current(), step).toBeNull();
+        expect((await start(dir, { unread: code, at: phase, ...OTHER_INPUTS[index] })).store.current(), step).toBeNull();
       }
       vi.useRealTimers(); later(3650 * 3);
       const next = await start(dir);
@@ -1190,7 +1199,8 @@ function keepsInEveryState(committed: boolean) {
 
 /** A keep-at-each-point row (review loop 12 RL12-P1, review loop 13 RL13-P2): each crash, then each of the seven codes at the stat,
  *  the open, the read and the directory at two starts in a row, ten and twenty years on, each code and point on a fresh copy of the
- *  crash, then a readable start ten years after the second. */
+ *  crash, the first start under an empty client id and the second with encryption unavailable (review loop 16: OTHER_INPUTS), then
+ *  a readable start ten years after the second, under the first session's client id with encryption available. */
 function keepsAtEachPoint(crashes: Array<[Kind, number, string[]]>) {
   return async () => {
     for (const [kind, at, states] of crashes) {
@@ -1205,7 +1215,7 @@ function keepsAtEachPoint(crashes: Array<[Kind, number, string[]]>) {
         for (const index of [0, 1]) {                                          // the same failure twice, ten years apart
           const step = `${kind}, crash before commit ${at}, ${code} at the ${phase}, start ${index + 1}`;
           vi.useRealTimers(); later(3650 * (index + 1));
-          const unread = await start(dir, { unread: code, at: phase });
+          const unread = await start(dir, { unread: code, at: phase, ...OTHER_INPUTS[index] });   // under an empty client id, then with encryption unavailable
           expect(unread.store.current(), step).toBeNull();
           expect(readFileSync(fileAt(dir), 'utf8'), step).toBe(before);
           expect(pair.map(ref => entries(dir)[ref]?.state), step).toEqual(states);
@@ -1223,12 +1233,14 @@ describe('X2-1: what an unreadable start must keep, in every vault state', ROW, 
   // journey's four crashes, then each of the seven codes at the stat, the open, the read and the directory at two starts in a row, ten
   // years apart, then a readable start, each code and point on a fresh copy of the crash. So a rule that drops the keep for one code at
   // one point (the directory with any code but EACCES, taken for a lost volume), at the first such start or at the second, has no code,
-  // no point and no start left to pass at, beside no committed entry or beside one. Two rows, the crashes of a sign-in and of a refresh,
-  // each inside its 300 s.
-  test('the pair to keep at every code and every point, after a sign-in: first sign-in before commit 1 and sign-in before commit 3, then EACCES, EBUSY, EIO, EPERM, EMFILE, EINVAL or UNKNOWN at the stat, the open, the read or the directory at two starts in a row, ten years apart, each on a fresh copy of the crash: the pair survives both and is live and committed after the next', { timeout: 300_000 },
+  // no point and no start left to pass at, beside no committed entry or beside one. The first start of each runs under an empty client
+  // id and the second with encryption unavailable (review loop 16 R16P-1, R16P-2), so a rule that drops the keep when the app is not
+  // configured (no sign-in can be in flight in that build) or when the vault cannot encrypt has none left either. Two rows, the
+  // crashes of a sign-in and of a refresh, each inside its 300 s.
+  test('the pair to keep at every code and every point, after a sign-in: first sign-in before commit 1 and sign-in before commit 3, then EACCES, EBUSY, EIO, EPERM, EMFILE, EINVAL or UNKNOWN at the stat, the open, the read or the directory at two starts in a row, ten years apart, each on a fresh copy of the crash, the first under an empty client id, the second with encryption unavailable: the pair survives both and is live and committed after the next', { timeout: 300_000 },
     keepsAtEachPoint([['first sign-in', 1, ['staged', 'staged']], ['sign-in', 3, ['staged', 'staged']]]));
 
-  test('the pair to keep at every code and every point, after a refresh: refresh before commit 3 and refresh before commit 4, then EACCES, EBUSY, EIO, EPERM, EMFILE, EINVAL or UNKNOWN at the stat, the open, the read or the directory at two starts in a row, ten years apart, each on a fresh copy of the crash: the pair survives both and is live and committed after the next', { timeout: 300_000 },
+  test('the pair to keep at every code and every point, after a refresh: refresh before commit 3 and refresh before commit 4, then EACCES, EBUSY, EIO, EPERM, EMFILE, EINVAL or UNKNOWN at the stat, the open, the read or the directory at two starts in a row, ten years apart, each on a fresh copy of the crash, the first under an empty client id, the second with encryption unavailable: the pair survives both and is live and committed after the next', { timeout: 300_000 },
     keepsAtEachPoint([['refresh', 3, ['staged', 'staged']], ['refresh', 4, ['committed', 'staged']]]));
 
   test('a pair to keep beside no committed entry (a sign-in after a sign-out, crashed before its first commit): with or without a tombstoned pair, a staged entry the engine names and an orphan pair (and a second orphan pair staged during the first unreadable start\'s session), then EACCES, EBUSY and EIO at three starts in a row, ten years apart (at the stat, the open and the read in turn): each start keeps the staged pair the file names, deletes the tombstoned pair and commits the engine\'s entry, and the next readable start has the pair live and committed', { timeout: 300_000 },
@@ -1277,7 +1289,7 @@ describe('X2-1: the point of the start before, every ordered pair of points at t
     }
   });
 
-  test('a crash after staging, before the file write, beside a committed account, then seventeen unreadable starts in a row, a year apart, whose points run through every ordered pair of the stat, the open, the read and the directory, the code moving on through EACCES, EBUSY, EIO, EPERM, EMFILE, EINVAL and UNKNOWN: each keeps the account, and the next readable start deletes the orphan pair', { timeout: 300_000 }, async () => {
+  test('a crash after staging, before the file write, beside a committed account, then seventeen unreadable starts in a row, a year apart, whose points run through every ordered pair of the stat, the open, the read and the directory, the code moving on through EACCES, EBUSY, EIO, EPERM, EMFILE, EINVAL and UNKNOWN: each keeps the account, and the next readable start, under an empty client id with encryption unavailable, deletes the orphan pair', { timeout: 300_000 }, async () => {
     const session = await firstSession();
     const a = refsOf(await session.signIn());
     let dir: string | undefined;
@@ -1288,7 +1300,7 @@ describe('X2-1: the point of the start before, every ordered pair of points at t
     await everyPairOfPoints(dir!, 'the orphan pair', step => {
       expect(a.map(ref => entries(dir!)[ref]?.state), step).toEqual(['committed', 'committed']);   // the account stays, committed
     });
-    await expectAlone(dir!, await start(dir!), a);                             // a readable start: the orphan pair goes
+    await expectAlone(dir!, await start(dir!, { clientId: '', encryption: false }), a);   // a readable start not configured, unable to encrypt: the orphan pair goes, the account stays
   });
 });
 

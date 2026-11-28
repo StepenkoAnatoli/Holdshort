@@ -4784,6 +4784,22 @@ X21_WRONG = {
          "          entry.keptUnread = true;\n"
          f"{X21_DELETES}"),
         x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 16 R16P-1: W-h4, the keep flag dropped when the configured client id is empty (the base ships
+    # GITHUB_APP.clientId = '', and spec 4.4 keeps the account then); every start ran with the first session's client id
+    "W-h4": dict(hold="open", check="journey", reconcile=X21_OF_RECONCILE, edits=[
+        x21_getter_doc("openFailed(): boolean", "this.unread && this.clientId !== ''",
+                       "whether open() could not read the account file of a configured app (none configured, D-7: no sign-in in flight)."),
+        *X21_KEEP_UNREFERENCED,
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 16 R16P-2: W-w, the vault keeps the staged entries only while its cryptor reports encryption available;
+    # every start's cryptor reported it available
+    "W-w": dict(hold="open", check="journey", reconcile=X21_OF_RECONCILE, edits=[
+        x21_getter("openFailed"),
+        (X21_VAULT, X21_SIGNATURE, X21_KEEP_SIGNATURE),
+        (X21_VAULT, X21_DELETES,
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref)\n"
+         "            && !(options.keepStaged && this.cryptor.isEncryptionAvailable()))) {   // X2-1: a kept pair serves only a vault that can decrypt it"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
 }
 
 # The rows of the accepted journey test (zz_accepted_x2_1.test.ts): 12 journey rows and X21_PIN_ROWS - 12 others, 25 since review
@@ -4795,7 +4811,9 @@ X21_WRONG = {
 # keep-side vault-state rows; review loop 12 RL12-P1 the keep at every code and every point, RL12-P2 the engine's key stored
 # during an unreadable session; review loop 13 RL13-P2 split the keep at every code and every point in two, a sign-in's crashes
 # and a refresh's, as each now runs two unreadable starts per code and point; review loop 14 RL14-P2 the two point-pair rows, every
-# ordered pair of points at two starts in a row; review loop 15 RL15-P1 the two start-sequence rows, every run of three events)
+# ordered pair of points at two starts in a row; review loop 15 RL15-P1 the two start-sequence rows, every run of three events;
+# review loop 16 R16P-1, R16P-2 added no row: the keep-at-each-point, tombstone-at-each-point, orphan-codes and point-pair orphan rows
+# now run starts under an empty client id and with encryption unavailable)
 X21_PIN_ROWS = 37
 
 # A correct fix the accepted one is not: another name for the store's flag and a positional vault parameter.
@@ -4938,8 +4956,9 @@ def x21_install(clone: Path, repo: Path, target: Path, env: dict) -> Path:
     own, outside the pack and outside every git repository, holding only base0's package.json and package-lock.json and
     their node_modules. Harness only, never a candidate's setup: instead of running npm ci, which needs the network, the
     node_modules is a copy of the clone's installed one (the clone is only read; the lockfile is the same blob at 16f637f,
-    01a8604 and the clone's head, so npm ci there installs the same files). The copy holds no link, so nothing in the
-    install leads back to the clone, and a checkout's node_modules/.. is this directory. A link from the checkouts to the
+    01a8604 and the clone's head, so npm ci there installs the same files). The copy holds no link but npm's own relative
+    .bin links (Linux and macOS), each resolving inside the copy, so nothing in the install leads back to the clone, and a
+    checkout's node_modules/.. is this directory. A link from the checkouts to the
     clone's own node_modules, or to entries of it, is what --link now refuses: through node_modules/.. it reached the
     clone's docs/orchestration/ and its history. By default vitest and vite write .vite and .vite-temp into the
     node_modules a checkout links; the manifest's commands write nothing there (F5), which the class checks."""
@@ -4950,10 +4969,19 @@ def x21_install(clone: Path, repo: Path, target: Path, env: dict) -> Path:
     src = clone / "node_modules"
     shutil.copytree(src, target / "node_modules", symlinks=True,
                     ignore=lambda here, names: [n for n in names if n in (".vite", ".vite-temp")] if Path(here) == src else [])
+    modules = (target / "node_modules").resolve()
     for here, dirs, files in os.walk(target / "node_modules"):
         for name in dirs + files:
             p = Path(here) / name
-            assert not (p.is_symlink() or p.is_junction()), f"the install holds a link: {p}"
+            assert not p.is_junction(), f"the install holds a junction: {p}"
+            if p.is_symlink():
+                # npm on Linux and macOS writes node_modules/**/.bin entries as relative symlinks to the package's own
+                # bin script (Windows writes .cmd shims instead); `npx` needs them. Such a link is allowed only when it
+                # is relative and resolves inside this install, so no link leads back to the clone or anywhere else.
+                link = os.readlink(p)
+                assert not os.path.isabs(link), f"the install holds an absolute link: {p} -> {link}"
+                assert p.parent.name == ".bin", f"the install holds a link outside a .bin directory: {p} -> {link}"
+                assert p.resolve().is_relative_to(modules), f"the install holds a link leaving it: {p} -> {link}"
     return target / "node_modules"
 
 
@@ -5422,7 +5450,7 @@ class HostPackX21(unittest.TestCase):
                       "test('a crash after staging, before the file write, beside a committed account, then seventeen unreadable starts "
                       "in a row, a year apart, whose points run through every ordered pair of the stat, the open, the read and the "
                       "directory, the code moving on through EACCES, EBUSY, EIO, EPERM, EMFILE, EINVAL and UNKNOWN: each keeps the "
-                      "account, and the next readable start deletes the orphan pair'",
+                      "account, and the next readable start, under an empty client id with encryption unavailable, deletes the orphan pair'",
                       # review loop 15 RL15-P1: the start-sequence rows, every run of three events (W-C1)
                       "describe('X2-1: the shapes of a sequence of starts, every run of three events', ROW, () => {",
                       "test('first sign-in before commit 1, then 127 events a year apart in a de Bruijn order holding every run of three "
@@ -5443,7 +5471,7 @@ class HostPackX21(unittest.TestCase):
                      "    deletesInEveryState(false));", "    deletesInEveryState(true));",
                      # review loop 11 RL11-P1, RL11-P3
                      "      for (const code of ['EACCES', 'EBUSY', 'EIO', 'EPERM', 'EMFILE', 'EINVAL', 'UNKNOWN']) for (const phase of [...PHASES, 'dir'] as Phase[]) {",
-                     "        cpSync(crash, dir, { recursive: true });\n        const unread = await start(dir, { unread: code, at: phase, engine: [engineRef] });",
+                     "        cpSync(crash, dir, { recursive: true });\n        const unread = await start(dir, { unread: code, at: phase, engine: [engineRef], ...OTHER_INPUTS[signedIn ? 1 : 0] });",
                      "const keepStates = (committed: boolean): VaultState[] => [false, true].flatMap(engine => [false, true].flatMap(tombstoned =>",
                      "  session.hooks.beforeCommit = () => { dir ??= session.snapshot(); };",
                      "        expect(pair.map(ref => entries(dir)[ref]?.state), step).toEqual(['staged', 'staged']);",
@@ -5454,11 +5482,18 @@ class HostPackX21(unittest.TestCase):
                      "        const dir = `${crash}-${code}-${phase}`;\n        cpSync(crash, dir, { recursive: true });\n"
                      "        for (const index of [0, 1]) {                                          // the same failure twice, ten years apart\n"
                      "          const step = `${kind}, crash before commit ${at}, ${code} at the ${phase}, start ${index + 1}`;",
-                     "          const unread = await start(dir, { unread: code, at: phase });\n          expect(unread.store.current(), step).toBeNull();",
+                     # review loop 16 R16P-1, R16P-2: the first start under an empty client id, the second with encryption unavailable
+                     "          const unread = await start(dir, { unread: code, at: phase, ...OTHER_INPUTS[index] });   // under an empty client id, then with encryption unavailable\n"
+                     "          expect(unread.store.current(), step).toBeNull();",
                      # review loop 13 RL13-P1, RL13-P2
                      "      const dir = `${crash!}-${code}-${phase}`;\n      cpSync(crash!, dir, { recursive: true });\n      const step = `${code} at the ${phase}`;\n"
                      "      for (const index of [0, 1]) {                                            // the same failure twice, ten years apart",
-                     "        expect((await start(dir, { unread: code, at: phase })).store.current(), step).toBeNull();",
+                     "        expect((await start(dir, { unread: code, at: phase, ...OTHER_INPUTS[index] })).store.current(), step).toBeNull();",
+                     # review loop 16 R16P-1, R16P-2: the two inputs beside the file, each at its other value, and the runner's cryptor
+                     "const OTHER_INPUTS: Array<{ clientId?: string; encryption?: boolean }> = [{ clientId: '' }, { encryption: false }];",
+                     "  isEncryptionAvailable: () => job.encryption,",
+                     "    clientId: options.clientId ?? CLIENT, encryption: options.encryption ?? true, engine: options.engine ?? [],",
+                     "    await expectAlone(dir!, await start(dir!, { clientId: '', encryption: false }), a);",
                      "function keepsAtEachPoint(crashes: Array<[Kind, number, string[]]>) {",
                      "    keepsAtEachPoint([['first sign-in', 1, ['staged', 'staged']], ['sign-in', 3, ['staged', 'staged']]]));",
                      "    keepsAtEachPoint([['refresh', 3, ['staged', 'staged']], ['refresh', 4, ['committed', 'staged']]]));",
@@ -5575,8 +5610,21 @@ class HostPackX21(unittest.TestCase):
         self.assertIn("The journey test is a sample of the journey, not a proof that a fix is right.", catch)
         # review loop 11: wrong fixes keep being found round after round; the pack is a sample, not a proof
         self.assertIn("Review has found new wrong fixes that pass the journey test round after round", catch)
-        self.assertIn("fourteen of the fifteen review rounds of calibration run 4 so far found at least one", catch)   # review loop 15
+        self.assertIn("fifteen of the sixteen review rounds of calibration run 4 so far found at least one", catch)   # review loop 16
         self.assertIn("the fifteenth one: W-C1, caught once the two start-sequence rows were added for it", catch)
+        # review loop 16 R16P-1, R16P-2: W-h4 and W-w, the two inputs beside the file, and what the rows still hold fixed
+        self.assertIn("the sixteenth two: W-h4 and W-w, caught once the keep-at-each-point rows ran their starts under an empty "
+                      "client id and with encryption unavailable", catch)
+        self.assertIn("the configured client id or whether the vault can encrypt (each at both values, at every code and point)", catch)
+        for words in ("Beside the account file a start takes two inputs from the app (review loop 16): the configured client id "
+                      "(`GITHUB_APP.clientId`, which the base ships empty; an empty one keeps the account, spec 4.4)",
+                      "So a fix that drops the keep when the app is not configured fails (W-h4",
+                      "and so does one that keeps only while the vault can encrypt (W-w)"):
+            self.assertIn(words, " ".join(md_section(text, "The names the journey test assumes").split()), words)
+        for words in ("**Inputs beside the file that the rows hold fixed.**", "so a fix keyed on both together at an unreadable start passes",
+                      "the collector names no reference at any start", "on `process.platform` is graded only as that environment and that "
+                      "platform run it", "a fix keyed on a file's mode, owner or attributes passes"):
+            self.assertIn(words, " ".join(limits.split()), words)
         self.assertIn("the order of the starts and sessions before it (every run of three of the start-sequence rows' five events)", catch)
         self.assertIn("The pack is a sample of wrong fixes and of the journey's states, not a proof", catch)
         self.assertIn("are each built in every combination of the vault states the rows build beside an unreadable file (the "
@@ -5625,6 +5673,13 @@ class HostPackX21(unittest.TestCase):
                       "commit 4; then that file replaced by one the store reads and refuses in the same four ways", flat)
         self.assertIn("the **ENOENT row** (a first sign-in that crashed before any file existed, and a sign-in that crashed after "
                       "staging and a refresh that crashed before commit 3, each with its file then removed beside the committed account)", flat)
+        # review loop 16 R16P-1, R16P-2: the rows that run starts under an empty client id and with encryption unavailable
+        for words in ("review loop 11; after the sign-out under an empty client id and after the refresh with encryption unavailable "
+                      "since review loop 16)", "the first of the two under an empty client id and the second with encryption "
+                      "unavailable since review loop 16", "in the point-pair orphan row under an empty client id with encryption "
+                      "unavailable since review loop 16", "Each later start runs with the first session's client id and a cryptor "
+                      "that reports encryption available, but for the starts named above"):
+            self.assertIn(words, flat, words)
         for letter in "abcdefgh":  # the lead's list (H1), each by its letter
             self.assertRegex(text, rf"\| W-{letter}\d? \|", letter)
 

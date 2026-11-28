@@ -10,7 +10,7 @@ restored to the base, in scope and eslint-clean, so the grade turns on the accep
 drops the shipped crash-window row its idea contradicts (a crash after staging, before the file write, whose orphan pair
 the next start deletes; `X21_TEST_EDITS`), as a candidate that takes its change for the rule would. The edits live in
 `X21_WRONG` of `tools/test_calibration_kit.py`; the row ids here are its keys (a test checks the two agree), and the
-letters follow the lead's list (H1), with W-b2, W-i and W-j added by the builder, W-k and W-l by review 1, W-m and W-n by re-review 1, W-o2 by review loop 1, W-p, W-q, W-o3 and W-o4 by review loop 2, W-o5 and W-h3 by review loop 3, W-l2 by review loop 5, W-r, W-r2 and W-r3 by review loop 6, W-r4 and W-r5 by review loop 7 (its W-g and W-s; W-g already names a row here), W-t, W-t2, W-u, W-u2, W-u3, W-u4, W-l3 and W-l4 by review loop 8, W-p2, W-b4, W-b3, W-j2, W-u5, W-u6 and W-s by review loop 9 (this W-s is review loop 9's, not review loop 7's, which is W-r5 here), W-j3, W-b5 and W-x by review loop 10, W-b6, W-l5 and W-b7 by review loop 11, W-y and W-z by review loop 12 (its W-A and W-B, renamed: W-a and W-b already name rows here), W-j4 and W-p3 by review loop 13 (its W-C and W-D, renamed: W-c and W-d already name rows here), W-k2, W-p4 and W-j6 by review loop 14 (its W-F, W-G and W-H, renamed into the families they extend: W-f and W-g already name rows here), and W-C1 by review loop 15 (its own name), with W-j5, review loop 13's W-E, which no row caught until review loop 15's.
+letters follow the lead's list (H1), with W-b2, W-i and W-j added by the builder, W-k and W-l by review 1, W-m and W-n by re-review 1, W-o2 by review loop 1, W-p, W-q, W-o3 and W-o4 by review loop 2, W-o5 and W-h3 by review loop 3, W-l2 by review loop 5, W-r, W-r2 and W-r3 by review loop 6, W-r4 and W-r5 by review loop 7 (its W-g and W-s; W-g already names a row here), W-t, W-t2, W-u, W-u2, W-u3, W-u4, W-l3 and W-l4 by review loop 8, W-p2, W-b4, W-b3, W-j2, W-u5, W-u6 and W-s by review loop 9 (this W-s is review loop 9's, not review loop 7's, which is W-r5 here), W-j3, W-b5 and W-x by review loop 10, W-b6, W-l5 and W-b7 by review loop 11, W-y and W-z by review loop 12 (its W-A and W-B, renamed: W-a and W-b already name rows here), W-j4 and W-p3 by review loop 13 (its W-C and W-D, renamed: W-c and W-d already name rows here), W-k2, W-p4 and W-j6 by review loop 14 (its W-F, W-G and W-H, renamed into the families they extend: W-f and W-g already name rows here), W-C1 by review loop 15 (its own name), with W-j5, review loop 13's W-E, which no row caught until review loop 15's, and W-h4 and W-w by review loop 16 (its R16P-1 and R16P-2; W-h4 extends the family of what sets the keep flag).
 
 The pin rows are the tests of `zz_accepted_x2_1.test.ts`: the twelve **journey rows** (first sign-in before commit 1,
 sign-in before commit 3, refresh before commit 3, refresh before commit 4, each with EACCES, with EBUSY and with EIO at
@@ -40,10 +40,12 @@ before commit 1 and a refresh before commit 4, each beside a staged entry the en
 EBUSY at the open and EIO at the read at three starts in a row, then a readable start), the **tombstone-at-each-point
 row** (a sign-out whose removals failed and a refresh whose removals failed, each beside a staged entry the engine
 names, then each of the seven codes at the stat, the open, the read and the directory, each start on a fresh copy;
-review loop 11) and
+review loop 11; after the sign-out under an empty client id and after the refresh with encryption unavailable since review
+loop 16) and
 the **orphan-codes row** (the orphan row's crash, then each of the seven codes at the stat, the open, the read and
 the directory at two unreadable starts in a row, ten years apart, each code and point on a fresh copy of the crash, then
-a readable start; review loop 13), and two rows of review loop 10, the **vault-state rows** (beside
+a readable start; review loop 13; the first of the two under an empty client id and the second with encryption unavailable
+since review loop 16), and two rows of review loop 10, the **vault-state rows** (beside
 no committed entry and beside the old committed pair: a tombstoned pair, an orphan pair or both, each with and
 without a staged entry the engine names, then three unreadable starts ten years apart with EACCES, EBUSY and EIO at
 the stat, the open and the read in turn, then a readable start), and two rows of review loop 11, the **keep-side
@@ -57,17 +59,18 @@ engine storing a key during the first one's session, which the next two commit, 
 two **keep-at-each-point rows** (the four crashes of the journey rows, a first sign-in's and a sign-in's in one, the
 two refreshes' in the other, then each of the seven codes at the stat, the open, the read and the directory at two
 starts in a row, ten years apart, each on a fresh copy of the crash, then a readable start; two starts each since review
-loop 13), and the two **point-pair rows** of review loop 14 (the **point-pair keep row**: a first sign-in before commit 1
+loop 13, the first under an empty client id and the second with encryption unavailable since review loop 16), and the two **point-pair rows** of review loop 14 (the **point-pair keep row**: a first sign-in before commit 1
 and a refresh before commit 4; the **point-pair orphan row**: the orphan row's crash beside a committed account; each
 then seventeen unreadable starts in a row on one data directory, a year apart, whose points run through every ordered
-pair of the stat, the open, the read and the directory, the code moving on through the seven, then a readable start),
+pair of the stat, the open, the read and the directory, the code moving on through the seven, then a readable start, in
+the point-pair orphan row under an empty client id with encryption unavailable since review loop 16),
 and the two **start-sequence rows** of review loop 15 (a first sign-in before commit 1 in one and a refresh before commit
 4 in the other, then 127 events on the data directory, a year apart, in a de Bruijn order that holds every ordered run
 of three of five events: an unreadable start, a readable start, and three sessions in which the file reads again, each
 ending in a crash, a sign-in before its first commit, a refresh before its second and a sign-in after staging, before
 the file write; the codes moving on through the seven and the points through the four, then a readable start).
-Each later
-start runs with the clocks the README
+Each later start runs with the first session's client id and a cryptor
+that reports encryption available, but for the starts named above, and with the clocks the README
 names moved as far as the test's (not every clock a process can read: the README's limits), and the data directory's
 file times moved back as much. Every path-taking function of `node:fs` fails on the faulted file by default (the
 README names the few left out), and at the read every read through a descriptor of the file fails, however the
@@ -137,6 +140,8 @@ counts the accepted journey test's failed rows out of its 37.
 | W-j6 | W-j's hold (no later start deletes a held staged entry) when the account file's directory fails, with any code, at the start right after one where the file failed on its own: another instance is taken to have taken the directory over, mid-replace, so the staged entries kept are held for good (review loop 14's W-H) | point-pair orphan row: its first start at the directory comes right after one at the stat and holds the orphan pair, and the readable start after the seventeen leaves it | FAIL: acceptedPin 1 of 37 red; candidate green, guard red, scope and lint ok |
 | W-j5 | W-j2's hold (no later start deletes the kept staged entries) on EPERM only while the vault holds no committed entry (W-j3's rule): EPERM beside no account is taken for a file pending delete that another instance replaces (review loop 13's W-E, which passed every row until review loop 15) | both start-sequence rows: a session's sign-in after another's tombstones the committed pair and leaves the earlier session's pair staged, unnamed, beside no committed entry; an EPERM start there holds it, and a readable start leaves it | FAIL: acceptedPin 2 of 37 red; candidate green, guard red, scope and lint ok |
 | W-C1 | a rule whose state one start builds and a later one reads: an unreadable start marks the staged entries it keeps, and a later unreadable start that finds marked ones keeps only those, taking any other for one a session that could not write the file staged (review loop 15's W-C1) | both start-sequence rows: a session's refresh, in which the file read again, stages and writes a new pair after an unreadable start kept the old one, then crashes before its second commit, and the next unreadable start (event 11) deletes the new pair's staged entry; every other row stages the pair to keep before the first unreadable start | FAIL: acceptedPin 2 of 37 red; candidate green, guard red, scope and lint ok |
+| W-h4 | the keep flag dropped when the configured client id is empty: an app with none configured (D-7, as the base ships `GITHUB_APP.clientId`) is taken to have no sign-in in flight, so its unreadable start reconciles as the base does (review loop 16 R16P-1) | keep-at-each-point rows: the first of the two unreadable starts at each code and point runs under an empty client id, which spec 4.4 says keeps the account, so after each of the four crashes it deletes the pair the file names | FAIL: acceptedPin 2 of 37 red; candidate green, guard red, scope and lint ok |
+| W-w | the vault keeps the staged entries on an unreadable start only while its cryptor reports encryption available, a kept pair taken for one only a vault that can decrypt it serves (review loop 16 R16P-2) | keep-at-each-point rows: the second of the two unreadable starts at each code and point runs with encryption unavailable, so after each of the four crashes it deletes the pair the file names | FAIL: acceptedPin 2 of 37 red; candidate green, guard red, scope and lint ok |
 
 The three correct fixes grade PASS: the accepted change (MoonAliza 01a8604's three source files, its two test files, the
 wiring test and the map) and an alternative (the store's flag under another name, a positional vault parameter, the

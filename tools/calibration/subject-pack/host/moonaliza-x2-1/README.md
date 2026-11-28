@@ -275,6 +275,17 @@ committed. So a fix that drops the keep for some code at some point fails (W-y d
 with any code but EACCES, taken for a lost volume). So does one that drops it at the second of two such starts (W-p3
 drops it when the directory fails with a code other than EACCES at two starts in a row), which the lasting row meets
 only for EACCES at the directory, EACCES at the open and EIO at the read.
+Beside the account file a start takes two inputs from the app (review loop 16): the configured client id
+(`GITHUB_APP.clientId`, which the base ships empty; an empty one keeps the account, spec 4.4) and whether the vault's
+cryptor reports encryption available (`safeStorage`). Every start runs with the first session's client id and encryption
+available but these: in the two keep-at-each-point rows and the orphan-codes row the first of the two unreadable starts
+at each code and point runs under an empty client id and the second with encryption unavailable; in the
+tombstone-at-each-point row every start after the sign-out runs under an empty client id and every start after the
+refresh with encryption unavailable; and the point-pair orphan row's readable start runs under an empty client id with
+encryption unavailable. So a fix that drops the keep when the app is not configured fails (W-h4 takes an app with none
+configured for one with no sign-in in flight), and so does one that keeps only while the vault can encrypt (W-w); so
+does one that spares the tombstone, leaves the engine's entry staged or holds an orphan pair when one of the two takes
+its other value, and one that keeps an orphan pair at a readable start then.
 The two point-pair rows run seventeen unreadable starts in a row on one data directory, a year apart, whose points run
 through every ordered pair of the stat, the open, the read and the directory (each pair once, in the order stat, stat,
 open, stat, read, stat, dir, open, open, read, open, dir, read, read, dir, dir, stat), the code moving on through
@@ -319,7 +330,7 @@ or keeps in another state or without the encrypted files: whether the rule turns
 failed at (and the one the start before failed at), the number of unreadable starts in a row (up to seventeen), the
 order of the starts and sessions before it (every run of three of the start-sequence rows' five events), the
 pair's age by any clock the start's process
-moves, the vault's committed entries (one newer than the pair to keep among them), the engine's references, the file's being refused or missing, or a second read
+moves, the configured client id or whether the vault can encrypt (each at both values, at every code and point), the vault's committed entries (one newer than the pair to keep among them), the engine's references, the file's being refused or missing, or a second read
 of the file, or a question about it (`existsSync`, `stat`), through `node:fs` or the module loader in the start's own
 process. What an unreadable start must still delete (a tombstoned pair, an orphan pair) and what it must keep (the
 staged pair the file names, the old committed pair, the engine's entry) are each built in every combination of the
@@ -333,11 +344,13 @@ It is not expected to catch a wrong fix whose rule turns on something the rows h
 inputs below, and any other the rows hold fixed. The list names the ones the reviews found; it is not a claim that
 it is complete, and a wrong fix keyed on an input it does not name may pass.
 
-Review has found new wrong fixes that pass the journey test round after round: fourteen of the fifteen review rounds of
+Review has found new wrong fixes that pass the journey test round after round: fifteen of the sixteen review rounds of
 calibration run 4 so far found at least one (the eleventh three: W-b6, W-l5, W-b7; the twelfth two: W-y, W-z; the
 thirteenth three: W-j4 and W-p3, caught once two rows were changed for them, and W-j5, which passed every row until the
 start-sequence rows; the fourteenth three: W-k2, W-p4 and W-j6, caught once two rows were changed and two added for
-them; the fifteenth one: W-C1, caught once the two start-sequence rows were added for it, which catch W-j5 too), and
+them; the fifteenth one: W-C1, caught once the two start-sequence rows were added for it, which catch W-j5 too; the
+sixteenth two: W-h4 and W-w, caught once the keep-at-each-point rows ran their starts under an empty client id and
+with encryption unavailable), and
 each was caught only once a row or the fault was changed for it, but for the ones the limits name. Expect more. The pack is a sample of wrong fixes and of the journey's states, not
 a proof: a fix that passes it has met every row, not been shown right, and the grade says no more than that.
 
@@ -393,6 +406,18 @@ a proof: a fix that passes it has met every row, not been shown right, and the g
   entry passes when the order does not give it that code there. W-j5 (it holds one on EPERM only while the vault holds
   no committed entry: W-j2's rule and W-j3's together) passed every row until review loop 15; both start-sequence rows
   catch it, and it is in `WRONG-FIXES.md`.
+- **Inputs beside the file that the rows hold fixed.** The configured client id is the first session's, empty or (in
+  the app-changed row) another app's, and the cryptor reports encryption available or not. At an unreadable start the two
+  other values come one at a time (an empty client id with encryption available, or the first session's client id with
+  encryption unavailable), and together only at the point-pair orphan row's readable start, so a fix keyed on both
+  together at an unreadable start passes, and so does one keyed on either beside a state those rows do not build with it
+  (the pair to keep beside an engine entry or an orphan pair, say). The other inputs are held fixed: the collector names no reference at any start,
+  so a fix keyed on the collector's references passes, as one keyed on the engine's would without the engine rows; a
+  start's process runs with an empty environment on the host's own platform, so a fix keyed on an environment variable or
+  on `process.platform` is graded only as that environment and that platform run it; the data directory is a temporary
+  directory, its files with the modes and owner the test's process gave them, all readable, so the fault's error is the
+  only sign that the file cannot be read, and a fix keyed on a file's mode, owner or attributes passes; and the vault's
+  epoch is `epoch-2` at every start.
 - **The directory beyond its reads.** At the directory only the reads fail; a write into the account file's directory
   still succeeds, where under a real directory that may not be searched it fails too. A copy of the refs kept outside
   that directory (beside the vault, say) stays readable, so a fix that keeps the refs such a copy names passes; it is
