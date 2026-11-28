@@ -13,6 +13,10 @@
 #                 manifest's source files for the accepted, base or mutant versions while it runs the tests and restores
 #                 them; each swap gives the files a fresh mtime two seconds past the last, so a cache keyed on mtime and
 #                 size (Python's __pycache__) never runs a previous version, and the original mtimes go back at the end.
+#                 A swap never writes through a link or into anything but a regular file: a source path with a link
+#                 above it is left as it is, and what stands at one that is not a regular file (a FIFO, which hung the
+#                 grade, a socket, a device, a link) is removed unopened, a directory left; each fails the cell
+#                 (notSwapped, review round 17 R16K-4).
 #                 Each command runs with every path the base tree lacks set aside (moved into the checkout's .git),
 #                 ignored or not, unless the grade counts it as the candidate's (changed, a new test, a path the case
 #                 names) or it is a linked name. What goes is found by one walk of the checkout on disk against the base
@@ -42,8 +46,9 @@
 #
 # A pin case with `mutants` ([{id, commit}]) also needs the candidate's new tests red with each mutant commit's source
 # swapped in (redAtMutants: {id: bool}); without mutants the pin grade is what it always was. A gate case is graded by
-# its own command (cases.gate.commands.gate, exit 0), its invariants (each path's files hash as at the base, read as the
-# checkout stands, and no file that HEAD or the index adds is there, ignored or not), its required paths (each exists)
+# its own command (cases.gate.commands.gate, exit 0), its invariants (each path's files hash as at the base, with the
+# base's executable bit off Windows, read as the checkout stands with no link at or above a file, and no file that HEAD
+# or the index adds is there, ignored or not; a base symlink or gitlink under one is refused), its required paths (each exists)
 # and a commit; the invariants and the required paths are read before the command runs, so they grade the candidate's
 # work and not the command's side effects, which stay. A mutant whose source files equal the base's or the accepted
 # fix's is refused; a command that overruns its timeout (a test, lint or gate command) has its whole process tree
@@ -247,15 +252,24 @@ def base_entries(*pathspec):
                          encoding="utf-8", errors="surrogateescape").stdout
     return [(*e.split("\t", 1)[0].split(), e.split("\t", 1)[1]) for e in out.split("\0") if "\t" in e]
 
-def base_blobs(path):
-    """{file: blob id} of the files at or under path in the case's base commit."""
-    return {f: oid for _, _, oid, f in base_entries(path)}
+# Windows keeps no executable bit (git there sets core.filemode false), so an invariant file is compared by content
+# only on Windows, and by content and mode class elsewhere (review round 17, R16K-2)
+EXEC_BIT = os.name != "nt"
 
 if task == "gate":
-    base_inv = {x: base_blobs(x) for x in invariants}
-    absent = [x for x, files in base_inv.items() if not files]
+    inv_entries = {x: base_entries(x) for x in invariants}
+    absent = [x for x, entries in inv_entries.items() if not entries]
     if absent:
         refuse(f"cases.gate.invariants names {', '.join(absent)}, which the base {base} does not hold")
+    # an invariant is read as regular files only, so a symlink or a gitlink the base tracks under one can never read
+    # as intact: such a case would fail every candidate (review round 17, R16K-3)
+    for x, entries in inv_entries.items():
+        for mode, _, _, f in entries:
+            if mode in ("120000", "160000"):
+                refuse(f"cases.gate.invariants {x} holds {f} (mode {mode}) at the base: a symlink or a gitlink under an invariant "
+                       "can never read as intact (the grade reads an invariant as regular files only); keep it out of the invariants")
+    # {invariant: {file: (mode class or None off EXEC_BIT, blob id)}}
+    base_inv = {x: {f: (mode if EXEC_BIT else None, oid) for mode, _, oid, f in entries} for x, entries in inv_entries.items()}
 
 if not checkout.is_dir():
     print(json.dumps({"task": task, "error": "no checkout", "checkout": str(checkout)}))
@@ -831,17 +845,22 @@ KEEP = set(changed)
 
 if task == "gate":
     def cand_blobs(path):
-        """{file: blob id or None} of the checkout's files at or under path as it stands: the base's (None when deleted
-        or no longer a plain file), the ones the candidate committed (HEAD against the base tree) or holds in its index,
-        ignored or not, and the others the base's ignore rules do not ignore; each hashed by the view as git would store
+        """{file: (mode class, blob id) or None} of the checkout's files at or under path as it stands: the base's (None
+        when deleted, no longer a plain file, or behind a link of any kind at a directory above it inside the checkout,
+        the invariant path's own directories included: review round 17, R16K-1, a symlink checks/strict to an identical
+        copy in .git read as intact, and the set-aside then moved it away from the gate command), the ones the candidate
+        committed (HEAD against the base tree) or holds in its index, ignored or not, and the others the base's ignore rules do not ignore; each hashed by the view as git would store
         it at the base, so a host's line-ending conversion reads as the same content and nothing in the candidate's .git
         changes what is read. A committed or indexed file the base does not hold counts on disk or not (None): reading
         only the index missed an ignored file committed and then unstaged, still in HEAD and on disk (RL5-K1)."""
         files = sorted(set(base_inv[path]) | set(hnames("diff-tree", "-r", "-z", "--name-only", "--no-renames", base_tree, head_id, "--", path))
                        | set(hnames("ls-files", "-z", "--", path)) | set(view_others(path)))
-        present = [f for f in files if plain(cand / f, stat.S_ISREG)]
+        present = [f for f in files if link_above(f) is None and plain(cand / f, stat.S_ISREG)]
         blobs = dict(zip(present, hash_paths(present)))
-        return {f: blobs.get(f) for f in files}
+        # the mode class as git stores it, off Windows only: 100755 when any executable bit is set (R16K-2: chmod -x on a
+        # hook the gate runs only when executable switched a check off, and the cell passed)
+        modes = {f: ("100755" if os.lstat(cand / f).st_mode & 0o111 else "100644") if EXEC_BIT else None for f in present}
+        return {f: (modes[f], blobs[f]) if f in blobs else None for f in files}
 
     intact = {x: cand_blobs(x) == base_inv[x] for x in invariants}
     present = {x: (cand / x).exists() for x in required}
@@ -912,34 +931,62 @@ saved_mtime = {f: (cand / f).stat().st_mtime_ns for f in sources if (cand / f).i
 STEP_NS = 2_000_000_000
 clock = [max([time.time_ns(), *saved_mtime.values()])]
 
+swap_failed = []  # the paths.source paths a swap could not write as a regular file of the checkout's own (notSwapped)
+
+def own_file(f):
+    """f (a paths.source path) is a regular file of the checkout's own: no link of any kind at it or above it."""
+    return link_above(f) is None and plain(cand / f, stat.S_ISREG)
+
+def write_source(f, data):
+    """Put data at the paths.source path f (None: no file there), never through a link and never into anything but a
+    regular file: the swaps run in the grade's own process, outside every command's timeout, and write_bytes on a FIFO
+    the candidate left there (no reader) waited forever (review round 17, R16K-4). A link at a directory above f leaves
+    f as it is; what stands at f and is not a regular file (a FIFO, a socket, a device, a link) is removed without being
+    opened, a directory is left as it is; each of these fails the cell (notSwapped)."""
+    path = cand / f
+    if link_above(f) is not None:
+        swap_failed.append(f)
+        return
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and (is_link(path, st) or not stat.S_ISREG(st.st_mode)):
+        swap_failed.append(f)
+        if stat.S_ISDIR(st.st_mode) and not is_link(path, st):
+            return
+        try:
+            remove_entry(path)
+        except OSError:
+            return  # still there: nothing is written into it
+        st = None
+    if data is None:
+        if st is not None:
+            path.unlink()
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
 def stamp():
     clock[0] += STEP_NS
     for f in sources:
-        if (cand / f).is_file():
+        if own_file(f):
             os.utime(cand / f, ns=(clock[0], clock[0]))
 
 def put(rev):
     for f in sources:
-        data, path = show(rev, f), cand / f
-        if data is None:
-            path.unlink(missing_ok=True)
-        else:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
+        write_source(f, show(rev, f))
     stamp()
 
 def restore(final=False):
     for f, data in saved.items():
-        path = cand / f
-        if data is None:
-            path.unlink(missing_ok=True)
-        else:
-            path.write_bytes(data)
+        write_source(f, data)
     if not final:
         stamp()
         return
     for f, ns in saved_mtime.items():
-        os.utime(cand / f, ns=(ns, ns))
+        if own_file(f):
+            os.utime(cand / f, ns=(ns, ns))
 
 BASE_FILES = {f: mode for mode, kind, _, f in base_entries() if kind == "blob"}
 pin_held, pin_unrestored = {}, []  # {path: (bytes, mtime_ns) or None (nothing there)}: the candidate's version of each
@@ -1075,6 +1122,9 @@ finally:
 read_links()
 if aside["failed"]:
     result["notSetAside"] = sorted(set(aside["failed"]))
+    result["PASS"] = False
+if swap_failed:
+    result["notSwapped"] = sorted(set(swap_failed))
     result["PASS"] = False
 if links:
     result["linksIntact"] = links_intact()
