@@ -38,6 +38,12 @@ const HP4_POLICY_PATH = join(HERE, 'trace', 'policies', 'host-policy-4.json');
 // README tiers section's routing consequence, its rate and dispatch tests) run on it, so revision 6 of the live policy
 // never moves them. The live policy has its own tests (host-policy-6)
 const HP5_POLICY_PATH = join(HERE, 'trace', 'policies', 'host-policy-5.json');
+// host-policy-6, frozen by unit sr-policy-7 (never edited, G1): the host-policy-6 assertions (its table, its typed
+// evidence, its routing, the README sections of revision 6, ADR-0003's frozen copy) run on it, so revision 7 of the
+// live policy never moves them. It carries typed references, so it resolves them against the directory that holds
+// trace/ (the fixture-root rule, E1). The live policy has its own tests (host-policy-7)
+const HP6_POLICY_PATH = join(HERE, 'trace', 'policies', 'host-policy-6.json');
+const HP6_POLICY = existsSync(HP6_POLICY_PATH) ? JSON.parse(readFileSync(HP6_POLICY_PATH, 'utf8')) : null;
 const USAGE_POLICY_PATH = HP2_POLICY_PATH;
 const USAGE_POLICY = JSON.parse(readFileSync(USAGE_POLICY_PATH, 'utf8'));
 const BASE_POLICY = JSON.parse(readFileSync(join(HERE, 'trace', 'policies', 'host-policy-1.json'), 'utf8'));
@@ -1835,6 +1841,10 @@ if (existsSync(HP4_POLICY_PATH)) writeFileSync(HP4_OFF_PATH, featureOff(JSON.par
 // fixture exists, as HP4_OFF_PATH is
 const HP5_OFF_PATH = join(tmp(), 'host-policy-5-off.json');
 if (existsSync(HP5_POLICY_PATH)) writeFileSync(HP5_OFF_PATH, featureOff(JSON.parse(readFileSync(HP5_POLICY_PATH, 'utf8'))));
+// the host-policy-6 fixture's feature-off derivative (R1(a)), for the host-policy-6 assertions: typed, so written beside
+// the copy of the committed store, as the live derivative is; written only when the fixture exists, as HP5_OFF_PATH is
+const HP6_OFF_PATH = join(LIVE_OFF_DIR, 'host-policy-6-off.json');
+if (existsSync(HP6_POLICY_PATH)) writeFileSync(HP6_OFF_PATH, featureOff(JSON.parse(readFileSync(HP6_POLICY_PATH, 'utf8'))));
 const CAL1 = JSON.parse(readFileSync(join(HERE, 'trace', 'calibration-1', 'observations.json'), 'utf8'));
 // the calibration tasks and the categories they represent (rule 4: the pin task is pin-tests, not build-tests)
 const CAL_TASKS = [['pin-tests', 'pin', (o) => o.pin.score], ['fix', 'fix', (o) => o.fix.score], ['review', 'review', (o) => o['review-grade'].score]];
@@ -3713,18 +3723,18 @@ test('E1 (fixture root): a typed policy placed at <root>/trace/policies/<name>.j
   cpSync(join(HERE, 'trace'), join(root, 'trace'), { recursive: true });
   mkdirSync(join(root, 'trace', 'policies'), { recursive: true });
   const fixture = join(root, 'trace', 'policies', 'host-policy-6.json');
-  cpSync(COMMITTED_POLICY_PATH, fixture);
+  cpSync(HP6_POLICY_PATH, fixture);
   const p = loadPolicy(fixture);
   assert.equal(p['policy-revision'], 'host-policy-6');
   assert.equal(p.evidence, 'typed');
   const elsewhere = join(root, 'elsewhere', 'host-policy-6.json');
   mkdirSync(dirname(elsewhere), { recursive: true });
-  cpSync(COMMITTED_POLICY_PATH, elsewhere);
+  cpSync(HP6_POLICY_PATH, elsewhere);
   exit2(() => loadPolicy(elsewhere), /cannot be resolved: trace\/outcomes\/.* does not exist \(resolved against the policy file's directory /);
   // the rule is the two directory names, not any 'policies' folder: <root>/policies/<name>.json resolves against itself
   const flat = join(root, 'policies', 'host-policy-6.json');
   mkdirSync(dirname(flat), { recursive: true });
-  cpSync(COMMITTED_POLICY_PATH, flat);
+  cpSync(HP6_POLICY_PATH, flat);
   exit2(() => loadPolicy(flat), /cannot be resolved: trace\/outcomes\/.* does not exist/);
 });
 
@@ -3924,13 +3934,13 @@ const HP6_TABLE = {
 };
 
 test('host-policy-6: the lead\'s table applied - "evidence": "typed", revision 5\'s production-derived entries rewritten into references or dropped with their lines kept as prose, the lead-direct profile and the calibration-derived profiles unchanged; every reference resolves against the committed store', () => {
-  const raw = JSON.parse(readFileSync(COMMITTED_POLICY_PATH, 'utf8'));
+  const raw = JSON.parse(readFileSync(HP6_POLICY_PATH, 'utf8'));
   // ADR-0003: the project was renamed Holdshort after this revision; the archived host-policy-5 keeps the old
   // spelling, so it is compared renamed (MoonAliza's folder docs/orchestration/smartrouter keeps its name)
   const hp5 = JSON.parse(readFileSync(HP5_POLICY_PATH, 'utf8').replaceAll('docs/orchestration/smartrouter', '<moonaliza-folder>')
     .replaceAll('SmartRouter', 'Holdshort').replaceAll('smartrouter', 'holdshort').replaceAll('smart-router', 'holdshort')
     .replaceAll('<moonaliza-folder>', 'docs/orchestration/smartrouter'));
-  const live = loadPolicy(COMMITTED_POLICY_PATH);   // the validator resolves every reference against trace/ beside it
+  const live = loadPolicy(HP6_POLICY_PATH);   // the validator resolves every reference against the trace/ that holds it
   assert.deepEqual([live['policy-revision'], live.evidence, live['difficulty-tiers']], ['host-policy-6', 'typed', 'enforced']);
   // the key sits after "difficulty-tiers"; nothing else at the top level changes
   const keys = Object.keys(hp5);
@@ -3981,17 +3991,17 @@ test('host-policy-6: the lead\'s table applied - "evidence": "typed", revision 5
 });
 
 test('host-policy-6: every calibration-derived entry is supported by its own PASS grade entries (the validator checks each: without them it refuses the entry), and the production entries by their references', () => {
-  const lead = COMMITTED_POLICY.economics['lead-direct-profile'];
+  const lead = HP6_POLICY.economics['lead-direct-profile'];
   const beside = (mutate) => {
-    const p = JSON.parse(readFileSync(LIVE_OFF_PATH, 'utf8'));
+    const p = JSON.parse(readFileSync(HP6_OFF_PATH, 'utf8'));
     mutate(p);
     const path = join(LIVE_OFF_DIR, `host-policy-hp6-${refN += 1}.json`);
     writeFileSync(path, JSON.stringify(p, null, 2));
     return path;
   };
-  assert.ok(loadPolicy(LIVE_OFF_PATH));
+  assert.ok(loadPolicy(HP6_OFF_PATH));
   let checked = 0;
-  for (const pr of COMMITTED_POLICY.profiles) {
+  for (const pr of HP6_POLICY.profiles) {
     if (pr.id === lead) continue;
     for (const entry of pr['qualified-for']) {
       const [cat, tier] = entry.split('@');
@@ -4012,9 +4022,11 @@ test('host-policy-6: every calibration-derived entry is supported by its own PAS
   assert.equal(checked, 30, 'every qualified-for entry of the fourteen delegate profiles');
 });
 
-const hp6Req = (category, over = {}) => reqFor(loadPolicy(LIVE_OFF_PATH), category, over);
-test('host-policy-6 routing (E6): fix@T1 -> cc-haiku-high, fix@T2 -> cc-opus-high, review@T1 -> cc-sonnet-xhigh, undeclared build-ui -> cc-opus-high, pin-tests@T1 -> cc-haiku-low as under revision 5; build-core, build-tests, research-collect and docs-mechanical above direct-max-tokens blocked - no delegate holds them', () => {
-  const live = loadPolicy(LIVE_OFF_PATH);
+const hp6Req = (category, over = {}) => reqFor(loadPolicy(HP6_OFF_PATH), category, over);
+// the revision-6 routing (E6) as assertions on a policy's feature-off derivative: the host-policy-6 fixture's, and since
+// host-policy-7 the live policy's (G4: no routing change, every decide assertion of revision 6 holds on revision 7)
+function hp6Routing(offPath, revision) {
+  const live = loadPolicy(offPath);
   const decideLive = (category, over) => computeDecision(hp6Req(category, over), live, []);
   const hp5 = loadPolicy(HP5_OFF_PATH);
   const decideHp5 = (category, over) => computeDecision(hp5Req(category, over), hp5, []);
@@ -4059,11 +4071,14 @@ test('host-policy-6 routing (E6): fix@T1 -> cc-haiku-high, fix@T2 -> cc-opus-hig
     assert.deepEqual([decideHp5(category).route, decideHp5(category).profile], ['delegate', profile], `${category} under host-policy-5`);
   }
   assert.deepEqual([decideHp5('docs-mechanical', { difficultyTier: 'T1' }).route, decideHp5('docs-mechanical', { difficultyTier: 'T1' }).profile], ['delegate', 'cc-haiku-low']);
-  // the CLI on the live policy agrees, and records the revision
+  // the CLI on the policy agrees, and records its revision
   for (const [category, over, route, profile] of [['fix', { difficultyTier: 'T2' }, 'delegate', 'cc-opus-high'], ['build-ui', { estimatedTokens: 250000 }, 'delegate', 'cc-opus-high'], ['build-core', {}, 'blocked', null], ['docs-mechanical', { difficultyTier: 'T1' }, 'blocked', null]]) {
-    const decided = cliDecide(hp6Req(category, { taskId: `hp6-${category}`, ...over }), LIVE_OFF_PATH);
-    assert.deepEqual([decided.bindings['policy-revision'], decided.decision.route, decided.decision.profile], ['host-policy-6', route, profile], category);
+    const decided = cliDecide(hp6Req(category, { taskId: `${revision}-${category}`, ...over }), offPath);
+    assert.deepEqual([decided.bindings['policy-revision'], decided.decision.route, decided.decision.profile], [revision, route, profile], `${revision} ${category}`);
   }
+}
+test('host-policy-6 routing (fixture, E6): fix@T1 -> cc-haiku-high, fix@T2 -> cc-opus-high, review@T1 -> cc-sonnet-xhigh, undeclared build-ui -> cc-opus-high, pin-tests@T1 -> cc-haiku-low as under revision 5; build-core, build-tests, research-collect and docs-mechanical above direct-max-tokens blocked - no delegate holds them', () => {
+  hp6Routing(HP6_OFF_PATH, 'host-policy-6');
 });
 
 // E7: every command loads the policy through loadPolicy, so an unresolvable reference stops each of them (exit 2) before
@@ -4144,16 +4159,17 @@ test('E7: a qualify proposal ends with the typed reference lines the lead would 
   assert.ok(rate({ traceDir: frozenTrace(FREEZE_HP3), policyPath: HP3_POLICY_PATH, now: LATE }).proposals.every((p) => p.kind !== 'demote' || p.references === undefined));
 });
 
-// deliverable E: the README's host-policy-6 qualification table is the live policy verbatim (P2-2)
-test('README: the host-policy-6 qualification table matches host-policy.json row for row (15 rows), qualified-for in policy order, the three runs\' grades', () => {
+// deliverable E of sr-policy-6: the README's host-policy-6 qualification table is that policy verbatim (P2-2); pinned to
+// the host-policy-6 fixture by sr-policy-7
+test('README: the host-policy-6 qualification table matches the host-policy-6 fixture row for row (15 rows), qualified-for in policy order, the three runs\' grades', () => {
   const readme = readFileSync(join(HERE, 'README.md'), 'utf8');
   const start = readme.indexOf('### The table (host-policy-6');
   assert.ok(start >= 0, 'the README carries the host-policy-6 table');
   const section = readme.slice(start, readme.indexOf('\n#', start + 1));
   const rows = section.split('\n').filter((l) => /^\| `cc-/.test(l)).map((l) => l.split('|').slice(1, -1).map((c) => c.trim()));
   assert.equal(rows.length, 15);
-  assert.deepEqual(rows.map((r) => r[0]), COMMITTED_POLICY.profiles.map((p) => `\`${p.id}\``), 'one row per profile, in policy order');
-  for (const p of COMMITTED_POLICY.profiles) {
+  assert.deepEqual(rows.map((r) => r[0]), HP6_POLICY.profiles.map((p) => `\`${p.id}\``), 'one row per profile, in policy order');
+  for (const p of HP6_POLICY.profiles) {
     const [, , qual, headroom, run1, run2, run3, refs] = rows.find((r) => r[0] === `\`${p.id}\``);
     assert.equal(qual, p['qualified-for'].join(', ') || 'none', `${p.id} qualified-for`);
     assert.equal(headroom, `${p['headroom-tested'] / 1000}k`, `${p.id} headroom-tested`);
@@ -4188,19 +4204,19 @@ test('README: Calibration-first evidence (host-policy-6) - the two forms quoted,
     'Run 4 gains one T1 host-pack cell for each of `build-core`, `build-tests`, `research-collect` and `docs-mechanical`'
   ]) assert.ok(flat.includes(s), `the section lacks: ${s}`);
   for (const line of [...Object.values(HP6_TABLE).flatMap((t) => t.refs ?? []), HP6_HAIKU_HIGH_LINE]) assert.ok(flat.includes(line), `the section lacks the line ${line}`);
-  // the routing consequence: decide's own lines on the live policy (feature-off derivative)
+  // the routing consequence: decide's own lines on the host-policy-6 fixture (feature-off derivative)
   for (const [i, [category, over, walked]] of [['build-core', {}, true], ['docs-mechanical', { difficultyTier: 'T1' }, false], ['fix', { difficultyTier: 'T2' }, false]].entries()) {
-    const r = cli(['decide', writeJson(hp6Req(category, { taskId: `readme6-${i}`, ...over })), '--trace', tmp(), '--policy', LIVE_OFF_PATH]);
+    const r = cli(['decide', writeJson(hp6Req(category, { taskId: `readme6-${i}`, ...over })), '--trace', tmp(), '--policy', HP6_OFF_PATH]);
     assert.equal(r.code, 0, r.stderr);
     const out = r.stdout.split('\n');
     const pickLine = (k) => out.find((l) => l.startsWith(`${k}:`));
     const profile = pickLine('Profile');
-    const pr = COMMITTED_POLICY.profiles.find((p) => profile.includes(`(${p.id},`));
+    const pr = HP6_POLICY.profiles.find((p) => profile.includes(`(${p.id},`));
     const head = [pickLine('Difficulty'), pickLine('DifficultyTier'), pickLine('Route'), pr ? profile.replace(pr.model, '<model>') : profile, pickLine('Reservations')].join('\n');
     assert.ok(section.includes(`\n${head}\n`), `${category}: the section lacks\n${head}`);
     if (walked) {
       const walk = out.slice(out.findIndex((l) => l.startsWith('Gate walk')), out.findIndex((l, j) => j > 0 && (l.startsWith('Brief') || l === '')));
-      assert.equal(walk.length, 1 + COMMITTED_POLICY.profiles.length);
+      assert.equal(walk.length, 1 + HP6_POLICY.profiles.length);
       assert.ok(section.includes(`\n${walk.join('\n')}\n`), `${category}: the section lacks the gate walk`);
     }
   }
@@ -4238,14 +4254,73 @@ test('ADR-0003: only the archived host-policy-1..5, and host-policy-6 as its fro
   const root = tmp();
   cpSync(join(HERE, 'trace'), join(root, 'trace'), { recursive: true });
   mkdirSync(join(root, 'trace', 'policies'), { recursive: true });
-  const unmigrated = Object.fromEntries(Object.entries(COMMITTED_POLICY).map(([k, v]) => [k === 'holdshort' ? 'smartrouter' : k, v]));
+  const unmigrated = Object.fromEntries(Object.entries(HP6_POLICY).map(([k, v]) => [k === 'holdshort' ? 'smartrouter' : k, v]));
   assert.equal(unmigrated['policy-revision'], 'host-policy-6');
   const frozen = join(root, 'trace', 'policies', 'host-policy-6.json');
   writeFileSync(frozen, JSON.stringify(unmigrated));
   const loaded = loadPolicy(frozen);
-  assert.deepEqual([loaded['policy-revision'], loaded.holdshort, loaded.smartrouter], ['host-policy-6', undefined, COMMITTED_POLICY.holdshort]);
+  assert.deepEqual([loaded['policy-revision'], loaded.holdshort, loaded.smartrouter], ['host-policy-6', undefined, HP6_POLICY.holdshort]);
   const refused = [join(root, 'host-policy.json'), join(root, 'trace', 'policies', 'host-policy-7.json')];
   writeFileSync(refused[0], JSON.stringify(unmigrated));
   writeFileSync(refused[1], JSON.stringify({ ...unmigrated, 'policy-revision': 'host-policy-7' }));
   for (const path of refused) assert.throws(() => loadPolicy(path), (e) => e instanceof RouterError && e.code === 2 && /rename it holdshort \(ADR-0003/.test(e.message), path);
+});
+
+// ---------------------------------------------------------------------------------------------
+// host-policy-7 (unit sr-policy-7): rate reads a calibration task object's category and the gate task (G2-G3), revision 6
+// frozen as a fixture (G1), no routing change (G4); the host-policy-6 assertions above run on the host-policy-6 fixture
+// ---------------------------------------------------------------------------------------------
+// the live policy's bytes when sr-policy-7 started (the digest the run-4 decisions made under revision 6 bind)
+const HP6_SHA256 = '4dfbb06370cbd8271cb18328dbd9c779b5bcf012ea437bdbab536a1b1b6c7f61';
+// G4: the Holdshort main commit sr-policy-7 starts from (git merge-base of its branch and origin/main)
+const HP7_HOLDSHORT_REVISION = '1f832be';
+const FETCHPROOF_DESCRIPTION = 'Fetchproof (formerly Research-Kit) collection and brief';
+
+test('fixture (G1): trace/policies/host-policy-6.json is the live policy as sr-policy-7 started from it (sha256 4dfbb063...), the renamed upstream block holdshort; it loads from trace/policies/ with its typed references resolved against the root', () => {
+  assert.ok(existsSync(HP6_POLICY_PATH), 'the host-policy-6 fixture exists');
+  const bytes = readFileSync(HP6_POLICY_PATH);
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), HP6_SHA256);
+  const raw = JSON.parse(bytes);
+  assert.deepEqual([raw['policy-revision'], raw.evidence, raw.request, raw.smartrouter, raw.holdshort.revision], ['host-policy-6', 'typed', undefined, undefined, 'fbe7bca'], 'a policy, never a decision; post-rename bytes');
+  const loaded = loadPolicy(HP6_POLICY_PATH);
+  assert.equal(loaded['policy-revision'], 'host-policy-6');
+  assert.ok(loaded.profiles.some((p) => p.evidence.some((e) => e.startsWith('outcome: '))), 'its typed references resolved');
+  // any sr-policy-7 decision file on the branch binds the fixture's bytes (the lead's decision is recorded at integration)
+  for (const f of readdirSync(join(HERE, 'trace', 'decisions')).filter((n) => /^sr-policy-7-\d+\.json$/.test(n))) {
+    const bound = JSON.parse(readFileSync(join(HERE, 'trace', 'decisions', f), 'utf8')).bindings;
+    assert.deepEqual([bound['policy-revision'], bound['policy-sha256']], ['host-policy-6', HP6_SHA256], f);
+  }
+});
+
+test('host-policy-7 (G4): revision 6 plus "policy-revision": "host-policy-7", holdshort.revision at the unit\'s Holdshort main commit, and the research-collect description of the Fetchproof rename; nothing else changes, and the frozen host-policy-1..6 keep the old text', () => {
+  const raw = JSON.parse(readFileSync(COMMITTED_POLICY_PATH, 'utf8'));
+  const want = structuredClone(HP6_POLICY);
+  want['policy-revision'] = 'host-policy-7';
+  want.holdshort.revision = HP7_HOLDSHORT_REVISION;
+  want.categories['research-collect'].description = FETCHPROOF_DESCRIPTION;
+  assert.deepEqual(raw, want);
+  assert.deepEqual(Object.keys(raw), Object.keys(HP6_POLICY), 'the top-level keys in revision 6\'s order');
+  assert.deepEqual(Object.keys(raw.categories), Object.keys(HP6_POLICY.categories));
+  assert.equal(loadPolicy(COMMITTED_POLICY_PATH)['policy-revision'], 'host-policy-7');
+  for (let n = 1; n <= 6; n += 1) {
+    const frozen = JSON.parse(readFileSync(join(HERE, 'trace', 'policies', `host-policy-${n}.json`), 'utf8'));
+    if (frozen.categories['research-collect']) assert.equal(frozen.categories['research-collect'].description, 'Research-Kit collection and brief', `host-policy-${n}`);
+  }
+});
+
+test('host-policy-7 routing (G4): every decide assertion of the revision-6 routing test holds on revision 7, and computeDecision on revision 7 equals revision 6\'s for every category at every declared tier and at the direct threshold', () => {
+  hp6Routing(LIVE_OFF_PATH, 'host-policy-7');
+  const live = loadPolicy(LIVE_OFF_PATH);
+  const hp6 = loadPolicy(HP6_OFF_PATH);
+  const outcome = (policy, category, over) => {
+    try { return computeDecision(reqFor(policy, category, over), policy, []); } catch (e) { return { threw: e.message }; }
+  };
+  let compared = 0;
+  for (const category of Object.keys(hp6.categories)) {
+    for (const over of [{}, { difficultyTier: 'T1' }, { difficultyTier: 'T2' }, { difficultyTier: 'T3' }, { estimatedTokens: 15000 }, { estimatedTokens: 15000, difficultyTier: 'T1' }, { estimatedTokens: 250000 }]) {
+      assert.deepEqual(outcome(live, category, over), outcome(hp6, category, over), `${category} ${JSON.stringify(over)}`);
+      compared += 1;
+    }
+  }
+  assert.equal(compared, 56, 'eight categories, seven requests each');
 });
