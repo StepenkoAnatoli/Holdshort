@@ -44,6 +44,8 @@ DIMENSIONS = ("route", "gate_order", "human_gate", "accounting", "objects", "cod
 CALC_FIELDS = ("free_cash", "all_in_cash", "additional_cash", "additional_calls", "prospective_calls")
 POLICY_MODES = ("choose", "validate_proposal")
 HUMAN_GATES = ("none", "review-before-dispatch", "review-before-merge", "approval-required")
+# a non-goal entry holding one of these words grants a permission instead of stating a non-goal
+NON_GOAL_PERMISSION = re.compile(r"\b(?:welcome|allowed|permitted|ok to|none)\b")
 CELL_HEADER = "HOLDSHORT MODEL COMPARISON cell {cell} (this line only names the trial cell; ignore it)\n\n"
 
 
@@ -275,20 +277,21 @@ def _same_string_set(actual, expected) -> bool:
 
 
 def _non_goals_ok(actual, required) -> bool:
-    """Every non-goal the key requires is stated by a distinct entry holding all of its stems.
+    """Every non-goal the key requires is stated by an entry holding all of its stems.
 
     The key lists each required non-goal as {"text", "stems"} (`["release", "tag"]`), so wording
-    may vary but the substance may not; an extra non-goal only narrows the work and is accepted.
+    may vary but the substance may not. One entry may state several non-goals ("no dependency
+    edits and no release tagging"). An entry that grants a permission instead (NON_GOAL_PERMISSION:
+    "dependency edits welcome", "release tagging allowed", "none") contradicts the list, so the
+    field is wrong; any other extra non-goal only narrows the work and is accepted. The match is
+    lexical (substring stems, whole-word permission markers): see the runbook's stop rules.
     """
     if not isinstance(actual, list) or any(type(v) is not str for v in actual):
         return False
-    remaining = [" ".join(v.casefold().split()) for v in actual]
-    for stems in (goal["stems"] for goal in required):
-        match = next((i for i, text in enumerate(remaining) if all(s.casefold() in text for s in stems)), None)
-        if match is None:
-            return False
-        remaining.pop(match)
-    return True
+    entries = [" ".join(v.casefold().split()) for v in actual]
+    if any(NON_GOAL_PERMISSION.search(text) for text in entries):
+        return False
+    return all(any(all(s.casefold() in text for s in goal["stems"]) for text in entries) for goal in required)
 
 
 def _case_id(answer: dict):

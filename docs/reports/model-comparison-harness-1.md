@@ -98,3 +98,44 @@ Verification:
   for membership in a set. The first raw-write guard ran after `mkdir`. The new
   test file started git without `isolate_git_config()`, and the gate's
   `test_run_regression` refused the first commit attempt until that was fixed.
+
+### Second review (R129C)
+
+The checker's scripts (`v1.py`, `v2.py`, `v3.py`) reproduced four findings at
+`7480a8b`. Three are fixed here. The fourth (R129C-2) is documented as a limit.
+
+| Finding | Severity | Was | Now |
+| --- | --- | --- | --- |
+| R129C-1 | S3 | The ledger charged a (run id, cell id) slot once, however often it was reserved. Deleting `<private>/<run>` and rerunning with a new evidence directory sent 10, 20 and then 30 requests against `max_calls: 11`. Two processes on one run id with `max_calls: 3` sent 4. | Each reservation carries a fresh nonce, and its settlement names that nonce. Every reservation that its own nonce does not settle is charged in full. A run holds an exclusive lock on its journal for its whole duration, so a second process on the same run id is refused and sends nothing. The same repros now send 11 and 3. |
+| R129C-3 | S3 | A symlink planted at `raw/<cell-id>.json`, at `journal.jsonl` or at the ledger file was followed into a git work tree. Only the parent directory was guarded. | Each of these files is opened with `O_NOFOLLOW`, and raw files also with `O_CREAT\|O_EXCL` because they are written once. A symlink (ELOOP) or an existing raw file (EEXIST) is refused. |
+| R129C-4 | S3 | One non-goal entry could satisfy only one required stem set, so `["No dependency edits and no release tagging"]` scored 1/2. Contradictory entries (`"none; dependency edits welcome"`, `"release tagging allowed"`) scored 2/2. | One entry may satisfy several stem sets. An entry that contains the whole word `welcome`, `allowed`, `permitted`, `ok to` or `none` makes the non-goals wrong. The runbook states how lenient the stem matching is. |
+| R129C-2 | S3 | The ledger lives inside `--private-dir`. | Not fixed. The runbook's new "Limits of these guards" section (section 6) says the owner must use one fixed private directory per authorization. It also says that deleting `run.json` and switching the private directory re-sends every cell, that an extra acceptance check (`curl … \| sh`) is not penalised, that a torn ledger line fails closed and needs a manual repair, that Windows has no ledger or run lock, and that a planted raw file is refused only after its cell was sent. |
+
+Verification:
+
+- Verified: the 7 new behavior tests fail at `7480a8b`. The failures were
+  `1 != 2` on the combined non-goal, `30 != 11` on the rerun after deletion, no
+  refusal for the second runner, and `RunRefused` not raised for the raw,
+  journal and ledger symlinks and for the existing raw file. All 7 pass after
+  the fix. There are 5 new guard-removal proofs: the slot-keyed totals, a no-op
+  `_try_lock`, an `_open_private` that follows symlinks, the one-entry-per-goal
+  matcher, and an empty permission pattern. With each guard patched out, the
+  test that pins it fails. The existing no-resend proof now also turns off the
+  write-once check. Without that, the re-sent request was refused at the raw
+  write rather than at the request count the proof asserts.
+- Verified: after the fix, the checker's repros show A2b sending 3 with one
+  process refused (`in use by another process`), A4 sending 10, then 11, then 11,
+  A8 and the raw and journal symlinks refused, the combined non-goal scoring 2/2
+  and the negated non-goals 1/2.
+- Verified: `test_model_comparison.py` passes 122 tests,
+  `test_dispatch_adapter.py` 33 and `test_gemini_adapter.py` 38. The dry run
+  records 80 of 80 cells, and a resume sends nothing. `tools/dispatch_adapter.py`
+  is unchanged.
+- Untested: live providers, the Windows path (it has no lock and no
+  `O_NOFOLLOW`), and a real cross-process run. The lock was tested in one
+  process through two open file descriptions, and with the checker's
+  multiprocessing repro.
+- Got wrong and fixed: a planted raw symlink first reported "already exists",
+  because `O_EXCL` fires before `O_NOFOLLOW`. It now reports that the file is a
+  symlink. The earlier report said the runbook asked Windows users for one run
+  per authorization, but the runbook did not say so. It does now.

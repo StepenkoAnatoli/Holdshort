@@ -26,14 +26,15 @@ Rules this runner enforces:
     pinned price row); a call whose usage stays unknown keeps its reservation;
   * **authorization allowances** (a record's `max_calls`, `spend_allowance_usd`)
     span every run id: a per-authorization ledger in the private root is
-    reserved before each send and settled after it (AuthorizationLedger);
+    reserved before each send and settled after it under the reservation's own
+    nonce (AuthorizationLedger); one process per run id holds the journal's lock;
   * **one usage_attribution record per sent call** (tools/usage_attribution.py):
     run id, cell id, requested and observed model, the packet digest, settings,
     the `utc+monotonic` clock over the `transport` boundary, and the counters
     the provider exposed (null otherwise);
   * **raw responses stay private**: they go to `<private-dir>/<run-id>/raw/`,
     outside every git work tree, judged on the resolved path and again before
-    each raw write (refused otherwise; default
+    each raw write, and never written through a symlink (refused otherwise; default
     `~/.holdshort-private/model-comparison`, or `HOLDSHORT_PRIVATE_DIR`). The
     evidence directory receives only whitelisted metadata: `run.json`,
     `cells.jsonl`, `attribution.jsonl` and `report.md`.
@@ -48,6 +49,8 @@ provider-side inference latency.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -169,9 +172,42 @@ def guard_private_dir(path: Path, env=None) -> Path:
     return resolved
 
 
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)  # Windows has none; the resolved-parent guard still applies
+
+
+def _open_private(path: Path, flags: int, mode: int = 0o600) -> int:
+    """os.open that never follows a symlink at `path` itself (its directory is guarded separately).
+
+    A planted symlink (ELOOP; EMLINK on some BSDs) refuses, and so does an existing file when
+    `flags` holds O_CREAT|O_EXCL (EEXIST): a raw response is written once, never over a file
+    someone else put there.
+    """
+    try:
+        return os.open(path, flags | _NOFOLLOW, mode)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.EMLINK) or (error.errno == errno.EEXIST and os.path.islink(path)):
+            raise RunRefused(f"{path} is a symlink; private files are never written through one") from None
+        if error.errno == errno.EEXIST:
+            raise RunRefused(f"{path} already exists; a raw response is written once") from None
+        raise
+
+
+def _try_lock(fd: int) -> bool:
+    """Take an exclusive lock without waiting; False when another process holds it."""
+    try:
+        import fcntl
+    except ImportError:  # Windows: no run lock (docs/MODEL_COMPARISON_RUNBOOK.md, limits)
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
 def _write_private(path: Path, data: bytes) -> str:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with open(path, "wb") as handle:
+    with os.fdopen(_open_private(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as handle:
         handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())
@@ -185,18 +221,49 @@ class Journal:
         self.path = path
         self.guard = guard or (lambda directory: directory)
         self.events = []
-        if path.exists():
-            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                try:
-                    self.events.append(json.loads(line))
-                except ValueError:
-                    raise RunRefused(f"run journal line {number} is corrupt; it is kept as found and the run "
-                                     "cannot resume") from None
+        self.load()
+
+    def load(self) -> None:
+        try:
+            fd = _open_private(self.path, os.O_RDONLY)
+        except FileNotFoundError:
+            self.events = []
+            return
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            text = handle.read()
+        events = []
+        for number, line in enumerate(text.splitlines(), 1):
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                raise RunRefused(f"run journal line {number} is corrupt; it is kept as found and the run "
+                                 "cannot resume") from None
+        self.events = events
+
+    @contextlib.contextmanager
+    def locked(self):
+        """Hold an exclusive lock on the journal for a run's duration: one process per run id.
+
+        The journal is re-read under the lock, so a process that waited sees every event the
+        previous holder wrote.
+        """
+        self.guard(self.path.parent)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = _open_private(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND)
+        try:
+            if not _try_lock(fd):
+                raise RunRefused(f"run {self.path.parent.name} is in use by another process; it holds the "
+                                 "run journal's lock")
+            self.load()
+            yield self
+        finally:
+            os.close(fd)
 
     def append(self, event: dict) -> None:
         self.guard(self.path.parent)  # before mkdir: a swapped symlink must not get a directory either
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with open(self.path, "a", encoding="utf-8") as handle:
+        with os.fdopen(_open_private(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND), "a",
+                       encoding="utf-8") as handle:
             handle.write(json.dumps(event, sort_keys=True) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -215,7 +282,7 @@ class Journal:
 def _lock(handle) -> None:
     try:
         import fcntl
-    except ImportError:  # Windows: one run per authorization at a time (docs/MODEL_COMPARISON_RUNBOOK.md)
+    except ImportError:  # Windows: no ledger lock (docs/MODEL_COMPARISON_RUNBOOK.md, limits)
         return
     fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
 
@@ -226,9 +293,12 @@ class AuthorizationLedger:
     One append-only file per authorization, keyed by provider + manifest digest +
     approved_at, so a re-approved record (a new approved_at) starts a new ledger and
     a new run id cannot reset the old one. Before a call a `reserve` line holds its
-    worst case (one call, the reservation's dollars); after it a `settle` line holds
-    what it cost. A reservation without a settlement (a crash, a kill) counts in full.
-    The check and the reservation happen under one exclusive file lock.
+    worst case (one call, the reservation's dollars) and a fresh nonce; after it a
+    `settle` line naming that nonce holds what it cost. Every reserve line counts:
+    one its own nonce settles counts the settlement, any other (a crash, a kill, a
+    reserve without a nonce) counts in full, so a re-sent (run id, cell id) after a
+    deleted run directory is charged again. The check and the reservation happen
+    under one exclusive file lock.
     """
 
     def __init__(self, root: Path, provider: str, manifest_sha256: str, approved_at: str, guard: Callable):
@@ -254,13 +324,27 @@ class AuthorizationLedger:
 
     @staticmethod
     def totals(events: list) -> dict:
-        """Calls and dollars charged: each cell's settlement, else its reservation."""
-        charged: dict = {}
+        """Calls and dollars charged: each reservation's own settlement, else the reservation.
+
+        A settle line names its reservation's nonce. The first settle for a nonce settles the
+        first reserve holding it; a stray settle charges nothing and settles nothing else.
+        """
+        settles: dict = {}
         for event in events:
-            slot = (event["run_id"], event["cell_id"])
-            if event["event"] == "settle" or slot not in charged:
-                charged[slot] = (event["calls"], event["usd"] or 0.0)
-        return {"calls": sum(c for c, _ in charged.values()), "usd": sum(u for _, u in charged.values())}
+            if event["event"] == "settle" and event.get("nonce") and event["nonce"] not in settles:
+                settles[event["nonce"]] = event
+        calls, usd, used = 0, 0.0, set()
+        for event in events:
+            if event["event"] != "reserve":
+                continue
+            nonce = event.get("nonce")
+            source = event
+            if nonce and nonce in settles and nonce not in used:
+                source = settles[nonce]
+                used.add(nonce)
+            calls += source["calls"]
+            usd += source["usd"] or 0.0
+        return {"calls": calls, "usd": usd}
 
     def _append(self, handle, event: dict) -> None:
         handle.seek(0, os.SEEK_END)
@@ -271,26 +355,29 @@ class AuthorizationLedger:
     def _open(self):
         self.guard(self.path.parent)
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        return open(self.path, "a+", encoding="utf-8")
+        return os.fdopen(_open_private(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND), "a+", encoding="utf-8")
 
-    def reserve(self, record: dict, run_id: str, cell_id: str, usd) -> Optional[dict]:
-        """Charge the next call's worst case, or return the totals that refuse it (nothing written)."""
+    def reserve(self, record: dict, run_id: str, cell_id: str, usd) -> tuple:
+        """(nonce, None) once the next call's worst case is charged, or (None, the totals that
+        refuse it) with nothing written. `settle` names the nonce."""
         with self._open() as handle:
             _lock(handle)
             totals = self.totals(self._read(handle))
             allowance = record["spend_allowance_usd"]
             if totals["calls"] + 1 > record["max_calls"] or (
                     allowance is not None and usd is not None and totals["usd"] + usd > allowance):
-                return totals
-            self._append(handle, {"event": "reserve", "run_id": run_id, "cell_id": cell_id, "calls": 1, "usd": usd})
-        return None
+                return None, totals
+            nonce = secrets.token_hex(16)
+            self._append(handle, {"event": "reserve", "run_id": run_id, "cell_id": cell_id, "nonce": nonce,
+                                  "calls": 1, "usd": usd})
+        return nonce, None
 
-    def settle(self, run_id: str, cell_id: str, calls: int, usd) -> None:
+    def settle(self, run_id: str, cell_id: str, nonce: str, calls: int, usd) -> None:
         with self._open() as handle:
             _lock(handle)
             self._read(handle)
-            self._append(handle, {"event": "settle", "run_id": run_id, "cell_id": cell_id, "calls": calls,
-                                  "usd": usd})
+            self._append(handle, {"event": "settle", "run_id": run_id, "cell_id": cell_id, "nonce": nonce,
+                                  "calls": calls, "usd": usd})
 
 
 # --------------------------------------------------------------------------- pricing / limits
@@ -601,6 +688,10 @@ class Runner:
             raise RunRefused(f"{self.evidence_dir} holds evidence for run {found!r}, not {self.run_id!r}")
 
     def run(self) -> dict:
+        with self.journal.locked():  # a second process on this run id refuses until this one ends
+            return self._run_locked()
+
+    def _run_locked(self) -> dict:
         header = self.journal.first("run-start")
         self.guard_evidence(header)
         if header is None:
@@ -671,12 +762,12 @@ class Runner:
             if stop is not None:
                 self._end(base, "not-run", f"limit-{stop}", f"run limit {stop} stopped the plan before this cell")
                 continue
-            ledger = None
+            ledger = nonce = None
             if self.live:
                 # the allowance spans every run id charged to this authorization, not this run alone
                 record = ct.load_authorization_record(profile["provider"], self.authorization_dir)
                 ledger = self.ledger(profile["provider"], record)
-                spent = ledger.reserve(record, self.run_id, cell_id, reservation["usd"])
+                nonce, spent = ledger.reserve(record, self.run_id, cell_id, reservation["usd"])
                 if spent is not None:
                     self._end(base, "refused", "authorization-allowance",
                               f"the {profile['provider']} authorization's call or spend allowance is exhausted "
@@ -685,7 +776,7 @@ class Runner:
             end = self._call(cell, base, profile, transport, prompt, reservation, row)
             settled = _settled(end)
             if ledger is not None:
-                ledger.settle(self.run_id, cell_id, settled["calls"], settled["usd"])
+                ledger.settle(self.run_id, cell_id, nonce, settled["calls"], settled["usd"])
             for name in totals:
                 totals[name] += settled[name]
 

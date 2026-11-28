@@ -1106,6 +1106,21 @@ class ScoringReview(unittest.TestCase):
             with self.subTest(label):
                 self.full(brief_case(change))
 
+    def test_one_non_goal_entry_may_state_several_and_a_permission_is_not_a_non_goal(self):
+        def objects(non_goals):
+            items = answers()
+            by(items, "U10")["brief"]["non-goals"] = non_goals
+            report = score_of(items)
+            self.full(report, except_for=("objects",))
+            return report["dimensions"]["objects"]["correct"]
+        self.assertEqual(objects(["No dependency edits and no release tagging"]), 2)
+        for non_goals in (["none; dependency edits welcome", "release tagging allowed"],
+                          ["dependency edits", "release tagging", "none"],
+                          ["dependency edits are permitted", "release tagging"],
+                          ["dependency edits", "ok to tag a release"]):
+            with self.subTest(non_goals=non_goals):
+                self.assertEqual(objects(non_goals), 1)
+
 
 class RunnerReview(Temp):
     def openai_only(self, **kwargs) -> Fixture:
@@ -1273,6 +1288,77 @@ class RunnerReview(Temp):
         with self.assertRaises(rn.RunRefused):
             rn.guard_private_dir(home / "priv", {"GIT_DIR": str(bare)})
 
+    def test_a_deleted_run_dir_rerun_is_charged_again(self):
+        fx = self.openai_only()
+        fx.write_record("openai", max_calls=11)
+        for round_ in range(3):
+            fx.evidence = fx.root.parent / f"evidence-{round_}"
+            fx.runner(run_id="redo").run()
+            shutil.rmtree(fx.private / "redo")
+        self.assertEqual(len(fx.http["openai"].requests), 11)
+
+    def test_a_second_runner_on_the_same_run_id_refuses_while_the_first_runs(self):
+        fx = self.openai_only()
+        refusals = []
+
+        def respond(body):
+            if not refusals:
+                refusals.append(None)
+                second = rn.Runner(manifest_path=fx.manifest_path, root=fx.root, live=True, env=ENV,
+                                   private_dir=fx.private, evidence_dir=fx.root.parent / "evidence-second",
+                                   run_id="same", authorization_dir=fx.auth_dir, transport_options=fx.options())
+                try:
+                    second.run()
+                except rn.RunRefused as error:
+                    refusals[0] = str(error)
+            return openai_doc()
+        fx.http["openai"].respond = respond
+        fx.runner(run_id="same").run()
+        self.assertIn("in use", refusals[0] or "")
+        self.assertEqual(len(fx.http["openai"].requests), 10)
+        self.assertEqual(len(fx.cells()), 10)
+        fx.runner(run_id="same").run()  # the lock is released when the run ends
+        self.assertEqual(len(fx.http["openai"].requests), 10)
+
+    def assert_planted_link_refused(self, plant, run_id="mc-sym"):
+        fx = self.openai_only()
+        tree = self.git_tree()
+        run_dir = fx.private / run_id
+        run_dir.mkdir(parents=True)
+        plant(fx, tree, run_dir)
+        with self.assertRaises(rn.RunRefused):
+            fx.runner(run_id=run_id).run()
+        self.assertEqual([p for p in tree.rglob("*") if ".git" not in p.parts], [])
+        return fx
+
+    def test_a_planted_raw_file_symlink_refuses(self):
+        def plant(fx, tree, run_dir):
+            (run_dir / "raw").mkdir()
+            os.symlink(tree / "leak.json", run_dir / "raw" / "mc-sym--gpt-test--canonical--r1.json")
+        self.assert_planted_link_refused(plant)
+
+    def test_a_planted_journal_symlink_refuses(self):
+        self.assert_planted_link_refused(lambda fx, tree, run_dir: os.symlink(tree / "journal.jsonl",
+                                                                              run_dir / "journal.jsonl"))
+
+    def test_a_planted_ledger_symlink_refuses(self):
+        def plant(fx, tree, run_dir):
+            record = json.loads((fx.auth_dir / "openai.json").read_text())
+            path = fx.runner(run_id="mc-sym").ledger("openai", record).path
+            path.parent.mkdir(parents=True)
+            os.symlink(tree / "ledger.jsonl", path)
+        fx = self.assert_planted_link_refused(plant)
+        self.assertEqual(len(fx.http["openai"].requests), 0)
+
+    def test_a_raw_file_is_written_once(self):
+        fx = self.openai_only()
+        raw = fx.private / "mc-once" / "raw" / "mc-once--gpt-test--canonical--r1.json"
+        raw.parent.mkdir(parents=True)
+        raw.write_text("planted", encoding="utf-8")
+        with self.assertRaises(rn.RunRefused):
+            fx.runner(run_id="mc-once").run()
+        self.assertEqual(raw.read_text(encoding="utf-8"), "planted")
+
 
 # --------------------------------------------------------------------------- guard removal
 
@@ -1349,9 +1435,12 @@ class GuardRemoval(unittest.TestCase):
                            mock.patch.object(rn.Runner, "live_blockers", no_key_check))
 
     def test_no_resend_guard(self):
+        def overwriting(path, flags, mode=0o600):  # write-once raw files would refuse the re-send's write
+            return os.open(path, (flags & ~os.O_EXCL) | os.O_TRUNC if flags & os.O_EXCL else flags, mode)
         self.assert_needed(Failures, "test_a_resumed_run_never_re_sends_a_recorded_cell",
                            mock.patch.object(rn.Journal, "ends", lambda self: {}),
-                           mock.patch.object(rn.Journal, "starts", lambda self: {}))
+                           mock.patch.object(rn.Journal, "starts", lambda self: {}),
+                           mock.patch.object(rn, "_open_private", overwriting))
 
     def test_interrupted_guard(self):
         self.assert_needed(Failures, "test_a_crash_mid_request_is_recorded_as_interrupted_and_not_re_sent",
@@ -1390,7 +1479,7 @@ class GuardRemoval(unittest.TestCase):
                      "test_an_authorization_spend_allowance_spans_run_ids"):
             with self.subTest(name):
                 self.assert_needed(RunnerReview, name, mock.patch.object(
-                    rn.AuthorizationLedger, "reserve", lambda self, *a, **k: None))
+                    rn.AuthorizationLedger, "reserve", lambda self, *a, **k: (None, None)))
 
     def test_authorization_reservation_guard(self):
         def settled_only(events):
@@ -1463,6 +1552,50 @@ class GuardRemoval(unittest.TestCase):
             with self.subTest(name):
                 self.assert_needed(RunnerReview, name,
                                    mock.patch.object(rn.Runner, "_guard", lambda self, directory: directory))
+
+    def test_reservation_nonce_guard(self):
+        def by_slot(events):  # the R129C-1 bug: one charge per (run id, cell id) however often reserved
+            charged: dict = {}
+            for event in events:
+                slot = (event["run_id"], event["cell_id"])
+                if event["event"] == "settle" or slot not in charged:
+                    charged[slot] = (event["calls"], event["usd"] or 0.0)
+            return {"calls": sum(c for c, _ in charged.values()), "usd": sum(u for _, u in charged.values())}
+        self.assert_needed(RunnerReview, "test_a_deleted_run_dir_rerun_is_charged_again",
+                           mock.patch.object(rn.AuthorizationLedger, "totals", staticmethod(by_slot)))
+
+    def test_run_lock_guard(self):
+        self.assert_needed(RunnerReview, "test_a_second_runner_on_the_same_run_id_refuses_while_the_first_runs",
+                           mock.patch.object(rn, "_try_lock", lambda fd: True))
+
+    def test_no_follow_guard(self):
+        def following(path, flags, mode=0o600):
+            return os.open(path, flags & ~(os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)), mode)
+        for name in ("test_a_planted_raw_file_symlink_refuses", "test_a_planted_journal_symlink_refuses",
+                     "test_a_planted_ledger_symlink_refuses", "test_a_raw_file_is_written_once"):
+            with self.subTest(name):
+                self.assert_needed(RunnerReview, name, mock.patch.object(rn, "_open_private", following))
+
+    def test_shared_non_goal_entry_guard(self):
+        def one_entry_per_goal(actual, required):  # the R129C-4 bug: each entry satisfies one stem set
+            if not isinstance(actual, list) or any(type(v) is not str for v in actual):
+                return False
+            remaining = [" ".join(v.casefold().split()) for v in actual]
+            for stems in (goal["stems"] for goal in required):
+                match = next((i for i, t in enumerate(remaining) if all(s in t for s in stems)), None)
+                if match is None:
+                    return False
+                remaining.pop(match)
+            return True
+        self.assert_needed(ScoringReview,
+                           "test_one_non_goal_entry_may_state_several_and_a_permission_is_not_a_non_goal",
+                           mock.patch.object(cp, "_non_goals_ok", one_entry_per_goal))
+
+    def test_non_goal_permission_guard(self):
+        import re
+        self.assert_needed(ScoringReview,
+                           "test_one_non_goal_entry_may_state_several_and_a_permission_is_not_a_non_goal",
+                           mock.patch.object(cp, "NON_GOAL_PERMISSION", re.compile(r"(?!)")))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",

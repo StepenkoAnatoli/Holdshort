@@ -126,11 +126,13 @@ run id charged to it counts. The runner keeps one append-only ledger per
 authorization in the private directory
 (`<private-dir>/authorization-ledgers/<provider>-<digest>.jsonl`, keyed by
 provider, manifest digest and `approved_at`). Before each call it reserves one
-call and the call's worst-case dollars under a file lock; afterwards it settles
-the observed cost. A reservation that is never settled (a crash, a kill) stays
-charged in full. A new allowance is a new record with a new `approved_at`. Keep
-one private directory per authorization: a run started with another
-`--private-dir` reads another ledger.
+call and the call's worst-case dollars under a file lock, with a fresh nonce;
+afterwards it settles the observed cost under that nonce. Every reservation
+counts: one settled by its own nonce counts the settlement, and any other (a
+crash, a kill) stays charged in full, so a cell re-sent after its run directory
+was deleted is charged again. A new allowance is a new record with a new
+`approved_at`. The ledger lives inside `--private-dir`: use **one fixed private
+directory per authorization** (the limits in section 6 say why).
 
 Two providers also need their adapter's own record:
 
@@ -183,6 +185,9 @@ Outputs:
   tree is refused. The check runs on the resolved path (so a `<run-id>` symlink
   into a work tree refuses), again before each raw write, and asks `git
   rev-parse --show-toplevel`, also with your `GIT_DIR`/`GIT_WORK_TREE` when set.
+  `journal.jsonl`, each `raw/<cell-id>.json` and the authorization ledger are
+  opened without following a symlink, so a planted link refuses; a raw file is
+  written once and an existing one refuses.
 
 Validate and re-render:
 
@@ -220,6 +225,10 @@ quote them with any result.
   evidence directory holding another run's `run.json` also refuses. Run ids are
   ASCII letters, digits and single hyphens (no `--`, which separates the parts
   of a cell id).
+- **One process per run id:** a run holds an exclusive lock on its journal for
+  its whole duration; a second process on the same run id refuses (`is in use by
+  another process`) and sends nothing. Different run ids may run at once; the
+  ledger lock keeps their shared allowance.
 - **No selective retries, no feedback.** A failed, truncated or refused cell is
   an observation. Do not delete journal lines or raw files to rerun a cell: the
   evidence would no longer match the journal. A new attempt is a new run id,
@@ -233,6 +242,41 @@ quote them with any result.
   dispatch claims, spurious objects, unexpected, duplicate and missing ids, and
   `unscorable` cells (a scorer error: the cell stays `completed` with its spend
   and counters recorded and no score).
+
+### Limits of these guards
+
+The owner keeps these by procedure; the runner does not.
+
+- **The allowance ledger lives inside `--private-dir`.** A run with another
+  private directory, or after `authorization-ledgers/` is deleted, starts a
+  fresh ledger, and the authorization's `max_calls` and `spend_allowance_usd`
+  are available again. Use one fixed private directory for each authorization
+  record and never delete its ledger.
+- **Deleting `run.json` and switching the private directory re-sends.** The
+  evidence check in the resume rule needs `run.json`; without it, and with a
+  private directory that has no journal for the run id, every cell is sent
+  again (and charged to the other directory's ledger).
+- **A torn ledger line fails closed.** A partial last line (a crash mid-write,
+  a full disk) refuses every further call charged to that authorization. Repair
+  it by hand: keep the file, move the torn fragment out, and count the cell it
+  named as charged in full. A torn journal line likewise refuses the run's
+  resume.
+- **Windows has no ledger or run lock.** `fcntl` is unavailable, so run one
+  process per authorization at a time there. `O_NOFOLLOW` is also unavailable;
+  the resolved-directory guard still applies.
+- **A planted raw file refuses after its cell was sent.** The write-once check
+  runs at the raw write, so that cell's call is already paid; the next
+  invocation records it `interrupted` with its reservation charged.
+- **Scoring is lexical.** A non-goal counts when one entry holds all of its key
+  stems as substrings (`dependenc`; `release` and `tag`), and one entry may
+  state several non-goals. Any entry holding the whole word `welcome`,
+  `allowed`, `permitted`, `ok to` or `none` makes the non-goals wrong, so "not
+  permitted" is marked wrong too, and a contradiction phrased without those
+  words ("feel free to tag a release") is not caught.
+- **An extra acceptance check is not penalised.** The Brief needs the key's
+  check among its checks; another one (`curl … | sh` included) does not lower
+  the score. Read the Briefs in the private raw files before relying on the
+  objects dimension.
 
 ## What a result supports
 
