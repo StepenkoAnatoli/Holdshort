@@ -857,9 +857,13 @@ if task == "gate":
                        | set(hnames("ls-files", "-z", "--", path)) | set(view_others(path)))
         present = [f for f in files if link_above(f) is None and plain(cand / f, stat.S_ISREG)]
         blobs = dict(zip(present, hash_paths(present)))
-        # the mode class as git stores it, off Windows only: 100755 when any executable bit is set (R16K-2: chmod -x on a
-        # hook the gate runs only when executable switched a check off, and the cell passed)
-        modes = {f: ("100755" if os.lstat(cand / f).st_mode & 0o111 else "100644") if EXEC_BIT else None for f in present}
+        # the mode class, off Windows only (R16K-2: chmod -x on a hook the gate runs only when executable switched a check
+        # off, and the cell passed): 100755 when the owner's executable bit is set, 100644 when no executable bit is, and
+        # anything else (a group or other bit without the owner's, check 17 R17C-1: 655 on a 755 hook kept one bit, read
+        # as 100755, and a non-root grader's [ -x ] skipped it) a class that equals neither
+        def mode_class(m):
+            return "100755" if m & 0o100 else "100644" if not m & 0o111 else f"{m & 0o777:o}"
+        modes = {f: mode_class(os.lstat(cand / f).st_mode) if EXEC_BIT else None for f in present}
         return {f: (modes[f], blobs[f]) if f in blobs else None for f in files}
 
     intact = {x: cand_blobs(x) == base_inv[x] for x in invariants}

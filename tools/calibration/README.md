@@ -273,7 +273,7 @@ gate item per profile like a pin or fix item, with no grader agent. `grade.sh ga
 the base, every `required_paths` path exists, and the candidate committed on top of the base commit; the grade carries
 `gateExit`, `invariantsIntact` and `requiredPresent` (each a `{path: bool}` map) and `committed`. An invariant is compared file by
 file with the base tree: every base file under the path must be there as a plain file that hashes as at the base and,
-off Windows, has the base's executable bit (mode 100755 when the file's `lstat` mode has any of `0o111`, else 100644,
+off Windows, has the base's executable bit (mode 100755 when the file's `lstat` mode has the owner's `0o100`, 100644 when it has none of `0o111`, and any other mode, a group or other bit without the owner's, equal to neither (check 17, R17C-1),
 against the base's mode: review round 17, R16K-2, a `chmod -x` on a hook the gate command runs only when it is
 executable switched a check off and the cell passed; Windows keeps no executable bit, so there only the content is
 compared), and no other file may be there that the base's `.gitignore` rules do not ignore (one that HEAD or the candidate's index

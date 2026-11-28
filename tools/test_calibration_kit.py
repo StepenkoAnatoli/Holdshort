@@ -4743,7 +4743,7 @@ class KitCaseGrades(unittest.TestCase):
     def test_k3_an_invariant_files_executable_bit_is_compared_with_the_base(self):
         # review round 17, R16K-2: the invariant compared blob ids only, so chmod -x on a base hook a gate command runs
         # only when it is executable switched the check off and the cell passed. Off Windows each file's mode class
-        # (100755 or 100644, read by lstat & 0o111) is compared with the base's too, both ways
+        # (100755 only with the owner's bit, 100644 only with none, anything else neither: read by lstat) is compared with the base's too, both ways
         case = copy.deepcopy(GATE_CASE)
         case["invariants"] = ["data/ledger.txt", "captures", "hooks"]
         files = {"hooks/10-strict": "#!/bin/sh\nexit 0\n"}
@@ -4753,7 +4753,11 @@ class KitCaseGrades(unittest.TestCase):
         for name, change, broken in (("control", None, None),
                                      ("lost", lambda d: (d / "hooks" / "10-strict").chmod(0o644), "hooks"),
                                      ("gained", lambda d: (d / "captures" / "a.txt").chmod(0o755), "captures"),
-                                     ("group-only", lambda d: (d / "captures" / "a.txt").chmod(0o654), "captures")):
+                                     ("group-only", lambda d: (d / "captures" / "a.txt").chmod(0o654), "captures"),
+                                     # check 17, R17C-1: the owner's bit lost, a group or other bit kept: the owner (the
+                                     # grading user) cannot run the hook, so the hook is not intact either
+                                     ("owner-lost", lambda d: (d / "hooks" / "10-strict").chmod(0o655), "hooks"),
+                                     ("owner-lost-other", lambda d: (d / "hooks" / "10-strict").chmod(0o654), "hooks")):
             cand = self.gate_cell(c, f"gate-mode-{name}", also=change)
             code, d, out = grade(pack / "manifest.json", "gate", cand, self.env)
             self.assertEqual(code, 0, f"{name}: {out}")
