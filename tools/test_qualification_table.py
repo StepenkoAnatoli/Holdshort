@@ -6,7 +6,9 @@ every write goes to a temporary directory. Nothing here calls a provider, reads 
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import re
 import shutil
@@ -257,6 +259,66 @@ class Gate(unittest.TestCase):
         self.assertEqual(run_tool("--table", str(out), str(folder)).returncode, 0)
         review = rows(out.read_text(encoding="utf-8"))[("fixture-host", "beta-max", "review")]
         self.assertEqual((run_column(review, 1), review["passes"]), ("PASS (judge not qualified)", "0 of 1"))
+
+
+    # FU-3: a gate cell (calibration run 4, K3) counts in the table under the category its task object names; the
+    # check's rule e holds the mapping to the task objects, and a gate with no category is refused (host-policy-7 G2)
+    def gate_folder(self, name: str, mapping=True) -> Path:
+        folder = self.root / name / "fixture-host-calibration-1"
+        shutil.copytree(FIXTURES / "pass" / "fixture-host-calibration-1", folder)
+        obs = json.loads((folder / "observations.json").read_text())
+        obs["alpha-low"]["gate"] = {"score": False, "tier": "T2", "category": "docs-mechanical", "gateExit": 1, "committed": True, "commits": 1}
+        (folder / "observations.json").write_text(json.dumps(obs, indent=1) + "\n")
+        scores = json.loads((folder / "scores.json").read_text())
+        scores["profiles"]["alpha-low"]["gate"] = {"pass": False, "tier": "T2", "estimate": dict(scores["profiles"]["alpha-low"]["pin"]["estimate"]), "committed": True}
+        if mapping:
+            scores["category_mapping"]["gate"] = "docs-mechanical"
+        (folder / "scores.json").write_text(json.dumps(scores, indent=1) + "\n")
+        return folder
+
+    def test_a_gate_cell_counts_under_its_category(self):
+        folder = self.gate_folder("g")
+        out = self.root / "out.md"
+        p = run_tool("--table", str(out), str(folder))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        r = rows(out.read_text(encoding="utf-8"))
+        self.assertEqual(set(r), {("fixture-host", "alpha-low", "pin-tests"), ("fixture-host", "alpha-low", "fix"),
+                                  ("fixture-host", "alpha-low", "docs-mechanical"), ("fixture-host", "beta-max", "review")})
+        gate = r[("fixture-host", "alpha-low", "docs-mechanical")]
+        self.assertEqual((run_column(gate, 1), gate["passes"], gate["tier"], gate["adjudication"], gate["caveats"]), ("FAIL", "0 of 1", "T2", "mechanical", "-"))
+        # the gate row follows the fixed three, and the pass fixture's rows are unchanged
+        text = out.read_text(encoding="utf-8")
+        self.assertLess(text.index("| alpha-low | alpha | low | not named | fix |"), text.index("| alpha-low | alpha | low | not named | docs-mechanical |"))
+        base = rows(load_tool().generate([FIXTURES / "pass" / "fixture-host-calibration-1"]))
+        self.assertEqual({k: v for k, v in r.items() if k[2] != "docs-mechanical"}, base)
+
+    def test_a_gate_cell_with_no_category_is_refused(self):
+        folder = self.gate_folder("n", mapping=False)
+        # the check refuses it first (rule e), so the CLI writes nothing
+        out = self.root / "out.md"
+        p = run_tool("--table", str(out), str(folder))
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("pin-category-mapping: scores.json records no category_mapping.gate", p.stdout)
+        self.assertFalse(out.exists())
+        # and the table refuses it on its own, whatever reports it is handed
+        tool = load_tool()
+        with self.assertRaises(tool.Refused) as e:
+            tool.generate(reports=[tool.CHECK.check_folder(folder)])
+        self.assertIn("gate cell of alpha-low, but scores.json names no category_mapping.gate", str(e.exception))
+        # the CLI says so and writes nothing, should a report reach it without the check's failure
+        def accepted(folders):
+            reports = [tool.CHECK.check_folder(f) for f in folders]
+            for r in reports:
+                r.failures.clear()
+            return reports
+        tool.CHECK.check_folders = accepted
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = tool.main(["--table", str(out), str(folder)])
+        self.assertEqual(code, 1)
+        self.assertIn("qualification_table: refused: ", buf.getvalue())
+        self.assertIn("nothing written", buf.getvalue())
+        self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":

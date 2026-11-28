@@ -92,6 +92,63 @@ def edit_json(folder: Path, name: str, fn) -> None:
     write(folder / name, doc)
 
 
+# host-policy-7 (calibration run 4, the lead's FU-1 and FU-2): a task object's category, a gate cell, and a run with no
+# review case. The categories the check accepts are the host policy's (hosts/claude-code/host-policy.json), the ones
+# hosts/claude-code/route.mjs rate counts under.
+def set_category(folder: Path, case: str, category, mapping=True) -> None:
+    """Write category on every case task object in observations.json and, unless mapping is False, into
+    scores.json category_mapping (mapping may also be a value of its own)."""
+    def obs(o):
+        for v in o.values():
+            if isinstance(v.get(case), dict):
+                v[case]["category"] = category
+    edit_json(folder, "observations.json", obs)
+    if mapping is not False:
+        edit_json(folder, "scores.json", lambda s: s["category_mapping"].update({case: category if mapping is True else mapping}))
+
+
+def add_gate(folder: Path, category="docs-mechanical", mapping=True, carried=True) -> None:
+    """A graded gate cell for alpha-low, as the kit writes one (K3): the gate task object in observations.json, its
+    scores.json cell, and its category_mapping entry. carried False leaves the task object without a category; mapping
+    False leaves category_mapping without a gate entry, and any other value is written in place of category."""
+    def obs(o):
+        o["alpha-low"]["gate"] = {"score": True, "tier": "T1", **({"category": category} if carried else {}), "gateExit": 0,
+                                  "invariantsIntact": {"data/ledger.txt": True}, "requiredPresent": {"out/summary.md": True},
+                                  "committed": True, "commits": 1}
+    edit_json(folder, "observations.json", obs)
+
+    def scores(s):
+        s["profiles"]["alpha-low"]["gate"] = {"pass": True, "tier": "T1", "estimate": dict(s["profiles"]["alpha-low"]["pin"]["estimate"]), "committed": True}
+        if mapping is not False:
+            s["category_mapping"]["gate"] = category if mapping is True else mapping
+    edit_json(folder, "scores.json", scores)
+
+
+def drop_review(folder: Path, judging_profile=None) -> None:
+    """The passing folder as a run with no review case: the protocol's review case and review-only profile gone, no
+    review cell in observations.json or scores.json, and judging_profile set (null by default)."""
+    def proto(p):
+        p["cases"] = [c for c in p["cases"] if c.get("id") != "review"]
+        p["review_only_profiles"] = []
+        p["judging_profile"] = judging_profile
+    edit_json(folder, "protocol.json", proto)
+
+    def obs(o):
+        o.pop("beta-max", None)
+        for v in o.values():
+            v["review"] = None
+            v["review-grade"] = None
+    edit_json(folder, "observations.json", obs)
+
+    def scores(s):
+        s["profiles"].pop("beta-max", None)
+        for v in s["profiles"].values():
+            v.pop("review", None)
+        s["totals"]["cells"].pop("review", None)
+        s["category_mapping"].pop("review", None)
+    edit_json(folder, "scores.json", scores)
+
+
 def build_fixtures(dest: Path) -> None:
     """Every fixture folder: pass/, and one per rule a-h, each the passing folder with one edit (d: the passing folder
     built under two prongs, with the kit's would-fail flag taken away)."""
@@ -260,6 +317,120 @@ class KitRuns(unittest.TestCase):
         edit_json(folder, "adjudication.json", lambda a: a["clusters"][0]["lenses"][1].update(forbidden=False))
         fails = self.assert_fails_only(folder, "scores-derivable")
         self.assertIn("review:beta-max", "\n".join(fails))
+
+    # ---- FU-1: rule e reads the task object's category (pin, fix, gate) where the host policy defines it ----
+    def assert_passes(self, folder: Path) -> None:
+        p = run_check(folder)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(lines(p.stdout, "FAIL") + lines(p.stdout, "LIMIT"), [], p.stdout)
+
+    def test_fu1_a_pin_cell_whose_task_object_carries_a_policy_category_passes(self):
+        for category in ("build-tests", "build-core", "pin-tests"):
+            with self.subTest(category):
+                folder = self.copy_pass(f"p-{category}")
+                set_category(folder, "pin", category)
+                self.assert_passes(folder)
+
+    def test_fu1_fix_and_gate_cells_whose_task_objects_carry_a_policy_category_pass(self):
+        folder = self.copy_pass("fix")
+        set_category(folder, "fix", "build-core")
+        self.assert_passes(folder)
+        for category in ("docs-mechanical", "build-tests"):
+            with self.subTest(category):
+                folder = self.copy_pass(f"gate-{category}")
+                add_gate(folder, category)
+                self.assert_passes(folder)
+
+    def test_fu1_a_category_the_host_policy_does_not_define_fails_rule_e(self):
+        for case in ("pin", "fix", "gate"):
+            with self.subTest(case):
+                folder = self.copy_pass(f"u-{case}")
+                add_gate(folder) if case == "gate" else None
+                set_category(folder, case, "astrology")
+                fails = self.assert_fails_only(folder, "pin-category-mapping")
+                self.assertIn(f"category_mapping.{case} is 'astrology', which the host policy (hosts/claude-code/host-policy.json) does not define", "\n".join(fails))
+
+    def test_fu1_a_mapping_its_task_objects_do_not_carry_fails_rule_e(self):
+        # the protocol's label is not the mapping: the e fixture's build-tests mapping over pin-tests task objects
+        fails = self.assert_fails_only(FIXTURES / "e-pin-category-mapping" / FOLDER, "pin-category-mapping")
+        self.assertIn("category_mapping.pin is 'build-tests', but the pin task object of alpha-low in observations.json carries 'pin-tests'", "\n".join(fails))
+        for case, mapped, carried in (("fix", "build-core", "fix"), ("gate", "docs-mechanical", "build-core"), ("pin", "pin-tests", "build-tests")):
+            with self.subTest(case):
+                folder = self.copy_pass(f"d-{case}")
+                if case == "gate":
+                    add_gate(folder, carried, mapping=mapped)
+                else:
+                    set_category(folder, case, carried, mapping=mapped)
+                fails = self.assert_fails_only(folder, "pin-category-mapping")
+                self.assertIn(f"category_mapping.{case} is {mapped!r}, but the {case} task object of alpha-low in observations.json carries {carried!r}", "\n".join(fails))
+
+    def test_fu1_a_policy_category_no_task_object_carries_fails_rule_e(self):
+        # a mapping away from the fixed one stands on the task objects, never on the label alone
+        folder = self.copy_pass("bare-fix")
+        edit_json(folder, "observations.json", lambda o: o["alpha-low"]["fix"].pop("category"))
+        edit_json(folder, "scores.json", lambda s: s["category_mapping"].update(fix="build-core"))
+        fails = self.assert_fails_only(folder, "pin-category-mapping")
+        self.assertIn("category_mapping.fix is 'build-core', but the fix task object of alpha-low in observations.json carries no category", "\n".join(fails))
+        folder = self.copy_pass("bare-gate")
+        add_gate(folder, carried=False)
+        fails = self.assert_fails_only(folder, "pin-category-mapping")
+        self.assertIn("category_mapping.gate is 'docs-mechanical', but the gate task object of alpha-low in observations.json carries no category", "\n".join(fails))
+
+    def test_fu1_a_gate_cell_with_no_category_mapping_fails_rule_e(self):
+        folder = self.copy_pass("nogate")
+        add_gate(folder, mapping=False)
+        fails = self.assert_fails_only(folder, "pin-category-mapping")
+        self.assertIn("scores.json records no category_mapping.gate: a gate case has no fixed mapping, so it names its category", "\n".join(fails))
+
+    def test_fu1_a_mapping_that_is_not_a_name_fails_rule_e(self):
+        for case, value in (("fix", 7), ("gate", None), ("pin", ["build-tests"])):
+            with self.subTest(case):
+                folder = self.copy_pass(f"n-{case}")
+                if case == "gate":
+                    add_gate(folder, mapping=value)
+                else:
+                    edit_json(folder, "scores.json", lambda s, c=case, v=value: s["category_mapping"].update({c: v}))
+                fails = self.assert_fails_only(folder, "pin-category-mapping")
+                self.assertIn(f"category_mapping.{case} is {value!r}, not a category name", "\n".join(fails))
+
+    def test_fu1_a_host_policy_that_cannot_be_read_fails_rule_e_instead_of_accepting_or_refusing_the_category(self):
+        check = load_check()
+        folder = self.copy_pass("policy")
+        set_category(folder, "pin", "build-tests")
+        check.POLICY = self.root / "missing" / "host-policy.json"
+        r = check.check_folder(folder)
+        self.assertEqual(r.failures, [("pin-category-mapping", f"the host policy ({check.POLICY.as_posix()}) cannot be read (FileNotFoundError), so a task object's category cannot be checked")])
+        check.POLICY = self.root / "flat.json"
+        check.POLICY.write_text('{"categories": ["build-tests"]}', encoding="utf-8")
+        r = check.check_folder(folder)
+        self.assertEqual(r.failures, [("pin-category-mapping", f"the host policy ({check.POLICY.as_posix()}) has no categories object, so a task object's category cannot be checked")])
+        # the fixed mapping needs no policy
+        r = check.check_folder(self.copy_pass("fixed"))
+        self.assertEqual(r.failures, [])
+
+    # ---- FU-2: rule f accepts judging_profile: null for a run with no review case ----
+    def test_fu2_a_null_judging_profile_passes_when_the_run_has_no_review_case(self):
+        folder = self.copy_pass("noreview")
+        drop_review(folder)
+        self.assert_passes(folder)
+
+    def test_fu2_a_null_judging_profile_fails_rule_f_when_there_is_a_review_case(self):
+        folder = self.copy_pass("nullwithreview")
+        edit_json(folder, "protocol.json", lambda p: p.update(judging_profile=None))
+        fails = self.assert_fails_only(folder, "judging-profile-named")
+        self.assertIn("judging_profile is null, but the protocol has a review case: its grader, clustering and lenses need one (Item 3.3)", "\n".join(fails))
+        # a review cell graded in scores.json is a review case too, whatever the protocol's case list says
+        folder = self.copy_pass("nullwithcell")
+        edit_json(folder, "protocol.json", lambda p: p.update(judging_profile=None, cases=[c for c in p["cases"] if c.get("id") != "review"]))
+        fails = [ln for ln in lines(run_check(folder).stdout, "FAIL") if rule_of(ln) == "judging-profile-named"]
+        self.assertIn("judging_profile is null, but scores.json grades a review cell (beta-max): its grader, clustering and lenses need one (Item 3.3)", "\n".join(fails))
+
+    def test_fu2_an_absent_judging_profile_still_fails_rule_f_without_a_review_case(self):
+        folder = self.copy_pass("absent")
+        drop_review(folder)
+        edit_json(folder, "protocol.json", lambda p: p.pop("judging_profile"))
+        fails = self.assert_fails_only(folder, "judging-profile-named")
+        self.assertIn("the protocol names no judging_profile", "\n".join(fails))
 
     def test_the_bootstrap_judge_passes_with_its_limitation(self):
         folder = self.copy_pass()

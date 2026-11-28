@@ -11,10 +11,12 @@ failure its lines are printed and nothing is written (exit 1). Without --check t
 docs/evidence/qualification-table.md), exit 0. With --check nothing is written; exit 0 when PATH holds exactly the
 generated table, else 1.
 
-One row per (host, profile, category): the profile's model, effort and config as the folder's protocol names them,
+One row per (host, profile, case and its category): the profile's model, effort and config as the folder's protocol names them,
 the grade per run in run order, the adjudication schema and prongs each run's review grade rests on, the caveats, and
 a pass count that excludes every caveated PASS. Profiles are labelled as the folders label them; a host adapter's
-profile ids are not assumed.
+profile ids are not assumed. A gate cell (calibration run 4) counts under the category scores.json category_mapping.gate
+names, which the check's rule e holds to the gate task objects; a gate has no fixed mapping, so a run with a gate cell
+and no gate category is refused (host-policy-7 G2).
 """
 from __future__ import annotations
 
@@ -35,8 +37,12 @@ def _load_check():
 
 
 CHECK = _load_check()
-CASES = ("pin", "fix", "review")
-LEGACY_CATEGORY = {"pin": "pin-tests", "fix": "fix", "review": "review"}  # the host's rule 4 for the pin case
+CASES = ("pin", "fix", "review", "gate")
+LEGACY_CATEGORY = {"pin": "pin-tests", "fix": "fix", "review": "review"}  # the host's rule 4 for the pin case; no gate
+
+
+class Refused(Exception):
+    """A run the table cannot place: a gate cell with no category."""
 
 DOES_NOT_SUPPORT = (
     "No ordering between models: each cell is one observation under one run's protocol; no row ranks a model, an effort "
@@ -86,8 +92,12 @@ class Run:
         self.folder, self.protocol, self.scores = report.folder, report.protocol, report.scores
         self.category = dict(LEGACY_CATEGORY)
         mapping = self.scores.get("category_mapping")
-        if isinstance(mapping, dict):  # the check accepted it: pin is pin-tests
+        if isinstance(mapping, dict):  # the check accepted it: the fixed mapping, or the task objects' category
             self.category.update({c: mapping[c] for c in CASES if isinstance(mapping.get(c), str)})
+        gated = [p for p, sc in (self.scores.get("profiles") or {}).items() if isinstance(sc, dict) and sc.get("gate") is not None]
+        if gated and "gate" not in self.category:
+            raise Refused(f"{CHECK.label(self.folder)}: the gate cell of {gated[0]}, but scores.json names no category_mapping.gate: "
+                          "a gate has no fixed mapping, so the table cannot place it (host-policy-7 G2)")
 
     def label(self) -> str:
         return f"run {self.n} ({self.scores.get('run_id') or self.protocol.get('run_id')})"
@@ -216,7 +226,11 @@ def main(argv=None) -> int:
             print(f"FAIL {CHECK.label(r.folder)} {rule}: {text}")
         print("qualification_table: refused: the evidence check fails; nothing written")
         return 1
-    text = generate(reports=reports)
+    try:
+        text = generate(reports=reports)
+    except Refused as e:
+        print(f"qualification_table: refused: {e}; nothing written")
+        return 1
     shown = CHECK.label(a.table)
     if a.check:
         try:
