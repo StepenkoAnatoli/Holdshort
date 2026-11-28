@@ -321,5 +321,22 @@ class Gate(unittest.TestCase):
         self.assertFalse(out.exists())
 
 
+    # sr-policy-7 fix 1 (RP7-1): a gate PASS its observation does not give is refused by the check, so no PASS row
+    def test_a_gate_pass_its_observation_does_not_give_is_refused(self):
+        for name, gate in (("fail", {"score": False}), ("null-score", {"score": None}), ("null-gate", None)):
+            with self.subTest(name):
+                folder = self.gate_folder(name)
+                obs = json.loads((folder / "observations.json").read_text())
+                obs["alpha-low"]["gate"] = None if gate is None else {**obs["alpha-low"]["gate"], **gate}
+                (folder / "observations.json").write_text(json.dumps(obs, indent=1) + "\n")
+                scores = json.loads((folder / "scores.json").read_text())
+                scores["profiles"]["alpha-low"]["gate"]["pass"] = True
+                (folder / "scores.json").write_text(json.dumps(scores, indent=1) + "\n")
+                out = self.root / f"{name}.md"
+                p = run_tool("--table", str(out), str(folder))
+                self.assertEqual(p.returncode, 1, p.stdout)
+                self.assertIn("scores-derivable: gate:alpha-low", p.stdout)
+                self.assertFalse(out.exists())
+
 if __name__ == "__main__":
     sys.exit(0 if unittest.main(verbosity=2, exit=False).result.wasSuccessful() else 1)

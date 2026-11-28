@@ -11,13 +11,14 @@ Each folder is checked under eight named rules:
   (a) protocol-frozen           the protocol is frozen with its run id recorded
   (b) prongs-declared           the protocol's classification prongs equal the prongs the adjudication's lens schema carried
   (c) scores-derivable          scores.json is what observations.json gives under the declared prongs (or the folder's
-                                own stated pass rules, for a legacy run)
+                                own stated pass rules, for a legacy run); a kit run's gate cells too
   (d) fewer-prong-pass-flagged  a review PASS that holds only because a prong is missing carries
                                 would_fail_under_three_prong: true and is excluded from every pass count the folder states
   (e) pin-category-mapping      scores.json category_mapping.pin is pin-tests (the host's rule 4, not the protocol's label);
-                                in a kit run, a pin, fix or gate mapping may instead be a category the host policy defines
-                                that every task object of the case in observations.json carries (host-policy-7), and a gate
-                                case, which has no fixed mapping, names one
+                                in a kit run, a pin, fix, review or gate mapping may instead be a category the host policy
+                                defines that every task object of the case in observations.json carries (host-policy-7), a
+                                null pin, fix or review mapping is the fixed one, and a gate case, which has no fixed
+                                mapping, names one
   (f) judging-profile-named     the judging profile is named with its qualification, or with the bootstrap limitation line;
                                 null in a kit run with no review case (it judges nothing)
   (g) relayed-chat-statement    the relayed operator text is recorded verbatim, or null with the harness statement
@@ -52,9 +53,10 @@ BINARY = {".png", ".jpg", ".jpeg", ".gif", ".zip", ".pdf", ".woff", ".woff2", ".
 FOLDER_NAME = re.compile(r"^(?P<host>.+?)-calibration(?:-(?P<n>[1-9]\d*))?$")
 CASES = ("pin", "fix", "review")
 # rule e under host-policy-7: the categories a kit run's task object may carry are the host policy's, the ones
-# hosts/claude-code/route.mjs `rate` counts under; the fixed mapping of the pin and fix cases (a gate case has none)
+# hosts/claude-code/route.mjs `rate` counts under; the fixed mapping of the pin, fix and review cases (a gate case has none)
 POLICY = ROOT / "hosts" / "claude-code" / "host-policy.json"
-FIXED_CATEGORY = {"pin": "pin-tests", "fix": "fix"}
+FIXED_CATEGORY = {"pin": "pin-tests", "fix": "fix", "review": "review"}
+TASK_OBJECT = {"review": "review-grade"}  # the observation key that carries a case's category, where it is not the case
 
 
 def _load(path: Path, name: str):
@@ -342,7 +344,9 @@ def kit_scores(r: Report, obs: dict, lenses: dict, declared) -> dict:
         if not isinstance(s, dict):
             r.fail(rule, f"profile {p} in scores.json is not an object")
             continue
-        for case in ("pin", "fix"):
+        # a gate cell (calibration run 4) is graded mechanically like pin and fix, so it is derived the same way: the table
+        # counts it (sr-policy-7 fix 1, RP7-1)
+        for case in ("pin", "fix", "gate"):
             t = o.get(case)
             if t is None and s.get(case) is None:
                 continue
@@ -419,19 +423,22 @@ def policy_categories() -> set:
 
 def case_mapping(r: Report, case: str, mapped, obs) -> None:
     """A kit run's category_mapping.<case>: the fixed mapping, or a host-policy category that every task object of the
-    case carries. A task object that carries a category other than the mapping fails either way."""
+    case carries. A task object that carries a category other than the mapping fails either way. Null, which the kit
+    writes when its manifest names no category for the case, is the fixed mapping for pin, fix and review, the one rate
+    and the table apply to a task object with no category; a gate has none (sr-policy-7 fix 1, RP7-2)."""
     rule = "pin-category-mapping"
-    if not isinstance(mapped, str):
+    if not isinstance(mapped, str) and not (mapped is None and case in FIXED_CATEGORY):
         r.fail(rule, f"category_mapping.{case} is {mapped!r}, not a category name")
         return
-    tasks = {p: o[case] for p, o in (obs if isinstance(obs, dict) else {}).items() if isinstance(o, dict) and isinstance(o.get(case), dict)}
+    key = TASK_OBJECT.get(case, case)
+    tasks = {p: o[key] for p, o in (obs if isinstance(obs, dict) else {}).items() if isinstance(o, dict) and isinstance(o.get(key), dict)}
     differ = [(p, t["category"]) for p, t in tasks.items() if "category" in t and t["category"] != mapped]
     if differ:
         p, c = differ[0]
         r.fail(rule, f"category_mapping.{case} is {mapped!r}, but the {case} task object of {p} in observations.json carries {c!r}: "
                      "the mapping is the task object's category (host-policy-7), not the protocol's label")
         return
-    if mapped == FIXED_CATEGORY.get(case):
+    if mapped is None or mapped == FIXED_CATEGORY.get(case):
         return
     if mapped not in policy_categories():
         r.fail(rule, f"category_mapping.{case} is {mapped!r}, which the host policy ({label(POLICY)}) does not define"
@@ -459,9 +466,10 @@ def pin_mapping(r: Report, legacy: bool, obs=None) -> None:
         r.fail(rule, f"category_mapping.pin is {mapping.get('pin')!r}, not pin-tests (the host's rule 4; the protocol's label is not the mapping)")
     if legacy:
         return
-    # a kit run (host-policy-7, FU-1): pin, fix and gate each by the mapping and its task objects
+    # a kit run (host-policy-7, FU-1): pin, fix, review and gate each by the mapping and its task objects (the review's
+    # on review-grade, where the kit writes its category)
     mapping = mapping if isinstance(mapping, dict) else {}
-    for case in ("pin", "fix", "gate"):
+    for case in ("pin", "fix", "review", "gate"):
         if case in mapping:
             case_mapping(r, case, mapping[case], obs)
         elif case == "gate" and has("gate"):

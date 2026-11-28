@@ -525,8 +525,8 @@ case's category into the observation: on the `pin`, `fix` and `gate` task object
 
 **What `rate` reads.** For each graded task, a string `category` that is one of the policy's categories counts the
 grade under that category. The tier splits it as before (D8): `<category>@T2` and `<category>@T3`, T1 or no tier
-bare. The review's category and tier are read from `review-grade`. The tier falls back to the candidate's `review`
-object only when `review-grade` carries none. With no `category`, the fixed mapping applies, as it always has: pin to
+bare. The review's category and tier are read from `review-grade`. Each falls back to the candidate's `review`
+object only when `review-grade` carries none, and a category read there is checked like any other. With no `category`, the fixed mapping applies, as it always has: pin to
 `pin-tests`, fix to `fix`, review to `review`. Runs 1-3 carry no category. Their `CALIBRATION` lines and the stats
 file's `calibration` section are byte for byte what revision 6's adapter printed, on the live policy and on every
 frozen revision (a test pins both).
@@ -536,6 +536,7 @@ written), never a silent fallback:
 
 - `calibration-1/observations.json: observation "haiku-high" pin.category "astrology" is not a category of the policy; refusing to rate (<path>)`
 - `calibration-1/observations.json: observation "haiku-high" review-grade.category 7 is not a string; refusing to rate (<path>)`
+- `calibration-1/observations.json: observation "haiku-high" review.category "nope" is not a category of the policy; refusing to rate (<path>)`
 
 The category is checked against the policy being rated. `host-policy-1` has no `pin-tests`, so a pin task object
 naming it is refused there, while a pin without a category still counts under `pin-tests` (the fixed mapping is not
@@ -543,9 +544,11 @@ checked, so the old output does not move).
 
 **The gate task.** A `gate` task object is read like `pin` and `fix`: `score` true, false or null (ungraded), its
 `tier`, and its `category`. A gate that was not run (`null`) counts nothing. A gate task object has no fixed mapping,
-so a gate without a category refuses the run:
+so a gate without a category refuses the run. A `pin`, `fix` or `gate` that is neither a task object nor `null`
+(`true`, a string, an array) refuses it too:
 
 - `calibration-1/observations.json: observation "haiku-high" gate.category is absent: a gate task object names its category (no positional mapping); refusing to rate (<path>)`
+- `calibration-1/observations.json: observation "haiku-high" gate true is not a task object (an object, or null when the task was not run); refusing to rate (<path>)`
 
 **The lines.** Per profile, the fixed three categories come first in their old order (`pin-tests`, `fix`, `review`),
 then the policy's other categories in policy order, each with its tiers. A run-4 observation for cc-haiku-high with a

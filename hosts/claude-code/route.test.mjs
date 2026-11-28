@@ -4416,9 +4416,11 @@ test('rate (G2, FU-4): a task object\'s category counts its grade under that cat
     'CALIBRATION cc-haiku-high docs-mechanical: 1 pass, 0 partial, 0 fail (calibration-1)'
   ]);
   assert.deepEqual(Object.keys(r.stats.calibration.profiles['cc-haiku-high']).sort(), ['build-core@T2', 'build-tests', 'docs-mechanical', 'review@T2']);
-  // a category on the review's verdict object is not the review's: review-grade carries it
+  // the review's category is review-grade's; the candidate's review object is the fallback, as for the tier (RP7-3)
   const onVerdict = run4Obs({ review: { ...CAL3['haiku-high'].review, category: 'fix' }, 'review-grade': { ...CAL3['haiku-high']['review-grade'], result: 'PASS' } });
-  assert.ok(calibrationOf(rate({ traceDir: calibrationTrace([onVerdict]), policyPath: COMMITTED_POLICY_PATH, now: NOW })).includes('CALIBRATION cc-haiku-high review: 1 pass, 0 partial, 0 fail (calibration-1)'));
+  assert.ok(calibrationOf(rate({ traceDir: calibrationTrace([onVerdict]), policyPath: COMMITTED_POLICY_PATH, now: NOW })).includes('CALIBRATION cc-haiku-high fix: 1 pass, 0 partial, 0 fail (calibration-1)'));
+  const onBoth = run4Obs({ review: { ...CAL3['haiku-high'].review, category: 'fix' } });
+  assert.ok(calibrationOf(rate({ traceDir: calibrationTrace([onBoth]), policyPath: COMMITTED_POLICY_PATH, now: NOW })).includes('CALIBRATION cc-haiku-high review@T2: 1 pass, 0 partial, 0 fail (calibration-1)'), 'review-grade\'s category first');
   // after runs 1-3: a category the fixed mapping also names merges with the positional counts; ungraded and failed
   // grades count under the task object's category as they do positionally
   const named = run4Obs({ pin: { ...CAL3['haiku-high'].pin, category: 'pin-tests' }, fix: { ...CAL3['haiku-high'].fix, score: null, category: 'build-core' }, gate: { score: false, tier: 'T2', category: 'build-core' } });
@@ -4480,6 +4482,38 @@ test('rate (G2): a gate task object is read like pin and fix - score true/false/
   assert.throws(() => rate({ traceDir: badReview, policyPath: COMMITTED_POLICY_PATH, now: NOW }), (e) => e instanceof RouterError && e.code === 4 && e.message.includes('observation "haiku-high" review tier "T9" is not T1, T2 or T3'));
 });
 
+test('rate (RP7-3): a category on the candidate\'s review object, the review\'s fallback when review-grade carries none, is validated like the others - an undefined or non-string one refuses the run (exit 4), nothing written', () => {
+  const o = CAL3['haiku-high'];
+  for (const bad of ['nope', 7, null, ['review']]) {
+    const trace = calibrationTrace([run4Obs({ review: { ...o.review, category: bad, tier: 'T2' }, 'review-grade': { ...o['review-grade'], result: 'PASS' } })]);
+    const what = typeof bad === 'string' ? 'is not a category of the policy' : 'is not a string';
+    assert.throws(() => rate({ traceDir: trace, policyPath: COMMITTED_POLICY_PATH, now: NOW }), (e) => e instanceof RouterError && e.code === 4 && e.message === `calibration-1/observations.json: observation "haiku-high" review.category ${JSON.stringify(bad)} ${what}; refusing to rate (${join(trace, 'calibration-1', 'observations.json')})`, JSON.stringify(bad));
+    assert.equal(existsSync(join(trace, 'qualification-stats.json')), false, `${JSON.stringify(bad)}: nothing written`);
+  }
+  const trace = calibrationTrace([run4Obs({ review: { ...o.review, category: 'nope', tier: 'T2' }, 'review-grade': { ...o['review-grade'], result: 'PASS' } })]);
+  const r = cli(['rate', '--trace', trace, '--now', NOW, '--policy', COMMITTED_POLICY_PATH]);
+  assert.equal(r.code, 4, r.stderr);
+  assert.match(r.stderr, /observation "haiku-high" review\.category "nope" is not a category of the policy; refusing to rate /);
+});
+
+test('rate (RP7-4): a pin, fix or gate that is neither a task object nor null refuses the run (exit 4) naming the observation and the key; nothing is written', () => {
+  for (const key of ['gate', 'pin', 'fix']) {
+    for (const bad of [true, false, 'PASS', ['x'], 1]) {
+      const trace = calibrationTrace([run4Obs({ [key]: bad })]);
+      assert.throws(() => rate({ traceDir: trace, policyPath: COMMITTED_POLICY_PATH, now: NOW }), (e) => e instanceof RouterError && e.code === 4 && e.message === `calibration-1/observations.json: observation "haiku-high" ${key} ${JSON.stringify(bad)} is not a task object (an object, or null when the task was not run); refusing to rate (${join(trace, 'calibration-1', 'observations.json')})`, `${key} ${JSON.stringify(bad)}`);
+      assert.equal(existsSync(join(trace, 'qualification-stats.json')), false, `${key} ${JSON.stringify(bad)}: nothing written`);
+    }
+  }
+  const trace = calibrationTrace([run4Obs({ gate: true })]);
+  const r = cli(['rate', '--trace', trace, '--now', NOW, '--policy', COMMITTED_POLICY_PATH]);
+  assert.equal(r.code, 4, r.stderr);
+  assert.match(r.stderr, /observation "haiku-high" gate true is not a task object/);
+  // null and absent still count nothing
+  for (const over of [{ gate: null }, { gate: undefined }]) {
+    assert.ok(!calibrationOf(rate({ traceDir: calibrationTrace([run4Obs(over)]), policyPath: COMMITTED_POLICY_PATH, now: NOW })).some((l) => l.includes('docs-mechanical')));
+  }
+});
+
 test('G3: the grade entry form is unchanged - a policy may cite calibration-5: build-core PASS (n=1), and under "evidence": "typed" that PASS entry supports a qualified-for build-core at its tier (E2); PARTIAL or FAIL supports nothing', () => {
   const with_ = (entries, qual) => {
     const p = JSON.parse(readFileSync(LIVE_OFF_PATH, 'utf8'));
@@ -4529,7 +4563,9 @@ test('README (G5): Calibration task categories (host-policy-7) - the fixed mappi
   for (const m of [
     message(run4Obs({ pin: { ...o.pin, category: 'astrology' } })),
     message(run4Obs({ 'review-grade': { ...o['review-grade'], category: 7 } })),
-    message(run4Obs({ gate: { score: true, tier: 'T1' } }))
+    message(run4Obs({ gate: { score: true, tier: 'T1' } })),
+    message(run4Obs({ review: { ...o.review, category: 'nope' }, 'review-grade': { ...o['review-grade'], result: 'PASS' } })),
+    message(run4Obs({ gate: true }))
   ]) {
     assert.ok(m, 'rate refused');
     assert.ok(section.includes(`\`${m}\``), `the section lacks the refusal ${m}`);

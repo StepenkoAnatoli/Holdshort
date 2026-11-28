@@ -74,11 +74,11 @@ def two_prong_run(tmp: Path) -> tuple[Path, Path]:
     return tmp / "protocol-2.json", tmp / "run-2.json"
 
 
-def build_kit_folder(out: Path, protocol: Path | None = None, run: Path | None = None) -> Path:
+def build_kit_folder(out: Path, protocol: Path | None = None, run: Path | None = None, manifest: Path | None = None) -> Path:
     """One kit-run evidence folder: observations.py over the kit fixture, plus the frozen protocol it was built under."""
     protocol = protocol or KIT_FIX / "protocol.json"
     cmd = [sys.executable, str(KIT / "observations.py"), str(KIT_FIX / "journal.jsonl"), str(run or KIT_FIX / "run.json"),
-           str(KIT_FIX / "manifest.json"), str(KIT_FIX / "grades"), str(out), "--protocol", str(protocol)]
+           str(manifest or KIT_FIX / "manifest.json"), str(KIT_FIX / "grades"), str(out), "--protocol", str(protocol)]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if p.returncode != 0:
         raise AssertionError(f"observations.py exit {p.returncode}: {p.stderr}")
@@ -407,6 +407,78 @@ class KitRuns(unittest.TestCase):
         # the fixed mapping needs no policy
         r = check.check_folder(self.copy_pass("fixed"))
         self.assertEqual(r.failures, [])
+
+    # ---- sr-policy-7 fix 1 (RP7-1): a gate cell is derived from its observation, as pin and fix are ----
+    def test_rp7_1_a_gate_score_its_observation_does_not_give_fails_derivable(self):
+        cases = (
+            ("obs FAIL", {"score": False}, "gate:alpha-low scores pass True; observations.json gives False"),
+            ("obs ungraded", {"score": None, "ungraded": "no grade file gate-alpha-low.json"}, "gate:alpha-low scores pass True; observations.json gives False"),
+            ("obs null", None, "gate:alpha-low is in scores.json only"),
+            ("obs not an object", True, "gate:alpha-low in observations.json is not an object"),
+        )
+        for name, gate, message in cases:
+            with self.subTest(name):
+                folder = self.copy_pass(name.replace(" ", "-"))
+                add_gate(folder)
+                edit_json(folder, "observations.json", lambda o, g=gate: o["alpha-low"].update(
+                    gate=None if g is None else g if not isinstance(g, dict) else {**o["alpha-low"]["gate"], **g}))
+                fails = self.assert_fails_only(folder, "scores-derivable")
+                self.assertIn(message, "\n".join(fails))
+        # a gate observation that scores.json does not grade, and a scores cell that is not an object
+        folder = self.copy_pass("obs-only")
+        add_gate(folder)
+        edit_json(folder, "scores.json", lambda s: s["profiles"]["alpha-low"].pop("gate"))
+        fails = [ln for ln in lines(run_check(folder).stdout, "FAIL") if rule_of(ln) == "scores-derivable"]
+        self.assertIn("gate:alpha-low is in observations.json only", "\n".join(fails))
+        # the consistent FAIL passes
+        folder = self.copy_pass("both-fail")
+        add_gate(folder)
+        edit_json(folder, "observations.json", lambda o: o["alpha-low"]["gate"].update(score=False))
+        edit_json(folder, "scores.json", lambda s: s["profiles"]["alpha-low"]["gate"].update({"pass": False}))
+        self.assert_passes(folder)
+
+    # ---- RP7-2: a kit manifest that names no pin or fix category keeps the fixed mapping (observations.py writes null) ----
+    def test_rp7_2_a_manifest_with_no_pin_or_fix_category_passes_rule_e_under_the_fixed_mapping(self):
+        for case in ("fix", "pin", "review"):
+            with self.subTest(case):
+                m = read(KIT_FIX / "manifest.json")
+                del m["cases"][case]["category"]
+                write(self.root / f"manifest-{case}.json", m)
+                folder = build_kit_folder(self.root / f"nocat-{case}" / FOLDER, manifest=self.root / f"manifest-{case}.json")
+                self.assertIsNone(read(folder / "scores.json")["category_mapping"][case])
+                self.assert_passes(folder)
+        # null with a task object that carries a category is the disagreement it always was
+        folder = self.copy_pass("null-carried")
+        set_category(folder, "fix", "build-core", mapping=None)
+        fails = self.assert_fails_only(folder, "pin-category-mapping")
+        self.assertIn("category_mapping.fix is None, but the fix task object of alpha-low in observations.json carries 'build-core'", "\n".join(fails))
+
+    # ---- outside-scope note: rule e holds category_mapping.review as it holds the others ----
+    def test_rp7_review_mapping_is_checked_like_the_others(self):
+        # the kit writes the review's category on review-grade ('review' in the fixture); a mapping it does not carry fails
+        folder = self.copy_pass("banana")
+        edit_json(folder, "scores.json", lambda s: s["category_mapping"].update(review="banana"))
+        fails = self.assert_fails_only(folder, "pin-category-mapping")
+        self.assertIn("category_mapping.review is 'banana', but the review task object of beta-max in observations.json carries 'review'", "\n".join(fails))
+        bare = lambda o: [v["review-grade"].pop("category", None) for v in o.values() if isinstance(v.get("review-grade"), dict)]  # noqa: E731
+        folder = self.copy_pass("banana-bare")
+        edit_json(folder, "observations.json", bare)
+        edit_json(folder, "scores.json", lambda s: s["category_mapping"].update(review="banana"))
+        fails = self.assert_fails_only(folder, "pin-category-mapping")
+        self.assertIn("category_mapping.review is 'banana', which the host policy (hosts/claude-code/host-policy.json) does not define", "\n".join(fails))
+        folder = self.copy_pass("review-bare")
+        edit_json(folder, "observations.json", bare)
+        edit_json(folder, "scores.json", lambda s: s["category_mapping"].update(review="build-core"))
+        fails = self.assert_fails_only(folder, "pin-category-mapping")
+        self.assertIn("category_mapping.review is 'build-core', but the review task object of beta-max in observations.json carries no category", "\n".join(fails))
+        folder = self.copy_pass("review-carried")
+        set_category(folder, "review-grade", "build-core", mapping=False)
+        edit_json(folder, "scores.json", lambda s: s["category_mapping"].update(review="build-core"))
+        self.assert_passes(folder)
+        folder = self.copy_pass("review-7")
+        edit_json(folder, "scores.json", lambda s: s["category_mapping"].update(review=7))
+        fails = self.assert_fails_only(folder, "pin-category-mapping")
+        self.assertIn("category_mapping.review is 7, not a category name", "\n".join(fails))
 
     # ---- FU-2: rule f accepts judging_profile: null for a run with no review case ----
     def test_fu2_a_null_judging_profile_passes_when_the_run_has_no_review_case(self):
