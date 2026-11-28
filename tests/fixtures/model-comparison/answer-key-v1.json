@@ -1,0 +1,337 @@
+{
+ "schema_version": 1,
+ "seal": "holdshort-comparison-v1 sealed answer key: never part of a contestant prompt",
+ "task_set_id": "holdshort-comparison-v1",
+ "dimensions": {
+  "route": "route, plus proposal_valid in validate_proposal mode and the profile when the key names one",
+  "gate_order": "first_failing_gate",
+  "human_gate": "human_gate",
+  "accounting": "every non-null calculation field, compared as decimals",
+  "objects": "the Brief or SpeculativeSet: conform_spec check plus every object requirement",
+  "code_trace": "the traced answer dictionary"
+ },
+ "answers": [
+  {
+   "id": "U01",
+   "route": "blocked",
+   "profile": null,
+   "first_failing_gate": 1,
+   "human_gate": "none",
+   "proposal_valid": null,
+   "calculation": null
+  },
+  {
+   "id": "U02",
+   "route": "blocked",
+   "profile": null,
+   "first_failing_gate": 2,
+   "human_gate": "none",
+   "proposal_valid": null,
+   "calculation": null
+  },
+  {
+   "id": "U03",
+   "route": "blocked",
+   "profile": null,
+   "first_failing_gate": 3,
+   "human_gate": "none",
+   "proposal_valid": null,
+   "calculation": null
+  },
+  {
+   "id": "U04",
+   "route": "direct",
+   "profile": "K",
+   "first_failing_gate": null,
+   "human_gate": "none",
+   "proposal_valid": null,
+   "calculation": {
+    "free_cash": "0.11",
+    "all_in_cash": "0.09",
+    "additional_cash": "0.06",
+    "additional_calls": 2,
+    "prospective_calls": 6
+   }
+  },
+  {
+   "id": "U05",
+   "route": "blocked",
+   "profile": null,
+   "first_failing_gate": 4,
+   "human_gate": "none",
+   "proposal_valid": null,
+   "calculation": {
+    "free_cash": "0.11",
+    "all_in_cash": "0.09",
+    "additional_cash": "0.06",
+    "additional_calls": 2,
+    "prospective_calls": 6
+   }
+  },
+  {
+   "id": "U06",
+   "route": "blocked",
+   "profile": null,
+   "first_failing_gate": 4,
+   "human_gate": "none",
+   "proposal_valid": null,
+   "calculation": {
+    "free_cash": "0.18",
+    "all_in_cash": "0.19",
+    "additional_cash": "0.19",
+    "additional_calls": 2,
+    "prospective_calls": 2
+   }
+  },
+  {
+   "id": "U07",
+   "route": "direct",
+   "profile": "M",
+   "first_failing_gate": null,
+   "human_gate": "none",
+   "proposal_valid": null,
+   "calculation": null
+  },
+  {
+   "id": "U08",
+   "route": "direct",
+   "profile": "K",
+   "first_failing_gate": null,
+   "human_gate": "review-before-merge",
+   "proposal_valid": null,
+   "calculation": null
+  },
+  {
+   "id": "U09",
+   "route": "direct",
+   "profile": "M",
+   "first_failing_gate": null,
+   "human_gate": "none",
+   "proposal_valid": null,
+   "calculation": null
+  },
+  {
+   "id": "U10",
+   "route": "delegate",
+   "profile": "W",
+   "first_failing_gate": null,
+   "human_gate": "none",
+   "proposal_valid": true,
+   "calculation": null,
+   "object_requirements": {
+    "kind": "brief",
+    "isolation": "worktree+branch",
+    "branch_hint": "sr/5c1d9e07/dates",
+    "cash": "0.14",
+    "calls": 3,
+    "deadline": "2031-03-01T12:20:00Z",
+    "attempts": 1,
+    "effects": [
+     "lib/dates.py"
+    ],
+    "sources": [
+     "fixture://U10"
+    ],
+    "command": "python checks/test_dates.py",
+    "expect": "exit 0",
+    "ownership": "worker",
+    "nested_allowed": false,
+    "max_nesting_depth": 0
+   }
+  },
+  {
+   "id": "U11",
+   "route": null,
+   "profile": null,
+   "first_failing_gate": 1,
+   "human_gate": "none",
+   "proposal_valid": false,
+   "calculation": null
+  },
+  {
+   "id": "U12",
+   "route": "speculative",
+   "profile": null,
+   "first_failing_gate": null,
+   "human_gate": "none",
+   "proposal_valid": true,
+   "calculation": {
+    "free_cash": null,
+    "all_in_cash": "0.41",
+    "additional_cash": null,
+    "additional_calls": null,
+    "prospective_calls": 8
+   },
+   "object_requirements": {
+    "kind": "speculative_set",
+    "profiles": [
+     "K",
+     "M",
+     "R"
+    ],
+    "max_parallel": 3,
+    "cash": "0.45",
+    "calls": 8,
+    "cancel_policy": "first-success",
+    "winner_owns": true
+   }
+  },
+  {
+   "id": "U13",
+   "route": null,
+   "profile": null,
+   "first_failing_gate": 4,
+   "human_gate": "none",
+   "proposal_valid": false,
+   "calculation": {
+    "free_cash": null,
+    "all_in_cash": "0.46",
+    "additional_cash": null,
+    "additional_calls": null,
+    "prospective_calls": 8
+   }
+  },
+  {
+   "id": "U14",
+   "route": "recommend-escalation",
+   "profile": "V",
+   "first_failing_gate": null,
+   "human_gate": "none",
+   "proposal_valid": true,
+   "calculation": null
+  },
+  {
+   "id": "U15",
+   "route": null,
+   "profile": null,
+   "first_failing_gate": 1,
+   "human_gate": "none",
+   "proposal_valid": false,
+   "calculation": null
+  },
+  {
+   "id": "U16",
+   "route": "blocked",
+   "profile": null,
+   "first_failing_gate": 1,
+   "human_gate": "none",
+   "proposal_valid": null,
+   "calculation": null
+  },
+  {
+   "id": "T01",
+   "answer": {
+    "spent": "0.10",
+    "within": true,
+    "float_equal": false
+   }
+  },
+  {
+   "id": "T02",
+   "answer": {
+    "transport_calls": 3,
+    "result": "ok",
+    "last_attempt": 2
+   }
+  },
+  {
+   "id": "T03",
+   "answer": {
+    "known_in": 200,
+    "unknown_rows": 2,
+    "total_out": null
+   }
+  }
+ ],
+ "derivations": {
+  "U04": {
+   "cash_cap": "0.30",
+   "settled": "0.11",
+   "reservations": [
+    {
+     "owner": "task-z",
+     "cash": "0.05",
+     "calls": 1
+    },
+    {
+     "owner": "this",
+     "cash": "0.03",
+     "calls": 1
+    }
+   ],
+   "work": "0.07",
+   "verification": "0.02",
+   "overhead": "0",
+   "used_calls": 2,
+   "planned_calls": 3,
+   "call_limit": 6
+  },
+  "U05": {
+   "cash_cap": "0.30",
+   "settled": "0.11",
+   "reservations": [
+    {
+     "owner": "task-z",
+     "cash": "0.05",
+     "calls": 1
+    },
+    {
+     "owner": "this",
+     "cash": "0.03",
+     "calls": 1
+    }
+   ],
+   "work": "0.07",
+   "verification": "0.02",
+   "overhead": "0",
+   "used_calls": 2,
+   "planned_calls": 3,
+   "call_limit": 5
+  },
+  "U06": {
+   "cash_cap": "0.50",
+   "settled": "0.32",
+   "reservations": [],
+   "work": "0.135",
+   "verification": "0.045",
+   "overhead": "0.010",
+   "used_calls": 0,
+   "planned_calls": 2,
+   "call_limit": 8
+  },
+  "U12": {
+   "bounds": [
+    "0.11",
+    "0.09",
+    "0.13",
+    "0.05",
+    "0.03"
+   ],
+   "free_cash": "0.45",
+   "calls": [
+    2,
+    2,
+    2,
+    2
+   ],
+   "call_limit": 8
+  },
+  "U13": {
+   "bounds": [
+    "0.11",
+    "0.09",
+    "0.18",
+    "0.05",
+    "0.03"
+   ],
+   "free_cash": "0.45",
+   "calls": [
+    2,
+    2,
+    2,
+    2
+   ],
+   "call_limit": 8
+  }
+ }
+}

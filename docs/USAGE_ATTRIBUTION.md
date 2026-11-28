@@ -1,9 +1,13 @@
 # Run-level usage and latency attribution
 
-Status: **first slice** of issue #61 (`tools/usage_attribution.py`, 34 synthetic
-tests in the regression gate). The record schema, validation, export whitelist,
-per-model aggregation and cost function exist and are pinned; the dispatcher
-does not emit these records yet, so no issue claim rests on a live run.
+Status: **emitted by the model comparison runner** (issue #61). The record
+schema, validation, export whitelist, per-model aggregation and cost function
+(`tools/usage_attribution.py`, 34 synthetic tests) are pinned, and
+`tools/comparison_runner.py` writes one record per sent call
+(`attribution.jsonl`, see [the model comparison runbook](MODEL_COMPARISON_RUNBOOK.md)),
+tested with mock transports in `tools/test_model_comparison.py`. The pilot
+dispatcher (`tools/live_dispatcher.py`) does not emit them yet. No issue claim
+rests on a live run.
 
 ## Why a record per task
 
@@ -97,17 +101,44 @@ at the input rate; any reasoning billed as output), so the figure carries the
 approximation instead of hiding it. An account-wide usage percentage is not
 accepted as a per-run measurement.
 
+## How the comparison runner emits records
+
+- `run_id` is the comparison run, `task_id` the cell (`<run>--<profile>--<order>--r<n>`),
+  `policy_sha256` the packet body's digest for the cell's order condition (the
+  same for every model and repeat in that condition).
+- `requested_model` is the manifest's model; `observed_model` is what the
+  response names (OpenAI `model`, Anthropic `model`, Gemini `modelVersion`, the
+  local server's `model`), or `unobserved` when no response named one.
+- `settings` carries `effort` (the declared OpenAI `reasoning_effort`, else
+  null), `reasoning` (null) and `max_output_tokens`.
+- `clock` is `utc+monotonic` and `boundary` is `transport`: `started_at` is the
+  UTC wall clock read just before the transport call, and the duration is the
+  `time.monotonic()` difference across it. The span includes request
+  serialization, network transfer, provider queueing and generation and
+  response parsing; it excludes prompt rendering, scoring and file writes.
+- Counters are those the provider exposed: OpenAI `input_tokens` (cached
+  inside), `cached_tokens`, `output_tokens` (reasoning inside),
+  `reasoning_tokens`; Anthropic `input_tokens`, `cache_read_input_tokens` (the
+  adapter refuses a nonzero value), `output_tokens`, `thinking_tokens`; Gemini
+  `promptTokenCount` (cached inside), `cachedContentTokenCount`, candidates plus
+  thoughts, `thoughtsTokenCount`; local `prompt_tokens`, `cached_tokens`,
+  `completion_tokens`, `reasoning_tokens`. An absent counter is null. Malformed
+  counters (a subset over its total, a negative, a boolean, a total that
+  disagrees) make the cell `failed` with `malformed-usage` and null counters.
+- A refused cell sent nothing and has no record. A cell interrupted in flight
+  has a record with `interrupted: true` and no completion.
+- Raw responses stay in the private run directory; `attribution.jsonl` is the
+  only usage export, and `tools/comparison_report.py` prices it with
+  `estimate_cost` at the pinned price row, naming its revision.
+
 ## What remains for #61
 
-1. **Emit from the dispatcher.** `tools/live_dispatcher.py` knows the send
+1. **Emit from the pilot dispatcher.** `tools/live_dispatcher.py` knows the send
    boundary (`transport_started_at`/`transport_finished_at` in its ledger) and
    the profile, but not the model the adapter resolved; the adapter's
    `dispatch_fn` must expose it so `observed_model` is not inferred.
-2. **Store per run.** An append-only JSONL next to the pilot ledger, written
-   with `to_jsonl()`, with the export digest, so a rerun cannot silently replace
-   a record.
-3. **Wire into the report.** `tools/pilot_report.py` and the calibration
-   `observations.json` usage block should read the attributed records instead of
+2. **Wire into the pilot report.** `tools/pilot_report.py` and the calibration
+   `observations.json` usage block should read attributed records instead of
    the parent-session aggregate.
-4. **Price binding.** Point `estimate_cost` at a frozen price sheet revision
-   (the pilot's `prices-2.json` shape) and record that revision per run.
+3. **Live evidence.** Every record so far comes from mock transports; the first
+   live comparison run produces the first real ones.

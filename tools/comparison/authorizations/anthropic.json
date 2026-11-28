@@ -1,0 +1,17 @@
+{
+ "schema_version": 1,
+ "provider": "anthropic",
+ "status": "unqualified",
+ "endpoint": null,
+ "manifest_sha256": null,
+ "profiles": [],
+ "spend_allowance_usd": null,
+ "max_calls": null,
+ "approved_by": null,
+ "approved_at": null,
+ "expires_at": null,
+ "notes": [
+  "Ships unqualified. A live comparison needs the owner to set status to qualified, name the endpoint, the frozen manifest_sha256 it approves, the approved profile ids, a spend allowance in USD (null only for local), a call cap, who approved it and an approved_at/expires_at window. See docs/MODEL_COMPARISON_RUNBOOK.md.",
+  "The Anthropic transport also requires tools/live_billing_qualification.json to be qualified (tools/dispatch_adapter.py)."
+ ]
+}

@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- **Model comparison harness, offline-complete** (issues #57-#61; docs/MODEL_COMPARISON_RUNBOOK.md). No live run has
+  happened; every authorization record ships `unqualified`.
+  - A frozen task set of 19 new cases (`tests/fixtures/model-comparison/tasks-v1.json`: every route, gates 1-4,
+    HumanGate set and unset, reservation arithmetic, a Brief, a SpeculativeSet, three code traces) and a separate
+    sealed answer key pinned by sha256. `tools/comparison_packet.py` renders the packet without reading the key and
+    refuses a prompt that carries key material; it scores route, gate order, HumanGate, accounting, objects
+    (`tools/conform_spec.py`) and code traces separately.
+  - A trial manifest (`tools/comparison/manifest-v1.json`, `tools/comparison_manifest.py`): profiles and requested
+    settings, five fresh-context repeats, two order conditions, a seeded schedule, run limits and pinned price
+    sheets. It refuses an edit after freeze, an undeclared setting, fewer than five repeats and any changed pinned
+    file. The shipped manifest is not live-ready: OpenAI and Gemini rows are unpriced templates, and the Gemini and
+    local profiles are unresolved (recorded refusals).
+  - A runner (`tools/comparison_runner.py`), dry run by default. `--live` also needs each provider's key in its
+    environment variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `LOCAL_LLM_BASE_URL`) and a
+    qualified record in `tools/comparison/authorizations/` bound to the manifest digest. Every cell is recorded
+    (completed, truncated, failed, refused, interrupted, not-run); a cell is sent at most once; run limits stop the
+    plan on a worst-case reservation. Raw responses go to a private directory outside any git work tree; the
+    evidence export holds whitelisted metadata only.
+  - Transports (`tools/comparison_transports.py`): OpenAI Responses API; Anthropic through
+    `tools/dispatch_adapter.py`, which gains `dispatch_fn.complete()` returning the checked response document with
+    the same payload (no `system`, no `cache_control`) and usage checks; Gemini through `tools/gemini_adapter.py`,
+    which gains `live_transport()`, refusing unless its own record is qualified; and an OpenAI-compatible local
+    endpoint with artifact, quantization, runtime, context and hardware fields (#60).
+  - #61: one `tools/usage_attribution.py` record per sent call (`utc+monotonic` clock over the `transport`
+    boundary; counters null when not exposed; malformed counters refused).
+  - A report (`tools/comparison_report.py`) with per-profile variation, Wilson intervals and stated sample-size
+    limits; it names no winner and dates every dollar figure by price revision.
+  - `tools/test_model_comparison.py` (77 synthetic tests, a guard-removal proof per guard) and
+    `comparison_manifest.py check` join the regression gate.
+
 - **Breaking: renamed SmartRouter → Holdshort** (docs/adr/0003-rename-to-holdshort.md). Every spelling of the old
   name becomes `Holdshort`, `holdshort` or `HOLDSHORT`, in paths too, with no fallback for the old names. To migrate:
   - point clones at the new repository: `git remote set-url origin https://github.com/StepenkoAnatoli/Holdshort.git`

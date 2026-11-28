@@ -1,0 +1,574 @@
+#!/usr/bin/env python3
+"""Run a frozen model comparison: dry run by default, live only with `--live`.
+
+    python tools/comparison_runner.py run                 # dry run: mock contestant, no key read
+    python tools/comparison_runner.py preflight           # what a live run would refuse, and why
+    python tools/comparison_runner.py run --live          # live: per-provider key + qualified records
+
+The schedule comes from the frozen manifest (tools/comparison_manifest.py). Each
+cell is one fresh-context request: a single user message holding the cell header
+and the order condition's packet body, with nothing from any earlier response.
+Rules this runner enforces:
+
+  * **every cell is recorded** - completed, truncated, failed, refused (no request
+    left), interrupted or not-run (a run limit stopped the plan). Nothing is
+    skipped silently;
+  * **no selective retries, no feedback** - a cell is sent at most once. A cell
+    whose start was journaled without an end (a crash, an interrupt) is recorded
+    as interrupted on the next invocation and never sent again;
+  * **live egress** needs `--live`, the provider's key in its environment
+    variable, a qualified comparison authorization bound to the manifest digest
+    (and for Anthropic and Gemini their adapters' own qualification records), a
+    resolved model and a price row (local profiles carry no price);
+  * **run limits** (calls, input/output tokens, dollars, wall time) are checked
+    against a worst-case reservation before each call (input bounded by the
+    prompt's UTF-8 byte count, output by the declared ceiling, dollars by the
+    pinned price row); a call whose usage stays unknown keeps its reservation;
+  * **one usage_attribution record per sent call** (tools/usage_attribution.py):
+    run id, cell id, requested and observed model, the packet digest, settings,
+    the `utc+monotonic` clock over the `transport` boundary, and the counters
+    the provider exposed (null otherwise);
+  * **raw responses stay private**: they go to `<private-dir>/<run-id>/raw/`,
+    outside every git work tree (refused otherwise; default
+    `~/.holdshort-private/model-comparison`, or `HOLDSHORT_PRIVATE_DIR`). The
+    evidence directory receives only whitelisted metadata: `run.json`,
+    `cells.jsonl`, `attribution.jsonl` and `report.md`.
+
+Clock: `started_at` is the UTC wall clock read immediately before the transport
+is called; the duration is the `time.monotonic()` difference across that call,
+and `completed_at = started_at + duration`. The interval covers request
+serialization, network transfer, provider queueing and generation and response
+parsing; it excludes prompt rendering, scoring and file writes. It is not a
+provider-side inference latency.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import secrets
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable, Optional
+
+try:
+    import comparison_manifest as cm
+    import comparison_packet as cp
+    import comparison_transports as ct
+    import pricing
+    import usage_attribution as ua
+except ImportError:
+    from tools import comparison_manifest as cm, comparison_packet as cp, comparison_transports as ct
+    from tools import pricing, usage_attribution as ua
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PRIVATE_ENV = "HOLDSHORT_PRIVATE_DIR"
+STATUSES = ("completed", "truncated", "failed", "refused", "interrupted", "not-run")
+CELL_EXPORT_FIELDS = frozenset({
+    "cell_id", "sequence", "repeat", "order_condition", "profile_id", "provider", "requested_model",
+    "observed_model", "status", "reason_code", "reason", "packet_sha256", "prompt_sha256", "raw_sha256",
+    "score", "spend", "sent", "latency_ms"})
+
+
+class RunRefused(RuntimeError):
+    """The run as a whole cannot start or continue."""
+
+
+# --------------------------------------------------------------------------- private storage
+
+def default_private_dir(env=None) -> Path:
+    env = os.environ if env is None else env
+    if env.get(PRIVATE_ENV):
+        return Path(env[PRIVATE_ENV])
+    return Path.home() / ".holdshort-private" / "model-comparison"
+
+
+def guard_private_dir(path: Path) -> Path:
+    """Refuse a private directory inside any git work tree (this repository included)."""
+    resolved = Path(path).expanduser().resolve()
+    for parent in (resolved, *resolved.parents):
+        if (parent / ".git").exists():
+            raise RunRefused(f"private directory {resolved} is inside a git work tree ({parent}); raw "
+                             "responses must stay outside tracked evidence")
+    try:
+        resolved.relative_to(REPO_ROOT.resolve())
+    except ValueError:
+        return resolved
+    raise RunRefused("private directory is inside this repository")
+
+
+def _write_private(path: Path, data: bytes) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(path, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return hashlib.sha256(data).hexdigest()
+
+
+class Journal:
+    """Append-only private event log; the record of what was sent survives a crash."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.events = []
+        if path.exists():
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                try:
+                    self.events.append(json.loads(line))
+                except ValueError:
+                    raise RunRefused(f"run journal line {number} is corrupt; it is kept as found and the run "
+                                     "cannot resume") from None
+
+    def append(self, event: dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with open(self.path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        self.events.append(event)
+
+    def first(self, kind):
+        return next((e for e in self.events if e["event"] == kind), None)
+
+    def ends(self) -> dict:
+        return {e["cell_id"]: e for e in self.events if e["event"] == "end"}
+
+    def starts(self) -> dict:
+        return {e["cell_id"]: e for e in self.events if e["event"] == "start"}
+
+
+# --------------------------------------------------------------------------- pricing / limits
+
+def price_row(manifest: dict, profile: dict, root: Path):
+    """(revision, row) or (None, None) when the profile is unpriced; never a guessed rate."""
+    if profile["price"] is None:
+        return None, None
+    ref = profile["price"]
+    sheet = cp.read_json(root / ref["sheet"], manifest["price_sheets"][ref["sheet"]]["sha256"])
+    row = (sheet.get("profiles") or {}).get(ref["row"])
+    try:
+        pricing.validate_profile(row)
+    except pricing.UnpriceableProfile:
+        return sheet.get("revision"), None
+    return sheet.get("revision"), row
+
+
+def _usd(row, input_tokens, output_tokens):
+    if row is None or input_tokens is None or output_tokens is None:
+        return None
+    return pricing.token_cost(row, input_tokens, output_tokens)
+
+
+def guard_limits(limits: dict, totals: dict, reservation: dict, elapsed_s: float) -> Optional[str]:
+    """The name of the first run limit the next call's worst case would exceed, else None."""
+    if totals["calls"] + 1 > limits["max_calls"]:
+        return "max_calls"
+    if totals["input_tokens"] + reservation["input_tokens"] > limits["max_input_tokens"]:
+        return "max_input_tokens"
+    if totals["output_tokens"] + reservation["output_tokens"] > limits["max_output_tokens"]:
+        return "max_output_tokens"
+    if reservation["usd"] is not None and totals["usd"] + reservation["usd"] > limits["max_usd"]:
+        return "max_usd"
+    if elapsed_s + limits["per_call_timeout_s"] > limits["max_wall_seconds"]:
+        return "max_wall_seconds"
+    return None
+
+
+def _settled(end: dict) -> dict:
+    spend = end.get("spend") or {}
+    return {"input_tokens": spend.get("input_tokens") or 0, "output_tokens": spend.get("output_tokens") or 0,
+            "usd": spend.get("usd") or 0.0, "calls": 1 if end.get("sent") else 0}
+
+
+# --------------------------------------------------------------------------- the run
+
+class Runner:
+    def __init__(self, *, manifest_path: Path = cm.MANIFEST_PATH, root: Path = REPO_ROOT, live: bool = False,
+                 private_dir: Optional[Path] = None, evidence_dir: Optional[Path] = None,
+                 run_id: Optional[str] = None, env=None, wall_fn: Callable = None, mono_fn: Callable = None,
+                 transport_factory: Optional[Callable] = None,
+                 authorization_dir: Path = ct.AUTHORIZATION_DIR, transport_options: Optional[dict] = None):
+        self.root = Path(root)
+        self.manifest, checked = cm.load_manifest(Path(manifest_path), self.root)
+        self.tasks, self.schedule, policy = checked["tasks"], checked["schedule"], checked["policy"]
+        self.key = cp.load_key(self.root / self.manifest["answer_key"]["path"],
+                               self.manifest["answer_key"]["sha256"])
+        self.bodies = {o["id"]: cp.render_body(self.tasks, o["case_order"], policy)
+                       for o in self.manifest["order_conditions"]}
+        self.live = live
+        self.env = dict(os.environ if env is None else env)
+        self.wall_fn = wall_fn or (lambda: datetime.now(timezone.utc))
+        self.mono_fn = mono_fn or time.monotonic
+        self.authorization_dir = Path(authorization_dir)
+        self.transport_options = transport_options or {}
+        self.transport_factory = transport_factory or (self._live_transport if live else self._mock_transport)
+        self.private_root = guard_private_dir(private_dir or default_private_dir(self.env))
+        self.run_id = run_id or f"mc-{self.wall_fn().strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"
+        if type(self.run_id) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,79}", self.run_id):
+            raise RunRefused("run id must be 1-80 ASCII letters, digits and hyphens")
+        self.run_dir = self.private_root / self.run_id
+        default_evidence = (self.root / "docs" / "evidence" / "model-comparison" / self.run_id if live
+                            else self.root / ".local" / "model-comparison" / self.run_id)
+        self.evidence_dir = Path(evidence_dir or default_evidence)
+        self.journal = Journal(self.run_dir / "journal.jsonl")
+        self.profiles = {p["profile_id"]: p for p in self.manifest["profiles"]}
+        self._transports: dict = {}
+        self._mock = None
+
+    # -- transports
+
+    def _mock_transport(self, profile: dict):
+        if self._mock is None:
+            self._mock = ct.MockContestant(cp.case_ids(self.tasks))
+        return self._mock
+
+    def _live_transport(self, profile: dict):
+        provider, settings = profile["provider"], profile["settings"]
+        timeout = self.manifest["run_limits"]["per_call_timeout_s"]
+        options = self.transport_options.get(provider, {})
+        if provider == "openai":
+            return ct.openai_transport(profile["model"], settings, key=self.env[ct.KEY_ENV["openai"]],
+                                       timeout_s=timeout, **options)
+        if provider == "anthropic":
+            return ct.anthropic_transport(profile["adapter_profile"], settings, key=self.env[ct.KEY_ENV["anthropic"]],
+                                          timeout_s=timeout, **options)
+        if provider == "gemini":
+            return ct.gemini_transport(profile["profile_id"], profile["model"], settings,
+                                       key=self.env[ct.KEY_ENV["gemini"]], timeout_s=timeout, **options)
+        return ct.local_transport(profile["model"], settings, base_url=self.env[ct.KEY_ENV["local"]],
+                                  key=self.env.get(ct.LOCAL_KEY_ENV) or None, timeout_s=timeout, **options)
+
+    def live_blockers(self, profile: dict, now: datetime) -> list[str]:
+        """Every reason a live call for this profile would refuse; empty when it may be sent."""
+        reasons = []
+        provider = profile["provider"]
+        if profile["identity_status"] == "unresolved":
+            reasons.append("model identity is unresolved in the manifest; resolve it and freeze a new manifest")
+        if provider == "local" and any(v is None for v in profile["local"].values()):
+            reasons.append("local artifact, quantization, runtime, context limit or hardware is unrecorded")
+        if provider == "anthropic":
+            mapped = ct.da.MODEL_FOR_PROFILE.get(profile["adapter_profile"])
+            if mapped != profile["model"]:
+                reasons.append("manifest model differs from dispatch_adapter's profile mapping")
+        if provider != "local":
+            revision, row = price_row(self.manifest, profile, self.root)
+            if row is None:
+                reasons.append(f"price row is unpriced (sheet revision {revision!r}); dollar limits cannot be "
+                               "enforced")
+        if not self.env.get(ct.KEY_ENV[provider]):
+            reasons.append(f"{ct.KEY_ENV[provider]} is not set in the environment")
+        try:
+            record = ct.load_authorization_record(provider, self.authorization_dir)
+            ct.guard_authorization(provider, record, manifest_sha256=self.manifest["manifest_sha256"],
+                                   profile_id=profile["profile_id"],
+                                   endpoint=self.env.get(ct.KEY_ENV["local"]) if provider == "local" else None,
+                                   now=now)
+        except ct.TransportFailure as error:
+            reasons.append(str(error))
+        return reasons
+
+    def adapter_blockers(self, profile: dict) -> list[str]:
+        """The Anthropic and Gemini adapters' own qualification records, checked without a request."""
+        if profile["provider"] not in ("anthropic", "gemini") or profile["identity_status"] == "unresolved":
+            return []
+        probe = dict(self.env)
+        probe.setdefault(ct.KEY_ENV[profile["provider"]], "preflight-placeholder")
+        saved, self.env = self.env, probe
+        try:
+            self._live_transport(profile)  # builds and validates; sends nothing
+        except ct.TransportFailure as error:
+            return [str(error)]
+        finally:
+            self.env = saved
+        return []
+
+    def preflight(self) -> list[dict]:
+        now = self.wall_fn()
+        return [{"profile_id": p["profile_id"], "provider": p["provider"],
+                 "key_variable": ct.KEY_ENV[p["provider"]], "key_present": bool(self.env.get(ct.KEY_ENV[p["provider"]])),
+                 "live_blockers": self.live_blockers(p, now) + self.adapter_blockers(p)}
+                for p in self.manifest["profiles"]]
+
+    def _transport_for(self, profile: dict):
+        pid = profile["profile_id"]
+        if pid not in self._transports:
+            try:
+                self._transports[pid] = self.transport_factory(profile)
+            except ct.TransportFailure as error:
+                self._transports[pid] = error
+        return self._transports[pid]
+
+    # -- cells
+
+    def _cell_id(self, cell: dict) -> str:
+        return f"{self.run_id}--{cell['profile_id']}--{cell['order_condition']}--r{cell['repeat']}"
+
+    def _base(self, cell: dict) -> dict:
+        profile = self.profiles[cell["profile_id"]]
+        body = self.bodies[cell["order_condition"]]
+        return {"event": "end", "cell_id": self._cell_id(cell), "sequence": cell["sequence"],
+                "repeat": cell["repeat"], "order_condition": cell["order_condition"],
+                "profile_id": profile["profile_id"], "provider": profile["provider"],
+                "requested_model": profile["model"], "observed_model": None, "packet_sha256": cp.body_sha256(body),
+                "prompt_sha256": None, "raw_sha256": None, "score": None, "spend": None, "sent": False,
+                "latency_ms": None, "attribution": None, "reason_code": None, "reason": None}
+
+    def _end(self, base: dict, status: str, reason_code: Optional[str], reason: Optional[str], **fields):
+        event = {**base, **fields, "status": status, "reason_code": reason_code,
+                 "reason": None if reason is None else str(reason)[:300]}
+        self.journal.append(event)
+        return event
+
+    def _settings_record(self, profile: dict) -> dict:
+        s = profile["settings"]
+        return {"effort": s.get("reasoning_effort"), "reasoning": None, "max_output_tokens": s["max_output_tokens"]}
+
+    def _attribution(self, base, profile, observed, started, completed, counters, interrupted=False):
+        try:
+            return ua.observation(
+                run_id=self.run_id, task_id=base["cell_id"], policy_sha256=base["packet_sha256"],
+                requested_model=profile["model"], observed_model=observed or "unobserved",
+                started_at=started.isoformat(), completed_at=None if interrupted else completed.isoformat(),
+                counters=counters, clock="utc+monotonic", boundary="transport",
+                settings=self._settings_record(profile), interrupted=interrupted)
+        except ua.AttributionError:
+            # malformed counters never reach the record as numbers; they stay unknown
+            return ua.observation(
+                run_id=self.run_id, task_id=base["cell_id"], policy_sha256=base["packet_sha256"],
+                requested_model=profile["model"], observed_model="unobserved", started_at=started.isoformat(),
+                completed_at=None if interrupted else completed.isoformat(), counters=None,
+                clock="utc+monotonic", boundary="transport", settings=self._settings_record(profile),
+                interrupted=interrupted)
+
+    def _record_interrupted(self, start: dict) -> dict:
+        cell = start["cell"]
+        base = self._base(cell)
+        profile = self.profiles[cell["profile_id"]]
+        started = datetime.fromisoformat(start["started_at"])
+        record = self._attribution(base, profile, None, started, None, None, interrupted=True)
+        return self._end(base, "interrupted", "interrupted",
+                         "the run stopped while this request was in flight; it is never re-sent",
+                         sent=True, attribution=record, prompt_sha256=start["prompt_sha256"],
+                         spend={**start["reservation"], "basis": "reservation-kept-usage-unknown"})
+
+    def _call(self, cell: dict, base: dict, profile: dict, transport, prompt: str, reservation: dict, row):
+        prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        self.journal.append({"event": "start", "cell_id": base["cell_id"], "cell": cell,
+                             "started_at": self.wall_fn().isoformat(), "prompt_sha256": prompt_sha,
+                             "reservation": reservation})
+        started = self.wall_fn()
+        t0 = self.mono_fn()
+        result = failure = None
+        try:
+            result = transport(prompt)
+        except ct.TransportFailure as error:
+            failure = error
+        except KeyboardInterrupt:
+            self._record_interrupted(self.journal.starts()[base["cell_id"]])
+            raise
+        except Exception as error:  # noqa: BLE001 - every outcome is recorded, never swallowed
+            failure = ct.TransportFailure(f"transport raised {type(error).__name__}", reason="transport-error",
+                                          sent=True)
+        completed = started + timedelta(seconds=max(0.0, self.mono_fn() - t0))
+        raw_doc = {"cell_id": base["cell_id"], "prompt_sha256": prompt_sha,
+                   "response": result.raw if result else (failure.raw if failure else None),
+                   "text": result.text if result else None,
+                   "error": None if failure is None else str(failure)}
+        raw_sha = _write_private(self.run_dir / "raw" / f"{base['cell_id']}.json",
+                                 json.dumps(raw_doc, sort_keys=True, default=str).encode("utf-8"))
+        sent = True if result else failure.sent
+        counters = result.counters if result else failure.counters
+        observed = result.observed_model if result else failure.observed_model
+        record = self._attribution(base, profile, observed, started, completed, counters) if sent else None
+        known = (record or {}).get("counters") or ct.null_counters()
+        in_t, out_t = known["input_tokens"], known["output_tokens"]
+        usd = _usd(row, in_t, out_t)
+        spend = ({"input_tokens": in_t, "output_tokens": out_t, "usd": usd, "basis": "observed"}
+                 if in_t is not None and out_t is not None and (usd is not None or row is None)
+                 else {**reservation, "basis": "reservation-kept-usage-unknown"})
+        if not sent:
+            spend = {"input_tokens": 0, "output_tokens": 0, "usd": 0.0, "basis": "not-sent"}
+        common = dict(sent=sent, attribution=record, prompt_sha256=prompt_sha, raw_sha256=raw_sha, spend=spend,
+                      observed_model=observed, latency_ms=(record or {}).get("latency_ms"))
+        if result:
+            return self._end(base, "completed", None, None, score=cp.score(result.text, self.key), **common)
+        return self._end(base, failure.status, failure.reason, str(failure), **common)
+
+    def run(self) -> dict:
+        header = self.journal.first("run-start")
+        if header is None:
+            header = {"event": "run-start", "run_id": self.run_id, "mode": "live" if self.live else "dry-run",
+                      "manifest_id": self.manifest["manifest_id"], "manifest_sha256": self.manifest["manifest_sha256"],
+                      "started_at": self.wall_fn().isoformat()}
+            self.journal.append(header)
+        elif (header["manifest_sha256"] != self.manifest["manifest_sha256"]
+              or header["mode"] != ("live" if self.live else "dry-run")):
+            raise RunRefused("this run id was started with a different manifest digest or mode; start a new run")
+        run_start = datetime.fromisoformat(header["started_at"])
+        ends = self.journal.ends()
+        for cell_id, start in self.journal.starts().items():
+            if cell_id not in ends:
+                ends[cell_id] = self._record_interrupted(start)
+        totals = {"calls": 0, "input_tokens": 0, "output_tokens": 0, "usd": 0.0}
+        provider_totals: dict = {}
+        for end in ends.values():
+            settled = _settled(end)
+            for name in totals:
+                totals[name] += settled[name]
+            pt = provider_totals.setdefault(end["provider"], {"calls": 0, "usd": 0.0})
+            pt["calls"] += settled["calls"]
+            pt["usd"] += settled["usd"]
+        try:
+            self._run_cells(ends, totals, provider_totals, run_start)
+        except KeyboardInterrupt:
+            self.export()  # the interrupted cell is already journaled; the evidence says so
+            raise
+        return self.export()
+
+    def _run_cells(self, ends, totals, provider_totals, run_start) -> None:
+        stop = None
+        for cell in self.schedule:
+            cell_id = self._cell_id(cell)
+            if cell_id in ends:
+                continue
+            base = self._base(cell)
+            if stop is not None:
+                self._end(base, "not-run", f"limit-{stop}", f"run limit {stop} stopped the plan before this cell")
+                continue
+            profile = self.profiles[cell["profile_id"]]
+            now = self.wall_fn()
+            if profile["identity_status"] == "unresolved":
+                self._end(base, "refused", "unresolved-model", "model identity is unresolved in the manifest")
+                continue
+            if self.live:
+                blockers = self.live_blockers(profile, now)
+                if blockers:
+                    self._end(base, "refused", "live-preconditions", "; ".join(blockers))
+                    continue
+            transport = self._transport_for(profile)
+            if isinstance(transport, ct.TransportFailure):
+                self._end(base, "refused", transport.reason, str(transport))
+                continue
+            prompt = cp.render_prompt(self.bodies[cell["order_condition"]], cell_id)
+            try:
+                cp.guard_sealed(prompt, self.key)
+            except cp.PacketError as error:
+                self._end(base, "refused", "sealed-key", str(error))
+                continue
+            _, row = price_row(self.manifest, profile, self.root)
+            in_bound = len(prompt.encode("utf-8"))
+            out_bound = profile["settings"]["max_output_tokens"]
+            reservation = {"input_tokens": in_bound, "output_tokens": out_bound, "usd": _usd(row, in_bound, out_bound)}
+            elapsed = (now - run_start).total_seconds()
+            stop = guard_limits(self.manifest["run_limits"], totals, reservation, elapsed)
+            if stop is not None:
+                self._end(base, "not-run", f"limit-{stop}", f"run limit {stop} stopped the plan before this cell")
+                continue
+            pt = provider_totals.setdefault(profile["provider"], {"calls": 0, "usd": 0.0})
+            if self.live:
+                record = ct.load_authorization_record(profile["provider"], self.authorization_dir)
+                if pt["calls"] + 1 > record["max_calls"] or (
+                        record["spend_allowance_usd"] is not None and reservation["usd"] is not None
+                        and pt["usd"] + reservation["usd"] > record["spend_allowance_usd"]):
+                    self._end(base, "refused", "authorization-allowance",
+                              f"the {profile['provider']} authorization's call or spend allowance is exhausted")
+                    continue
+            end = self._call(cell, base, profile, transport, prompt, reservation, row)
+            settled = _settled(end)
+            for name in totals:
+                totals[name] += settled[name]
+            pt["calls"] += settled["calls"]
+            pt["usd"] += settled["usd"]
+
+    # -- export
+
+    def export(self) -> dict:
+        """Write the tracked-evidence projection: whitelisted metadata only."""
+        ends = sorted(self.journal.ends().values(), key=lambda e: e["sequence"])
+        header = self.journal.first("run-start")
+        cells = [guard_export(e) for e in ends]
+        records = [e["attribution"] for e in ends if e["attribution"] is not None]
+        counts = {s: sum(1 for e in ends if e["status"] == s) for s in STATUSES}
+        prices = {}
+        for profile in self.manifest["profiles"]:
+            revision, row = price_row(self.manifest, profile, self.root)
+            prices[profile["profile_id"]] = {
+                "price_revision": revision, "sheet": (profile["price"] or {}).get("sheet"), "row": row}
+        run = {"schema_version": 1, "run_id": self.run_id, "mode": header["mode"],
+               "manifest_id": self.manifest["manifest_id"], "manifest_sha256": self.manifest["manifest_sha256"],
+               "task_set_sha256": self.manifest["task_set"]["sha256"],
+               "answer_key_sha256": self.manifest["answer_key"]["sha256"],
+               "started_at": header["started_at"], "exported_at": self.wall_fn().isoformat(),
+               "planned_cells": len(self.schedule), "recorded_cells": len(ends),
+               "complete": len(ends) == len(self.schedule), "status_counts": counts,
+               "repeats": self.manifest["repeats"],
+               "order_conditions": [o["id"] for o in self.manifest["order_conditions"]],
+               "profiles": [{k: p[k] for k in ("profile_id", "provider", "model", "identity_status", "settings",
+                                                "local")} for p in self.manifest["profiles"]],
+               "prices": prices, "run_limits": self.manifest["run_limits"],
+               "harness": self.manifest["harness"], "protocol": self.manifest["protocol"],
+               "clock": "utc+monotonic", "boundary": "transport",
+               "private_raw_responses": "kept outside the repository; only their sha256 is exported"}
+        self.evidence_dir.mkdir(parents=True, exist_ok=True)
+        (self.evidence_dir / "run.json").write_text(json.dumps(run, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        (self.evidence_dir / "cells.jsonl").write_text(
+            "".join(json.dumps(c, sort_keys=True) + "\n" for c in cells), encoding="utf-8")
+        (self.evidence_dir / "attribution.jsonl").write_text(ua.to_jsonl(records), encoding="utf-8")
+        try:
+            import comparison_report as cr
+        except ImportError:
+            from tools import comparison_report as cr
+        (self.evidence_dir / "report.md").write_text(cr.build_report(self.evidence_dir), encoding="utf-8")
+        return run
+
+
+def guard_export(end: dict) -> dict:
+    """A cell's tracked projection: whitelisted fields, short strings, score counts only."""
+    cell = {k: end.get(k) for k in CELL_EXPORT_FIELDS}
+    cell["status"] = end["status"]
+    for name, value in cell.items():
+        if isinstance(value, str) and len(value) > 300:
+            raise RunRefused(f"export field {name} is too long to be metadata")
+    if cell["score"] is not None:
+        score = cell["score"]
+        cell["score"] = {"dimensions": score["dimensions"], "envelope": score["envelope"],
+                         "mismatch_ids": score["mismatch_ids"]}
+    return cell
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Frozen model comparison runner (dry run unless --live)")
+    parser.add_argument("command", choices=["run", "preflight"])
+    parser.add_argument("--manifest", type=Path, default=cm.MANIFEST_PATH)
+    parser.add_argument("--live", action="store_true", help="send real provider requests (needs keys and "
+                        "qualified authorization records)")
+    parser.add_argument("--private-dir", type=Path, default=None)
+    parser.add_argument("--evidence-dir", type=Path, default=None)
+    parser.add_argument("--run-id", default=None, help="resume this run id (never re-sends a recorded cell)")
+    args = parser.parse_args(argv)
+    try:
+        runner = Runner(manifest_path=args.manifest, live=args.live, private_dir=args.private_dir,
+                        evidence_dir=args.evidence_dir, run_id=args.run_id)
+        if args.command == "preflight":
+            print(json.dumps(runner.preflight(), indent=1))
+            return 0
+        summary = runner.run()
+    except KeyboardInterrupt:
+        print("comparison_runner: interrupted; the in-flight cell is recorded as interrupted", file=sys.stderr)
+        return 130
+    except (RunRefused, cm.ManifestError, cp.PacketError, ua.AttributionError) as error:
+        print(f"comparison_runner: REFUSED - {error}", file=sys.stderr)
+        return 2
+    print(json.dumps({k: summary[k] for k in ("run_id", "mode", "planned_cells", "recorded_cells", "complete",
+                                              "status_counts")}, indent=1))
+    print(f"evidence: {runner.evidence_dir}\nprivate raw responses: {runner.run_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

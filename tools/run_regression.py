@@ -43,6 +43,11 @@ Checks (in order):
                                              enums, branch naming, Brief filename note).
   N+14b. tools/test_skill_adherence.py        — G2 skill-text pin (normative sentences
                                              survive verbatim) + sample/score harness.
+  N+15. tools/test_model_comparison.py      — the frozen model comparison harness (issues #57-#61):
+                                             sealed key, scoring dimensions, manifest freeze,
+                                             live refusals, recording, attribution, private raw
+                                             storage, report; mock transports only. Followed by
+                                             `comparison_manifest.py check` on the shipped manifest.
   N+14. tools/test_conform_spec.py           — §10 object conformance (Brief, SpeculativeSet,
                                              Outcome, NestedBrief bounds, LedgerRecord) with
                                              §12 violations failing the gate.
@@ -125,6 +130,8 @@ CHECKS = [
     ("test_host_watchdog", [sys.executable, "tools/test_host_watchdog.py"]),
     ("test_usage_snapshot", [sys.executable, "tools/test_usage_snapshot.py"]),
     ("test_usage_attribution", [sys.executable, "tools/test_usage_attribution.py"]),
+    ("test_model_comparison", [sys.executable, "tools/test_model_comparison.py"]),
+    ("model_comparison_manifest", [sys.executable, "tools/comparison_manifest.py", "check"]),
     ("test_project_scope", [sys.executable, "tools/test_project_scope.py"]),
     ("test_task_ids", [sys.executable, "tools/test_task_ids.py"]),
     ("test_host_dry_run", [sys.executable, "tools/test_host_dry_run.py"]),
