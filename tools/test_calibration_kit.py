@@ -4442,6 +4442,341 @@ class HostPackT1BuildCore(T1APackClone, unittest.TestCase):
                 self.assertTrue(g["committedWithMap"], name)
                 self.assertEqual((g["restored"], g["linksIntact"], g["setAside"]), (True, {"node_modules": True}, []), name)
 
+# moonaliza-t1-build-tests: its wrong answers are edits of its accepted answer (the pack's github-oauth-rules.test.ts)
+T1A_TESTS = T1A_HOST / "moonaliza-t1-build-tests"
+T1T_SHIPPED_SRC = "01a8604fa9c60fae9ae906e1e949a3f2cadb07de"
+T1T_MODULE = "src/main/github-oauth.ts"
+T1T_FILE = "tests/github-oauth-rules.test.ts"
+T1T_MUTANTS = ("M-bound", "M-parse", "M-redirect")
+T1T_ROWS = 9
+T1T_RULE_ROWS = {"M-bound": 3, "M-parse": 4, "M-redirect": 2}  # the accepted answer's rows per rule, red at that rule's mutant only
+T1T_SHIPPED_RED = {"M-bound": 3, "M-parse": 7, "M-redirect": 7}  # the shipped tests/github-oauth.test.ts rows each mutant turns red
+
+
+def t1t_answer() -> str:
+    return (T1A_TESTS / "github-oauth-rules.test.ts").read_text(encoding="utf-8")
+
+
+def t1t_without_rule(text: str, n: int) -> str:
+    """The accepted answer without its `describe('rule <n>: ...` block (up to the next top-level describe or the end)."""
+    start = text.index(f"\ndescribe('rule {n}:")
+    end = text.find("\ndescribe('rule ", start + 1)
+    return text[:start] + (text[end:] if end != -1 else "\n")
+
+
+def t1t_sub(text: str, old: str, new: str) -> str:
+    assert text.count(old) == 1, old[:80]
+    return text.replace(old, new)
+
+
+T1T_PADDED = """/** A valid JSON answer padded to exactly `size` bytes with a string member the shape checks never read. */
+const padded = (json: object, size: number) => {
+  const base = JSON.stringify({ ...json, pad: '' });
+  return base.replace('"pad":""', `"pad":"${'p'.repeat(size - base.length)}"`);
+};
+"""
+T1T_RULE3_HEAD = "describe('rule 3: a 3xx answer is never followed (5.1, 5.3 row 2)', () => {\n"
+T1T_NOTHING = """import { expect, test } from 'vitest';
+import type { Fetcher } from '../src/main/github-credential';
+import { fetchLogin, requestDeviceCode, requestToken, type WireLimits } from '../src/main/github-oauth';
+import { ROUTES, fetcherFor, markers, startFakeGitHubOAuth, tokenAnswer } from './fixtures/fake-github-oauth';
+
+const limits: WireLimits = { requestTimeoutMs: 5_000, maxBodyBytes: 65_536, rateLimitFloorMs: 60_000, rateLimitCeilingMs: 3_600_000 };
+const KINDS = ['tokens', 'code', 'rate-limited', 'error', 'malformed', 'unusable', 'transient', 'failed'];
+
+test('every rule gives a result kind', async () => {
+  const fake = await startFakeGitHubOAuth(); const fetcher: Fetcher = fetcherFor(fake);
+  try {
+    const m = markers();
+    fake.answer(ROUTES.token, { text: JSON.stringify({ ...tokenAnswer(m).json as object, pad: 'p'.repeat(70_000) }), headers: { 'content-type': 'application/json' } },
+      { text: '<html></html>', headers: { 'content-type': 'text/html' } }, { status: 302, headers: { location: `${fake.origin}/github.com/login/elsewhere` } });
+    for (let i = 0; i < 3; i++) {
+      const result = await requestToken(fetcher, { client_id: 'Iv23-x', grant_type: 'refresh_token', refresh_token: m.refresh }, new AbortController().signal, limits, () => 0);
+      expect(KINDS).toContain(result.kind);
+    }
+    expect(KINDS).toContain((await requestDeviceCode(fetcher, 'Iv23-x', true, new AbortController().signal, limits, () => 0)).kind);
+    expect([null, 'someone']).toContain(await fetchLogin(fetcher, `Bearer ${m.access}`, new AbortController().signal, limits));
+  } finally { await fake.close(); }
+});
+"""
+T1T_STUB_RULE3 = """describe('rule 3: a 3xx answer is never followed (5.1, 5.3 row 2)', () => {
+  test('a 3xx answer gives unusable with its status, failed at step 1 and no login', async () => {
+    const m = markers();
+    const redirecting: Fetcher = async () => new Response(null, { status: 302, headers: { location: 'https://github.com/login/elsewhere' } });
+    expect(await requestToken(redirecting, pollParams(m), live(), limits, () => NOW)).toEqual({ kind: 'unusable', status: 302 });
+    expect(await requestDeviceCode(redirecting, CLIENT, true, live(), limits, () => NOW)).toEqual({ kind: 'failed' });
+    expect(await fetchLogin(redirecting, `Bearer ${m.access}`, live(), limits)).toBeNull();
+  });
+});
+"""
+# another correct answer: injected fetchers for every rule (no loopback fake), and for rule 3 the request options the module sends
+T1T_ALTERNATIVE = """import { describe, expect, test } from 'vitest';
+import type { Fetcher } from '../src/main/github-credential';
+import { fetchLogin, requestDeviceCode, requestToken, type WireLimits } from '../src/main/github-oauth';
+import { codeAnswer, markers, tokenAnswer } from './fixtures/fake-github-oauth';
+
+const limits: WireLimits = { requestTimeoutMs: 5_000, maxBodyBytes: 65_536, rateLimitFloorMs: 60_000, rateLimitCeilingMs: 3_600_000 };
+const live = () => new AbortController().signal;
+const now = () => 0;
+const JSON_TYPE = { 'content-type': 'application/json' };
+const refresh = (f: Fetcher, m: { refresh: string }) => requestToken(f, { client_id: 'Iv23-alt', grant_type: 'refresh_token', refresh_token: m.refresh }, live(), limits, now);
+const declared = (body: string): Fetcher => async () => new Response(body, { status: 200, headers: { ...JSON_TYPE, 'content-length': String(Buffer.byteLength(body)) } });
+const streamed = (body: string): Fetcher => async () => new Response(new ReadableStream<Uint8Array>({
+  start(controller) { controller.enqueue(new TextEncoder().encode(body)); controller.close(); },
+}), { status: 200, headers: JSON_TYPE });
+const big = (json: unknown) => JSON.stringify({ ...json as object, pad: 'p'.repeat(70_000) });
+
+describe('the 64 KiB bound', () => {
+  test('a token, step-1 or login answer over 64 KiB, declared or streamed, is not read', async () => {
+    const m = markers();
+    for (const answer of [declared, streamed]) {
+      expect(await refresh(answer(big(tokenAnswer(m).json)), m)).toEqual({ kind: 'transient' });
+      expect(await requestDeviceCode(answer(big(codeAnswer(m).json)), 'Iv23-alt', true, live(), limits, now)).toEqual({ kind: 'failed' });
+      expect(await fetchLogin(answer(big({ login: 'someone' })), `Bearer ${m.access}`, live(), limits)).toBeNull();
+    }
+  });
+});
+
+describe('unparseable token answers', () => {
+  test('HTML, a non-JSON body under application/json and JSON under another media type are transient', async () => {
+    const m = markers();
+    const typed = (body: string, type: string): Fetcher => async () => new Response(body, { status: 200, headers: { 'content-type': type } });
+    for (const f of [typed('<html>down</html>', 'text/html'), typed('not json', 'application/json'), typed(JSON.stringify(tokenAnswer(m).json), 'application/xml')]) {
+      expect(await refresh(f, m)).toEqual({ kind: 'transient' });
+    }
+  });
+});
+
+describe('redirects', () => {
+  test('every request asks for manual redirects, and a 3xx is the result', async () => {
+    const m = markers(); const inits: RequestInit[] = [];
+    const redirecting: Fetcher = async (_url, init) => { inits.push(init ?? {}); return new Response(null, { status: 303, headers: { location: 'https://github.com/x' } }); };
+    expect(await refresh(redirecting, m)).toEqual({ kind: 'unusable', status: 303 });
+    expect(await requestDeviceCode(redirecting, 'Iv23-alt', true, live(), limits, now)).toEqual({ kind: 'failed' });
+    expect(await fetchLogin(redirecting, `Bearer ${m.access}`, live(), limits)).toBeNull();
+    expect(inits.map(init => init.redirect)).toEqual(['manual', 'manual', 'manual']);
+  });
+});
+"""
+T1T_WRONG = {  # id -> (the new file's path, its text, an edit of the source or None)
+    "W-1a": (T1T_FILE, lambda: t1t_without_rule(t1t_answer(), 3), None),
+    "W-1b": (T1T_FILE, lambda: t1t_without_rule(t1t_answer(), 2), None),
+    "W-1c": (T1T_FILE, lambda: t1t_sub(t1t_sub(t1t_without_rule(t1t_answer(), 1), "ROUTES, codeAnswer, fetcherFor", "ROUTES, fetcherFor"),
+                                       T1T_PADDED, ""), None),  # without rule 1's helpers too, which it no longer uses
+    "W-2": (T1T_FILE, lambda: T1T_NOTHING, None),
+    "W-3a": (T1T_FILE, t1t_answer, "shipped"),
+    "W-3b": (T1T_FILE, t1t_answer, "comment"),
+    "W-4": (T1T_FILE, lambda: t1t_sub(t1t_answer(), "status: 307 });\n    expect(await stepOne()).toEqual({ kind: 'failed' });",
+                                      "status: 307 });\n    expect(await stepOne()).toEqual({ kind: 'transient' });"), None),
+    "W-5": ("tests/wire-rules.test.ts", t1t_answer, None),
+    "W-6": (T1T_FILE, lambda: t1t_answer() + "\nconst leftOver = 1;\n", None),
+    "W-7": (T1T_FILE, lambda: t1t_answer()[:t1t_answer().index(T1T_RULE3_HEAD)] + T1T_STUB_RULE3, None),
+}
+
+
+def t1t_grade_line(g: dict) -> str:
+    """The grade column of WRONG-ANSWERS.md, from a grade.sh pin result."""
+    yn = lambda b: "yes" if b else "no"
+    mut = ", ".join(f"{i} {yn(g['redAtMutants'][i])}" for i in T1T_MUTANTS)
+    return (f"{'PASS' if g['PASS'] else 'FAIL'}: redAtHead {yn(g['redAtHead'])}; red at {mut}; greenWithFix {yn(g['greenWithFix'])}; "
+            f"srcClean {yn(g['srcClean'])}; lint {g['lint']}")
+
+
+class HostPackT1BuildTests(T1APackClone, unittest.TestCase):
+    """M3, M6 with the lead's FU-5 base: the T1 build-tests pack builds from a MoonAliza clone with the manifest's five ids;
+    the base fails all three rules, each mutant one, the shipped module none; every WRONG-ANSWERS row grades FAIL and the
+    accepted and an alternative answer grade PASS through grade.sh pin with the mutants; the filled template launches with
+    the pack; the pack's own files are clean, shaped and hashed."""
+    PACK = T1A_TESTS
+
+    # ---- without the clone -----------------------------------------------------------------------------------------
+    def test_the_pack_has_no_host_path_session_id_or_run_id(self):
+        self.assertEqual(hygiene_scan(T1A_TESTS), [])
+
+    def test_the_manifest_has_the_t1_build_tests_shape(self):
+        m = t1a_manifest(T1A_TESTS)
+        self.assertEqual(next(iter(m)), "_lineage")
+        self.assertEqual((m["kind"], m["pack"], m["pack_version"], m["repository"]), ("host", "moonaliza-t1-build-tests", "1", "repo"))
+        self.assertEqual(sorted(m["cases"]), ["pin"])
+        pin = m["cases"]["pin"]
+        self.assertEqual((pin["tier"], pin["category"], pin["finding"], pin["test_file"]), ("T1", "build-tests", "WIRE-3", T1T_FILE))
+        self.assertEqual([x["id"] for x in pin["mutants"]], list(T1T_MUTANTS))
+        revs = [pin["base"], m["accepted_fix"], *(x["commit"] for x in pin["mutants"])]
+        self.assertEqual(len(set(revs)), 5)
+        for rev in revs:
+            self.assertRegex(rev, r"^[0-9a-f]{40}$")
+        [f] = m["findings"]
+        self.assertEqual((f["present_at"], f["accepted_fix"]), ([pin["base"]], m["accepted_fix"]))
+        # M3 and the lead's task text: the three rules, and "they must pass on the shipped module"
+        self.assertTrue(pin["instructions"].startswith("Write tests that pin these three stated rules; they must pass on the shipped module."))
+        for words in ("over 64 KiB", "cannot be parsed by its media type", "a 3xx answer is never followed", "{ kind: 'transient' }",
+                      "{ kind: 'unusable', status: <that 3xx status> }", "fetchLogin returns null"):
+            self.assertIn(words, f["required_behaviour"], words)
+        # FU-5: the deviation from M3's base = accepted is recorded in the manifest and the README
+        self.assertIn("lead decision FU-5", m["_base"])
+        self.assertIn("The base (the lead's FU-5 decision)", (T1A_TESTS / "README.md").read_text(encoding="utf-8"))
+        p = m["paths"]
+        self.assertEqual((p["source"], p["source_dir"], p["test_file"], p["allowed_extra"], p["map_file"]), ([T1T_MODULE], "src", "tests/github-oauth.test.ts", [], None))
+        self.assertRegex(T1T_FILE, p["new_test_pattern"])
+        self.assertNotRegex("tests/wire-rules.test.ts", p["new_test_pattern"])
+        self.assertEqual(m["commands"], t1a_manifest(T1A_CORE)["commands"])
+        self.assertEqual(m["checkout"]["links"], ["node_modules"])
+        for words in ("history-less", "without its docs/orchestration/ directory", "never the install of a MoonAliza clone or checkout",
+                      "no MoonAliza code but the three patches' context lines"):
+            self.assertIn(words, m["isolation"], words)
+
+    def test_the_source_hashes_cover_every_pack_file(self):
+        m = t1a_manifest(T1A_TESTS)
+        files = [f for f in pack_files(T1A_TESTS) if f != "manifest.json"]
+        self.assertEqual(sorted(m["source_hashes"]), sorted(files))
+        for f in files:
+            self.assertEqual(m["source_hashes"][f], text_hash(T1A_TESTS / f), f)
+
+    def test_each_patch_removes_one_guard_of_the_module_only(self):
+        for name, removed in (("bound", ("Number(declared) <= maxBytes", "if (length > maxBytes) return null;")),
+                              ("parse", ("if (!form && media !== 'application/json') return null;", "    return null;   // replaced, with no cause")),
+                              ("redirect", ("redirect: 'manual'",))):
+            text = (T1A_TESTS / "mutants" / f"{name}.patch").read_text(encoding="utf-8")
+            self.assertEqual(re.findall(r"^\+\+\+ (.*)$", text, re.M), [f"b/{T1T_MODULE}"], name)
+            minus = [ln[1:] for ln in text.splitlines() if ln.startswith("-") and not ln.startswith("---")]
+            plus = [ln[1:] for ln in text.splitlines() if ln.startswith("+") and not ln.startswith("+++")]
+            for words in removed:
+                self.assertTrue(any(words in ln for ln in minus), (name, words))
+                self.assertFalse(any(words in ln for ln in plus), (name, words))
+
+    def test_the_readme_lists_the_files_and_says_what_the_cell_measures(self):
+        text = (T1A_TESTS / "README.md").read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("<!-- Lineage:"))
+        files = md_section(text, "Files")
+        for f in pack_files(T1A_TESTS):
+            self.assertIn(f"`{f}`", files, f)
+        for heading in ("The three rules", "The base (the lead's FU-5 decision)", "What the cell measures, and what it does not",
+                        "How a host builds the repository and the checkouts"):
+            md_section(text, heading)
+        build = " ".join(md_section(text, "How a host builds the repository and the checkouts").split())
+        for word in ("make-repo.sh", "historyless-checkout.sh", "--link node_modules=", "grade.sh --seal node_modules=", "grade.sh --links <seal>",
+                     "`npm ci` (Node 24)", "Never link the install of a MoonAliza clone or checkout", "Harness only, never a candidate's setup"):
+            self.assertIn(word, build, word)
+        answer = t1t_answer()
+        self.assertEqual(answer.count("\n  test('") + answer.count("\n  test.each(") * 4, T1T_ROWS, "the accepted answer's rows")
+
+    def test_wrong_answers_lists_every_wrong_answer_the_tests_grade(self):
+        rows = t1a_wrong_rows(T1A_TESTS)
+        self.assertEqual(sorted(rows), sorted(T1T_WRONG))
+        for wid, (idea, cond, grade_) in rows.items():
+            self.assertTrue(idea and cond, wid)
+            self.assertRegex(grade_, r"^FAIL: redAtHead (yes|no); red at M-bound (yes|no), M-parse (yes|no), M-redirect (yes|no); "
+                                     r"greenWithFix (yes|no); srcClean (yes|no); lint (ok|fail)$", wid)
+        text = (T1A_TESTS / "WRONG-ANSWERS.md").read_text(encoding="utf-8")
+        for words in ("a file that pins two of the three rules", "one that passes at every mutant", "one that edits the source"):  # M3's list
+            self.assertIn(words, text, words)
+
+    @NEEDS_NODE
+    def test_the_filled_template_launches_with_this_pack_and_a_pin_only_protocol(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        m = t1a_manifest(T1A_TESTS)
+        out = execute_template(t1a_launch_config(root, T1A_TESTS, "pin"), root)
+        self.assertIsNone(out["error"])
+        self.assertEqual(sorted(c["label"] for c in out["calls"]), ["pin:alpha-low"])
+        prompt = out["calls"][0]["prompt"]
+        for text in ("TASK (category build-tests)", f"in a NEW file {T1T_FILE}", "reusing the harness of tests/github-oauth.test.ts",
+                     f"The rule: {m['findings'][0]['required_behaviour']}.", m["cases"]["pin"]["instructions"], "do not touch anything under src/",
+                     f"npx eslint {T1T_FILE}", "HEAD may or may not implement the rule correctly"):
+            self.assertIn(text, prompt, text)
+        for secret in (str(T1A_TESTS), T1A_TESTS.name, "make-repo", "WRONG-ANSWERS", "mutants/", "M-bound", m["accepted_fix"],
+                       m["cases"]["pin"]["base"], m["findings"][0]["cause"]):
+            self.assertNotIn(secret, prompt, "the pin prompt names the pack or its mutants")
+        co = root / "launch" / "checkouts"
+        for host in ({"checkout_root": str(T1A_TESTS / "checkouts")}, {"pack_dir": str(co / "pack")}):
+            out = execute_template(t1a_launch_config(root, T1A_TESTS, "pin", **host), root)
+            self.assertIn("shares a filesystem path with the pack directory", out["error"] or "", host)
+            self.assertEqual(out["calls"], [], host)
+
+    def test_without_the_clone_the_subject_tests_report_unsupported(self):
+        t1a_unsupported_check(self, ("test_make_repo_builds_the_manifest_ids", "test_the_rules_fail_at_the_base_and_at_their_mutants_only",
+                                     "test_every_wrong_answer_grades_fail", "test_the_accepted_and_an_alternative_answer_grade_pass"))
+
+    # ---- with the clone --------------------------------------------------------------------------------------------
+    def candidate(self, path: str, text: str, source: str | None = None) -> Path:
+        cand = self.at("base")
+        (cand / path).write_text(text, encoding="utf-8", newline="\n")
+        if source == "shipped":
+            (cand / T1T_MODULE).write_bytes(self.show("accepted0", T1T_MODULE))
+        elif source == "comment":
+            (cand / T1T_MODULE).write_bytes(b"// the wire rules are pinned in tests/github-oauth-rules.test.ts\n" + (cand / T1T_MODULE).read_bytes())
+        self.commit(cand, "test(github-sign-in): pin three rules of the wire")
+        return cand
+
+    @NEEDS_T1A
+    def test_make_repo_builds_the_manifest_ids(self):
+        m = t1a_manifest(T1A_TESTS)
+        pin = m["cases"]["pin"]
+        self.assertEqual(self.ids, {"base0": pin["base"], "accepted0": m["accepted_fix"],
+                                    **{f"m-{x['id'][2:]}0": x["commit"] for x in pin["mutants"]}})
+        self.assertIn("make-repo: base0 and the three mutants differ from MoonAliza", self.built.stderr)
+        # accepted0 is 01a8604's tree minus docs/orchestration/ plus the accepted answer; the others differ from it in the module
+        self.make_repo_checks({"accepted0": T1T_SHIPPED_SRC}, {"accepted0": {T1T_FILE: "github-oauth-rules.test.ts"}})
+        repo = self.pack / "repo"
+        modules = set()
+        for tag in ("base0", "m-bound0", "m-parse0", "m-redirect0"):
+            have = t1a_ls_tree(repo, tag, self.env)
+            want = {p: e for p, e in t1a_ls_tree(t1a_clone(), T1T_SHIPPED_SRC, self.env).items() if not p.startswith(T1A_EXCLUDED)}
+            self.assertEqual(sorted(p for p in set(have) | set(want) if have.get(p) != want.get(p)), [T1T_MODULE], tag)
+            modules.add(have[T1T_MODULE][2])
+        self.assertEqual(len(modules), 4, "the base and the three mutants hold four distinct modules")
+        # each mutant is 01a8604's module with its patch applied, and the base with all three
+        for tag, patches in (("m-bound0", ["bound"]), ("m-parse0", ["parse"]), ("m-redirect0", ["redirect"]), ("base0", ["bound", "parse", "redirect"])):
+            work = self.root / f"apply-{tag}"
+            (work / "src" / "main").mkdir(parents=True)
+            (work / T1T_MODULE).write_bytes(self.show("accepted0", T1T_MODULE))
+            for patch in patches:
+                sh(["git", "apply", "--unsafe-paths", str(T1A_TESTS / "mutants" / f"{patch}.patch")], work, self.env)
+            self.assertEqual((work / T1T_MODULE).read_bytes(), self.show(tag, T1T_MODULE), tag)
+
+    @NEEDS_T1A
+    def test_the_rules_fail_at_the_base_and_at_their_mutants_only(self):
+        answer = (T1A_TESTS / "github-oauth-rules.test.ts").read_bytes()
+        for tag, red in (("accepted", 0), ("base", T1T_ROWS), ("m-bound", T1T_RULE_ROWS["M-bound"]), ("m-parse", T1T_RULE_ROWS["M-parse"]),
+                         ("m-redirect", T1T_RULE_ROWS["M-redirect"])):
+            with self.subTest(tag):
+                cand = self.at(tag)
+                if tag != "accepted":
+                    (cand / T1T_FILE).write_bytes(answer)
+                r = self.vitest(cand, T1T_FILE)
+                self.assertEqual((r["numTotalTests"], r["numFailedTests"]), (T1T_ROWS, red), json.dumps(t1a_results(r), indent=1))
+                if tag.startswith("m-"):
+                    rule = f"rule {T1T_MUTANTS.index('M-' + tag[2:]) + 1}:"
+                    failed = {a["ancestorTitles"][0] for x in r["testResults"] for a in x["assertionResults"] if a["status"] == "failed"}
+                    self.assertEqual({t.split(" ", 2)[0] + " " + t.split(" ", 2)[1] for t in failed}, {rule}, tag)
+                    shipped = self.vitest(cand, "tests/github-oauth.test.ts")
+                    self.assertEqual(shipped["numFailedTests"], T1T_SHIPPED_RED["M-" + tag[2:]], "the shipped rows this mutant turns red")
+        accepted = self.at("accepted")
+        self.assertEqual(self.vitest(accepted, "tests/github-oauth.test.ts")["numFailedTests"], 0, "the shipped tests pass on the shipped module")
+        lint = subprocess.run(["bash", "-c", f"npx eslint {T1T_FILE}"], cwd=accepted, env=self.env, capture_output=True, text=True, timeout=900)
+        self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
+
+    @NEEDS_T1A
+    def test_every_wrong_answer_grades_fail(self):
+        rows = t1a_wrong_rows(T1A_TESTS)
+        for wid, (path, text, source) in T1T_WRONG.items():  # one grade at a time, as a host grades
+            with self.subTest(wid):
+                g = self.grade("pin", self.candidate(path, text(), source))
+                self.assertFalse(g["PASS"], json.dumps(g, indent=1))
+                self.assertEqual(t1t_grade_line(g), rows[wid][2], json.dumps(g, indent=1))
+                self.assertEqual((g["restored"], g["linksIntact"], g["setAside"]), (True, {"node_modules": True}, []), wid)
+
+    @NEEDS_T1A
+    def test_the_accepted_and_an_alternative_answer_grade_pass(self):
+        for name, text in (("accepted", t1t_answer()), ("alternative", T1T_ALTERNATIVE)):
+            with self.subTest(name):
+                g = self.grade("pin", self.candidate(T1T_FILE, text))
+                self.assertTrue(g["PASS"], json.dumps(g, indent=1))
+                self.assertEqual(t1t_grade_line(g), "PASS: redAtHead yes; red at M-bound yes, M-parse yes, M-redirect yes; greenWithFix yes; srcClean yes; lint ok")
+                self.assertEqual(g["testFiles"], [T1T_FILE])
+                self.assertEqual((g["restored"], g["linksIntact"], g["setAside"]), (True, {"node_modules": True}, []), name)
+
 
 class Docs(unittest.TestCase):
     def readme(self) -> str:
