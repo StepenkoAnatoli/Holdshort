@@ -4324,3 +4324,177 @@ test('host-policy-7 routing (G4): every decide assertion of the revision-6 routi
   }
   assert.equal(compared, 56, 'eight categories, seven requests each');
 });
+
+// G2's positional fallback: the CALIBRATION lines of the committed runs 1-3 (no task object carries a category) as
+// revision 6's adapter printed them, before rate read a category (captured at ad8a0f3 on the live policy; the same
+// lines on the host-policy-3..6 fixtures; host-policy-1 and -2 hold fewer profiles, so their lines are pinned by digest)
+const RUNS_1_3_LINES = [
+  'CALIBRATION cc-fable-high pin-tests: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-fable-high fix: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-fable-high review: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-fable-max review: 2 pass, 0 partial, 0 fail (calibration-2, calibration-3)',
+  'CALIBRATION cc-fable-medium pin-tests: 2 pass, 0 partial, 1 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-fable-medium fix: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-fable-medium review: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-fable-xhigh pin-tests: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-fable-xhigh fix: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-fable-xhigh review: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-haiku-high pin-tests: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-haiku-high fix: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-haiku-high review: 1 pass, 0 partial, 2 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-haiku-low pin-tests: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-haiku-low fix: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-haiku-low review: 1 pass, 0 partial, 2 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-haiku-medium pin-tests: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-haiku-medium fix: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-haiku-medium review: 1 pass, 0 partial, 2 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-opus-high pin-tests: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-opus-high fix: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-opus-high review: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-opus-max review: 2 pass, 0 partial, 0 fail (calibration-2, calibration-3)',
+  'CALIBRATION cc-opus-medium pin-tests: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-opus-medium fix: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-opus-medium review: 2 pass, 0 partial, 1 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-opus-xhigh pin-tests: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-opus-xhigh fix: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-opus-xhigh review: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-sonnet-high pin-tests: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-sonnet-high fix: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-sonnet-high review: 2 pass, 0 partial, 1 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-sonnet-low pin-tests: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-sonnet-low fix: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-sonnet-low review: 2 pass, 1 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-sonnet-medium pin-tests: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-sonnet-medium fix: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-sonnet-medium review: 2 pass, 0 partial, 1 fail (calibration-1, calibration-2, calibration-3)',
+  'CALIBRATION cc-sonnet-xhigh review: 2 pass, 0 partial, 0 fail (calibration-2, calibration-3)'
+];
+const RUNS_1_3_DIGESTS = {
+  'host-policy-1': { lines: '68fbf1519d110833afa4e8449ce9accccc3f0d02217f7df9be499e66420e8dc3', doc: '23890a406e362991fa4ac8debfe494a3d55451f95deb167223c059804fb7aad4' },
+  'host-policy-2': { lines: '19960544705a380ba8e39d0975c01deb9d6f6036a93355e2d88ff06926bb3eaa', doc: 'b3c451a6d619bffacab2fa72f13337e4065a80d15dc65937cbff579f29581a7b' },
+  live: { lines: '57275fe2d772f809ef0bbdc096735db9fe2f2ac468932c863b03b92755278ff0', doc: '56c0a7a5eff5781a1abffb90e0074ab56d5a1387f1dbd3d62fdabbbe92f00083' }
+};
+const committedRuns13 = () => {
+  const t = tmp();
+  for (const n of [1, 2, 3]) cpSync(join(HERE, 'trace', `calibration-${n}`), join(t, `calibration-${n}`), { recursive: true });
+  return t;
+};
+const sha = (s) => createHash('sha256').update(s).digest('hex');
+const calibrationOf = (r) => r.text.split('\n').filter((l) => l.startsWith('CALIBRATION '));
+
+test('rate (G2, positional fallback): the committed runs 1-3 carry no category, and their CALIBRATION lines and the stats file\'s calibration section are byte-equal to revision 6\'s adapter on the live policy and every frozen revision', () => {
+  for (const n of [1, 2, 3]) {
+    const obs = JSON.parse(readFileSync(join(HERE, 'trace', `calibration-${n}`, 'observations.json'), 'utf8'));
+    for (const [key, o] of Object.entries(obs)) {
+      for (const task of ['pin', 'fix', 'gate', 'review', 'review-grade']) assert.equal(o[task]?.category, undefined, `calibration-${n} ${key} ${task}`);
+    }
+  }
+  for (const [name, path] of [['live', COMMITTED_POLICY_PATH], ...[1, 2, 3, 4, 5, 6].map((n) => [`host-policy-${n}`, join(HERE, 'trace', 'policies', `host-policy-${n}.json`)])]) {
+    const trace = committedRuns13();
+    const lines = calibrationOf(rate({ traceDir: trace, policyPath: path, now: NOW }));
+    const want = RUNS_1_3_DIGESTS[name] ?? RUNS_1_3_DIGESTS.live;
+    if (!RUNS_1_3_DIGESTS[name]) assert.deepEqual(lines, RUNS_1_3_LINES, name);
+    assert.equal(sha(lines.join('\n')), want.lines, `${name} lines`);
+    const doc = JSON.parse(readFileSync(join(trace, 'qualification-stats.json'), 'utf8')).calibration;
+    assert.equal(sha(JSON.stringify(doc)), want.doc, `${name} calibration section`);
+  }
+});
+
+// a run-4 observation as the kit writes it (tools/calibration/observations.py, K1): each task object, and review-grade
+// for the review, carries its tier and, where the manifest names one, its category; the gate task object too
+const run4Obs = (over = {}) => {
+  const o = CAL3['haiku-high'];
+  return { 'haiku-high': { profile: 'haiku-high', pin: { ...o.pin, tier: 'T1', category: 'build-tests' }, fix: { ...o.fix, tier: 'T2', category: 'build-core' }, review: o.review, 'review-grade': { ...o['review-grade'], result: 'PASS', tier: 'T2', category: 'review' }, gate: { score: true, tier: 'T1', category: 'docs-mechanical', gateExit: 0 }, usage: o.usage, ...over } };
+};
+
+test('rate (G2, FU-4): a task object\'s category counts its grade under that category - pin, fix and gate from the task object, the review from review-grade (with its tier); the lines of the fixed three come first, then the policy\'s other categories in policy order', () => {
+  const r = rate({ traceDir: calibrationTrace([run4Obs()]), policyPath: COMMITTED_POLICY_PATH, now: NOW });
+  assert.deepEqual(calibrationOf(r), [
+    'CALIBRATION cc-haiku-high review@T2: 1 pass, 0 partial, 0 fail (calibration-1)',
+    'CALIBRATION cc-haiku-high build-core@T2: 1 pass, 0 partial, 0 fail (calibration-1)',
+    'CALIBRATION cc-haiku-high build-tests: 1 pass, 0 partial, 0 fail (calibration-1)',
+    'CALIBRATION cc-haiku-high docs-mechanical: 1 pass, 0 partial, 0 fail (calibration-1)'
+  ]);
+  assert.deepEqual(Object.keys(r.stats.calibration.profiles['cc-haiku-high']).sort(), ['build-core@T2', 'build-tests', 'docs-mechanical', 'review@T2']);
+  // a category on the review's verdict object is not the review's: review-grade carries it
+  const onVerdict = run4Obs({ review: { ...CAL3['haiku-high'].review, category: 'fix' }, 'review-grade': { ...CAL3['haiku-high']['review-grade'], result: 'PASS' } });
+  assert.ok(calibrationOf(rate({ traceDir: calibrationTrace([onVerdict]), policyPath: COMMITTED_POLICY_PATH, now: NOW })).includes('CALIBRATION cc-haiku-high review: 1 pass, 0 partial, 0 fail (calibration-1)'));
+  // after runs 1-3: a category the fixed mapping also names merges with the positional counts; ungraded and failed
+  // grades count under the task object's category as they do positionally
+  const named = run4Obs({ pin: { ...CAL3['haiku-high'].pin, category: 'pin-tests' }, fix: { ...CAL3['haiku-high'].fix, score: null, category: 'build-core' }, gate: { score: false, tier: 'T2', category: 'build-core' } });
+  const all = calibrationOf(rate({ traceDir: calibrationTrace([CAL1, CAL2, CAL3, named]), policyPath: COMMITTED_POLICY_PATH, now: NOW }));
+  const mine = all.filter((l) => l.startsWith('CALIBRATION cc-haiku-high '));
+  assert.deepEqual(mine, [
+    'CALIBRATION cc-haiku-high pin-tests: 4 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3, calibration-4)',
+    'CALIBRATION cc-haiku-high fix: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)',
+    `CALIBRATION cc-haiku-high review: ${all.find((l) => l.startsWith('CALIBRATION cc-haiku-high review:')).split(': ')[1]}`,
+    'CALIBRATION cc-haiku-high review@T2: 1 pass, 0 partial, 0 fail (calibration-4)',
+    'CALIBRATION cc-haiku-high build-core: 0 pass, 0 partial, 0 fail, 1 ungraded (calibration-4)',
+    'CALIBRATION cc-haiku-high build-core@T2: 0 pass, 0 partial, 1 fail (calibration-4)'
+  ]);
+  assert.deepEqual(all.filter((l) => !l.startsWith('CALIBRATION cc-haiku-high ')), RUNS_1_3_LINES.filter((l) => !l.startsWith('CALIBRATION cc-haiku-high ')), 'every other profile prints runs 1-3 unchanged');
+  assert.deepEqual(r.proposals, [], 'calibration counts never propose');
+});
+
+test('rate (G2): a task object\'s category the policy does not define, or a non-string one, refuses the run (exit 4) naming the observation and the key - pin, fix, gate and review-grade; nothing is written', () => {
+  const o = CAL3['haiku-high'];
+  const cases = [];
+  for (const bad of ['astrology', 'pin', 'Fix', '', 7, null, ['fix'], { id: 'fix' }, true]) {
+    cases.push(['pin', run4Obs({ pin: { ...o.pin, category: bad } }), bad]);
+    cases.push(['fix', run4Obs({ fix: { ...o.fix, category: bad } }), bad]);
+    cases.push(['gate', run4Obs({ gate: { score: true, tier: 'T1', category: bad } }), bad]);
+    cases.push(['review-grade', run4Obs({ 'review-grade': { ...o['review-grade'], category: bad } }), bad]);
+  }
+  for (const [task, obs, bad] of cases) {
+    const trace = calibrationTrace([obs]);
+    const what = typeof bad === 'string' ? `is not a category of the policy` : 'is not a string';
+    assert.throws(() => rate({ traceDir: trace, policyPath: COMMITTED_POLICY_PATH, now: NOW }), (e) => e instanceof RouterError && e.code === 4 && e.message === `calibration-1/observations.json: observation "haiku-high" ${task}.category ${JSON.stringify(bad)} ${what}; refusing to rate (${join(trace, 'calibration-1', 'observations.json')})`, `${task} ${JSON.stringify(bad)}`);
+    assert.equal(existsSync(join(trace, 'qualification-stats.json')), false, `${task} ${JSON.stringify(bad)}: nothing written`);
+  }
+  // the CLI: exit 4, the message on stderr
+  const trace = calibrationTrace([run4Obs({ fix: { ...o.fix, category: 'astrology' } })]);
+  const r = cli(['rate', '--trace', trace, '--now', NOW, '--policy', COMMITTED_POLICY_PATH]);
+  assert.equal(r.code, 4, r.stderr);
+  assert.match(r.stderr, /^route\.mjs: calibration-1\/observations\.json: observation "haiku-high" fix\.category "astrology" is not a category of the policy; refusing to rate /);
+  // the categories are the policy's own: host-policy-1 has no pin-tests, so a pin task object naming it is refused
+  // there, while the positional mapping (no category) still counts pin-tests, as it always has
+  const pinNamed = run4Obs({ pin: { ...o.pin, category: 'pin-tests' }, fix: { ...o.fix, category: 'fix' }, gate: null });
+  assert.throws(() => rate({ traceDir: calibrationTrace([pinNamed]), policyPath: POLICY_PATH, now: NOW }), (e) => e instanceof RouterError && e.code === 4 && /observation "haiku-high" pin\.category "pin-tests" is not a category of the policy/.test(e.message));
+  const { category: _c, ...pinBare } = pinNamed['haiku-high'].pin;
+  assert.ok(calibrationOf(rate({ traceDir: calibrationTrace([{ 'haiku-high': { ...pinNamed['haiku-high'], pin: pinBare } }]), policyPath: POLICY_PATH, now: NOW })).some((l) => / pin-tests: 1 pass/.test(l)));
+});
+
+test('rate (G2): a gate task object is read like pin and fix - score true/false/null, its tier - and must name its category: a gate with none refuses the run (exit 4); a gate that was not run (null) counts nothing', () => {
+  const trace = calibrationTrace([run4Obs({ gate: { score: true, tier: 'T1' } })]);
+  assert.throws(() => rate({ traceDir: trace, policyPath: COMMITTED_POLICY_PATH, now: NOW }), (e) => e instanceof RouterError && e.code === 4 && e.message === `calibration-1/observations.json: observation "haiku-high" gate.category is absent: a gate task object names its category (no positional mapping); refusing to rate (${join(trace, 'calibration-1', 'observations.json')})`);
+  assert.equal(existsSync(join(trace, 'qualification-stats.json')), false);
+  const lines = (gate) => calibrationOf(rate({ traceDir: calibrationTrace([run4Obs({ gate })]), policyPath: COMMITTED_POLICY_PATH, now: NOW })).filter((l) => l.includes(' docs-mechanical'));
+  assert.deepEqual(lines(null), []);
+  assert.deepEqual(lines({ score: false, tier: 'T1', category: 'docs-mechanical' }), ['CALIBRATION cc-haiku-high docs-mechanical: 0 pass, 0 partial, 1 fail (calibration-1)']);
+  assert.deepEqual(lines({ score: null, tier: 'T1', category: 'docs-mechanical', ungraded: 'no grade file' }), ['CALIBRATION cc-haiku-high docs-mechanical: 0 pass, 0 partial, 0 fail, 1 ungraded (calibration-1)']);
+  assert.deepEqual(lines({ score: true, tier: 'T3', category: 'docs-mechanical' }), ['CALIBRATION cc-haiku-high docs-mechanical@T3: 1 pass, 0 partial, 0 fail (calibration-1)']);
+  const badTier = calibrationTrace([run4Obs({ gate: { score: true, tier: 'T4', category: 'docs-mechanical' } })]);
+  assert.throws(() => rate({ traceDir: badTier, policyPath: COMMITTED_POLICY_PATH, now: NOW }), (e) => e instanceof RouterError && e.code === 4 && e.message.includes('observation "haiku-high" gate tier "T4" is not T1, T2 or T3'));
+  // the review's tier is review-grade's (where the kit writes it); a bad one refuses as pin's and fix's do
+  const badReview = calibrationTrace([run4Obs({ 'review-grade': { ...CAL3['haiku-high']['review-grade'], tier: 'T9', category: 'review' } })]);
+  assert.throws(() => rate({ traceDir: badReview, policyPath: COMMITTED_POLICY_PATH, now: NOW }), (e) => e instanceof RouterError && e.code === 4 && e.message.includes('observation "haiku-high" review tier "T9" is not T1, T2 or T3'));
+});
+
+test('G3: the grade entry form is unchanged - a policy may cite calibration-5: build-core PASS (n=1), and under "evidence": "typed" that PASS entry supports a qualified-for build-core at its tier (E2); PARTIAL or FAIL supports nothing', () => {
+  const with_ = (entries, qual) => {
+    const p = JSON.parse(readFileSync(LIVE_OFF_PATH, 'utf8'));
+    const pr = profileOf(p, 'cc-haiku-high');
+    pr.evidence.push(...entries);
+    pr['qualified-for'].push(qual);
+    const path = join(LIVE_OFF_DIR, `host-policy-g3-${refN += 1}.json`);
+    writeFileSync(path, JSON.stringify(p, null, 2));
+    return path;
+  };
+  assert.ok(loadPolicy(with_(['calibration-5: build-core PASS (n=1)'], 'build-core')));
+  assert.ok(loadPolicy(with_(['calibration-5: build-core@T2 PASS (n=1)'], 'build-core@T2')));
+  exit2(() => loadPolicy(with_(['calibration-5: build-core PARTIAL (n=1)'], 'build-core')), unsupported('cc-haiku-high', 'build-core', 'build-core', 'T1'));
+  exit2(() => loadPolicy(with_(['calibration-5: build-core PASS (n=1)'], 'build-core@T2')), unsupported('cc-haiku-high', 'build-core@T2', 'build-core', 'T2'));
+  // and rate prints the count that entry records, in the same category spelling
+  const r = rate({ traceDir: calibrationTrace([run4Obs()]), policyPath: COMMITTED_POLICY_PATH, now: NOW });
+  assert.ok(calibrationOf(r).includes('CALIBRATION cc-haiku-high build-core@T2: 1 pass, 0 partial, 0 fail (calibration-1)'));
+});
