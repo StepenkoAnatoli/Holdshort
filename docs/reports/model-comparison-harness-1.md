@@ -59,3 +59,42 @@ every authorization record ships `unqualified`. The owner's steps are in
   T01-T03.
 - The run-id check accepted non-ASCII letters. It now uses an ASCII regex.
 - `preflight` did not show the adapter-record refusals. It now reports them.
+
+## Review fixes
+
+Review of PR #129 found eight problems. Each one was reproduced with the
+reviewer's scripts at `9d428dd` before it was fixed. The fixes are in commit
+`784b2fd`.
+
+| Finding | Severity | Was | Now |
+| --- | --- | --- | --- |
+| R129-1 | S2 | An authorization's `max_calls` capped one invocation. Three run ids against `max_calls: 3` sent 3, 6 and then 9 requests. | A per-authorization ledger in `<private-dir>/authorization-ledgers/`, keyed by provider, manifest digest and `approved_at`, reserves each call's worst case under a file lock before the send and settles it afterwards. A reservation that is never settled stays charged. The same three runs now send 3 requests. |
+| R129-2 | S2 | A list or object `id` (unhashable) or `"sNaN"` crashed the scorer after a paid call. The cell stayed unended and was later recorded as interrupted, with its reservation and without its counters. | A non-string id counts as an unexpected answer. A NaN, sNaN or infinite number scores wrong. A scorer error ends the cell `completed`/`unscorable` and keeps its observed spend and counters. |
+| R129-3 | S3 | An omitted `first_failing_gate` or `proposal_valid` was scored as a correct null. Id-only answers scored 7/16 on gate order. | Route, `proposal_valid`, `first_failing_gate` and `human_gate` must be present. Id-only answers score 0 on every dimension. |
+| R129-4 | S3 | A Brief that added `config/prod.yaml` and `**/*` as permitted effects, added sources and changed the non-goals scored objects 2/2. | Permitted effects and sources must equal the key's (sets of strings, compared after normalization). Each non-goal the key requires must be stated. |
+| R129-5 | S3 | The same `--run-id` with another private directory re-sent every cell and overwrote the evidence. | The run refuses when the evidence directory holds `run.json` but there is no journal for it, or when it holds another run's `run.json`. |
+| R129-6 | S3 | A run id containing `--` attributed the costs to the wrong profile. An observed model id containing a space discarded valid counters. The report did not show unparsed answers. | Run ids may not contain `--`. The report joins records to profiles through `cells.jsonl`. An invalid model id is recorded as `unobserved` with `observed_model_status: invalid`, and its counters are kept. Each profile section counts unparsed and fenced answers, dispatch claims, spurious objects, id problems and unscorable cells. |
+| R129-7 | S3 | Only the private root was guarded, so a symlink `<root>/<run-id>` into a git work tree received the raw files. | The resolved run directory is guarded at start and again before every journal, ledger and raw write. `git rev-parse --show-toplevel` and `GIT_WORK_TREE` cover work trees defined only by git configuration or the environment. |
+| R129-8 | S4 | The cases above had no tests. | 33 new tests and 15 new guard-removal proofs. |
+
+Consequence: answer key `answer-key-v1.json` gains the U10 non-goal
+requirement (text plus stems), so `manifest-v1.json` was refrozen on the new key
+digest. No run, and no authorization record, had used the old digest.
+
+Verification:
+
+- Verified: the reviewer's repros (`e1.py`, `e2.py`) show every finding at
+  `9d428dd` and the fixed behavior after the fix.
+- Verified: on the `9d428dd` tree, 17 of the 18 new behavior tests fail. The
+  remaining one, which checks that a re-approved record starts a new ledger,
+  guards against regression. With each new guard patched out, the test that
+  pins it fails.
+- Verified: `test_model_comparison.py` passes 110 tests, `test_dispatch_adapter.py`
+  33 and `test_gemini_adapter.py` 38. The dry run records 80 of 80 cells. The
+  full gate passed in the pre-commit hook.
+- Untested: live providers. On Windows the ledger has no file lock, so the
+  runbook asks for one run per authorization at a time.
+- Got wrong and fixed: the first id fix still crashed, because it tested a list
+  for membership in a set. The first raw-write guard ran after `mkdir`. The new
+  test file started git without `isolate_git_config()`, and the gate's
+  `test_run_regression` refused the first commit attempt until that was fixed.
