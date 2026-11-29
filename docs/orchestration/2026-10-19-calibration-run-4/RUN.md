@@ -1428,7 +1428,17 @@ read only, for the subject trees the packs export.
   Electron's installer run before sealing. It gets a new freeze folder and run id; 4a's first run stays as
   `freeze/4a/` (D-1). The owner approved it on 2026-11-29 ("take care of it"). It needs a fresh usage reading at launch.
 - [x] **host-policy-8 ratification** (LAUNCH section 5, step 8), after the valid 4a re-run. Done 2026-11-29 in
-  `4373b6e` on branch `host-policy-8` (entry below). build-core still needs a second pass (R4-6); it is the open part.
+  `4373b6e` on branch `host-policy-8` (entry below), review fixes in `b946040`. build-core still needs a second pass
+  (R4-6); it is the open part.
+- [ ] **Owner decision: cc-opus-high headroom from sr-pack-4a.** `rate` proposes `headroom-tested` 1492000 -> 2651000
+  (accepted outcome sr-pack-4a, 2650686 tokens). Host-policy-8 leaves it unapplied: it is not run-4 evidence. Applied,
+  it would send requests of 1492000-2650999 tokens, blocked today, to cc-opus-high: build-ui at every tier, review@T1,
+  fix@T1 and fix@T2, at all-in bounds of $30.84-56.11. The owner approves or declines it on its own.
+- [ ] **Hold: do not dispatch cc-fable-max, cc-fable-high or cc-fable-medium.** Calibrations 1-3 ran claude-fable-5-1
+  and run 4's fable cells ran claude-fable-5-2, so the `fable` alias now launches 5-2. The policy names 5-1 and prices only
+  5-1. Host-policy-8 holds the three with `qualified-at: null` (Gate 2 refuses them, deviation included). No default
+  route reaches them. The lead-direct cc-fable-xhigh is held in words only: its Brief tuple and price name 5-1. The hold
+  lifts when the lead re-binds the profiles to 5-2 with evidence and a price row, or pins 5-1.
 - [ ] Not run-4 items, tracked in the model-comparison reports:
   - the router drift rerun (mid-December 2026);
   - the GPT run on manifest-v3 and the held-out run, when Arena direct-model credit or an OpenAI key arrives;
@@ -1468,3 +1478,18 @@ read only, for the subject trees the packs export.
 - Headroom raised from calibration-4 cells for cc-haiku-medium, cc-sonnet-low and cc-sonnet-medium. cc-opus-high takes
   2651000 from `rate`'s sr-pack-4a proposal. `rate` now prints no PROPOSAL.
 - Adapter suite 162 of 162 pass. The regression gate passed through the hook.
+
+## 2026-11-29: host-policy-8 review fixes (correction to the entry above)
+
+- `b946040`, after a Fable review of host-policy-8 found no blockers:
+  - cc-opus-high's headroom is back to 1492000. The entry above said it took 2651000 and that `rate` prints no
+    PROPOSAL; both are withdrawn. The sr-pack-4a proposal stays unapplied as an owner decision (open items), and `rate`
+    prints it again.
+  - cc-fable-max, cc-fable-high and cc-fable-medium are held with `qualified-at: null` (open items).
+  - The routing test now sweeps request sizes. The calibration raises move review@T1 at 114000-127999 tokens
+    (to cc-sonnet-low) and fix@T1 and pin-tests@T1 at 183000-186999 (to cc-haiku-medium), each at the same bound. They
+    move nothing else.
+  - README: build-tests@T1 now routes at any size the headroom admits (cc-haiku-high up to 725999 tokens, cc-opus-high
+    to 1491999). Rule 4a, the lead's amendment per R4-4 and R4-6, is added. cc-haiku-high fix@T3 is now withheld on
+    independence (R4-1). cc-opus-high fix@T2 and its note are unchanged.
+- Adapter suite 163 of 163 pass. The regression gate passed through the hook.
