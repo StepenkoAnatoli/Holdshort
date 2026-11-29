@@ -76,6 +76,9 @@ LOCAL_KEY_ENV = "LOCAL_LLM_API_KEY"
 # A response body larger than this is a recorded failure (`response-too-large`), never parsed or kept; its
 # usage is unknown, so the cell keeps its reservation. The packet's answers are a few kilobytes.
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+# Sent on every request `_post_json` makes (OpenAI, Arena, local). Arena's edge refuses urllib's default
+# `Python-urllib/3.x` agent with HTTP 403 (Cloudflare error 1010), which would stop the provider at its first cell.
+USER_AGENT = "holdshort-model-comparison/1"
 AUTH_FIELDS = {"schema_version", "provider", "status", "endpoint", "manifest_sha256", "profiles",
                "spend_allowance_usd", "max_calls", "approved_by", "approved_at", "expires_at", "notes"}
 COUNTERS = ua.COUNTER_FIELDS
@@ -238,7 +241,8 @@ def unparsed_body(body: bytes) -> dict:
 
 def _post_json(url: str, payload: dict, headers: dict, *, timeout_s: float, opener) -> dict:
     request = urllib.request.Request(method="POST", url=url, data=json.dumps(payload).encode("utf-8"),
-                                     headers={**headers, "content-type": "application/json"})
+                                     headers={**headers, "content-type": "application/json",
+                                              "user-agent": USER_AGENT})
     body = None
     try:
         with opener.open(request, timeout=timeout_s) as response:

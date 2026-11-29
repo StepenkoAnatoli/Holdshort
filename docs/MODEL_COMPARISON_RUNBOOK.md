@@ -165,6 +165,8 @@ and never prints it.
   HTTP 402 `paid_credits_required`), which stops the Arena provider for the run
   (section 6). Check which kind of credit the Arena dashboard shows before going
   live.
+- **User-Agent:** the OpenAI, Arena and local transports send `holdshort-model-comparison/1`. Arena's edge
+  refuses urllib's default agent with HTTP 403 (error code 1010), which a run records as a rejected key.
 - **In a Claude Code cloud environment:** save each key as a network secret for
   its host, in the header the table names (the proxy injects it and allows the
   host). Then set the variable itself to a non-secret placeholder such as
