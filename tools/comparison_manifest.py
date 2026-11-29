@@ -58,8 +58,9 @@ PROVIDERS = ("openai", "anthropic", "gemini", "local", "arena")
 ALLOWED_SETTINGS = {
     "openai": {"max_output_tokens", "reasoning_effort"},
     "arena": {"max_output_tokens", "reasoning_effort"},  # the OpenAI Responses payload at api.arena.ai
-    "anthropic": {"max_output_tokens"},       # dispatch_adapter's qualified plain-text scope: no thinking,
-                                              # no system prompt, no cache_control (CLAUDE.md)
+    "anthropic": {"max_output_tokens"},       # dispatch_adapter's qualified plain-text scope: no thinking
+                                              # field (the model's default adaptive thinking counts as
+                                              # output), no system prompt, no cache_control (CLAUDE.md)
     "gemini": {"max_output_tokens", "temperature"},
     "local": {"max_output_tokens", "temperature"},
 }

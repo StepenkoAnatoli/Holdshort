@@ -1667,14 +1667,22 @@ class ManifestV2(Temp):
         for name in ("issues", "task_set", "answer_key", "policy_sources", "order_conditions", "repeats",
                      "schedule_seed", "protocol"):
             self.assertEqual(v2[name], v1[name], name)
-        # the refreeze (G12) raised only the wall-clock limit
-        self.assertEqual({k: v for k, v in v2["run_limits"].items() if k != "max_wall_seconds"},
-                         {k: v for k, v in v1["run_limits"].items() if k != "max_wall_seconds"})
+        # the refreezes raised the wall-clock limit (G12) and max_usd over the new worst case (S2-2)
+        changed = ("max_wall_seconds", "max_usd")
+        self.assertEqual({k: v for k, v in v2["run_limits"].items() if k not in changed},
+                         {k: v for k, v in v1["run_limits"].items() if k not in changed})
         self.assertEqual((v1["run_limits"]["max_wall_seconds"], v2["run_limits"]["max_wall_seconds"]), (14400, 28800))
+        self.assertEqual((v1["run_limits"]["max_usd"], v2["run_limits"]["max_usd"]), (25, 27))
         old = {p["profile_id"]: p for p in v1["profiles"]}
         new = {p["profile_id"]: p for p in v2["profiles"]}
-        for pid in ("claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "gemini-unresolved"):
-            self.assertEqual(new[pid], old[pid], pid)
+        for pid in ("claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"):
+            # only the output ceiling (8000 -> 16000, S2-2) and the thinking wording changed
+            self.assertEqual({k: v for k, v in new[pid].items() if k not in ("settings", "notes")},
+                             {k: v for k, v in old[pid].items() if k not in ("settings", "notes")}, pid)
+            self.assertEqual((old[pid]["settings"], new[pid]["settings"]),
+                             ({"max_output_tokens": 8000}, {"max_output_tokens": 16000}), pid)
+        self.assertIn("gemini-unresolved", old)
+        self.assertNotIn("gemini-unresolved", new)  # resolved to gemini-3.6-flash (GeminiResolved)
         self.assertEqual(v2["price_sheets"]["tools/prices-2.json"], v1["price_sheets"]["tools/prices-2.json"])
         for pid in ("gpt-6-luna-medium", "gpt-6.1-sol-medium", "gpt-6-astra-medium"):
             self.assertEqual((new[pid]["provider"], new[pid]["model"], new[pid]["settings"]),
@@ -1714,10 +1722,10 @@ class ManifestV2(Temp):
 
     def test_v2_worst_case_fits_the_budgets_and_the_notes_state_it(self):
         manifest, totals = self.worst_case()
-        self.assertEqual(sorted(totals), ["anthropic", "arena"])
+        self.assertEqual(sorted(totals), ["anthropic", "arena", "gemini"])
         notes = " ".join(manifest["notes"])
         for provider, usd in totals.items():
-            self.assertLessEqual(usd, BUDGETS[provider], provider)
+            self.assertLessEqual(usd, BUDGETS.get(provider, manifest["run_limits"]["max_usd"]), provider)
             self.assertIn(f"${math.ceil(usd * 100) / 100:.2f}", notes, provider)
         self.assertLessEqual(sum(totals.values()), manifest["run_limits"]["max_usd"])
         self.assertIn(f"${math.ceil(sum(totals.values()) * 100) / 100:.2f}", notes)
@@ -1733,7 +1741,8 @@ class ManifestV2(Temp):
             self.assertFalse(any("unpriced" in b for b in rows[pid]["live_blockers"]))
         self.assertTrue(all(rows[pid]["live_blockers"] for pid in rows), "the shipped plan must not be live-ready")
         summary = runner.run()
-        self.assertEqual((summary["status_counts"]["completed"], summary["status_counts"]["refused"]), (70, 10))
+        # every profile is resolved now (Gemini: gemini-3.6-flash), so the dry run completes all 80 cells
+        self.assertEqual((summary["status_counts"]["completed"], summary["status_counts"]["refused"]), (80, 0))
 
     def test_the_regression_gate_checks_both_manifests(self):
         import run_regression
@@ -2882,6 +2891,137 @@ class QuotaStop(Temp):
         with self.assertRaises(ga.GeminiRefused) as caught:
             wire({"model": "gemini-test-model", "body": {}}, "gemini-test-model")
         self.assertEqual(caught.exception.http_status, 429)
+
+
+CLAUDE_V2 = ("claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5")
+
+
+class ClaudeThinkingBudget(Temp):
+    """S2-2: no thinking field is sent, so Claude thinks adaptively inside max_tokens; v2 gives it GPT's ceiling."""
+
+    def test_v2_claude_profiles_have_the_gpt_output_ceiling(self):
+        manifest, _ = cm.load_manifest(V2_PATH)
+        profiles = {p["profile_id"]: p for p in manifest["profiles"]}
+        for pid in CLAUDE_V2:
+            self.assertEqual(profiles[pid]["settings"], {"max_output_tokens": 16000}, pid)
+        self.assertEqual(profiles["gpt-6-luna-medium"]["settings"]["max_output_tokens"], 16000)
+
+    def test_v2_words_say_default_adaptive_thinking(self):
+        manifest, _ = cm.load_manifest(V2_PATH)
+        text = json.dumps({k: manifest[k] for k in ("profiles", "harness", "notes")})
+        self.assertNotIn("no extended thinking", text)
+        self.assertIn("default (adaptive) thinking", manifest["harness"]["anthropic"])
+        self.assertIn("counts as output", manifest["harness"]["anthropic"])
+        runbook = (REPO / "docs/MODEL_COMPARISON_RUNBOOK.md").read_text(encoding="utf-8")
+        self.assertNotIn("no extended thinking", runbook)
+        self.assertIn("(adaptive) thinking", runbook)
+
+    def test_v2_max_usd_is_the_smallest_whole_dollar_over_the_worst_case(self):
+        manifest, totals = ManifestV2.worst_case(self)
+        self.assertLessEqual(totals["anthropic"], BUDGETS["anthropic"])
+        self.assertLessEqual(totals["arena"], BUDGETS["arena"])
+        limit = manifest["run_limits"]["max_usd"]
+        self.assertLessEqual(sum(totals.values()), limit)
+        self.assertGreater(sum(totals.values()), limit - 1)
+
+    def test_the_adapter_accepts_16000_and_sends_no_thinking_field(self):
+        fx = self.fixture(profiles=[{**test_profiles()[1], "settings": {"max_output_tokens": 16000}}])
+        record = json.loads(fx.qualification.read_text())
+        self.assertEqual(record["profiles"]["cloud-S"]["max_output_tokens"], 4096)  # the synthetic default
+        with fx.anthropic_post():
+            fx.runner().run()
+        self.assertTrue(all(c["status"] == "refused" or c["reason_code"] == "adapter-refused" for c in fx.cells()))
+        self.assertEqual(fx.anthropic_payloads, [])  # a record below the ceiling refuses before any request
+        for profile in record["profiles"].values():
+            profile["max_output_tokens"] = 16000
+        fx.qualification.write_text(json.dumps(record))
+        fx.evidence = self.tmp / "evidence-16k"
+        with fx.anthropic_post():
+            fx.runner(run_id="mc-claude-16k").run()
+        self.assertTrue(fx.anthropic_payloads)
+        for sent in fx.anthropic_payloads:
+            if sent["path"] != "/v1/messages":
+                continue
+            self.assertEqual(sent["payload"]["max_tokens"], 16000)
+            self.assertNotIn("thinking", sent["payload"])
+            self.assertNotIn("system", sent["payload"])
+
+
+GEMINI_SHEET = "tools/comparison/prices-gemini-2.json"
+
+
+class GeminiResolved(Temp):
+    """The lead's addition: v2's Gemini profile is gemini-3.6-flash, priced at the paid-tier rates as a guard."""
+
+    def v2_gemini(self):
+        manifest, _ = cm.load_manifest(V2_PATH)
+        return manifest, next(p for p in manifest["profiles"] if p["provider"] == "gemini")
+
+    def test_v2_gemini_profile(self):
+        manifest, profile = self.v2_gemini()
+        self.assertEqual({k: profile[k] for k in ("profile_id", "model", "identity_status", "settings", "price")},
+                         {"profile_id": "gemini-3.6-flash", "model": "gemini-3.6-flash", "identity_status": "pinned",
+                          "settings": {"max_output_tokens": 16000},
+                          "price": {"sheet": GEMINI_SHEET, "row": "gemini-3.6-flash"}})
+        self.assertNotIn("gemini-unresolved", json.dumps(manifest["profiles"]))
+        self.assertNotIn("tools/comparison/prices-gemini.json", manifest["price_sheets"])  # v1's template, unused
+
+    def test_the_gemini_row_is_the_dated_paid_tier_guard(self):
+        manifest, profile = self.v2_gemini()
+        sheet = json.loads((REPO / GEMINI_SHEET).read_text(encoding="utf-8"))
+        row = sheet["profiles"]["gemini-3.6-flash"]
+        self.assertEqual((row["model"], row["input_rate_per_mtok"], row["output_rate_per_mtok"]),
+                         ("gemini-3.6-flash", 0.75, 3.75))
+        self.assertEqual(manifest["price_sheets"][GEMINI_SHEET]["revision"], sheet["revision"])
+        text = json.dumps(sheet)
+        for needle in ("https://ai.google.dev/gemini-api/docs/pricing", "2026-11-29", "2027-01-01", "free tier"):
+            self.assertIn(needle, text)
+        _, priced = rn.price_row(manifest, profile, REPO)
+        self.assertEqual((priced["input_rate_per_mtok"], priced["output_rate_per_mtok"]), (0.75, 3.75))
+        # v1's unpriced template is unchanged, so v1 still verifies
+        self.assertEqual(cm.load_manifest()[0]["manifest_sha256"], MANIFEST_V1_SHA256)
+
+    def qualified_record(self, model="gemini-3.6-flash"):
+        sheet = REPO / GEMINI_SHEET
+        record = {"schema_version": 1, "issue": 59, "status": "qualified",
+                  "destination": "https://generativelanguage.googleapis.com",
+                  "profiles": {"gemini-3.6-flash": {"model": model, "max_output_tokens": 16000,
+                                                    "input_token_ceiling": 20000}},
+                  "accounting": {"scope": "provider-reported-tokens", "currency": "USD",
+                                 "price_revision": json.loads(sheet.read_text())["revision"],
+                                 "price_sha256": hashlib.sha256(sheet.read_bytes()).hexdigest()},
+                  "count_endpoint": None, "notes": ["synthetic test record, not a host authorization"]}
+        path = self.tmp / "gemini-record.json"
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return path
+
+    def test_a_qualified_record_for_the_model_is_accepted_end_to_end(self):
+        _, profile = self.v2_gemini()
+        runner = rn.Runner(manifest_path=V2_PATH, live=False, env={}, private_dir=self.tmp / "p",
+                           evidence_dir=self.tmp / "e", run_id="mc-gemini")
+        prompt = cp.render_prompt(runner.bodies["canonical"], "mc-gemini--gemini-3.6-flash--canonical--r1")
+        for version, outcome in (("gemini-3.6-flash", "completed"), ("gemini-3.5-flash", "refused")):
+            with self.subTest(modelVersion=version):
+                doc = {**gemini_doc(), "modelVersion": version}
+                http = FakeHTTP(lambda body, doc=doc: doc)
+                call = ct.gemini_transport(profile["profile_id"], profile["model"], profile["settings"], key="k",
+                                           timeout_s=300, authorization_path=self.qualified_record(), opener=http)
+                if outcome == "completed":
+                    result = call(prompt)
+                    self.assertEqual((result.status, result.observed_model), ("completed", "gemini-3.6-flash"))
+                else:  # the adapter's modelVersion check: an alias answer is refused, its document kept
+                    with self.assertRaises(ct.TransportFailure) as caught:
+                        call(prompt)
+                    self.assertEqual(caught.exception.observed_model, "gemini-3.5-flash")
+                self.assertEqual(http.requests[0]["body"]["generationConfig"]["maxOutputTokens"], 16000)
+                self.assertNotIn("thinkingConfig", json.dumps(http.requests[0]["body"]))
+
+    def test_preflight_has_no_unresolved_or_unpriced_blocker(self):
+        runner = rn.Runner(manifest_path=V2_PATH, live=False, env={}, private_dir=self.tmp / "p",
+                           evidence_dir=self.tmp / "e", run_id="mc-v2-gemini")
+        row = next(r for r in runner.preflight() if r["profile_id"] == "gemini-3.6-flash")
+        self.assertFalse(any("unresolved" in b or "unpriced" in b for b in row["live_blockers"]))
+        self.assertTrue(row["live_blockers"])  # the shipped records stay unqualified
 
 
 # --------------------------------------------------------------------------- guard removal

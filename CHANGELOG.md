@@ -23,7 +23,12 @@
     A second set of 4 manual ChatGPT runs at another picker setting answered `direct`/M (one gave gate 4).
   - `manifest-v2.json` was refrozen (digest `5557e92c...`, was `aca2e888...`, which nothing had used):
     `max_wall_seconds` 28800 so 80 cells fit at the 300 s timeout, and the Arena credit note is corrected (direct
-    models need purchased or "all models" promotional credit). Worst case unchanged: Arena $17.11, Anthropic $6.00.
+    models need purchased or "all models" promotional credit). A second refreeze (review S2-2) gives the Claude profiles `max_output_tokens` 16000 (was 8000): no
+    `thinking` field is sent, so Claude 5.5 thinks adaptively inside `max_tokens`. Worst case: Arena $17.11,
+    Anthropic $8.44, Gemini $1.04 (paid-tier guard), $26.58 in all; `max_usd` 27 (was 25). The same refreeze
+    resolves Gemini to `gemini-3.6-flash` (owner-approved), priced from `tools/comparison/prices-gemini-2.json`
+    at the paid-tier rates as a worst-case guard (the owner's key is on the free tier; the rates double on
+    2027-01-01).
   - Freeze and check refuse a price row that names another model; a relative `--private-dir` or
     `HOLDSHORT_PRIVATE_DIR` refuses; a whitespace-only key is absent; authorization instants parse the same on
     Python 3.10 and 3.12; response bodies are bounded at 8 MiB, and an unparsable paid body is kept privately;

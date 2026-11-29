@@ -5,8 +5,8 @@ this repository is tested with mock transports only. Every authorization record
 ships `unqualified`. `manifest-v1.json` is deliberately not live-ready (unpriced
 OpenAI and Gemini rows, unresolved Gemini and local profiles).
 `manifest-v2.json` is the live candidate: the GPT profiles and an open-weight
-model run through Arena with priced rows; its Gemini profile is still
-unresolved. A live comparison needs the owner's steps below. Passing CI or this
+model run through Arena with priced rows, the Claude profiles through
+dispatch_adapter, and Gemini as `gemini-3.6-flash` through gemini_adapter. A live comparison needs the owner's steps below. Passing CI or this
 runbook's dry run is not authorization to spend.
 
 ## What the harness does
@@ -30,14 +30,33 @@ and nothing else.
 
 ## 1. Prepare a live-ready manifest
 
-`tools/comparison/manifest-v2.json` is frozen and ready apart from Gemini. It
-keeps v1's task set, key, repeats, order conditions, protocol and Claude
-profiles, and changes three things:
+`tools/comparison/manifest-v2.json` is frozen and ready. It keeps v1's task
+set, key, repeats, order conditions and protocol, and changes five things:
+
+- Gemini is resolved (the owner approved it; the lead chose the model):
+  `gemini-3.6-flash`, `max_output_tokens` 16000, thinking at the model default
+  counted as output, priced from `tools/comparison/prices-gemini-2.json`
+  (revision `gemini-api-pricing-2026-11-29`: $0.75 input and $3.75 output per
+  million tokens, the paid-tier rates from
+  https://ai.google.dev/gemini-api/docs/pricing as fetched on 2026-11-29). The
+  owner's key is on the free tier, so the expected cost is $0; the row is the
+  worst-case guard. The rates double on 2027-01-01: re-check the row after that
+  date. Not `gemini-3.5-flash`, which answered as `gemini-3.6-flash` (an
+  alias); the adapter refuses any other `modelVersion`. v1's unpriced
+  `prices-gemini.json` is unchanged;
+
+- the three Claude profiles' `max_output_tokens` is 16000 (v1: 8000), the GPT
+  profiles' ceiling. dispatch_adapter sends no `thinking` field, so Claude Opus,
+  Sonnet and Haiku 5.5 run their default (adaptive) thinking, which counts as
+  output within `max_tokens`; 8000 left less room for the answer than GPT has.
+  The Anthropic billing qualification record must allow 16000 output tokens for
+  each Claude profile, or every Claude cell is refused before it is sent;
 
 - `run_limits.max_wall_seconds` is 28800, so all 80 cells fit at the 300-second
-  per-call timeout (v1's 14400 stops the plan after 48 cells that each take the full timeout).
-  v2 was refrozen for this on 2026-11-29, before any run or qualified
-  authorization used its first digest; its notes record it;
+  per-call timeout (v1's 14400 stops the plan after 48 cells that each take the
+  full timeout), and `max_usd` is 27, the smallest whole dollar over the new
+  worst case. v2 was refrozen for these on 2026-11-29, before any run or
+  qualified authorization used an earlier digest; its notes record both;
 
 - the three GPT profiles run through Arena (`provider: "arena"`), with the same
   models and settings (`reasoning_effort` medium, `max_output_tokens` 16000);
@@ -50,8 +69,10 @@ Its prices are `tools/comparison/prices-arena.json` (revision
 `arena-dashboard-2026-11-29`), copied from the Arena dashboard's Models page.
 **Re-check them on the dashboard before going live**; a changed rate is a new
 sheet revision and a new manifest. The worst case the runner reserves for the
-whole schedule is in the manifest's notes: about $17.11 for Arena and $6.00 for
-Anthropic, $23.11 in all, under `max_usd` 25.
+whole schedule is in the manifest's notes: about $17.11 for Arena, $8.44 for
+Anthropic and $1.04 for Gemini (a paid-tier guard; the owner's free-tier key is
+expected to cost $0), $26.58 in all, under `max_usd` 27 (and under the $50 Arena
+and $18 Anthropic budgets).
 
 Router models (`coding-router-preview`, `claude-coding-router-preview`, any id
 ending in `router-preview`, and `arena-router`) are refused as profiles: a
@@ -76,7 +97,9 @@ To change the plan, make a new file. A frozen manifest is never edited in place
 3. **Claude profiles.** Keep or drop `claude-sonnet-5-5`, `claude-opus-5-5`,
    `claude-haiku-5-5`. Their prices come from `tools/prices-2.json`. Each
    profile's `max_output_tokens` must not exceed the qualified ceiling in
-   `tools/live_billing_qualification.json` (step 3), and that record's input
+   `tools/live_billing_qualification.json` (step 3; v2 needs 16000 for each
+   Claude profile, since its default adaptive thinking counts as output), and
+   that record's input
    ceiling must cover the prompt (about 58,000 UTF-8 bytes, roughly 15,000 tokens).
 4. **Gemini.** Resolve the model id from current provider documentation. Rename
    the profile (for example `gemini-<model>`), set `model`, `identity_status:
@@ -210,7 +233,10 @@ Two providers also need their adapter's own record:
 - **Gemini:** `tools/gemini_comparison_authorization.json`, qualified as described
   in [the Gemini adapter guide](GEMINI_COMPARISON_ADAPTER.md), with a profile
   entry keyed by the **same profile id** as the manifest, holding the model id,
-  `max_output_tokens` (at least the manifest's) and `input_token_ceiling`.
+  `max_output_tokens` (at least the manifest's) and `input_token_ceiling` (v2:
+  `gemini-3.6-flash`, model `gemini-3.6-flash`, 16000 and 20000), and the
+  `price_revision` and sha256 of `tools/comparison/prices-gemini-2.json`. Like
+  the comparison records, it is written at run time and not committed.
 
 ## 4. Dry run (no key read, no request)
 
@@ -240,8 +266,8 @@ record for each provider, as in section 3, with:
 
 - the same manifest digest;
 - `profiles` listing **all** of that provider's profiles (v2: the four Arena
-  profiles; the three Claude profiles);
-- `max_calls` equal to that count (v2: Arena 4, Anthropic 3), and a
+  profiles; the three Claude profiles; the one Gemini profile);
+- `max_calls` equal to that count (v2: Arena 4, Anthropic 3, Gemini 1), and a
   `spend_allowance_usd` that covers one worst-case cell per profile;
 - its own `approved_at`.
 
@@ -543,8 +569,10 @@ submitted content to improve Google's products; do not send a sealed task set
 you mean to reuse through it.
 
 Harness differences are recorded in the manifest and repeated in `run.json`: OpenAI
-runs at the declared reasoning effort, while Claude (the approved plain-text
-scope) and Gemini (no `thinkingConfig`) expose no reasoning control here; the
+runs at the declared reasoning effort; Claude runs its default (adaptive)
+thinking, since dispatch_adapter's approved plain-text scope sends no `thinking`
+field, and that thinking counts as output within `max_output_tokens`; Gemini
+(no `thinkingConfig`) runs at its model default; neither is controlled here; the
 published pilot ran Codex subagents reading a packet file, while this harness
 sends the packet inline with no tools. Local execution is not evidence of tool
 capability, privacy authorization or zero operating cost; its dollar figure

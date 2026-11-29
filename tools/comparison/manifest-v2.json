@@ -9,7 +9,7 @@
   61
  ],
  "status": "frozen",
- "frozen_at": "2026-11-29T13:39:34.659431+00:00",
+ "frozen_at": "2026-11-29T15:19:25.824083+00:00",
  "task_set": {
   "path": "tests/fixtures/model-comparison/tasks-v1.json",
   "sha256": "b9fd82bd7f349f6a6ca93b74fd14b8c5009e4c3905aac88343b4487039bbcb0a"
@@ -78,12 +78,12 @@
  ],
  "repeats": 5,
  "schedule_seed": "holdshort-comparison-v1:schedule",
- "schedule_sha256": "9176bcda0c0d2319ecb4348b00bb3d844aef4c0356f43d56450e56af56d3a293",
+ "schedule_sha256": "5e7f370a8d17091c0c0f6fdd31ad91f311e19f632e9c1f4435124294ce1e3628",
  "run_limits": {
   "max_calls": 80,
   "max_input_tokens": 5000000,
   "max_output_tokens": 1000000,
-  "max_usd": 25,
+  "max_usd": 27,
   "max_wall_seconds": 28800,
   "per_call_timeout_s": 300
  },
@@ -96,9 +96,9 @@
    "revision": "arena-dashboard-2026-11-29",
    "sha256": "0b1fb58fefc320b83f3be4667a6c250e004575cca2ae51a053b2f32d833e644c"
   },
-  "tools/comparison/prices-gemini.json": {
-   "revision": "gemini-unpriced-template-1",
-   "sha256": "7d4174824a72b31d30c27f0ebb6f9abbbbd2ce8fe10c05694397d2d725be1ff8"
+  "tools/comparison/prices-gemini-2.json": {
+   "revision": "gemini-api-pricing-2026-11-29",
+   "sha256": "3fc58784f15bbdab75c38658a4794e3ddba377a70b6d4d567de96cc1a3d5a29d"
   }
  },
  "profiles": [
@@ -166,7 +166,7 @@
    "identity_status": "pinned",
    "adapter_profile": "cloud-S",
    "settings": {
-    "max_output_tokens": 8000
+    "max_output_tokens": 16000
    },
    "price": {
     "sheet": "tools/prices-2.json",
@@ -174,7 +174,7 @@
    },
    "local": null,
    "notes": [
-    "dispatch_adapter refuses a response naming any other model; no extended thinking in the qualified plain-text scope."
+    "dispatch_adapter refuses a response naming any other model; no thinking field is sent, so the model runs its default (adaptive) thinking, which counts as output within max_output_tokens."
    ]
   },
   {
@@ -184,7 +184,7 @@
    "identity_status": "pinned",
    "adapter_profile": "cloud-O",
    "settings": {
-    "max_output_tokens": 8000
+    "max_output_tokens": 16000
    },
    "price": {
     "sheet": "tools/prices-2.json",
@@ -200,7 +200,7 @@
    "identity_status": "pinned",
    "adapter_profile": "cloud-C",
    "settings": {
-    "max_output_tokens": 8000
+    "max_output_tokens": 16000
    },
    "price": {
     "sheet": "tools/prices-2.json",
@@ -210,21 +210,23 @@
    "notes": []
   },
   {
-   "profile_id": "gemini-unresolved",
+   "profile_id": "gemini-3.6-flash",
    "provider": "gemini",
-   "model": null,
-   "identity_status": "unresolved",
+   "model": "gemini-3.6-flash",
+   "identity_status": "pinned",
    "adapter_profile": null,
    "settings": {
     "max_output_tokens": 16000
    },
    "price": {
-    "sheet": "tools/comparison/prices-gemini.json",
-    "row": "gemini-unresolved"
+    "sheet": "tools/comparison/prices-gemini-2.json",
+    "row": "gemini-3.6-flash"
    },
    "local": null,
    "notes": [
-    "Model id unresolved: resolve it from current provider documentation, qualify it in tools/gemini_comparison_authorization.json under this profile id, and freeze a new manifest. Until then every cell is a recorded refusal."
+    "Resolved by the lead on 2026-11-29 with the owner's approval: two free-tier calls returned modelVersion exactly gemini-3.6-flash. Not gemini-3.5-flash, which answered as gemini-3.6-flash (an alias); Gemini 4 models answered 429 on this free tier (quota exhausted). The adapter refuses any other modelVersion.",
+    "max_output_tokens 16000 as for the GPT profiles: thinking runs at the model default (the adapter refuses thinkingConfig) and counts as output. The owner's key is on the free tier, so the expected cost is $0; the paid-tier row is the worst-case guard and doubles on 2027-01-01.",
+    "The Gemini adapter record (tools/gemini_comparison_authorization.json) is written at run time outside the repository: this profile id, model gemini-3.6-flash, max_output_tokens 16000, input_token_ceiling 20000."
    ]
   },
   {
@@ -258,17 +260,18 @@
  },
  "harness": {
   "arena": "OpenAI Responses API at https://api.arena.ai/v1/responses: one input string, store false, reasoning.effort as declared; no tools, no system or developer message, no caching fields; Arena does no fallback to another model",
-  "anthropic": "Messages API through tools/dispatch_adapter.py: one user message, no system prompt, no cache_control and no extended thinking (outside its qualified plain-text scope), service_tier standard_only, inference_geo global",
-  "gemini": "generateContent through tools/gemini_adapter.py: one user text part, no systemInstruction and no thinkingConfig (the adapter refuses it), so any thinking runs at the model default",
-  "reasoning_controls": "reasoning settings are provider-specific and not equivalent: medium effort for the GPT profiles, the model default for DeepSeek, none available for Claude or Gemini in these scopes",
+  "anthropic": "Messages API through tools/dispatch_adapter.py: one user message, no system prompt, no cache_control and no thinking field (outside its qualified plain-text scope), so the model runs its default (adaptive) thinking, which counts as output within max_output_tokens 16000; service_tier standard_only, inference_geo global",
+  "gemini": "generateContent through tools/gemini_adapter.py: one user text part, no systemInstruction and no thinkingConfig (the adapter refuses it), so thinking runs at the model default and counts as output within max_output_tokens 16000; the response's modelVersion must equal the qualified model",
+  "reasoning_controls": "reasoning settings are provider-specific and not equivalent: medium effort for the GPT profiles, the model default for DeepSeek, default (adaptive) thinking with no control sent for Claude, and none for Gemini in these scopes (the adapter refuses thinkingConfig)",
   "cohort_difference": "the published pilot ran Codex subagents reading a packet file; this harness sends the packet inline over each provider API with no tool access"
  },
  "notes": [
-  "Changed from v1: the three GPT profiles run through Arena (provider arena, same models and settings), priced from tools/comparison/prices-arena.json; the open-weight arm (#60) is deepseek-v4p1-flash-1017 through Arena instead of the unresolved local profile. Task set, key, repeats, order conditions, protocol and the Claude profiles are unchanged; of the run limits only max_wall_seconds changed (see the refreeze note).",
-  "Worst case, the reservation the runner makes before each call (input tokens bounded by the prompt's UTF-8 bytes at the longest run id, output by max_output_tokens, at the pinned rates): Arena $17.11, Anthropic $6.00, $23.11 in all, under run_limits.max_usd 25 and the owner's budgets ($50 Arena, $18 Anthropic). Set each authorization's spend_allowance_usd within its budget.",
-  "Gemini stays unresolved, as in v1: its 10 cells are recorded refusals until the owner resolves the model id, a priced row and its adapter record and freezes a new manifest.",
+  "Changed from v1: the three GPT profiles run through Arena (provider arena, same models and settings), priced from tools/comparison/prices-arena.json; the open-weight arm (#60) is deepseek-v4p1-flash-1017 through Arena instead of the unresolved local profile; Gemini is gemini-3.6-flash (v1: unresolved). Task set, key, repeats, order conditions and protocol are unchanged; the Claude profiles' max_output_tokens is 16000 (was 8000), and of the run limits max_wall_seconds and max_usd changed (see the refreeze notes).",
+  "Worst case, the reservation the runner makes before each call (input tokens bounded by the prompt's UTF-8 bytes at the longest run id, output by max_output_tokens, at the pinned rates): Arena $17.11, Anthropic $8.44, Gemini $1.04 (paid-tier guard; the free tier is expected to cost $0), $26.58 in all, under run_limits.max_usd 27 and the owner's budgets ($50 Arena, $18 Anthropic). Set each authorization's spend_allowance_usd within its budget.",
+  "Gemini is resolved in this revision: gemini-3.6-flash (see its profile notes), priced from tools/comparison/prices-gemini-2.json at the paid-tier rates as the worst-case guard (the owner's key is on the free tier). Its free tier answers 429 when a quota is exhausted and 503 at high demand: each is a failed cell with no retry, and a 429 before the profile's first answer stops the profile.",
   "Arena rates are from the dashboard on 2026-11-29; re-check them before going live. Direct Arena models need purchased credit or \"all models\" promotional credit; router-only promotional credit does not pay for them (a direct-model call is then refused, for example HTTP 402 paid_credits_required).",
-  "Refrozen on 2026-11-29 before any run or qualified authorization had used digest aca2e888fac1867263ba151f13297b95c2e84727c1d344682a6357c7dfb44a5a (gap audit G12): run_limits.max_wall_seconds 14400 -> 28800, so the 80 scheduled cells at per_call_timeout_s 300 (24000 s) fit with 4800 s of margin, and the Arena credit note above is corrected. Profiles, prices, task set, key and schedule are unchanged, so the worst case above is unchanged."
+  "Refrozen on 2026-11-29 before any run or qualified authorization had used digest aca2e888fac1867263ba151f13297b95c2e84727c1d344682a6357c7dfb44a5a (gap audit G12): run_limits.max_wall_seconds 14400 -> 28800, so the 80 scheduled cells at per_call_timeout_s 300 (24000 s) fit with 4800 s of margin, and the Arena credit note above is corrected. Profiles, prices, task set, key and schedule are unchanged, so the worst case above is unchanged.",
+  "Refrozen again on 2026-11-29 before any run or qualified authorization had used digest 5557e92c1077d67c2e4ae619a48a17dc8b452ca811cd5fdfaa4b1b717dfb3743 (review S2-2 and the owner's Gemini approval): dispatch_adapter sends no thinking field, so Claude Opus, Sonnet and Haiku 5.5 think adaptively within max_tokens, and the Claude profiles' max_output_tokens is 16000 (was 8000), the GPT profiles' ceiling; the Gemini profile is resolved to gemini-3.6-flash with a priced row; run_limits.max_usd is the smallest whole dollar over the new worst case (27, was 25). The Anthropic billing qualification record must allow 16000 output tokens for each Claude profile."
  ],
- "manifest_sha256": "5557e92c1077d67c2e4ae619a48a17dc8b452ca811cd5fdfaa4b1b717dfb3743"
+ "manifest_sha256": "1195105b3148510d93d4bdfa37eea816aafd6f027b8f0422971cddb71487790e"
 }
