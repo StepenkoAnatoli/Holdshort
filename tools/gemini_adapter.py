@@ -16,12 +16,15 @@ egress. It does three things and nothing else:
   3. freezes the trial plan over the *same* subject pack and oracle as the
      comparison cohort, so a later run is comparable rather than a new task set.
 
-No network transport is implemented here: `MockTransport` is the offline stand-in.
-`build_dispatch_fn` needs a caller-supplied transport *and* a host authorization
-record; the checked-in record is deliberately `unqualified`, so an ordinary run
-refuses before any request could be made (issue #59: real egress is off by
-default and outside ordinary CI). The bindings a future live comparison must satisfy are in
-docs/GEMINI_COMPARISON_ADAPTER.md.
+`MockTransport` is the offline stand-in. `live_transport()` is the only network
+path: it loads the host authorization record first and refuses unless the record
+is `qualified`, then posts only to the record's destination. The checked-in
+record is deliberately `unqualified`, so an ordinary run refuses before any
+request could be made (issue #59: real egress is off by default and outside
+ordinary CI). `build_dispatch_fn` still needs a caller-supplied transport. The
+model comparison runner (tools/comparison_runner.py) also requires `--live` and
+its own per-provider comparison authorization. The bindings a live comparison
+must satisfy are in docs/GEMINI_COMPARISON_ADAPTER.md.
 """
 from __future__ import annotations
 
@@ -29,7 +32,10 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Callable, Dict, NamedTuple, Optional
 
@@ -428,6 +434,68 @@ def _text_tokens(details, field: str) -> int:
     return total
 
 
+LIVE_TIMEOUT_S = 120
+_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+
+
+def _no_redirect_opener():
+    # Redirects would carry the key header to another origin; dispatch_core refuses them.
+    try:
+        import dispatch_core as dc
+    except ImportError:
+        from tools import dispatch_core as dc
+    return dc.build_opener()
+
+
+def live_transport(api_key: str, *, authorization_path: Path = AUTHORIZATION_PATH,
+                   timeout_s: float = LIVE_TIMEOUT_S, opener=None) -> Callable:
+    """The live generateContent transport, or a refusal before any request.
+
+    It refuses unless the authorization record is `qualified` (load_authorization),
+    the key is non-empty and the timeout finite; each call refuses again if the
+    record changed or the model is not one the record qualifies. It posts only to
+    the record's destination, sends the key in `x-goog-api-key`, never follows a
+    redirect and never echoes a response body in an error. A transport failure
+    carries unknown counts (None): whether the provider billed it is not known.
+    """
+    record = load_authorization(authorization_path)
+    if type(api_key) is not str or not api_key.strip():
+        raise GeminiRefused("no Gemini API key supplied; refusing live egress")
+    if (type(timeout_s) not in (int, float) or isinstance(timeout_s, bool)
+            or not math.isfinite(timeout_s) or timeout_s <= 0):
+        raise GeminiRefused("timeout_s must be a finite positive number")
+    snapshot = _authorization_digest(authorization_path)
+    models = {entry["model"] for entry in record["profiles"].values()}
+    http = opener or _no_redirect_opener()
+
+    def transport(mapped, model):
+        if _authorization_digest(authorization_path) != snapshot:
+            raise GeminiRefused("authorization record changed; rebuild the transport",
+                                input_tokens=0, output_tokens=0)
+        if model not in models or not _MODEL_ID.fullmatch(model) or mapped.get("model") != model:
+            raise GeminiRefused("model is not qualified by the authorization record",
+                                input_tokens=0, output_tokens=0)
+        request = urllib.request.Request(
+            method="POST", url=f"{record['destination']}/v1beta/models/{model}:generateContent",
+            data=json.dumps(mapped["body"]).encode("utf-8"),
+            headers={"x-goog-api-key": api_key, "content-type": "application/json"})
+        try:
+            with http.open(request, timeout=timeout_s) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            code = error.code
+            error.close()
+            raise GeminiRefused(f"Gemini HTTP request failed with status {code}; usage is unknown") from None
+        except urllib.error.URLError:
+            raise GeminiRefused("Gemini connection failed; usage is unknown") from None
+        except (ValueError, UnicodeError):
+            raise GeminiRefused("Gemini response is not valid JSON; usage is unknown") from None
+
+    transport.is_live = True
+    transport.endpoint = record["destination"]
+    return transport
+
+
 def _refuse_count(profile_id: str, request: str) -> int:
     # Even a record that names a count endpoint does not enable one: this module
     # implements no counting transport, so the dispatcher must block instead of
@@ -442,15 +510,16 @@ def build_dispatch_fn(*, authorization_path: Path = AUTHORIZATION_PATH,
                       max_output_tokens: int = MAX_OUTPUT_TOKENS_DEFAULT) -> Callable:
     """Return a dispatcher-compatible `dispatch_fn`, or refuse.
 
-    `transport` is mandatory: this module ships no egress path at all, so a real
-    comparison stays a separate, explicitly authorized change.
+    `transport` is mandatory: the only egress path is `live_transport()`, which
+    refuses unless the authorization record is qualified.
     """
     _positive_int(max_output_tokens, "max_output_tokens")
     if transport is not None and not callable(transport):
         raise GeminiRefused("transport must be callable")
     if transport is None:
-        raise GeminiRefused("real Gemini egress is not implemented or authorized; a mock "
-                            "transport is required (issue #59 keeps egress off by default)")
+        raise GeminiRefused("no transport supplied: pass a mock transport, or live_transport(), which "
+                            "refuses unless the authorization record is qualified (issue #59 keeps "
+                            "egress off by default)")
     record = load_authorization(authorization_path)
     snapshot = _authorization_digest(authorization_path)
     profiles = record["profiles"]

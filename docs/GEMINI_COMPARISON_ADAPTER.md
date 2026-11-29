@@ -1,16 +1,22 @@
-# Gemini comparison adapter (offline preparation)
+# Gemini comparison adapter
 
-Status: **offline preparation only** (issue #59). No Gemini destination, model id,
-price configuration or accounting scope is authorized in this repository. The
-adapter ships no network transport (only the offline `MockTransport`), the
+Status: **offline-tested, egress gated** (issue #59). No Gemini destination, model
+id, price configuration or accounting scope is authorized in this repository: the
 checked-in authorization record is `unqualified`, and every test is mock-only —
-`provider_calls: 0`. A live
-comparison is a separate, explicitly authorized change (see *Bindings* below).
+`provider_calls: 0`. The adapter has one network path, `live_transport()`, which
+loads the record first and refuses unless it is `qualified`; it posts only to the
+record's destination, sends the key in `x-goog-api-key`, refuses redirects and
+never echoes a response body. The model comparison runner
+(`tools/comparison_runner.py`) reaches it only with `--live`, `GEMINI_API_KEY`
+and a qualified comparison authorization bound to the frozen manifest (see
+[the model comparison runbook](MODEL_COMPARISON_RUNBOOK.md)). A live comparison
+remains a separate, explicitly authorized step (see *Bindings* below).
 
-Files: `tools/gemini_adapter.py` (mapping, gates and a `MockTransport` for dry
-runs and tests), `tools/gemini_comparison_authorization.json` (the unqualified
-host record), `tools/test_gemini_adapter.py` (38 mock tests, in the regression
-gate).
+Files: `tools/gemini_adapter.py` (mapping, gates, a `MockTransport` for dry runs
+and tests, and the gated `live_transport()`), `tools/gemini_comparison_authorization.json`
+(the unqualified host record), `tools/test_gemini_adapter.py` (38 mock tests, in
+the regression gate; the live transport's refusals are pinned in
+`tools/test_model_comparison.py`).
 
 ## What it maps
 
@@ -99,7 +105,8 @@ reconcile.
 - **price and accounting** — the record lacks `price_revision` or the sha256 of
   the price configuration, or its scope/currency is not
   `provider-reported-tokens` / `USD`;
-- **transport** — none supplied (this module has no network path);
+- **transport** — none supplied (`build_dispatch_fn` never builds one itself;
+  `live_transport()` is the only network path and refuses an unqualified record);
 - **change during a run** — the record's sha256 is recompared before every call,
   so an edited qualification stops the adapter instead of being half-honored;
 - **token counting** — `count_tokens` always refuses, because no counting
@@ -163,5 +170,12 @@ run, the host must supply and review:
 7. **Protocol and evidence** — the calibration protocol's freeze, run id,
    judging profile and readings, plus a spend allowance recorded before launch.
 
-Until all seven exist, `tools/gemini_adapter.py status` and
-`build_dispatch_fn` refuse, and the regression gate runs only the mock tests.
+Until all seven exist, `tools/gemini_adapter.py status`, `live_transport()` and
+`build_dispatch_fn` refuse, and the regression gate runs only the mock tests. For
+the model comparison, items 5 and 6 do not apply: `tools/comparison_runner.py`
+reserves a worst case from the prompt's byte count and the declared output
+ceiling instead of a token count, and records unknown usage as null itself.
+The comparison uses the frozen policy task set of
+[the model comparison runbook](MODEL_COMPARISON_RUNBOOK.md), the same packet and
+oracle as its OpenAI, Claude and local arms; `frozen_trial_plan()` remains the
+calibration-pack plan.
