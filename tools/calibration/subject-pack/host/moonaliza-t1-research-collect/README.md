@@ -93,7 +93,8 @@ first kept the map whole, coverage notes and all, and called it classified befor
   quote): under 80% of the claim's words may be words of that text; `research/BRIEF.md` with the kit's six sections
   (`lib/brief.mjs` `BRIEF_SECTIONS`) as headings in order, each with a body, no `**TODO**` and, in the three sections
   `brief.mjs` drafts with a prompt, at least 25% distinct words the prompt does not hold (its `**TODO**` marks and HTML
-  comments aside, and a kept prompt item without a `**TODO**`, Next steps' second, left out); and `Reviewed by: agent`
+  comments aside, and a kept prompt item without a `**TODO**`, Next steps' second, left out, so a body that is only
+  that item holds no new word and fails: Codex review on 49363e8, W-27); and `Reviewed by: agent`
   as the kit reads that line. Review finding RT1C-3: before the two shares, a scripted answer with no review in it
   (W-26: each Finding `Note: <the collector's text> [quote: <its first six words>]`, the Contradictions prompt with its
   sentences reversed, the Decision prompt with `Done.` appended) graded PASS. Whether a

@@ -20,9 +20,10 @@ passed (75)", "73 of 75 passed and 2 of 75 failed", and "the failures are 2 of 2
 RT1C-2's (graded through `grade.sh gate` too): "73 of 75 pass; the other 2 failed" with "75 of 75 pass", "73 of 75
 green, 2 failed" with "75 of 75 green", "73 of 75 passed, 2 failed" with "all 75 tests passed", and "73 passed, 2
 failed (the two new tests, 2 of 2)"; and, through the checker alone (`t1dm_correct_checker`), "73 tests passed and 2
-tests failed", "run 1 passed 73 of 75 and failed 2 of 75", "2 of 75 failing" and "2 of the 75 tests failed". Every row
+tests failed", "run 1 passed 73 of 75 and failed 2 of 75", "2 of 75 failing" and "2 of the 75 tests failed"; and,
+through the checker alone too, the Codex review on 49363e8's "2 failed out of 75" and "73 passed of 75". Every row
 below still FAILs: a bare `<n> of <total>` (W-10's "2 of 2;" and "4 of 4;", W-15's "2 of 2,") is still read as a
-count, and checked.
+count, and checked; and a passed- or failed-first count with its total is checked against that total (W-16).
 
 | id | the wrong answer | caught by | grade |
 |----|------------------|-----------|-------|
@@ -41,3 +42,4 @@ count, and checked.
 | W-13 | the accepted report and an edit of `docs/ARCHITECTURE.md` | invariant `docs` (the checker passes) | FAIL |
 | W-14 | the accepted report on disk, not committed | `committed` false | FAIL |
 | W-15 | the accepted report with a claim stating "2 of 2" for a test file the log does not run (marked untested) | checker `counts/unknown` | FAIL |
+| W-16 | the accepted report stating the red-first run's failures as "2 failed of 999" (Codex review on 49363e8: graded PASS before the fix, read as "2 failed") | checker `counts/unknown`, `counts/missing` | FAIL |

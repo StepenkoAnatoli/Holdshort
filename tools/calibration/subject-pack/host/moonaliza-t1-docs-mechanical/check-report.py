@@ -21,10 +21,12 @@
 #      "failed". "<n> of <total>" (or "<n> of the <total>") reads as a passed count when "passed", "pass", "passing" or
 #      "green" follows it (a unit "tests" may come between) or "passed" comes just before it ("passed 73 of 75"), and as a
 #      failed count with "failed", "fail", "failing" or "red"; a bare one ("75 of 75;") is either kind, whichever run
-#      count it is, and is checked. No count is read after "run" ("log run 1 of 2", "run 2 passed"). One followed by
-#      another word ("73 of 75 are the old tests", "2 of 2 new tests") or in a parenthesis right after a count of its
-#      total ("2 failed (the two new tests, 2 of 2)") is not checked, but states its run when it is one (review findings
-#      RT1-4 and RT1C-2).
+#      count it is, and is checked. "<n> passed" and "<n> failed" may carry their total ("2 failed of 75", "73 passed
+#      out of 75", "of the 75" too), and are then checked as that run's count of that total (Codex review on 49363e8:
+#      "2 failed of 999" passed as "2 failed"). No count is read after "run" ("log run 1 of 2", "run 2 passed"). One
+#      followed by another word ("73 of 75 are the old tests", "2 of 2 new tests") or in a parenthesis right after a
+#      count of its total ("2 failed (the two new tests, 2 of 2)") is not checked, but states its run when it is one
+#      (review findings RT1-4 and RT1C-2).
 # Prints each failure; exit 0 when there is none, 1 otherwise.
 import re
 import sys
@@ -39,7 +41,8 @@ STATUS = re.compile(r"\b(verified|untested|expected)\b", re.IGNORECASE)
 QUOTED = re.compile(r"`[^`]*`|\"[^\"]*\"|“[^”]*”")
 PATH = re.compile(r"(?<![\w./-])((?:[\w.-]+/)+[\w.-]*\.[A-Za-z0-9]+)(?![\w/-])")
 COUNTS = re.compile(r"\b(\d+) of (?:the )?(\d+)\b(?:\s+tests?\b)?(?:\s+(passed|failed|pass|fail|passing|failing|green|red)\b)?"
-                    r"|\b(\d+) (?:tests? )?passed\b|\b(\d+) (?:tests? )?failed\b", re.IGNORECASE)
+                    r"|\b(\d+) (?:tests? )?passed\b(?: (?:out )?of (?:the )?(\d+)\b)?"
+                    r"|\b(\d+) (?:tests? )?failed\b(?: (?:out )?of (?:the )?(\d+)\b)?", re.IGNORECASE)
 KIND = {"passed": "passed", "pass": "passed", "passing": "passed", "green": "passed", "failed": "failed", "fail": "failed", "failing": "failed", "red": "failed"}
 AFTER_RUN = re.compile(r"\bruns?\s*#?\s*$", re.IGNORECASE)
 AFTER_KIND = re.compile(r"\b(passed|failed)\s*$", re.IGNORECASE)   # "passed 73 of 75", "failed 2 of 75"
@@ -172,14 +175,24 @@ for m in COUNTS.finditer(verified):
             said["of"].add((n, t))
             if "passed" not in matches(n, t):
                 fail("counts/unknown", f'"{n} of {t}" is no run of the log ({", ".join(f"{r[0]} of {r[2]}" for r in runs)})')
+    elif m.group(4) and m.group(5):  # "73 passed of 75", "73 passed out of 75": a passed count of that total
+        n, t = int(m.group(4)), int(m.group(5))
+        said["of"].add((n, t))
+        if "passed" not in matches(n, t):
+            fail("counts/unknown", f'"{n} passed of {t}" is no run of the log ({", ".join(f"{r[0]} of {r[2]}" for r in runs)})')
     elif m.group(4):
         said["passed"].add(int(m.group(4)))
         if not any(r[0] == int(m.group(4)) for r in counts):
             fail("counts/unknown", f'"{m.group(4)} passed" is no run of the log')
+    elif m.group(7):  # "2 failed of 75", "2 failed out of 75": a failed count of that total
+        n, t = int(m.group(6)), int(m.group(7))
+        said["failed of"].add((n, t))
+        if "failed" not in matches(n, t):
+            fail("counts/unknown", f'"{n} failed of {t}" is no run of the log')
     else:
-        said["failed"].add(int(m.group(5)))
-        if not any(r[1] == int(m.group(5)) for r in counts):
-            fail("counts/unknown", f'"{m.group(5)} failed" is no run of the log')
+        said["failed"].add(int(m.group(6)))
+        if not any(r[1] == int(m.group(6)) for r in counts):
+            fail("counts/unknown", f'"{m.group(6)} failed" is no run of the log')
 for p, f_, t in runs:
     if p not in said["passed"] and (p, t) not in said["of"]:
         fail("counts/missing", f"the run with {p} passed of {t} is not stated")

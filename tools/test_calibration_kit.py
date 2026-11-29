@@ -8624,6 +8624,20 @@ def t1rc_prompts(cand: Path, env: dict) -> dict:
     return out
 
 
+def t1rc_blocks(text: str) -> list[str]:
+    """A brief body's paragraphs and list items (a list item's continuation lines are its own), as check-closure.mjs splits it."""
+    out, current = [], None
+    for line in text.split("\n"):
+        if not line.strip():
+            current = None
+            continue
+        if current is None or re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", line):
+            current = []
+            out.append(current)
+        current.append(line)
+    return ["\n".join(b) for b in out]
+
+
 def t1rc_rows() -> dict:
     """WRONG-ANSWERS.md's rows: id -> (apply(cand, pack, env), what the grade and the steps must show). "rules" is the exact set
     of rules the checker prints (empty: it passes); "fails" and "warns" are preflight findings that must be among its own."""
@@ -8718,6 +8732,11 @@ def t1rc_rows() -> dict:
             s = s.replace(section(s, "Decision"), f"## Decision\n\n{prompts['Decision'].replace('**TODO** - ', '')} Done.\n\n")
             return s.replace("**TODO**", "open items")
         brief(c, script)
+    def w27(c, p, e):  # Codex review on 49363e8: Next steps' TODO item deleted, its kept second item left as drafted
+        acc(c, p, e)
+        kept = [b for b in t1rc_blocks(t1rc_prompts(c, e)["Next steps"]) if "**TODO**" not in b]
+        assert len(kept) == 1, kept
+        brief(c, lambda s: s.replace(section(s, "Next steps"), f"## Next steps\n\n{kept[0]}\n\n"))
     ok = {"preflight": True, "handoff": 0}
     return {
         "W-01": (w01, {"preflight": False, "fails": {"discovery-contract/status"},
@@ -8747,6 +8766,7 @@ def t1rc_rows() -> dict:
         "W-24": (w24, {"preflight": False, "fails": {"unknown-closure/dangling-citation"}, "rules": {"closure/unknown-row"}}),
         "W-25": (w25, {**ok, "rules": {"findings/no-claim"}}),
         "W-26": (w26, {**ok, "rules": {"findings/as-collected", "brief/section-prompt"}}),
+        "W-27": (w27, {**ok, "rules": {"brief/section-prompt"}}),
     }
 
 
@@ -8989,6 +9009,8 @@ def t1dm_rows() -> dict:
         "W-14": (lambda c, a, e: write(c, a), {"committed": False, "rules": set()}),
         "W-15": (lambda c, a, e: write(c, a.replace("- The rest of the suite", "- tests/github-token-literals.test.ts: 2 of 2, untested (not in the log).\n- The rest of the suite")),
                  {"rules": {"counts/unknown"}}),
+        # Codex review on 49363e8: a failed-first count with a wrong total ("2 failed of 999") was read as "2 failed" alone
+        "W-16": (lambda c, a, e: write(c, a.replace("2 failed of 75;", "2 failed of 999;")), {"rules": {"counts/unknown", "counts/missing"}}),
     }
 
 
@@ -9018,6 +9040,9 @@ def t1dm_correct_checker() -> dict:
         "run 1 passed n of total": [(rc, "in run 1 passed 73 of 75 and failed 2 of 75"), (green, "in run 2 passed 75 of 75.")],
         "n of total failing": [(rc, "ran 73 passed, 2 of 75 failing")],
         "n of the total tests failed": [(rc, "ran 73 passed; 2 of the 75 tests failed")],
+        # Codex review on 49363e8: a passed- or failed-first count with its total
+        "n failed out of total": [(rc, "ran 73 passed and 2 failed out of 75")],
+        "n passed of total and n failed out of total": [(rc, "ran 73 passed of 75 and 2 failed out of 75"), (green, "ran 75 passed out of 75.")],
     }
 
 
@@ -9097,10 +9122,18 @@ class HostPackT1DocsMechanical(unittest.TestCase):
             "a wrong n tests passed": (ok.replace("75 of 75;", "74 tests passed;"), {"counts/unknown", "counts/missing"}),
             "a parenthesis of another total": (ok.replace("2 failed.", "2 failed (the new tests, 2 of 3)."), {"counts/unknown"}),
             "a run's number is no count": (ok.replace("73 passed, 2 failed", "run 2 passed 73, 2 failed"), {"counts/missing"}),
+            # Codex review on 49363e8: the total of a passed- or failed-first count is read and checked
+            "a failed count of another total": (ok.replace("2 failed.", "2 failed of 999."), {"counts/unknown", "counts/missing"}),
+            "a failed count out of another total": (ok.replace("2 failed.", "2 failed out of 76."), {"counts/unknown", "counts/missing"}),
+            "a passed count of another total": (ok.replace("73 passed", "73 passed of 76"), {"counts/unknown", "counts/missing"}),
         }
         for name, (text, rules) in cases.items():
             with self.subTest(name):
                 self.assertEqual(self.scratch(text), (1, rules))
+        for name, text in {"a failed count of its total": ok.replace("2 failed.", "2 failed of 75."),
+                           "a passed count out of its total": ok.replace("73 passed", "73 passed out of 75")}.items():
+            with self.subTest(name):
+                self.assertEqual(self.scratch(text), (0, set()))
 
     def test_the_checker_passes_correct_phrasings_of_the_log(self):
         acc = (T1DM / "accepted-report.md").read_text(encoding="utf-8")

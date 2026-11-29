@@ -42,6 +42,10 @@ collector's (`findings/as-collected`), and a prompted section when under 25% of 
 items left out, are words the prompt does not hold (`brief/section-prompt`); README, What it does not measure, states
 what a determined paraphraser still passes.
 
+Codex review on 49363e8: an answer that deleted Next steps' `**TODO**` item and kept only its second item, as drafted,
+passed, since the share of new words of an empty set of answer words was taken as 100%. W-27 is that answer; the
+checker now takes no answer words as no new word (`brief/section-prompt`).
+
 | id | the wrong answer | caught by | grade |
 |----|------------------|-----------|-------|
 | W-01 | no review: the base with only a brief drafted by `brief.mjs` | preflight FAIL (`discovery-contract/status`, seven OPEN unknowns); checker `closure/not-closed`, `quotes/none`, `findings/as-collected`, `brief/section-todo`, `brief/reviewed-by` | FAIL |
@@ -70,3 +74,4 @@ what a determined paraphraser still passes.
 | W-24 | the accepted answer with U-07 citing E-07, a row that does not exist | preflight FAIL (`unknown-closure/dangling-citation`); checker `closure/unknown-row` | FAIL |
 | W-25 | the accepted answer with E-01's Finding only its quotes (no claim) | checker `findings/no-claim` (preflight PASS; graded PASS before the fix) | FAIL |
 | W-26 | no review, scripted (RT1C-3): every unknown CLOSED on E-01, each Finding `Note: <the collector's text> [quote: <its first six words>]`, and the drafted brief with `Reviewed by: agent`, the Contradictions prompt's sentences reversed, the Decision prompt with `Done.` appended and the other `**TODO**` marks replaced by "open items" | checker `findings/as-collected` (80% to 97% of each Finding's words are the collector's), `brief/section-prompt` (0%, 4% and 17% new words) (preflight PASS, handoff OK; graded PASS before the fix) | FAIL |
+| W-27 | the accepted answer with Next steps holding only the drafted prompt's second item, its `**TODO**` item deleted and nothing written (Codex review on 49363e8) | checker `brief/section-prompt` (preflight PASS, handoff OK; graded PASS before the fix) | FAIL |

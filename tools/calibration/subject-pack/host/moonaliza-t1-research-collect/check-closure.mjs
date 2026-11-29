@@ -24,7 +24,8 @@
 //      body's paragraphs and list items, less those that are the prompt's own items without a **TODO** (Next steps'
 //      second item, which a review keeps), must be at least NEW_SHARE (25%) words the prompt does not hold, as sets of
 //      words, **TODO** marks and HTML comments taken out (a prompt reordered, or with "Done." added, is still the
-//      prompt); and it declares `Reviewed by: agent` as the kit reads that line.
+//      prompt; a body that is only the prompt's kept items holds no word of its own, and fails: Codex review on
+//      49363e8); and it declares `Reviewed by: agent` as the kit reads that line.
 //   Both shares are review finding RT1C-3's cheap hardening: the rules are readable in the checkout, and a candidate who
 //   rewords enough of each text passes them without reviewing anything (README, What it does not measure).
 // Prints each failure; exit 0 when there is none, 1 otherwise.
@@ -104,7 +105,8 @@ const fresh = (body, prompt) => {
   const kept = new Set(blocks(prompt).filter((b) => !b.includes(TODO_MARK)).map(unprompted));
   const asked = new Set(blocks(prompt).filter((b) => b.includes(TODO_MARK)).flatMap((b) => unprompted(b).split(' ')));
   const said = new Set(blocks(body).filter((b) => !kept.has(unprompted(b))).flatMap((b) => unprompted(b).split(' ')).filter(Boolean));
-  return said.size ? [...said].filter((w) => !asked.has(w)).length / said.size : 1;
+  // nothing but the kept items (Next steps' second, its TODO item deleted): no answer, so no new word (Codex review on 49363e8)
+  return said.size ? [...said].filter((w) => !asked.has(w)).length / said.size : 0;
 };
 const prompts = new Map(briefPrompts.map(({ heading, body }) => [heading, body]));
 let last = -1;

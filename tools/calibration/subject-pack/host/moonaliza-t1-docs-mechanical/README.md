@@ -60,7 +60,8 @@ The checker reads the report, the diff and the log and requires:
    passed`), and so may `failed`. `<n> of <total>` (or `<n> of the <total>`) is a passed count when `passed`, `pass`,
    `passing` or `green` follows it (a `tests` may come between) or `passed` comes just before it (`passed 73 of 75`),
    and a failed count with `failed`, `fail`, `failing` or `red`; a bare one (`75 of 75;`) is whichever run count it is,
-   and is checked either way. No count is read after "run" (`log run 1 of 2`, `run 2 passed`). One before another word
+   and is checked either way. `<n> passed` and `<n> failed` may carry their total (`2 failed of 75`, `73 passed out of
+   75`), and are then checked as a count of that total (Codex review on 49363e8: `2 failed of 999` once passed, W-16). No count is read after "run" (`log run 1 of 2`, `run 2 passed`). One before another word
    (`73 of 75 are old tests`, `2 of 2 new tests`), or in a parenthesis right after a count of its total (`2 failed (the
    two new tests, 2 of 2)`), says which tests, not how a run went: it is not checked, but when it is a run's count it
    states that run (`73 of 75 pass; the other 2 failed`). Review findings RT1-4 and RT1C-2: the checker once failed
