@@ -14,7 +14,13 @@ refuses, naming the field, when:
     undeclared setting is never dropped or passed through);
   * a profile names a router model (`arena-router`, or an id ending in
     `router-preview`): a router hides which model served the request, so its
-    identity is unobservable;
+    identity is unobservable. The one exemption is a `kind: "router"` profile
+    in a manifest that declares itself a router exhibit (`exhibit:
+    "router-black-box"`, every profile a router): a black-box exhibit, never a
+    comparison profile. Its observed model must equal its
+    `expected_observed_model` (itself a router id, so no real model id can
+    satisfy it), its price is the provider-reported cost (unverifiable, no
+    sheet row) under a declared per-call ceiling;
   * fewer than five fresh-context repeats are declared, an order condition is
     not a permutation of the task set, or the schedule differs from the one the
     seed derives;
@@ -74,9 +80,15 @@ LIMIT_FIELDS = ("max_calls", "max_input_tokens", "max_output_tokens", "max_usd",
 TOP_FIELDS = {"schema_version", "manifest_id", "issues", "status", "frozen_at", "task_set", "answer_key",
               "policy_sources", "order_conditions", "repeats", "schedule_seed", "schedule_sha256",
               "run_limits", "price_sheets", "profiles", "protocol", "harness", "notes", "manifest_sha256"}
+OPTIONAL_TOP_FIELDS = {"exhibit"}
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}")
 # Router models answer as `arena-router` and hide which model served the request.
 ROUTER_MODEL = re.compile(r"arena-router|.*router-preview")
+# A manifest that declares itself a router exhibit holds only `kind: "router"` profiles: a black box measured
+# on its own, excluded from model tables and model-versus-model differences.
+ROUTER_EXHIBIT = "router-black-box"
+PROFILE_KINDS = ("model", "router")
+ROUTER_PRICE_FIELDS = {"basis", "verifiable", "per_call_ceiling_usd"}
 
 
 class ManifestError(ValueError):
@@ -125,6 +137,33 @@ def guard_router(model, what: str) -> None:
                 "identity is unobservable and it cannot be a comparison profile")
 
 
+def is_router(profile) -> bool:
+    return isinstance(profile, dict) and profile.get("kind") == "router"
+
+
+def guard_router_profile(profile: dict, exhibit) -> None:
+    """A `kind: "router"` profile is exempt from guard_router only here: in a router exhibit, through Arena, with
+    a router id requested and a router id expected back, priced by the provider's report under a ceiling."""
+    pid = profile["profile_id"]
+    if exhibit != ROUTER_EXHIBIT:
+        _refuse(f"profile {pid}: a router profile is allowed only in a manifest that declares itself a router "
+                f"exhibit (exhibit {ROUTER_EXHIBIT!r}); it is never a comparison profile")
+    if profile["provider"] != "arena":
+        _refuse(f"profile {pid}: a router profile runs through arena")
+    if type(profile["model"]) is not str or not ROUTER_MODEL.fullmatch(profile["model"]):
+        _refuse(f"profile {pid}: a router profile requests a router model id")
+    expected = profile["expected_observed_model"]
+    if type(expected) is not str or not TOKEN.fullmatch(expected) or not ROUTER_MODEL.fullmatch(expected):
+        _refuse(f"profile {pid}: expected_observed_model must be a router id (such as arena-router), so that no "
+                "model's id can satisfy the router's identity check")
+    price = profile["price"]
+    ceiling = price.get("per_call_ceiling_usd") if isinstance(price, dict) else None
+    if (not isinstance(price, dict) or set(price) != ROUTER_PRICE_FIELDS or price["basis"] != "provider-reported"
+            or price["verifiable"] is not False or type(ceiling) not in (int, float) or not 0 < ceiling <= 100):
+        _refuse(f"profile {pid}: a router profile's price is exactly {{basis: provider-reported, verifiable: false, "
+                "per_call_ceiling_usd: a positive ceiling}}, with no price-sheet row (the serving model is unknown)")
+
+
 def guard_settings(profile: dict) -> None:
     """Refuse any setting the provider's transport does not model."""
     provider = profile["provider"]
@@ -155,7 +194,7 @@ def guard_price_rows(doc: dict, root: Path) -> None:
     """Refuse a resolved, priced profile whose price row is missing, names no model or another model."""
     for profile in doc["profiles"]:
         ref, pid = profile["price"], profile["profile_id"]
-        if ref is None or profile["identity_status"] == "unresolved":
+        if ref is None or profile["identity_status"] == "unresolved" or is_router(profile):
             continue
         try:
             sheet = cp.read_json(root / ref["sheet"], doc["price_sheets"][ref["sheet"]]["sha256"])
@@ -176,11 +215,15 @@ def guard_price_rows(doc: dict, root: Path) -> None:
                 "priced for another model would reserve the wrong worst case")
 
 
-def _profile(profile, sheets: dict) -> None:
+def _profile(profile, sheets: dict, exhibit=None) -> None:
     if not isinstance(profile, dict):
         _refuse("each profile must be an object")
     expected = {"profile_id", "provider", "model", "identity_status", "adapter_profile", "settings", "price",
                 "local", "notes"}
+    if "kind" in profile:
+        if profile["kind"] not in PROFILE_KINDS:
+            _refuse(f"profile kind must be one of {list(PROFILE_KINDS)}")
+        expected = expected | {"kind"} | ({"expected_observed_model"} if profile["kind"] == "router" else set())
     if set(profile) != expected:
         _refuse(f"profile fields must be exactly {sorted(expected)}")
     pid = profile["profile_id"]
@@ -195,7 +238,13 @@ def _profile(profile, sheets: dict) -> None:
             _refuse(f"profile {pid}: an unresolved profile names no model")
     elif type(profile["model"]) is not str or not TOKEN.fullmatch(profile["model"]):
         _refuse(f"profile {pid}: model must be a short visible token")
-    guard_router(profile["model"], f"profile {pid}")
+    if is_router(profile):
+        guard_router_profile(profile, exhibit)
+    else:
+        guard_router(profile["model"], f"profile {pid}")
+    if (exhibit == ROUTER_EXHIBIT) != is_router(profile):
+        _refuse(f"profile {pid}: a router exhibit holds only router profiles, and a router profile only a router "
+                "exhibit")
     if profile["provider"] == "anthropic":
         if type(profile["adapter_profile"]) is not str:
             _refuse(f"profile {pid}: an anthropic profile names its dispatch_adapter profile")
@@ -215,7 +264,8 @@ def _profile(profile, sheets: dict) -> None:
     else:
         if profile["local"] is not None:
             _refuse(f"profile {pid}: only local profiles carry a local block")
-        if not isinstance(price, dict) or set(price) != {"sheet", "row"} or price["sheet"] not in sheets:
+        if not is_router(profile) and (not isinstance(price, dict) or set(price) != {"sheet", "row"}
+                                       or price["sheet"] not in sheets):
             _refuse(f"profile {pid}: price must name a pinned sheet and its row")
     if not isinstance(profile["notes"], list) or any(type(n) is not str for n in profile["notes"]):
         _refuse(f"profile {pid}: notes must be a list of strings")
@@ -297,8 +347,10 @@ def validate_manifest(doc, root: Path = REPO_ROOT, *, require_frozen: bool = Tru
     `content=False` (`check --structure-only`) checks everything but the task set and key themselves: fields, the
     digest, profiles, price sheets, limits and the schedule. It is for a private set where the files are absent;
     the runner always loads the content."""
-    if not isinstance(doc, dict) or set(doc) != TOP_FIELDS:
-        _refuse(f"manifest fields must be exactly {sorted(TOP_FIELDS)}")
+    if not isinstance(doc, dict) or not TOP_FIELDS <= set(doc) <= TOP_FIELDS | OPTIONAL_TOP_FIELDS:
+        _refuse(f"manifest fields must be exactly {sorted(TOP_FIELDS)}, plus an optional exhibit")
+    if "exhibit" in doc and doc["exhibit"] != ROUTER_EXHIBIT:
+        _refuse(f"exhibit must be {ROUTER_EXHIBIT!r} when present")
     if doc["schema_version"] != 1 or type(doc["schema_version"]) is not int:
         _refuse("schema_version must be 1")
     if type(doc["manifest_id"]) is not str or not TOKEN.fullmatch(doc["manifest_id"]):
@@ -370,7 +422,7 @@ def validate_manifest(doc, root: Path = REPO_ROOT, *, require_frozen: bool = Tru
     if not isinstance(profiles, list) or not profiles:
         _refuse("declare at least one profile")
     for profile in profiles:
-        _profile(profile, doc["price_sheets"])
+        _profile(profile, doc["price_sheets"], doc.get("exhibit"))
     ids = [p["profile_id"] for p in profiles]
     if len(set(ids)) != len(ids):
         _refuse("profile ids must be distinct")

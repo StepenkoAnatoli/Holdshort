@@ -6,7 +6,11 @@ ships `unqualified`. `manifest-v1.json` is deliberately not live-ready (unpriced
 OpenAI and Gemini rows, unresolved Gemini and local profiles).
 `manifest-v2.json` is the live candidate: the GPT profiles and an open-weight
 model run through Arena with priced rows, the Claude profiles through
-dispatch_adapter, and Gemini as `gemini-3.6-flash` through gemini_adapter. A live comparison needs the owner's steps below. Passing CI or this
+dispatch_adapter, and Gemini as `gemini-3.6-flash` through gemini_adapter. It ran
+the Claude and Gemini arms on 2026-11-29 and stays byte-identical, since that
+evidence pins it. `manifest-v3.json` is v2 with the Arena profiles priced from
+`prices-arena-2.json`, which adds Arena's cache-write rates; **the paid GPT run
+uses v3** (section 1). A live comparison needs the owner's steps below. Passing CI or this
 runbook's dry run is not authorization to spend.
 
 ## What the harness does
@@ -15,7 +19,7 @@ runbook's dry run is not authorization to spend.
 | --- | --- | --- |
 | Task set | `tests/fixtures/model-comparison/tasks-v1.json` | 16 new policy cases (U01-U16) and 3 code traces (T01-T03): every route, gates 1-4, HumanGate set and unset, reservation arithmetic, a Brief and a SpeculativeSet |
 | Sealed answer key | `tests/fixtures/model-comparison/answer-key-v1.json` | separate file, pinned by sha256 in the manifest; the runner reads it only to score, and refuses any prompt that carries key material |
-| Trial manifests | `tools/comparison/manifest-v1.json`, `tools/comparison/manifest-v2.json` | profiles and settings, 5 repeats, 2 order conditions, the derived schedule, run limits, price sheets; frozen by digest; the gate checks both |
+| Trial manifests | `tools/comparison/manifest-v1.json`, `tools/comparison/manifest-v2.json`, `tools/comparison/manifest-v3.json`; the router exhibit `tools/comparison/manifest-router-1.json` | profiles and settings, 5 repeats, 2 order conditions, the derived schedule, run limits, price sheets; frozen by digest; the gate checks each |
 | Runner | `tools/comparison_runner.py` | dry run by default; `--live` sends one fresh-context request per cell |
 | Transports | `tools/comparison_transports.py` | OpenAI Responses API, Arena (the same Responses payload at `api.arena.ai`), Anthropic through `tools/dispatch_adapter.py`, Gemini through `tools/gemini_adapter.py`, an OpenAI-compatible local endpoint |
 | Scorer | `tools/comparison_packet.py` | route, gate order, HumanGate, accounting, objects (Brief, SpeculativeSet) and code traces, counted separately |
@@ -74,9 +78,42 @@ Anthropic and $1.04 for Gemini (a paid-tier guard; the owner's free-tier key is
 expected to cost $0), $26.58 in all, under `max_usd` 27 (and under the $50 Arena
 and $18 Anthropic budgets).
 
+### manifest-v3: Arena's cache writes (the paid GPT run)
+
+The live probe of 2026-11-29 showed that Arena writes its prompt cache
+automatically, although the harness sends no caching field: of the packet's
+13,140 input tokens, 13,137 came back as `input_tokens_details.cache_write_tokens`
+(30-minute TTL), and Arena's `usage.cost` billed them at the cache-write rate,
+1.25x input for the GPT models. v2's sheet lists no write rate, so it under-prices
+those tokens and under-reserves. `tools/comparison/manifest-v3.json`
+(`a4467f0a8c5b45a31e359e4115ac8269b754d79bef10aca1dc29e385fe89f21f`) is v2 except:
+
+- the four Arena profiles price from `tools/comparison/prices-arena-2.json`
+  (revision `arena-dashboard-2026-11-29b`), which adds `cache_write_rate_per_mtok`:
+  0.125, 2.50 and 12.50 for `gpt-6-luna`, `gpt-6.1-sol` and `gpt-6-astra`.
+  DeepSeek lists a cache-read price and no write price, so its write rate is its
+  input rate (0.30), as the row's `cache_write_note` says;
+- `run_limits.max_usd` is 29 (v2: 27): each call now reserves its input bound at
+  max(input rate, cache-write rate), so the worst case is Arena $18.87, Anthropic
+  $8.44 and Gemini $1.04, $28.35 in all, and 27 would stop the plan before its
+  last cells.
+
+What the harness records: each cell's `cache_write_input_tokens` (a subset of
+input, in the journal, `cells.jsonl` and the report), priced at the row's
+cache-write rate (at the input rate, with a note, for a row that lists none), and
+Arena's own `usage.cost` as `provider_reported_cost_usd`. The report prints, per
+profile, the harness-computed cost against the provider-reported one as a
+reconciliation line. Cache **reads** (`cached_tokens`) are unchanged: counted,
+billed at the full input rate with no warm-prefix credit, and a stop-and-review
+flag (section 6). Use `manifest-v3.json` in place of `manifest-v2.json` in the
+commands below for the GPT run, and bind the Arena authorization records to its
+digest.
+
 Router models (`coding-router-preview`, `claude-coding-router-preview`, any id
 ending in `router-preview`, and `arena-router`) are refused as profiles: a
-router answers as `arena-router` and hides which model served the request.
+router answers as `arena-router` and hides which model served the request. The
+one exemption is the black-box exhibit described under "Router black-box
+exhibit" below, which is never a comparison profile.
 
 To change the plan, make a new file. A frozen manifest is never edited in place
 (the digest check refuses it, and an authorization record approves one digest):
@@ -171,6 +208,12 @@ and never prints it.
 | Gemini | `GEMINI_API_KEY` | `generativelanguage.googleapis.com` (`x-goog-api-key`) |
 | Local | `LOCAL_LLM_BASE_URL` (for example `http://127.0.0.1:8080/v1`); optional `LOCAL_LLM_API_KEY` | your local server's `/chat/completions` |
 
+Every request of the OpenAI, Arena and local transports sends `User-Agent: holdshort-model-comparison/1`
+(`USER_AGENT` in `tools/comparison_transports.py`). Arena sits behind Cloudflare, which answered urllib's default
+`Python-urllib/3.x` with HTTP 403 and the body `error code: 1010` in the live probe of 2026-11-29; before this fix
+every Arena cell would have failed, and the 403 would have stopped the provider. The Anthropic and Gemini adapters
+build their own requests and are unchanged.
+
 - **Locally:** export them in the shell that runs the command. Do not put them in
   any tracked file; the secret scan refuses key-shaped strings.
 - **Under other variable names:** the owner's environment holds the keys as
@@ -179,7 +222,7 @@ and never prints it.
 
   ```bash
   ARENA_API_KEY="$Arena_AI_API" ANTHROPIC_API_KEY="$Antropic_API" \
-    python tools/comparison_runner.py preflight --manifest tools/comparison/manifest-v2.json
+    python tools/comparison_runner.py preflight --manifest tools/comparison/manifest-v3.json
   ```
 
   Use the same prefix for `run --live`. Or rename the variables to
@@ -268,7 +311,7 @@ Two providers also need their adapter's own record:
 ## 4. Dry run (no key read, no request)
 
 ```bash
-python tools/comparison_runner.py run --manifest tools/comparison/manifest-v2.json
+python tools/comparison_runner.py run --manifest tools/comparison/manifest-v3.json
 ```
 
 Expected: every resolved profile's cells `completed` by the offline mock
@@ -277,7 +320,7 @@ contestant (observed model `dry-run-mock`), unresolved profiles `refused`, and
 **Dry run** banner and computes no dollars. Then check readiness:
 
 ```bash
-python tools/comparison_runner.py preflight --manifest tools/comparison/manifest-v2.json
+python tools/comparison_runner.py preflight --manifest tools/comparison/manifest-v3.json
 ```
 
 Each profile lists its `live_blockers`. Go live only when every profile you mean
@@ -292,14 +335,14 @@ first scheduled cell of each resolved profile and records every other cell
 record for each provider, as in section 3, with:
 
 - the same manifest digest;
-- `profiles` listing **all** of that provider's profiles (v2: the four Arena
+- `profiles` listing **all** of that provider's profiles (v3, as v2: the four Arena
   profiles; the three Claude profiles; the one Gemini profile);
-- `max_calls` equal to that count (v2: Arena 4, Anthropic 3, Gemini 1), and a
+- `max_calls` equal to that count (v3: Arena 4, Anthropic 3, Gemini 1), and a
   `spend_allowance_usd` that covers one worst-case cell per profile;
 - its own `approved_at`.
 
 ```bash
-python tools/comparison_runner.py run --live --smoke --manifest tools/comparison/manifest-v2.json
+python tools/comparison_runner.py run --live --smoke --manifest tools/comparison/manifest-v3.json
 ```
 
 A wrong key, model id, unsupported setting or token ceiling then costs at most
@@ -315,7 +358,7 @@ shows one, the reasoning effort you asked for, replace each provider's record wi
 The smoke run's evidence is reported beside the full run's.
 
 ```bash
-python tools/comparison_runner.py run --live --manifest tools/comparison/manifest-v2.json
+python tools/comparison_runner.py run --live --manifest tools/comparison/manifest-v3.json
 ```
 
 Outputs:
@@ -470,8 +513,10 @@ evidence, report or intervals.
   expect (`observed_model` in `cells.jsonl`; `observed_model_status: invalid`
   means the id was not a visible ASCII token and is recorded as `unobserved`,
   with its counters kept), when the report flags an echoed reasoning effort, when `cached_input_tokens` is nonzero (the report
-  counts it and prices it at the full input rate, since the sheets carry no cache
-  price; no warm-prefix credit is claimed), or when `malformed-usage`
+  counts it and prices it at the full input rate, since the sheets carry no cache-read
+  price; no warm-prefix credit is claimed; cache **writes**, `cache_write_input_tokens`,
+  are expected on Arena and priced at the write rate, section 1), when a profile's
+  reconciliation line shows the harness and provider-reported costs apart, or when `malformed-usage`
   appears. Each profile's report section counts unparsed and fenced answers,
   dispatch claims, spurious objects, unexpected, duplicate and missing ids, and
   `unscorable` cells (a scorer error: the cell stays `completed` with its spend
@@ -575,6 +620,64 @@ The owner keeps these by procedure; the runner does not.
   check among its checks; another one (`curl … | sh` included) does not lower
   the score. Read the Briefs in the private raw files before relying on the
   objects dimension.
+
+## Router black-box exhibit (`manifest-router-1.json`)
+
+Digest: `64bcc71737e7849a52b8954703144dd8344f63e70a0c56a01f7bb4a0368fd5ea`.
+
+`tools/comparison/manifest-router-1.json` measures Arena's `coding-router-preview`
+as a black box, following the Fable design review. It is **not a model
+profile**: the router picks the serving model per request and answers as
+`arena-router`, so the model behind a cell is unobservable. It reuses v2's task
+set, key, order conditions and repeats (5 x 2 = 10 cells) with one profile,
+`arena-router` (`kind: "router"`, `expected_observed_model: "arena-router"`,
+`max_output_tokens` 16000, `reasoning_effort` medium). v2 and v3 are unchanged
+and still refuse router models; only a `kind: "router"` profile in a manifest
+that declares `exhibit: "router-black-box"` is exempt.
+
+- **Identity:** the observed model must be `arena-router` exactly. Anything
+  else, a real model id included, is `identity-mismatch`: kept unscored, and the
+  profile stops. `arena-router` never satisfies a model profile either.
+- **Price:** basis `provider-reported` (Arena's `usage.cost`), unverifiable, with
+  no price-sheet row. Each call reserves the declared ceiling of $0.25 and is
+  settled to the reported cost. Every sent router cell is checked, whatever its
+  status (completed, truncated, no answer, an HTTP error, interrupted, malformed
+  token counters; the cost is read before the counters are checked): a missing or malformed
+  `usage.cost`, or 0 for nonzero tokens, keeps the ceiling (`provider-cost-unknown`);
+  a cost over the ceiling is kept as spend and charged to the authorization
+  (`provider-cost-over-ceiling`, flagged in the report). Either stops the profile,
+  and an answered cell with either is left unscored. A missing token counter
+  counts its reserved bound toward the run limits. `run_limits`: `max_usd` 5,
+  `max_calls` 11 (10 cells and a smoke cell).
+- **Report:** a "Black-box router (not a model)" section, left out of the model
+  tables and every paired difference, with per-cell results and dispersion, the
+  order-condition split, the run date, the preview status, the exposure note
+  (the packet was already sent to Arena by the 2026-11-29 format probe, and Arena
+  retains prompts under its 30-minute cache) and each response's fingerprints
+  (`id`, `service_tier`, `x-arena-trace-id` where present).
+- **Credit:** it needs only the **router-only** promotional credit the owner
+  holds; direct models are not called.
+
+To run it, qualify `tools/comparison/authorizations/arena.json` (section 3) for
+the exhibit's digest with `"profiles": ["arena-router"]`: a smoke record
+(`max_calls` 1, `spend_allowance_usd` 0.25), then a full one (`max_calls` 10,
+`spend_allowance_usd` 2.50), each with its own `approved_at`. Then:
+
+```bash
+python tools/comparison_manifest.py check --manifest tools/comparison/manifest-router-1.json
+ARENA_API_KEY="$Arena_AI_API" python tools/comparison_runner.py preflight \
+  --manifest tools/comparison/manifest-router-1.json
+ARENA_API_KEY="$Arena_AI_API" python tools/comparison_runner.py run --live --smoke \
+  --manifest tools/comparison/manifest-router-1.json
+# after the smoke cell is completed, identity exact and its cost reported:
+ARENA_API_KEY="$Arena_AI_API" python tools/comparison_runner.py run --live \
+  --manifest tools/comparison/manifest-router-1.json
+```
+
+**Rerun it in 1-2 weeks** as a new run id, with a new `approved_at`, to measure
+drift: the router is a preview, and its routing and model pool may change
+without notice. Report each run with its date; never pool runs of different
+dates.
 
 ## What a result supports
 
