@@ -1,0 +1,25 @@
+{
+ "_comment": "Unpriced template. The runner refuses live OpenAI cells until the owner copies current list rates (USD per million tokens) from the provider's pricing page into a new revision, records the source, and freezes a new manifest that pins this file's new sha256. Null is unknown, never zero.",
+ "revision": "openai-unpriced-template-1",
+ "currency": "USD",
+ "profiles": {
+  "gpt-6-luna-medium": {
+   "model": "gpt-6-luna",
+   "input_rate_per_mtok": null,
+   "output_rate_per_mtok": null,
+   "bounds_source": null
+  },
+  "gpt-6.1-sol-medium": {
+   "model": "gpt-6.1-sol",
+   "input_rate_per_mtok": null,
+   "output_rate_per_mtok": null,
+   "bounds_source": null
+  },
+  "gpt-6-astra-medium": {
+   "model": "gpt-6-astra",
+   "input_rate_per_mtok": null,
+   "output_rate_per_mtok": null,
+   "bounds_source": null
+  }
+ }
+}

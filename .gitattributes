@@ -2,3 +2,5 @@
 /tests/fixtures/calibration/** text eol=lf
 /tests/fixtures/calibration-evidence/** text eol=lf
 /docs/evidence/qualification-table.md text eol=lf
+/tests/fixtures/model-comparison/** text eol=lf
+/tools/comparison/** text eol=lf
