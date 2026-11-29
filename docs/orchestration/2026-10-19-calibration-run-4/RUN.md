@@ -1364,3 +1364,16 @@ read only, for the subject trees the packs export.
   02:41:52Z: seven_day 0.19, resets 2026-12-05T18:00:00Z), with no `five_hour` window, so `route.mjs usage` cannot record a
   compliant reading. No provider call. Windows was not exercised (the kit's exec-bit, FIFO and symlink tests and the
   T1 packs are untested there).
+
+## 2026-11-29 18:31Z: stage 4a freeze and launch
+
+- Owner's reading by chat, 2026-11-29T18:19:00Z: a usage-page screenshot (weekly all models 31%, Fable 14%, both
+  resetting Sat 19:59 UTC+2), then "There is no 5 hour window. I have ultra *10." and "Go: 4a + T1".
+- **Deviation (usage-windows.source):** relayed by the lead and recorded with `route.mjs usage --now`, as LAUNCH.md
+  section 1 says.
+- **Deviation (five_hour), lead decision:** the owner's plan has no five-hour window. five_hour is recorded as
+  utilization 0 with a nominal reset 5 h after the reading, so the window never binds. seven_day binds.
+- **Gate 4:** headroom five_hour 13 Mtok, seven_day 32.67 Mtok. 4a's upper estimate is 9.6M. Admitted.
+- **4a launched alone (R4-2).** The T1 runs follow after 4a (R4-7). Their launch needs a fresh reading, which also
+  serves as 4a's "after" reading.
+- Freeze: `freeze/4a/`, frozen 2026-11-29T18:31:08Z at `857d815f9d1ce1f66f23ed6c7c227e88bff797b6`.
