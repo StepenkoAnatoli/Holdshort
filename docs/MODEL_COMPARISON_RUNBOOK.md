@@ -419,12 +419,18 @@ evidence, report or intervals.
   body that is not a JSON object (invalid JSON, another JSON type, nesting too
   deep to parse) is a `failed` cell (`malformed-response`) whose body is kept
   in `raw/<cell-id>.json`, like a completed cell's, and never exported.
-- **Interrupted runs:** the report's "All scheduled cells" column, its pooled
-  Wilson interval and the case-clustered intervals count every cell the plan
-  scheduled for the profile
+- **Interrupted runs:** the report's "All scheduled cells" column and its pooled
+  Wilson interval count every cell the plan scheduled for the profile
   (repeats x order conditions), so a never-recorded cell counts as unanswered.
   The per-cell spread covers recorded cells only, and the report says how many
   were never recorded.
+- **Non-answered cells in the clustered intervals:** the case-clustered
+  intervals and the paired differences use each profile's scored cells only
+  and print how many they used ("8 of 10"). A failed, truncated, refused,
+  interrupted, unrun or unscored cell is counted apart, never as a wrong answer,
+  and each paired row names both profiles' non-answered cells; such a row is
+  not a model-quality difference. When every case mean is equal the interval is
+  printed as degenerate, not as a zero-width `[x, x]`.
 
 ### Limits of these guards
 

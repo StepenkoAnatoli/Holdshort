@@ -2144,7 +2144,7 @@ class ClusteredIntervals(Temp):
         self.assertTrue(all(c["score"]["cases"]["U09"]["route"] == [0, 1] for c in cells))
         report = (fx.evidence / "report.md").read_text()
         mean, low, high = cr.t_interval([1.0] * 8 + [0.0] * 8)
-        self.assertIn(f"| route | 16 | {cr._pct(mean)} | {cr._pct(low)}-{cr._pct(high)} |", report)
+        self.assertIn(f"| route | 16 | 10 of 10 | {cr._pct(mean)} | {cr._pct(low)}-{cr._pct(high)} |", report)
         pooled = cr.wilson(80, 160)
         self.assertLess(low, pooled[0])  # the clustered interval is the wider one here
         self.assertIn("Pooled Wilson 95%", report)
@@ -2662,6 +2662,57 @@ class ManualArm(Temp):
         self.assertEqual(json.loads(out.getvalue())["dimensions"]["route"], {"correct": 16, "total": 16})
         self.assertEqual(cm.load_manifest(V2_PATH)[0]["answer_key"]["sha256"],
                          cp.lf_sha256(cp.KEY_PATH.read_bytes()))  # the packet CLI's key is v2's pinned key
+
+
+class AnsweredCellsOnly(Temp):
+    """S2-1: non-answered cells never become a model difference or a zero-width interval."""
+
+    def run_with(self, failing: dict) -> Fixture:
+        """Two Arena profiles, every answer perfect; `failing` maps a profile id to how many of its calls fail."""
+        fx = arena_fx(self, profiles=two_arena_profiles())
+        seen = {}
+
+        def factory(profile):
+            def call(prompt):
+                pid = profile["profile_id"]
+                seen[pid] = seen.get(pid, 0) + 1
+                if seen[pid] <= failing.get(pid, 0):
+                    raise ct.TransportFailure("stop_reason max_tokens; truncated output is an observed failure",
+                                              reason="truncated", sent=True, status="truncated")
+                return ct.CallResult(PERFECT, profile["model"], ct.null_counters(), "completed", "stop", {})
+            return call
+        fx.runner(transport_factory=factory).run()
+        return fx
+
+    def test_a_truncated_cell_is_not_a_model_difference(self):
+        fx = self.run_with({"arena-open-test": 1})
+        report = (fx.evidence / "report.md").read_text()
+        section = report.split("## Paired per-case differences")[1].split("\n## ")[0]
+        row = next(line for line in section.splitlines() if line.startswith("| `arena-test` - `arena-open-test`"))
+        self.assertNotIn("+10", row)  # the old report: +10 [+10, +10] on every dimension
+        self.assertIn("+0", row)
+        self.assertIn("1 non-answered cell", row)
+        self.assertIn("not a model-quality difference", section)
+
+    def test_the_clustered_row_uses_scored_cells_and_says_how_many(self):
+        fx = self.run_with({"arena-open-test": 2})
+        report = (fx.evidence / "report.md").read_text()
+        block = report.split("### `arena-open-test`")[1].split("### ")[0]
+        route = next(line for line in block.splitlines() if line.startswith("| route | 16 |"))
+        self.assertIn("8 of 10", route)
+        self.assertIn("100%", route)  # every answered cell was right; the 2 truncated ones are counted apart
+        self.assertNotIn("80%", route)
+
+    def test_a_zero_variance_interval_is_marked_degenerate(self):
+        fx = self.run_with({})
+        report = (fx.evidence / "report.md").read_text()
+        block = report.split("### `arena-test`")[1].split("### ")[0]
+        route = next(line for line in block.splitlines() if line.startswith("| route | 16 |"))
+        self.assertIn("degenerate", route)
+        self.assertNotIn("100%-100%", route)
+        section = report.split("## Paired per-case differences")[1].split("\n## ")[0]
+        self.assertNotIn("[+0, +0]", section)
+        self.assertIn("degenerate", section)
 
 
 # --------------------------------------------------------------------------- guard removal
