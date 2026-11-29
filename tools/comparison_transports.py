@@ -73,6 +73,9 @@ ENDPOINTS = {"openai": OPENAI_ENDPOINT, "anthropic": da.APPROVED_ENDPOINT, "gemi
 KEY_ENV = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY",
            "local": "LOCAL_LLM_BASE_URL", "arena": "ARENA_API_KEY"}
 LOCAL_KEY_ENV = "LOCAL_LLM_API_KEY"
+# A response body larger than this is a recorded failure (`response-too-large`), never parsed or kept; its
+# usage is unknown, so the cell keeps its reservation. The packet's answers are a few kilobytes.
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 AUTH_FIELDS = {"schema_version", "provider", "status", "endpoint", "manifest_sha256", "profiles",
                "spend_allowance_usd", "max_calls", "approved_by", "approved_at", "expires_at", "notes"}
 COUNTERS = ua.COUNTER_FIELDS
@@ -216,12 +219,22 @@ def load_authorization_record(provider: str, directory: Path = AUTHORIZATION_DIR
 
 # --------------------------------------------------------------------------- HTTP
 
+def unparsed_body(body: bytes) -> dict:
+    """A paid body that is not a JSON document, as kept in the private raw file (never exported)."""
+    return {"unparsed_body": body.decode("utf-8", errors="replace"), "unparsed_body_bytes": len(body)}
+
+
 def _post_json(url: str, payload: dict, headers: dict, *, timeout_s: float, opener) -> dict:
     request = urllib.request.Request(method="POST", url=url, data=json.dumps(payload).encode("utf-8"),
                                      headers={**headers, "content-type": "application/json"})
+    body = None
     try:
         with opener.open(request, timeout=timeout_s) as response:
-            return json.loads(response.read().decode("utf-8"))
+            body = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(body) > MAX_RESPONSE_BYTES:
+            raise TransportFailure(f"provider response exceeds {MAX_RESPONSE_BYTES} bytes; it is not parsed or "
+                                   "kept, and usage is unknown", reason="response-too-large", sent=True)
+        return json.loads(body.decode("utf-8"))
     except urllib.error.HTTPError as error:
         code = error.code
         error.close()
@@ -231,9 +244,11 @@ def _post_json(url: str, payload: dict, headers: dict, *, timeout_s: float, open
     except urllib.error.URLError:
         raise TransportFailure("provider connection failed; usage is unknown", reason="connection",
                                sent=True) from None
-    except (ValueError, UnicodeError):
+    except (ValueError, UnicodeError, RecursionError):
+        # the body was paid for: it is kept in the private raw file, as a completed cell's is
         raise TransportFailure("provider response is not valid JSON; usage is unknown",
-                               reason="malformed-response", sent=True) from None
+                               reason="malformed-response", sent=True,
+                               raw=None if body is None else unparsed_body(body)) from None
     except dc.DispatchRefused as error:
         raise TransportFailure(str(error), reason="redirect-refused", sent=True) from None
 
@@ -311,7 +326,8 @@ def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optiona
     """A Responses document. With `requested`, the observed model is checked (identity_check): a usable answer
     from another model raises `identity-mismatch` with status completed, so it is recorded, kept and unscored."""
     if not isinstance(doc, dict):
-        raise TransportFailure("provider response is not an object", reason="malformed-response", sent=True)
+        raise TransportFailure("provider response is not an object", reason="malformed-response", sent=True,
+                               raw={"unexpected_document": doc})
     observed = doc.get("model") if type(doc.get("model")) is str else None
     identity = None if requested is None else identity_check(requested, observed)
     echo = reasoning_echo(doc, requested_effort)
@@ -530,7 +546,8 @@ def local_payload(model: str, prompt: str, settings: dict) -> dict:
 
 def parse_local(doc) -> CallResult:
     if not isinstance(doc, dict):
-        raise TransportFailure("local response is not an object", reason="malformed-response", sent=True)
+        raise TransportFailure("local response is not an object", reason="malformed-response", sent=True,
+                               raw={"unexpected_document": doc})
     observed = doc.get("model") if type(doc.get("model")) is str else None
     counters = null_counters()
     if doc.get("usage") is not None:

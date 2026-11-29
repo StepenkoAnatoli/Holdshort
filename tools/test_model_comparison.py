@@ -90,8 +90,8 @@ class Response:
     def __exit__(self, *exc):
         return False
 
-    def read(self):
-        return self.body
+    def read(self, size=-1):  # as http.client.HTTPResponse.read: at most `size` bytes when given
+        return self.body if size is None or size < 0 else self.body[:size]
 
 
 class FakeHTTP:
@@ -2549,6 +2549,84 @@ class Instants(unittest.TestCase):
         now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
         self.assertIs(ct.guard_authorization("arena", record, manifest_sha256="0" * 64, profile_id="p",
                                              endpoint=None, now=now), record)
+
+
+class RawBody:
+    """An opener answering with raw bytes (not a JSON document), recording how much the caller asked for."""
+
+    def __init__(self, body: bytes):
+        self.body, self.requests, self.asked = body, [], []
+
+    def open(self, request, timeout):
+        self.requests.append(request.full_url)
+        outer = self
+
+        class Body:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, size=-1):
+                outer.asked.append(size)
+                return outer.body if size is None or size < 0 else outer.body[:size]
+        return Body()
+
+
+class ResponseBodies(Temp):
+    """R5: an unparsable paid body is kept privately, never exported. R6: the body size is bounded."""
+
+    def raw_files(self, fx) -> list:
+        return [json.loads(p.read_text()) for p in sorted(fx.private.rglob("raw/*.json"))]
+
+    def test_an_unparsable_paid_body_is_kept_in_the_private_raw_file(self):
+        for body in (b"\xff\xfe\x00 not json " + CANARY.encode(), b"<html>" + CANARY.encode() + b"</html>",
+                     b"[" * 100000 + b"]" * 100000):
+            with self.subTest(body=body[:12]):
+                fx = arena_fx(self)
+                fx.http["arena"] = RawBody(body)
+                fx.runner(transport_options={"arena": {"opener": fx.http["arena"]}}).run()
+                cells = fx.cells()
+                self.assertTrue(all(c["status"] == "failed" and c["reason_code"] == "malformed-response"
+                                    and c["sent"] and c["spend"]["basis"] == "reservation-kept-usage-unknown"
+                                    for c in cells))
+                raws = self.raw_files(fx)
+                self.assertEqual(len(raws), 10)
+                self.assertTrue(all(r["response"]["unparsed_body_bytes"] == len(body) for r in raws))
+                if CANARY.encode() in body:
+                    self.assertTrue(all(CANARY in r["response"]["unparsed_body"] for r in raws))
+                exported = "".join(p.read_text() for p in fx.evidence.iterdir())
+                self.assertNotIn(CANARY, exported)
+
+    def test_a_json_document_that_is_not_an_object_is_kept(self):
+        fx = arena_fx(self)
+        fx.http["arena"].respond = lambda b: [CANARY, 1]
+        fx.runner().run()
+        self.assertTrue(all(r["response"] == {"unexpected_document": [CANARY, 1]} for r in self.raw_files(fx)))
+        self.assertNotIn(CANARY, "".join(p.read_text() for p in fx.evidence.iterdir()))
+
+    def test_an_oversized_body_is_a_failure_that_keeps_its_reservation(self):
+        fx = arena_fx(self)
+        big = json.dumps(openai_doc(model="gpt-6-luna", text="x" * (ct.MAX_RESPONSE_BYTES + 10))).encode()
+        fx.http["arena"] = RawBody(big)
+        fx.runner(transport_options={"arena": {"opener": fx.http["arena"]}}).run()
+        self.assertTrue(all(size == ct.MAX_RESPONSE_BYTES + 1 for size in fx.http["arena"].asked))
+        cells = fx.cells()
+        self.assertTrue(all(c["status"] == "failed" and c["reason_code"] == "response-too-large" and c["sent"]
+                            and c["spend"]["basis"] == "reservation-kept-usage-unknown" for c in cells))
+        self.assertTrue(all(r["response"] is None for r in self.raw_files(fx)))  # not kept
+        self.assertLess(sum(p.stat().st_size for p in fx.private.rglob("raw/*.json")), 100000)
+
+    def test_a_body_at_the_bound_is_parsed(self):
+        doc = openai_doc(model="gpt-6-luna")
+        body = json.dumps(doc).encode()
+        body += b" " * (ct.MAX_RESPONSE_BYTES - len(body))
+        self.assertEqual(len(body), ct.MAX_RESPONSE_BYTES)
+        fx = arena_fx(self)
+        fx.http["arena"] = RawBody(body)
+        summary = fx.runner(transport_options={"arena": {"opener": fx.http["arena"]}}).run()
+        self.assertEqual(summary["status_counts"]["completed"], 10)
 
 
 # --------------------------------------------------------------------------- guard removal

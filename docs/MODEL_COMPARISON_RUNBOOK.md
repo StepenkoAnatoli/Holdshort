@@ -375,6 +375,12 @@ quote them with any result.
   A Gemini document the adapter refuses after it arrived (a mismatched
   `modelVersion`, a blocked prompt, unmodeled usage fields) is kept in
   `raw/<cell-id>.json`, and its `modelVersion` is the cell's `observed_model`.
+- **Response bodies (OpenAI, Arena, local):** a body over 8 MiB
+  (`MAX_RESPONSE_BYTES`) is a `failed` cell (`response-too-large`), neither
+  parsed nor kept, and keeps its reservation since its usage is unknown. A paid
+  body that is not a JSON object (invalid JSON, another JSON type, nesting too
+  deep to parse) is a `failed` cell (`malformed-response`) whose body is kept
+  in `raw/<cell-id>.json`, like a completed cell's, and never exported.
 - **Interrupted runs:** the report's "All scheduled cells" column, its pooled
   Wilson interval and the case-clustered intervals count every cell the plan
   scheduled for the profile
