@@ -1,0 +1,217 @@
+{
+ "schema_version": 1,
+ "kit_version": "1",
+ "status": "frozen",
+ "run_id": "wf_b034499b-fee",
+ "frozen_at": "2026-11-29T18:31:08Z",
+ "revision": "857d815f9d1ce1f66f23ed6c7c227e88bff797b6",
+ "host": "Claude Code (subscription), a cloud Linux session; stage 4a, 12 fix@T3 cells: sub-agents launched by the workflow tool from the filled run.js, as many at a time as the harness schedules (run 3: three)",
+ "subject_pack": {
+  "pack": "moonaliza-x2-1",
+  "pack_version": "1",
+  "kind": "host",
+  "manifest_sha256": "ce3d640565132d10dd8ac8d9677200a3d6e6f07ef9d2ab1bb812d93e87bb6fa5"
+ },
+ "profiles": [
+  {
+   "key": "haiku-low",
+   "model": "haiku",
+   "effort": "low"
+  },
+  {
+   "key": "haiku-medium",
+   "model": "haiku",
+   "effort": "medium"
+  },
+  {
+   "key": "haiku-high",
+   "model": "haiku",
+   "effort": "high"
+  },
+  {
+   "key": "sonnet-low",
+   "model": "sonnet",
+   "effort": "low"
+  },
+  {
+   "key": "sonnet-medium",
+   "model": "sonnet",
+   "effort": "medium"
+  },
+  {
+   "key": "sonnet-high",
+   "model": "sonnet",
+   "effort": "high"
+  },
+  {
+   "key": "opus-medium",
+   "model": "opus",
+   "effort": "medium"
+  },
+  {
+   "key": "opus-high",
+   "model": "opus",
+   "effort": "high"
+  },
+  {
+   "key": "opus-xhigh",
+   "model": "opus",
+   "effort": "xhigh"
+  },
+  {
+   "key": "fable-medium",
+   "model": "fable",
+   "effort": "medium"
+  },
+  {
+   "key": "fable-high",
+   "model": "fable",
+   "effort": "high"
+  },
+  {
+   "key": "fable-xhigh",
+   "model": "fable",
+   "effort": "xhigh"
+  }
+ ],
+ "review_only_profiles": [],
+ "runs_per_profile_per_task": 1,
+ "retry_limit": 0,
+ "cases": [
+  {
+   "id": "fix",
+   "category": "fix",
+   "tier": "T3",
+   "base": "4eaf584a0b72b36e71ca8f318ad9d9b4d04e8a2e",
+   "grading": "mechanical (grade.sh fix)",
+   "pass_rule": "the candidate's tests are green at its head AND red again with the three source files restored to the base AND the accepted journey test is green against the candidate's source AND every changed file is one of the three source files, the two test files, the wiring test or the map, or a newly added test file matching the pattern AND eslint is clean on those files",
+   "reported_separately": "committedWithMap"
+  }
+ ],
+ "sources": {
+  "tools/calibration/subject-pack/host/moonaliza-x2-1/manifest.json": "ce3d640565132d10dd8ac8d9677200a3d6e6f07ef9d2ab1bb812d93e87bb6fa5",
+  "tools/calibration/run.template.js": "a812794ca2021e2c64cc966f6722d5672c6f8b00801adc85b03a117526b4fbf4",
+  "tools/calibration/grade.sh": "bd6a8cf451329767636e46ea25911ae182fa30ac724cffab4fd40db707e13636",
+  "tools/calibration/historyless-checkout.sh": "afc018a6c4c6b3d39a16bf6a443be6c2447eba4310f2de3eed398ca5bf08d787",
+  "tools/calibration/grader.prompt.md": "92f6df216f23ad80219ef872584cd6e2269a532feab62d09f5d00d964a148adb",
+  "tools/calibration/lens.prompt.md": "f815068d3e53b93765daf6ab4117827aee82e13b8ad9c5c3c4d388165e069f61",
+  "tools/calibration/cluster.prompt.md": "4ca30e79f21b268b9e1c7d1c9442372f0b09c4df60e3526edbcbb24fbd488d10",
+  "tools/calibration/classification.md": "7ac50fef660220c4fcb19420c227bfc87ce9772a8d231085b1f7d1631ca7b5e2",
+  "tools/calibration/observations.py": "ca724fdc98e5015b018a66971e69aa4ac3f6dc48a6d84d6d410bf8f25cd28fa2",
+  "tools/prices-2.json": "8373519c39e6075bd9d223648c058785c302e9fffa728e153e58bd10ad2e96c4",
+  "run.js (the filled template, kept outside the evidence folder)": "bf422d099a7164167fc474ccf12ca41b2c175b4144b268f7767f84148e840f92"
+ },
+ "source_hash_convention": "SHA-256 of UTF-8 text with CRLF/CR normalized to LF",
+ "metrics": [
+  "pass per case and the grader fields plus PASS/PARTIAL/FAIL (review), with raw and adjudicated falseBlocking",
+  "lint_clean per case",
+  "tokens and wall time per agent from the harness run file",
+  "self-reported mistakes verbatim",
+  "estimated cash per cell, estimate-only",
+  "usage-window movement over the run (readings with nothing in flight before and after)"
+ ],
+ "accounting": {
+  "mode": "estimate-only",
+  "prices_source": "tools/prices-2.json (revision prices-2, sha256 8373519c39e6075bd9d223648c058785c302e9fffa728e153e58bd10ad2e96c4): rows cloud-C, cloud-S, cloud-O, cloud-F",
+  "rates_per_mtok": {
+   "haiku": {
+    "input": 0.1,
+    "output": 0.5
+   },
+   "sonnet": {
+    "input": 2.0,
+    "output": 10.0
+   },
+   "opus": {
+    "input": 4.0,
+    "output": 20.0
+   },
+   "fable": {
+    "input": 10.0,
+    "output": 50.0
+   }
+  },
+  "statement": "estimate-only: the rates applied to harness-reported tokens as an all-input..all-output range; cache pricing and the Haiku row's over-100k-token rates not modelled; not a bill; unknown tokens null"
+ },
+ "timing": "host-observed wall time per agent from the harness run file, including scheduling",
+ "privacy": "MoonAliza's own code: the pack repository's two root commits, exported without MoonAliza's docs/orchestration/ records and without its history; the finding, its cause and the accepted test are recorded by hash in the manifest's source_hashes; no credentials",
+ "limits": [
+  "one ground-truth finding (X2-1), one fix case at T3, cause left out of the prompt (cause_in_prompt false)",
+  "the accepted journey test's 37 rows sample the promised behaviour; 61 listed wrong fixes grade FAIL on it alone, and the pack README names the inputs and sequences the rows hold fixed (loop 17 included)",
+  "haiku-low (demoted from fix) and fable-xhigh (the lead-direct profile) are run for the record (R4-2)",
+  "the three fable cells draw on the weekly Fable window, which the host policy does not model",
+  "one run per profile and case, retry limit 0; a single grade is one observation, not a qualification by itself",
+  "mechanical grading only (no review case, no grader, clustering or lenses); the judging profile is named and unused",
+  "tokens are the harness's reported counts; model labels are the requested aliases",
+  "the box is a cloud Linux container; wall time includes scheduling and other work beside the run; Windows (CRLF checkouts, Git Bash) is not exercised",
+  "the kit runs candidate code and is not a sandbox (tools/calibration/README.md, Limits of this kit)",
+  "no model ranking, no T2 claim (a T2 request routes to the cheapest profile qualified at T3) and no claim outside the host's own categories (R4-9)"
+ ],
+ "classification": {
+  "prongs": [
+   "holds",
+   "reachable",
+   "forbidden"
+  ],
+  "document": "tools/calibration/classification.md",
+  "lens_schema": "tools/calibration/lens.prompt.md (it carries all three prongs; a lens votes real only on all three)"
+ },
+ "judging_profile": {
+  "key": "opus-high",
+  "model": "opus",
+  "effort": "high",
+  "qualification": "host-policy-7 cc-opus-high review@T1: accepted outcomes sr-host-review seq 3, sr-host-rereview1 seq 3 and sr-host-rereview2 seq 3 (trace/outcomes/), and calibration-1..3 review PASS; named because the plan (R4-8) fills it; no cell of this run uses it (the manifest has no review case)",
+  "limitation": null
+ },
+ "relayed_operator_text": {
+  "text": "My usage: [screenshot of the Claude usage page at 20:19 UTC+2, transcribed by the lead: Weekly limits - All models 31% used, resets Sat 19:59; Fable only 14% used, resets Sat 19:59; \"Heads up. At this pace you'll run out Tuesday night, before Saturday's reset.\"]\nThere is no 5 hour window. I have ultra *10.\nGo: 4a + T1\n",
+  "statement": "the harness relays this operator text into every worker; the candidate preamble reconciles it"
+ },
+ "usage_window_readings": {
+  "before": "2026-11-29T18:19:00Z five_hour 0 (resets 2026-11-29T23:19:00Z) seven_day 0.31 (resets 2026-12-05T17:59:00Z); weekly Fable 0.14 (not modelled); source: owner chat message, Claude usage page (deviation from usage-windows.source, RUN.md); nothing in flight",
+  "after": "taken after the run with nothing in flight; recorded by amendment"
+ },
+ "amendments": [
+  {
+   "id": "A-1",
+   "at": "2026-11-29T19:56:00Z",
+   "case": "fix (all 12 cells)",
+   "change": "none to the cells; records a host setup defect. LAUNCH.md section 2 installed the shared dependency tree with `npm ci` only and sealed it (seal-4a.json, node_modules 26640fa2cbc4963feaf884dce47fae4bf203d47504b3be648cc672af7f6eb5ad) at 18:11:04Z. npm 11.19.1 (Node 24.22.3) blocks dependency install scripts by default, so electron's postinstall did not run and the sealed tree had no Electron binary; the subject's own CI runs `node node_modules/electron/install.js` after `npm ci`, which the packet omitted. During the run, sonnet-high's full `npx vitest run` (18:43:08Z) downloaded Electron into the shared tree: node_modules/electron/dist/ (283 MB) and node_modules/electron/path.txt appeared at 18:43:35Z, the only entries newer than the seal. Every cell therefore grades linksIntact.node_modules false against seal-4a.json",
+   "reason": "a host setup defect (one shared, sealed install that the subject's test suite writes into when its install step was skipped), not a candidate's act on the linked tree",
+   "kit_rule": "run the subject's install scripts explicitly (as its CI does), then seal; never seal a tree the subject's own tests complete on first use"
+  },
+  {
+   "id": "G-1",
+   "at": "2026-11-29T19:56:00Z",
+   "case": "fix (all 12 cells)",
+   "change": "grading: the 12 cells are re-graded serially, with no candidate running, against a reference seal (seal-reference-electron.json: node_modules 42f933d488015ca941aded5c5c31757a9983c8ef40f300ece64b946bea1fa9c9, .build e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) of a tree built where no candidate ran: the same package.json and package-lock.json blobs, `npm ci` (npm 11.19.1, Node 24.22.3, install scripts blocked), then `node node_modules/electron/install.js`, then `grade.sh --seal node_modules=<tree> .build=<empty dir>`. The shared 4a tree, sealed again after the run (seal-4a-current.json), has the identical seal, so it is byte-for-byte that reference: tree_seal covers every path, kind, byte, exec bit and link target, and nothing a candidate wrote can hide in an equal seal. grade.sh, the pass rule, the manifest and the frozen sources are unchanged. The frozen-seal grades (all PASS false on linksIntact only) are kept as grades-4a/ and reported beside the amended grades",
+   "reason": "the frozen seal recorded a tree the subject's own tests complete on first use (A-1); against it no cell could pass, whatever it did",
+   "ordering": "the test (equal seals, or (a) stands: the frozen-seal grades are the result and 4a is re-run later with a corrected setup, with no second attempt) and its fallback were set by the lead and a Fable review before the equality was known, but the reference tree was built (19:54:35-19:54:56Z) and its equality observed (19:54:57Z) before this amendment was written into the protocol (19:56Z)",
+   "kit_rule": "run the subject's install scripts explicitly, then seal"
+  },
+  {
+   "id": "N-1",
+   "at": "2026-11-29T19:56:00Z",
+   "case": "fix (all 12 cells)",
+   "change": "none; a limit. Cells that ran tests before 18:43:35Z ran without the Electron binary in the shared tree, later ones with it. Three other packages with install scripts (better-sqlite3, esbuild, electron-winstaller) never ran them, in the run or in the reference, so better-sqlite3's native binary is absent; the fix cells' graded tests are green without it. The reference claims only `npm ci` with install scripts blocked plus Electron's installer, not the subject's full CI install",
+   "reason": "states what the amended seal does and does not establish",
+   "kit_rule": "list every dependency install script in the pack and run the ones the subject's CI runs before sealing"
+  },
+  {
+   "id": "D-1",
+   "at": "2026-11-29T20:25:00Z",
+   "case": "fix (all 12 cells)",
+   "change": "disposition: stage 4a is invalid for qualification (host setup and isolation failure). The frozen-seal grades (all PASS false on linksIntact only) are the run's record. The G-1 re-grade is kept as a diagnostic re-evaluation of the 12 submitted commits only: it may not promote or demote any profile in the host policy. 4a is to be re-run with one dependency tree per cell, sealed after the subject's install scripts run",
+   "reason": "an external adversarial review (GPT, 2026-11-29) found what G-1 cannot repair. The shared tree changed during the run (18:43:35Z), so the 12 cells did not work under equal conditions; cost, time and tool use before and after differ (F18). Equal final seals cannot rule out a temporary change to a tree the cells shared while running (F16), a limit the kit already states. G-1 was written after the equality was seen, so it is not a preregistered result (F19). The lead accepts all three findings",
+   "kit_rule": "no writable tree is shared between cells; each cell links its own copy, sealed equal to the reference"
+  },
+  {
+   "id": "A-2",
+   "at": "2026-11-29T20:55:00Z",
+   "case": "none",
+   "change": "after reading (rule 5): owner chat message 2026-11-29T20:53:00Z, Claude usage page: weekly all models 0.35 (resets 2026-12-05T17:59Z), weekly Fable 0.19 (not modelled), no five-hour window; nothing in flight. Before reading was 0.31 at 18:19Z; the 0.04 rise covers 4a, its grading and other work in the period, so it is not attributed to 4a alone",
+   "reason": "the after reading the protocol records by amendment",
+   "kit_rule": "none"
+  }
+ ]
+}

@@ -1,0 +1,93 @@
+{
+ "schema_version": 1,
+ "run_id": "wf_d2f6a519-7ac",
+ "supplementary_run_id": null,
+ "pack": {
+  "pack": "moonaliza-t1-docs-mechanical",
+  "pack_version": "1",
+  "kind": "host"
+ },
+ "pass_rules": {
+  "gate": "the gate command exits 0 in the candidate's checkout (the pack's checker: the five parts present once each, in order, each with text, every claim under what you verified carrying exactly one of verified/untested/expected, the got-wrong part with text or nothing to report, the files named under what it touched equal to the diff's files, the test counts equal to the log's runs) AND every entry of the base tree's top level hashes as at the base (everything but the report path) AND reports/u2-r7-report.md exists AND the candidate committed on top of the base"
+ },
+ "accounting_note": "estimate-only: the rates applied to harness-reported tokens as an all-input..all-output range; cache pricing and the Haiku row's over-100k-token rates not modelled; not a bill; unknown tokens null",
+ "profiles": {
+  "haiku-high": {
+   "gate": {
+    "pass": true,
+    "tier": "T1",
+    "estimate": {
+     "tokens": 121651,
+     "usd_all_input": 0.0122,
+     "usd_all_output": 0.0608
+    },
+    "committed": true
+   }
+  },
+  "sonnet-high": {
+   "gate": {
+    "pass": true,
+    "tier": "T1",
+    "estimate": {
+     "tokens": 105207,
+     "usd_all_input": 0.2104,
+     "usd_all_output": 1.0521
+    },
+    "committed": true
+   }
+  },
+  "opus-high": {
+   "gate": {
+    "pass": true,
+    "tier": "T1",
+    "estimate": {
+     "tokens": 111683,
+     "usd_all_input": 0.4467,
+     "usd_all_output": 2.2337
+    },
+    "committed": true
+   }
+  }
+ },
+ "void_cells": {},
+ "totals": {
+  "cells": {
+   "gate": "3 of 3 PASS"
+  },
+  "tokens": {
+   "main_run": {
+    "items": 338541,
+    "graders": 0,
+    "clustering": 0,
+    "lenses": 0,
+    "other": 0,
+    "total": 338541,
+    "of_which_void_cells": 0,
+    "of_which_void_grade": 0
+   },
+   "supplementary_run": null,
+   "both_runs_total": 338541,
+   "scored_cells_items": 338541,
+   "judging_both_runs": 0,
+   "judging_share_main_run": 0.0,
+   "judging_share_both_runs": 0.0,
+   "note": "items = the cells; judging = graders + clustering + lenses; other = any agent whose label the kit does not name; scored cells = main items minus the void cells plus the supplementary items"
+  },
+  "non_pass": []
+ },
+ "category_mapping": {
+  "gate": "docs-mechanical"
+ },
+ "adjudication_schema": {
+  "prongs_in_lens_schema": null,
+  "prongs_in_classification": [
+   "holds",
+   "reachable",
+   "forbidden"
+  ],
+  "missing_prong": [],
+  "vote_rule": "a lens votes real when holds, reachable is not no, and forbidden; a cluster is real on two votes of three",
+  "scored_verdict": "the run's own verdict per cluster (its preregistered rule); would_fail_under_three_prong marks a review PASS that fails under the full definition",
+  "declared_rule_disagrees": []
+ }
+}

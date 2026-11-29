@@ -1364,3 +1364,79 @@ read only, for the subject trees the packs export.
   02:41:52Z: seven_day 0.19, resets 2026-12-05T18:00:00Z), with no `five_hour` window, so `route.mjs usage` cannot record a
   compliant reading. No provider call. Windows was not exercised (the kit's exec-bit, FIFO and symlink tests and the
   T1 packs are untested there).
+
+## 2026-11-29 18:31Z: stage 4a freeze and launch
+
+- Owner's reading by chat, 2026-11-29T18:19:00Z: a usage-page screenshot (weekly all models 31%, Fable 14%, both
+  resetting Sat 19:59 UTC+2), then "There is no 5 hour window. I have ultra *10." and "Go: 4a + T1".
+- **Deviation (usage-windows.source):** relayed by the lead and recorded with `route.mjs usage --now`, as LAUNCH.md
+  section 1 says.
+- **Deviation (five_hour), lead decision:** the owner's plan has no five-hour window. five_hour is recorded as
+  utilization 0 with a nominal reset 5 h after the reading, so the window never binds. seven_day binds.
+- **Gate 4:** headroom five_hour 13 Mtok, seven_day 32.67 Mtok. 4a's upper estimate is 9.6M. Admitted.
+- **4a launched alone (R4-2).** The T1 runs follow after 4a (R4-7). Their launch needs a fresh reading, which also
+  serves as 4a's "after" reading.
+- Freeze: `freeze/4a/`, frozen 2026-11-29T18:31:08Z at `857d815f9d1ce1f66f23ed6c7c227e88bff797b6`.
+
+## 2026-11-29 19:56Z: stage 4a finished; a host setup defect in the link seal (amendments A-1, G-1, N-1)
+
+- `wf_b034499b-fee` finished at 19:41Z: 12 of 12 fix cells returned, 0 errors, 2.12M subagent tokens, 67 min. That is
+  inside the lower estimate of 4.8M.
+- **Frozen-seal grades** (`grades-4a/`): every cell is substantively green, but every PASS is false, solely because
+  `linksIntact.node_modules` is false.
+- **Cause:** a host setup defect, not a candidate's act. LAUNCH section 2 ran `npm ci` only. npm 11 blocks dependency
+  install scripts, so Electron's binary was missing from the sealed shared tree. sonnet-high's full `npx vitest run`
+  (18:43:08Z) downloaded it into that tree (`electron/dist`, `electron/path.txt`, 18:43:35Z).
+- **Decision (lead with a Fable review): option (b).**
+  - The shared tree, resealed after the run, equals a reference tree built where no candidate ran: `npm ci` plus
+    `node node_modules/electron/install.js` (node_modules `42f933d4…`).
+  - The 12 cells are re-graded against that reference (`grades-4a-amended/`). Both grade sets are reported.
+  - The fallback, had the seals differed, was (a): the frozen-seal grades stand, and 4a is re-run with a corrected
+    setup.
+  - Ordering: the reference was built and the equality seen at 19:54–19:55Z, before the amendment text was written
+    at 19:56Z. The test and its fallback were fixed before the result.
+- **LAUNCH correction:** section 2 now runs Electron's installer before sealing. T1 gets its own install
+  (`install-t1`, `seal-t1b.json`), and `co-cal5` and `co-cal6` were remade linked to it. Nothing for T1 is frozen.
+
+## 2026-11-29 20:25Z: 4a reclassified (D-1); T1 cells isolated
+
+- An external adversarial review (GPT) of #136–#142, which the lead accepts:
+  - F18: the shared tree changed during the run, so the 12 cells' conditions were not equal.
+  - F16: equal final seals cannot rule out a temporary change made while cells ran.
+  - F19: G-1 is not preregistered.
+- **Disposition D-1:**
+  - 4a is invalid for qualification. Its record is the frozen-seal grades, all PASS false on links only.
+  - The G-1 re-grade is diagnostic only: it shows 12 of 12 submissions correct on substance, and moves no profile.
+  - 4a is to be re-run with per-cell installs.
+- **F20 fixed before the T1 freeze:**
+  - Each of the six linked T1 cells (calibration-5 and calibration-6) now links its own copy of `install-t1`, in
+    `installs-t1/<tag>-<k>`. Each copy seals equal to `seal-t1b.json`.
+  - calibration-7 and calibration-8 link nothing.
+
+## 2026-11-29T20:54:29Z: T1 freeze (calibration-5 to calibration-8) and launch
+
+- Owner's reading and go by chat, 2026-11-29T20:53:00Z: weekly 35%, Fable 19%, no five-hour window (relayed; the
+  same deviations as the 4a entry). The same reading is 4a's after reading (amendment A-2).
+- Gate 4: seven_day headroom 30 Mtok against the four runs' 2.67M. All four are frozen in one commit at `6ee779e29248945a6f0cfd08da16b1f6d91d826e` and
+  launched in sequence.
+- Isolation: calibration-5 and calibration-6 link one install copy per cell (F20); calibration-7 and calibration-8
+  link none.
+
+## Open items (kept current; the lead closes each when free)
+
+- [ ] **4a re-run.** All 12 `fix@T3` cells as frozen in `launch/protocol-4a.json`, with one sealed install per cell and
+  Electron's installer run before sealing. It gets a new freeze folder and run id; 4a's first run stays as
+  `freeze/4a/` (D-1). The owner approved it on 2026-11-29 ("take care of it"). It needs a fresh usage reading at launch.
+- [ ] **host-policy-8 ratification** (LAUNCH section 5, step 8), after the valid 4a re-run. build-core needs a second
+  pass (R4-6).
+- [ ] Not run-4 items, tracked in the model-comparison reports:
+  - the router drift rerun (mid-December 2026);
+  - the GPT run on manifest-v3 and the held-out run, when Arena direct-model credit or an OpenAI key arrives;
+  - Gemini 4, when Google billing is enabled.
+
+## 2026-11-29T21:33:06Z: 4a re-run freeze (D-1)
+
+- Owner's reading by chat, 2026-11-29T21:32:00Z: weekly 36%, Fable 19% (relayed, with the same deviations as before).
+  The owner's go: "take care of it" (2026-11-29).
+- Gate 4: seven_day headroom 29.3 Mtok against 9.6M. Frozen to `freeze/4a2/` at `6ee779e29248945a6f0cfd08da16b1f6d91d826e`, launched alone.
+- One install per cell, each sealing equal to `seal-4a2.json`.

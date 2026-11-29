@@ -2770,9 +2770,18 @@ test('rate (host-policy-4 fixture): the CALIBRATION lines count calibration-1, -
     `CALIBRATION cc-haiku-low fix: 3 pass, 0 partial, 0 fail ${all}`,
     `CALIBRATION cc-fable-medium pin-tests: 2 pass, 0 partial, 1 fail ${all}`
   ]) assert.ok(lines.includes(line), `missing: ${line}`);
-  // the committed trace (all three runs under trace/) prints the same lines
+  // the committed trace prints the same lines, plus run 4's T1 runs (calibration-5..8: haiku, sonnet and opus at high,
+  // one PASS each in its own category); stage 4a is invalid for qualification (D-1) and is not in the trace
+  const withT1 = structuredClone(want);
+  const t1 = [['build-core', 5], ['build-tests', 6], ['research-collect', 7], ['docs-mechanical', 8]];
+  for (const id of ['cc-haiku-high', 'cc-sonnet-high', 'cc-opus-high']) {
+    for (const [cat, run] of t1) (withT1[id] ??= {})[cat] = { pass: 1, partial: 0, fail: 0, runs: [`calibration-${run}`] };
+  }
+  const cats = ['pin-tests', 'fix', 'review', ...t1.map(([cat]) => cat)];
+  const expectedCommitted = Object.keys(withT1).sort().flatMap((id) => cats.filter((cat) => withT1[id][cat])
+    .map((cat) => { const c = withT1[id][cat]; return `CALIBRATION ${id} ${cat}: ${c.pass} pass, ${c.partial} partial, ${c.fail} fail (${c.runs.join(', ')})`; }));
   const committed = rate({ traceDir: frozenTrace(FREEZE_HP3), policyPath: HP4_OFF_PATH, now: NOW });
-  assert.deepEqual(committed.text.split('\n').filter((l) => l.startsWith('CALIBRATION ')), expected);
+  assert.deepEqual(committed.text.split('\n').filter((l) => l.startsWith('CALIBRATION ')), expectedCommitted);
   assert.deepEqual(r.proposals, [], 'calibration counts never propose');
 });
 

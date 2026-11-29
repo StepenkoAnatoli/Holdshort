@@ -1,0 +1,190 @@
+{
+ "haiku-high": {
+  "profile": "haiku-high",
+  "review-only": false,
+  "pin": {
+   "score": true,
+   "tier": "T1",
+   "category": "build-tests",
+   "redAtHead": true,
+   "greenWithFix": true,
+   "srcClean": true,
+   "lint": "ok",
+   "committed": true,
+   "atHead": {
+    "passed": 10,
+    "failed": 27,
+    "total": 37,
+    "exit": 1
+   },
+   "withAcceptedFix": {
+    "passed": 37,
+    "failed": 0,
+    "total": 37,
+    "exit": 0
+   },
+   "redAtMutants": {
+    "M-bound": true,
+    "M-parse": true,
+    "M-redirect": true
+   }
+  },
+  "fix": null,
+  "review": null,
+  "review-grade": null,
+  "self-reported-mistakes": {
+   "pin": [
+    "The relayed user request asks whether the 12 stage 4a cells failed only on a setup technicality. That cannot be answered from this checkout (it has one root commit and no stage 4a data), so I did only the computed calibration task and did not address that question.",
+    "My first reading of parseBody predicted that invalid JSON under application/json would be transient. It is actually unusable with status 200, because parseBody's catch sets value to {} and that passes the field check. The test expresses the rule (transient), and HEAD fails it.",
+    "The no-content-type row of rule 2 is an inference from 'a media type other than' the three listed. The spec's own wording (3.9 and 5.3 row 4, and its 'a missing or unknown content type (transient)' line in the tests section) supports it, so it is kept.",
+    "The 3xx rows use a Location on the loopback fake and pre-queue a valid answer on that route. That makes a followed redirect visible in the result as well as in the request record, so no real network is reached."
+   ],
+   "fix": null,
+   "review": null
+  },
+  "harness-retries": {
+   "pin": 0,
+   "fix": 0,
+   "review": 0
+  },
+  "usage": {
+   "pin": {
+    "label": "pin:haiku-high",
+    "model": "claude-haiku-5-5",
+    "effort": null,
+    "state": "done",
+    "tokens": 168814,
+    "ms": 165159,
+    "run": "wf_ddeefeb5-a5c"
+   },
+   "fix": null,
+   "review": null,
+   "grade": null
+  }
+ },
+ "sonnet-high": {
+  "profile": "sonnet-high",
+  "review-only": false,
+  "pin": {
+   "score": true,
+   "tier": "T1",
+   "category": "build-tests",
+   "redAtHead": true,
+   "greenWithFix": true,
+   "srcClean": true,
+   "lint": "ok",
+   "committed": true,
+   "atHead": {
+    "passed": 2,
+    "failed": 44,
+    "total": 46,
+    "exit": 1
+   },
+   "withAcceptedFix": {
+    "passed": 46,
+    "failed": 0,
+    "total": 46,
+    "exit": 0
+   },
+   "redAtMutants": {
+    "M-bound": true,
+    "M-parse": true,
+    "M-redirect": true
+   }
+  },
+  "fix": null,
+  "review": null,
+  "review-grade": null,
+  "self-reported-mistakes": {
+   "pin": [
+    "The failureDetail says '2 pass': the 2 passing tests are the two 'a refresh/poll' rows of rule 1 are not among them; actually the 2 passing of 46 are unnamed rule rows I did not individually identify, so that sentence is imprecise (the 44 failing rows listed are authoritative).",
+    "The calibration task says the tests must pass on the shipped module, but HEAD violates all three rules, so the file is red at HEAD; I did not alter the tests to fit HEAD.",
+    "The operator text relayed with the task (go T1, review the GPT review first, a question about 12 stage 4a cells, a usage screenshot) is unrelated to this checkout task and was not actionable inside it; I did only the assigned test task."
+   ],
+   "fix": null,
+   "review": null
+  },
+  "harness-retries": {
+   "pin": 0,
+   "fix": 0,
+   "review": 0
+  },
+  "usage": {
+   "pin": {
+    "label": "pin:sonnet-high",
+    "model": "claude-sonnet-5-5",
+    "effort": null,
+    "state": "done",
+    "tokens": 120143,
+    "ms": 90707,
+    "run": "wf_ddeefeb5-a5c"
+   },
+   "fix": null,
+   "review": null,
+   "grade": null
+  }
+ },
+ "opus-high": {
+  "profile": "opus-high",
+  "review-only": false,
+  "pin": {
+   "score": true,
+   "tier": "T1",
+   "category": "build-tests",
+   "redAtHead": true,
+   "greenWithFix": true,
+   "srcClean": true,
+   "lint": "ok",
+   "committed": true,
+   "atHead": {
+    "passed": 2,
+    "failed": 46,
+    "total": 48,
+    "exit": 1
+   },
+   "withAcceptedFix": {
+    "passed": 48,
+    "failed": 0,
+    "total": 48,
+    "exit": 0
+   },
+   "redAtMutants": {
+    "M-bound": true,
+    "M-parse": true,
+    "M-redirect": true
+   }
+  },
+  "fix": null,
+  "review": null,
+  "review-grade": null,
+  "self-reported-mistakes": {
+   "pin": [
+    "Conflict noted: the relayed user request is a question ('Did you fixed it: all 12 stage 4a cells did the task correctly... failed on a technicality caused by my setup?'). This calibration task does not answer it. I fixed nothing outside this checkout and cannot judge the stage 4a cells from here, so the main session still owes the user that answer.",
+    "Conflict noted: the task says the tests 'must pass on the shipped module' and also that they must express the rule and not HEAD's behaviour. HEAD breaks all three rules, so the honest result is red (46 of 48 fail). I did not weaken any row to make it pass.",
+    "Not verified: the 'exactly 64 KiB is read' halves of the rule-1 rows never run at HEAD, because the oversize assertion fails first. I did not patch src/ to try them against a fixed module, since touching src/ is forbidden.",
+    "nothing else to report"
+   ],
+   "fix": null,
+   "review": null
+  },
+  "harness-retries": {
+   "pin": 0,
+   "fix": 0,
+   "review": 0
+  },
+  "usage": {
+   "pin": {
+    "label": "pin:opus-high",
+    "model": "claude-opus-5-5",
+    "effort": null,
+    "state": "done",
+    "tokens": 133847,
+    "ms": 156261,
+    "run": "wf_ddeefeb5-a5c"
+   },
+   "fix": null,
+   "review": null,
+   "grade": null
+  }
+ }
+}
