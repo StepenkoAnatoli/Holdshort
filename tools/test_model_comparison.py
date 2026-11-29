@@ -28,6 +28,8 @@ folder. What this pins:
     `--smoke`, the identity check (exact id or one dated suffix; anything else is
     an unscored identity-mismatch that stops the profile), the echoed reasoning
     effort, nonzero cached input in the report.
+  * the live probe of 2026-11-29: every comparison HTTP request sends the fixed `holdshort-comparison/1.0`
+    User-Agent (Arena's Cloudflare front refuses urllib's default with a 403).
 
 `GuardRemoval` patches each guard out and shows the test that pins it then fails.
 """
@@ -46,6 +48,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -3024,6 +3027,64 @@ class GeminiResolved(Temp):
         self.assertTrue(row["live_blockers"])  # the shipped records stay unqualified
 
 
+# --------------------------------------------------------------------------- live probe of 2026-11-29: User-Agent
+
+class CaptureHandler(urllib.request.BaseHandler):
+    """A handler that answers every http(s) request itself, after urllib's own request processors ran (so the
+    opener's default headers are on the request it sees); no socket is opened."""
+
+    handler_order = 100  # before HTTPHandler / HTTPSHandler, which would open a connection
+
+    def __init__(self, body):
+        self.body = body
+        self.requests = []
+
+    def _answer(self, request):
+        self.requests.append(request)
+        response = Response(json.dumps(self.body).encode("utf-8"))
+        response.code, response.msg = 200, "OK"
+        response.info = lambda: {}
+        return response
+
+    http_open = https_open = _answer
+
+
+class UserAgent(Temp):
+    """Arena's Cloudflare front answers HTTP 403 (`error code: 1010`) to urllib's default `Python-urllib/3.x`
+    User-Agent: every comparison HTTP request names the harness instead (live probe, 2026-11-29)."""
+
+    def test_the_user_agent_is_one_fixed_constant(self):
+        self.assertEqual(ct.USER_AGENT, "holdshort-comparison/1.0")
+
+    def test_arena_openai_and_local_requests_send_it(self):
+        fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[arena_profile(), test_profiles()[0],
+                                                                      test_profiles()[3]])
+        fx.runner().run()
+        for provider in ("arena", "openai", "local"):
+            requests = fx.http[provider].requests
+            self.assertEqual(len(requests), 10, provider)
+            for request in requests:
+                self.assertEqual(request["headers"]["user-agent"], "holdshort-comparison/1.0", provider)
+                self.assertEqual(request["headers"]["content-type"], "application/json", provider)
+        self.assertEqual(fx.http["arena"].requests[0]["headers"]["authorization"], "Bearer test-arena")
+
+    def test_a_real_opener_does_not_add_the_python_default(self):
+        # through a real OpenerDirector, whose request processors add `Python-urllib/3.x` unless one is set
+        handler = CaptureHandler(openai_doc(model="gpt-6-luna"))
+        opener = urllib.request.build_opener(handler)
+        call = ct.arena_transport("gpt-6-luna", {"max_output_tokens": 10}, key="k", timeout_s=1, opener=opener)
+        self.assertEqual(call("hello").status, "completed")
+        (request,) = handler.requests
+        self.assertEqual(request.get_header("User-agent"), "holdshort-comparison/1.0")
+        self.assertNotIn("Python-urllib", json.dumps(request.header_items()))
+
+    def test_a_caller_header_cannot_replace_it(self):
+        handler = CaptureHandler({"ok": True})
+        ct._post_json("https://api.arena.ai/v1/responses", {}, {"User-Agent": "Python-urllib/3.12"}, timeout_s=1,
+                      opener=urllib.request.build_opener(handler))
+        self.assertEqual(handler.requests[0].get_header("User-agent"), "holdshort-comparison/1.0")
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):
@@ -3297,6 +3358,10 @@ class GuardRemoval(unittest.TestCase):
     def test_price_row_model_guard(self):
         self.assert_needed(PriceRowModel, "test_a_price_row_for_another_model_refuses_at_freeze",
                            mock.patch.object(cm, "guard_price_rows", lambda doc, root: None))
+
+    def test_user_agent_guard(self):
+        self.assert_needed(UserAgent, "test_a_real_opener_does_not_add_the_python_default",
+                           mock.patch.object(ct, "USER_AGENT", "Python-urllib/3.12"))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",

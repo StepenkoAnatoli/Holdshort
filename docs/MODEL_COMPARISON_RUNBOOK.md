@@ -146,6 +146,12 @@ and never prints it.
 | Gemini | `GEMINI_API_KEY` | `generativelanguage.googleapis.com` (`x-goog-api-key`) |
 | Local | `LOCAL_LLM_BASE_URL` (for example `http://127.0.0.1:8080/v1`); optional `LOCAL_LLM_API_KEY` | your local server's `/chat/completions` |
 
+Every request of the OpenAI, Arena and local transports sends `User-Agent: holdshort-comparison/1.0`
+(`USER_AGENT` in `tools/comparison_transports.py`). Arena sits behind Cloudflare, which answered urllib's default
+`Python-urllib/3.x` with HTTP 403 and the body `error code: 1010` in the live probe of 2026-11-29; before this fix
+every Arena cell would have failed, and the 403 would have stopped the provider. The Anthropic and Gemini adapters
+build their own requests and are unchanged.
+
 - **Locally:** export them in the shell that runs the command. Do not put them in
   any tracked file; the secret scan refuses key-shaped strings.
 - **Under other variable names:** the owner's environment holds the keys as

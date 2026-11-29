@@ -79,6 +79,10 @@ MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 AUTH_FIELDS = {"schema_version", "provider", "status", "endpoint", "manifest_sha256", "profiles",
                "spend_allowance_usd", "max_calls", "approved_by", "approved_at", "expires_at", "notes"}
 COUNTERS = ua.COUNTER_FIELDS
+# Every comparison HTTP request (openai, arena, local) names the harness. Arena sits behind Cloudflare, which
+# answers urllib's default `Python-urllib/3.x` with HTTP 403 (`error code: 1010`); the same request with this
+# User-Agent is answered (live probe, 2026-11-29). The Anthropic and Gemini adapters build their own requests.
+USER_AGENT = "holdshort-comparison/1.0"
 
 
 class TransportFailure(RuntimeError):
@@ -237,8 +241,11 @@ def unparsed_body(body: bytes) -> dict:
 
 
 def _post_json(url: str, payload: dict, headers: dict, *, timeout_s: float, opener) -> dict:
+    # the User-Agent is fixed: a caller's header of any letter case is dropped, never sent beside it
+    headers = {k: v for k, v in headers.items() if k.lower() != "user-agent"}
     request = urllib.request.Request(method="POST", url=url, data=json.dumps(payload).encode("utf-8"),
-                                     headers={**headers, "content-type": "application/json"})
+                                     headers={**headers, "content-type": "application/json",
+                                              "user-agent": USER_AGENT})
     body = None
     try:
         with opener.open(request, timeout=timeout_s) as response:
