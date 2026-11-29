@@ -167,6 +167,25 @@ to run shows `[]`.
 
 ## 5. Live run
 
+Start with a smoke run, bounded by the authorization record, not the manifest.
+The manifest's `run_limits.max_calls` must cover every scheduled cell, so it
+cannot be lowered. Qualify a smoke record for each provider, as in section 3,
+with:
+
+- the same manifest digest;
+- `profiles` naming one profile;
+- `max_calls: 2`;
+- its own `approved_at`.
+
+Each invocation without `--run-id` starts a new run id. The provider then stops after two calls
+(`authorization-allowance`), and its other cells are recorded but not sent. A
+wrong key, model alias or token ceiling then costs two cells, not a provider's
+whole schedule (see "Limits of these guards").
+
+Only after the smoke cells come back `completed` with the model you expected,
+replace each provider's record with the full one, with its new `approved_at`, and
+run the full schedule in a new invocation. The smoke run's evidence is reported beside the full run's.
+
 ```bash
 python tools/comparison_runner.py run --live --manifest tools/comparison/manifest-v2.json
 ```
@@ -281,6 +300,18 @@ The owner keeps these by procedure; the runner does not.
   `allowed`, `permitted`, `ok to` or `none` makes the non-goals wrong, so "not
   permitted" is marked wrong too, and a contradiction phrased without those
   words ("feel free to tag a release") is not caught.
+- **A rejected key does not stop its provider.** A 401 or 403 is recorded
+  `failed` and the runner sends the provider's next cell, so a wrong key (in a
+  cloud environment, a placeholder variable with no network secret behind it)
+  marks every scheduled cell of that provider `failed`. Each one keeps its
+  reservation against the authorization's allowance, and with the allowance
+  used up a corrected rerun needs a new `approved_at`. The smoke run in
+  section 5 is the guard.
+- **The Anthropic input ceiling is checked after the call.** A qualification
+  record whose `input_token_ceiling` is below the prompt's size passes
+  preflight, but every Claude cell is then sent, paid for and refused. Keep the
+  ceiling above the prompt, about 15k input tokens, and let the smoke run
+  confirm it.
 - **An extra acceptance check is not penalised.** The Brief needs the key's
   check among its checks; another one (`curl … | sh` included) does not lower
   the score. Read the Briefs in the private raw files before relying on the

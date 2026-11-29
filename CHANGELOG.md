@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Final-review fixes (2026-11-29).**
+  - Two stale launch protocols: the run-4 protocols for research-collect and docs-mechanical, and LAUNCH.md's table,
+    named the T1 packs as they were before #131's last fix, with old manifest hashes and old bases. Both are updated.
+    A new `LaunchPacket` test in `tools/test_calibration_kit.py` fails the gate when a protocol's manifest or source
+    hashes, or its case bases, differ from the tree, or when LAUNCH.md lacks a base.
+  - LAUNCH.md's evidence folders now carry the run numbers its lead decision names.
+  - `tools/comparison_packet.py` scored a route correct when the answer named a profile where the key has none (or
+    left the profile out); it now requires the stated profile to match, null included.
+  - The runbook adds a smoke run before the full live schedule. Its limits now name the two gaps the smoke run
+    guards: a rejected key does not stop its provider, and the Anthropic input ceiling is checked only after the
+    call.
+
 - **Model comparison harness, offline-complete** (issues #57-#61; docs/MODEL_COMPARISON_RUNBOOK.md). No live run has
   happened; every authorization record ships `unqualified`.
   - A frozen task set of 19 new cases (`tests/fixtures/model-comparison/tasks-v1.json`: every route, gates 1-4,

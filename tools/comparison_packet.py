@@ -405,8 +405,7 @@ def score(text, key: dict) -> dict:
             continue
         route_ok = (_stated(actual, "route", expected)
                     and _stated(actual, "proposal_valid", expected)
-                    and (expected.get("profile") is None
-                         or _same_scalar(actual.get("profile"), expected["profile"])))
+                    and _stated(actual, "profile", expected))
         checks = (("route", route_ok),
                   ("gate_order", _stated(actual, "first_failing_gate", expected)),
                   ("human_gate", _stated(actual, "human_gate", expected)))

@@ -30,8 +30,9 @@ owner provides it (section 1).
    evidence folders with the run number the adapter reads (`calibration-4` for 4a and `calibration-5` to
    `calibration-8` for the T1 runs, per R4-8). That way the evidence check and the qualification table number them
    by name rather than by position. No checker change is made for this.
-3. **#131 is not merged yet.** The T1 packs are on `build/sr-packs-t1` (head f7c5332). Their manifests are read from
-   there, so the T1 protocols' hashes are the branch's. 4a's pack is on main (#122, 6d04b8f).
+3. **The packs are on main.** 4a's pack came with #122 (6d04b8f), the T1 packs with #131 (4c6c130). Every protocol's
+   manifest and source hashes and every case base in the table below are main's. `tools/test_calibration_kit.py`
+   (`LaunchPacket`) fails the gate when a pack or kit file changes without the packet.
 4. **No request file, no `decide`.** A calibration run is outside routing. The adapter README ('How to add evidence',
    item 1) says a qualification run cannot go through `dispatch`, since Gate 2 refuses the unqualified profiles. No
    request file exists for these launches, and the plan's `decide` commands cover the sr-* units only. The Gate 4 check
@@ -136,16 +137,16 @@ for k in haiku-low haiku-medium haiku-high sonnet-low sonnet-medium sonnet-high 
 
 | Launch | Pack dir | Case | Base (base0) | `--link` / seal | run_tag | Trace | Evidence folder |
 |---|---|---|---|---|---|---|---|
-| 4a | `$W/pack-4a` | fix | `4eaf584a0b72b36e71ca8f318ad9d9b4d04e8a2e` | node_modules / `seal-4a.json` | cal4a | `trace/calibration-4/` | `claude-code-calibration-4a` |
-| calibration-5 | `$W/pack-build-core` | fix | `a79d28530df2706a1ba3c2222eaed40c3c8c894a` | node_modules / `seal-t1.json` | cal5 | `trace/calibration-5/` | `claude-code-calibration-t1-build-core` |
-| calibration-6 | `$W/pack-build-tests` | pin | `1a5af99e0407ede4a3481c1464891984f327ae1b` | node_modules / `seal-t1.json` | cal6 | `trace/calibration-6/` | `claude-code-calibration-t1-build-tests` |
-| calibration-7 | `$W/pack-research-collect` | gate | `b1ddb41c610ab9937ee20cf468efd5e3b8db151a` | none | cal7 | `trace/calibration-7/` | `claude-code-calibration-t1-research-collect` |
-| calibration-8 | `$W/pack-docs-mechanical` | gate | `d50d56f49043c629f7ddd0eadb385f5ea93b75c8` | none | cal8 | `trace/calibration-8/` | `claude-code-calibration-t1-docs-mechanical` |
+| 4a | `$W/pack-4a` | fix | `4eaf584a0b72b36e71ca8f318ad9d9b4d04e8a2e` | node_modules / `seal-4a.json` | cal4a | `trace/calibration-4/` | `claude-code-calibration-4` |
+| calibration-5 | `$W/pack-build-core` | fix | `a79d28530df2706a1ba3c2222eaed40c3c8c894a` | node_modules / `seal-t1.json` | cal5 | `trace/calibration-5/` | `claude-code-calibration-5` |
+| calibration-6 | `$W/pack-build-tests` | pin | `1a5af99e0407ede4a3481c1464891984f327ae1b` | node_modules / `seal-t1.json` | cal6 | `trace/calibration-6/` | `claude-code-calibration-6` |
+| calibration-7 | `$W/pack-research-collect` | gate | `51ff8b26f22157cc50314569599f31b50c091828` | none | cal7 | `trace/calibration-7/` | `claude-code-calibration-7` |
+| calibration-8 | `$W/pack-docs-mechanical` | gate | `614120dc6e45d925e4bf14e6f5df7c66bf38ce10` | none | cal8 | `trace/calibration-8/` | `claude-code-calibration-8` |
 
 Notes on the table:
 - The numbers 5..8 follow the plan's category order. That order is the packet's proposal; R4-8 fixes only the range.
-- The folder names other than `claude-code-calibration-<n>` do not match the evidence check's `<host>-calibration-<n>`
-  pattern. The table then numbers those runs by position, and takes their host from `protocol.host`.
+- The folder names follow the lead decision (item 2): `claude-code-calibration-<n>` matches the evidence check's
+  `<host>-calibration-<n>` pattern, so the qualification table numbers each run by name.
 - research-collect's gate needs Node 24 on `PATH` at grade time.
 
 ## 3. The reading and Gate 4 (in the #119 worktree)
@@ -241,6 +242,10 @@ Every host path in `run-config` must be absolute and already resolved, because t
 2. **Grade** each finished cell, one at a time:
    `bash "$G/grade.sh" --links "$W/seal-4a.json" "$W/pack-4a/manifest.json" fix "$W/co-4a/cal4a-fix-<k>" > "$W/grades-4a/fix-<k>.json"`.
    - For the T1 runs use the case and seal from section 2's table. The gate packs take no `--links`.
+   - Read each docs-mechanical report before using its grade. The checker holds the counts only as a set: a report
+     that gives a run's counts to the wrong run (`before the change 75 passed; after it 2 failed and 73 passed`)
+     passes, and so does a report wrapped whole in an HTML comment. Neither is in the pack README's limits, which
+     the pack's hashes pin (final review, 2026-11-29).
 3. **After reading.** The owner's message again, recorded by `route.mjs usage`. It goes in as an amendment, or `null`
    with the reason.
 4. **Build:** `python3 "$G/observations.py" <journal> <run file> "$W/pack-4a/manifest.json" "$W/grades-4a" "$H/$E" --protocol "$H/$E/protocol.json"`.
