@@ -1664,8 +1664,12 @@ class ManifestV2(Temp):
     def test_v2_keeps_v1_except_the_arena_moves(self):
         v1, v2, _ = self.load()
         for name in ("issues", "task_set", "answer_key", "policy_sources", "order_conditions", "repeats",
-                     "schedule_seed", "run_limits", "protocol"):
+                     "schedule_seed", "protocol"):
             self.assertEqual(v2[name], v1[name], name)
+        # the refreeze (G12) raised only the wall-clock limit
+        self.assertEqual({k: v for k, v in v2["run_limits"].items() if k != "max_wall_seconds"},
+                         {k: v for k, v in v1["run_limits"].items() if k != "max_wall_seconds"})
+        self.assertEqual((v1["run_limits"]["max_wall_seconds"], v2["run_limits"]["max_wall_seconds"]), (14400, 28800))
         old = {p["profile_id"]: p for p in v1["profiles"]}
         new = {p["profile_id"]: p for p in v2["profiles"]}
         for pid in ("claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "gemini-unresolved"):
@@ -2418,6 +2422,26 @@ class PriceRowModel(Temp):
         for path in (cm.MANIFEST_PATH, V2_PATH):
             with self.subTest(manifest=path.name):
                 self.assertEqual(cm.main(["check", "--manifest", str(path)]), 0)
+
+
+class WallClock(Temp):
+    """G12: v2's wall-clock limit lets every scheduled cell run to its per-call timeout."""
+
+    def test_v2_wall_clock_covers_every_cell_at_the_per_call_timeout(self):
+        manifest, checked = cm.load_manifest(V2_PATH)
+        limits, cells = manifest["run_limits"], len(checked["schedule"])
+        self.assertGreaterEqual(limits["max_wall_seconds"], cells * limits["per_call_timeout_s"])
+        # the last cell, after every earlier one took the whole timeout, is still sent
+        reservation = {"input_tokens": 0, "output_tokens": 0, "usd": 0.0}
+        totals = {"calls": cells - 1, "input_tokens": 0, "output_tokens": 0, "usd": 0.0}
+        self.assertIsNone(rn.guard_limits(limits, totals, reservation, (cells - 1) * limits["per_call_timeout_s"]))
+
+    def test_the_v2_refreeze_is_recorded_in_its_notes(self):
+        manifest, _ = cm.load_manifest(V2_PATH)
+        notes = " ".join(manifest["notes"])
+        self.assertIn("max_wall_seconds", notes)
+        self.assertIn("\"all models\" promotional credit", notes)
+        self.assertNotIn("router-only promotional credit returns HTTP 402", notes)
 
 
 # --------------------------------------------------------------------------- guard removal

@@ -9,7 +9,7 @@
   61
  ],
  "status": "frozen",
- "frozen_at": "2026-11-29T11:30:16.921343+00:00",
+ "frozen_at": "2026-11-29T13:39:34.659431+00:00",
  "task_set": {
   "path": "tests/fixtures/model-comparison/tasks-v1.json",
   "sha256": "b9fd82bd7f349f6a6ca93b74fd14b8c5009e4c3905aac88343b4487039bbcb0a"
@@ -84,7 +84,7 @@
   "max_input_tokens": 5000000,
   "max_output_tokens": 1000000,
   "max_usd": 25,
-  "max_wall_seconds": 14400,
+  "max_wall_seconds": 28800,
   "per_call_timeout_s": 300
  },
  "price_sheets": {
@@ -264,10 +264,11 @@
   "cohort_difference": "the published pilot ran Codex subagents reading a packet file; this harness sends the packet inline over each provider API with no tool access"
  },
  "notes": [
-  "Changed from v1: the three GPT profiles run through Arena (provider arena, same models and settings), priced from tools/comparison/prices-arena.json; the open-weight arm (#60) is deepseek-v4p1-flash-1017 through Arena instead of the unresolved local profile. Task set, key, repeats, order conditions, protocol, run limits and the Claude profiles are unchanged.",
+  "Changed from v1: the three GPT profiles run through Arena (provider arena, same models and settings), priced from tools/comparison/prices-arena.json; the open-weight arm (#60) is deepseek-v4p1-flash-1017 through Arena instead of the unresolved local profile. Task set, key, repeats, order conditions, protocol and the Claude profiles are unchanged; of the run limits only max_wall_seconds changed (see the refreeze note).",
   "Worst case, the reservation the runner makes before each call (input tokens bounded by the prompt's UTF-8 bytes at the longest run id, output by max_output_tokens, at the pinned rates): Arena $17.11, Anthropic $6.00, $23.11 in all, under run_limits.max_usd 25 and the owner's budgets ($50 Arena, $18 Anthropic). Set each authorization's spend_allowance_usd within its budget.",
   "Gemini stays unresolved, as in v1: its 10 cells are recorded refusals until the owner resolves the model id, a priced row and its adapter record and freezes a new manifest.",
-  "Arena rates are from the dashboard on 2026-11-29; re-check them before going live. Direct Arena models need purchased credit (router-only promotional credit returns HTTP 402)."
+  "Arena rates are from the dashboard on 2026-11-29; re-check them before going live. Direct Arena models need purchased credit or \"all models\" promotional credit; router-only promotional credit does not pay for them (a direct-model call is then refused, for example HTTP 402 paid_credits_required).",
+  "Refrozen on 2026-11-29 before any run or qualified authorization had used digest aca2e888fac1867263ba151f13297b95c2e84727c1d344682a6357c7dfb44a5a (gap audit G12): run_limits.max_wall_seconds 14400 -> 28800, so the 80 scheduled cells at per_call_timeout_s 300 (24000 s) fit with 4800 s of margin, and the Arena credit note above is corrected. Profiles, prices, task set, key and schedule are unchanged, so the worst case above is unchanged."
  ],
- "manifest_sha256": "aca2e888fac1867263ba151f13297b95c2e84727c1d344682a6357c7dfb44a5a"
+ "manifest_sha256": "5557e92c1077d67c2e4ae619a48a17dc8b452ca811cd5fdfaa4b1b717dfb3743"
 }

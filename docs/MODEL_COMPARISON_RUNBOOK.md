@@ -31,8 +31,13 @@ and nothing else.
 ## 1. Prepare a live-ready manifest
 
 `tools/comparison/manifest-v2.json` is frozen and ready apart from Gemini. It
-keeps v1's task set, key, repeats, order conditions, protocol, run limits and
-Claude profiles, and changes two things:
+keeps v1's task set, key, repeats, order conditions, protocol and Claude
+profiles, and changes three things:
+
+- `run_limits.max_wall_seconds` is 28800, so all 80 cells fit at the 300-second
+  per-call timeout (v1's 14400 stops the plan after 48 cells that each take the full timeout).
+  v2 was refrozen for this on 2026-11-29, before any run or qualified
+  authorization used its first digest; its notes record it;
 
 - the three GPT profiles run through Arena (`provider: "arena"`), with the same
   models and settings (`reasoning_effort` medium, `max_output_tokens` 16000);
