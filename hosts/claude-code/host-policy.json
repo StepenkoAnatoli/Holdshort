@@ -1,11 +1,11 @@
 {
  "_comment": "Holdshort host policy for the MoonAliza build process (the Claude Code session that plans and delegates units). Inputs the lead collects before every dispatch decision, per skills/holdshort/SKILL.md 'Decision flow' step 1. Qualification is host-declared from this session's run history and from graded calibration runs (trace/calibration-<n>/), under the lead's qualification rules (README 'Qualification rules'), and is not an independent review; every evidence ref is a workflow run id in the session's workflow journal plus the unit's ledger row in RUN.md, or a calibration grade entry 'calibration-<n>: <category> PASS|PARTIAL|FAIL (n=<k>)'.",
- "policy-revision": "host-policy-6",
+ "policy-revision": "host-policy-7",
  "difficulty-tiers": "enforced",
  "evidence": "typed",
  "holdshort": {
   "repo": "https://github.com/StepenkoAnatoli/Holdshort",
-  "revision": "fbe7bca",
+  "revision": "1f832be",
   "skill-version": "3.0.0",
   "prices-revision": "prices-2"
  },
@@ -156,7 +156,7 @@
   },
   "research-collect": {
    "risk": "normal",
-   "description": "Research-Kit collection and brief",
+   "description": "Fetchproof (formerly Research-Kit) collection and brief",
    "required-tools": [
     "bash",
     "edit",
