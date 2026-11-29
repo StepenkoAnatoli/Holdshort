@@ -27,7 +27,7 @@
   - Freeze and check refuse a price row that names another model; a relative `--private-dir` or
     `HOLDSHORT_PRIVATE_DIR` refuses; a whitespace-only key is absent; authorization instants parse the same on
     Python 3.10 and 3.12; response bodies are bounded at 8 MiB, and an unparsable paid body is kept privately;
-    `.sh` files check out LF on every platform.
+    `.sh` files and the run-4 launch protocols' hashed calibration sources check out LF on every platform.
   - `comparison_runner.py render` prints a cell's exact prompt for a manual arm, reported as "manual, not
     comparable". Documented, unchanged: strict JSON scoring, no retries for 429/5xx/timeouts, a torn ledger line
     stops the whole run, no lock on Windows, and the contamination limit of a public key.
