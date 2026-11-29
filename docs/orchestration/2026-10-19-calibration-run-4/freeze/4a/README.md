@@ -8,6 +8,6 @@ Frozen 2026-11-29T18:31:08Z at Holdshort `857d815f9d1ce1f66f23ed6c7c227e88bff797
 - **Relayed operator text:** the owner's messages, verbatim, with the lead's transcription of the screenshot in brackets.
 - **run.js:** filled from `tools/calibration/run.template.js` at the revision above, kept outside this folder; its
   sha256 is in `protocol.json` `sources`.
-- **Run id:** recorded at launch.
+- **Run id:** `wf_b034499b-fee`, launched 2026-11-29T18:34:40Z with the workflow tool (Task `wywmtsrjl`).
 
 This folder moves to `docs/evidence/<date>/claude-code-calibration-4/` with the results, the protocol's blob unchanged.
