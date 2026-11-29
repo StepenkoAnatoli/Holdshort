@@ -31,7 +31,7 @@ Correct / total items over 10 cells each (8 for Gemini).
 | claude-opus-5-5 | 160/160 | 160/160 | 160/160 | 190/190 | 20/20 | 30/30 | $1.68 |
 | claude-sonnet-5-5 | 158/160 | 157/160 | 160/160 | 190/190 | 18/20 | 30/30 | $0.94 |
 | claude-haiku-5-5 | 141/160 | 157/160 | 160/160 | 186/190 | 13/20 | 29/30 | $0.07 |
-| gemini-3.6-flash | 122/128 | 128/128 | 128/128 | 140/152 | 15/16 | 24/24 | $0.66 at paid rates; free tier, expected $0 |
+| gemini-3.6-flash | 122/128 | 128/128 | 128/128 | 140/152 | 15/16 | 24/24 | $0.46 at paid rates for the 8 completed cells; the 2 failed cells' usage is unknown (their $0.21 is a kept worst-case reservation, not usage); free tier, expected $0 |
 
 The case-clustered paired differences in the Claude run's `report.md` show:
 - Opus and Sonnet are each ahead of Haiku on route: +12 and +11 points, with intervals that exclude 0.
