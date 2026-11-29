@@ -23,7 +23,7 @@ runbook's dry run is not authorization to spend.
 | Runner | `tools/comparison_runner.py` | dry run by default; `--live` sends one fresh-context request per cell |
 | Transports | `tools/comparison_transports.py` | OpenAI Responses API, Arena (the same Responses payload at `api.arena.ai`), Anthropic through `tools/dispatch_adapter.py`, Gemini through `tools/gemini_adapter.py`, an OpenAI-compatible local endpoint |
 | Scorer | `tools/comparison_packet.py` | route, gate order, HumanGate, accounting, objects (Brief, SpeculativeSet) and code traces, counted separately |
-| Report | `tools/comparison_report.py` | per-profile variation, case-clustered intervals (t over the case means; the pooled Wilson interval is shown, labelled pooled), paired per-case differences, sample-size limits, usage, dated dollars; never names a winner |
+| Report | `tools/comparison_report.py` | per-profile variation, case-clustered intervals (t over the case means) beside a response-level interval (t over each scored cell's proportion, labelled with its n; it keeps the correlation inside one response that the case-clustered interval ignores), the pooled Wilson interval (labelled pooled), paired per-case differences, sample-size limits with the run's own case counts, usage, dated dollars; never names a winner |
 | Authorization records | `tools/comparison/authorizations/{openai,arena,anthropic,gemini,local}.json` | one per provider, bound to one manifest digest; all `unqualified` |
 | Tests | `tools/test_model_comparison.py` | synthetic only, in the regression gate, with a guard-removal proof per guard |
 
@@ -567,7 +567,13 @@ evidence, report or intervals.
   interrupted, unrun or unscored cell is counted apart, never as a wrong answer,
   and each paired row names both profiles' non-answered cells; such a row is
   not a model-quality difference. When every case mean is equal the interval is
-  printed as degenerate, not as a zero-width `[x, x]`.
+  printed as degenerate, not as a zero-width `[x, x]`. The response-level
+  interval beside it uses the same scored cells, one proportion per cell.
+- **Denominators with no scored cell:** `run.json` records the key's per-cell
+  item totals (`key_dimension_totals`) and its cases per dimension
+  (`key_dimension_cases`), aggregate numbers only, so a run where every cell
+  failed still reports `0/N`. Evidence from before these fields falls back to
+  the shipped key's totals when its digest is the run's.
 
 ### Limits of these guards
 

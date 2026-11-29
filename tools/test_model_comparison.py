@@ -1885,6 +1885,8 @@ class PrivateTaskSetReview(Temp):
         scheduled = f"0/{public['route'] * 10} "  # route items in a profile's 10 scheduled cells, none answered
         self.assertIn(scheduled, report)
         run["answer_key_sha256"] = "f" * 64  # a held-out key
+        for name in ("key_dimension_totals", "key_dimension_cases"):  # evidence from before run.json recorded
+            del run[name]                                                # the run's own key totals (F14)
         (fx.evidence / "run.json").write_text(json.dumps(run))
         report = cr.build_report(fx.evidence, cells=cells)
         self.assertNotIn(scheduled, report)
@@ -4494,6 +4496,105 @@ class PrivateFileErrors(Temp):
         self.assert_clean(caught.exception, "tasks.json")
 
 
+def no_trace_fx(test, profiles=None) -> Fixture:
+    """A public fixture whose task set and key drop the code traces (T01-T03), like the held-out set."""
+    tmp = Path(tempfile.mkdtemp(dir=test.tmp))
+    root = tmp / "root"
+
+    def edit(doc):
+        for name, field, keep in (("tasks-v1.json", "cases", lambda c: c["mode"] != "code_trace"),
+                                  ("answer-key-v1.json", "answers", lambda a: "answer" not in a)):
+            path = root / "tests/fixtures/model-comparison" / name
+            data = json.loads(path.read_text())
+            data[field] = [item for item in data[field] if keep(item)]
+            path.write_text(json.dumps(data), encoding="utf-8")
+        doc["task_set"]["sha256"] = doc["answer_key"]["sha256"] = None
+        for order in doc["order_conditions"]:
+            order["case_order"] = [i for i in order["case_order"] if not i.startswith("T")]
+    return Fixture(tmp, edit=edit, profiles=profiles or [arena_profile()])
+
+
+def alternating_factory(texts):
+    def factory(profile):
+        return lambda prompt: ct.CallResult(next(texts), profile["model"] or "x", ct.null_counters(), "completed",
+                                            "stop", {})
+    return factory
+
+
+class ReportCounts(Temp):
+    """F13: the case counts come from the run, not a sentence written for the public set."""
+
+    def test_the_public_set_reports_its_counts(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("There are 16 policy cases; 5 for accounting, 2 for objects and 3 for code traces", report)
+
+    def test_a_set_without_code_traces_says_so(self):
+        fx = no_trace_fx(self)
+        fx.runner().run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("There are 16 policy cases; 5 for accounting, 2 for objects and no code traces", report)
+        self.assertNotIn("3 for code traces", report)
+        run = json.loads((fx.evidence / "run.json").read_text())
+        self.assertEqual(run["key_dimension_cases"], {"route": 16, "gate_order": 16, "human_gate": 16,
+                                                      "accounting": 5, "objects": 2, "code_trace": 0})
+
+
+class UnscoredDenominators(Temp):
+    """F14: run.json carries the key's per-cell item totals, so a run with no scored cell keeps its denominators."""
+
+    def unscored(self) -> Fixture:
+        fx = no_trace_fx(self)  # its key's digest is not the shipped key's, so the public fallback cannot apply
+        with mock.patch.object(cp, "score", side_effect=RuntimeError("scorer bug")):
+            fx.runner().run()
+        self.assertTrue(all(c["score"] is None for c in fx.cells()))
+        return fx
+
+    def test_total_failure_shows_zero_of_n(self):
+        fx = self.unscored()
+        run = json.loads((fx.evidence / "run.json").read_text())
+        key = cp.load_key(fx.root / "tests/fixtures/model-comparison/answer-key-v1.json")
+        self.assertEqual(run["key_dimension_totals"], cp.dimension_totals(key))
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("| route | 0/0 (n/a) | 0/160 (0%) |", report)
+        self.assertIn("| accounting | 0/0 (n/a) | 0/190 (0%) |", report)
+        self.assertNotIn("| code_trace | 0/0", report)
+
+    def test_old_evidence_without_the_field_keeps_the_public_key_fallback(self):
+        fx = self.unscored()
+        run = json.loads((fx.evidence / "run.json").read_text())
+        for name in ("key_dimension_totals", "key_dimension_cases"):
+            del run[name]
+        (fx.evidence / "run.json").write_text(json.dumps(run))
+        self.assertNotIn("| route | 0/0 (n/a) |", cr.build_report(fx.evidence))  # another key: no borrowing
+        run["answer_key_sha256"] = cp.lf_sha256(cp.KEY_PATH.read_bytes())  # the shipped key: its totals apply
+        (fx.evidence / "run.json").write_text(json.dumps(run))
+        self.assertIn("| route | 0/0 (n/a) | 0/160 (0%) |", cr.build_report(fx.evidence))
+
+
+class ResponseLevelInterval(Temp):
+    """F15: beside the case-clustered intervals, a t interval over each scored cell's proportion (n = cells)."""
+
+    def test_the_row_shows_a_labelled_cell_level_interval(self):
+        fx = arena_fx(self)
+        fx.runner(transport_factory=alternating_factory(iter([PERFECT, json.dumps({"answers": []})] * 5))).run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("Response-level 95% (t over scored cells)", report)
+        mean, low, high = cr.t_interval([1.0, 0.0] * 5)
+        self.assertIn(f"| {cr._pct(low)}-{cr._pct(high)} (n=10 cells) |", report)
+        self.assertIn("Case-clustered 95%", report)  # the case-clustered intervals stay
+
+    def test_equal_cells_are_degenerate_and_one_cell_is_not_an_interval(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("degenerate (n=10 cells; no spread across cells)", report)
+        self.assertEqual(cr.cell_interval([], "route"), (0, None))
+        one = [{"status": "completed", "score": {"dimensions": {"route": {"correct": 1, "total": 2}}}}]
+        self.assertEqual(cr.cell_interval(one, "route"), (1, None))
+
+
 def run_case(cls, name):
     case = cls(name)
     case.setUp()
@@ -4836,6 +4937,21 @@ class GuardRemoval(unittest.TestCase):
         real = cp.read_json
         self.assert_needed(PrivateFileErrors, "test_read_json_names_the_fault_not_the_content",
                            mock.patch.object(cp, "read_json", lambda path, sha=None, private=False: real(path, sha)))
+
+    def test_run_key_totals_guard(self):
+        real = cr.build_report
+
+        def without(directory, *args, **kwargs):  # the report ignores run.json's key totals
+            run_path = Path(directory) / "run.json"
+            run = json.loads(run_path.read_text())
+            stripped = {k: v for k, v in run.items() if not k.startswith("key_dimension_")}
+            run_path.write_text(json.dumps(stripped))
+            try:
+                return real(directory, *args, **kwargs)
+            finally:
+                run_path.write_text(json.dumps(run))
+        self.assert_needed(UnscoredDenominators, "test_total_failure_shows_zero_of_n",
+                           mock.patch.object(cr, "build_report", without))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",

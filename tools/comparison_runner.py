@@ -1180,6 +1180,10 @@ class Runner:
                "planned_cells": len(self.schedule), "recorded_cells": len(ends),
                "complete": len(ends) == len(self.schedule), "status_counts": counts,
                "repeats": self.manifest["repeats"],
+               # the key's aggregate shape, from the key the run started with: the report's denominators and case
+               # counts when no cell was scored (a private key is never readable from the evidence)
+               "key_dimension_totals": cp.dimension_totals(self.key),
+               "key_dimension_cases": cp.dimension_case_counts(self.key),
                "order_conditions": [o["id"] for o in self.manifest["order_conditions"]],
                "profiles": [{**{k: p[k] for k in ("profile_id", "provider", "model", "identity_status", "settings",
                                                    "local")},

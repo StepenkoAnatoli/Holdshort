@@ -408,6 +408,15 @@ def dimension_totals(key: dict) -> dict:
     return totals
 
 
+def dimension_case_counts(key: dict) -> dict:
+    """How many cases each dimension is scored on (16 policy cases, 3 code traces in the public key)."""
+    counts = {d: 0 for d in DIMENSIONS}
+    for expected in key["answers"]:
+        for dim in case_totals(expected):
+            counts[dim] += 1
+    return counts
+
+
 def score(text, key: dict) -> dict:
     """Per-dimension correct/total counts for one response; unparseable scores zero.
 
