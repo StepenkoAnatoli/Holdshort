@@ -1809,6 +1809,18 @@ class PrivateTaskSetReview(Temp):
                 fresh, _ = self.private_fx()
                 self.assertEqual(self.check_structure(fresh, edit), 2)
 
+    def test_structure_only_checks_private_path_syntax_and_digest_format(self):
+        """Codex P2 on #139: a bad private_path or a malformed digest refuses without the private files."""
+        for name, edit in {
+            "traversal": lambda doc: doc["task_set"].update(private_path="../tasks.json"),
+            "absolute": lambda doc: doc["answer_key"].update(private_path="/etc/key.json"),
+            "bad digest": lambda doc: doc["task_set"].update(sha256="not-a-digest"),
+            "short digest": lambda doc: doc["answer_key"].update(sha256="ab" * 31),
+        }.items():
+            with self.subTest(edit=name):
+                fresh, _ = self.private_fx()
+                self.assertEqual(self.check_structure(fresh, edit), 2)
+
     def test_structure_only_output_names_what_it_did_not_verify(self):
         fx, _ = self.private_fx()
         out = io.StringIO()

@@ -223,6 +223,7 @@ def _profile(profile, sheets: dict) -> None:
 
 PRIVATE_TASKS_ENV = "HOLDSHORT_PRIVATE_TASKS_DIR"
 PLAIN_NAME = re.compile(r"[A-Za-z0-9._-]{1,128}")
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 def pinned_path(ref: dict, root: Path, env=None) -> Path:
@@ -233,10 +234,7 @@ def pinned_path(ref: dict, root: Path, env=None) -> Path:
         return Path(root) / ref["path"]
     env = os.environ if env is None else env
     relative = ref.get("private_path")
-    if type(relative) is not str or not all(PLAIN_NAME.fullmatch(part) and part not in (".", "..")
-                                             for part in relative.split("/")):
-        _refuse("private_path must be a relative path of plain names (letters, digits, '.', '_', '-') inside the "
-                "private task directory")
+    _check_private_relative(relative)
     base = env.get(PRIVATE_TASKS_ENV)
     if type(base) is not str or not base.strip():
         _refuse(f"this manifest's task set is private: set {PRIVATE_TASKS_ENV} to the absolute path of the private "
@@ -253,6 +251,14 @@ def pinned_path(ref: dict, root: Path, env=None) -> Path:
     if resolved not in target.parents:
         _refuse("a private file must resolve inside the private task directory")
     return target
+
+
+def _check_private_relative(relative) -> None:
+    """The syntax of a private_path, checked with or without the private files (structure-only included)."""
+    if type(relative) is not str or not all(PLAIN_NAME.fullmatch(part) and part not in (".", "..")
+                                             for part in relative.split("/")):
+        _refuse("private_path must be a relative path of plain names (letters, digits, '.', '_', '-') inside the "
+                "private task directory")
 
 
 def _pin_kind(ref) -> str:
@@ -308,6 +314,11 @@ def validate_manifest(doc, root: Path = REPO_ROOT, *, require_frozen: bool = Tru
     if kinds["task_set"] != kinds["answer_key"]:
         _refuse("the task set and the answer key must both be private or both be in the repository")
     location = "path" if kinds["task_set"] == "public" else "private_path"
+    for name in ("task_set", "answer_key"):
+        if location == "private_path":
+            _check_private_relative(doc[name]["private_path"])
+        if type(doc[name]["sha256"]) is not str or not SHA256_HEX.fullmatch(doc[name]["sha256"]):
+            _refuse(f"{name}.sha256 must be a 64-character lowercase hex digest")
     if doc["task_set"][location] == doc["answer_key"][location]:
         _refuse("the answer key must be a separate file from the task set")
     tasks = policy = None
