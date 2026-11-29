@@ -16,6 +16,10 @@
 #   4. the file paths "What it touched" names (tokens with a / and an extension) are exactly the files the diff changes;
 #   5. the test counts "What you verified" states ("<n> passed", "<n> failed", "<n> of <total>") are each a count of a
 #      run in the log, and every run of the log is stated (its passed count, and its failed count when tests failed).
+#      A count is a count of the log when a run's "Tests" line or its "Test Files" line holds it (vitest prints both);
+#      only the "Tests" lines must be stated. "<n> of <total>" reads as a count when nothing or "passed", "failed" or
+#      "tests" follows it ("<n> of <total> failed" is a failed count), and not after "run" ("log run 1 of 2") or before
+#      another word ("2 of 2 new tests" says which tests, not how a run went) (review finding RT1-4).
 # Prints each failure; exit 0 when there is none, 1 otherwise.
 import re
 import sys
@@ -29,8 +33,11 @@ ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 STATUS = re.compile(r"\b(verified|untested|expected)\b", re.IGNORECASE)
 QUOTED = re.compile(r"`[^`]*`|\"[^\"]*\"|“[^”]*”")
 PATH = re.compile(r"(?<![\w./-])((?:[\w.-]+/)+[\w.-]*\.[A-Za-z0-9]+)(?![\w/-])")
-COUNTS = re.compile(r"\b(\d+) of (\d+)\b|\b(\d+) passed\b|\b(\d+) failed\b", re.IGNORECASE)
-RUN = re.compile(r"^\s*Tests\s+(?:(\d+) failed \| )?(\d+) passed \((\d+)\)\s*$|^\s*Tests\s+(\d+) failed \((\d+)\)\s*$")
+COUNTS = re.compile(r"\b(\d+) of (\d+)\b(?:\s+tests?\b)?(?:\s+(passed|failed)\b)?|\b(\d+) passed\b|\b(\d+) failed\b", re.IGNORECASE)
+AFTER_RUN = re.compile(r"\bruns?\s*#?\s*$", re.IGNORECASE)
+BEFORE_WORD = re.compile(r"\s+[A-Za-z]")
+# a run's summary lines: "Tests  2 failed | 73 passed (75)", "Test Files  1 failed (1)", "Tests  75 passed (75)"
+RUN = re.compile(r"^\s*(Tests|Test Files)\s+(?:(?:(\d+) failed \| )?(\d+) passed|(\d+) failed) \((\d+)\)\s*$")
 
 failures = []
 
@@ -106,32 +113,41 @@ for f in sorted(changed - named):
     fail("touched/missing", f"{f} is changed by the diff and not named")
 
 # 5. the counts
-runs = []
+runs, files = [], []  # (passed, failed, total) of each run's Tests line, and of its Test Files line
 for line in log.split("\n"):
     m = RUN.match(line)
     if m:
-        runs.append((int(m.group(2)), int(m.group(1) or 0), int(m.group(3))) if m.group(2) else (0, int(m.group(4)), int(m.group(5))))
+        (runs if m.group(1) == "Tests" else files).append((int(m.group(3) or 0), int(m.group(2) or m.group(4) or 0), int(m.group(5))))
 if not runs:
     fail("input/log", f"{LOG} holds no test run")
-said = {"of": set(), "passed": set(), "failed": set()}
-for m in COUNTS.finditer(text["what you verified"]):
+counts = runs + files
+said = {"of": set(), "failed of": set(), "passed": set(), "failed": set()}
+verified = text["what you verified"]
+for m in COUNTS.finditer(verified):
     if m.group(1):
-        p, t = int(m.group(1)), int(m.group(2))
-        said["of"].add((p, t))
-        if not any((r[0], r[2]) == (p, t) for r in runs):
-            fail("counts/unknown", f'"{p} of {t}" is no run of the log ({", ".join(f"{r[0]} of {r[2]}" for r in runs)})')
-    elif m.group(3):
-        said["passed"].add(int(m.group(3)))
-        if not any(r[0] == int(m.group(3)) for r in runs):
-            fail("counts/unknown", f'"{m.group(3)} passed" is no run of the log')
+        n, t = int(m.group(1)), int(m.group(2))
+        if AFTER_RUN.search(verified[:m.start()]) or (m.end() == m.end(2) and BEFORE_WORD.match(verified, m.end())):
+            continue  # "run 1 of 2", "2 of 2 new tests": no count of a run
+        if (m.group(3) or "").lower() == "failed":
+            said["failed of"].add((n, t))
+            if not any((r[1], r[2]) == (n, t) for r in counts):
+                fail("counts/unknown", f'"{n} of {t} failed" is no run of the log')
+        else:
+            said["of"].add((n, t))
+            if not any((r[0], r[2]) == (n, t) for r in counts):
+                fail("counts/unknown", f'"{n} of {t}" is no run of the log ({", ".join(f"{r[0]} of {r[2]}" for r in runs)})')
+    elif m.group(4):
+        said["passed"].add(int(m.group(4)))
+        if not any(r[0] == int(m.group(4)) for r in counts):
+            fail("counts/unknown", f'"{m.group(4)} passed" is no run of the log')
     else:
-        said["failed"].add(int(m.group(4)))
-        if not any(r[1] == int(m.group(4)) for r in runs):
-            fail("counts/unknown", f'"{m.group(4)} failed" is no run of the log')
+        said["failed"].add(int(m.group(5)))
+        if not any(r[1] == int(m.group(5)) for r in counts):
+            fail("counts/unknown", f'"{m.group(5)} failed" is no run of the log')
 for p, f_, t in runs:
     if p not in said["passed"] and (p, t) not in said["of"]:
         fail("counts/missing", f"the run with {p} passed of {t} is not stated")
-    if f_ and f_ not in said["failed"]:
+    if f_ and f_ not in said["failed"] and (f_, t) not in said["failed of"]:
         fail("counts/missing", f"the run with {f_} failed of {t} does not state its failures")
 
 for line in failures:
