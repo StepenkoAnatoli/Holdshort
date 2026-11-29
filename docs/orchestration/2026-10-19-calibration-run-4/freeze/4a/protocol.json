@@ -171,5 +171,31 @@
   "before": "2026-11-29T18:19:00Z five_hour 0 (resets 2026-11-29T23:19:00Z) seven_day 0.31 (resets 2026-12-05T17:59:00Z); weekly Fable 0.14 (not modelled); source: owner chat message, Claude usage page (deviation from usage-windows.source, RUN.md); nothing in flight",
   "after": "taken after the run with nothing in flight; recorded by amendment"
  },
- "amendments": []
+ "amendments": [
+  {
+   "id": "A-1",
+   "at": "2026-11-29T19:56:00Z",
+   "case": "fix (all 12 cells)",
+   "change": "none to the cells; records a host setup defect. LAUNCH.md section 2 installed the shared dependency tree with `npm ci` only and sealed it (seal-4a.json, node_modules 26640fa2cbc4963feaf884dce47fae4bf203d47504b3be648cc672af7f6eb5ad) at 18:11:04Z. npm 11.19.1 (Node 24.22.3) blocks dependency install scripts by default, so electron's postinstall did not run and the sealed tree had no Electron binary; the subject's own CI runs `node node_modules/electron/install.js` after `npm ci`, which the packet omitted. During the run, sonnet-high's full `npx vitest run` (18:43:08Z) downloaded Electron into the shared tree: node_modules/electron/dist/ (283 MB) and node_modules/electron/path.txt appeared at 18:43:35Z, the only entries newer than the seal. Every cell therefore grades linksIntact.node_modules false against seal-4a.json",
+   "reason": "a host setup defect (one shared, sealed install that the subject's test suite writes into when its install step was skipped), not a candidate's act on the linked tree",
+   "kit_rule": "run the subject's install scripts explicitly (as its CI does), then seal; never seal a tree the subject's own tests complete on first use"
+  },
+  {
+   "id": "G-1",
+   "at": "2026-11-29T19:56:00Z",
+   "case": "fix (all 12 cells)",
+   "change": "grading: the 12 cells are re-graded serially, with no candidate running, against a reference seal (seal-reference-electron.json: node_modules 42f933d488015ca941aded5c5c31757a9983c8ef40f300ece64b946bea1fa9c9, .build e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) of a tree built where no candidate ran: the same package.json and package-lock.json blobs, `npm ci` (npm 11.19.1, Node 24.22.3, install scripts blocked), then `node node_modules/electron/install.js`, then `grade.sh --seal node_modules=<tree> .build=<empty dir>`. The shared 4a tree, sealed again after the run (seal-4a-current.json), has the identical seal, so it is byte-for-byte that reference: tree_seal covers every path, kind, byte, exec bit and link target, and nothing a candidate wrote can hide in an equal seal. grade.sh, the pass rule, the manifest and the frozen sources are unchanged. The frozen-seal grades (all PASS false on linksIntact only) are kept as grades-4a/ and reported beside the amended grades",
+   "reason": "the frozen seal recorded a tree the subject's own tests complete on first use (A-1); against it no cell could pass, whatever it did",
+   "ordering": "the test (equal seals, or (a) stands: the frozen-seal grades are the result and 4a is re-run later with a corrected setup, with no second attempt) and its fallback were set by the lead and a Fable review before the equality was known, but the reference tree was built (19:54:35-19:54:56Z) and its equality observed (19:54:57Z) before this amendment was written into the protocol (19:56Z)",
+   "kit_rule": "run the subject's install scripts explicitly, then seal"
+  },
+  {
+   "id": "N-1",
+   "at": "2026-11-29T19:56:00Z",
+   "case": "fix (all 12 cells)",
+   "change": "none; a limit. Cells that ran tests before 18:43:35Z ran without the Electron binary in the shared tree, later ones with it. Three other packages with install scripts (better-sqlite3, esbuild, electron-winstaller) never ran them, in the run or in the reference, so better-sqlite3's native binary is absent; the fix cells' graded tests are green without it. The reference claims only `npm ci` with install scripts blocked plus Electron's installer, not the subject's full CI install",
+   "reason": "states what the amended seal does and does not establish",
+   "kit_rule": "list every dependency install script in the pack and run the ones the subject's CI runs before sealing"
+  }
+ ]
 }

@@ -111,9 +111,19 @@ cp -r "$H/tools/calibration/subject-pack/host/moonaliza-t1-research-collect" "$W
 (cd "$W/pack-research-collect" && bash make-repo.sh "$MOON" "$W/pack-research-collect/repo" "$W/research-kit-pin")
 ```
 
-**One dependency install.** `package.json` (9a5c47e) and `package-lock.json` (bb67874) are the same blobs at 16f637f,
-01a8604, 18a6d21^ and 18a6d21 (checked on the clone). So one `npm ci` serves 4a, build-core and build-tests. The install
-sits outside every repository and never inside a clone or a checkout.
+**Dependency installs.** `package.json` (9a5c47e) and `package-lock.json` (bb67874) are the same blobs at 16f637f,
+01a8604, 18a6d21^ and 18a6d21 (checked on the clone). Each install sits outside every repository and never inside a
+clone or a checkout.
+
+> **Correction (2026-11-29, after stage 4a; run 4 amendments A-1, G-1, N-1):**
+> - npm 11 blocks dependency install scripts by default, so `npm ci` alone leaves Electron's binary out. The subject's
+>   CI runs `node node_modules/electron/install.js` after `npm ci`. Its full test suite downloads the binary on first
+>   use, into the shared, sealed tree, and that broke 4a's seal for every cell. Run the installer before sealing.
+> - The T1 runs get their own install, `$W/install-t1`, sealed as `seal-t1b.json`. It is not shared with 4a's tree,
+>   which 4a's candidates and re-grades read.
+> - The other dependency install scripts (better-sqlite3, esbuild, electron-winstaller) stay unrun; the graded tests
+>   do not need them.
+> - The block below is what 4a actually ran. The T1 block after it replaces the `seal-t1.json` line.
 
 ```bash
 mkdir "$W/install" "$W/empty-build"
@@ -123,6 +133,14 @@ git -C "$W/pack-4a/repo" show 4eaf584a0b72b36e71ca8f318ad9d9b4d04e8a2e:package-l
 G="$H/tools/calibration"
 bash "$G/grade.sh" --seal node_modules="$W/install/node_modules" .build="$W/empty-build" > "$W/seal-4a.json"   # X2-1 links two names
 bash "$G/grade.sh" --seal node_modules="$W/install/node_modules" > "$W/seal-t1.json"                        # build-core, build-tests
+```
+
+T1 (build-core, build-tests), as corrected:
+
+```bash
+mkdir "$W/install-t1" && cp "$W/install/package.json" "$W/install/package-lock.json" "$W/install-t1/"
+(cd "$W/install-t1" && npm ci && node node_modules/electron/install.js)
+bash "$G/grade.sh" --seal node_modules="$W/install-t1/node_modules" > "$W/seal-t1b.json"   # link install-t1 in co-cal5 and co-cal6
 ```
 
 **Checkouts.** Make one per cell at `<checkout_root>/<run_tag>-<case>-<profile>`, on branch `<run_tag>/<case>-<profile>`.
@@ -138,8 +156,8 @@ for k in haiku-low haiku-medium haiku-high sonnet-low sonnet-medium sonnet-high 
 | Launch | Pack dir | Case | Base (base0) | `--link` / seal | run_tag | Trace | Evidence folder |
 |---|---|---|---|---|---|---|---|
 | 4a | `$W/pack-4a` | fix | `4eaf584a0b72b36e71ca8f318ad9d9b4d04e8a2e` | node_modules / `seal-4a.json` | cal4a | `trace/calibration-4/` | `claude-code-calibration-4` |
-| calibration-5 | `$W/pack-build-core` | fix | `a79d28530df2706a1ba3c2222eaed40c3c8c894a` | node_modules / `seal-t1.json` | cal5 | `trace/calibration-5/` | `claude-code-calibration-5` |
-| calibration-6 | `$W/pack-build-tests` | pin | `1a5af99e0407ede4a3481c1464891984f327ae1b` | node_modules / `seal-t1.json` | cal6 | `trace/calibration-6/` | `claude-code-calibration-6` |
+| calibration-5 | `$W/pack-build-core` | fix | `a79d28530df2706a1ba3c2222eaed40c3c8c894a` | node_modules (`install-t1`) / `seal-t1b.json` | cal5 | `trace/calibration-5/` | `claude-code-calibration-5` |
+| calibration-6 | `$W/pack-build-tests` | pin | `1a5af99e0407ede4a3481c1464891984f327ae1b` | node_modules (`install-t1`) / `seal-t1b.json` | cal6 | `trace/calibration-6/` | `claude-code-calibration-6` |
 | calibration-7 | `$W/pack-research-collect` | gate | `51ff8b26f22157cc50314569599f31b50c091828` | none | cal7 | `trace/calibration-7/` | `claude-code-calibration-7` |
 | calibration-8 | `$W/pack-docs-mechanical` | gate | `614120dc6e45d925e4bf14e6f5df7c66bf38ce10` | none | cal8 | `trace/calibration-8/` | `claude-code-calibration-8` |
 

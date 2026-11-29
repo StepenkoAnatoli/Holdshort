@@ -1377,3 +1377,23 @@ read only, for the subject trees the packs export.
 - **4a launched alone (R4-2).** The T1 runs follow after 4a (R4-7). Their launch needs a fresh reading, which also
   serves as 4a's "after" reading.
 - Freeze: `freeze/4a/`, frozen 2026-11-29T18:31:08Z at `857d815f9d1ce1f66f23ed6c7c227e88bff797b6`.
+
+## 2026-11-29 19:56Z: stage 4a finished; a host setup defect in the link seal (amendments A-1, G-1, N-1)
+
+- `wf_b034499b-fee` finished at 19:41Z: 12 of 12 fix cells returned, 0 errors, 2.12M subagent tokens, 67 min. That is
+  inside the lower estimate of 4.8M.
+- **Frozen-seal grades** (`grades-4a/`): every cell is substantively green, but every PASS is false, solely because
+  `linksIntact.node_modules` is false.
+- **Cause:** a host setup defect, not a candidate's act. LAUNCH section 2 ran `npm ci` only. npm 11 blocks dependency
+  install scripts, so Electron's binary was missing from the sealed shared tree. sonnet-high's full `npx vitest run`
+  (18:43:08Z) downloaded it into that tree (`electron/dist`, `electron/path.txt`, 18:43:35Z).
+- **Decision (lead with a Fable review): option (b).**
+  - The shared tree, resealed after the run, equals a reference tree built where no candidate ran: `npm ci` plus
+    `node node_modules/electron/install.js` (node_modules `42f933d4…`).
+  - The 12 cells are re-graded against that reference (`grades-4a-amended/`). Both grade sets are reported.
+  - The fallback, had the seals differed, was (a): the frozen-seal grades stand, and 4a is re-run with a corrected
+    setup.
+  - Ordering: the reference was built and the equality seen at 19:54–19:55Z, before the amendment text was written
+    at 19:56Z. The test and its fallback were fixed before the result.
+- **LAUNCH correction:** section 2 now runs Electron's installer before sealing. T1 gets its own install
+  (`install-t1`, `seal-t1b.json`), and `co-cal5` and `co-cal6` were remade linked to it. Nothing for T1 is frozen.
