@@ -99,9 +99,8 @@ those tokens and under-reserves. `tools/comparison/manifest-v3.json`
   last cells;
 - `run_limits.max_output_tokens` is 1280000 (v2: 1000000), the schedule's 80 cells
   x 16000. `freeze` and `check` now refuse a limit below the sum of every scheduled
-  cell's `max_output_tokens`, for every manifest frozen from 2026-11-29T20:00Z
-  (`OUTPUT_LIMIT_RULE_SINCE`); v1, v2 and router-1, frozen earlier, are exempt and
-  unchanged. v3 was refrozen in place for this before any run or qualified
+  cell's `max_output_tokens`, for every manifest but v1, v2 and router-1, which
+  are exempt by their digests (`OUTPUT_LIMIT_EXEMPT`) and unchanged. v3 was refrozen in place for this before any run or qualified
   authorization used it (previous digest
   `a4467f0a8c5b45a31e359e4115ac8269b754d79bef10aca1dc29e385fe89f21f`; its notes
   record it), and so was the held-out manifest (1120000 for 70 cells; previous

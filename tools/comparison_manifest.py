@@ -28,8 +28,8 @@ refuses, naming the field, when:
     needs exactly one call per cell), or `run_limits.max_output_tokens` is below
     the sum of every scheduled cell's `max_output_tokens` (the plan would stop on
     `limit-max_output_tokens` before its last cells). The output rule applies to
-    every new freeze; a manifest frozen before it (`OUTPUT_LIMIT_RULE_SINCE`: v1,
-    v2 and router-1, which back committed evidence) is exempt;
+    every manifest except v1, v2 and router-1, which back committed evidence and
+    are exempt by their digests (`OUTPUT_LIMIT_EXEMPT`);
   * a resolved, priced profile's price row is missing, names no model, or names
     another model than the profile (a row priced for another model would reserve
     the wrong worst case). An Anthropic row is the profile's `adapter_profile`
@@ -95,10 +95,15 @@ PROFILE_KINDS = ("model", "router")
 ROUTER_PRICE_FIELDS = {"basis", "verifiable", "per_call_ceiling_usd"}
 
 
-# run_limits.max_output_tokens must cover the schedule's output ceilings (external review F12, 2026-11-29). A
-# manifest frozen before this instant is exempt: v2 (80 x 16000 against 1,000,000) backs committed live evidence
-# and is never refrozen. A draft (freeze) is always checked.
-OUTPUT_LIMIT_RULE_SINCE = datetime(2026, 11, 29, 20, 0, tzinfo=timezone.utc)
+# run_limits.max_output_tokens must cover the schedule's output ceilings (external review F12, 2026-11-29). The
+# manifests frozen before the rule, which back committed evidence and are never refrozen, are exempt by their
+# manifest_sha256, by name: v2 (80 x 16000 against 1,000,000) needs it; v1 and router-1 are listed with it. A
+# changed copy has another digest, so it is checked; a draft (freeze) has none.
+OUTPUT_LIMIT_EXEMPT = {
+    "c8b2af112a28b184039a616333f9aac5d91e79aa9122af5aebcffb2e89796dcb": "manifest-v1.json",
+    "1195105b3148510d93d4bdfa37eea816aafd6f027b8f0422971cddb71487790e": "manifest-v2.json",
+    "64bcc71737e7849a52b8954703144dd8344f63e70a0c56a01f7bb4a0368fd5ea": "manifest-router-1.json",
+}
 
 
 class ManifestError(ValueError):
@@ -174,19 +179,11 @@ def guard_router_profile(profile: dict, exhibit) -> None:
                 "per_call_ceiling_usd: a positive ceiling}}, with no price-sheet row (the serving model is unknown)")
 
 
-def _frozen_before(frozen_at, instant: datetime) -> bool:
-    """True when `frozen_at` is an aware ISO-8601 instant before `instant`; anything else is not exempt."""
-    try:
-        parsed = datetime.fromisoformat(frozen_at) if type(frozen_at) is str else None
-    except ValueError:
-        return False
-    return parsed is not None and parsed.tzinfo is not None and parsed < instant
-
-
 def guard_output_limit(doc: dict, schedule: list, *, require_frozen: bool) -> None:
     """Refuse run_limits.max_output_tokens below the sum of every scheduled cell's output ceiling (each cell
-    reserves its profile's max_output_tokens), for a draft or a manifest frozen under this rule."""
-    if require_frozen and _frozen_before(doc.get("frozen_at"), OUTPUT_LIMIT_RULE_SINCE):
+    reserves its profile's max_output_tokens), for every manifest but the exempt digests (checked by guard_digest
+    first, so the digest is the manifest's own)."""
+    if require_frozen and doc.get("manifest_sha256") in OUTPUT_LIMIT_EXEMPT:
         return
     ceilings = {p["profile_id"]: p["settings"]["max_output_tokens"] for p in doc["profiles"]}
     worst = sum(ceilings[cell["profile_id"]] for cell in schedule)

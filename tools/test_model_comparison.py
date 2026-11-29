@@ -4287,9 +4287,21 @@ class OutputLimitCover(Temp):
         doc["manifest_sha256"] = cm.manifest_digest(doc)
         with self.assertRaisesRegex(cm.ManifestError, "max_output_tokens"):
             cm.validate_manifest(doc, fx.root)
-        doc["frozen_at"] = "2026-11-28T00:00:00+00:00"  # frozen before the rule, as v1 and v2 were
-        doc["manifest_sha256"] = cm.manifest_digest(doc)
-        cm.validate_manifest(doc, fx.root)
+        for backdated in ("2026-11-28T00:00:00+00:00", "2026-01-01T00:00:00+00:00"):
+            with self.subTest(frozen_at=backdated):  # a backdated copy is not exempt: only the named digests are
+                doc["frozen_at"] = backdated
+                doc["manifest_sha256"] = cm.manifest_digest(doc)
+                with self.assertRaisesRegex(cm.ManifestError, "max_output_tokens"):
+                    cm.validate_manifest(doc, fx.root)
+
+    def test_the_exemption_names_v1_v2_and_router_1_by_digest(self):
+        shipped = {json.loads(path.read_text())["manifest_sha256"] for path in (cm.MANIFEST_PATH, V2_PATH, ROUTER_PATH)}
+        self.assertEqual(set(cm.OUTPUT_LIMIT_EXEMPT), shipped)
+        v2 = json.loads(V2_PATH.read_text())
+        v2["notes"] = v2["notes"] + ["a hand-edited copy"]
+        v2["manifest_sha256"] = cm.manifest_digest(v2)
+        with self.assertRaisesRegex(cm.ManifestError, "max_output_tokens"):
+            cm.validate_manifest(v2)
 
     def test_the_older_manifests_still_check_unchanged(self):
         for path in (cm.MANIFEST_PATH, V2_PATH, ROUTER_PATH):
@@ -4303,7 +4315,7 @@ class OutputLimitCover(Temp):
             with self.subTest(path=path.name):
                 doc = json.loads(path.read_text())
                 self.assertGreaterEqual(doc["run_limits"]["max_output_tokens"], output_worst_case(doc))
-                self.assertGreaterEqual(doc["frozen_at"], cm.OUTPUT_LIMIT_RULE_SINCE.isoformat())
+                self.assertNotIn(doc["manifest_sha256"], cm.OUTPUT_LIMIT_EXEMPT)
         self.assertEqual(output_worst_case(json.loads(V3_PATH.read_text())), 1_280_000)
         self.assertEqual(output_worst_case(json.loads(HELDOUT_PATH.read_text())), 1_120_000)
 
