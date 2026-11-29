@@ -29,6 +29,8 @@ try:
 except ImportError:
     from tools import comparison_packet as cp, pricing, usage_attribution as ua
 
+CACHED_AT_INPUT_RATE = ("cached input is billed at the full input rate (the sheet has no cache price and no "
+                        "warm-prefix credit is claimed)")
 NO_WINNER = ("No production model is selected or ranked from this sample. Differences that fit inside the "
              "intervals below, or that rest on a few cells, are not evidence that one model is better.")
 
@@ -147,8 +149,16 @@ def _cost_lines(run: dict, cells: list[dict], records: list[dict]) -> list[str]:
                 unknown += 1
                 continue
             rate_in, rate_out = pricing.select_rates(price["row"], counters["input_tokens"])
-            estimate = ua.estimate_cost(record, {"input": rate_in, "output": rate_out},
-                                        price_revision=str(price["price_revision"]))
+            rates = {"input": rate_in, "output": rate_out}
+            if counters["cached_input_tokens"]:
+                # the sheets carry no cache price and no warm-prefix credit is claimed (CLAUDE.md, cold
+                # cache): cached input is priced as ordinary input, which never understates the cost
+                rates["cached_input"] = rate_in
+            estimate = ua.estimate_cost(record, rates, price_revision=str(price["price_revision"]))
+            if counters["cached_input_tokens"]:
+                estimate["billing_assumptions"] = [a for a in estimate["billing_assumptions"]
+                                                   if not a.startswith("cached input is billed at")]
+                estimate["billing_assumptions"].append(CACHED_AT_INPUT_RATE)
             assumptions.update(estimate["billing_assumptions"])
             if estimate["cost_usd"] is None:
                 unknown += 1

@@ -305,7 +305,8 @@ quote them with any result.
   serving model is unknown; `observed_model_status: invalid`
   means the id was not a visible ASCII token and is recorded as `unobserved`,
   with its counters kept), when `cached_input_tokens` is nonzero (the report
-  counts it; no warm-prefix credit is claimed), or when `malformed-usage`
+  counts it and prices it at the full input rate, since the sheets carry no cache
+  price; no warm-prefix credit is claimed), or when `malformed-usage`
   appears. Each profile's report section counts unparsed and fenced answers,
   dispatch claims, spurious objects, unexpected, duplicate and missing ids, and
   `unscorable` cells (a scorer error: the cell stays `completed` with its spend

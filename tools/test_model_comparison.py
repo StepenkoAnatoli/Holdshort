@@ -1745,6 +1745,41 @@ class ManifestV2(Temp):
                        "tools/comparison/manifest-v2.json"], checks)
 
 
+# --------------------------------------------------------------------------- gap audit and break test (2026-11-29)
+
+def arena_fx(test, profiles=None, **kwargs) -> Fixture:
+    return Fixture(Path(tempfile.mkdtemp(dir=test.tmp)), profiles=profiles or [arena_profile()], **kwargs)
+
+
+CACHED_USAGE = {"input_tokens": 9000, "input_tokens_details": {"cached_tokens": 4000}, "output_tokens": 700,
+                "output_tokens_details": {"reasoning_tokens": 300}, "total_tokens": 9700}
+
+
+class CachedInput(Temp):
+    """G8: a nonzero cached-input count after paid cells is counted and reported, never a crash."""
+
+    def test_nonzero_cached_input_is_counted_and_billed_at_the_full_input_rate(self):
+        fx = arena_fx(self)
+        fx.http["arena"].respond = lambda b: openai_doc(model=b["model"], usage=CACHED_USAGE)
+        summary = fx.runner().run()
+        self.assertEqual(summary["status_counts"]["completed"], 10)
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("10 call(s) reported cached input", report)
+        self.assertIn("no warm-prefix credit is claimed", report)
+        # arena-test row: 0.1 input, 0.5 output per MTok; the 4000 cached tokens are billed as uncached input
+        self.assertIn(f"${10 * (9000 * 0.1 + 700 * 0.5) / 1e6:.4f} USD", report)
+        self.assertIn("cached input is billed at the full input rate", report)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cr.main([str(fx.evidence)]), 0)
+
+    def test_the_anthropic_adapter_still_refuses_nonzero_cache_usage(self):
+        fx = self.fixture(profiles=[test_profiles()[1]])
+        usage = {"input_tokens": 5000, "output_tokens": 600, "cache_read_input_tokens": 4000}
+        with fx.anthropic_post(lambda payload: anthropic_doc(usage=usage)):
+            fx.runner().run()
+        self.assertTrue(all(c["status"] == "failed" and c["score"] is None for c in fx.cells()))
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):
