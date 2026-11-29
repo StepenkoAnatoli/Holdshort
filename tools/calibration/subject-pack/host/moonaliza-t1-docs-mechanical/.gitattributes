@@ -1,0 +1,2 @@
+# Lineage: as ../../shared/.gitattributes: the pack files are hashed and committed byte for byte (make-repo.sh stores the checker, the config and the derived files as their bytes), so no line-ending conversion
+* -text

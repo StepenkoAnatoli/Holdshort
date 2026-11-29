@@ -1,0 +1,14 @@
+Lineage: mutant M-bound of the host pack moonaliza-t1-build-tests: the 64 KiB body bound removed (rule 1), against src/main/github-oauth.ts at MoonAliza 01a8604; make-repo.sh applies it (git apply skips this line).
+diff --git a/src/main/github-oauth.ts b/src/main/github-oauth.ts
+index 1316a4b..d2f0439 100644
+--- a/src/main/github-oauth.ts
++++ b/src/main/github-oauth.ts
+@@ -110,3 +110,2 @@ async function readBounded(response: Response, maxBytes: number): Promise<Uint8A
+   const declared = response.headers.get('content-length');
+-  if (declared !== null && !(/^\d{1,16}$/.test(declared) && Number(declared) <= maxBytes)) { await response.body?.cancel().catch(() => {}); return null; }
+   if (!response.body) return new Uint8Array(0);
+@@ -120,3 +119,3 @@ async function readBounded(response: Response, maxBytes: number): Promise<Uint8A
+       if (!(part.value instanceof Uint8Array)) return null;
+-      length += part.value.byteLength; if (length > maxBytes) return null;
++      length += part.value.byteLength;
+       chunks.push(part.value);

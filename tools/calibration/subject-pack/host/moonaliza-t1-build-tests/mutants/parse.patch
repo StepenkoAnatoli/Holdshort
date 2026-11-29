@@ -1,0 +1,14 @@
+Lineage: mutant M-parse of the host pack moonaliza-t1-build-tests: an unparseable body read as an empty object (rule 2), against src/main/github-oauth.ts at MoonAliza 01a8604; make-repo.sh applies it (git apply skips this line).
+diff --git a/src/main/github-oauth.ts b/src/main/github-oauth.ts
+index 1316a4b..f7c06a9 100644
+--- a/src/main/github-oauth.ts
++++ b/src/main/github-oauth.ts
+@@ -131,3 +131,2 @@ function parseBody(bytes: Uint8Array, contentType: string | null): Parsed | null
+   const form = media === 'application/x-www-form-urlencoded' || media === 'text/plain';
+-  if (!form && media !== 'application/json') return null;
+   let value: unknown;
+@@ -137,3 +136,3 @@ function parseBody(bytes: Uint8Array, contentType: string | null): Parsed | null
+   } catch {
+-    return null;   // replaced, with no cause: a JSON SyntaxError quotes the body, and a token answer's body holds tokens (5.3, DC-9)
++    value = {};
+   }

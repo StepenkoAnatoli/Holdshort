@@ -1,0 +1,15 @@
+Lineage: mutant M-redirect of the host pack moonaliza-t1-build-tests: redirect: 'manual' removed from both requests (rule 3), against src/main/github-oauth.ts at MoonAliza 01a8604; make-repo.sh applies it (git apply skips this line).
+diff --git a/src/main/github-oauth.ts b/src/main/github-oauth.ts
+index 1316a4b..d71d441 100644
+--- a/src/main/github-oauth.ts
++++ b/src/main/github-oauth.ts
+@@ -54,3 +54,3 @@ type Classified =
+ export function oauthRequest(url: string, params: Readonly<Record<string, string>>, signal: AbortSignal): { url: string; init: RequestInit } {
+-  return { url, init: { method: 'POST', redirect: 'manual', credentials: 'omit', cache: 'no-store', signal,
++  return { url, init: { method: 'POST', credentials: 'omit', cache: 'no-store', signal,
+     headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': USER_AGENT },
+@@ -91,3 +91,3 @@ export function requestToken(fetcher: Fetcher, params: Readonly<Record<string, s
+ export function fetchLogin(fetcher: Fetcher, authorization: string, signal: AbortSignal, limits: WireLimits): Promise<string | null> {
+-  return loginOf(dispatch(fetcher, USER_URL, { method: 'GET', redirect: 'manual', credentials: 'omit', cache: 'no-store', signal: bounded(signal, limits),
++  return loginOf(dispatch(fetcher, USER_URL, { method: 'GET', credentials: 'omit', cache: 'no-store', signal: bounded(signal, limits),
+     headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': USER_AGENT, Authorization: authorization } }), limits);

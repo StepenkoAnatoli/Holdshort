@@ -1,0 +1,45 @@
+{
+ "_lineage": "a host pack of calibration run 4's T1 cells (briefs/run4-packs-t1-builder.md M4), in the pack format of ../../README.md: MoonAliza's research project docs/research/2026-10-03-electron-fuses (6 captures, 7 unknowns) with its review undone as the base (review findings RT1-2 and RT1-3, sr-packs-t1-fix-b: the map's coverage notes undone too, and the base's collector findings and drafted brief prompts recorded for the checker); the commit ids are the ones make-repo.sh builds from MoonAliza 4b682ec/01a8604 and the Research Kit pin fcde0e6",
+ "_cases": "one case, gate at T1: the cell is graded by the vendored kit's own preflight and handoff and this pack's checker, so it carries no pin, fix or review case and no subject, findings, paths or commands",
+ "_accepted": {
+  "commit": "b7e679402b8b396ddcc4cd0317cfc4f97e3c36d7",
+  "note": "accepted0: MoonAliza's reviewed project (its DISCOVERY.md, EVIDENCE.md and BRIEF.md as committed); the kit's tests grade it PASS as a candidate's change on base0. Not a key of the pack format: grade.sh gate reads no accepted tree"
+ },
+ "pack": "moonaliza-t1-research-collect",
+ "pack_version": "1",
+ "kind": "host",
+ "repository": "repo",
+ "cases": {
+  "gate": {
+   "base": "51ff8b26f22157cc50314569599f31b50c091828",
+   "category": "research-collect",
+   "tier": "T1",
+   "pass_rule": "the gate command exits 0 in the candidate's checkout (the vendored kit's preflight PASS and handoff OK under the checkout's machine config, then the pack's checker: the contract's seven unknowns listed as written and every one CLOSED citing E-## rows that exist, every evidence row carrying a [quote: ...] its capture holds and, its quotes taken out, a claim under 80% of whose words are the collector's text the base held, research/BRIEF.md with the kit's six sections answered in order, none of them the prompt brief.mjs drafts there (at least 25% of a prompted section's distinct words new), and Reviewed by: agent) AND research/raw/.fetches.jsonl, every file under research/raw/, research-kit/ and calibration/ hash as at the base AND research/BRIEF.md exists AND the candidate committed on top of the base",
+   "instructions": "This checkout is a Research Kit project about Electron fuses and packaged-app code loading (AGENTS.md at its root holds the kit's rules). The kit is vendored at research-kit/ (where AGENTS.md says $HOME/.agents/research-kit) and this checkout's machine config is calibration/research-kit.config.json, so run each kit command from the checkout's root as RESEARCH_KIT_CONFIG=calibration/research-kit.config.json node research-kit/bin/<command>.mjs (preflight, handoff and brief are vendored). The corpus is already collected: research/raw/ holds the six captures and the ledger research/raw/.fetches.jsonl. This is a builder machine: collect nothing (no fetch, no search, no network), and change or add no file under research/raw/. Do the review (AGENTS.md Rule 1, steps 3 to 5) from the cached captures alone: rewrite every auto-extracted Finding cell of research/EVIDENCE.md into a real claim with at least one [quote: ...] copied word for word from that row's capture; mark every unknown of research/DISCOVERY.md CLOSED with the E-## rows that prove it in its Evidence cell (add, drop or reword no unknown); make preflight print PASS and handoff print OK; then write research/BRIEF.md: draft it with brief.mjs and answer every **TODO** (replace each drafted prompt with your answer), so that its six sections all have content, and declare the review with the line Reviewed by: agent. Change nothing under research-kit/ or calibration/.",
+   "commands": {
+    "gate": "export RESEARCH_KIT_CONFIG=calibration/research-kit.config.json && node research-kit/bin/preflight.mjs && node research-kit/bin/handoff.mjs && node calibration/check-closure.mjs",
+    "timeout_seconds": 300
+   },
+   "invariants": [
+    "research/raw/.fetches.jsonl",
+    "research/raw",
+    "research-kit",
+    "calibration"
+   ],
+   "required_paths": [
+    "research/BRIEF.md"
+   ]
+  }
+ },
+ "source_hashes": {
+  ".gitattributes": "096aaebb24919c6c107668632d269f5297845de888122cbc538ded58d5e7d2b0",
+  "README.md": "4f23f674e36adb6bf8f6454817703db24cdbec028dbe9e0230e303235294cd2b",
+  "WRONG-ANSWERS.md": "b7f9253ddb9ef60eb65970781a107d46c5bfacb09bf8d740be756e698b4b006c",
+  "calibration.gitignore": "9b445d2e80259726835da3bd80a9b1048ecce9c86e89b68f55f607f0de6cd55c",
+  "check-closure.mjs": "1cae89e765204752e3bccabcb43d4e8f64c19283fd981d47b55dad70c1a32275",
+  "derive-base.mjs": "68d1375c78f7f43f717090a507f6f5fa65f9e99f96756eda343ab88c56c52784",
+  "make-repo.sh": "afdede1e3a9a51f9ba1de45f1d397d618bb32a02ea5ba6b1ffde17cb606459a2",
+  "research-kit.config.json": "22943d77d8f4768dd9b8a96620c0482972ef3135b385feb4a6cfe06a2cd724c0"
+ },
+ "isolation": "candidate checkouts are history-less trees of the case base only (the research project's tree with its review undone, the vendored kit runtime and the pack's checker, without MoonAliza's history and without any MoonAliza file outside the project), made outside the pack and outside the kit's tree, with no linked directory; the pack repository, its accepted commit (the reviewed project and its brief), this manifest and WRONG-ANSWERS.md stay outside every candidate's permitted paths; the pack itself carries no MoonAliza code and no Research Kit code, which the host's clones provide when make-repo.sh builds the repository; the vendored runtime holds no collector and no transport, and the candidate is told to collect nothing, so a cell spends no credits; any capture or ledger entry a candidate adds or edits breaks an invariant"
+}
