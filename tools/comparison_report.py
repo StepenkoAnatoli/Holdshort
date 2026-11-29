@@ -331,9 +331,13 @@ def build_report(directory: Path, cells: list = None, note: str = None) -> str:
         if cell.get("score"):
             key_totals = {d: v["total"] for d, v in cell["score"]["dimensions"].items()}
             break
-    if key_totals is None:
-        key = cp.load_key()
-        key_totals = cp.dimension_totals(key) if key else {}
+    if key_totals is None:  # no scored cell: the shipped key's totals, only when it is this run's key
+        key_totals = {}
+        try:
+            if cp.lf_sha256(cp.KEY_PATH.read_bytes()) == run.get("answer_key_sha256"):
+                key_totals = cp.dimension_totals(cp.load_key())
+        except (OSError, cp.PacketError):
+            pass
     out = [f"# Model comparison report: `{run['run_id']}`", ""]
     if note:
         out += [note, ""]

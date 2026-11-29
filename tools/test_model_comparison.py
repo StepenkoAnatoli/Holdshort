@@ -1775,6 +1775,106 @@ class PrivateTaskSet(Temp):
                                       "--structure-only"]), 2)
 
 
+class PrivateTaskSetReview(Temp):
+    """Fable review of the private-set change (2026-11-29): structure-only checks what it can, containment is
+    checked on the final file, a private run's report never borrows the public key, and paths are not printed."""
+
+    TASKS_NAME, KEY_NAME = PrivateTaskSet.TASKS_NAME, PrivateTaskSet.KEY_NAME
+    private_fx = PrivateTaskSet.private_fx
+
+    def check_structure(self, fx, edit):
+        doc = json.loads(fx.manifest_path.read_text())
+        edit(doc)
+        doc["schedule_sha256"] = cp.canonical_sha256(cm.derive_schedule(doc))
+        doc["manifest_sha256"] = cm.manifest_digest(doc)
+        fx.manifest_path.write_text(json.dumps(doc))
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            return cm.main(["check", "--manifest", str(fx.manifest_path), "--root", str(fx.root),
+                            "--structure-only"])
+
+    def test_structure_only_still_checks_the_public_policy_sources_and_the_case_orders(self):
+        fx, _ = self.private_fx()
+        source = next(iter(fx.manifest["policy_sources"]))
+        edits = {
+            "policy digest": lambda doc: doc["policy_sources"].update({source: "0" * 64}),
+            "policy not a dict": lambda doc: doc.update(policy_sources="x"),
+            "order not a list": lambda doc: doc["order_conditions"][0].update(case_order="garbage"),
+            "duplicate case": lambda doc: doc["order_conditions"][0].update(
+                case_order=doc["order_conditions"][0]["case_order"][:-1] + doc["order_conditions"][0]["case_order"][:1]),
+            "orders cover different cases": lambda doc: doc["order_conditions"][1].update(
+                case_order=doc["order_conditions"][1]["case_order"][:-1] + ["Z99"]),
+        }
+        for name, edit in edits.items():
+            with self.subTest(edit=name):
+                fresh, _ = self.private_fx()
+                self.assertEqual(self.check_structure(fresh, edit), 2)
+
+    def test_structure_only_output_names_what_it_did_not_verify(self):
+        fx, _ = self.private_fx()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stdout(out):
+            os.environ.pop(cm.PRIVATE_TASKS_ENV, None)
+            cm.main(["check", "--manifest", str(fx.manifest_path), "--root", str(fx.root), "--structure-only"])
+        for words in ("task set and answer key were not read", "case ids", "key's coverage"):
+            self.assertIn(words, out.getvalue())
+
+    def test_a_private_file_that_resolves_into_the_repository_refuses(self):
+        outside = Path(tempfile.mkdtemp(dir=self.tmp))
+        (outside / "link").symlink_to(REPO / "tests/fixtures/model-comparison")
+        for base, relative in ((REPO.parent, f"{REPO.name}/tests/fixtures/model-comparison/tasks-v1.json"),
+                               (outside, "link/tasks-v1.json")):
+            with self.subTest(relative=relative), self.assertRaisesRegex(cm.ManifestError, "outside the repository"):
+                cm.pinned_path({"private_path": relative, "sha256": "0" * 64}, REPO,
+                               {cm.PRIVATE_TASKS_ENV: str(base)})
+
+    def test_a_private_file_that_resolves_outside_the_private_directory_refuses(self):
+        base, elsewhere = Path(tempfile.mkdtemp(dir=self.tmp)), Path(tempfile.mkdtemp(dir=self.tmp))
+        (base / "away").symlink_to(elsewhere)
+        with self.assertRaisesRegex(cm.ManifestError, "inside the private task directory"):
+            cm.pinned_path({"private_path": "away/tasks.json", "sha256": "0" * 64}, REPO,
+                           {cm.PRIVATE_TASKS_ENV: str(base)})
+
+    def test_a_name_with_a_control_character_refuses_cleanly(self):
+        for bad in ("a\u0000b.json", "a\nb.json", "a b.json", "C:x.json"):
+            with self.subTest(bad=bad), self.assertRaises(cm.ManifestError):
+                cm.pinned_path({"private_path": bad, "sha256": "0" * 64}, REPO, {cm.PRIVATE_TASKS_ENV: str(self.tmp)})
+
+    def test_freeze_names_a_missing_private_file_without_its_directory(self):
+        base = Path(tempfile.mkdtemp(dir=self.tmp)) / "secret-dir"
+        base.mkdir()
+        doc = json.loads(cm.MANIFEST_PATH.read_text())
+        doc.update(status="draft", frozen_at=None, schedule_sha256=None, manifest_sha256=None,
+                   task_set={"private_path": "missing-tasks.json", "sha256": None},
+                   answer_key={"private_path": "missing-key.json", "sha256": None})
+        with self.assertRaises(cm.ManifestError) as caught:
+            cm.freeze(doc, REPO, env={cm.PRIVATE_TASKS_ENV: str(base)})
+        self.assertIn("missing-tasks.json", str(caught.exception))
+        self.assertNotIn("secret-dir", str(caught.exception))
+
+    def test_a_private_runs_report_never_borrows_the_public_keys_totals(self):
+        fx, env = self.private_fx()
+        fx.runner(live=False, env=env).run()
+        cells = [{**c, "score": None} for c in fx.cells()]
+        run = json.loads((fx.evidence / "run.json").read_text())
+        public = cp.dimension_totals(cp.load_key())
+        report = cr.build_report(fx.evidence, cells=cells)
+        self.assertEqual(run["answer_key_sha256"], cp.lf_sha256(cp.KEY_PATH.read_bytes()))  # v1 copy: same digest
+        scheduled = f"0/{public['route'] * 10} "  # route items in a profile's 10 scheduled cells, none answered
+        self.assertIn(scheduled, report)
+        run["answer_key_sha256"] = "f" * 64  # a held-out key
+        (fx.evidence / "run.json").write_text(json.dumps(run))
+        report = cr.build_report(fx.evidence, cells=cells)
+        self.assertNotIn(scheduled, report)
+
+    def test_rescore_reads_the_private_key(self):
+        fx, env = self.private_fx()
+        fx.runner(live=False, env=env, run_id="mc-private-rescore").run()
+        runner = fx.runner(live=False, env=env, run_id="mc-private-rescore")
+        with contextlib.redirect_stdout(io.StringIO()):
+            runner.rescore()
+        self.assertTrue(list(fx.evidence.glob("cells-rescore-*.jsonl")))
+
+
 class ProviderStop(Temp):
     def two_providers(self) -> Fixture:
         return Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[arena_profile(), test_profiles()[0]])

@@ -143,10 +143,14 @@ result supports"). A held-out set lives outside the repository, and its manifest
 - `freeze`, `run`, `rescore`, `render` and `preflight` read the files from there, check them against the pinned
   digests, and refuse naming the variable when it is unset. The evidence holds digests and case ids, never case
   text.
-- CI has no private files, so the gate checks such a manifest with
-  `comparison_manifest.py check --structure-only`. That checks the fields, the digest, the profiles, prices, limits
-  and the schedule, but not the cases. Its output says so.
-- Send a held-out set only to providers that do not train on API inputs: not Gemini's free tier.
+- CI has no private files, so a private manifest's gate entry in `tools/run_regression.py` runs
+  `comparison_manifest.py check --structure-only`. That checks the fields, the digest, the profiles, prices, limits,
+  the schedule, the public policy sources and the shape of each order condition. It does not check the cases, the
+  case ids or the key's coverage, and its output says so.
+- A private file must resolve, links followed, inside `HOLDSHORT_PRIVATE_TASKS_DIR` and outside the repository.
+  Errors name a missing file by its name only.
+- Send a held-out set only to providers that do not train on API inputs: not Gemini's free tier. This is procedure;
+  the harness cannot see a key's tier.
 
 ## 2. Put the keys in the environment
 

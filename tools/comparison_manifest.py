@@ -222,6 +222,7 @@ def _profile(profile, sheets: dict) -> None:
 
 
 PRIVATE_TASKS_ENV = "HOLDSHORT_PRIVATE_TASKS_DIR"
+PLAIN_NAME = re.compile(r"[A-Za-z0-9._-]{1,128}")
 
 
 def pinned_path(ref: dict, root: Path, env=None) -> Path:
@@ -232,9 +233,10 @@ def pinned_path(ref: dict, root: Path, env=None) -> Path:
         return Path(root) / ref["path"]
     env = os.environ if env is None else env
     relative = ref.get("private_path")
-    if (type(relative) is not str or not relative or relative.startswith("/") or "\\" in relative or ":" in relative
-            or any(part in ("", ".", "..") for part in relative.split("/"))):
-        _refuse("private_path must be a relative path of plain names inside the private task directory")
+    if type(relative) is not str or not all(PLAIN_NAME.fullmatch(part) and part not in (".", "..")
+                                             for part in relative.split("/")):
+        _refuse("private_path must be a relative path of plain names (letters, digits, '.', '_', '-') inside the "
+                "private task directory")
     base = env.get(PRIVATE_TASKS_ENV)
     if type(base) is not str or not base.strip():
         _refuse(f"this manifest's task set is private: set {PRIVATE_TASKS_ENV} to the absolute path of the private "
@@ -242,10 +244,15 @@ def pinned_path(ref: dict, root: Path, env=None) -> Path:
     if not Path(base).is_absolute():
         _refuse(f"{PRIVATE_TASKS_ENV} must be an absolute path")
     resolved = Path(base).resolve()
-    for repository in {Path(root).resolve(), REPO_ROOT.resolve()}:
-        if resolved == repository or repository in resolved.parents:
-            _refuse(f"{PRIVATE_TASKS_ENV} must be outside the repository, or the held-out cases would be in it")
-    return resolved / relative
+    target = (resolved / relative).resolve()  # links followed: the file actually read
+    for checked in (resolved, target):
+        for repository in {Path(root).resolve(), REPO_ROOT.resolve()}:
+            if checked == repository or repository in checked.parents:
+                _refuse(f"{PRIVATE_TASKS_ENV} and every private file must be outside the repository, or the "
+                        "held-out cases would be in it")
+    if resolved not in target.parents:
+        _refuse("a private file must resolve inside the private task directory")
+    return target
 
 
 def _pin_kind(ref) -> str:
@@ -254,6 +261,27 @@ def _pin_kind(ref) -> str:
     if isinstance(ref, dict) and set(ref) == {"private_path", "sha256"}:
         return "private"
     return "invalid"
+
+
+def _structure_only_pins(doc: dict, root: Path) -> None:
+    """What `check --structure-only` can still verify without the cases: the public policy sources against their
+    pinned digests, and that every order condition is a list of distinct case ids covering the same cases."""
+    sources = doc["policy_sources"]
+    if not isinstance(sources, dict) or not sources:
+        _refuse("policy_sources must be an object of source paths and digests")
+    try:
+        cp.policy_text({"policy_sources": list(sources)}, sources, root)
+    except cp.PacketError as error:
+        _refuse(str(error))
+    cases = None
+    for order in doc["order_conditions"] if isinstance(doc["order_conditions"], list) else []:
+        ids = order.get("case_order") if isinstance(order, dict) else None
+        if (not isinstance(ids, list) or not ids or len(set(map(str, ids))) != len(ids)
+                or not all(type(i) is str and TOKEN.fullmatch(i) for i in ids)):
+            _refuse("each order condition's case_order must be a list of distinct case ids")
+        if cases is not None and set(ids) != cases:
+            _refuse("every order condition must cover the same cases")
+        cases = set(ids)
 
 
 def validate_manifest(doc, root: Path = REPO_ROOT, *, require_frozen: bool = True, env=None,
@@ -283,6 +311,8 @@ def validate_manifest(doc, root: Path = REPO_ROOT, *, require_frozen: bool = Tru
     if doc["task_set"][location] == doc["answer_key"][location]:
         _refuse("the answer key must be a separate file from the task set")
     tasks = policy = None
+    if not content:
+        _structure_only_pins(doc, root)
     if content:
         try:
             tasks = cp.load_task_set(pinned_path(doc["task_set"], root, env), doc["task_set"]["sha256"])
@@ -379,7 +409,8 @@ def _fill_pins(doc: dict, root: Path, env=None) -> dict:
                 if isinstance(ref, dict) and ref.get("sha256") is None:
                     ref["sha256"] = cp.lf_sha256((root / sheet).read_bytes())
     except OSError as error:
-        _refuse(f"a pinned file is unreadable: {error.filename}")
+        # the name only: a private file's directory is not printed
+        _refuse(f"a pinned file is unreadable: {Path(str(error.filename)).name}")
     return doc
 
 
@@ -427,8 +458,9 @@ def main(argv=None) -> int:
         print(f"manifest {doc['manifest_id']} OK: {len(doc['profiles'])} profiles, {doc['repeats']} repeats, "
               f"{len(doc['order_conditions'])} order conditions, {len(checked['schedule'])} cells, "
               f"manifest_sha256 {doc['manifest_sha256']}"
-              + ("; structure only: the task set and answer key were not read, their pinned digests not verified"
-                 if args.structure_only else ""))
+              + ("; structure only: the task set and answer key were not read, so their pinned digests, the case "
+                 "ids in each order condition and the key's coverage were not verified (the policy sources, the "
+                 "schedule and the manifest digest were)" if args.structure_only else ""))
         return 0
     except (ManifestError, cp.PacketError) as error:
         print(f"comparison_manifest: REFUSED - {error}", file=sys.stderr)
