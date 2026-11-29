@@ -61,8 +61,11 @@ To change the plan, make a new file. A frozen manifest is never edited in place
    to `null`. Add a gate entry for it in `tools/run_regression.py`.
 2. **Prices.** For a changed rate or a new model, copy current list rates (USD
    per million tokens) into a new sheet with a new `revision`, the source in
-   `bounds_source`, and the profile ids as row ids. Point `price_sheets` and
-   each profile's `price.sheet` at it, with `"sha256": null`. Direct OpenAI
+   `bounds_source`, and the profile ids as row ids. Each row's `model` must be
+   its profile's `model` (freeze and check refuse a row priced for another
+   model; an Anthropic profile uses its `adapter_profile` row of
+   `tools/prices-2.json`, whose display name is compared in id form). Point
+   `price_sheets` and each profile's `price.sheet` at it, with `"sha256": null`. Direct OpenAI
    profiles (`provider: "openai"`) need such a sheet; v1's is an unpriced
    template.
 3. **Claude profiles.** Keep or drop `claude-sonnet-5-5`, `claude-opus-5-5`,

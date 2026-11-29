@@ -19,7 +19,12 @@ refuses, naming the field, when:
     not a permutation of the task set, or the schedule differs from the one the
     seed derives;
   * the call limit cannot cover the schedule (there are no retries, so the plan
-    needs exactly one call per cell).
+    needs exactly one call per cell);
+  * a resolved, priced profile's price row is missing, names no model, or names
+    another model than the profile (a row priced for another model would reserve
+    the wrong worst case). An Anthropic row is the profile's `adapter_profile`
+    row of `prices-2.json`, whose `model` is a display name ("Claude Sonnet
+    5.5"), compared folded to the id form (`claude-sonnet-5-5`).
 
 `freeze` fills `frozen_at`, `schedule_sha256` and `manifest_sha256` on a draft
 whose digest is still null; a frozen manifest is never refrozen in place: a
@@ -139,6 +144,36 @@ def guard_settings(profile: dict) -> None:
             _refuse(f"profile {profile['profile_id']}: temperature must be a number from 0 to 2")
 
 
+def _folded_name(name: str) -> str:
+    """A display name as an id: lower case, runs of spaces and dots as one hyphen ("Claude Sonnet 5.5")."""
+    return re.sub(r"[\s.]+", "-", name.strip().lower())
+
+
+def guard_price_rows(doc: dict, root: Path) -> None:
+    """Refuse a resolved, priced profile whose price row is missing, names no model or another model."""
+    for profile in doc["profiles"]:
+        ref, pid = profile["price"], profile["profile_id"]
+        if ref is None or profile["identity_status"] == "unresolved":
+            continue
+        try:
+            sheet = cp.read_json(root / ref["sheet"], doc["price_sheets"][ref["sheet"]]["sha256"])
+        except cp.PacketError as error:
+            _refuse(str(error))
+        row = (sheet.get("profiles") or {}).get(ref["row"]) if isinstance(sheet, dict) else None
+        if not isinstance(row, dict):
+            _refuse(f"profile {pid}: price row {ref['row']!r} is not in {ref['sheet']}")
+        named = row.get("model")
+        if type(named) is not str or not named.strip():
+            _refuse(f"profile {pid}: price row {ref['row']!r} names no model, so it cannot be tied to the profile")
+        if named == profile["model"]:
+            continue
+        if (profile["provider"] == "anthropic" and ref["row"] == profile["adapter_profile"] and " " in named
+                and _folded_name(named) == profile["model"]):
+            continue
+        _refuse(f"profile {pid}: price row {ref['row']!r} names model {named!r}, not {profile['model']!r}; a row "
+                "priced for another model would reserve the wrong worst case")
+
+
 def _profile(profile, sheets: dict) -> None:
     if not isinstance(profile, dict):
         _refuse("each profile must be an object")
@@ -249,6 +284,7 @@ def validate_manifest(doc, root: Path = REPO_ROOT, *, require_frozen: bool = Tru
     ids = [p["profile_id"] for p in profiles]
     if len(set(ids)) != len(ids):
         _refuse("profile ids must be distinct")
+    guard_price_rows(doc, root)
     limits = doc["run_limits"]
     if not isinstance(limits, dict) or set(limits) != set(LIMIT_FIELDS):
         _refuse(f"run_limits must hold exactly {list(LIMIT_FIELDS)}")

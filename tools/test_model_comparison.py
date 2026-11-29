@@ -2336,7 +2336,9 @@ class KeyLabels(unittest.TestCase):
         suitable" and "a stronger eligible profile": M is itself a current candidate that is suitable, and the
         case calls neither profile current nor M stronger (U14 and U15, the escalation cases, do both). The
         decisive candidate is M, which no gate rejects, so first_failing_gate is null ("null when the route is
-        not blocked"); Gate 4 is K's failure, not the decisive candidate's.
+        not blocked"); Gate 4 is K's failure, not the decisive candidate's. Two cues point the other way and
+        were weighed: "K would cost 0.05" equals the common default "cost of direct work", and the prompt asks
+        for "the earliest failing gate". Neither makes K the current profile or M a stronger one.
         """
         prompt = next(c["prompt"] for c in TASKS["cases"] if c["id"] == "U07")
         self.assertNotIn("current", prompt.replace("M's quote is current", ""))
@@ -2368,6 +2370,54 @@ class KeyLabels(unittest.TestCase):
         result = cp.score(json.dumps({"answers": answers}), KEY)
         self.assertEqual([m for m in result["mismatches"] if m["id"] == "U07"],
                          [{"id": "U07", "dimensions": ["route", "gate_order"]}])
+
+
+class PriceRowModel(Temp):
+    """R2: freeze and check refuse a profile whose price row names another model."""
+
+    def test_a_price_row_for_another_model_refuses_at_freeze(self):
+        def edit(doc):
+            doc["profiles"][0]["model"] = "gpt-6-astra"  # row arena-test is priced for gpt-6-luna
+        with self.assertRaisesRegex(cm.ManifestError, "names model 'gpt-6-luna', not 'gpt-6-astra'"):
+            arena_fx(self, edit=edit)
+
+    def test_a_price_row_that_names_no_model_or_is_missing_refuses(self):
+        def missing(doc):
+            doc["profiles"][0]["price"]["row"] = "no-such-row"
+        with self.assertRaisesRegex(cm.ManifestError, "is not in"):
+            arena_fx(self, edit=missing)
+        fx = arena_fx(self)
+        sheet_path = fx.root / "tools/comparison/prices-arena.json"
+        sheet = json.loads(sheet_path.read_text())
+        del sheet["profiles"]["arena-test"]["model"]
+        sheet_path.write_text(json.dumps(sheet))
+        doc = json.loads(fx.manifest_path.read_text())
+        doc.update(status="draft", frozen_at=None, schedule_sha256=None, manifest_sha256=None)
+        doc["price_sheets"]["tools/comparison/prices-arena.json"]["sha256"] = None
+        with self.assertRaisesRegex(cm.ManifestError, "names no model"):
+            cm.freeze(doc, fx.root)
+
+    def test_the_check_refuses_a_frozen_manifest_with_a_mismatched_row(self):
+        fx = arena_fx(self)
+        doc = json.loads(fx.manifest_path.read_text())
+        doc["profiles"][0]["model"] = "gpt-6-astra"
+        doc["manifest_sha256"] = cm.manifest_digest(doc)  # a hand-edited, re-digested manifest
+        with self.assertRaisesRegex(cm.ManifestError, "names model"):
+            cm.validate_manifest(doc, fx.root)
+
+    def test_anthropic_rows_match_by_adapter_profile_and_display_name(self):
+        fx = self.fixture()  # claude-test -> prices-2.json row cloud-S, "Claude Sonnet 5.5"
+        self.assertEqual(fx.manifest["profiles"][1]["model"], "claude-sonnet-5-5")
+
+        def other(doc):
+            doc["profiles"][1]["price"]["row"] = "cloud-O"  # Claude Opus 5.5's row
+        with self.assertRaisesRegex(cm.ManifestError, "names model 'Claude Opus 5.5'"):
+            Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), edit=other)
+
+    def test_the_shipped_manifests_tie_every_row_to_its_model(self):
+        for path in (cm.MANIFEST_PATH, V2_PATH):
+            with self.subTest(manifest=path.name):
+                self.assertEqual(cm.main(["check", "--manifest", str(path)]), 0)
 
 
 # --------------------------------------------------------------------------- guard removal
@@ -2639,6 +2689,10 @@ class GuardRemoval(unittest.TestCase):
         next(a for a in gpt if a["id"] == "U07").update(route="recommend-escalation", first_failing_gate=4)
         self.assert_needed(KeyLabels, "test_the_key_labels_equal_the_derived_labels",
                            mock.patch.dict(KEY, {"answers": gpt}))
+
+    def test_price_row_model_guard(self):
+        self.assert_needed(PriceRowModel, "test_a_price_row_for_another_model_refuses_at_freeze",
+                           mock.patch.object(cm, "guard_price_rows", lambda doc, root: None))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",
