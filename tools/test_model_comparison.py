@@ -2715,6 +2715,42 @@ class AnsweredCellsOnly(Temp):
         self.assertIn("degenerate", section)
 
 
+class RescoreAgainstExport(Temp):
+    """S3-1: a re-score checks each raw file against the exported cells.jsonl too. S4: a mistyped run id
+    leaves nothing behind."""
+
+    def test_a_raw_file_and_journal_rewritten_together_refuse_against_the_export(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        victim = fx.cells()[0]
+        raw = next(fx.private.rglob(f"raw/{victim['cell_id']}.json"))
+        doc = json.loads(raw.read_text())
+        doc["text"] = "{}"
+        forged = json.dumps(doc, sort_keys=True).encode("utf-8")
+        raw.write_bytes(forged)
+        journal = next(fx.private.rglob("journal.jsonl"))
+        journal.write_text(journal.read_text().replace(victim["raw_sha256"], hashlib.sha256(forged).hexdigest()))
+        names = sorted(p.name for p in fx.evidence.iterdir())
+        with self.assertRaisesRegex(rn.RunRefused, "exported cells.jsonl"):
+            fx.runner(transport_factory=no_transport).rescore()
+        self.assertEqual(sorted(p.name for p in fx.evidence.iterdir()), names)
+
+    def test_a_cell_missing_from_the_export_refuses(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        lines = (fx.evidence / "cells.jsonl").read_text().splitlines()
+        (fx.evidence / "cells.jsonl").write_text("\n".join(lines[1:]) + "\n")
+        with self.assertRaisesRegex(rn.RunRefused, "exported cells.jsonl"):
+            fx.runner(transport_factory=no_transport).rescore()
+
+    def test_a_mistyped_run_id_leaves_no_journal_or_run_directory(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        with self.assertRaisesRegex(rn.RunRefused, "no journal"):
+            fx.runner(run_id="mc-typo", transport_factory=no_transport).rescore()
+        self.assertFalse((fx.private / "mc-typo").exists())
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):

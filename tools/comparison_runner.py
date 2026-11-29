@@ -947,6 +947,9 @@ class Runner:
             key = cp.load_key(Path(key_path), key_sha256)
         except cp.PacketError as error:
             raise RunRefused(f"re-score key refused: {error}") from None
+        if not self.journal.path.exists():  # before the lock, which would create an empty journal
+            raise RunRefused(f"no journal for run {self.run_id!r} in this private directory; nothing to "
+                             "re-score")
         with self.journal.locked():  # never while a run on this id is writing
             header = self.journal.first("run-start")
             if header is None:
@@ -964,10 +967,21 @@ class Runner:
             if found != self.run_id:
                 raise RunRefused(f"{self.evidence_dir} holds no exported evidence for {self.run_id!r}; a re-score "
                                  "writes next to it")
+            try:
+                lines = (self.evidence_dir / "cells.jsonl").read_text(encoding="utf-8").splitlines()
+                exported = {c["cell_id"]: c.get("raw_sha256") for c in (json.loads(x) for x in lines if x.strip())}
+            except (OSError, ValueError, KeyError, TypeError):
+                raise RunRefused(f"{self.evidence_dir}/cells.jsonl is unreadable; nothing is re-scored") from None
             cells, rescored = [], 0
             for end in sorted(self.journal.ends().values(), key=lambda e: e["sequence"]):
                 if (end["status"] == "completed" and end.get("reason_code") in (None, "unscorable")
                         and end.get("raw_sha256")):
+                    # the raw file must match the journal (checked in _raw_text) and the exported, committed
+                    # cells.jsonl: a raw file and journal rewritten together still disagree with the export
+                    if exported.get(end["cell_id"]) != end["raw_sha256"]:
+                        raise RunRefused(f"the raw response for {end['cell_id']} does not match the raw_sha256 in "
+                                         "the exported cells.jsonl (or the cell is not exported); nothing is "
+                                         "re-scored")
                     scored, error = self._score_with(self._raw_text(end), key)
                     end = {**end, "score": scored, "reason_code": None if error is None else "unscorable",
                            "reason": None if error is None else

@@ -296,7 +296,9 @@ python tools/comparison_runner.py rescore --run-id <run-id> --manifest tools/com
 ```
 
 It re-scores every completed cell from its private raw file (each checked
-against the sha256 in the journal; a mismatch refuses and writes nothing) with
+against the sha256 in the journal and the `raw_sha256` in the exported
+`cells.jsonl`; a mismatch, or a cell missing from the export, refuses and
+writes nothing; a run id with no journal refuses and creates nothing) with
 the current scorer, and writes `cells-rescore-<utc>.jsonl` and
 `report-rescore-<utc>.md` next to the original evidence. The original
 `report.md` and `cells.jsonl` are never rewritten, no transport is built and no
