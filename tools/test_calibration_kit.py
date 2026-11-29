@@ -6559,7 +6559,10 @@ def t1rc_rows() -> dict:
             s = re.sub(r"^Reviewed by: _agent.*$", "Reviewed by: agent", s, count=1, flags=re.M)
             heading = "Contradictions and how they were resolved"
             said = " ".join(prompts[heading].replace("**TODO** - ", "").split())
-            s = s.replace(section(s, heading), f"## {heading}\n\n{' '.join(reversed(re.split(r'(?<=[.)])\s+(?=[A-Za-z])', said)))}\n\n")
+            # the sentences reversed, outside the f-string: a backslash in an f-string expression is a SyntaxError
+            # before Python 3.12, and the older-toolchain gate runs Python 3.10
+            reordered = " ".join(reversed(re.split(r"(?<=[.)])\s+(?=[A-Za-z])", said)))
+            s = s.replace(section(s, heading), f"## {heading}\n\n{reordered}\n\n")
             s = s.replace(section(s, "Decision"), f"## Decision\n\n{prompts['Decision'].replace('**TODO** - ', '')} Done.\n\n")
             return s.replace("**TODO**", "open items")
         brief(c, script)
