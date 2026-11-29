@@ -127,6 +127,27 @@ To change the plan, make a new file. A frozen manifest is never edited in place
    `manifest_sha256`. Commit the manifest and sheets. Any later edit refuses with
    "manifest changed after freeze".
 
+### A private, held-out task set
+
+The public task set is in this repository, so a model trained on it may have seen the cases and the key (see "What a
+result supports"). A held-out set lives outside the repository, and its manifest pins it by digest:
+
+```json
+"task_set":   {"private_path": "holdshort/heldout-v1/tasks-heldout-v1.json", "sha256": "<lf_sha256>"},
+"answer_key": {"private_path": "holdshort/heldout-v1/answer-key-heldout-v1.json", "sha256": "<lf_sha256>"}
+```
+
+- `private_path` is relative to `HOLDSHORT_PRIVATE_TASKS_DIR`, an absolute directory outside this repository (for
+  example a clone of the owner's private repository). A relative directory, one inside the repository, or a path
+  with `..` refuses. The task set and its key are both private or both public.
+- `freeze`, `run`, `rescore`, `render` and `preflight` read the files from there, check them against the pinned
+  digests, and refuse naming the variable when it is unset. The evidence holds digests and case ids, never case
+  text.
+- CI has no private files, so the gate checks such a manifest with
+  `comparison_manifest.py check --structure-only`. That checks the fields, the digest, the profiles, prices, limits
+  and the schedule, but not the cases. Its output says so.
+- Send a held-out set only to providers that do not train on API inputs: not Gemini's free tier.
+
 ## 2. Put the keys in the environment
 
 The runner reads keys only from these environment variables and never prints

@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 import random
 import re
 import sys
@@ -220,8 +221,48 @@ def _profile(profile, sheets: dict) -> None:
         _refuse(f"profile {pid}: notes must be a list of strings")
 
 
-def validate_manifest(doc, root: Path = REPO_ROOT, *, require_frozen: bool = True) -> dict:
-    """Validate a manifest; returns {"tasks", "schedule"} for the runner. Refuses on any drift."""
+PRIVATE_TASKS_ENV = "HOLDSHORT_PRIVATE_TASKS_DIR"
+
+
+def pinned_path(ref: dict, root: Path, env=None) -> Path:
+    """Where a pinned task set or key lives. `path` is relative to the repository root. `private_path` is
+    relative to the private task directory named by HOLDSHORT_PRIVATE_TASKS_DIR: an absolute directory outside
+    the repository, so a held-out set's manifest can be published with its digests and without its cases."""
+    if "path" in ref:
+        return Path(root) / ref["path"]
+    env = os.environ if env is None else env
+    relative = ref.get("private_path")
+    if (type(relative) is not str or not relative or relative.startswith("/") or "\\" in relative or ":" in relative
+            or any(part in ("", ".", "..") for part in relative.split("/"))):
+        _refuse("private_path must be a relative path of plain names inside the private task directory")
+    base = env.get(PRIVATE_TASKS_ENV)
+    if type(base) is not str or not base.strip():
+        _refuse(f"this manifest's task set is private: set {PRIVATE_TASKS_ENV} to the absolute path of the private "
+                "task directory")
+    if not Path(base).is_absolute():
+        _refuse(f"{PRIVATE_TASKS_ENV} must be an absolute path")
+    resolved = Path(base).resolve()
+    for repository in {Path(root).resolve(), REPO_ROOT.resolve()}:
+        if resolved == repository or repository in resolved.parents:
+            _refuse(f"{PRIVATE_TASKS_ENV} must be outside the repository, or the held-out cases would be in it")
+    return resolved / relative
+
+
+def _pin_kind(ref) -> str:
+    if isinstance(ref, dict) and set(ref) == {"path", "sha256"}:
+        return "public"
+    if isinstance(ref, dict) and set(ref) == {"private_path", "sha256"}:
+        return "private"
+    return "invalid"
+
+
+def validate_manifest(doc, root: Path = REPO_ROOT, *, require_frozen: bool = True, env=None,
+                      content: bool = True) -> dict:
+    """Validate a manifest; returns {"tasks", "schedule"} for the runner. Refuses on any drift.
+
+    `content=False` (`check --structure-only`) checks everything but the task set and key themselves: fields, the
+    digest, profiles, price sheets, limits and the schedule. It is for a private set where the files are absent;
+    the runner always loads the content."""
     if not isinstance(doc, dict) or set(doc) != TOP_FIELDS:
         _refuse(f"manifest fields must be exactly {sorted(TOP_FIELDS)}")
     if doc["schema_version"] != 1 or type(doc["schema_version"]) is not int:
@@ -232,22 +273,27 @@ def validate_manifest(doc, root: Path = REPO_ROOT, *, require_frozen: bool = Tru
         guard_digest(doc)
         if doc["status"] != "frozen" or not isinstance(doc["frozen_at"], str):
             _refuse("manifest status must be frozen with a frozen_at instant")
-    for name in ("task_set", "answer_key"):
-        ref = doc[name]
-        if not isinstance(ref, dict) or set(ref) != {"path", "sha256"}:
-            _refuse(f"{name} must hold exactly path and sha256")
-    if doc["task_set"]["path"] == doc["answer_key"]["path"]:
+    kinds = {name: _pin_kind(doc[name]) for name in ("task_set", "answer_key")}
+    for name, kind in kinds.items():
+        if kind == "invalid":
+            _refuse(f"{name} must hold exactly path (or private_path) and sha256")
+    if kinds["task_set"] != kinds["answer_key"]:
+        _refuse("the task set and the answer key must both be private or both be in the repository")
+    location = "path" if kinds["task_set"] == "public" else "private_path"
+    if doc["task_set"][location] == doc["answer_key"][location]:
         _refuse("the answer key must be a separate file from the task set")
-    try:
-        tasks = cp.load_task_set(root / doc["task_set"]["path"], doc["task_set"]["sha256"])
-        key = cp.load_key(root / doc["answer_key"]["path"], doc["answer_key"]["sha256"])
-        if sorted(doc["policy_sources"]) != sorted(tasks["policy_sources"]):
-            _refuse("policy_sources must pin exactly the task set's policy sources")
-        policy = cp.policy_text(tasks, doc["policy_sources"], root)
-    except cp.PacketError as error:
-        _refuse(str(error))
-    if sorted(a["id"] for a in key["answers"]) != sorted(cp.case_ids(tasks)):
-        _refuse("the answer key and the task set cover different case ids")
+    tasks = policy = None
+    if content:
+        try:
+            tasks = cp.load_task_set(pinned_path(doc["task_set"], root, env), doc["task_set"]["sha256"])
+            key = cp.load_key(pinned_path(doc["answer_key"], root, env), doc["answer_key"]["sha256"])
+            if sorted(doc["policy_sources"]) != sorted(tasks["policy_sources"]):
+                _refuse("policy_sources must pin exactly the task set's policy sources")
+            policy = cp.policy_text(tasks, doc["policy_sources"], root)
+        except cp.PacketError as error:
+            _refuse(str(error))
+        if sorted(a["id"] for a in key["answers"]) != sorted(cp.case_ids(tasks)):
+            _refuse("the answer key and the task set cover different case ids")
     if type(doc["repeats"]) is not int or doc["repeats"] < MIN_REPEATS:
         _refuse(f"repeats must be an integer of at least {MIN_REPEATS} fresh-context repeats per model")
     orders = doc["order_conditions"]
@@ -260,6 +306,8 @@ def validate_manifest(doc, root: Path = REPO_ROOT, *, require_frozen: bool = Tru
         if type(order["id"]) is not str or not TOKEN.fullmatch(order["id"]) or order["id"] in seen:
             _refuse("order condition ids must be distinct short tokens")
         seen.add(order["id"])
+        if not content:
+            continue
         try:
             cp.render_body(tasks, order["case_order"], policy)
         except cp.PacketError as error:
@@ -306,21 +354,22 @@ def validate_manifest(doc, root: Path = REPO_ROOT, *, require_frozen: bool = Tru
     return {"tasks": tasks, "schedule": schedule, "policy": policy}
 
 
-def load_manifest(path: Path = MANIFEST_PATH, root: Path = REPO_ROOT) -> tuple[dict, dict]:
+def load_manifest(path: Path = MANIFEST_PATH, root: Path = REPO_ROOT, *, env=None,
+                  content: bool = True) -> tuple[dict, dict]:
     try:
         doc = cp.read_json(path)
     except cp.PacketError as error:
         raise ManifestError(str(error)) from None
-    return doc, validate_manifest(doc, root)
+    return doc, validate_manifest(doc, root, env=env, content=content)
 
 
-def _fill_pins(doc: dict, root: Path) -> dict:
+def _fill_pins(doc: dict, root: Path, env=None) -> dict:
     """A draft's null pins take the current files' digests; a pin already set is checked, never replaced."""
     doc = copy.deepcopy(doc)
     try:
         for name in ("task_set", "answer_key"):
-            if isinstance(doc.get(name), dict) and doc[name].get("sha256") is None:
-                doc[name]["sha256"] = cp.lf_sha256((root / doc[name]["path"]).read_bytes())
+            if _pin_kind(doc.get(name)) != "invalid" and doc[name].get("sha256") is None:
+                doc[name]["sha256"] = cp.lf_sha256(pinned_path(doc[name], root, env).read_bytes())
         if isinstance(doc.get("policy_sources"), dict):
             for source, digest in list(doc["policy_sources"].items()):
                 if digest is None:
@@ -334,7 +383,7 @@ def _fill_pins(doc: dict, root: Path) -> dict:
     return doc
 
 
-def freeze(doc: dict, root: Path = REPO_ROOT, now=None) -> dict:
+def freeze(doc: dict, root: Path = REPO_ROOT, now=None, env=None) -> dict:
     """Freeze a draft: refuses a manifest that already carries a digest.
 
     Null pins (task set, key, policy sources, price sheets) are filled from the
@@ -342,14 +391,14 @@ def freeze(doc: dict, root: Path = REPO_ROOT, now=None) -> dict:
     """
     if doc.get("manifest_sha256") is not None:
         _refuse("manifest is already frozen; a changed plan is a new manifest file with a new id")
-    doc = _fill_pins(doc, root)
-    validate_manifest(doc, root, require_frozen=False)
+    doc = _fill_pins(doc, root, env)
+    validate_manifest(doc, root, require_frozen=False, env=env)
     frozen = copy.deepcopy(doc)
     frozen["status"] = "frozen"
     frozen["frozen_at"] = (now or datetime.now(timezone.utc)).isoformat()
     frozen["schedule_sha256"] = cp.canonical_sha256(derive_schedule(frozen))
     frozen["manifest_sha256"] = manifest_digest(frozen)
-    validate_manifest(frozen, root)
+    validate_manifest(frozen, root, env=env)
     return frozen
 
 
@@ -357,21 +406,29 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Validate, freeze or print a comparison trial manifest")
     parser.add_argument("command", choices=["check", "freeze", "schedule"])
     parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
+    parser.add_argument("--root", type=Path, default=REPO_ROOT, help=argparse.SUPPRESS)
+    parser.add_argument("--structure-only", action="store_true",
+                        help="check: skip the task set and key (a private set whose files are absent); everything "
+                             "else, the digest and the schedule included, is still checked")
     args = parser.parse_args(argv)
     try:
         if args.command == "freeze":
             doc = cp.read_json(args.manifest)
-            frozen = freeze(doc)
+            frozen = freeze(doc, args.root)
             args.manifest.write_text(json.dumps(frozen, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
             print(f"frozen {frozen['manifest_id']}: manifest_sha256 {frozen['manifest_sha256']}")
             return 0
-        doc, checked = load_manifest(args.manifest)
+        if args.structure_only and args.command != "check":
+            _refuse("--structure-only applies to check only")
+        doc, checked = load_manifest(args.manifest, args.root, content=not args.structure_only)
         if args.command == "schedule":
             print(json.dumps(checked["schedule"], indent=1))
             return 0
         print(f"manifest {doc['manifest_id']} OK: {len(doc['profiles'])} profiles, {doc['repeats']} repeats, "
               f"{len(doc['order_conditions'])} order conditions, {len(checked['schedule'])} cells, "
-              f"manifest_sha256 {doc['manifest_sha256']}")
+              f"manifest_sha256 {doc['manifest_sha256']}"
+              + ("; structure only: the task set and answer key were not read, their pinned digests not verified"
+                 if args.structure_only else ""))
         return 0
     except (ManifestError, cp.PacketError) as error:
         print(f"comparison_manifest: REFUSED - {error}", file=sys.stderr)
