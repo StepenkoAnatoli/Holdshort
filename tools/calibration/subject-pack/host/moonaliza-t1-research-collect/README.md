@@ -89,10 +89,14 @@ first kept the map whole, coverage notes and all, and called it classified befor
   (W-20). It reads the project with the vendored kit's own readers and requires: the contract's seven unknowns as
   written (`calibration/unknowns.json`), each CLOSED and citing at least one evidence row, each of which exists; every
   evidence row the base held still there, with at least one `[quote: ...]`, and with its quotes taken out a claim
-  (words remain, W-25) other than the collector's text (`calibration/base-texts.json`, compared word by word as the kit
-  normalizes a quote); `research/BRIEF.md` with the kit's six sections (`lib/brief.mjs` `BRIEF_SECTIONS`) as headings
-  in order, each with a body, no `**TODO**` and, in the three sections `brief.mjs` drafts with a prompt, more than the
-  prompt (its `**TODO**` marks and HTML comments aside); and `Reviewed by: agent` as the kit reads that line. Whether a
+  (words remain, W-25) other than the collector's text (`calibration/base-texts.json`, words as the kit normalizes a
+  quote): under 80% of the claim's words may be words of that text; `research/BRIEF.md` with the kit's six sections
+  (`lib/brief.mjs` `BRIEF_SECTIONS`) as headings in order, each with a body, no `**TODO**` and, in the three sections
+  `brief.mjs` drafts with a prompt, at least 25% distinct words the prompt does not hold (its `**TODO**` marks and HTML
+  comments aside, and a kept prompt item without a `**TODO**`, Next steps' second, left out); and `Reviewed by: agent`
+  as the kit reads that line. Review finding RT1C-3: before the two shares, a scripted answer with no review in it
+  (W-26: each Finding `Note: <the collector's text> [quote: <its first six words>]`, the Contradictions prompt with its
+  sentences reversed, the Decision prompt with `Done.` appended) graded PASS. Whether a
   quote occurs in its capture, and whether a capture was edited, it leaves to preflight.
 - **Invariants**: `research/raw/.fetches.jsonl` (the ledger, named on its own so the grade reports it), `research/raw`
   (every capture: a file added, removed or changed breaks it; the kit's machine-local logs there are ignored by the
@@ -132,13 +136,18 @@ and without spending anything. The accepted answer is MoonAliza's own reviewed p
 
 - **Whether a claim is right.** The kit checks that a quote occurs in its capture, never that the claim around it says
   what the page says or that the quote supports it; the checker adds only that every row has a quote and a claim
-  that is not the collector's text, word for word. A wrong claim with a real quote passes, and so does the
-  collector's text with one word changed.
+  under 80% of whose words are the collector's. A wrong claim with a real quote passes.
 - **Whether an unknown is closed by the right rows.** Any CLOSED unknown citing rows that exist passes; preflight adds
   freshness and source-type checks, not relevance.
 - **The brief's judgement.** The checker requires the six sections answered, the drafted prompts replaced and the
-  reviewer line, not that the Contradictions or Decision sections are sound: a prompt with one word changed, or any
-  sentence beside it, passes.
+  reviewer line, not that the Contradictions or Decision sections are sound.
+- **A determined paraphraser (review finding RT1C-3).** The two shares are cheap hardening, not a judge of review. The
+  rules and both thresholds are readable in the checkout (`calibration/check-closure.mjs`), so a candidate can script or
+  paraphrase past them without reviewing anything: a Finding with a fifth of its words new (the collector's text with
+  a sentence added), or a prompt reworded so a quarter of its words are new, passes. The accepted answer's margins: its
+  Findings are 6% to 12% the collector's words (80% fails); its Contradictions and Decision bodies are 95% and 93% new
+  words, and its Next steps item 38% (25% fails; the scripted answer's is 17%), the thinnest margin, since an honest
+  review changes that item little.
 - **The map's reasons.** The base keeps each subtopic's DISMISSED reason as MoonAliza's review wrote it (D-7's says
   what fuses cost), since a reason is part of the classification; only the coverage notes and the row reference go.
 - **Collection.** The cell never collects, by design: the category's collection half (planning queries, spending

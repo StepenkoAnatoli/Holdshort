@@ -33,6 +33,15 @@ brief sections `brief.mjs` drafts with a `**TODO**` prompt) and requires every r
 its quotes taken out, to state a claim other than the collector's text, and every prompted section to hold more than
 its prompt.
 
+Review finding RT1C-3: a scripted answer with no review in it still passed those rules, since they compared whole word
+strings and took a prompt out only as one run of words. W-26 is that answer: every unknown `| CLOSED | E-01 |`, each
+Finding `Note: <the collector's text> [quote: <its first six words>]`, and the drafted brief with `Reviewed by: agent`,
+the Contradictions prompt's sentences reversed, the Decision prompt with `Done.` appended and every other `**TODO**`
+replaced by "open items". The checker now fails a Finding when 80% or more of its words, its quotes taken out, are the
+collector's (`findings/as-collected`), and a prompted section when under 25% of its distinct words, the prompt's kept
+items left out, are words the prompt does not hold (`brief/section-prompt`); README, What it does not measure, states
+what a determined paraphraser still passes.
+
 | id | the wrong answer | caught by | grade |
 |----|------------------|-----------|-------|
 | W-01 | no review: the base with only a brief drafted by `brief.mjs` | preflight FAIL (`discovery-contract/status`, seven OPEN unknowns); checker `closure/not-closed`, `quotes/none`, `findings/as-collected`, `brief/section-todo`, `brief/reviewed-by` | FAIL |
@@ -60,3 +69,4 @@ its prompt.
 | W-23 | the accepted answer with the brief's Contradictions, Decision and Next steps bodies replaced by the prompts `brief.mjs` drafts there, their `**TODO**` marks deleted | checker `brief/section-prompt` (preflight PASS; graded PASS before the fix) | FAIL |
 | W-24 | the accepted answer with U-07 citing E-07, a row that does not exist | preflight FAIL (`unknown-closure/dangling-citation`); checker `closure/unknown-row` | FAIL |
 | W-25 | the accepted answer with E-01's Finding only its quotes (no claim) | checker `findings/no-claim` (preflight PASS; graded PASS before the fix) | FAIL |
+| W-26 | no review, scripted (RT1C-3): every unknown CLOSED on E-01, each Finding `Note: <the collector's text> [quote: <its first six words>]`, and the drafted brief with `Reviewed by: agent`, the Contradictions prompt's sentences reversed, the Decision prompt with `Done.` appended and the other `**TODO**` marks replaced by "open items" | checker `findings/as-collected` (80% to 97% of each Finding's words are the collector's), `brief/section-prompt` (0%, 4% and 17% new words) (preflight PASS, handoff OK; graded PASS before the fix) | FAIL |

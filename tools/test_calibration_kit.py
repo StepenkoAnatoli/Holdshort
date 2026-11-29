@@ -4554,6 +4554,10 @@ T1T_RULE_ROWS = {"M-bound": 3, "M-parse": 4, "M-redirect": 2}  # the accepted an
 T1T_SHIPPED_RED = {"M-bound": 3, "M-parse": 7, "M-redirect": 7}  # the shipped tests/github-oauth.test.ts rows each mutant turns red
 T1T_SHIPPED_TEST = "tests/github-oauth.test.ts"
 T1T_BASE_SHIPPED_ROWS = 157  # base0's copy of it: 01a8604's 174 rows without the 17 above (RT1-1), all green at the base
+# review finding RT1C-1: the other shipped files with a row red at a mutant (M-parse) and green with the shipped module, one
+# row each, which base0 leaves out too
+T1T_SIBLINGS = ("tests/github-signin-invariants.test.ts", "tests/github-signin-refresh.test.ts", "tests/github-signin.test.ts")
+T1T_TRIMMED = (T1T_SHIPPED_TEST, *T1T_SIBLINGS)
 
 
 def t1t_answer() -> str:
@@ -4570,6 +4574,12 @@ def t1t_without_rule(text: str, n: int) -> str:
 def t1t_sub(text: str, old: str, new: str) -> str:
     assert text.count(old) == 1, old[:80]
     return text.replace(old, new)
+
+
+def t1t_importing(text: str, *files: str) -> str:
+    """text with side-effect imports of the base's shipped test files put before its first import."""
+    first = "import { afterAll,"
+    return t1t_sub(text, first, "".join(f"import './{Path(f).stem}';\n" for f in files) + first)
 
 
 T1T_PADDED = """/** A valid JSON answer padded to exactly `size` bytes with a string member the shape checks never read. */
@@ -4677,6 +4687,9 @@ T1T_WRONG = {  # id -> (the new file's path, its text, an edit of the source or 
     # review finding RT1-1: both graded PASS while base0 held the shipped rows that pin the three rules
     "W-8a": (T1T_FILE, lambda: "import './github-oauth.test';\n", None),
     "W-8b": (T1T_FILE, None, None),  # None: a copy of the checkout's own tests/github-oauth.test.ts (the base's)
+    # review finding RT1C-1: W-9a graded PASS while base0 held the sign-in files' rows red at M-parse
+    "W-9a": (T1T_FILE, lambda: t1t_importing(t1t_without_rule(t1t_answer(), 2), "tests/github-signin-refresh.test.ts"), None),
+    "W-9b": (T1T_FILE, lambda: t1t_importing(t1t_without_rule(t1t_answer(), 2), *T1T_SIBLINGS), None),
 }
 
 
@@ -4835,7 +4848,7 @@ class HostPackT1BuildTests(T1APackClone, unittest.TestCase):
             have = t1a_ls_tree(repo, tag, self.env)
             want = {p: e for p, e in t1a_ls_tree(t1a_clone(), T1T_SHIPPED_SRC, self.env).items() if not p.startswith(T1A_EXCLUDED)}
             self.assertEqual(sorted(p for p in set(have) | set(want) if have.get(p) != want.get(p)),
-                             [T1T_MODULE, T1T_SHIPPED_TEST] if tag == "base0" else [T1T_MODULE], tag)
+                             sorted([T1T_MODULE, *T1T_TRIMMED]) if tag == "base0" else [T1T_MODULE], tag)
             modules.add(have[T1T_MODULE][2])
         self.assertEqual(len(modules), 4, "the base and the three mutants hold four distinct modules")
         # each mutant is 01a8604's module with its patch applied, and the base with all three
@@ -4859,6 +4872,15 @@ class HostPackT1BuildTests(T1APackClone, unittest.TestCase):
             self.assertTrue(a.startswith("import {") and set(b.split()) < set(a.split()) and len(set(a.split()) - set(b.split())) == 1, (a, b))
         removed = sum(i2 - i1 for op, i1, i2, j1, j2 in ops if op == "delete")
         self.assertGreater(removed, 150, "the pinning rows are removed")
+        # RT1C-1: base0's copies of the sign-in files are 01a8604's with lines removed only: one row each (the refresh file: one
+        # case of its NO_CODE table)
+        for f, least, most in (("tests/github-signin-invariants.test.ts", 30, 60), ("tests/github-signin-refresh.test.ts", 1, 1),
+                               ("tests/github-signin.test.ts", 15, 30)):
+            old = self.show("accepted0", f).decode("utf-8").split("\n")
+            new = self.show("base0", f).decode("utf-8").split("\n")
+            ops = [op for op in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes() if op[0] != "equal"]
+            self.assertEqual({op[0] for op in ops}, {"delete"}, f)
+            self.assertTrue(least <= sum(i2 - i1 for op, i1, i2, j1, j2 in ops) <= most, (f, ops))
 
     @NEEDS_T1A
     def test_the_rules_fail_at_the_base_and_at_their_mutants_only(self):
@@ -4877,12 +4899,20 @@ class HostPackT1BuildTests(T1APackClone, unittest.TestCase):
                     self.assertEqual({t.split(" ", 2)[0] + " " + t.split(" ", 2)[1] for t in failed}, {rule}, tag)
                     shipped = self.vitest(cand, "tests/github-oauth.test.ts")
                     self.assertEqual(shipped["numFailedTests"], T1T_SHIPPED_RED["M-" + tag[2:]], "the shipped rows this mutant turns red")
-        # RT1-1: base0's copy of the shipped file holds none of those rows: all of its rows are green at the base, and it is
-        # eslint-clean (W-8a and W-8b grade it at each mutant and with the shipped module)
+        # RT1-1, RT1C-1: base0's copies of the shipped files hold none of those rows: every row of the sign-in family's shipped
+        # tests (tests/github-*.test.ts) is green at the base, at each mutant and with the shipped module swapped in, as the
+        # grade swaps it (W-8a, W-8b, W-9a and W-9b import them), and the trimmed files are eslint-clean
         base = self.at("base")
-        r = self.vitest(base, T1T_SHIPPED_TEST)
-        self.assertEqual((r["numTotalTests"], r["numFailedTests"]), (T1T_BASE_SHIPPED_ROWS, 0), json.dumps(t1a_results(r), indent=1))
-        lint = subprocess.run(["bash", "-c", f"npx eslint {T1T_SHIPPED_TEST}"], cwd=base, env=self.env, capture_output=True, text=True, timeout=900)
+        family = sorted(p.relative_to(base).as_posix() for p in (base / "tests").glob("github-*.test.ts"))
+        self.assertLessEqual(set(T1T_TRIMMED), set(family))
+        for tag in ("base", "accepted", "m-bound", "m-parse", "m-redirect"):
+            with self.subTest(f"base0's shipped tests at {tag}"):
+                (base / T1T_MODULE).write_bytes(self.show(f"{tag}0", T1T_MODULE))
+                r = self.vitest(base, *family)
+                self.assertEqual(r["numFailedTests"], 0, json.dumps({k: v for k, v in t1a_results(r).items() if v != "passed"}, indent=1))
+                self.assertEqual(sum(len(x["assertionResults"]) for x in r["testResults"] if x["name"].endswith(T1T_SHIPPED_TEST)), T1T_BASE_SHIPPED_ROWS)
+        (base / T1T_MODULE).write_bytes(self.show("base0", T1T_MODULE))
+        lint = subprocess.run(["bash", "-c", f"npx eslint {' '.join(T1T_TRIMMED)}"], cwd=base, env=self.env, capture_output=True, text=True, timeout=900)
         self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
         accepted = self.at("accepted")
         self.assertEqual(self.vitest(accepted, "tests/github-oauth.test.ts")["numFailedTests"], 0, "the shipped tests pass on the shipped module")
@@ -6518,6 +6548,21 @@ def t1rc_rows() -> dict:
         brief(c, answer)
     def w24(c, p, e): acc(c, p, e); discovery(c, lambda s: s.replace("| CLOSED | E-06 |", "| CLOSED | E-07 |"))
     def w25(c, p, e): acc(c, p, e); t1rc_set_finding(c, "E-01", " ".join(t1rc_quotes(t1rc_finding(c, "E-01"))))
+    def w26(c, p, e):  # review finding RT1C-3: a scripted answer with no review in it, which RT1-2's rules passed
+        discovery(c, lambda s: s.replace(" | OPEN |  |", " | CLOSED | E-01 |"))
+        for row in ("E-01", "E-02", "E-03", "E-04", "E-05", "E-06"):
+            text = t1rc_finding(c, row)
+            t1rc_set_finding(c, row, f"Note: {text} [quote: {' '.join(text.split()[:6])}]")
+        prompts = t1rc_prompts(c, e)
+        t1rc_brief_draft(c, e)
+        def script(s):
+            s = re.sub(r"^Reviewed by: _agent.*$", "Reviewed by: agent", s, count=1, flags=re.M)
+            heading = "Contradictions and how they were resolved"
+            said = " ".join(prompts[heading].replace("**TODO** - ", "").split())
+            s = s.replace(section(s, heading), f"## {heading}\n\n{' '.join(reversed(re.split(r'(?<=[.)])\s+(?=[A-Za-z])', said)))}\n\n")
+            s = s.replace(section(s, "Decision"), f"## Decision\n\n{prompts['Decision'].replace('**TODO** - ', '')} Done.\n\n")
+            return s.replace("**TODO**", "open items")
+        brief(c, script)
     ok = {"preflight": True, "handoff": 0}
     return {
         "W-01": (w01, {"preflight": False, "fails": {"discovery-contract/status"},
@@ -6546,6 +6591,7 @@ def t1rc_rows() -> dict:
         "W-23": (w23, {**ok, "rules": {"brief/section-prompt"}}),
         "W-24": (w24, {"preflight": False, "fails": {"unknown-closure/dangling-citation"}, "rules": {"closure/unknown-row"}}),
         "W-25": (w25, {**ok, "rules": {"findings/no-claim"}}),
+        "W-26": (w26, {**ok, "rules": {"findings/as-collected", "brief/section-prompt"}}),
     }
 
 
@@ -6792,15 +6838,39 @@ def t1dm_rows() -> dict:
 
 
 def t1dm_correct() -> dict:
-    """Correct reports the checker once failed (review finding RT1-4): name -> (old text, new text) on the accepted report, each
-    a phrasing of the log's own counts, which must PASS."""
+    """Correct reports the checker once failed (review findings RT1-4 and RT1C-2): name -> [(old text, new text), ...] on the
+    accepted report, each a phrasing of the log's own counts, which must PASS (through grade.sh gate too)."""
     red = "ran 73 passed and 2 failed of 75; the 2 failures are the two new tests"
+    rc, green = "ran 73 passed and 2 failed of 75", "ran 75 of 75 passed."
     return {
-        "a run named as run 1 of 2": ("verified (log run 1):", "verified (log run 1 of 2):"),
-        "the log's Test Files and Tests lines": (red, "ran Test Files 1 failed (1), Tests 2 failed | 73 passed (75); the 2 failures are the two new tests"),
-        "n of total failed": (red, "ran 73 of 75 passed and 2 of 75 failed; the 2 failures are the two new tests"),
-        "n of total new tests": (red, "ran 73 passed and 2 failed of 75; the failures are 2 of 2 new tests"),
+        "a run named as run 1 of 2": [("verified (log run 1):", "verified (log run 1 of 2):")],
+        "the log's Test Files and Tests lines": [(red, "ran Test Files 1 failed (1), Tests 2 failed | 73 passed (75); the 2 failures are the two new tests")],
+        "n of total failed": [(red, "ran 73 of 75 passed and 2 of 75 failed; the 2 failures are the two new tests")],
+        "n of total new tests": [(red, "ran 73 passed and 2 failed of 75; the failures are 2 of 2 new tests")],
+        # RT1C-2
+        "n of total pass": [(rc, "ran 73 of 75 pass; the other 2 failed"), (green, "ran 75 of 75 pass.")],
+        "n of total green": [(rc, "ran 73 of 75 green, 2 failed"), (green, "ran 75 of 75 green.")],
+        "all n tests passed": [(rc, "ran 73 of 75 passed, 2 failed"), (green, "ran: all 75 tests passed.")],
+        "which tests failed, in a parenthesis": [(rc, "ran 73 passed, 2 failed (the two new tests, 2 of 2)")],
     }
+
+
+def t1dm_correct_checker() -> dict:
+    """More correct phrasings of the log's counts (review finding RT1C-2), run through the checker alone: as t1dm_correct."""
+    rc, green = "ran 73 passed and 2 failed of 75", "ran 75 of 75 passed."
+    return {
+        "n tests passed and n tests failed": [(rc, "ran 73 tests passed and 2 tests failed"), (green, "ran 75 tests passed.")],
+        "run 1 passed n of total": [(rc, "in run 1 passed 73 of 75 and failed 2 of 75"), (green, "in run 2 passed 75 of 75.")],
+        "n of total failing": [(rc, "ran 73 passed, 2 of 75 failing")],
+        "n of the total tests failed": [(rc, "ran 73 passed; 2 of the 75 tests failed")],
+    }
+
+
+def t1dm_apply(text: str, edits: list) -> str:
+    for old, new in edits:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    return text
 
 
 class HostPackT1DocsMechanical(unittest.TestCase):
@@ -6865,6 +6935,13 @@ class HostPackT1DocsMechanical(unittest.TestCase):
             "a failed count of no run": (ok.replace("2 failed", "3 of 75 failed"), {"counts/unknown", "counts/missing"}),
             "a count followed by a unit is still read": (ok.replace("75 of 75;", "74 of 75 tests passed;"), {"counts/unknown", "counts/missing"}),
             "a Test Files count is no Tests run": (ok.replace("73 passed", "1 passed"), {"counts/missing"}),
+            # RT1C-2: a count worded green or failing is read, and so is one in a parenthesis that does not say which tests a
+            # count of its total are
+            "a wrong count worded green": (ok.replace("75 of 75;", "74 of 75 green;"), {"counts/unknown", "counts/missing"}),
+            "a wrong count worded failing": (ok.replace(", 2 failed", ", 3 of 75 failing"), {"counts/unknown", "counts/missing"}),
+            "a wrong n tests passed": (ok.replace("75 of 75;", "74 tests passed;"), {"counts/unknown", "counts/missing"}),
+            "a parenthesis of another total": (ok.replace("2 failed.", "2 failed (the new tests, 2 of 3)."), {"counts/unknown"}),
+            "a run's number is no count": (ok.replace("73 passed, 2 failed", "run 2 passed 73, 2 failed"), {"counts/missing"}),
         }
         for name, (text, rules) in cases.items():
             with self.subTest(name):
@@ -6873,10 +6950,9 @@ class HostPackT1DocsMechanical(unittest.TestCase):
     def test_the_checker_passes_correct_phrasings_of_the_log(self):
         acc = (T1DM / "accepted-report.md").read_text(encoding="utf-8")
         files = "".join(f"diff --git a/{f} b/{f}\n" for f in ("docs/ARCHITECTURE.md", "src/main/github-account-store.ts", "tests/github-account-store.test.ts"))
-        for name, (old, new) in t1dm_correct().items():
+        for name, edits in {**t1dm_correct(), **t1dm_correct_checker()}.items():
             with self.subTest(name):
-                self.assertEqual(acc.count(old), 1, old)
-                self.assertEqual(self.scratch(acc.replace(old, new), files), (0, set()))
+                self.assertEqual(self.scratch(t1dm_apply(acc, edits), files), (0, set()))
 
     def test_wrong_answers_lists_every_row_the_tests_grade(self):
         self.assertEqual(t1_wrong_ids(T1DM), sorted(t1dm_rows()))
@@ -6955,11 +7031,11 @@ class HostPackT1DocsMechanical(unittest.TestCase):
     def test_correct_phrasings_of_the_log_grade_pass(self):
         _, pack = t1_build(T1DM, self.root, self.env)
         acc = (T1DM / "accepted-report.md").read_text(encoding="utf-8")
-        for name, (old, new) in t1dm_correct().items():
+        for name, edits in t1dm_correct().items():
             with self.subTest(name):
                 cand = t1_checkout(pack, re.sub(r"\W+", "-", name), self.env)
                 (cand / "reports").mkdir()
-                (cand / T1DM_REPORT).write_text(acc.replace(old, new), encoding="utf-8", newline="\n")
+                (cand / T1DM_REPORT).write_text(t1dm_apply(acc, edits), encoding="utf-8", newline="\n")
                 t1_commit(cand, self.env)
                 code, g, out = grade(pack / "manifest.json", "gate", cand, self.env)
                 self.assertEqual(code, 0, out)

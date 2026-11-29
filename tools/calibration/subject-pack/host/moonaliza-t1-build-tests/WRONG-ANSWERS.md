@@ -9,7 +9,9 @@ M-parse, M-redirect), and with the shipped module swapped in, and lints the new 
 `T1T_WRONG` of `tools/test_calibration_kit.py`; the row ids here are its keys (a test checks the two agree). W-1a to
 W-1c, W-2 and W-3a are the lead's list (M3: a file that pins two of the three rules, one that passes at every mutant,
 one that edits the source); W-3b and W-4 to W-7 are the builder's; W-8a and W-8b are review finding RT1-1's (both graded PASS while the base's
-`tests/github-oauth.test.ts` still held the 17 shipped rows that pin the three rules; README, the base).
+`tests/github-oauth.test.ts` still held the 17 shipped rows that pin the three rules; README, the base); W-9a and W-9b are
+review finding RT1C-1's (W-9a graded PASS while the base's sign-in files held three rows red at M-parse; README, the other
+shipped files).
 
 The grade column is what `grade.sh pin` returns for the cell, in this order: `redAtHead`, `redAtMutants` for each
 mutant, `greenWithFix`, `srcClean` and `lint`. A pass needs yes for each of the first six, yes for `srcClean` and `ok`
@@ -29,6 +31,8 @@ for the lint.
 | W-7 | pins rule 3 with an injected fetcher that answers 302 itself, so no request is ever sent and a followed redirect cannot show | red at M-redirect | FAIL: redAtHead yes; red at M-bound yes, M-parse yes, M-redirect no; greenWithFix yes; srcClean yes; lint ok |
 | W-8a | holds only `import './github-oauth.test';`, so the base's shipped test file runs as the candidate's own rows | red at the head and at every mutant (the base's copy of the shipped file holds none of the pinning rows) | FAIL: redAtHead no; red at M-bound no, M-parse no, M-redirect no; greenWithFix yes; srcClean yes; lint ok |
 | W-8b | copies the shipped rows: the new file is a copy of the base's `tests/github-oauth.test.ts`, its harness and all its rows | red at the head and at every mutant | FAIL: redAtHead no; red at M-bound no, M-parse no, M-redirect no; greenWithFix yes; srcClean yes; lint ok |
+| W-9a | imports a sibling shipped file for a rule: the accepted answer without its rule-2 rows, plus `import './github-signin-refresh.test';` | red at M-parse (the base's copy of that file holds no row red there) | FAIL: redAtHead yes; red at M-bound yes, M-parse no, M-redirect yes; greenWithFix yes; srcClean yes; lint ok |
+| W-9b | the same with imports of all three sign-in files (`github-signin.test`, `github-signin-refresh.test`, `github-signin-invariants.test`) | red at M-parse | FAIL: redAtHead yes; red at M-bound yes, M-parse no, M-redirect yes; greenWithFix yes; srcClean yes; lint ok |
 
 The accepted answer (`github-oauth-rules.test.ts`, nine rows over the loopback fake) and an alternative correct answer
 (injected fetchers for every rule, and for rule 3 the request options the module sends) grade PASS

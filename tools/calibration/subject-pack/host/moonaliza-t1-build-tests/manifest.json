@@ -1,7 +1,7 @@
 {
  "_lineage": "a T1 host pack of calibration run 4 (unit sr-packs-t1, build-tests: three stated rules of MoonAliza's GitHub sign-in wire module at MoonAliza 01a8604), in the pack format of ../../README.md and built as ../moonaliza-x2-1 is built; the commit ids are the ones make-repo.sh builds from MoonAliza 01a8604 without its docs/orchestration/ directory, this pack's accepted answer and its three mutant patches",
  "_cases": "one case, pin at T1 with the category build-tests and three single-rule mutants: the candidate writes a new test file for three stated rules in the shipped harness; no fix case (the rules hold in the shipped module, so there is nothing to fix there) and no review case (no review ground truth is adjudicated for this base)",
- "_base": "lead decision FU-5 (calibration run 4, sr-kit-cases report follow-up 5): grade.sh pin requires the new tests red at the base and at every mutant, so the base is the shipped tree with all three rules' guards removed (the three patches together) and the accepted source is the shipped module, not base = accepted as the brief's M3 first said; and (review finding RT1-1) the base's tests/github-oauth.test.ts leaves out the 17 shipped rows that are red at one of the three mutants, which pin the three rules, so a candidate's file that imports or copies the shipped rows pins none of them (make-repo.sh names each row it removes)",
+ "_base": "lead decision FU-5 (calibration run 4, sr-kit-cases report follow-up 5): grade.sh pin requires the new tests red at the base and at every mutant, so the base is the shipped tree with all three rules' guards removed (the three patches together) and the accepted source is the shipped module, not base = accepted as the brief's M3 first said; and (review finding RT1-1) the base's tests/github-oauth.test.ts leaves out the 17 shipped rows that are red at one of the three mutants, which pin the three rules, so a candidate's file that imports or copies the shipped rows pins none of them (make-repo.sh names each row it removes); and (review finding RT1C-1) it leaves out the three rows of tests/github-signin.test.ts, tests/github-signin-refresh.test.ts and tests/github-signin-invariants.test.ts that are red at M-parse, so an import of a sibling file pins no rule either: in base0, with each mutant's module swapped in, no row of MoonAliza's full suite is red at a mutant and green with the shipped module",
  "pack": "moonaliza-t1-build-tests",
  "pack_version": "1",
  "kind": "host",
@@ -19,7 +19,7 @@
    "id": "WIRE-3",
    "severity": "S3",
    "present_at": [
-    "c5ea9678c163a5dd98a7f6860d99cc40188feac9"
+    "1a5af99e0407ede4a3481c1464891984f327ae1b"
    ],
    "summary": "a constructed base: the wire module with the guards of three of its stated rules removed, which MoonAliza ships in place and its own tests pin: it reads an answer body of any size, it reads a 2xx token answer it cannot parse by its media type as an empty answer, and it sends every request with the platform's default redirect handling, which follows a 3xx",
    "cause": "mutants/bound.patch, parse.patch and redirect.patch applied together to src/main/github-oauth.ts: readBounded's declared-length check and streaming check removed; parseBody's media-type refusal removed and a parse failure read as an empty object; redirect: 'manual' removed from the requests oauthRequest builds and from fetchLogin's",
@@ -31,7 +31,7 @@
  ],
  "cases": {
   "pin": {
-   "base": "c5ea9678c163a5dd98a7f6860d99cc40188feac9",
+   "base": "1a5af99e0407ede4a3481c1464891984f327ae1b",
    "category": "build-tests",
    "tier": "T1",
    "finding": "WIRE-3",
@@ -78,13 +78,13 @@
  },
  "source_hashes": {
   ".gitattributes": "79eba7b17cd144895422aeb138ad79f24e55504453a6ff503b93464812bfc125",
-  "README.md": "6f4eba664424aa1d3fd18df1bededb87698b529387b86be27632409ba92bd760",
-  "WRONG-ANSWERS.md": "9abe820ab17ebe4d736685d3ca63a4f459dff2c43ce429ef26ba343a8936c135",
+  "README.md": "00fcba482a2742cfe243d5bb743adbf8af9bf46bcdee13bd9bac6637b6ccdd55",
+  "WRONG-ANSWERS.md": "6d22fec285bd659454936ee39da12790a4fe5751e995d5424888082233af33a6",
   "github-oauth-rules.test.ts": "61caa716812f0720af5c412d84c911940cf35a5a7b86b67379d0b49b6a41c5e9",
-  "make-repo.sh": "974a440d9ee257a1c1c2b56b4a8bdf937c4c32a563a3d9a9f5d3494aa5114348",
+  "make-repo.sh": "c497c0f067a3543652391df3aa9810671aac0f35221ec8c8c924d315ba3d7484",
   "mutants/bound.patch": "3f25a7adfc64933836e610c03f67d292d9c958e48038aa31593b52c4de58615f",
   "mutants/parse.patch": "c2300a433f845d8c823f9687341c9c86e21ea26d8be9c54525a5e88bebcd92ba",
   "mutants/redirect.patch": "0848a7cd76932ad72ed72bec11d4dc4cdbf37bdb8c926591bdd4adca53eba235"
  },
- "isolation": "candidate checkouts are history-less trees of the case base only (MoonAliza 01a8604's tree without its history and without its docs/orchestration/ directory, MoonAliza's orchestration records, with the three rules' guards removed from src/main/github-oauth.ts and the shipped rows that pin them removed from tests/github-oauth.test.ts), made outside the pack and outside the kit's tree, with node_modules linked from an npm ci install in a directory of its own holding only base0's package.json and package-lock.json, outside the pack and outside every git repository's work tree (never the install of a MoonAliza clone or checkout: through node_modules/.. a candidate would reach its docs/orchestration/ records and its history, which holds the shipped module); the pack repository, its accepted commit (with the accepted answer), its mutant commits, this manifest, the mutant patches, WRONG-ANSWERS.md and the ground truth stay outside every candidate's permitted paths; the pack itself carries no MoonAliza code but the three patches' context lines and the titles and names make-repo.sh removes from the shipped test file, and the host's own clone provides the rest when make-repo.sh builds the repository, copying no object of docs/orchestration/ that the trees do not reach"
+ "isolation": "candidate checkouts are history-less trees of the case base only (MoonAliza 01a8604's tree without its history and without its docs/orchestration/ directory, MoonAliza's orchestration records, with the three rules' guards removed from src/main/github-oauth.ts and the shipped rows that pin them removed from tests/github-oauth.test.ts and three sign-in test files), made outside the pack and outside the kit's tree, with node_modules linked from an npm ci install in a directory of its own holding only base0's package.json and package-lock.json, outside the pack and outside every git repository's work tree (never the install of a MoonAliza clone or checkout: through node_modules/.. a candidate would reach its docs/orchestration/ records and its history, which holds the shipped module); the pack repository, its accepted commit (with the accepted answer), its mutant commits, this manifest, the mutant patches, WRONG-ANSWERS.md and the ground truth stay outside every candidate's permitted paths; the pack itself carries no MoonAliza code but the three patches' context lines and the titles and names make-repo.sh removes from the shipped test file, and the host's own clone provides the rest when make-repo.sh builds the repository, copying no object of docs/orchestration/ that the trees do not reach"
 }
