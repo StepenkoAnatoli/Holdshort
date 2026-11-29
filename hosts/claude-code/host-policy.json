@@ -263,9 +263,10 @@
     "wf_fe91e1d6-d78 (calibration-2): review graded in trace/calibration-2/ (results-table.md, observations.json); a review-only profile in that run (no pin or fix cell); headroom-tested is its largest completed run (229283 tokens) rounded up to the next thousand",
     "calibration-2: review PASS (n=1)",
     "wf_4e9ef48d-066 (calibration-3): review graded in trace/calibration-3/ (results-table.md, observations.json); a review-only profile in that run (no pin or fix cell)",
-    "calibration-3: review PASS (n=1)"
+    "calibration-3: review PASS (n=1)",
+    "held 2026-11-29: qualified-at set to null, so Gate 2 refuses every dispatch to this profile, deviation included, until the lead re-binds it to claude-fable-5-2 with evidence and a price row, or pins claude-fable-5-1; calibration-1..3 ran claude-fable-5-1 and the run-4 fable cells (calibration-4) claude-fable-5-2, so the fable alias now launches 5-2; qualified 2026-10-18 before the hold"
    ],
-   "qualified-at": "2026-10-18",
+   "qualified-at": null,
    "expires": "2027-01-15",
    "reviewer": "host-declared (lead) from calibration-1, calibration-2 and calibration-3 grades"
   },
@@ -300,9 +301,10 @@
     "calibration-3: review PASS (n=1)",
     "fix@T2: U5 fix rounds 3 and 4 (wf_1fcbe585-d1e, wf_7f80ebc5-5a8; src/main/github-signin.ts, its tests and fixtures: three files, cause named by the findings), would be T2 by the table; host-declared (lead), not independent; entry dropped in host-policy-6 (no outcome row to reference)",
     "review@T1: U5 review and re-review rounds (wf_1fcbe585-d1e) and accepted outcome gsi-u5-rereview4 seq 3 (one module with the shipped tests), would be T1 by the table; calibration-1..3 review PASS",
-    "outcome: gsi-u5-rereview4 review@T1 accepted 2026-10-17 (trace/outcomes/gsi-u5-rereview4-3.json); would be T1 by the table (one module with the shipped tests; the decision predates revision 5 and carries no tier)"
+    "outcome: gsi-u5-rereview4 review@T1 accepted 2026-10-17 (trace/outcomes/gsi-u5-rereview4-3.json); would be T1 by the table (one module with the shipped tests; the decision predates revision 5 and carries no tier)",
+    "held 2026-11-29: qualified-at set to null, so Gate 2 refuses every dispatch to this profile, deviation included, until the lead re-binds it to claude-fable-5-2 with evidence and a price row, or pins claude-fable-5-1; calibration-1..3 ran claude-fable-5-1 and the run-4 fable cells (calibration-4) claude-fable-5-2, so the fable alias now launches 5-2; qualified 2026-10-18 before the hold"
    ],
-   "qualified-at": "2026-10-18",
+   "qualified-at": null,
    "expires": "2027-01-15",
    "reviewer": "host-declared (lead), not independent"
   },
@@ -332,9 +334,10 @@
     "calibration-3: pin-tests FAIL (n=1)",
     "calibration-3: fix PASS (n=1)",
     "calibration-3: review PASS (n=1)",
-    "pin-tests blocked 2026-10-18: calibration-3 pin FAIL (over-specified pin, lead-notes N-1); two later passes needed"
+    "pin-tests blocked 2026-10-18: calibration-3 pin FAIL (over-specified pin, lead-notes N-1); two later passes needed",
+    "held 2026-11-29: qualified-at set to null, so Gate 2 refuses every dispatch to this profile, deviation included, until the lead re-binds it to claude-fable-5-2 with evidence and a price row, or pins claude-fable-5-1; calibration-1..3 ran claude-fable-5-1 and the run-4 fable cells (calibration-4) claude-fable-5-2, so the fable alias now launches 5-2; qualified 2026-10-18 before the hold"
    ],
-   "qualified-at": "2026-10-18",
+   "qualified-at": null,
    "expires": "2027-01-15",
    "reviewer": "host-declared (lead) from calibration-1, calibration-2 and calibration-3 grades"
   },
@@ -402,7 +405,7 @@
    "tools": true,
    "vision": true,
    "context-tested": 1000000,
-   "headroom-tested": 2651000,
+   "headroom-tested": 1492000,
    "qualified-for": [
     "build-ui@T3",
     "build-tests",
@@ -456,8 +459,7 @@
     "wf_200e8ad5-5f2 (calibration-7): research-collect graded in trace/calibration-7/ (results-table.md, observations.json); run 4 T1 host-pack gate case moonaliza-t1-research-collect, closed from the cached corpus (nothing collected)",
     "calibration-7: research-collect PASS (n=1)",
     "wf_d2f6a519-7ac (calibration-8): docs-mechanical graded in trace/calibration-8/ (results-table.md, observations.json); run 4 T1 host-pack gate case moonaliza-t1-docs-mechanical, each report read before its grade was used, as LAUNCH section 5 step 2 requires (commit 03de14e)",
-    "calibration-8: docs-mechanical PASS (n=1)",
-    "sr-pack-4a outcome accepted 2026-11-01T05:51:39Z: 2650686 tokens completed (trace/outcomes/sr-pack-4a-3.json); rate proposed headroom-tested 1492000 -> 2651000, ratified in host-policy-8 (largest completed run, rounded up, never lowered)"
+    "calibration-8: docs-mechanical PASS (n=1)"
    ],
    "qualified-at": "2026-11-29",
    "expires": "2027-01-15",

@@ -604,10 +604,12 @@ Unit sr-policy-7 applied the lead's decisions:
 
 Host-policy-8 ratifies calibration run 4 (LAUNCH.md section 5 step 8, run folder
 `docs/orchestration/2026-10-19-calibration-run-4/`, plan `briefs/run4-plan.md` R4-1..R4-9). It is revision 7 plus the
-run's grade entries, the `qualified-for` changes the qualification rules allow on them, and the `headroom-tested`
-raises the never-lowered rule asks for. Revision 7 is frozen as `trace/policies/host-policy-7.json` (sha256
-`9ed52225...`). Nothing else changes: categories, prices, economics, usage windows, harness, authorization, isolation,
-accounting and `holdshort.revision` are revision 7's (tested).
+run's grade entries, the `qualified-for` changes the qualification rules allow on them, the `headroom-tested` raises
+the never-lowered rule asks for on its cells, and a hold on three fable profiles (`qualified-at: null`, below). Revision
+7 is frozen as `trace/policies/host-policy-7.json` (sha256 `9ed52225...`). Nothing else changes: categories, prices,
+economics, usage windows, harness, authorization, isolation, accounting and `holdshort.revision` are revision 7's
+(tested). `rate`'s one open headroom proposal, for `cc-opus-high` from the sr-pack-4a outcome, is not run-4 evidence and
+stays unapplied (below).
 
 **The evidence** (`rate` on the committed trace; every cell n=1, one grade entry per cell):
 
@@ -636,9 +638,9 @@ schema check (usage state `error`) and its committed fix was graded mechanically
 
 | profile | added | rule that permits it | evidence |
 |---|---|---|---|
-| `cc-haiku-high`, `cc-sonnet-high`, `cc-opus-high` | `build-tests` | rule 1, "a calibration cell whose task matches the category"; rule 2, "Normal-risk categories need one"; E6, "Run 4 gains one T1 host-pack cell for each of `build-core`, `build-tests`, `research-collect` and `docs-mechanical`, so that a profile can be qualified for them on graded evidence (one pass for a normal-risk category, two for `build-core`, rule 2)"; R4-6, "one run qualifies the normal-risk three" | `calibration-6: build-tests PASS (n=1)` (`wf_ddeefeb5-a5c`) |
-| `cc-haiku-high`, `cc-sonnet-high`, `cc-opus-high` | `research-collect` | the same: rules 1 and 2, E6, R4-6 | `calibration-7: research-collect PASS (n=1)` (`wf_200e8ad5-5f2`) |
-| `cc-haiku-high`, `cc-sonnet-high`, `cc-opus-high` | `docs-mechanical` | the same: rules 1 and 2 (read strictly for a low-risk category, below), E6, R4-6 | `calibration-8: docs-mechanical PASS (n=1)` (`wf_d2f6a519-7ac`) |
+| `cc-haiku-high`, `cc-sonnet-high`, `cc-opus-high` | `build-tests` | rule 1, "a calibration cell whose task matches the category"; rule 2, "Normal-risk categories need one"; the 'Calibration-first evidence' section's routing consequence (host-policy-6), "Run 4 gains one T1 host-pack cell for each of `build-core`, `build-tests`, `research-collect` and `docs-mechanical`, so that a profile can be qualified for them on graded evidence (one pass for a normal-risk category, two for `build-core`, rule 2)"; R4-6, "one run qualifies the normal-risk three" | `calibration-6: build-tests PASS (n=1)` (`wf_ddeefeb5-a5c`) |
+| `cc-haiku-high`, `cc-sonnet-high`, `cc-opus-high` | `research-collect` | the same: rules 1 and 2, the Calibration-first routing consequence, R4-6 | `calibration-7: research-collect PASS (n=1)` (`wf_200e8ad5-5f2`) |
+| `cc-haiku-high`, `cc-sonnet-high`, `cc-opus-high` | `docs-mechanical` | the same: rules 1 and 2 (read strictly for a low-risk category, below), the Calibration-first routing consequence, R4-6 | `calibration-8: docs-mechanical PASS (n=1)` (`wf_d2f6a519-7ac`) |
 
 Each is held at T1 only. E2: "every `qualified-for` entry `<category>[@T<k>]` ... needs at least one supporting evidence
 entry: a grade entry with PASS for that category at tier >= k"; the cells are T1, so nothing above T1 is supported.
@@ -653,9 +655,9 @@ calibration-8 grades`; `cc-opus-high` keeps `host-declared (lead), not independe
 |---|---|---|---|
 | `cc-haiku-high`, `cc-sonnet-high`, `cc-opus-high` | `build-core` | rule 2, "High-risk categories (`build-core`, `review`, `fix`) need two independent passes (two calibration runs, or one plus an accepted production outcome)"; R4-6, "`build-core` needs two passes (rule 2): the second comes from a later run or an accepted production outcome" | one pass each (`calibration-5: build-core PASS (n=1)`); the store holds no accepted `build-core` outcome (`rate`'s outcome stats have no `build-core` stream), and `cc-opus-high`'s dropped `build-core@T3` prose supports nothing (E4) |
 | the nine profiles of calibration-4 | `fix@T3` | rule 5.3, "a high-risk category needs two independent passes **at that tier** (calibration cells of that tier, or an accepted production outcome whose request carried that tier)" | one T3 pass each; no profile has a second |
-| `cc-haiku-high` | `fix@T3` | rule 5.3, as above, read strictly | its `outcome: fix-x2-1 fix@T3 ...` reference is not the second pass: the fix-x2-1 request carried no tier (it predates revision 5, and `rate` counts the outcome at `fix@T1`), and calibration-4's subject is X2-1 itself (R4-1), so the cell and the outcome are one task, not two independent passes |
+| `cc-haiku-high` | `fix@T3` | rule 5.3, "two independent passes" | its `outcome: fix-x2-1 fix@T3 ...` reference is one pass at T3, as the lead's line says ("one pass at T3, not a qualification"), but it is not independent of the calibration-4 cell: calibration-4's subject is fix-x2-1 itself (R4-1, "An accepted production fix (fix-x2-1, cc-haiku-high, outcome seq 3 accepted 2026-10-18)"; the pack `moonaliza-x2-1`), so the cell and the outcome are two passes on one task |
 | `cc-haiku-low` | `fix` (any tier) | rule 3 and rule 5.4, "blocks them until two later passes at that tier" | demoted 2026-10-18; the calibration-4 PASS is one later pass, at T3; a prose line records it |
-| `cc-fable-medium`, `cc-fable-high`, `cc-fable-xhigh` | anything | rule 1 (evidence for a profile), and 'Qualification table': "Qualification is declared by the host, never inferred from price or label" | the run-4 fable cells ran another model (below) |
+| `cc-fable-medium`, `cc-fable-high`, `cc-fable-xhigh` | anything | rule 1 (evidence for a profile), and 'Qualification table': "Qualification is declared by the host, never inferred from price or label" | the run-4 fable cells ran another model (below); `cc-fable-max`, `cc-fable-high` and `cc-fable-medium` are also held |
 
 **The fable cells.** The protocol's `fable` alias resolved to `claude-fable-5-2` in every fable cell; the policy's
 fable profiles are `claude-fable-5-1`. `rate` matches an observation to a profile by its model and the effort its name
@@ -667,38 +669,63 @@ added "the four profiles the lead listed"), a new profile must be priced ("prese
 prices block has no `claude-fable-5-2` row, and under rule 5.3 one `fix@T3` pass would qualify it for nothing. The
 three grades stay in `trace/calibration-4/` for the lead's decision (policy finding 1 below).
 
+**The fable hold.** Calibrations 1-3 ran `claude-fable-5-1` and run 4's fable cells ran `claude-fable-5-2`, so the
+`fable` alias now launches 5-2. A dispatch to a `cc-fable-*` profile would run a model its qualifications were not
+measured on. Host-policy-8 holds the three delegate fable profiles, `cc-fable-max`, `cc-fable-high` and
+`cc-fable-medium`, with the policy's own mechanism: `qualified-at: null` ('How to add evidence' item 4: "A profile with
+`qualified-at: null` or a past `expires` fails Gate 2 until this is done"). Gate 2 then refuses each with `missing or
+stale capability fingerprint (qualified-at null)`, and `dispatch` refuses it even as a deviation (tested). Each carries a
+`held 2026-11-29: ...` line. The hold lasts until the lead re-binds the profile to `claude-fable-5-2` with evidence and a
+price row, or pins `claude-fable-5-1`. No default route reaches them (a sweep of every category, tier and size routes
+nowhere near them under revision 7 either), so the hold moves no route. The lead-direct `cc-fable-xhigh` is not held by
+the policy, because that would make `direct` unroutable. But its Brief tuple and its price name `claude-fable-5-1`, and
+the hold applies to it in words: the lead does not dispatch it as a sub-agent.
+
 **Stricter readings chosen:**
 
 - **Low risk.** `docs-mechanical` is `risk: low`; rule 2 names high and normal risk only. It is read as needing what a
-  normal-risk category needs (one pass), never fewer. E6 and R4-6 say the same.
-- **A pre-tier production outcome is not a pass at a tier.** Rule 5.3 asks for "an accepted production outcome whose
-  request carried that tier"; a "would be T<k> by the table" reference (E1) is accepted as typed evidence of the tier
-  the lead declares, but it is not counted as a pass at that tier toward the two-pass rule. Host-policy-5 read it the
-  looser way for `cc-opus-high` `fix@T2` (two pre-tier outcomes, "two passes at T2 (rule 2.3)"); that entry is not
-  revisited here (policy finding 2).
+  normal-risk category needs (one pass), never fewer. The Calibration-first routing consequence and R4-6 say the same.
+- **Two passes on one task are one.** Rule 5.3 asks for two independent passes. `cc-haiku-high`'s fix-x2-1 outcome
+  and its calibration-4 cell are both passes on fix-x2-1 (R4-1), so they count as one. The withholding rests on that,
+  not on the outcome's request carrying no tier. `cc-opus-high` `fix@T2` and its note are left as they are (policy
+  finding 2).
 - **A pass at T3 is a later pass at T3 only.** `cc-haiku-low`'s calibration-4 PASS counts toward the demotion's two
   later passes at T3, not at T1: rule 5.4 speaks of passes "at that tier".
 - **Only completed runs set headroom.** `cc-haiku-low`'s cell ended in state `error`; it is not a completed run (it is
   below 175000 either way).
 - **`expires` is not extended.**
 
-One reading is the looser one, and the lead should review it. Rule 4 says "The pin task (a bounded red-first pin, no
-source change) represents the normal-risk category `pin-tests` ..., not `build-tests`: units of that size are
-250000-token engine journeys the pin does not represent." The calibration-6 case is pin-shaped (new tests only, red at
-three single-rule mutants) and its cells used 120143-168814 tokens. It still qualifies `build-tests` here. Rule 4 names
-the pin task of runs 1-3, and E6 and R4-6, which were written for this case, say it qualifies `build-tests`. The
-qualification is `build-tests@T1` only. The 250000-token journeys rule 4 has in mind need new harnesses ("pre-adapter
-test units of U1-U5 ..., new harnesses (fakes, recorders), would be T3 by the table"), so they stay unqualified. An
-undeclared `build-tests` request reads T2 and stays blocked (below). If the lead reads rule 4 as covering every
-tests-only cell, the three `build-tests` entries are the ones to remove (policy finding 3).
+**Rule 4 and `build-tests`.** Rule 4 says "The pin task (a bounded red-first pin, no source change) represents the
+normal-risk category `pin-tests` ..., not `build-tests`: units of that size are 250000-token engine journeys the pin
+does not represent." The calibration-6 case is pin-shaped (new tests only, red at three single-rule mutants), and its
+cells used 120143-168814 tokens. It qualifies `build-tests` anyway, at T1 only, on the lead's amendment to rule 4
+(rule 4a, 'Qualification rules'): R4-4 and R4-6 designed the case for `build-tests`. The amendment does not hold back
+size. The tier does that, and only as far as the lead's declaration goes. A `build-tests` request declared `T1` now
+routes on these 120k-169k cells at any size the holders' headroom admits:
+- 15001-725999 tokens to `cc-haiku-high`, whose cell used 168814;
+- 726000-1491999 tokens to `cc-opus-high`, whose cell used 133847;
+- 1492000 or more: blocked.
+
+So a 250000-token request declared `T1` delegates (below). What keeps an engine journey off this route is the T1
+rubric: at most two files in one module, the rule named, an existing harness. A journey with new harnesses is T3 by the
+table ("pre-adapter test units of U1-U5 ..., new harnesses (fakes, recorders), would be T3 by the table"), and an
+undeclared `build-tests` request reads T2. Both stay blocked. `research-collect` and `docs-mechanical` declared `T1`
+route over the same three size ranges.
 
 **Headroom** ("`headroom-tested` is the largest completed run, rounded up to the next thousand, never lowered: a
 calibration run or an accepted production outcome"). Three calibration-4 cells exceed their profile's figure:
 `cc-haiku-medium` 186534 (183000 -> 187000), `cc-sonnet-low` 127649 (114000 -> 128000), `cc-sonnet-medium` 136786
-(128000 -> 137000), each recorded on the profile's run-id entry. `cc-opus-medium`'s 153646 rounds to its 154000. `rate`'s
-one PROPOSAL on the committed trace under revision 7, `profiles.cc-opus-high.headroom-tested: 1492000 -> 2651000
-(accepted outcome sr-pack-4a completed 2650686 tokens)`, is ratified as the sr-kit and sr-evidence raises were, its line
-closing the profile's evidence. Under host-policy-8 `rate` prints no PROPOSAL (tested).
+(128000 -> 137000), each recorded on the profile's run-id entry. `cc-opus-medium`'s 153646 rounds to its 154000.
+
+`rate` still prints one PROPOSAL on the committed trace, as it did under revision 7:
+`profiles.cc-opus-high.headroom-tested: 1492000 -> 2651000 (accepted outcome sr-pack-4a completed 2650686 tokens)`.
+It stays unapplied, for two reasons:
+- It is not run-4 evidence: sr-pack-4a is the 4a pack's build unit, accepted 2026-11-01.
+- It would widen routing. Requests of 1492000-2650999 tokens, blocked today, would go to `cc-opus-high`: `build-ui` at
+  every tier, `review@T1`, and `fix@T1` and `fix@T2`, at all-in bounds of $30.84-56.11.
+
+That widening is the owner's to approve on its own (RUN.md, open items). Under host-policy-8 `rate` prints exactly this
+one PROPOSAL (tested).
 
 **The routing consequence.** `decide` on the live policy (feature-off derivative, as the tests use; the model id
 elided). A `build-tests` request of 250000 tokens declared `T1` delegates to the cheapest holder whose headroom admits
@@ -743,10 +770,17 @@ Profile:           none — blocked
 Reservations:      unknown/blocked
 ```
 
-The headroom raises move three smaller requests and nothing at the category medians: a `review` declared `T1` of
-120000 tokens goes to `cc-sonnet-low` (was `cc-sonnet-high`, the same bound; the lower effort ranks first), and a `fix`
-or `pin-tests` declared `T1` of 185000 tokens to `cc-haiku-medium` (was `cc-haiku-high`). `fix` at T1 and T2,
-`review` at T1, `build-ui` and `pin-tests` at T1 route at their medians as under revision 7 (tested).
+The three calibration headroom raises move exactly these requests, found by a sweep of every category and tier
+across request sizes (every headroom and median breakpoint of either revision, one token either side, and a point
+between each pair, up to past the largest):
+- `review` declared `T1` of 114000-127999 tokens: to `cc-sonnet-low` (was `cc-sonnet-high`). The bound is the same and
+  the lower effort ranks first.
+- `fix` and `pin-tests` declared `T1` of 183000-186999 tokens: to `cc-haiku-medium` (was `cc-haiku-high`), at the same
+  bound.
+- `cc-sonnet-medium`'s raise moves nothing: haiku is cheaper wherever it is eligible.
+
+Apart from those ranges and the three categories newly qualified at T1 (above), every request routes as under
+revision 7, at every size and tier. That includes the fable hold, which no route of revision 7 reached (tested).
 
 ### How calibration run 4 was applied (host-policy-8)
 
@@ -757,12 +791,15 @@ or `pin-tests` declared `T1` of 185000 tokens to `cc-haiku-medium` (was `cc-haik
 - **H3.** `qualified-for`: `build-tests`, `research-collect` and `docs-mechanical` (T1) for `cc-haiku-high`,
   `cc-sonnet-high` and `cc-opus-high`, in policy category order; nothing else is added or removed. `build-core` and every
   `fix@T3` are withheld (rules 2 and 5.3, R4-6).
-- **H4.** The three fable cells are attributed to no profile, and no profile is added.
+- **H4.** The three fable cells are attributed to no profile, and no profile is added. `cc-fable-max`, `cc-fable-high`
+  and `cc-fable-medium` are held with `qualified-at: null` (the fable hold); the lead-direct `cc-fable-xhigh` is held in
+  words only.
 - **H5.** `headroom-tested` is raised for `cc-haiku-medium`, `cc-sonnet-low` and `cc-sonnet-medium` from their
-  calibration-4 cells, and for `cc-opus-high` from `rate`'s sr-pack-4a proposal.
-- **H6.** `qualified-at` 2026-11-29 on the three changed profiles; `expires` and every other field unchanged.
-- **H7.** The tests pin the diff from revision 7 field by field, every new grade entry against the trace, the table
-  below against the policy, the routing consequence above, and `rate` with no PROPOSAL on the committed trace.
+  calibration-4 cells. `rate`'s sr-pack-4a proposal for `cc-opus-high` stays unapplied (the owner's decision).
+- **H6.** `qualified-at` 2026-11-29 on the three requalified profiles; `expires` and every other field unchanged.
+- **H7.** The tests pin these: the diff from revision 7, field by field; every new grade entry, against the trace; the
+  table below, against the policy; the routing consequence above, swept across request sizes; the hold, red first;
+  and `rate`'s one PROPOSAL on the committed trace.
 
 ## Qualification table
 
@@ -790,6 +827,11 @@ or label (gates.md, 'Qualification, freshness and pre-dispatch binding').
 4. The pin task (a bounded red-first pin, no source change) represents the normal-risk category `pin-tests` (median
    120000 tokens; verification: lint, the new tests green, guard-removal proof, the lead reads the diff), not
    `build-tests`: units of that size are 250000-token engine journeys the pin does not represent.
+
+   4a. **The lead's amendment (host-policy-8; calibration run 4, R4-4 and R4-6).** A pin-shaped cell against mutants
+   (new tests only, green at head and red at each single-rule mutant), declared `build-tests` by the run plan,
+   represents `build-tests` at T1. Rule 4 still governs the pin task of runs 1-3, which represents `pin-tests`. Nothing
+   in this amendment admits a `build-tests` entry above T1.
 5. **Per (category, tier)** (host-policy-5; Holdshort `docs/proposals/difficulty-tiers.md` Item 2 rules 3-5,
    quoted). Rules 1-4 apply at each tier, and a bare entry reads `@T1`:
    > 3. The two-pass rule applies per (category, tier): a high-risk category needs two independent passes **at that
@@ -1092,27 +1134,31 @@ each profile are those of the host-policy-6 table below, unchanged. A `-` is a c
 
 | Profile | Effort | Qualified for | Headroom tested | calibration-4 fix@T3 | calibration-5 / -6 / -7 / -8 build-core / build-tests / research-collect / docs-mechanical | Basis (host-policy-8) |
 |---|---|---|---|---|---|---|
-| `cc-fable-xhigh` | xhigh, **direct only** (the lead), up to 15k tokens | build-core@T3, build-ui@T3, build-tests@T3, review@T3, fix@T3, docs-mechanical@T3, research-collect@T3, pin-tests@T3 | 460k | - | - / - / - / - | lead-direct, exempt from the typed-evidence rule (E3); unchanged: the run-4 `fable-xhigh` cell ran claude-fable-5-2, not this profile's model |
-| `cc-fable-max` | max | review | 230k | - | - / - / - / - | unchanged |
-| `cc-fable-high` | high | review@T1, fix, pin-tests | 352k | - | - / - / - / - | unchanged: the run-4 `fable-high` cell ran claude-fable-5-2, not this profile's model |
-| `cc-fable-medium` | medium | review, fix | 172k | - | - / - / - / - | unchanged: the run-4 `fable-medium` cell ran claude-fable-5-2, not this profile's model |
+| `cc-fable-xhigh` | xhigh, **direct only** (the lead), up to 15k tokens | build-core@T3, build-ui@T3, build-tests@T3, review@T3, fix@T3, docs-mechanical@T3, research-collect@T3, pin-tests@T3 | 460k | - | - / - / - / - | lead-direct, exempt from the typed-evidence rule (E3); unchanged, held in words only (its tuple and price name claude-fable-5-1); the run-4 `fable-xhigh` cell ran claude-fable-5-2 |
+| `cc-fable-max` | max | review | 230k | - | - / - / - / - | **held** 2026-11-29 (`qualified-at: null`, the fable hold): the alias now launches claude-fable-5-2 |
+| `cc-fable-high` | high | review@T1, fix, pin-tests | 352k | - | - / - / - / - | **held** 2026-11-29 (`qualified-at: null`, the fable hold); the run-4 `fable-high` cell ran claude-fable-5-2, not this profile's model |
+| `cc-fable-medium` | medium | review, fix | 172k | - | - / - / - / - | **held** 2026-11-29 (`qualified-at: null`, the fable hold); the run-4 `fable-medium` cell ran claude-fable-5-2, not this profile's model |
 | `cc-opus-max` | max | review | 307k | - | - / - / - / - | unchanged |
 | `cc-opus-xhigh` | xhigh | review, fix, pin-tests | 246k | PASS | - / - / - / - | fix@T3: one pass at T3, not a qualification (rule 5.3) |
-| `cc-opus-high` | high | build-ui@T3, build-tests, review@T1, fix@T2, research-collect, docs-mechanical, pin-tests | 2651k | PASS | PASS / PASS / PASS / PASS | host-policy-8: `build-tests`, `research-collect`, `docs-mechanical` added (one T1 pass each, normal and low risk); `build-core` withheld (one pass, rule 2, R4-6); fix@T3 one pass; headroom from the accepted sr-pack-4a outcome (2650686 tokens) |
+| `cc-opus-high` | high | build-ui@T3, build-tests, review@T1, fix@T2, research-collect, docs-mechanical, pin-tests | 1492k | PASS | PASS / PASS / PASS / PASS | host-policy-8: `build-tests`, `research-collect`, `docs-mechanical` added (one T1 pass each, normal and low risk); `build-core` withheld (one pass, rule 2, R4-6); fix@T3 one pass; headroom unchanged: the sr-pack-4a proposal (2650686 tokens) stays unapplied, the owner's decision |
 | `cc-opus-medium` | medium | fix, pin-tests | 154k | PASS | - / - / - / - | fix@T3: one pass at T3, not a qualification |
 | `cc-sonnet-xhigh` | xhigh | review | 328k | - | - / - / - / - | unchanged |
 | `cc-sonnet-high` | high | build-tests, review, fix, research-collect, docs-mechanical, pin-tests | 183k | PASS | PASS / PASS / PASS / PASS | host-policy-8: `build-tests`, `research-collect`, `docs-mechanical` added; `build-core` withheld (one pass, rule 2, R4-6); fix@T3 one pass |
 | `cc-sonnet-medium` | medium | fix, pin-tests | 137k | PASS | - / - / - / - | fix@T3: one pass; headroom from its calibration-4 cell (136786 tokens) |
 | `cc-sonnet-low` | low | review, fix, pin-tests | 128k | PASS | - / - / - / - | fix@T3: one pass; headroom from its calibration-4 cell (127649 tokens) |
-| `cc-haiku-high` | high, no vision | build-tests, fix, research-collect, docs-mechanical, pin-tests | 726k | PASS | PASS / PASS / PASS / PASS | host-policy-8: `build-tests`, `research-collect`, `docs-mechanical` added; `build-core` withheld (one pass, rule 2, R4-6); fix@T3 one pass, and the fix-x2-1 reference is not a second (rule 5.3: its request carried no tier) |
+| `cc-haiku-high` | high, no vision | build-tests, fix, research-collect, docs-mechanical, pin-tests | 726k | PASS | PASS / PASS / PASS / PASS | host-policy-8: `build-tests`, `research-collect`, `docs-mechanical` added; `build-core` withheld (one pass, rule 2, R4-6); fix@T3 one pass, and the fix-x2-1 reference is not an independent second (R4-1: the same task) |
 | `cc-haiku-medium` | medium, no vision | fix, pin-tests | 187k | PASS | - / - / - / - | fix@T3: one pass; headroom from its calibration-4 cell (186534 tokens) |
 | `cc-haiku-low` | low, no vision | pin-tests | 175k | PASS | - / - / - / - | fix@T3: one of the two later passes the 2026-10-18 demotion needs, not a re-qualification (rule 5.4) |
 
 With the current prices and host-policy-8 the adapter routes, at the request's declared tier, `build-tests`,
-`research-collect` and `docs-mechanical` at T1 to `cc-haiku-high`, and every other category as revision 7 did:
-`build-ui` (any tier) to `cc-opus-high`, `review` at T1 to `cc-sonnet-xhigh`, `fix` at T1 to `cc-haiku-high` and at T2
-to `cc-opus-high`, `pin-tests` at T1 to `cc-haiku-low`. `build-core` above 15k tokens is blocked at every tier, and so
-is every T2 or T3 request revision 7 blocked. Work of at most 15k tokens goes direct to the lead.
+`research-collect` and `docs-mechanical` declared T1 to `cc-haiku-high` up to 725999 tokens and to `cc-opus-high` from
+726000 to 1491999 (blocked from 1492000). The headroom raises send a `review` declared T1 of 114000-127999 tokens to
+`cc-sonnet-low`, and a `fix` or `pin-tests` declared T1 of 183000-186999 tokens to `cc-haiku-medium`, at the bounds
+revision 7 gave them. Every other request, at every size and tier, routes as revision 7 did (swept in the tests):
+`build-ui` (any tier) to `cc-opus-high`, `review` at T1 to `cc-sonnet-xhigh` at its median, `fix` at T1 to
+`cc-haiku-high` and at T2 to `cc-opus-high`, `pin-tests` at T1 to `cc-haiku-low`. `build-core` above 15k tokens is
+blocked at every tier, and so is every T2 or T3 request revision 7 blocked. The held fable profiles were on no route.
+Work of at most 15k tokens goes direct to the lead.
 
 ### The table (host-policy-6, the `trace/policies/host-policy-6.json` fixture; host-policy-7 holds the same profiles)
 
@@ -1488,19 +1534,24 @@ recorded whole at its outcome, so such a pair cannot say what they cost.
 
 Found while ratifying calibration run 4. The lead decides.
 
-1. **The `fable` alias now runs another model.** Every run-4 fable cell ran `claude-fable-5-2`; the policy's four fable
-   profiles, the lead-direct `cc-fable-xhigh` among them, name `claude-fable-5-1`, and the prices block prices only
-   that. If the harness's `fable` now always resolves to `claude-fable-5-2`, a dispatch to a `cc-fable-*` profile runs
-   a model its qualifications were not measured on, and the Brief's identity tuple names the wrong one. Host-policy-8
-   changes neither: re-pointing a profile at a new model is a new profile, and a new profile needs the lead's listing
-   and a price.
+1. **The `fable` alias now launches another model: a hold.** Calibrations 1-3 ran `claude-fable-5-1` and every run-4
+   fable cell ran `claude-fable-5-2`. The policy's four fable profiles name `claude-fable-5-1`, and the prices block
+   prices only that. A dispatch to a `cc-fable-*` profile would run a model its qualifications were not measured on,
+   under a Brief whose identity tuple names the wrong one. **Do not dispatch `cc-fable-max`, `cc-fable-high` or
+   `cc-fable-medium`** until the lead re-binds them to `claude-fable-5-2` with evidence and a price row, or pins
+   `claude-fable-5-1`. Host-policy-8 enforces this with `qualified-at: null`: Gate 2 refuses them, and `dispatch`
+   refuses them even as a deviation. No default route reached them, so no route moves. The lead-direct `cc-fable-xhigh`
+   is not held by the policy, because that would make `direct` unroutable. But its Brief tuple and price name
+   `claude-fable-5-1`, and the lead does not dispatch it as a sub-agent while the hold stands (RUN.md, open items).
 2. **Two readings of a pre-tier outcome.** Host-policy-5 and -6 count two "would be T2 by the table" outcomes as "two
    passes at T2 (rule 2.3)" for `cc-opus-high` `fix@T2`. Rule 5.3 asks for an outcome "whose request carried that tier",
-   and `rate` counts a pre-tier outcome at T1. Host-policy-8 uses the stricter reading for new entries (`cc-haiku-high`
-   `fix@T3`) and leaves `fix@T2` as it is. Under the stricter reading `fix@T2` would rest on no pass at T2.
+   and `rate` counts a pre-tier outcome at T1. Host-policy-8 does not rely on either reading: it withholds
+   `cc-haiku-high` `fix@T3` on independence (R4-1), and it leaves `cc-opus-high` `fix@T2` and its note as they are (the
+   lead's decision). Under the stricter reading, `fix@T2` would rest on no pass at T2.
 3. **Rule 4 and the `build-tests` case.** The calibration-6 case is pin-shaped. Rule 4 says the pin task does not
-   represent `build-tests`. Host-policy-8 follows E6 and R4-6 and qualifies `build-tests` at T1 only (section
-   'Calibration run 4'). Rule 4 could say whether it covers every tests-only cell or only the runs 1-3 pin.
+   represent `build-tests`. The lead's amendment (rule 4a) resolves the conflict with R4-4 and R4-6: a pin-shaped cell
+   against mutants, declared by the run plan, represents `build-tests` at T1. Size is not held back. A T1-declared
+   request routes on the 120k-169k cells up to `cc-opus-high`'s 1491999 tokens, so the T1 rubric is the only guard.
 4. **The docs-mechanical grade needs a human read.** LAUNCH section 5 step 2 says the checker passes a report that
    gives the counts to the wrong run or hides the whole report in an HTML comment. The results commit (`03de14e`)
    records that each report was read. That is not in RUN.md or the evidence folder. The calibration-8 entries rely on
