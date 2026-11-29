@@ -147,6 +147,12 @@ for tag in cal5 cal6; do for k in haiku-high sonnet-high opus-high; do
 done; done   # then link node_modules="$W/installs-t1/<tag>-<k>/node_modules" in that cell's checkout
 ```
 
+**4a re-run (D-1), prepared 2026-11-29.** Run tag `cal4a2`, checkout root `$W/co-4a2`. Each of the 12 cells links its
+own copy of the reference install (`$W/installs-4a2/<k>/node_modules`: `npm ci` plus Electron's installer, the tree of
+`seal-reference-electron.json`), and every copy seals equal to that reference (`seal-4a2.json`, node_modules `42f933d4…`).
+The protocol is `launch/protocol-4a.json`, unchanged. It is frozen to `freeze/4a2/` from the owner's reading and launched
+alone (R4-2); its results become `claude-code-calibration-4`.
+
 **Checkouts.** Make one per cell at `<checkout_root>/<run_tag>-<case>-<profile>`, on branch `<run_tag>/<case>-<profile>`.
 Each checkout root is outside every repository.
 

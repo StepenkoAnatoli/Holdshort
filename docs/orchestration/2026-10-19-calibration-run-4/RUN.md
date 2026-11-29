@@ -1421,3 +1421,15 @@ read only, for the subject trees the packs export.
   launched in sequence.
 - Isolation: calibration-5 and calibration-6 link one install copy per cell (F20); calibration-7 and calibration-8
   link none.
+
+## Open items (kept current; the lead closes each when free)
+
+- [ ] **4a re-run.** All 12 `fix@T3` cells as frozen in `launch/protocol-4a.json`, with one sealed install per cell and
+  Electron's installer run before sealing. It gets a new freeze folder and run id; 4a's first run stays as
+  `freeze/4a/` (D-1). The owner approved it on 2026-11-29 ("take care of it"). It needs a fresh usage reading at launch.
+- [ ] **host-policy-8 ratification** (LAUNCH section 5, step 8), after the valid 4a re-run. build-core needs a second
+  pass (R4-6).
+- [ ] Not run-4 items, tracked in the model-comparison reports:
+  - the router drift rerun (mid-December 2026);
+  - the GPT run on manifest-v3 and the held-out run, when Arena direct-model credit or an OpenAI key arrives;
+  - Gemini 4, when Google billing is enabled.
