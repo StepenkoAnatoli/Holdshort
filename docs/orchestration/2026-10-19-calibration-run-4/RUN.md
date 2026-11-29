@@ -1340,14 +1340,18 @@ read only, for the subject trees the packs export.
   - Targeted fix-check: RT1-2, RT1-3, RT1-5 closed; RT1C-1 (S2) sibling shipped files still pinned rule 2, RT1C-2 (S2)
     count phrasings, RT1C-3 (S3) a scripted no-review answer passed. All fixed in ed3571c (build-tests base0 1a5af99e).
   - With the clone and a Research-Kit clone at fcde0e6: the four pack classes 47 tests OK (2 skipped) in 1,074 s; the
-    lead re-ran the RT1C-1 wrong-answer test (OK, 287 s) and the RT1C-2 phrasing test (OK). Branch head now f7c5332 (a
-    test compiles on Python 3.10).
+    lead re-ran the RT1C-1 wrong-answer test (OK, 287 s) and the RT1C-2 phrasing test (OK). f7c5332: a test compiles on Python
+    3.10. 7d7f118 merged main 6d04b8f (244 OK, 42 skipped without the clone; the four T1 classes OK and HostPackX21
+    17 of 18 tests OK with it).
+  - Codex review on 49363e8, two P2: check-report.py ignored the total in "2 failed of 999"; check-closure.mjs passed a
+    prompted section with no answer words. Both fixed in 7981b94 with new rows W-16 and W-27, red first, the two
+    manifests rebuilt. CI green on 7981b94, all six jobs.
 - Model-comparison harness (#129) for issues #57-#61: offline only. 19 unseen cases, a frozen manifest (80 cells), separate
   scoring dimensions, per-call attribution, per-authorization spend ledgers, the Anthropic transport through
   `dispatch_adapter` with no caching. Every authorization record ships unqualified, so no live call can run. No provider
   was contacted.
 - Merges: #120 7a25446, #129 9214b3b, #130 a7d22b4, #122 6d04b8f (merged while this entry was written; observed at the
-  fetch). #131 pending (the lead adds its merge commit). This branch merged main 6d04b8f.
+  fetch). #131 4c6c130. This branch merged main 6d04b8f, then 4c6c130.
 - Launch packet: `LAUNCH.md` and `launch/protocol-*.json` (stage 4a and calibration-5..8), each checked against the
   kit's template and run through `run.template.js`'s launch step under the kit test's stub harness: refused as written,
   one cell per profile with its model and effort once the blanks hold test values.
