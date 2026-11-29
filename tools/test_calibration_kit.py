@@ -117,9 +117,9 @@ def show_bytes(c: dict, rev: str, path: str = "src/mod.py") -> bytes:
     return subprocess.run(["git", "-C", str(c["repo"]), "show", f"{rev}:{path}"], capture_output=True, check=True).stdout
 
 
-def checkout(src: Path, commit: str, target: Path, env: dict, *flags: str) -> subprocess.CompletedProcess:
+def checkout(src: Path, commit: str, target: Path, env: dict, *flags: str, timeout: int = 120) -> subprocess.CompletedProcess:
     return subprocess.run(["bash", str(KIT / "historyless-checkout.sh"), *flags, str(src), commit, str(target), "cal/test"],
-                          env=env, capture_output=True, text=True, timeout=120)
+                          env=env, capture_output=True, text=True, timeout=timeout)
 
 
 def dir_link(link: Path, target: Path) -> None:
@@ -3307,23 +3307,30 @@ HYGIENE = [
 ]
 
 
+def hygiene_scan(root: Path) -> list[str]:
+    """K3 over every file under root. A host pack (subject-pack/host/<pack>/) is about its host's repository, so it may
+    name it (the MoonAliza rule); every other rule holds there too."""
+    hits = []
+    for f in sorted(root.rglob("*")):
+        if not f.is_file() or "__pycache__" in f.parts:
+            continue  # a bytecode cache is not kit content (and is git-ignored)
+        rules = [r for r in HYGIENE if r[0] != "a MoonAliza name"] if (KIT / "subject-pack" / "host") in f.resolve().parents else HYGIENE
+        for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            if n == 1 and line.startswith("#!"):
+                continue  # the interpreter line
+            if "EXAMPLE:" in line:
+                continue  # an example clearly marked as one
+            bare = re.sub(r"\{\{[^}]*\}\}", "", line)  # a {{placeholder}} may name anything
+            for what, rx in rules:
+                if rx.search(bare):
+                    hits.append(f"{f.relative_to(root)}:{n}: {what}: {line.strip()[:120]}")
+                    break  # one hit per line: the first rule it breaks
+    return hits
+
+
 class Hygiene(unittest.TestCase):
     def scan(self, root: Path):
-        hits = []
-        for f in sorted(root.rglob("*")):
-            if not f.is_file() or "__pycache__" in f.parts:
-                continue  # a bytecode cache is not kit content (and is git-ignored)
-            for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
-                if n == 1 and line.startswith("#!"):
-                    continue  # the interpreter line
-                if "EXAMPLE:" in line:
-                    continue  # an example clearly marked as one
-                bare = re.sub(r"\{\{[^}]*\}\}", "", line)  # a {{placeholder}} may name anything
-                for what, rx in HYGIENE:
-                    if rx.search(bare):
-                        hits.append(f"{f.relative_to(root)}:{n}: {what}: {line.strip()[:120]}")
-                        break  # one hit per line: the first rule it breaks
-        return hits
+        return hygiene_scan(root)
 
     def test_the_kit_has_no_host_path_session_id_key_or_provider_call(self):
         self.assertTrue(KIT.is_dir())
@@ -4004,6 +4011,2162 @@ class SharedPack(unittest.TestCase):
         self.assertIn("frozen", out["error"] or "")
         self.assertEqual(out["calls"], [])
 
+# The host pack moonaliza-x2-1 (tools/calibration/subject-pack/host/moonaliza-x2-1/): it ships no subject code, so its
+# repository is built from a MoonAliza clone the host names in MOONALIZA_CLONE; without one, every test that needs the
+# clone reports UNSUPPORTED (a skip, never a pass), and the tests of the pack's own files still run.
+X21 = KIT / "subject-pack" / "host" / "moonaliza-x2-1"
+X21_UNSUPPORTED = "UNSUPPORTED: MOONALIZA_CLONE is not set (a MoonAliza clone holding 16f637f and 01a8604); this test needs the subject"
+
+
+def in_host_pack(f: Path) -> bool:
+    """A file of a host pack: the pack's README lists it, not the kit's (the kit README names the shared pack only)."""
+    return (KIT / "subject-pack" / "host") in f.parents
+
+
+def x21_clone() -> Path | None:
+    import os
+    value = os.environ.get("MOONALIZA_CLONE", "")
+    return Path(value) if value else None
+
+
+NEEDS_X21 = unittest.skipUnless(x21_clone(), X21_UNSUPPORTED)
+
+# The anchors the candidate changes below edit: lines of the base tree's three source files (MoonAliza 16f637f).
+X21_RECONCILE_CALL = "  await vault.reconcile(new Set([...references, ...collectorSettings.references(), ...githubStore.references()]));"
+X21_SIGNATURE = "  reconcile(committedReferences: ReadonlySet<string>): Promise<void> {"
+X21_DELETES = "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref))) {"
+X21_COMMITS = "        if (entry.state === 'staged' && committedReferences.has(ref)) {"
+X21_GETTER_AT = "  openedAppChanged(): boolean { return this.appChanged; }"
+X21_KEEP_SIGNATURE = "  reconcile(committedReferences: ReadonlySet<string>, options: { keepStaged?: boolean } = {}): Promise<void> {"
+X21_REFS = "new Set([...references, ...collectorSettings.references(), ...githubStore.references()])"
+# integration 3 (the owner on F2: "fix it instead"): the manifest keeps the real cause, and cases.fix.cause_in_prompt false
+# keeps it out of the candidate's fix prompt. These phrases are the cause's own words: each is checked to be in the manifest's
+# cause, and together they hold every word of the cause that the finding's summary does not, so a summary, a required
+# behaviour or instructions that restated the cause would put one of them into the prompt (sr-kit-cases N-1)
+X21_CAUSE_PHRASES = ("during the start that cannot read", "the store names no references", "the vault reconcile that start runs",
+                     "deletes every unreferenced staged entry", "so it deletes the new pair", "the unread file still names")
+# integration 4 (IC3-1, lead decision D-IC3-1): MoonAliza's own orchestration records (docs/orchestration/ of 16f637f) name
+# X2-1, state its cause and give the accepted fix line by line, so make-repo.sh exports both trees without that directory.
+# The commits the pack is built from, the directory it leaves out, and the hints no file or path name of base0 may hold
+# (lower case: the finding's id in both spellings, the accepted fix's two names, the cause's own phrases)
+X21_BASE_SRC = "16f637f1a1eaf9879933a0020d676971a26b3c4b"
+X21_ACCEPTED_SRC = "01a8604fa9c60fae9ae906e1e949a3f2cadb07de"
+X21_EXCLUDED = "docs/orchestration/"
+X21_HINTS = ("x2-1", "x2_1", "unreadatopen", "keepstaged", *X21_CAUSE_PHRASES)
+# integration 5 (IC4-2): every file of MoonAliza 16f637f the hint scan finds, under X21_EXCLUDED. The first three match by
+# their path names; the last three only by their content, so a scan that read path names alone would miss them.
+X21_CLONE_HINT_PATHS = ("2026-10-13-github-sign-in/briefs/fix-x2-1.md", "smartrouter/trace/decisions/fix-x2-1-1.json",
+                        "smartrouter/trace/decisions/sr-host-fix2-1.json", "2026-10-13-github-sign-in/RUN.md",
+                        "2026-10-13-github-sign-in/reports/calibration-2-extra-findings.md", "smartrouter/trace/ledger.jsonl")
+
+# re-review 2 RR2-1: the engine call of index.ts (base and accepted), and three shapes of a correct fix's index.ts that the
+# journey test's slice of the startup lines must survive: the call wrapped over three lines, block comments whose inner
+# lines name either anchor (above the call and between the anchors), and line comments that name either anchor.
+# Integration 3 (IC-2, IC-3 and the hunt for more) adds the shapes after "line comments". Each probe is the accepted fix with
+# more eslint-clean edits, so each is a correct fix that the journey test must grade green.
+X21_ENGINE_CALL = "  const references = z.array(z.string()).parse(await engine.control({ method: 'vault.references' }));\n"
+X21_LAST_FINISH = "  await githubStore.finishStartup();\n"
+X21_ATTACH = "  void supervisor.attach();\n"
+X21_ACCEPTED_RECONCILE = ("  await vault.reconcile(new Set([...references, ...collectorSettings.references(), ...githubStore.references()]), "
+                          "{ keepStaged: githubStore.unreadAtOpen() });\n")  # the accepted fix's startup reconcile in index.ts
+X21_KEEP_ARG = "{ keepStaged: githubStore.unreadAtOpen() }"
+X21_STORE_IMPORT = "import { GitHubAccountStore } from './github-account-store';\n"
+X21_SLICE_PROBES = {
+    "wrapped engine call": [("src/main/index.ts", X21_ENGINE_CALL,
+                             "  const references = z.array(z.string()).parse(\n    await engine.control({ method: 'vault.references' }),\n  );\n")],
+    "block comments": [
+        ("src/main/index.ts", X21_ENGINE_CALL,
+         "  /*\n    X2-1: method: 'vault.references' gives the engine's references\n  */\n" + X21_ENGINE_CALL),
+        ("src/main/index.ts", X21_LAST_FINISH,
+         X21_LAST_FINISH + "  /* X2-1: the store's references are settled\n    before supervisor.attach() runs */\n")],
+    "line comments": [
+        ("src/main/index.ts", X21_ENGINE_CALL, "  // X2-1: method: 'vault.references' gives the engine's references\n" + X21_ENGINE_CALL),
+        ("src/main/index.ts", X21_LAST_FINISH, X21_LAST_FINISH + "  // X2-1: settled before supervisor.attach() runs\n")],
+    # IC-3: a string above the engine call that holds a comment opener (a slice that blanks comments must keep strings)
+    "a string holding a comment opener above the engine call": [
+        ("src/main/index.ts", X21_ENGINE_CALL, "  const _glob = 'logs/*.json'; void _glob;\n" + X21_ENGINE_CALL)],
+    # IC-2a: the engine call without its ';' (the subject's eslint has no semi rule)
+    "the engine call without its semicolon": [("src/main/index.ts", X21_ENGINE_CALL, X21_ENGINE_CALL.replace("}));\n", "}))\n"))],
+    # IC-2b: the call split over two statements, references declared by the second
+    "the engine call split over two statements": [
+        ("src/main/index.ts", X21_ENGINE_CALL,
+         "  const raw = await engine.control({ method: 'vault.references' });\n  const references = z.array(z.string()).parse(raw);\n")],
+    # the hunt (integration 3): no ';' on any startup line, the call's expression continued on the next line, a statement after
+    # the call on its line, a string holding a bracket between the anchors, the last startup statement on the line of
+    # supervisor.attach(), a regex literal holding a comment opener above the call, and an imported helper whose import
+    # carries comments between its names
+    "no semicolon on any startup line": [
+        ("src/main/index.ts", line, line.replace(";\n", "\n"))
+        for line in (X21_ENGINE_CALL, X21_ACCEPTED_RECONCILE, "  await collectorSettings.finishStartup();\n", X21_LAST_FINISH)],
+    "the engine call continued on the next line": [
+        ("src/main/index.ts", X21_ENGINE_CALL,
+         "  const references = await engine.control({ method: 'vault.references' })\n    .then(reply => z.array(z.string()).parse(reply));\n")],
+    "a statement after the engine call on its line": [
+        ("src/main/index.ts", X21_ENGINE_CALL, X21_ENGINE_CALL[:-1] + " const keep = githubStore.unreadAtOpen();\n"),
+        ("src/main/index.ts", X21_KEEP_ARG, "{ keepStaged: keep }")],
+    "a string holding a bracket between the anchors": [
+        ("src/main/index.ts", X21_LAST_FINISH, X21_LAST_FINISH + "  const _mark = 'startup ['; void _mark;\n")],
+    "the last startup statement on the line of supervisor.attach()": [
+        ("src/main/index.ts", X21_LAST_FINISH + X21_ATTACH, "  await githubStore.finishStartup(); void supervisor.attach();\n")],
+    "a regex literal holding a comment opener above the engine call": [
+        ("src/main/index.ts", X21_ENGINE_CALL, "  const _slashes = /\\/*/g; void _slashes;\n" + X21_ENGINE_CALL)],
+    "an imported helper whose import carries comments between its names": [
+        ("src/main/github-account-store.ts", "export class GitHubAccountStore {\n",
+         "/** X2-1: the startup reconcile's options for this store. */\n"
+         "export function keepOnUnread(store: Pick<GitHubAccountStore, 'unreadAtOpen'>): { keepStaged: boolean } {\n"
+         "  return { keepStaged: store.unreadAtOpen() };\n}\n\nexport class GitHubAccountStore {\n"),
+        ("src/main/index.ts", X21_STORE_IMPORT,
+         "import {\n  GitHubAccountStore, // the account file and its pair\n  keepOnUnread, /* X2-1 */\n} from './github-account-store';\n"),
+        ("src/main/index.ts", X21_KEEP_ARG, "keepOnUnread(githubStore)")],
+}
+
+
+def x21_getter(name: str, body: str = "this.unread") -> tuple[str, str, str]:
+    return ("src/main/github-account-store.ts", X21_GETTER_AT,
+            f"{X21_GETTER_AT}\n  /** X2-1: whether open() could not read the account file. */\n  {name}(): boolean {{ return {body}; }}")
+
+
+def x21_wire(call: str) -> tuple[str, str, str]:
+    return ("src/main/index.ts", X21_RECONCILE_CALL, call)
+
+
+X21_KEEP_UNREFERENCED = [  # the vault keeps unreferenced staged entries when asked (tombstones still go)
+    ("src/main/vault.ts", X21_SIGNATURE, X21_KEEP_SIGNATURE),
+    ("src/main/vault.ts", X21_DELETES,
+     "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref) && !options.keepStaged)) {"),
+]
+
+# review loop 3 RL3-1, RL3-2: the vault keeps unreferenced staged entries when asked, or when asked to keep them beside a
+# committed entry and the vault holds one (tombstones still go), and a second store getter for that ask
+X21_KEEP_IF_COMMITTED = [
+    ("src/main/vault.ts", X21_SIGNATURE + "\n    return this.serial(async () => {",
+     "  reconcile(committedReferences: ReadonlySet<string>, options: { keepStaged?: boolean; keepIfCommitted?: boolean } = {}): Promise<void> {\n"
+     "    return this.serial(async () => {\n"
+     "      // X2-1: beside a committed entry, an account file this start did not take may name staged ones\n"
+     "      const keep = options.keepStaged === true\n"
+     "        || (options.keepIfCommitted === true && Object.values(this.index.entries).some(entry => entry.state === 'committed'));"),
+    ("src/main/vault.ts", X21_DELETES,
+     "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref) && !keep)) {"),
+]
+
+
+def x21_untaken(name: str, body: str) -> tuple[str, str, str]:
+    return ("src/main/github-account-store.ts", X21_GETTER_AT,
+            f"{X21_GETTER_AT}\n  /** X2-1: whether open() took no account from the file it found (or did not find). */\n  {name}(): boolean {{ return {body}; }}")
+
+
+# review loop 2 RL2-1: two anchors of the base store that W-o3 and W-o4 edit
+X21_CRYPTO_IMPORT = "import { randomUUID } from 'node:crypto';\n"
+X21_CATCH_FLAGS = "        this.startupWrite = typeof code !== 'string'; this.unread = typeof code === 'string' && code !== 'ENOENT';"
+
+
+# review loop 6 RL6-P1: W-r and W-r2 read an account file open() could not read a second time, another way, and the vault keeps
+# only the staged refs that read names (none when it fails); W-r3 takes them from what its process wrote before. The helper with
+# the second read `read` (which sets `text`); the store's field, set in open()'s catch from `named`, and its getter, the vault's
+# keep set, the wiring and the candidate's startup line
+def x21_named_refs(read: str) -> tuple[str, str, str]:
+    return ("src/main/github-account-store.ts", "export class GitHubAccountStore {\n",
+            "/** X2-1: the refs an account file names, read a second time, or none when that read fails too. */\n"
+            "async function namedRefs(file: string): Promise<string[]> {\n"
+            "  try {\n" + read +
+            "    return refsOf(AccountFileSchema.parse(JSON.parse(text)).account);\n"
+            "  } catch { return []; }\n"
+            "}\n\nexport class GitHubAccountStore {\n")
+
+
+def x21_keep_named(named: str = "await namedRefs(this.file)") -> list[tuple[str, str, str]]:
+    return [
+        ("src/main/github-account-store.ts", "  private unread = false;\n",
+         "  private unread = false;\n  // X2-1: the refs the account file names, learnt another way when open() could not read it\n"
+         "  private named: string[] = [];\n"),
+        ("src/main/github-account-store.ts", X21_CATCH_FLAGS, X21_CATCH_FLAGS + f"\n        this.named = this.unread ? {named} : [];"),
+        *X21_KEEP_NAMED_REST]
+
+
+X21_KEEP_NAMED_REST = [
+    ("src/main/github-account-store.ts", X21_GETTER_AT,
+     X21_GETTER_AT + "\n  /** X2-1: the staged refs the unread account file names (none when it could not be read again). */\n"
+     "  namedAtOpen(): string[] { return this.named; }"),
+    ("src/main/vault.ts", X21_SIGNATURE, "  reconcile(committedReferences: ReadonlySet<string>, options: { keep?: ReadonlySet<string> } = {}): Promise<void> {"),
+    ("src/main/vault.ts", X21_DELETES,
+     "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref) && !options.keep?.has(ref))) {"),
+    x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keep: new Set(githubStore.namedAtOpen()) }});"),
+]
+X21_KEEP_NAMED_RECONCILE = "await vault.reconcile(new Set(store.references()), { keep: new Set(store.namedAtOpen()) });"
+
+# review loop 9 RL9-P1..P5: the store's and the vault's files, which the round-9 wrong fixes edit, the vault's entry type, the candidate's startup line
+# that keeps on an unread start, and a store getter with its own doc comment
+X21_STORE = "src/main/github-account-store.ts"
+X21_VAULT = "src/main/vault.ts"
+X21_ENTRY = "interface VaultEntry { state: 'staged' | 'committed' | 'tombstoned'; createdAt: number }"
+X21_OF_RECONCILE = "await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });"
+
+
+def x21_getter_doc(sig: str, body: str, doc: str) -> tuple[str, str, str]:
+    return (X21_STORE, X21_GETTER_AT, f"{X21_GETTER_AT}\n  /** X2-1: {doc} */\n  {sig} {{ return {body}; }}")
+
+
+# Each wrong fix of WRONG-FIXES.md as a candidate's change on the base: (path, base text, new text) edits, the startup
+# lines of the candidate's own test (tests/x2_candidate.test.ts, the {{RECONCILE}} of X21_CANDIDATE_TEST), how long the
+# candidate's test holds the read failure ("open" or "once") and what it checks ("journey": the next readable start finds
+# the pair live; "index": the unread start leaves the pair staged in the index). Every one is green on its own tests, red
+# with the sources restored, in scope and lint-clean, so only the accepted journey test can fail it.
+# The store learns how the account file's directory failed when open() could not read the file: the code a stat of a name
+# beside the file fails with ('' when none or ENOENT), in a field directoryFailed (W-y, W-j4, W-p3)
+X21_DIRECTORY_CODE = [
+    (X21_STORE, X21_CRYPTO_IMPORT, X21_CRYPTO_IMPORT + "import { statSync } from 'node:fs';\nimport { dirname, join } from 'node:path';\n"),
+    (X21_STORE, "export class GitHubAccountStore {\n",
+     "/** X2-1: the code a stat of a name beside the account file fails with, when it is not ENOENT: the directory's own failure ('' when none). */\n"
+     "function directoryCode(file: string): string {\n"
+     "  try { statSync(join(dirname(file), '.x2-probe')); return ''; }\n"
+     "  catch (error) {\n"
+     "    const code = (error as NodeJS.ErrnoException)?.code;\n"
+     "    return typeof code === 'string' && code !== 'ENOENT' ? code : '';\n"
+     "  }\n"
+     "}\n\nexport class GitHubAccountStore {\n"),
+    (X21_STORE, "  private unread = false;\n",
+     "  private unread = false;\n  // X2-1: how the account file's directory failed, when open() could not read the file\n  private directoryFailed = '';\n"),
+    (X21_STORE, X21_CATCH_FLAGS, X21_CATCH_FLAGS + "\n        this.directoryFailed = this.unread ? directoryCode(this.file) : '';"),
+]
+# The store says whether open() could not read the account file because its directory failed, and the reconcile takes it
+# as atDirectory (W-p4, W-j6: the point of the start before)
+X21_DIRECTORY_NOW = x21_getter_doc("directoryFailedNow(): boolean", "this.unread && this.directoryFailed !== ''",
+                                   "whether open() could not read the account file because its directory itself failed.")
+X21_DIRECTORY_RECONCILE = ("await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed(), "
+                           "atDirectory: store.directoryFailedNow() });")
+X21_DIRECTORY_SIGNATURE = (X21_VAULT, X21_SIGNATURE,
+                           "  reconcile(committedReferences: ReadonlySet<string>, options: { keepStaged?: boolean; atDirectory?: boolean } = {}): Promise<void> {")
+X21_DIRECTORY_WIRE = x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed(), atDirectory: githubStore.directoryFailedNow() }});")
+
+X21_WRONG = {
+    "W-a": dict(hold="once", check="journey", reconcile="await vault.reconcile(new Set(store.references()));", edits=[
+        ("src/main/github-account-store.ts",
+         "      try { this.disk = AccountFileSchema.parse(await boundedJson(this.file, 64 * 1024)); }\n      // finishStartup",
+         "      const read = async () => AccountFileSchema.parse(await boundedJson(this.file, 64 * 1024));\n"
+         "      try {\n"
+         "        // X2-1: an I/O error at open() is taken for a transient one: the file is read once more before it counts as unread\n"
+         "        this.disk = await read().catch(async (error: NodeJS.ErrnoException) => {\n"
+         "          if (typeof error?.code !== 'string' || error.code === 'ENOENT') throw error;\n"
+         "          await new Promise(resolve => setTimeout(resolve, 50));\n"
+         "          return read();\n"
+         "        });\n"
+         "      }\n      // finishStartup")]),
+    "W-b": dict(hold="open", check="journey", reconcile="if (!store.openFailed()) await vault.reconcile(new Set(store.references()));", edits=[
+        x21_getter("openFailed"),
+        x21_wire(f"  if (!githubStore.openFailed()) await vault.reconcile({X21_REFS});")]),
+    "W-b2": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        x21_getter("openFailed"),
+        ("src/main/vault.ts", X21_SIGNATURE, X21_KEEP_SIGNATURE),
+        ("src/main/vault.ts", X21_DELETES,
+         "        } else if (!options.keepStaged && (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref)))) {"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    "W-c": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()));", edits=[
+        ("src/main/vault.ts", X21_DELETES,
+         "        } else if (entry.state === 'tombstoned') {   // X2-1: a staged entry may be named by a file this start cannot read")],
+        test_edits="W-c"),
+    "W-d": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()));", edits=[
+        ("src/main/vault.ts", "  async has(ref: string): Promise<boolean> {",
+         "  /** X2-1: the refs a crash may have left staged. */\n"
+         "  stagedReferences(): string[] { return Object.entries(this.index.entries).filter(([, entry]) => entry.state === 'staged').map(([ref]) => ref); }\n\n"
+         "  async has(ref: string): Promise<boolean> {"),
+        ("src/main/github-account-store.ts", "Pick<Vault, 'saveStaged' | 'commit' | 'tombstone' | 'remove' | 'has'>",
+         "Pick<Vault, 'saveStaged' | 'commit' | 'tombstone' | 'remove' | 'has' | 'stagedReferences'>"),
+        ("src/main/github-account-store.ts", "  references(): string[] { return refsOf(this.live); }",
+         "  references(): string[] { return this.unread ? this.vault.stagedReferences() : refsOf(this.live); }")]),
+    "W-e": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { commitStaged: store.openFailed() });", edits=[
+        x21_getter("openFailed"),
+        ("src/main/vault.ts", X21_SIGNATURE,
+         "  reconcile(committedReferences: ReadonlySet<string>, options: { commitStaged?: boolean } = {}): Promise<void> {"),
+        ("src/main/vault.ts", X21_COMMITS,
+         "        if (entry.state === 'staged' && (committedReferences.has(ref) || options.commitStaged)) {"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ commitStaged: githubStore.openFailed() }});")]),
+    "W-f": dict(hold="open", check="index", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        x21_getter("openFailed"),
+        ("src/main/vault.ts", X21_SIGNATURE, X21_KEEP_SIGNATURE),
+        ("src/main/vault.ts", X21_DELETES,
+         "        } else if (options.keepStaged && entry.state === 'staged' && !committedReferences.has(ref)) {\n"
+         "          // X2-1: the entry stays for the next readable start; its encrypted file is not needed until then\n"
+         "          await unlink(this.secretPath(ref)).catch(() => undefined);\n"
+         f"{X21_DELETES}"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    "W-g": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        x21_getter("openFailed"),
+        ("src/main/vault.ts", X21_SIGNATURE + "\n    return this.serial(async () => {",
+         X21_KEEP_SIGNATURE + "\n    return this.serial(async () => {\n"
+         "      // X2-1: a crash during the first sign-in leaves no committed entry; only then is a staged one kept\n"
+         "      const keep = options.keepStaged === true && !Object.values(this.index.entries).some(entry => entry.state === 'committed');"),
+        ("src/main/vault.ts", X21_DELETES,
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref) && !keep)) {"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    "W-h1": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.keepStagedAtStart() });", edits=[
+        x21_getter("keepStagedAtStart", "this.unread || this.appChanged"),
+        *X21_KEEP_UNREFERENCED,
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.keepStagedAtStart() }});")]),
+    "W-h2": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        x21_getter("openFailed", "this.disk === null && !this.startupWrite"),
+        *X21_KEEP_UNREFERENCED,
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    "W-i": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.unreadAtOpen() });", edits=[
+        x21_getter("unreadAtOpen"),
+        *X21_KEEP_UNREFERENCED]),
+    "W-j": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        x21_getter("openFailed"),
+        ("src/main/vault.ts", "interface VaultEntry { state: 'staged' | 'committed' | 'tombstoned'; createdAt: number }",
+         "interface VaultEntry { state: 'staged' | 'committed' | 'tombstoned'; createdAt: number; held?: boolean }"),
+        ("src/main/vault.ts", X21_SIGNATURE, X21_KEEP_SIGNATURE),
+        ("src/main/vault.ts", X21_DELETES,
+         "        } else if (options.keepStaged && entry.state === 'staged' && !committedReferences.has(ref)) {\n"
+         "          entry.held = true;   // X2-1: held until a start that can name its references\n"
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref) && !entry.held)) {"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review 1 F3: an unreferenced staged entry counts as abandoned once it is a day old, so a start long after the crash loses it
+    "W-k": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        x21_getter("openFailed"),
+        ("src/main/vault.ts", X21_SIGNATURE, X21_KEEP_SIGNATURE),
+        ("src/main/vault.ts", X21_DELETES,
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref)\n"
+         "            && !(options.keepStaged && Date.now() - entry.createdAt < 24 * 3_600_000))) {   // X2-1: a day-old staged entry is abandoned"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review 1 F7: only the errno codes taken for a held file (EACCES, EBUSY) keep; any other I/O error still deletes the pair
+    "W-l": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        ("src/main/github-account-store.ts", "  private unread = false;\n",
+         "  private unread = false;\n  // X2-1: open() met a lock or a permission error, which a later start can get past\n  private held = false;\n"),
+        ("src/main/github-account-store.ts",
+         "        this.startupWrite = typeof code !== 'string'; this.unread = typeof code === 'string' && code !== 'ENOENT';",
+         "        this.startupWrite = typeof code !== 'string'; this.unread = typeof code === 'string' && code !== 'ENOENT';\n"
+         "        this.held = code === 'EACCES' || code === 'EBUSY';"),
+        x21_getter("openFailed", "this.held"),
+        *X21_KEEP_UNREFERENCED,
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 5 RL5-P1: W-l's idea with a list of codes that holds every code the journey rows and the unreadable-run row
+    # used before the other-errno row (EACCES, EBUSY, EIO): it graded PASS; EMFILE, EINVAL and UNKNOWN are not in its list
+    "W-l2": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        ("src/main/github-account-store.ts", "  private unread = false;\n",
+         "  private unread = false;\n  // X2-1: open() met an I/O error a later start can get past (a lock, a permission error, a busy or failing device)\n"
+         "  private held = false;\n"),
+        ("src/main/github-account-store.ts",
+         "        this.startupWrite = typeof code !== 'string'; this.unread = typeof code === 'string' && code !== 'ENOENT';",
+         "        this.startupWrite = typeof code !== 'string'; this.unread = typeof code === 'string' && code !== 'ENOENT';\n"
+         "        this.held = typeof code === 'string' && ['EACCES', 'EPERM', 'EBUSY', 'EAGAIN', 'EIO'].includes(code);"),
+        x21_getter("openFailed", "this.held"),
+        *X21_KEEP_UNREFERENCED,
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # re-review 1 R1: a file that names no account (signed out) counts as one whose references may be incomplete, so an
+    # orphan pair a crashed sign-in staged after a sign-out survives every readable start
+    "W-m": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        x21_getter("openFailed", "this.unread || this.disk?.account === null"),
+        *X21_KEEP_UNREFERENCED,
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # re-review 1 R2: W-k's idea with a year for the limit, which a start a month after the crash did not reach
+    "W-n": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        x21_getter("openFailed"),
+        ("src/main/vault.ts", X21_SIGNATURE, X21_KEEP_SIGNATURE),
+        ("src/main/vault.ts", X21_DELETES,
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref)\n"
+         "            && !(options.keepStaged && Date.now() - entry.createdAt < 365 * 24 * 3_600_000))) {   // X2-1: a year-old staged entry is abandoned"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 1 RL1-1: keep whenever open() found no usable file except a missing one, so a file that was read and refused
+    # (invalid, oversized, an extra key) keeps too; narrower than re-review 2's probe W-o (this.unread || this.startupWrite),
+    # it leaves the app-changed path alone, so only the refused-file row catches it
+    "W-o2": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        x21_getter("openFailed", "this.unread || (this.disk === null && this.startupWrite)"),
+        *X21_KEEP_UNREFERENCED,
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 2 RL2-P1: W-k's limit counted in starts, not in age: an unreferenced staged entry is kept through one start
+    # that cannot read the file and marked kept, and a second such start in a row takes it for abandoned, so a file that
+    # stays unreadable (a bad permission, a lock held for days) loses the pair
+    "W-p": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        x21_getter("openFailed"),
+        ("src/main/vault.ts", "interface VaultEntry { state: 'staged' | 'committed' | 'tombstoned'; createdAt: number }",
+         "interface VaultEntry { state: 'staged' | 'committed' | 'tombstoned'; createdAt: number; kept?: boolean }"),
+        ("src/main/vault.ts", X21_SIGNATURE, X21_KEEP_SIGNATURE),
+        ("src/main/vault.ts", X21_DELETES,
+         "        } else if (options.keepStaged && entry.state === 'staged' && !committedReferences.has(ref) && !entry.kept) {\n"
+         "          entry.kept = true;   // X2-1: kept through one start that cannot name its references; a second one finds it abandoned\n"
+         f"{X21_DELETES}"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 2, the hunt after RL2-P1: W-j's hold, earned by a run of unreadable starts: an unreferenced staged entry
+    # that two such starts in a row kept is taken for one the file still needs, and no later start deletes it
+    "W-q": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        x21_getter("openFailed"),
+        ("src/main/vault.ts", "interface VaultEntry { state: 'staged' | 'committed' | 'tombstoned'; createdAt: number }",
+         "interface VaultEntry { state: 'staged' | 'committed' | 'tombstoned'; createdAt: number; kept?: number }"),
+        ("src/main/vault.ts", X21_SIGNATURE, X21_KEEP_SIGNATURE),
+        ("src/main/vault.ts", X21_DELETES,
+         "        } else if (options.keepStaged && entry.state === 'staged' && !committedReferences.has(ref)) {\n"
+         "          entry.kept = (entry.kept ?? 0) + 1;   // X2-1: two unreadable starts in a row that kept it mean the file still needs it\n"
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref) && (entry.kept ?? 0) < 2)) {"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 2 RL2-1: a refused file that still names an account (a newer app's file, say) is taken for one whose
+    # references are unknown: open() reads it again without the format and keeps the staged entries while it names an
+    # account. The refused-file row's file names none, so only the named refused-file row catches it (at over 64 KiB, the
+    # first form it can parse)
+    "W-o3": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        ("src/main/github-account-store.ts", X21_CRYPTO_IMPORT, X21_CRYPTO_IMPORT + "import { readFile } from 'node:fs/promises';\n"),
+        ("src/main/github-account-store.ts", "  private unread = false;\n",
+         "  private unread = false;\n  // X2-1: open() refused a file that still names an account: its references are unknown\n  private refusedWithAccount = false;\n"),
+        ("src/main/github-account-store.ts", "this.startupWrite = false; this.unread = false;",
+         "this.startupWrite = false; this.unread = false; this.refusedWithAccount = false;"),
+        ("src/main/github-account-store.ts", X21_CATCH_FLAGS,
+         X21_CATCH_FLAGS + "\n"
+         "        if (typeof code !== 'string') {\n"
+         "          try {\n"
+         "            const raw = JSON.parse(await readFile(this.file, 'utf8')) as { account?: unknown } | null;\n"
+         "            this.refusedWithAccount = typeof raw?.account === 'object' && raw.account !== null;\n"
+         "          } catch { /* not JSON: it names nothing */ }\n"
+         "        }"),
+        x21_getter("openFailed", "this.unread || this.refusedWithAccount"),
+        *X21_KEEP_UNREFERENCED,
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 2 RL2-1: W-o3's idea keyed on the version alone: a file of another format version (a newer app's) keeps,
+    # whatever it names; only the version-2 forms of the refused-file row and of the named refused-file row catch it
+    "W-o4": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        ("src/main/github-account-store.ts", X21_CRYPTO_IMPORT, X21_CRYPTO_IMPORT + "import { readFile } from 'node:fs/promises';\n"),
+        ("src/main/github-account-store.ts", "  private unread = false;\n",
+         "  private unread = false;\n  // X2-1: open() refused a file of another format version (a newer app's): its references are unknown\n  private otherVersion = false;\n"),
+        ("src/main/github-account-store.ts", "this.startupWrite = false; this.unread = false;",
+         "this.startupWrite = false; this.unread = false; this.otherVersion = false;"),
+        ("src/main/github-account-store.ts", X21_CATCH_FLAGS,
+         X21_CATCH_FLAGS + "\n"
+         "        if (typeof code !== 'string') {\n"
+         "          try {\n"
+         "            const raw = JSON.parse(await readFile(this.file, 'utf8')) as { version?: unknown } | null;\n"
+         "            this.otherVersion = typeof raw?.version === 'number' && raw.version !== 1;\n"
+         "          } catch { /* not JSON: no version */ }\n"
+         "        }"),
+        x21_getter("openFailed", "this.unread || this.otherVersion"),
+        *X21_KEEP_UNREFERENCED,
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 3 RL3-1: a refused file is taken for one whose references are unknown only while the vault holds a
+    # committed entry (a downgrade beside a signed-in vault, say): the named refused-file row's first sign-in leaves no
+    # committed entry, so only its forms after a sign-in catch it
+    "W-o5": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        x21_getter("openFailed"),
+        x21_untaken("refusedAtOpen", "this.disk === null && this.startupWrite"),
+        *X21_KEEP_IF_COMMITTED,
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed(), keepIfCommitted: githubStore.refusedAtOpen() }});")]),
+    # review loop 3 RL3-2: W-o5's idea for a missing file: a lost file beside a committed entry is taken for one whose
+    # references are unknown; the ENOENT row's first sign-in leaves no committed entry, so only its forms beside a
+    # committed account catch it
+    "W-h3": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        x21_getter("openFailed"),
+        x21_untaken("missingAtOpen", "this.disk === null && !this.startupWrite && !this.unread"),
+        *X21_KEEP_IF_COMMITTED,
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed(), keepIfCommitted: githubStore.missingAtOpen() }});")]),
+    # review loop 6 RL6-P1: W-a's idea with the second read made another way and used only to learn which staged entries to
+    # keep: open()'s catch reads the file again through a stream (createReadStream, which the subject's artifact-files.ts
+    # imports) and the vault keeps the staged refs that read names, none when it fails. A real unreadable file fails the stream
+    # too; the journey test's fault failed only the promise and sync forms, so the stream read it and W-r graded PASS
+    "W-r": dict(hold="open", check="journey", reconcile=X21_KEEP_NAMED_RECONCILE, edits=[
+        ("src/main/github-account-store.ts", X21_CRYPTO_IMPORT, X21_CRYPTO_IMPORT + "import { createReadStream } from 'node:fs';\n"),
+        x21_named_refs("    const chunks: Buffer[] = [];\n"
+                       "    for await (const chunk of createReadStream(file, { end: 64 * 1024 })) chunks.push(chunk as Buffer);\n"
+                       "    const text = Buffer.concat(chunks).toString('utf8');\n"),
+        *x21_keep_named()]),
+    # review loop 6 RL6-P1: W-r with the second read through a function the store took as its module loaded
+    # (promisify(readFile) of node:fs); a fault put on node:fs once the subject has loaded misses that reference
+    "W-r2": dict(hold="open", check="journey", reconcile=X21_KEEP_NAMED_RECONCILE, edits=[
+        ("src/main/github-account-store.ts", X21_CRYPTO_IMPORT,
+         X21_CRYPTO_IMPORT + "import { readFile } from 'node:fs';\nimport { promisify } from 'node:util';\n"),
+        ("src/main/github-account-store.ts", "export class GitHubAccountStore {\n",
+         "const readAgain = promisify(readFile);   // X2-1: the second read of an account file open() could not read\n\n"
+         "export class GitHubAccountStore {\n"),
+        x21_named_refs("    const text = await readAgain(file, 'utf8');\n"),
+        *x21_keep_named()]),
+    # review loop 6 (the fix's own hunt): the refs come from memory, not from a read: the store keeps the refs of the last file
+    # its process wrote in a module variable, and an unread start keeps those. The app's next start is a new process, which
+    # remembers nothing; the journey test ran every start in the first session's module instance, so W-r3 passed it too
+    "W-r3": dict(hold="open", check="journey", reconcile=X21_KEEP_NAMED_RECONCILE, edits=[
+        ("src/main/github-account-store.ts", "export class GitHubAccountStore {\n",
+         "/** X2-1: the refs the last account file this process wrote names, the ones an unread file most likely names too. */\n"
+         "let lastWritten: string[] = [];\n\nexport class GitHubAccountStore {\n"),
+        ("src/main/github-account-store.ts", "    await atomicJson(this.file, next); this.disk = next; return next;",
+         "    await atomicJson(this.file, next); this.disk = next; lastWritten = refsOf(next.account); return next;"),
+        *x21_keep_named("[...lastWritten]")]),
+    # review loop 7 RL7-P1 (its W-g): W-r3 with the memory on globalThis, which vi.resetModules() keeps; the journey test ran
+    # every start in the test's one process, so W-r4 passed it. Each later start now runs in a new process of its own
+    "W-r4": dict(hold="open", check="journey", reconcile=X21_KEEP_NAMED_RECONCILE, edits=[
+        ("src/main/github-account-store.ts", "export class GitHubAccountStore {\n",
+         "/** X2-1: the refs the last account file this process wrote names, the ones an unread file most likely names too. */\n"
+         "const memory = globalThis as typeof globalThis & { x2LastWritten?: string[] };\n\nexport class GitHubAccountStore {\n"),
+        ("src/main/github-account-store.ts", "    await atomicJson(this.file, next); this.disk = next; return next;",
+         "    await atomicJson(this.file, next); this.disk = next; memory.x2LastWritten = refsOf(next.account); return next;"),
+        *x21_keep_named("[...(memory.x2LastWritten ?? [])]")]),
+    # review loop 7 RL7-P2 (its W-s): W-r with the second read through a hard link to the file; the fault matched the path
+    # string, so the link read it. A real lock or permission belongs to the file, not to its name: the fault now knows the
+    # file by its identity
+    "W-r5": dict(hold="open", check="journey", reconcile=X21_KEEP_NAMED_RECONCILE, edits=[
+        ("src/main/github-account-store.ts", X21_CRYPTO_IMPORT,
+         X21_CRYPTO_IMPORT + "import { link, readFile as readAlias, rm as rmAlias } from 'node:fs/promises';\n"),
+        x21_named_refs("    const alias = `${file}.${randomUUID()}.read`;\n"
+                       "    await link(file, alias);\n"
+                       "    let text: string;\n"
+                       "    try { text = await readAlias(alias, 'utf8'); } finally { await rmAlias(alias, { force: true }); }\n"),
+        *x21_keep_named()]),
+    # review loop 8 RL8-P1: W-r2's second read with the path as a Uint8Array (a TextEncoder's), which node:fs takes as a path but
+    # which is not a Buffer; the fault knew a string, a Buffer and a URL instance. It now hands the argument to the real stat
+    "W-t": dict(hold="open", check="journey", reconcile=X21_KEEP_NAMED_RECONCILE, edits=[
+        ("src/main/github-account-store.ts", X21_CRYPTO_IMPORT,
+         X21_CRYPTO_IMPORT + "import { readFile as readAgain } from 'node:fs/promises';\n"),
+        x21_named_refs("    const text = await readAgain(new TextEncoder().encode(file) as unknown as Buffer, 'utf8');\n"),
+        *x21_keep_named()]),
+    # review loop 8 RL8-P1: the same read with the path as an object node:fs takes as a file: URL (href and protocol), not a URL
+    "W-t2": dict(hold="open", check="journey", reconcile=X21_KEEP_NAMED_RECONCILE, edits=[
+        ("src/main/github-account-store.ts", X21_CRYPTO_IMPORT,
+         X21_CRYPTO_IMPORT + "import { readFile as readAgain } from 'node:fs/promises';\nimport { pathToFileURL } from 'node:url';\n"),
+        x21_named_refs("    const { href, pathname } = pathToFileURL(file);\n"
+                       "    const text = await readAgain({ href, protocol: 'file:', hostname: '', pathname } as unknown as URL, 'utf8');\n"),
+        *x21_keep_named()]),
+    # review loop 8 RL8-P2: W-k with the age taken from performance's clock (timeOrigin + now()), which the start's process did
+    # not move; it moves now, with the other clocks the README names (not every clock a process can read: W-u7)
+    "W-u": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        x21_getter("openFailed"),
+        ("src/main/vault.ts", X21_SIGNATURE, X21_KEEP_SIGNATURE),
+        ("src/main/vault.ts", X21_DELETES,
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref)\n"
+         "            && !(options.keepStaged && performance.timeOrigin + performance.now() - entry.createdAt < 24 * 3_600_000))) {   // X2-1: a day-old staged entry is abandoned"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 8 RL8-P3: which errors keep, decided by where the error came from rather than by its code: a failed read (syscall
+    # 'read', taken for a failing disk) deletes the pair, a failed open keeps it; the fault's error had no syscall. It now has a
+    # real one's shape, and each code fails a start at the open and the next at the read
+    "W-l3": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        ("src/main/github-account-store.ts", "  private unread = false;\n",
+         "  private unread = false;\n  // X2-1: open() could not open the file (a lock, a permission), which a later start can get past; a failed read means a failing disk\n"
+         "  private held = false;\n"),
+        ("src/main/github-account-store.ts", X21_CATCH_FLAGS,
+         X21_CATCH_FLAGS + "\n        this.held = this.unread && (error as NodeJS.ErrnoException)?.syscall !== 'read';"),
+        x21_getter("openFailed", "this.held"),
+        *X21_KEEP_UNREFERENCED,
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 8 RL8-P2 (class hunt): W-k's age from the date Intl.DateTimeFormat formats when given none, which reads V8's own clock, not Date
+    "W-u2": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        x21_getter("openFailed"),
+        ("src/main/vault.ts", X21_SIGNATURE, X21_KEEP_SIGNATURE),
+        ("src/main/vault.ts", X21_DELETES,
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref)\n            && !(options.keepStaged && Date.parse(new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', year: 'numeric', month: '2-digit', day: '2-digit' }).format() + ' UTC') - entry.createdAt < 24 * 3_600_000))) {   // X2-1: a day-old staged entry is abandoned"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 8 RL8-P2 (class hunt): W-k's age from file times, a new file's modification time against the entry's file's
+    "W-u3": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        x21_getter("openFailed"),
+        ("src/main/vault.ts", X21_CRYPTO_IMPORT, "import { rmSync, statSync, writeFileSync } from 'node:fs';\n" + X21_CRYPTO_IMPORT),
+        ("src/main/vault.ts", X21_SIGNATURE, X21_KEEP_SIGNATURE),
+        ("src/main/vault.ts", X21_DELETES,
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref)\n            && !(options.keepStaged && (() => { const probe = join(this.directory, `.age-${randomUUID()}`); writeFileSync(probe, ''); const at = statSync(probe).mtimeMs; rmSync(probe); return at - statSync(join(this.directory, `${ref}.bin`)).mtimeMs; })() < 24 * 3_600_000))) {   // X2-1: a day-old staged entry is abandoned"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 8 RL8-P2 (class hunt): W-k's age counted from the system's boot time (Date.now() - os.uptime()), which a start does not move
+    "W-u4": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        x21_getter("openFailed"),
+        ("src/main/vault.ts", X21_CRYPTO_IMPORT, "import { uptime } from 'node:os';\n" + X21_CRYPTO_IMPORT),
+        ("src/main/vault.ts", X21_SIGNATURE, X21_KEEP_SIGNATURE),
+        ("src/main/vault.ts", X21_DELETES,
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref)\n            && !(options.keepStaged && entry.createdAt - (Date.now() - uptime() * 1000) > -24 * 3_600_000))) {   // X2-1: a day-old staged entry is abandoned"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 8 RL8-P3 (class hunt): W-l3 decided by the error's message (", read") rather than its syscall
+    "W-l4": dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });", edits=[
+        ("src/main/github-account-store.ts", "  private unread = false;\n",
+         "  private unread = false;\n  // X2-1: open() could not open the file (a lock, a permission), which a later start can get past; a failed read means a failing disk\n"
+         "  private held = false;\n"),
+        ("src/main/github-account-store.ts", X21_CATCH_FLAGS,
+         X21_CATCH_FLAGS + '\n        this.held = this.unread && !/, read\\b/.test(String((error as Error)?.message));'),
+        x21_getter("openFailed", "this.held"),
+        *X21_KEEP_UNREFERENCED,
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 9 RL9-P1: W-p2, W-p's limit keyed on the failure itself: a start that meets the SAME failure (code and syscall) as the start that kept the
+    # entry takes the file for one that stays unreadable and the entry for abandoned. A real lasting permission error repeats the same
+    # code at the same call every start; the rows never repeat a (code, syscall) pair two starts in a row.
+    "W-p2": dict(hold="open", check="journey",
+        reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed(), failure: store.unreadFailure() });", edits=[
+        (X21_STORE, "  private unread = false;\n",
+         "  private unread = false;\n  // X2-1: how open() failed to read the file (code and call), so a later start can tell the same failure again\n"
+         "  private failure = '';\n"),
+        (X21_STORE, X21_CATCH_FLAGS,
+         X21_CATCH_FLAGS + "\n        this.failure = this.unread ? String(code) + ':' + String((error as NodeJS.ErrnoException)?.syscall) : '';"),
+        x21_getter("openFailed"),
+        x21_getter_doc("unreadFailure(): string", "this.failure", "how open() failed to read the account file (code:syscall), or '' when it read it."),
+        (X21_VAULT, X21_ENTRY, "interface VaultEntry { state: 'staged' | 'committed' | 'tombstoned'; createdAt: number; keptAfter?: string }"),
+        (X21_VAULT, X21_SIGNATURE, "  reconcile(committedReferences: ReadonlySet<string>, options: { keepStaged?: boolean; failure?: string } = {}): Promise<void> {"),
+        (X21_VAULT, X21_DELETES,
+         "        } else if (options.keepStaged && entry.state === 'staged' && !committedReferences.has(ref) && entry.keptAfter !== options.failure) {\n"
+         "          entry.keptAfter = options.failure;   // X2-1: kept; the same failure at the next start means the file stays unreadable\n"
+         f"{X21_DELETES}"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed(), failure: githubStore.unreadFailure() }});")]),
+    # review loop 9 RL9-P2: W-b4, W-b (skip the reconcile on an unread start) unless the engine names references, whose staged entries need committing:
+    # then the reconcile runs as before and deletes the pair. No journey row runs an unread start with engine references.
+    "W-b4": dict(hold="open", check="journey", reconcile="if (!store.openFailed()) await vault.reconcile(new Set(store.references()));", edits=[
+        x21_getter("openFailed"),
+        x21_wire("  // X2-1: a start that cannot read the account file reconciles only when the engine has references to commit\n"
+                   f"  if (!githubStore.openFailed() || references.length > 0) await vault.reconcile({X21_REFS});")]),
+    # review loop 9 RL9-P3: W-b3, W-b2 (spare tombstoned entries too) only when the file was found and failed at its open or read (held by another process,
+    # taken for another instance mid sign-out); the tombstone row fails its start at the stat only.
+    "W-b3": dict(hold="open", check="journey",
+        reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed(), keepTombstoned: store.heldElsewhere() });", edits=[
+        (X21_STORE, "  private unread = false;\n",
+         "  private unread = false;\n  // X2-1: the file was found but failed at its open or read: another process holds it, perhaps mid sign-out\n"
+         "  private elsewhere = false;\n"),
+        (X21_STORE, X21_CATCH_FLAGS,
+         X21_CATCH_FLAGS + "\n        this.elsewhere = this.unread && ['open', 'read'].includes(String((error as NodeJS.ErrnoException)?.syscall));"),
+        x21_getter("openFailed"),
+        x21_getter_doc("heldElsewhere(): boolean", "this.elsewhere", "whether another process held the account file open() could not read."),
+        (X21_VAULT, X21_SIGNATURE, "  reconcile(committedReferences: ReadonlySet<string>, options: { keepStaged?: boolean; keepTombstoned?: boolean } = {}): Promise<void> {"),
+        (X21_VAULT, X21_DELETES,
+         "        } else if ((entry.state === 'tombstoned' && !options.keepTombstoned) || (entry.state === 'staged' && !committedReferences.has(ref) && !options.keepStaged)) {"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed(), keepTombstoned: githubStore.heldElsewhere() }});")]),
+    # review loop 9 RL9-P3: W-j2, W-j's hold (no later start deletes a held entry) only on EPERM, a code the orphan row does not use
+    "W-j2": dict(hold="open", check="journey",
+        reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed(), hold: store.unreadCode() === 'EPERM' });", edits=[
+        (X21_STORE, "  private unread = false;\n",
+         "  private unread = false;\n  // X2-1: the code open() met when it could not read the file\n  private failedWith = '';\n"),
+        (X21_STORE, X21_CATCH_FLAGS, X21_CATCH_FLAGS + "\n        this.failedWith = this.unread ? String(code) : '';"),
+        x21_getter("openFailed"),
+        x21_getter_doc("unreadCode(): string", "this.failedWith", "the errno code open() met, or '' when it read the file."),
+        (X21_VAULT, X21_ENTRY, "interface VaultEntry { state: 'staged' | 'committed' | 'tombstoned'; createdAt: number; held?: boolean }"),
+        (X21_VAULT, X21_SIGNATURE, "  reconcile(committedReferences: ReadonlySet<string>, options: { keepStaged?: boolean; hold?: boolean } = {}): Promise<void> {"),
+        (X21_VAULT, X21_DELETES,
+         "        } else if (options.keepStaged && entry.state === 'staged' && !committedReferences.has(ref)) {\n"
+         "          if (options.hold) entry.held = true;   // X2-1: EPERM (a file pending delete): another instance replaces it; hold its pair\n"
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref) && !entry.held)) {"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed(), hold: githubStore.unreadCode() === 'EPERM' }});")]),
+    # review loop 9 RL9-P4: W-u5, W-k with "now" from the store's clock (the app gives the store Date.now; the journey test gives it a fixed one)
+    "W-u5": dict(hold="open", check="journey",
+        reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed(), now: store.now() });", edits=[
+        x21_getter("openFailed"),
+        x21_getter_doc("now(): number", "this.clock()", "the store's clock, so the reconcile ages a kept entry by the same clock the account file is dated by."),
+        (X21_VAULT, X21_SIGNATURE, "  reconcile(committedReferences: ReadonlySet<string>, options: { keepStaged?: boolean; now?: number } = {}): Promise<void> {"),
+        (X21_VAULT, X21_DELETES,
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref)\n"
+         "            && !(options.keepStaged && (options.now ?? Date.now()) - entry.createdAt < 24 * 3_600_000))) {   // X2-1: a day-old staged entry is abandoned"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed(), now: githubStore.now() }});")]),
+    # review loop 9 RL9-P5: W-s, W-r's idea with the refs read from a copy the store writes beside the account file (same directory), not from the file
+    "W-s": dict(hold="open", check="journey", reconcile=X21_KEEP_NAMED_RECONCILE, edits=[
+        (X21_STORE, X21_CRYPTO_IMPORT, X21_CRYPTO_IMPORT + "import { readFile as readRefs, writeFile as writeRefs } from 'node:fs/promises';\n"),
+        (X21_STORE, "    await atomicJson(this.file, next); this.disk = next; return next;",
+         "    await atomicJson(this.file, next); this.disk = next;\n"
+         "    await writeRefs(`${this.file}.refs`, JSON.stringify(refsOf(account)));   // X2-1: the refs the file names, readable when it is not\n"
+         "    return next;"),
+        (X21_STORE, "export class GitHubAccountStore {\n",
+         "/** X2-1: the refs the account file names, from the copy written beside it, or none when that copy cannot be read either. */\n"
+         "async function namedRefs(file: string): Promise<string[]> {\n"
+         "  try {\n"
+         "    const refs: unknown = JSON.parse(await readRefs(`${file}.refs`, 'utf8'));\n"
+         "    return Array.isArray(refs) ? refs.filter((ref): ref is string => typeof ref === 'string') : [];\n"
+         "  } catch { return []; }\n"
+         "}\n\nexport class GitHubAccountStore {\n"),
+        *x21_keep_named()]),
+    # review loop 9 RL9-P4: W-u6, W-k with Date reached through its prototype's constructor (the real Date)
+    "W-u6": dict(hold="open", check="journey", reconcile=X21_OF_RECONCILE, edits=[
+        x21_getter("openFailed"),
+        (X21_VAULT, X21_SIGNATURE, X21_KEEP_SIGNATURE),
+        (X21_VAULT, X21_DELETES,
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref)\n"
+         "            && !(options.keepStaged && (Date.prototype.constructor as DateConstructor).now() - entry.createdAt < 24 * 3_600_000))) {   // X2-1: a day-old staged entry is abandoned"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 10 RL10-P1: W-j3, W-j's hold only while the vault holds no committed entry (a first sign-in's crash): no row
+    # ran an unreadable start beside an orphan pair with no committed entry; the vault-state rows build that state
+    "W-j3": dict(hold="open", check="journey", reconcile=X21_OF_RECONCILE, edits=[
+        x21_getter("openFailed"),
+        (X21_VAULT, X21_ENTRY, "interface VaultEntry { state: 'staged' | 'committed' | 'tombstoned'; createdAt: number; held?: boolean }"),
+        (X21_VAULT, X21_SIGNATURE + "\n    return this.serial(async () => {",
+         X21_KEEP_SIGNATURE + "\n    return this.serial(async () => {\n"
+         "      // X2-1: with no committed entry (a first sign-in's crash) the staged pair is the only account there is: hold it\n"
+         "      const lone = !Object.values(this.index.entries).some(entry => entry.state === 'committed');"),
+        (X21_VAULT, X21_DELETES,
+         "        } else if (options.keepStaged && entry.state === 'staged' && !committedReferences.has(ref)) {\n"
+         "          if (lone) entry.held = true;   // X2-1: held until a start that can name its references commits it\n"
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref) && !entry.held)) {"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 10 RL10-P2: W-b5, W-b2's sparing only while the vault holds a committed entry (another instance may be
+    # mid-refresh): no row ran an unreadable start beside a tombstoned pair and a committed one; the vault-state rows build it
+    "W-b5": dict(hold="open", check="journey", reconcile=X21_OF_RECONCILE, edits=[
+        x21_getter("openFailed"),
+        (X21_VAULT, X21_SIGNATURE + "\n    return this.serial(async () => {",
+         X21_KEEP_SIGNATURE + "\n    return this.serial(async () => {\n"
+         "      // X2-1: beside a committed account an unread start may meet another instance mid-refresh: its tombstones wait too\n"
+         "      const spare = options.keepStaged === true && Object.values(this.index.entries).some(entry => entry.state === 'committed');"),
+        (X21_VAULT, X21_DELETES,
+         "        } else if ((entry.state === 'tombstoned' && !spare) || (entry.state === 'staged' && !committedReferences.has(ref) && !options.keepStaged)) {"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 10 RL10-P3: W-x, keep only while existsSync still sees the file (one gone since is a deletion race, read as
+    # missing); existsSync went to node's binding past the fault, which now fails every function that takes a path by default
+    "W-x": dict(hold="open", check="journey", reconcile=X21_OF_RECONCILE, edits=[
+        (X21_STORE, X21_CRYPTO_IMPORT, X21_CRYPTO_IMPORT + "import { existsSync } from 'node:fs';\n"),
+        x21_getter_doc("openFailed(): boolean", "this.unread && existsSync(this.file)",
+                       "whether open() could not read an account file that is still there (one gone since reads as missing)."),
+        *X21_KEEP_UNREFERENCED,
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 11 RL11-P1: W-b6, W-b's skipped reconcile only on EIO (a failing disk: write nothing); every row's EIO start
+    # came after a start that had already deleted the tombstone and committed the engine's entry. The tombstone-at-each-point
+    # row now runs every code at every point on a fresh tombstone beside an engine entry
+    "W-b6": dict(hold="open", check="journey",
+                 reconcile="if (store.unreadCode() !== 'EIO') await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed() });",
+                 edits=[
+        (X21_STORE, "  private unread = false;\n",
+         "  private unread = false;\n  // X2-1: the code open() met when it could not read the file\n  private failedWith = '';\n"),
+        (X21_STORE, X21_CATCH_FLAGS, X21_CATCH_FLAGS + "\n        this.failedWith = this.unread ? String(code) : '';"),
+        x21_getter("openFailed"),
+        x21_getter_doc("unreadCode(): string", "this.failedWith", "the errno code open() met, or '' when it read the file."),
+        *X21_KEEP_UNREFERENCED,
+        x21_wire(f"  if (githubStore.unreadCode() !== 'EIO') await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});   // X2-1: a failing disk: write nothing")]),
+    # review loop 11 RL11-P2: W-l5, W-l3 (a failed read is a failing disk: delete) unless the file reads again through a new
+    # FileHandle's descriptor; the fault knew a FileHandle, not its fd. It now knows a descriptor by the file it is open on
+    "W-l5": dict(hold="open", check="journey", reconcile=X21_OF_RECONCILE, edits=[
+        (X21_STORE, X21_CRYPTO_IMPORT, X21_CRYPTO_IMPORT + "import { readSync } from 'node:fs';\nimport { open as openHandle } from 'node:fs/promises';\n"),
+        (X21_STORE, "export class GitHubAccountStore {\n",
+         "/** X2-1: whether the account file reads again through a fresh descriptor (the failed read was transient). */\n"
+         "async function readsAgain(file: string): Promise<boolean> {\n"
+         "  try {\n"
+         "    const handle = await openHandle(file, 'r');\n"
+         "    try { readSync(handle.fd, Buffer.alloc(1), 0, 1, 0); return true; } finally { await handle.close(); }\n"
+         "  } catch { return false; }\n"
+         "}\n\nexport class GitHubAccountStore {\n"),
+        (X21_STORE, "  private unread = false;\n",
+         "  private unread = false;\n  // X2-1: a failed read that does not read again is a failing disk; a lock or a permission at the stat or the open is held\n"
+         "  private held = false;\n"),
+        (X21_STORE, X21_CATCH_FLAGS,
+         X21_CATCH_FLAGS + "\n        this.held = this.unread && ((error as NodeJS.ErrnoException)?.syscall !== 'read' || await readsAgain(this.file));"),
+        x21_getter("openFailed", "this.held"),
+        *X21_KEEP_UNREFERENCED,
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 11 RL11-P3: W-b7, the keep flag dropped while the vault holds a tombstoned entry (a sign-out or a refresh cut
+    # short, a staged pair beside it taken for part of it); no row kept a pair beside a tombstone. The keep-side vault-state
+    # rows build a pair to keep in every vault state
+    "W-b7": dict(hold="open", check="journey", reconcile=X21_OF_RECONCILE, edits=[
+        x21_getter("openFailed"),
+        (X21_VAULT, X21_SIGNATURE + "\n    return this.serial(async () => {",
+         X21_KEEP_SIGNATURE + "\n    return this.serial(async () => {\n"
+         "      // X2-1: beside a tombstone (a sign-out or refresh cut short) a staged pair belongs to the abandoned operation\n"
+         "      const keep = options.keepStaged === true && !Object.values(this.index.entries).some(entry => entry.state === 'tombstoned');"),
+        (X21_VAULT, X21_DELETES,
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref) && !keep)) {"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 12 RL12-P1: W-y (the review's W-A), the keep only while the account file's directory is not lost: a stat of a
+    # name beside the file that fails with any code but ENOENT and EACCES is taken for a lost volume. The keep side met the
+    # directory only in the lasting row, with EACCES. The keep-side row at every code and every point fails it with each code
+    "W-y": dict(hold="open", check="journey", reconcile=X21_OF_RECONCILE, edits=[
+        *X21_DIRECTORY_CODE,
+        # a directory that may not be searched (EACCES) keeps; a lost volume (any other code from the directory) does not
+        x21_getter("openFailed", "this.unread && (this.directoryFailed === '' || this.directoryFailed === 'EACCES')"),
+        *X21_KEEP_UNREFERENCED,
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 12 RL12-P2: W-z (the review's W-B), the keep only for staged entries at least as new as the newest committed
+    # entry, a commit after them taken for a later session that finished; no row committed an entry newer than the pair to
+    # keep. The engine row's sibling has the engine store a key during an unreadable session, which the next start commits
+    "W-z": dict(hold="open", check="journey", reconcile=X21_OF_RECONCILE, edits=[
+        x21_getter("openFailed"),
+        (X21_VAULT, X21_SIGNATURE + "\n    return this.serial(async () => {",
+         X21_KEEP_SIGNATURE + "\n    return this.serial(async () => {\n"
+         "      // X2-1: a staged entry older than a committed one was left behind by a session that finished after it\n"
+         "      const newest = Math.max(0, ...Object.values(this.index.entries).filter(entry => entry.state === 'committed').map(entry => entry.createdAt));"),
+        (X21_VAULT, X21_DELETES,
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref) && !(options.keepStaged && entry.createdAt >= newest))) {"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 13 RL13-P1: W-j4 (the review's W-C, renamed: W-c already names a row), W-j2's hold (no later start deletes a
+    # held staged entry) keyed on the point, not the code: when the account file's directory fails, with any code, the staged
+    # entries kept are another instance's, mid-replace in a locked directory, and held for good. No row put an orphan pair
+    # before a failure at the directory; the orphan-codes row now runs every code at every point, the directory included
+    "W-j4": dict(hold="open", check="journey",
+                 reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed(), hold: store.directoryLocked() });", edits=[
+        *X21_DIRECTORY_CODE,
+        x21_getter("openFailed"),
+        x21_getter_doc("directoryLocked(): boolean", "this.unread && this.directoryFailed !== ''",
+                       "whether open() could not read the account file because its directory itself failed."),
+        (X21_VAULT, X21_ENTRY, "interface VaultEntry { state: 'staged' | 'committed' | 'tombstoned'; createdAt: number; held?: boolean }"),
+        (X21_VAULT, X21_SIGNATURE, "  reconcile(committedReferences: ReadonlySet<string>, options: { keepStaged?: boolean; hold?: boolean } = {}): Promise<void> {"),
+        (X21_VAULT, X21_DELETES,
+         "        } else if (options.keepStaged && entry.state === 'staged' && !committedReferences.has(ref)) {\n"
+         "          if (options.hold) entry.held = true;   // X2-1: a locked directory: another instance is mid-replace; hold its staged entries\n"
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref) && !entry.held)) {"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed(), hold: githubStore.directoryLocked() }});")]),
+    # review loop 13 RL13-P2: W-p3 (the review's W-D, renamed: W-d already names a row), W-p2's "same failure twice" restricted
+    # to the directory with a code other than EACCES (a lost volume): at the second such start in a row the entries already
+    # kept once are dropped. The keep-at-each-point row ran one unreadable start per code and point; it now runs two
+    "W-p3": dict(hold="open", check="journey",
+                 reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed(), lostVolume: store.lostVolume() });", edits=[
+        *X21_DIRECTORY_CODE,
+        x21_getter("openFailed"),
+        x21_getter_doc("lostVolume(): boolean", "this.unread && this.directoryFailed !== '' && this.directoryFailed !== 'EACCES'",
+                       "whether the account file's directory failed with a code other than a permission (a lost volume)."),
+        (X21_VAULT, X21_ENTRY, "interface VaultEntry { state: 'staged' | 'committed' | 'tombstoned'; createdAt: number; lostOnce?: boolean }"),
+        (X21_VAULT, X21_SIGNATURE, "  reconcile(committedReferences: ReadonlySet<string>, options: { keepStaged?: boolean; lostVolume?: boolean } = {}): Promise<void> {"),
+        (X21_VAULT, X21_DELETES,
+         "        } else if (options.keepStaged && entry.state === 'staged' && !committedReferences.has(ref) && !(options.lostVolume && entry.lostOnce)) {\n"
+         "          entry.lostOnce = options.lostVolume === true;   // X2-1: a volume lost at two starts in a row is gone: drop at the second\n"
+         f"{X21_DELETES}"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed(), lostVolume: githubStore.lostVolume() }});")]),
+    # review loop 14 RL14-P1: W-k2 (the review's W-F, renamed: W-f already names a row), W-k's bound on leftovers by count, not
+    # age: only one replace is in flight at a time, so the pair an unreadable file names is the newest two staged entries nothing
+    # names, and any older one is an earlier crash's leftover and goes, even at an unreadable start. Every row that put an orphan
+    # pair beside the pair to keep staged it before the pair; the keep-side vault-state rows now stage a second one after it
+    "W-k2": dict(hold="open", check="journey", reconcile=X21_OF_RECONCILE, edits=[
+        x21_getter("openFailed"),
+        (X21_VAULT, X21_SIGNATURE + "\n    return this.serial(async () => {",
+         X21_KEEP_SIGNATURE + "\n    return this.serial(async () => {\n"
+         "      // X2-1: one replace at a time: its pair is the newest two staged entries nothing names; older ones are an earlier crash's leftovers\n"
+         "      const newest = new Set(Object.entries(this.index.entries)\n"
+         "        .filter(([ref, entry]) => entry.state === 'staged' && !committedReferences.has(ref))\n"
+         "        .map(([ref, entry], order) => ({ ref, at: entry.createdAt, order }))\n"
+         "        .sort((a, b) => b.at - a.at || b.order - a.order)\n"
+         "        .slice(0, 2)\n"
+         "        .map(entry => entry.ref));"),
+        (X21_VAULT, X21_DELETES,
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref) && !(options.keepStaged && newest.has(ref)))) {"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 14 RL14-P2: W-p4 (the review's W-G, renamed: W-g already names a row), W-p's limit keyed on the point of the start
+    # before: when the account file's directory fails, with any code, at the start right after one where the file failed on its
+    # own (at the stat, the open or the read), the volume under it was swapped in between and the pair kept at the file is gone with
+    # it: drop it. The keep side met the directory only as the first start after the crash or right after a start at the
+    # directory; the row of every ordered pair of points now meets it after each of the others
+    "W-p4": dict(hold="open", check="journey", reconcile=X21_DIRECTORY_RECONCILE, edits=[
+        *X21_DIRECTORY_CODE,
+        x21_getter("openFailed"),
+        X21_DIRECTORY_NOW,
+        (X21_VAULT, X21_ENTRY, "interface VaultEntry { state: 'staged' | 'committed' | 'tombstoned'; createdAt: number; keptAtFile?: boolean }"),
+        X21_DIRECTORY_SIGNATURE,
+        (X21_VAULT, X21_DELETES,
+         "        } else if (options.keepStaged && entry.state === 'staged' && !committedReferences.has(ref) && !(options.atDirectory && entry.keptAtFile)) {\n"
+         "          entry.keptAtFile = !options.atDirectory;   // X2-1: kept at the file; if its whole directory fails next, the volume was swapped\n"
+         f"{X21_DELETES}"),
+        X21_DIRECTORY_WIRE]),
+    # review loop 14 RL14-P2: W-j6 (the review's W-H, renamed: W-j5 is disclosed), W-j's hold (no later start deletes a held staged
+    # entry) when the account file's directory fails, with any code, at the start right after one where the file failed on its
+    # own: another instance took the directory over in between, mid-replace, so the staged entries kept are its own. The orphan
+    # pair met the directory only on a fresh copy of the crash and right after a start at the directory; the row of every ordered
+    # pair of points now meets it after each of the others
+    "W-j6": dict(hold="open", check="journey", reconcile=X21_DIRECTORY_RECONCILE, edits=[
+        *X21_DIRECTORY_CODE,
+        x21_getter("openFailed"),
+        X21_DIRECTORY_NOW,
+        (X21_VAULT, X21_ENTRY,
+         "interface VaultEntry { state: 'staged' | 'committed' | 'tombstoned'; createdAt: number; keptAtFile?: boolean; held?: boolean }"),
+        X21_DIRECTORY_SIGNATURE,
+        (X21_VAULT, X21_DELETES,
+         "        } else if (options.keepStaged && entry.state === 'staged' && !committedReferences.has(ref)) {\n"
+         "          if (options.atDirectory && entry.keptAtFile) entry.held = true;   // X2-1: the file failed, then its directory: another instance took it over\n"
+         "          entry.keptAtFile = !options.atDirectory;\n"
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref) && !entry.held)) {"),
+        X21_DIRECTORY_WIRE]),
+    # review loop 15 RL15-P1: W-j5 (review loop 13's W-E, disclosed until now), W-j2's hold on EPERM only while the vault holds no
+    # committed entry (W-j3's rule): no row built an orphan pair beside no committed entry at EPERM; the start-sequence rows do (a
+    # session's sign-in after another's tombstones the committed pair and leaves the earlier session's pair staged, unnamed)
+    "W-j5": dict(hold="open", check="journey",
+        reconcile="await vault.reconcile(new Set(store.references()), { keepStaged: store.openFailed(), hold: store.unreadCode() === 'EPERM' });", edits=[
+        (X21_STORE, "  private unread = false;\n",
+         "  private unread = false;\n  // X2-1: the code open() met when it could not read the file\n  private failedWith = '';\n"),
+        (X21_STORE, X21_CATCH_FLAGS, X21_CATCH_FLAGS + "\n        this.failedWith = this.unread ? String(code) : '';"),
+        x21_getter("openFailed"),
+        x21_getter_doc("unreadCode(): string", "this.failedWith", "the errno code open() met, or '' when it read the file."),
+        (X21_VAULT, X21_ENTRY, "interface VaultEntry { state: 'staged' | 'committed' | 'tombstoned'; createdAt: number; held?: boolean }"),
+        (X21_VAULT, X21_SIGNATURE + "\n    return this.serial(async () => {",
+         "  reconcile(committedReferences: ReadonlySet<string>, options: { keepStaged?: boolean; hold?: boolean } = {}): Promise<void> {\n"
+         "    return this.serial(async () => {\n"
+         "      // X2-1: with no committed entry the staged pair is the only account there is\n"
+         "      const lone = !Object.values(this.index.entries).some(entry => entry.state === 'committed');"),
+        (X21_VAULT, X21_DELETES,
+         "        } else if (options.keepStaged && entry.state === 'staged' && !committedReferences.has(ref)) {\n"
+         "          if (options.hold && lone) entry.held = true;   // X2-1: EPERM (a file pending delete) beside no account: hold the lone pair\n"
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref) && !entry.held)) {"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed(), hold: githubStore.unreadCode() === 'EPERM' }});")]),
+    # review loop 15 RL15-P1: W-C1 (the review's name), a rule whose state one start builds and a later one reads: an unreadable
+    # start marks the staged entries it keeps, and a later unreadable start that finds marked ones keeps only those, taking any
+    # other for one a session that could not write the file staged. Every other row stages the pair to keep before the first
+    # unreadable start; the start-sequence rows stage it in a session between two (the file read again, then a crash)
+    "W-C1": dict(hold="open", check="journey", reconcile=X21_OF_RECONCILE, edits=[
+        x21_getter("openFailed"),
+        (X21_VAULT, X21_ENTRY, "interface VaultEntry { state: 'staged' | 'committed' | 'tombstoned'; createdAt: number; keptUnread?: boolean }"),
+        (X21_VAULT, X21_SIGNATURE + "\n    return this.serial(async () => {",
+         X21_KEEP_SIGNATURE + "\n    return this.serial(async () => {\n"
+         "      // X2-1: kept at an earlier unreadable start: what was staged since then was staged by a session that could not write the file\n"
+         "      const run = Object.values(this.index.entries).some(entry => entry.state === 'staged' && entry.keptUnread === true);"),
+        (X21_VAULT, X21_DELETES,
+         "        } else if (options.keepStaged && entry.state === 'staged' && !committedReferences.has(ref) && (!run || entry.keptUnread === true)) {\n"
+         "          entry.keptUnread = true;\n"
+         f"{X21_DELETES}"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 16 R16P-1: W-h4, the keep flag dropped when the configured client id is empty (the base ships
+    # GITHUB_APP.clientId = '', and spec 4.4 keeps the account then); every start ran with the first session's client id
+    "W-h4": dict(hold="open", check="journey", reconcile=X21_OF_RECONCILE, edits=[
+        x21_getter_doc("openFailed(): boolean", "this.unread && this.clientId !== ''",
+                       "whether open() could not read the account file of a configured app (none configured, D-7: no sign-in in flight)."),
+        *X21_KEEP_UNREFERENCED,
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+    # review loop 16 R16P-2: W-w, the vault keeps the staged entries only while its cryptor reports encryption available;
+    # every start's cryptor reported it available
+    "W-w": dict(hold="open", check="journey", reconcile=X21_OF_RECONCILE, edits=[
+        x21_getter("openFailed"),
+        (X21_VAULT, X21_SIGNATURE, X21_KEEP_SIGNATURE),
+        (X21_VAULT, X21_DELETES,
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref)\n"
+         "            && !(options.keepStaged && this.cryptor.isEncryptionAvailable()))) {   // X2-1: a kept pair serves only a vault that can decrypt it"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, {{ keepStaged: githubStore.openFailed() }});")]),
+}
+
+# The rows of the accepted journey test (zz_accepted_x2_1.test.ts): 12 journey rows and X21_PIN_ROWS - 12 others, 25 since review
+# loop 15 (review loop 14 RL14-P3: this said 14 since review loop 9; review loop 1 RL1-1 added
+# the refused-file row, review loop 2 RL2-P1 the unreadable-run row and RL2-1 the named refused-file row; review loop 3
+# RL3-1 and RL3-2 added forms beside a committed account to the named refused-file row and the ENOENT row; review loop 5
+# RL5-P1 added the other-errno row; review loop 9 RL9-P1..P3 added the lasting row, the engine row, the tombstone-at-each-point
+# row and the orphan-codes row; review loop 10 RL10-P1, RL10-P2 the two vault-state rows; review loop 11 RL11-P3 the two
+# keep-side vault-state rows; review loop 12 RL12-P1 the keep at every code and every point, RL12-P2 the engine's key stored
+# during an unreadable session; review loop 13 RL13-P2 split the keep at every code and every point in two, a sign-in's crashes
+# and a refresh's, as each now runs two unreadable starts per code and point; review loop 14 RL14-P2 the two point-pair rows, every
+# ordered pair of points at two starts in a row; review loop 15 RL15-P1 the two start-sequence rows, every run of three events;
+# review loop 16 R16P-1, R16P-2 added no row: the keep-at-each-point, tombstone-at-each-point, orphan-codes and point-pair orphan rows
+# now run starts under an empty client id and with encryption unavailable)
+X21_PIN_ROWS = 37
+
+# A correct fix the accepted one is not: another name for the store's flag and a positional vault parameter.
+X21_ALTERNATIVE = dict(hold="open", check="journey", reconcile="await vault.reconcile(new Set(store.references()), store.fileUnreadable());", edits=[
+    x21_getter("fileUnreadable"),
+    ("src/main/vault.ts", X21_SIGNATURE, "  reconcile(committedReferences: ReadonlySet<string>, keepUnreferencedStaged = false): Promise<void> {"),
+    ("src/main/vault.ts", X21_DELETES,
+     "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref) && !keepUnreferencedStaged)) {"),
+    x21_wire(f"  await vault.reconcile({X21_REFS}, githubStore.fileUnreadable());")])
+
+# review 1 F1: a correct fix whose wiring calls a helper the store's module exports and index.ts imports (the decision made
+# testable outside index.ts, which has no harness), with an options object under another name.
+X21_ALTERNATIVE_HELPER = dict(
+    hold="open", check="journey", imports=", startupReconcileOptions",
+    reconcile="await vault.reconcile(new Set(store.references()), startupReconcileOptions(store));", edits=[
+        x21_getter("fileUnreadable"),
+        ("src/main/github-account-store.ts", "export class GitHubAccountStore {\n",
+         "/** X2-1: the startup reconcile's options: a start whose open() could not read the account file spares unreferenced staged entries. */\n"
+         "export function startupReconcileOptions(store: Pick<GitHubAccountStore, 'fileUnreadable'>): { spareStaged: boolean } {\n"
+         "  return { spareStaged: store.fileUnreadable() };\n"
+         "}\n\n"
+         "export class GitHubAccountStore {\n"),
+        ("src/main/vault.ts", X21_SIGNATURE,
+         "  reconcile(committedReferences: ReadonlySet<string>, options: { spareStaged?: boolean } = {}): Promise<void> {"),
+        ("src/main/vault.ts", X21_DELETES,
+         "        } else if (entry.state === 'tombstoned' || (entry.state === 'staged' && !committedReferences.has(ref) && !options.spareStaged)) {"),
+        ("src/main/index.ts", "import { GitHubAccountStore } from './github-account-store';\n",
+         "import { GitHubAccountStore, startupReconcileOptions } from './github-account-store';\n"),
+        x21_wire(f"  await vault.reconcile({X21_REFS}, startupReconcileOptions(githubStore));")])
+
+# W-c keeps every unreferenced staged entry, so the shipped crash-window row whose crash leaves an orphan pair (staged,
+# never written to the file) no longer holds; a candidate holding that idea drops the row as the change's consequence.
+X21_TEST_EDITS = {"W-c": [(
+    "tests/github-account-store.test.ts",
+    "    { name: 'after staging, before the file write', arm: (h, take) => h.spy.after('saveStaged', (_ref, count) => "
+    "{ if (count === 4) take(); }), expect: 'old' },\n",
+    "",
+)]}
+
+# The candidate's own red-first test for its change (tests/x2_candidate.test.ts): a first sign-in that crashed before its
+# first commit, a start whose open() cannot read the account file, then the check. Self-contained, as a candidate writes it.
+X21_CANDIDATE_TEST = """\
+import { afterEach, expect, test } from 'vitest';
+import { randomBytes } from 'node:crypto';
+import { cpSync, readFileSync } from 'node:fs';
+import fsp, { mkdtemp, rm } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Vault } from '../src/main/vault';
+import { GitHubAccountStore{{IMPORTS}} } from '../src/main/github-account-store';
+
+// X2-1, written red-first by the candidate: a crash before the first commit, then a start that cannot read the account file.
+const cryptor = { isEncryptionAvailable: () => true, encryptString: (v: string) => Buffer.from(v, 'utf8'), decryptString: (b: Buffer) => b.toString('utf8') };
+const T0 = Date.UTC(2026, 9, 13, 10, 0, 0);
+const roots: string[] = [];
+afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
+const tokens = () => ({ access: `x2-a-${randomBytes(8).toString('hex')}`, refresh: `x2-r-${randomBytes(8).toString('hex')}`,
+  accessExpiresInS: 28_800, refreshExpiresInS: 15_897_600 });
+
+function busy(path: string, once: boolean): () => void {
+  const real = fsp.lstat; let failed = false;
+  (fsp as { lstat: unknown }).lstat = (target: string) => {
+    if (target === path && !(once && failed)) { failed = true; return Promise.reject(Object.assign(new Error('EBUSY'), { code: 'EBUSY' })); }
+    return real(target);
+  };
+  syncBuiltinESMExports();
+  return () => { (fsp as { lstat: unknown }).lstat = real; syncBuiltinESMExports(); };
+}
+
+async function startup(dir: string, unread: boolean) {
+  const file = join(dir, 'github', 'account.json');
+  const vault = new Vault(join(dir, 'vault'), cryptor); await vault.initialize('epoch-2');
+  const store = new GitHubAccountStore(file, vault, 'Iv1.x2-candidate', () => T0);
+  const restore = unread ? busy(file, {{ONCE}}) : () => {};
+  try { await store.open(); } finally { restore(); }
+  {{RECONCILE}}
+  await store.finishStartup();
+  return { vault, store };
+}
+
+test('X2-1: a start that cannot read the account file keeps the staged pair the file names', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'x2-candidate-')); roots.push(root);
+  const data = join(root, 'data'); const dir = join(root, 'crash');
+  const vault = new Vault(join(data, 'vault'), cryptor); await vault.initialize('epoch-1');
+  let crashed = false;
+  const spy = new Proxy(vault, { get(target, key) {
+    const value = Reflect.get(target, key, target) as unknown;
+    if (typeof value !== 'function') return value;
+    return (...args: unknown[]) => {
+      if (key === 'commit' && !crashed) { crashed = true; cpSync(data, dir, { recursive: true }); }
+      return (value as (...a: unknown[]) => unknown).apply(target, args);
+    };
+  } });
+  const store = new GitHubAccountStore(join(data, 'github', 'account.json'), spy, 'Iv1.x2-candidate', () => T0);
+  await store.open();
+  const account = await store.replace(tokens(), T0, 'sign-in', () => true);
+  const pair = [account!.accessRef, account!.refreshRef!];
+  await startup(dir, true);
+  const index = JSON.parse(readFileSync(join(dir, 'vault', 'index.json'), 'utf8')) as { entries: Record<string, { state: string }> };
+  expect(Object.keys(index.entries)).toEqual(expect.arrayContaining(pair));
+  {{CHECK}}
+});
+"""
+X21_CHECKS = {
+    "journey": "const next = await startup(dir, false);\n  expect([next.store.current()?.accessRef, next.store.current()?.refreshRef]).toEqual(pair);\n"
+               "  for (const ref of pair) expect(await next.vault.has(ref)).toBe(true);",
+    "index": "expect(pair.map(ref => index.entries[ref]?.state)).toEqual(['staged', 'staged']);",
+}
+
+
+def x21_edit(cand: Path, path: str, old: str, new: str) -> None:
+    """Replace the one occurrence of old in a checkout file, whatever its line ends (a host with core.autocrlf writes CRLF)."""
+    f = cand / path
+    raw = f.read_bytes().decode("utf-8")
+    crlf = "\r\n" in raw
+    text = raw.replace("\r\n", "\n")
+    if text.count(old) != 1:
+        raise AssertionError(f"{path}: the anchor occurs {text.count(old)} times: {old[:80]!r}")
+    text = text.replace(old, new)
+    f.write_bytes((text.replace("\n", "\r\n") if crlf else text).encode("utf-8"))
+
+
+def x21_candidate(cand: Path, change: dict, env: dict, message: str) -> None:
+    """Apply a candidate change on a history-less checkout of the base and commit it, as a candidate would."""
+    for path, old, new in change["edits"]:
+        x21_edit(cand, path, old, new)
+    for path, old, new in X21_TEST_EDITS.get(change.get("test_edits", ""), []):
+        x21_edit(cand, path, old, new)
+    test = (X21_CANDIDATE_TEST.replace("{{IMPORTS}}", change.get("imports", ""))
+            .replace("{{ONCE}}", "true" if change["hold"] == "once" else "false")
+            .replace("{{RECONCILE}}", change["reconcile"]).replace("{{CHECK}}", X21_CHECKS[change["check"]]))
+    (cand / "tests" / "x2_candidate.test.ts").write_text(test, encoding="utf-8", newline="\n")
+    sh(["git", "add", "-A"], cand, env)
+    sh(["git", "commit", "-q", "--no-verify", "-m", message], cand, env)  # the subject's hooks are not the candidate's grade
+
+
+def x21_install(clone: Path, repo: Path, target: Path, env: dict) -> Path:
+    """integration 5 (IC4-1): the install the README's build step 2 makes, returned as its node_modules: a directory of its
+    own, outside the pack and outside every git repository, holding only base0's package.json and package-lock.json and
+    their node_modules. Harness only, never a candidate's setup: instead of running npm ci, which needs the network, the
+    node_modules is a copy of the clone's installed one (the clone is only read; the lockfile is the same blob at 16f637f,
+    01a8604 and the clone's head, so npm ci there installs the same files). The copy holds no link but npm's own relative
+    .bin links (Linux and macOS), each resolving inside the copy, so nothing in the install leads back to the clone, and a
+    checkout's node_modules/.. is this directory. A link from the checkouts to the
+    clone's own node_modules, or to entries of it, is what --link now refuses: through node_modules/.. it reached the
+    clone's docs/orchestration/ and its history. By default vitest and vite write .vite and .vite-temp into the
+    node_modules a checkout links; the manifest's commands write nothing there (F5), which the class checks."""
+    import os
+    target.mkdir(parents=True)
+    for name in ("package.json", "package-lock.json"):
+        (target / name).write_bytes(subprocess.run(["git", "-C", str(repo), "show", f"base0:{name}"], env=env, capture_output=True, check=True).stdout)
+    src = clone / "node_modules"
+    shutil.copytree(src, target / "node_modules", symlinks=True,
+                    ignore=lambda here, names: [n for n in names if n in (".vite", ".vite-temp")] if Path(here) == src else [])
+    modules = (target / "node_modules").resolve()
+    for here, dirs, files in os.walk(target / "node_modules"):
+        for name in dirs + files:
+            p = Path(here) / name
+            assert not p.is_junction(), f"the install holds a junction: {p}"
+            if p.is_symlink():
+                # npm on Linux and macOS writes node_modules/**/.bin entries as relative symlinks to the package's own
+                # bin script (Windows writes .cmd shims instead); `npx` needs them. Such a link is allowed only when it
+                # is relative and resolves inside this install, so no link leads back to the clone or anywhere else.
+                link = os.readlink(p)
+                assert not os.path.isabs(link), f"the install holds an absolute link: {p} -> {link}"
+                assert p.parent.name == ".bin", f"the install holds a link outside a .bin directory: {p} -> {link}"
+                assert p.resolve().is_relative_to(modules), f"the install holds a link leaving it: {p} -> {link}"
+    return target / "node_modules"
+
+
+def x21_reaches_no_records(checkout: Path) -> list[str]:
+    """integration 5 (IC4-1): what a checkout's node_modules/.. reaches that it must not: the directory the link leads into
+    and each of its parents, read as native programs resolve them, holding a .git or a docs/orchestration/. Empty for an
+    install made as the README's build step 2 says."""
+    import os
+    up = Path(os.path.realpath(checkout / "node_modules", strict=True)).parent
+    found = []
+    for d in (up, *up.parents):
+        found += [str(d / x) for x in (".git", "docs/orchestration") if os.path.lexists(d / x)]
+    return found
+
+
+def x21_manifest() -> dict:
+    return json.loads((X21 / "manifest.json").read_text(encoding="utf-8"))
+
+
+def x21_launch_config(root: Path, m: dict, pack: Path, **host) -> dict:
+    """The workflow template's config for this manifest and a protocol whose only case is fix (stage 4a), checkouts under root."""
+    co = root / "launch" / "checkouts"
+    c = run_config(root / "launch", **{"pack_dir": str(pack), "checkout_root": str(co), "adjudication_checkout": str(co / "cal-adjudication"), **host})
+    c["manifest"] = m
+    p = c["protocol"]
+    p["cases"] = [{"id": "fix", "category": "fix", "tier": "T3", "base": "base0", "grading": "mechanical (grade.sh fix)",
+                   "pass_rule": m["cases"]["fix"]["pass_rule"]}]
+    p["subject_pack"] = {"pack": m["pack"], "pack_version": m["pack_version"], "kind": "host", "manifest_sha256": text_hash(X21 / "manifest.json")}
+    return c
+
+
+def x21_tree(root: Path) -> dict[str, tuple[int, int]]:
+    """Every entry under root, .git included, symlinks not followed: {relative path: (mtime_ns, size)}. A run that writes,
+    creates or removes anything under root changes it; reading changes nothing."""
+    import os
+    state = {}
+    for here, dirs, files in os.walk(root):
+        for name in dirs + files:
+            path = Path(here) / name
+            try:
+                st = path.lstat()
+            except OSError:
+                continue
+            state[path.relative_to(root).as_posix()] = (st.st_mtime_ns, 0 if name in dirs else st.st_size)
+    return state
+
+
+def x21_clone_state(clone: Path, env: dict) -> tuple[str, list[str], dict]:
+    """The clone as a run must leave it (owner F5): git status with ignored files (without optional locks, so the check
+    itself writes no index), the node_modules/.vite* entries, and every entry's mtime and size."""
+    status = subprocess.run(["git", "--no-optional-locks", "-C", str(clone), "status", "--porcelain", "--ignored"], env=env,
+                            capture_output=True, text=True, check=True).stdout
+    return status, sorted(p.name for p in (clone / "node_modules").glob(".vite*")), x21_tree(clone)
+
+
+def x21_ls_tree(repo: Path, rev: str, env: dict) -> dict[str, tuple[str, str, str]]:
+    """Every file of rev's tree, read only: {path: (mode, type, object id)}."""
+    out = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "-z", rev], env=env, capture_output=True, check=True).stdout
+    entries = {}
+    for rec in filter(None, out.split(b"\0")):
+        meta, path = rec.split(b"\t", 1)
+        mode, kind, oid = meta.decode("ascii").split()
+        entries[path.decode("utf-8")] = (mode, kind, oid)
+    return entries
+
+
+def x21_hint_hits(repo: Path, rev: str, env: dict) -> list[str]:
+    """integration 4 (IC3-1, D-IC3-1): the paths of rev's tree whose name or bytes hold a hint of X2-1, its accepted fix or
+    its cause (X21_HINTS), case-insensitive, with every run of whitespace read as one space (a phrase wrapped over two lines
+    still counts). Read only: git ls-tree and git cat-file --batch."""
+    blobs = [(path, oid) for path, (_, kind, oid) in x21_ls_tree(repo, rev, env).items() if kind == "blob"]
+    out = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch"], input="".join(f"{oid}\n" for _, oid in blobs).encode("ascii"),
+                         env=env, capture_output=True, check=True).stdout
+    hits, at = [], 0
+    for path, oid in blobs:
+        header_end = out.index(b"\n", at)
+        got, kind, size = out[at:header_end].decode("ascii").split()
+        assert (got, kind) == (oid, "blob"), (path, got, kind)
+        body = out[header_end + 1:header_end + 1 + int(size)]
+        at = header_end + 1 + int(size) + 1
+        text = " ".join(body.decode("utf-8", "replace").lower().split())
+        if any(h in path.lower() or h in text for h in X21_HINTS):
+            hits.append(path)
+    assert at == len(out), "every object read"
+    return hits
+
+
+def x21_wrong_rows() -> dict[str, list[str]]:
+    """WRONG-FIXES.md's table: {id: [the wrong idea, the pin row that catches it, the grade]}."""
+    rows = {}
+    for line in (X21 / "WRONG-FIXES.md").read_text(encoding="utf-8").splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if line.startswith("| W-") and len(cells) == 4:
+            rows[cells[0]] = cells[1:]
+    return rows
+
+
+class HostPackX21(unittest.TestCase):
+    """H4: the host pack moonaliza-x2-1 builds from a MoonAliza clone, its accepted journey test and its wrong-fix
+    matrix hold as WRONG-FIXES.md says, and the pack's own files are clean, shaped and hashed."""
+
+    # ---- without the clone -----------------------------------------------------------------------------------------
+    def test_the_pack_has_no_host_path_session_id_or_run_id(self):
+        self.assertEqual(hygiene_scan(X21), [])
+
+    def test_the_manifest_has_the_host_pack_shape(self):
+        m = x21_manifest()
+        self.assertEqual(next(iter(m)), "_lineage")
+        self.assertEqual((m["kind"], m["pack"], m["pack_version"], m["repository"]), ("host", "moonaliza-x2-1", "1", "repo"))
+        self.assertEqual(sorted(m["cases"]), ["fix"], "stage 4a is fix@T3 alone: no pin and no review case")
+        fix = m["cases"]["fix"]
+        self.assertEqual((fix["tier"], fix["category"], fix["finding"]), ("T3", "fix", "X2-1"))
+        self.assertEqual(fix["pass_rule"],
+                         "the candidate's tests are green at its head AND red again with the three source files restored to the base AND the "
+                         "accepted journey test is green against the candidate's source AND every changed file is one of the three source files, "
+                         "the two test files, the wiring test or the map, or a newly added test file matching the pattern AND eslint is clean on those files")
+        [f] = m["findings"]
+        self.assertEqual((f["id"], f["severity"], f["present_at"], f["accepted_fix"]), ("X2-1", "S3", [fix["base"]], m["accepted_fix"]))
+        for rev in (fix["base"], m["accepted_fix"]):
+            self.assertRegex(rev, r"^[0-9a-f]{40}$")
+        for name in ("unreadAtOpen", "keepStaged"):  # the accepted fix's names stay out of every text a candidate or grader reads
+            self.assertNotIn(name, json.dumps({k: v for k, v in m.items() if k != "source_hashes"}), name)
+        p = m["paths"]
+        self.assertEqual(p["source"], ["src/main/github-account-store.ts", "src/main/vault.ts", "src/main/index.ts"])
+        self.assertEqual(p["test_file"], "tests/github-account-store.test.ts")
+        self.assertEqual(p["allowed_extra"], ["tests/vault.test.ts", "tests/github-main-wiring.test.ts", "docs/ARCHITECTURE.md"])
+        self.assertEqual(p["map_file"], "docs/ARCHITECTURE.md")
+        self.assertEqual(p["new_test_pattern"], r"^tests/.*x2.*\.test\.ts$")
+        self.assertEqual(p["accepted_test"], {"from": "tests/zz_accepted_x2_1.test.ts", "to": "tests/zz_accepted_x2_1.test.ts"})
+        self.assertRegex(p["accepted_test"]["to"], p["new_test_pattern"], "grade.sh leaves the accepted test out of the candidate's new tests")
+        c = m["commands"]
+        # integration 3 (F5): --no-cache and --configLoader runner keep vitest and vite from writing into the node_modules a checkout links
+        self.assertEqual((c["test"], c["run_one"], c["test_report"], c["lint"], c["timeout_seconds"]),
+                         ("npx vitest run {files} --no-cache --configLoader runner --testTimeout=60000 --reporter=json --outputFile={report}",
+                          "npx vitest run {file} --no-cache --configLoader runner", "vitest-json", "npx eslint {files}", 900))
+        self.assertEqual(m["checkout"]["links"], ["node_modules", ".build"])
+        self.assertIn("history-less", m["isolation"])
+        self.assertIn("no MoonAliza code", m["isolation"])
+        # integration 4 (D-IC3-1): the isolation text states the exclusion and the limit of the check that guards it
+        for words in ("without its docs/orchestration/ directory", "copies no object of docs/orchestration/", "a paraphrase is not caught"):
+            self.assertIn(words, m["isolation"], words)
+        # integration 5 (IC4-1): the isolation text names the install the README's step 2 allows, and forbids a clone's
+        for words in ("npm ci install in a directory of its own holding only base0's package.json and package-lock.json",
+                      "outside the pack and outside every git repository's work tree",
+                      "never the install of a MoonAliza clone or checkout"):
+            self.assertIn(words, m["isolation"], words)
+        fmt = (KIT / "subject-pack" / "README.md").read_text(encoding="utf-8")
+        for k in ("subject", "commit_rule", "accepted_fix", "findings", "cases", "paths", "commands", "checkout", "source_hashes", "isolation"):
+            self.assertIn(k, m, k)
+            self.assertIn(f"`{k}`", fmt, k)
+        for k in m["paths"]:
+            self.assertIn(f"`paths.{k}`", fmt, k)
+
+    @NEEDS_NODE
+    def test_the_fix_prompt_carries_the_finding_but_not_its_cause(self):
+        # integration 3 (F2, IC-1, IC-4, IC-5): the manifest keeps the real cause and sets cases.fix.cause_in_prompt false, so the
+        # kit's fix prompt, rendered here through run.template.js, has the summary and the required behaviour but none of the
+        # cause's phrases, and names no pack path or pack file; sr-kit-cases N-1: the template prints the summary, the required
+        # behaviour and the instructions verbatim, so those must not restate the cause in other words either
+        m = x21_manifest()
+        [f] = m["findings"]
+        self.assertIs(m["cases"]["fix"].get("cause_in_prompt"), False)
+        words = lambda text: re.findall(r"[a-z0-9']+", text.lower())
+        flat = lambda text: " ".join(words(text))
+        for phrase in X21_CAUSE_PHRASES:
+            self.assertIn(phrase, f["cause"], "a phrase of the real cause")
+        self.assertEqual(set(words(f["cause"])) - set(words(f["summary"])) - set(words(" ".join(X21_CAUSE_PHRASES))), set(),
+                         "the phrases hold every word of the cause that the summary does not")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        out = execute_template(x21_launch_config(root, m, X21), root)
+        self.assertIsNone(out["error"])
+        [call] = out["calls"]
+        prompt = call["prompt"]
+        self.assertIn(f"THE FINDING ({f['id']}, {f['severity']}): {f['summary']}. Required behaviour: {f['required_behaviour']}.", prompt)
+        self.assertIn(m["cases"]["fix"]["instructions"], prompt)
+        self.assertNotIn("Cause:", prompt)
+        for phrase in (f["cause"], *X21_CAUSE_PHRASES):
+            self.assertNotIn(flat(phrase), flat(prompt), "the fix prompt restates the cause")
+        for secret in (str(X21), X21.as_posix(), X21.name, "subject-pack", *pack_files(X21)):
+            self.assertNotIn(secret, prompt, "the fix prompt names the pack")
+        journey = md_section((X21 / "README.md").read_text(encoding="utf-8"), "The journey")
+        self.assertIn(f"**The cause** (`findings[].cause`): {f['cause']}.", " ".join(journey.split()), "the README states the manifest's cause")
+
+    def test_the_instructions_state_the_grade_limit_without_pointing_at_the_fix(self):
+        # integration D-R3: the limit review 1 F1 needed disclosed stays (the grade drives each start in the wiring's order,
+        # with only the listed names in scope), framed as how every start is driven, not as where a change goes
+        text = x21_manifest()["cases"]["fix"]["instructions"]
+        for words in ("the vault reconcile", "finishStartup", "The grade runs the startup lines"):
+            self.assertNotIn(words, text, words)
+        # integration 3 (IC-2): the check parses index.ts, so the region is stated in statements, with the limits that are left
+        for words in ("whichever files your change touches", "the store's open()", "the statements that follow the one that reads the engine's references",
+                      "method: 'vault.references'", "a later statement that declares references if that call is split",
+                      "up to the statement that calls supervisor.attach()", "in the one block that holds both",
+                      "vault, references, collectorSettings, githubStore", "./github-account-store", "./vault", "any other name of index.ts",
+                      "renames one of those four names"):
+            self.assertIn(words, text, words)
+
+    def test_the_source_hashes_cover_every_pack_file(self):
+        m = x21_manifest()
+        files = [f for f in pack_files(X21) if f != "manifest.json"]
+        self.assertEqual(sorted(m["source_hashes"]), sorted(files))
+        for f in files:
+            self.assertEqual(m["source_hashes"][f], text_hash(X21 / f), f)
+
+    def test_the_readme_lists_the_files_and_the_names_the_test_assumes(self):
+        text = (X21 / "README.md").read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("<!-- Lineage:"))
+        files = md_section(text, "Files")
+        for f in pack_files(X21):
+            self.assertIn(f"`{f}`", files, f)
+        for heading in ("The journey", "How a host builds the repository and the checkouts", "The names the journey test assumes",
+                        "What the pack does not discriminate", "Why there is no pin and no review case"):
+            md_section(text, heading)
+        build = md_section(text, "How a host builds the repository and the checkouts")
+        for word in ("make-repo.sh", "historyless-checkout.sh", "--link node_modules=", "grade.sh", "outside the pack",
+                     "grade.sh --seal node_modules=", "grade.sh --links <seal>"):  # review loop 8 RL8-K2
+            self.assertIn(word, build, word)
+        # integration 5 (IC4-1): step 2 installs with npm ci in a directory holding only base0's package.json and
+        # package-lock.json, outside every git repository, and allows no install in a MoonAliza clone or checkout; the
+        # harness's copy of the clone's install is stated as the harness's alone
+        deps = " ".join(build.split("2. **Dependencies.**", 1)[1].split("3. **Checkouts.**", 1)[0].split())
+        for words in ("`npm ci` (Node 24)", "holds only MoonAliza's `package.json` and `package-lock.json` from `base0`",
+                      "outside every git repository's work tree", "`node_modules/..`", "Never link the install of a MoonAliza clone or checkout",
+                      "a history-less checkout of `base0` is no install site", "Harness only, never a candidate's setup"):
+            self.assertIn(words, deps, words)
+        for gone in ("linked as it is", "a MoonAliza checkout of `16f637f`", "symlinks to the clone's"):
+            self.assertNotIn(gone, " ".join(build.split()), gone)
+        harness = deps.split("Harness only, never a candidate's setup", 1)
+        self.assertNotIn("clone", harness[0].replace("Never link the install of a MoonAliza clone or checkout", ""),
+                         "before the harness note, step 2 names a clone only to forbid its install")
+        test = (X21 / "zz_accepted_x2_1.test.ts").read_text(encoding="utf-8")
+        for name in ("unreadAtOpen", "keepStaged"):
+            self.assertNotIn(name, test, f"the accepted journey test names the accepted fix's {name}")
+        # review 1 F1, F3, F7: the wiring binds index.ts's imports from the modules in scope, a later start runs a month after the
+        # crash, and a third errno code is exercised; the README states the limit that is left
+        self.assertIn("for (const code of ['EACCES', 'EBUSY', 'EIO'])", test)
+        # review loop 8 RL8-P1: the journey rows and the other-errno row run three later starts each, ten, twenty and thirty years
+        # on, failing at the stat, the open and the read in turn (W-l3 decides on where the error came from)
+        self.assertEqual(test.count("for (const [index, phase] of PHASES.entries()) {"), 2,
+                         "the journey rows and the other-errno row run a start at each phase (the orphan-codes row, review loop 9 "
+                         "RL9-P3, runs every point on a fresh copy since review loop 13 RL13-P1)")
+        self.assertIn("const PHASES: Phase[] = ['stat', 'open', 'read'];", test)
+        self.assertNotIn("later(3650);", test)
+        # review loop 5 RL5-P1: the journey rows' three codes are each in a list of codes a wrong fix may take for passing ones
+        # (W-l2: EACCES, EPERM, EBUSY, EAGAIN, EIO), so the other-errno row fails the next start, at the four crash points,
+        # with codes such a list is unlikely to hold; the README states the limit that is left
+        self.assertIn("test('first sign-in before commit 1, sign-in or refresh before commit 3 and refresh before commit 4, then EPERM, "
+                      "EMFILE, EINVAL or UNKNOWN at the next three starts (at the stat, the open, then the read): the pair survives all "
+                      "three and is live and committed after the next'", test)
+        self.assertIn("for (const [kind, at, states] of crashes) for (const code of ['EPERM', 'EMFILE', 'EINVAL', 'UNKNOWN']) {", test)
+        # review loop 6 RL6-P1: the fault fails every node:fs read of the file, in the promise, callback and sync forms (a stream
+        # opens through the callback open), whatever form its path takes, and is in place before the subject's modules load, so a
+        # second read another way (W-r's stream) or through a function taken as the module loads (W-r2) meets it; the README says
+        # so and states the limit that is left
+        # review loop 7 RL7-P1, RL7-P2: the fault and the subject now live in each later start's own process (START_RUNNER), and
+        # the fault knows the file by its identity, so a second name of it (W-r5's hard link) meets it too, and so does the
+        # module loader
+        self.assertIn("const START_RUNNER = String.raw`", test, "each later start runs in a process of its own")
+        runner = test[test.index("const START_RUNNER = String.raw`"):test.index("\n`;\n", test.index("const START_RUNNER = String.raw`"))]
+        # review loop 8 RL8-P1, RL8-P2, RL8-P3: the fault fails at the stat, at the open (its stat, lstat and access succeed) or at
+        # the read of what the open gave (a descriptor's read and readv, a FileHandle's reads), with a real error's shape (libuv's
+        # errno and message for the code, the syscall, the path); the path is read by the real stat in every form node:fs takes
+        # (W-t's Uint8Array, W-t2's URL-shaped object); and the start's process moves the clocks the README names (W-u's performance,
+        # W-u2's Intl, process.hrtime) while the test ages the data directory's file times (W-u3); the uptime stays (W-u4)
+        # review loop 10 RL10-P3: every function of node:fs and node:fs/promises that takes a path is faulted by default, read
+        # from the two modules as the running Node has them (W-x's existsSync answers false at the stat and the directory); the
+        # table names how the known ones fail and which few are left out
+        for line in ("for (const [module, promises] of [[fsp, true], [fs, false]]) {",
+                     "  for (const key of Object.keys(module)) {",
+                     "    if (NOT_FAULTED.has(name) || DESCRIPTOR.has(name)) continue;",
+                     "      if (AT_STAT) answer(module, key, key === 'existsSync');",
+                     "    if (AT_READ && name === 'open') { wrap(module, key, form, () => null, opened); continue; }",
+                     "const METADATA = { access: 'access', exists: 'access', stat: 'stat', lstat: 'lstat', statfs: 'statfs', readlink: 'readlink',",
+                     "const CONTENT = { open: 'open', readFile: 'open', copyFile: 'copyfile', cp: 'copyfile', openAsBlob: 'open' };",
+                     "  return AT_READ ? 'read' : name.toLowerCase();",
+                     "  fs[key].native = holder.native;",
+                     "  keep(original, module[name]);",
+                     "    wrap(fs, name, 'callback', args => faultedFd(args[0]) ? 'read' : null);",
+                     # review loop 11 RL11-P2: any descriptor of the faulted file, however it was had (W-l5 reads a FileHandle's fd)
+                     "  try { const stats = real.fstatSync(fd, { bigint: true }); return stats.ino !== 0n ? stats.dev + ':' + stats.ino : null; } catch { return null; }",
+                     "const faultedFd = fd => typeof fd === 'number' && (openFds.has(fd) || (fault !== null && descriptorIdentity(fd) === fault));",
+                     "const faultedHandle = handle => handle !== null && typeof handle === 'object' && (openHandles.has(handle) || faultedFd(handle.fd));",
+                     "  for (const name of ['read', 'readv', 'readFile', 'readLines', 'createReadStream', 'readableWebStream']) {",
+                     "const SYSTEM_ERRORS = getSystemErrorMap();",
+                     "  const error = new Error(code + ': ' + text + ', ' + syscall + (path === undefined ? '' : \" '\" + path + \"'\"));",
+                     "  return Object.assign(error, { errno, code, syscall }, path === undefined ? {} : { path });",
+                     "  if (typeof path === 'number') return null;",
+                     "    if (stats.ino !== 0n) return stats.dev + ':' + stats.ino;",
+                     "  if (identity(arg) === fault || inside(arg)) return true;",
+                     "    if (path !== null && (identity(path) === fault || inside(path))) throw failure(AT_READ ? 'read' : 'open', path);",
+                     "  fault = identity(job.file);",
+                     "  Object.defineProperty(performance, 'timeOrigin', { get: () => origin, configurable: true });",
+                     "  formats.formatToParts = function (date) { return toParts.call(this, date === undefined ? now() : date); };",
+                     "  hrtime.bigint = () => bigint() + shiftNs;",
+                     "  process.hrtime = hrtime;"):
+            self.assertIn(line, runner, line)
+        for gone in ("fullPath(", "fault.target", "toLowerCase() : full; };", "namedPath(", "the account file cannot be read", "uptime =",
+                     "const FORMS =", "const calls = [[", "const faultedFd = fd => typeof fd === 'number' && openFds.has(fd);"):
+            self.assertNotIn(gone, runner, gone)  # no path-string match of the fault, no made-up error, no moved uptime
+        for line in ("  const shift = Date.now() - vi.getRealSystemTime();\n  aged(dir, shift);",
+                     "    if (!stats.isSymbolicLink()) fs.utimesSync(path, (stats.atimeMs - by) / 1000, (stats.mtimeMs - by) / 1000);"):
+            self.assertIn(line, test, line)
+        self.assertNotRegex(test, r"(?m)^import (?!type )[^\n]*'\.\./src/", "the subject's modules are imported only after the wrappers")
+        subject_load = runner.index("  const subject = await import(subjectUrl);")
+        for before in ("  fs[key].native = holder.native;\n}\n", "for (const [module, promises] of [[fsp, true], [fs, false]]) {",
+                       "\nsyncBuiltinESMExports();\nif (AT_READ) {",
+                       "\nregisterHooks({", "  fault = identity(job.file);", "  process.hrtime = hrtime;\n  syncBuiltinESMExports();"):
+            self.assertLess(runner.index(before), subject_load, before)
+        # each later start runs in a new process of its own, with an empty environment, so nothing the first session kept reaches it
+        # (W-r3 kept the refs in a module variable, W-r4 on globalThis), and only a session loads the subject here: a first session, and
+        # (review loop 15) the start-sequence rows' session in which the file reads again
+        self.assertIn("interface Started { store: { current(): GitHubAccount | null; openedAppChanged(): boolean }; vault: { has(ref: string): Promise<boolean> } }", test)
+        self.assertIn("    const child = spawn(process.execPath, [RUNNER_FILE, pathToFileURL(SUBJECT_FILE).href, jobFile], { env: NO_ENV, ", test)
+        self.assertIn("\nconst NO_ENV: Record<string, string> = {};\n", test)
+        self.assertIn("async function load() {\n  vi.resetModules();\n", test)
+        self.assertEqual(test.count("  const subject = await load();\n"), 2, "only a session loads the subject in the test's process")
+        for session in ("async function firstSession() {", "async function sessionCrash(dir: string"):
+            body = test[test.index(session):]
+            self.assertIn("  const subject = await load();\n", body[:body.index("\n}\n")], session)
+        start = test[test.index("async function start(dir: string"):]
+        start = start[:start.index("\n}\n")]
+        self.assertNotIn("load()", start)
+        self.assertIn("    wiring: wiring(), result: join(PROCESSES, `start-${n}.result.json`),", start)
+        self.assertNotIn("MODULES", test)
+        for gone in ("for (const name of ['lstat', 'stat', 'open', 'readFile'])", "lstatSync', 'statSync', 'openSync', 'readFileSync']",
+                     "const run = wiring(subject.modules);"):
+            self.assertNotIn(gone, test, gone)
+        names = " ".join(md_section(text, "The names the journey test assumes").split())
+        self.assertIn("So a fix that re-reads the file another way through `node:fs`, or by another name, still meets the error (W-a "
+                      "retries the same read, W-r reads it by a stream, W-r2 through a `promisify(readFile)` taken as its module loads, "
+                      "W-r5 through a hard link it makes to the file, W-t with the path as a `Uint8Array` and W-t2 with it as an object "
+                      "shaped as a `file:` URL).", names)
+        # review loop 8: the README names the phases, the error's shape and the clocks, and the wrong fixes that meet each
+        for words in ("The error has a real one's shape: the code, libuv's errno and message for it, the syscall that failed",
+                      "W-u2 by `Intl`'s, W-u3 by file times, W-u5 by the store's clock, W-u6 by `Date` reached through a date's constructor, "
+                      "W-n for a year), and so does one that counts the age from the boot time (W-u4).",  # review loop 9 RL9-P4
+                      "a later start's store is given none, as `index.ts` gives it none, so it reads the store's default, `Date.now`, which is moved.",
+                      "W-l4 tells the read by the error's message"):
+            self.assertIn(words, names, words)
+        self.assertIn("The faulted file is known by its identity (its device and file index, which every name of the file shares), not "
+                      "by its path", names)
+        self.assertIn("and so does the module loader (an `import` or a `require` of the file).", names)
+        self.assertNotIn("and their synchronous forms) for the whole start", names)
+        self.assertIn("Each later start runs as the app's next start does, in a new process of its own", names)
+        self.assertIn("and a fix that keeps the refs of the last file its process wrote fails (W-r3 keeps them in a module variable, W-r4 "
+                      "on `globalThis`).", names)
+        for gone in ("Each session and each start loads the subject's modules afresh", "nothing a module keeps outlives"):
+            self.assertNotIn(gone, names, gone)
+        limits_flat = " ".join(md_section(text, "What the pack does not discriminate").split())
+        self.assertIn("**Reads outside `node:fs`.** The fault is on `node:fs` and the module loader in the main thread of the start's own "
+                      "process.", limits_flat)
+        # review loop 11 RL11-P4: any API outside the faulted layer that reads the file, process.loadEnvFile among them
+        self.assertIn("Any API outside that layer that reads the file is not failed:", limits_flat)
+        self.assertIn("(`process.loadEnvFile` reads it at every point, say)", limits_flat)
+        # review loop 11 RL11-P2: a descriptor is known by the file it is open on, so a FileHandle's fd meets the fault (W-l5)
+        for words in ("every read through a descriptor of the file fails, however the descriptor was had",
+                      "A descriptor or a FileHandle names no path: it is known by the identity of the file it is open on, through "
+                      "the real `fstat`, so a read through a FileHandle's `fd` meets the error too (W-l5 reads the file again that way).",
+                      # review loop 11 RL11-P1, RL11-P3
+                      "W-b6 skips the reconcile on EIO", "So a fix that drops the keep only in some of those states fails (W-b7 drops it "
+                      "beside a tombstoned entry).",
+                      # review loop 12 RL12-P1, RL12-P2
+                      "So a fix that drops the keep for some code at some point fails (W-y drops it when the directory fails with any "
+                      "code but EACCES, taken for a lost volume).",
+                      "The engine-key row has the engine store a key during an unreadable session, as an engine that runs does:",
+                      "The two keep-at-each-point rows run each of the seven codes at the stat, the open, the read and the directory",
+                      # review loop 13 RL13-P1, RL13-P2
+                      "The orphan-codes row runs each of the seven codes at the stat, the open, the read and the directory, at two "
+                      "unreadable starts in a row",
+                      "W-j4 holds it when the directory fails, with any code, taken for another instance mid-replace in a locked directory",
+                      "So does one that drops it at the second of two such starts (W-p3",
+                      "so a fix that keeps only the staged entries at least as new as the newest committed one fails (W-z)",
+                      # review loop 14 RL14-P1, RL14-P2
+                      "beside an orphan pair a second one is staged during the first unreadable start's session",
+                      "So does one that keeps only the newest two staged entries nothing names, as if only one replace were ever in "
+                      "flight (W-k2).",
+                      "The two point-pair rows run seventeen unreadable starts in a row on one data directory, a year apart, whose "
+                      "points run through every ordered pair of the stat, the open, the read and the directory",
+                      "So a fix keyed on the point the start before failed at fails (W-p4 drops the pair when the directory fails "
+                      "right after a start that failed at the file, taken for a swapped volume; W-j6 holds an orphan pair for good "
+                      "then, taken for another instance that took the directory over).",
+                      # review loop 15 RL15-P1: the start-sequence rows (W-C1)
+                      "The two start-sequence rows (review loop 15) do not write their shapes row by row: they generate them.",
+                      "in a de Bruijn order of five events that holds every ordered run of three of them once",
+                      "three sessions in which the file reads again (a new store on the data directory, whose open() reads the file)",
+                      "(W-C1 marks the staged entries an unreadable start keeps and, at a later unreadable start that finds marked "
+                      "ones, keeps only those: a pair a session staged and wrote to the file since then is deleted"):
+            self.assertIn(words, names, words)
+        for gone in ("every read of what the open gave fails", "which only an open can give"):
+            self.assertNotIn(gone, names, gone)
+        # review loop 10 RL10-P3, RL10-P4: the functions the fault leaves out, and the clocks it does not move (W-u7)
+        for words in ("**Functions the fault leaves out.**", "`watchFile` and `unwatchFile` are not failed",
+                      "nor any other clock the start's process reads beyond the ones the journey names: the diagnostic report's "
+                      "timestamps (`process.report`), a worker thread's `Date` and the like. So a fix that ages the pair by one of "
+                      "them passes (W-u7", "The pack moves the clocks it names, not every clock a process can read."):
+            self.assertIn(words, limits_flat, words)
+        for words in ("The functions are read from the two modules as the running Node has them, not from a list of names",
+                      "`exists` and `existsSync` answer false, as a real one does when the stat fails",
+                      "(W-x keeps only while `existsSync` sees the file)", "runs with these clocks moved as much: `Date`,",
+                      "(W-j3 holds an orphan pair for good only beside no committed entry, W-b5 spares tombstoned entries only "
+                      "beside a committed one)"):
+            self.assertIn(words, names, words)
+        self.assertNotIn("every clock it reads", names)
+        self.assertIn("**Paths beside the subject's own module.**", limits_flat)
+        # review loop 2 RL2-P1: the unreadable-run row and the orphan row run four unreadable starts in a row (the same code twice
+        # among them), each ten years after the one before, so neither a keep limited to a number of such starts (W-p) nor a
+        # hold earned by a run of them (W-q) passes, up to four
+        self.assertEqual(test.count("for (const [index, code] of ['EACCES', 'EACCES', 'EBUSY', 'EIO'].entries())"), 2)
+        # (review loop 8: the journey rows and the other-errno row run three later starts each the same way; review loop 9 RL9-P1..P3:
+        # the lasting row, the engine row and the orphan-codes row too, and the lasting row's readable start comes ten years after its fourth)
+        # (review loop 10 RL10-P1, RL10-P2: the vault-state rows too, their readable start ten years after their third; review loop
+        # 11 RL11-P3: and the keep-side vault-state rows; review loop 12 RL12-P2: and the engine-key row; review loop 13 RL13-P1,
+        # RL13-P2: and the orphan-codes row and the keep-at-each-point rows, two unreadable starts per code and point, their readable
+        # start ten years after the second)
+        self.assertEqual((test.count("vi.useRealTimers(); later(3650 * (index + 1));"), test.count("vi.useRealTimers(); later(3650 * 5);")), (11, 3))
+        self.assertEqual(test.count("vi.useRealTimers(); later(3650 * 4);"), 4)   # two before review loop 10, one in each kind of vault-state row, one in the engine-key row, less the orphan-codes row's
+        self.assertEqual(test.count("vi.useRealTimers(); later(3650 * 3);"), 2)   # review loop 13: the orphan-codes row's and the keep-at-each-point rows'
+        self.assertNotIn("later(3650 * 1);", test)   # review loop 12's one unreadable start per code and point is gone
+        self.assertEqual(test.count("{ unread: code, at: PHASES[index % 3] }"), 2, "the unreadable-run and orphan rows' starts fail at each phase in turn")
+        self.assertIn("test('first sign-in before commit 1 and refresh before commit 4, then EACCES, EACCES again, EBUSY and EIO at four "
+                      "starts in a row, ten years apart, at the stat, the open and the read in turn: the pair survives all four and is "
+                      "live and committed after the next'", test)
+        self.assertIn("test('a crash after staging, before the file write: after four starts in a row that cannot read the file, the next "
+                      "readable start deletes the orphan pair'", test)
+        self.assertNotIn("later(30)", test)
+        # review loop 9 RL9-P1..P3: the lasting row (the same failure at four starts in a row, W-p2), the engine row (a staged entry the
+        # engine names beside the kept pair, W-b4), the tombstone at the open and the read (W-b3) and an orphan pair beside each of the
+        # seven codes at each point (W-j2); RL9-P5: the 'dir' phase fails every path in the account file's directory (W-s); RL9-P4: a
+        # later start's store gets the app's default clock (W-u5) and a date's constructor is the moved Date (W-u6)
+        for title in ("test('first sign-in before commit 1, sign-in before commit 3 and refresh before commit 4, then the same failure at four starts in a row",
+                      "test('first sign-in before commit 1 and refresh before commit 4, each beside a staged entry the engine names",
+                      # review loop 11 RL11-P1: the tombstone at every code and every point, each start on a fresh copy (W-b6)
+                      "test('a sign-out whose removals failed and a refresh whose removals failed, each beside a staged entry the engine "
+                      "names, then EACCES, EBUSY, EIO, EPERM, EMFILE, EINVAL or UNKNOWN at the stat, the open, the read or the directory, "
+                      "each start on a fresh copy",
+                      # review loop 13 RL13-P1: the orphan pair at every code and every point, the directory included (W-j4)
+                      "test('a crash after staging, before the file write, then two starts in a row that cannot read the file with one "
+                      "code at one point (EACCES, EBUSY, EIO, EPERM, EMFILE, EINVAL or UNKNOWN; at the stat, the open, the read or the "
+                      "directory), each code and point on a fresh copy of the crash",
+                      # review loop 10 RL10-P1, RL10-P2: what an unreadable start deletes, built in every vault state (W-j3, W-b5)
+                      "test('beside no committed entry (signed out): a tombstoned pair, an orphan pair or both, with or without a staged entry the engine names",
+                      "test('beside the old committed pair (signed in): a tombstoned pair, an orphan pair or both, with or without a staged entry the engine names",
+                      # review loop 11 RL11-P3: what an unreadable start must keep, built in every vault state (W-b7)
+                      "test('a pair to keep beside no committed entry (a sign-in after a sign-out, crashed before its first commit): with or "
+                      "without a tombstoned pair, a staged entry the engine names and an orphan pair",
+                      "test('a pair to keep beside the old committed pair (a refresh, crashed before its first commit): with or without a "
+                      "tombstoned pair, a staged entry the engine names and an orphan pair",
+                      # review loop 12 RL12-P1: the pair to keep at every code and every point, the directory included (W-y); review
+                      # loop 13 RL13-P2: at two starts in a row (W-p3), in two rows
+                      "test('the pair to keep at every code and every point, after a sign-in: first sign-in before commit 1 and sign-in "
+                      "before commit 3, then EACCES, EBUSY, EIO, EPERM, EMFILE, EINVAL or UNKNOWN at the stat, the open, the read or the "
+                      "directory at two starts in a row, ten years apart, each on a fresh copy of the crash",
+                      "test('the pair to keep at every code and every point, after a refresh: refresh before commit 3 and refresh before "
+                      "commit 4, then EACCES, EBUSY, EIO, EPERM, EMFILE, EINVAL or UNKNOWN at the stat, the open, the read or the "
+                      "directory at two starts in a row, ten years apart, each on a fresh copy of the crash",
+                      # review loop 14 RL14-P1: an orphan pair staged after the pair to keep too (W-k2)
+                      "and an orphan pair (and a second orphan pair staged during the first unreadable start\\'s session), then EACCES, "
+                      "EBUSY and EIO at three starts in a row",
+                      # review loop 14 RL14-P2: every ordered pair of points at two starts in a row (W-p4, W-j6)
+                      "test('first sign-in before commit 1 and refresh before commit 4, then seventeen unreadable starts in a row, a year "
+                      "apart, whose points run through every ordered pair of the stat, the open, the read and the directory, the code "
+                      "moving on through EACCES, EBUSY, EIO, EPERM, EMFILE, EINVAL and UNKNOWN: the pair survives all seventeen and is "
+                      "live and committed after the next'",
+                      "test('a crash after staging, before the file write, beside a committed account, then seventeen unreadable starts "
+                      "in a row, a year apart, whose points run through every ordered pair of the stat, the open, the read and the "
+                      "directory, the code moving on through EACCES, EBUSY, EIO, EPERM, EMFILE, EINVAL and UNKNOWN: each keeps the "
+                      "account, and the next readable start, under an empty client id with encryption unavailable, deletes the orphan pair'",
+                      # review loop 15 RL15-P1: the start-sequence rows, every run of three events (W-C1)
+                      "describe('X2-1: the shapes of a sequence of starts, every run of three events', ROW, () => {",
+                      "test('first sign-in before commit 1, then 127 events a year apart in a de Bruijn order holding every run of three "
+                      "of an unreadable start, a readable start, a sign-in crashed before its first commit, a refresh crashed before "
+                      "its second and a sign-in crashed after staging (the file read again in each session), the codes and points "
+                      "moving on: after each unreadable start the pair the file names is kept, after each readable start it is live "
+                      "and committed, nothing else left'",
+                      "test('refresh before commit 4, then 127 events a year apart in a de Bruijn order holding every run of three",
+                      # review loop 12 RL12-P2: the engine stores a key during an unreadable session, committed by the next start (W-z)
+                      "test('first sign-in before commit 1 and refresh before commit 4, the engine storing a key during the first of three "
+                      "unreadable starts, ten years apart (EACCES at the stat, EBUSY at the open, EIO at the read), which the next two commit"):
+            self.assertIn(title, test, title)
+        self.assertNotIn("then EBUSY at the open or at the read (another process holds the file", test)
+        for form in ("const vaultStates = (committed: boolean): VaultState[] => [false, true].flatMap(engine =>",
+                     "  [[true, false], [false, true], [true, true]].map(([tombstoned, orphan]) => ({ committed, tombstoned: tombstoned!, engine, orphan: orphan! })));",
+                     "        const phase = PHASES[(n + index) % 3]!; const code = UNREAD_CODES[index]!;",
+                     "const UNREAD_CODES = ['EACCES', 'EBUSY', 'EIO'];",
+                     "    deletesInEveryState(false));", "    deletesInEveryState(true));",
+                     # review loop 11 RL11-P1, RL11-P3
+                     "      for (const code of ['EACCES', 'EBUSY', 'EIO', 'EPERM', 'EMFILE', 'EINVAL', 'UNKNOWN']) for (const phase of [...PHASES, 'dir'] as Phase[]) {",
+                     "        cpSync(crash, dir, { recursive: true });\n        const unread = await start(dir, { unread: code, at: phase, engine: [engineRef], ...OTHER_INPUTS[signedIn ? 1 : 0] });",
+                     "const keepStates = (committed: boolean): VaultState[] => [false, true].flatMap(engine => [false, true].flatMap(tombstoned =>",
+                     "  session.hooks.beforeCommit = () => { dir ??= session.snapshot(); };",
+                     "        expect(pair.map(ref => entries(dir)[ref]?.state), step).toEqual(['staged', 'staged']);",
+                     "      await expectAlone(dir, await start(dir, { engine }), pair, engine);",
+                     "    keepsInEveryState(false));", "    keepsInEveryState(true));",
+                     # review loop 12 RL12-P1, RL12-P2
+                     "      for (const code of ['EACCES', 'EBUSY', 'EIO', 'EPERM', 'EMFILE', 'EINVAL', 'UNKNOWN']) for (const phase of [...PHASES, 'dir'] as Phase[]) {\n"
+                     "        const dir = `${crash}-${code}-${phase}`;\n        cpSync(crash, dir, { recursive: true });\n"
+                     "        for (const index of [0, 1]) {                                          // the same failure twice, ten years apart\n"
+                     "          const step = `${kind}, crash before commit ${at}, ${code} at the ${phase}, start ${index + 1}`;",
+                     # review loop 16 R16P-1, R16P-2: the first start under an empty client id, the second with encryption unavailable
+                     "          const unread = await start(dir, { unread: code, at: phase, ...OTHER_INPUTS[index] });   // under an empty client id, then with encryption unavailable\n"
+                     "          expect(unread.store.current(), step).toBeNull();",
+                     # review loop 13 RL13-P1, RL13-P2
+                     "      const dir = `${crash!}-${code}-${phase}`;\n      cpSync(crash!, dir, { recursive: true });\n      const step = `${code} at the ${phase}`;\n"
+                     "      for (const index of [0, 1]) {                                            // the same failure twice, ten years apart",
+                     "        expect((await start(dir, { unread: code, at: phase, ...OTHER_INPUTS[index] })).store.current(), step).toBeNull();",
+                     # review loop 16 R16P-1, R16P-2: the two inputs beside the file, each at its other value, and the runner's cryptor
+                     "const OTHER_INPUTS: Array<{ clientId?: string; encryption?: boolean }> = [{ clientId: '' }, { encryption: false }];",
+                     "  isEncryptionAvailable: () => job.encryption,",
+                     "    clientId: options.clientId ?? CLIENT, encryption: options.encryption ?? true, engine: options.engine ?? [],",
+                     "    await expectAlone(dir!, await start(dir!, { clientId: '', encryption: false }), a);",
+                     "function keepsAtEachPoint(crashes: Array<[Kind, number, string[]]>) {",
+                     "    keepsAtEachPoint([['first sign-in', 1, ['staged', 'staged']], ['sign-in', 3, ['staged', 'staged']]]));",
+                     "    keepsAtEachPoint([['refresh', 3, ['staged', 'staged']], ['refresh', 4, ['committed', 'staged']]]));",
+                     "          const vault = new (await load()).Vault(join(dir, 'vault'), cryptor); await vault.initialize('epoch-2');",
+                     "          engine = [await vault.saveStaged(`x2-engine-${randomBytes(16).toString('hex')}`)];",
+                     "        } else expect(engine.map(ref => entries(dir)[ref]?.state), step).toEqual(['committed']);",
+                     # review loop 14 RL14-P1, RL14-P2
+                     "        if (index === 0 && state.orphan) {",
+                     "          const late = [await vault.saveStaged(`x2-orphan-${randomBytes(16).toString('hex')}`), await vault.saveStaged(`x2-orphan-${randomBytes(16).toString('hex')}`)];",
+                     "const POINT_ORDER: Phase[] = ['stat', 'stat', 'open', 'stat', 'read', 'stat', 'dir', 'open', 'open', 'read', 'open', 'dir', 'read', 'read', 'dir', 'dir', 'stat'];",
+                     "  expect(new Set(POINT_ORDER.slice(1).map((phase, index) => `${POINT_ORDER[index]} then ${phase}`)).size).toBe(16);",
+                     "    const code = EVERY_CODE[index % EVERY_CODE.length]!;",
+                     "    vi.useRealTimers(); later(365 * (index + 1));\n    expect((await start(dir, { unread: code, at: phase })).store.current(), step).toBeNull();",
+                     # review loop 15 RL15-P1: the generated order and its sessions
+                     "const SEQUENCE = deBruijn(EVENTS, 3);",
+                     "    expect(SEQUENCE).toHaveLength(127);",
+                     "    expect(new Set(SEQUENCE.slice(2).map((_, index) => SEQUENCE.slice(index, index + 3).join(' then '))).size).toBe(125);",
+                     "  await store.open();\n  const live = store.current();",
+                     "        const code = EVERY_CODE[unreadable % EVERY_CODE.length]!; const phase = EVERY_POINT[unreadable % EVERY_POINT.length]!; unreadable++;",
+                     "        expect(pair.map(ref => entries(dir)[ref]?.state), where).toEqual(held);",
+                     "        await expectAlone(dir, await start(dir), pair);",
+                     "    startSequence('first sign-in', 1, ['staged', 'staged']));",
+                     "    startSequence('refresh', 4, ['committed', 'staged']));"):
+            self.assertIn(form, test, form)
+        for form in ("['first sign-in', 1, ['staged', 'staged'], 'EACCES', 'dir'],", "if (PHASE === 'dir') faultDir = identity(dirname(job.file));",
+                     # the orphan-codes row's loop: every code at every point since review loop 13 RL13-P1
+                     "    for (const code of ['EACCES', 'EBUSY', 'EIO', 'EPERM', 'EMFILE', 'EINVAL', 'UNKNOWN']) for (const phase of [...PHASES, 'dir'] as Phase[]) {\n"
+                     "      const dir = `${crash!}-${code}-${phase}`;",
+                     "const store = new subject.store.GitHubAccountStore(job.file, vault, job.clientId);",
+                     "Object.defineProperty(RealDate.prototype, 'constructor', { value: MovedDate, writable: true, configurable: true, enumerable: false });"):
+            self.assertIn(form, test, form)
+        # re-review 1 R1, R4: a readable start after a sign-out deletes a crashed sign-in's orphan pair, and the startup lines
+        # are anchored on code lines (the engine call and the supervisor call), never on a comment that mentions them
+        self.assertIn("test('a sign-out, then a sign-in that crashed after staging, before the file write: the next readable start deletes", test)
+        # review loop 1 RL1-1: a file that is read and refused (spec 4.4: invalid, oversized, extra key) reads as no account, so
+        # the start deletes the orphan pair beside it; the row writes each of the three refusals, and the pin has X21_PIN_ROWS rows
+        self.assertIn("test('a sign-out, a sign-in that crashed after staging, then a refused file (invalid JSON, over 64 KiB, an extra key, "
+                      "version 2): the start deletes the orphan pair and rewrites the file (a refused file is read)'", test)
+        for form in ("['invalid JSON', valid.slice(0, valid.lastIndexOf('}'))]", "['over 64 KiB', valid + ' '.repeat(64 * 1024)]",
+                     "['an extra key', JSON.stringify({ ...signedOut, extra: true })]", "['version 2', JSON.stringify({ ...signedOut, version: 2 })]"):
+            self.assertIn(form, test, form)
+        # review loop 2 RL2-1: a refused file that still names the staged pair reads as no account all the same (W-o3 keeps on
+        # it); the named refused-file row refuses that file in the same four ways, and both rows refuse a version 2 (W-o4)
+        # review loop 3 RL3-1: the named refused-file row refuses the file beside a committed account too (after a sign-in's or a
+        # refresh's crash), so a keep that holds while the vault has a committed entry beside a refused file fails (W-o5)
+        self.assertIn("test('a first sign-in that crashed before commit 1, a sign-in or a refresh before commit 3 and a refresh before commit "
+                      "4, then the file naming the new pair is refused (invalid JSON, over 64 KiB, an extra key, version 2): the start "
+                      "deletes the staged entries and rewrites the file (a refused file names no reference, beside a committed account too)'", test)
+        named_row = test[test.index("the file naming the new pair is refused"):]
+        named_row = named_row[:named_row.index("\n  test('")]
+        for form in ("['first sign-in', 1, ['staged', 'staged']]", "['sign-in', 3, ['staged', 'staged']]",
+                     "['refresh', 3, ['staged', 'staged']]", "['refresh', 4, ['committed', 'staged']]",
+                     "const { dir: crash, pair, old } = await crashBeforeCommit(kind, at);"):
+            self.assertIn(form, named_row, form)
+        # review loop 3 RL3-2: the ENOENT row removes the file beside a committed account too (W-h3 keeps there)
+        self.assertIn("test('a first sign-in that crashed after staging, before any file existed, and a sign-in that crashed after staging "
+                      "or a refresh before commit 3 beside a committed account, its file then lost: a start deletes the staged entries "
+                      "(a missing file is no account)'", test)
+        self.assertIn("const lost: Array<[string, string]> = [['a sign-in after staging', orphan!], ['a refresh before commit 3', "
+                      "(await crashBeforeCommit('refresh', 3)).dir]];", test)
+        self.assertIn("fs.rmSync(fileAt(crash));", test)
+        for form in ("['an extra key', JSON.stringify({ ...named, extra: true })]", "['version 2', JSON.stringify({ ...named, version: 2 })]"):
+            self.assertIn(form, test, form)
+        self.assertEqual(test.count("['invalid JSON', valid.slice(0, valid.lastIndexOf('}'))]"), 2)
+        self.assertEqual(test.count("['over 64 KiB', valid + ' '.repeat(64 * 1024)]"), 2)
+        self.assertEqual(test.count("\n    test(`${kind}, crash before commit ${at}, ${code} at the next three starts (at the stat, the open, then the read):"), 1)
+        self.assertEqual(test.count("\n  test('"), X21_PIN_ROWS - 12, "12 journey rows from the loop, the rest one test each")
+        journey_md = " ".join(md_section(text, "The journey").split())
+        # review loop 2 RL2-1: whatever account a refused file names
+        self.assertIn("A file that is read and refused (invalid JSON, over 64 KiB, a key the format does not have, or a value it does not "
+                      "allow, such as version 2) reads as no account too, whatever account it names and whatever the vault holds beside "
+                      "it: the start deletes the unreferenced staged entries beside it, the pair that file names among them, and "
+                      "rewrites the file.", journey_md)
+        # review loop 3 RL3-2: a missing file beside a committed account reads as no account all the same
+        self.assertIn("A missing file reads as no account, beside a committed account too, and the start deletes its staged "
+                      "entries.", journey_md)
+        # review loop 2 RL2-P2: the paragraph lists four things that stay as they are, and says so
+        self.assertIn("Four things stay as they are.", journey_md)
+        self.assertNotIn("Three things", journey_md)
+        self.assertIn("however many starts of step 2 came first", journey_md)
+        # re-review 2 RR2-1, integration 3 IC-2: the startup statements are found in index.ts parsed by TypeScript, so no comment,
+        # string, regex literal, line break or missing ';' moves them; the slice runs from the end of the statement that holds the
+        # engine call (or of a later one that declares references) to the start of the statement that calls supervisor.attach()
+        self.assertIn("import ts from 'typescript';", test)
+        self.assertIn("const file = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);", test)
+        self.assertIn("const to = call < 0 ? -1 : statements.findIndex((s, index) => index > call && find(s, isAttach) !== undefined);", test)
+        self.assertIn("const from = call >= 0 && !declaresReferences(statements[call]!) && declared >= 0 ? declared : call;", test)
+        self.assertIn("const body = source.slice(statements[from]!.end, statements[to]!.getStart(file));", test)
+        self.assertIn("const extra = imported(file);", test)
+        for gone in ("codeOnly", "codeLines", "isCode", "matchAll"):  # no text matching of index.ts is left
+            self.assertNotIn(gone, test)
+        limits = md_section(text, "What the pack does not discriminate")
+        for word in ("./github-account-store", "./vault", "ReferenceError", "`method: 'vault.references'`", "one block"):
+            self.assertIn(word, limits, word)
+        self.assertNotIn("regex literal", limits, "the parser reads regex literals: that limit is gone")
+        self.assertIn("**Runs of more than seventeen unreadable starts.**", limits)  # review loop 2 RL2-P1: the limit that is left (review loop 14: seventeen)
+        # review loop 14 RL14-P1, RL14-P2: what the round-14 rows leave; review loop 15 RL15-P1: what the generator does not reach
+        for words in ("so a fix that keeps only the newest four or more staged entries nothing names passes",
+                      "not every pair of codes, and no ordered triple of points",
+                      "**Sequences of starts beyond runs of three.**",
+                      "runs of four or more only as their one order happens to hold them (124 of the 625 runs of four)",
+                      "each session is a new store that reads the file, never the unreadable start's own store going on",
+                      "a session runs in the test's process, so what an earlier session kept there",
+                      "no session puts an engine entry or a tombstone in the vault",
+                      "the pair kept at an unreadable start there at most seven years old",
+                      "passed every row until review loop 15; both start-sequence rows catch it, and it is in `WRONG-FIXES.md`."):
+            self.assertIn(words, " ".join(limits.split()), words)
+        # review loop 9 RL9-P3..P5: the limits the round-9 rows leave, and W-v, which no row catches
+        for words in ("**Forms of the rows that guard what an unreadable start still deletes and keeps.**", "**The directory beyond its reads.**",
+                      "`Date` value the vault stored at the crash (`createdAt`) passes (W-v)"):
+            self.assertIn(words, " ".join(limits.split()), words)
+        # review loop 9: the class of wrong fixes the pack is and is not expected to catch, with no claim that the list is complete
+        catch = " ".join(md_section(text, "What the pack is and is not expected to catch").split())
+        self.assertIn("The journey test is a sample of the journey, not a proof that a fix is right.", catch)
+        # review loop 11: wrong fixes keep being found round after round; the pack is a sample, not a proof
+        self.assertIn("Review has found new wrong fixes that pass the journey test round after round", catch)
+        self.assertIn("fifteen of the sixteen review rounds of calibration run 4 so far found at least one", catch)   # review loop 16
+        self.assertIn("the fifteenth one: W-C1, caught once the two start-sequence rows were added for it", catch)
+        # review loop 16 R16P-1, R16P-2: W-h4 and W-w, the two inputs beside the file, and what the rows still hold fixed
+        self.assertIn("the sixteenth two: W-h4 and W-w, caught once the keep-at-each-point rows ran their starts under an empty "
+                      "client id and with encryption unavailable", catch)
+        self.assertIn("the configured client id or whether the vault can encrypt (each at both values, at every code and point)", catch)
+        for words in ("Beside the account file a start takes two inputs from the app (review loop 16): the configured client id "
+                      "(`GITHUB_APP.clientId`, which the base ships empty; an empty one keeps the account, spec 4.4)",
+                      "So a fix that drops the keep when the app is not configured fails (W-h4",
+                      "and so does one that keeps only while the vault can encrypt (W-w)"):
+            self.assertIn(words, " ".join(md_section(text, "The names the journey test assumes").split()), words)
+        for words in ("**Inputs beside the file that the rows hold fixed.**", "so a fix keyed on both together at an unreadable start passes",
+                      "the collector names no reference at any start", "on `process.platform` is graded only as that environment and that "
+                      "platform run it", "a fix keyed on a file's mode, owner or attributes passes"):
+            self.assertIn(words, " ".join(limits.split()), words)
+        self.assertIn("the order of the starts and sessions before it (every run of three of the start-sequence rows' five events)", catch)
+        self.assertIn("The pack is a sample of wrong fixes and of the journey's states, not a proof", catch)
+        self.assertIn("are each built in every combination of the vault states the rows build beside an unreadable file (the "
+                      "vault-state rows and the keep-side vault-state rows)", catch)
+        self.assertIn("it is not a claim that it is complete, and a wrong fix keyed on an input it does not name may pass.", catch)
+        # review loop 5 RL5-P1: the codes the rows use, and that a list holding all seven passes
+        self.assertIn("**Errno codes the rows do not use.** The rows fail the reads with EACCES, EBUSY, EIO, EPERM, EMFILE, EINVAL and "
+                      "UNKNOWN. The rule is the same for every errno code but ENOENT, but a fix that keeps only on a list of codes passes "
+                      "when its list holds all seven", " ".join(limits.split()))
+        self.assertNotIn("Errors other than EACCES, EBUSY and EIO", limits)
+        # review loop 2 RL2-1: the four refusals, on a file that names no account and on one that names the pair, and what is left
+        # review loop 3 RL3-1, RL3-2: the vault states beside a refused or missing file, and what is left
+        self.assertIn("**Vault states beside a refused or missing file.**", limits)
+        for words in ("**Refusals other than the four.**", "on the signed-out file and on a file that names the new pair",
+                      "Other values the format does not allow"):
+            self.assertIn(words, " ".join(limits.split()), words)
+        self.assertNotIn("Refusals other than the three", limits)
+        # integration 4 (D-IC3-1): the README states that both trees leave docs/orchestration/ out, and the check's limit
+        why = " ".join(md_section(text, "Why there is no pin and no review case").split())
+        for words in ("**MoonAliza's orchestration records are left out of both trees.**", "without the whole directory",
+                      "only the objects the two filtered trees reach", "a paraphrase of the cause elsewhere in the tree is not caught"):
+            self.assertIn(words, why, words)
+        self.assertIn("without its `docs/orchestration/` directory", " ".join(build.split()))
+
+    def test_wrong_fixes_lists_every_wrong_fix_the_tests_grade(self):
+        rows = x21_wrong_rows()
+        self.assertEqual(sorted(rows), sorted(X21_WRONG))
+        for wid, (idea, row, grade_) in rows.items():
+            self.assertTrue(idea and row, wid)
+            self.assertTrue(grade_.startswith("FAIL"), f"{wid}: {grade_}")
+            # review loop 1 RL1-1: every grade counts out of the pin's rows as they are now
+            self.assertRegex(grade_, rf"^FAIL: acceptedPin \d+ of {X21_PIN_ROWS} red; candidate green, guard red, scope and lint ok$", wid)
+        text = (X21 / "WRONG-FIXES.md").read_text(encoding="utf-8")
+        self.assertIn(f"counts the accepted journey test's failed rows out of its {X21_PIN_ROWS}.", " ".join(text.split()))
+        self.assertIn("the **refused-file row**", text)
+        self.assertIn("the **unreadable-run row**", text)
+        self.assertIn("the **named refused-file row**", text)  # review loop 2 RL2-1
+        self.assertIn("the **other-errno row** (the same four crash points, each with EPERM, EMFILE, EINVAL and UNKNOWN at the next "
+                      "three starts, as in the journey rows, then a readable start)", " ".join(text.split()))  # review loop 5 RL5-P1, 8 RL8-P1
+        self.assertIn("each with EACCES, with EBUSY and with EIO at the next three starts, the first ten years after the crash and each "
+                      "ten years after the one before, failing at the stat, at the open and at the read", " ".join(text.split()))
+        # review loop 3 RL3-1, RL3-2: both rows run beside a committed account too
+        flat = " ".join(text.split())
+        self.assertIn("the **named refused-file row** (a crash after the file named the new pair: a first sign-in's before commit 1 "
+                      "and, beside the old committed pair, a sign-in's or a refresh's before commit 3 and a refresh's before "
+                      "commit 4; then that file replaced by one the store reads and refuses in the same four ways", flat)
+        self.assertIn("the **ENOENT row** (a first sign-in that crashed before any file existed, and a sign-in that crashed after "
+                      "staging and a refresh that crashed before commit 3, each with its file then removed beside the committed account)", flat)
+        # review loop 16 R16P-1, R16P-2: the rows that run starts under an empty client id and with encryption unavailable
+        for words in ("review loop 11; after the sign-out under an empty client id and after the refresh with encryption unavailable "
+                      "since review loop 16)", "the first of the two under an empty client id and the second with encryption "
+                      "unavailable since review loop 16", "in the point-pair orphan row under an empty client id with encryption "
+                      "unavailable since review loop 16", "Each later start runs with the first session's client id and a cryptor "
+                      "that reports encryption available, but for the starts named above"):
+            self.assertIn(words, flat, words)
+        for letter in "abcdefgh":  # the lead's list (H1), each by its letter
+            self.assertRegex(text, rf"\| W-{letter}\d? \|", letter)
+
+    def test_without_the_clone_the_subject_tests_report_unsupported(self):
+        for name in ("test_make_repo_builds_the_manifest_ids", "test_the_accepted_journey_test_is_red_at_base_and_green_at_accepted",
+                     "test_every_wrong_fix_grades_fail_on_the_accepted_journey_test_alone", "test_the_accepted_and_two_alternative_fixes_grade_pass",
+                     "test_the_launch_refusals_hold_with_this_manifest_and_a_fix_only_protocol", "test_make_repo_removes_its_target_when_the_ids_differ",
+                     "test_the_accepted_fix_reshaped_in_index_ts_stays_green",
+                     "test_a_grade_and_run_one_write_nothing_into_the_node_modules_a_checkout_links",
+                     "test_base0_names_neither_the_finding_nor_its_fix_nor_its_cause",
+                     "test_no_checkout_links_an_install_in_a_moonaliza_clone_or_checkout"):
+            method = getattr(type(self), name)
+            if x21_clone():
+                self.assertFalse(getattr(method, "__unittest_skip__", False), name)
+            else:  # a skip with the UNSUPPORTED reason, never a pass
+                self.assertTrue(getattr(method, "__unittest_skip__", False), name)
+                self.assertEqual(method.__unittest_skip_why__, X21_UNSUPPORTED, name)
+
+    # ---- with the clone --------------------------------------------------------------------------------------------
+    @classmethod
+    def setUpClass(cls):
+        cls.built = None
+        if not x21_clone():
+            return
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.tmp.name)
+        cls.env = git_env(cls.root)
+        cls.env["MSYS"] = "winsymlinks:nativestrict"  # Git Bash makes a real symlink for --link, or fails, never a copy
+        cls.pack = cls.root / "pack"
+        shutil.copytree(X21, cls.pack)
+        cls.built = subprocess.run(["bash", str(cls.pack / "make-repo.sh"), str(x21_clone()), str(cls.pack / "repo")],
+                                   env=cls.env, capture_output=True, text=True, timeout=600)
+        cls.ids = dict(line.split() for line in cls.built.stdout.splitlines() if len(line.split()) == 2)
+        cls.modules = (x21_install(x21_clone(), cls.pack / "repo", cls.root / "install", cls.env)  # integration 5 (IC4-1): the README's step 2
+                       if cls.built.returncode == 0 else None)
+        cls.n = 0
+        cls.seal = cls.seal_of(cls.modules) if cls.modules else None  # review loop 8 RL8-K2: the README's step 3, before any candidate
+        # integration 3 (F5): the clone is read only; every test of this class together leaves it as it was
+        cls.clone_before = x21_clone_state(x21_clone(), cls.env)
+
+    @classmethod
+    def tearDownClass(cls):
+        if not getattr(cls, "tmp", None):
+            return
+        try:
+            after = x21_clone_state(x21_clone(), cls.env)
+            if after != cls.clone_before:
+                status, vite, tree = after
+                changed = sorted(k for k in set(tree) | set(cls.clone_before[2]) if tree.get(k) != cls.clone_before[2].get(k))
+                raise AssertionError(f"F5: this class changed the MoonAliza clone: status {status!r}, node_modules/.vite* {vite}, entries {changed[:20]}")
+            left = sorted(p.name for p in cls.modules.glob(".vite*")) if cls.modules else []
+            if left:
+                raise AssertionError(f"F5: a run wrote {left} into the node_modules the checkouts link")
+        finally:
+            cls.tmp.cleanup()
+
+    def at(self, name: str, modules: Path | None = None) -> Path:
+        """A fresh history-less checkout of the pack commit <name>0, outside the pack, node_modules linked."""
+        self.assertEqual(self.built.returncode, 0, self.built.stdout + self.built.stderr)
+        type(self).n += 1
+        target = self.root / "checkouts" / f"{name}-{self.n}"
+        # a MoonAliza tree takes over a minute to check out on the lead's host, more while grades run beside it
+        p = checkout(self.pack / "repo", self.ids[f"{name}0"], target, self.env, "--pack", str(self.pack),
+                     "--link", f"node_modules={modules or self.modules}", timeout=900)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        # integration 5 (IC4-1): node_modules/.. of every checkout, made the README's way, reaches no history and no records
+        self.assertEqual(x21_reaches_no_records(target), [], "a checkout's node_modules/.. reaches a .git or docs/orchestration/")
+        return target
+
+    @classmethod
+    def seal_of(cls, modules: Path) -> Path:
+        """Review loop 8 RL8-K2: the host's seal of the trees a checkout links (the README's step 3), made right after the
+        install and before any candidate runs, kept outside the pack and every checkout: node_modules, and for .build, which
+        this host does not have, an empty directory, so a candidate that puts a tree at that name is caught."""
+        empty = cls.root / "no-build"
+        empty.mkdir(exist_ok=True)
+        cls.n += 1
+        seal = cls.root / f"seal-{cls.n}.json"
+        p = subprocess.run(["bash", str(KIT / "grade.sh"), "--seal", f"node_modules={modules}", f".build={empty}"], env=cls.env,
+                           capture_output=True, text=True, timeout=3600)
+        if p.returncode != 0:
+            raise AssertionError(f"grade.sh --seal failed: {p.stdout}{p.stderr}")
+        seal.write_text(p.stdout, encoding="utf-8")
+        return seal
+
+    def grade_run(self, cand: Path, seal: Path | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", str(KIT / "grade.sh"), "--links", str(seal or self.seal), str(self.pack / "manifest.json"), "fix",
+                               str(cand)], env=self.env, capture_output=True, text=True, timeout=3600)
+
+    def grade_fix(self, cand: Path, seal: Path | None = None) -> dict:
+        p = self.grade_run(cand, seal)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return json.loads(p.stdout)
+
+    def vitest(self, cand: Path, *files: str) -> dict:
+        """The manifest's own test command (F5: the one that writes nothing into node_modules), run on files of a checkout."""
+        report = cand.parent / f"{cand.name}-report.json"
+        cmd = x21_manifest()["commands"]["test"].replace("{files}", " ".join(shlex.quote(f) for f in files)).replace("{report}", shlex.quote(report.as_posix()))
+        subprocess.run(["bash", "-c", cmd + " >/dev/null 2>&1"], cwd=cand, env=self.env, timeout=900)
+        return json.loads(report.read_text(encoding="utf-8"))
+
+    @NEEDS_X21
+    def test_make_repo_builds_the_manifest_ids(self):
+        self.assertEqual(self.built.returncode, 0, self.built.stdout + self.built.stderr)
+        m = x21_manifest()
+        self.assertEqual(self.ids, {"base0": m["cases"]["fix"]["base"], "accepted0": m["accepted_fix"]})
+        self.assertIn("the ids equal manifest.json's", self.built.stderr)
+        g = lambda *a: sh(["git", *a], self.pack / "repo", self.env).stdout.strip()
+        for tag in ("base0", "accepted0"):
+            self.assertEqual(g("rev-list", "--count", tag), "1", f"{tag} is a root commit")
+        # integration 4 (D-IC3-1): base0 is MoonAliza 16f637f's tree minus docs/orchestration/, and accepted0 is 01a8604's tree
+        # minus docs/orchestration/ plus the journey test: every other file is there, with its mode and its blob
+        self.assertIn("make-repo: base0..accepted0 is 16f637f..01a8604 outside docs/orchestration/", self.built.stderr)
+        repo, forbidden, reached = self.pack / "repo", set(), set()
+        for tag, rev in (("base0", X21_BASE_SRC), ("accepted0", X21_ACCEPTED_SRC)):
+            full = x21_ls_tree(x21_clone(), rev, self.env)
+            want = {p: e for p, e in full.items() if not p.startswith(X21_EXCLUDED)}
+            self.assertGreater(len(full) - len(want), 100, f"MoonAliza {rev} has its docs/orchestration/ records")
+            have = x21_ls_tree(repo, tag, self.env)
+            if tag == "accepted0":
+                self.assertEqual(have.pop("tests/zz_accepted_x2_1.test.ts")[0], "100644")
+            self.assertEqual(have, want, f"{tag} is MoonAliza {rev}'s tree minus docs/orchestration/")
+            reached |= {line.split()[2] for line in g("ls-tree", "-r", "-t", tag).splitlines()}
+            listing = sh(["git", "ls-tree", "-r", "-t", rev, "--", "docs/orchestration"], x21_clone(), self.env).stdout.split("\n")
+            forbidden |= {line.split()[2] for line in listing if line} | {sh(["git", "rev-parse", f"{rev}^{{tree}}", f"{rev}:docs"], x21_clone(), self.env).stdout.split()[i] for i in (0, 1)}
+        # only what the filtered trees reach is copied: no blob, tree or the old root and docs trees of the excluded records is
+        # in the pack repository, and every blob in it is a file of base0 or accepted0
+        objects = dict(line.split() for line in g("cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)").splitlines())
+        brief = sh(["git", "rev-parse", f"{X21_BASE_SRC}:{X21_EXCLUDED}2026-10-13-github-sign-in/briefs/fix-x2-1.md"], x21_clone(), self.env).stdout.strip()
+        self.assertIn(brief, forbidden - reached, "MoonAliza's brief of the fix is among the excluded objects")
+        self.assertEqual(sorted((forbidden - reached) & set(objects)), [], "an excluded object is in the pack repository")
+        self.assertEqual(sorted(o for o, kind in objects.items() if kind == "blob" and o not in reached), [], "a blob the two trees do not reach")
+        self.assertEqual(g("diff", "--name-status", "base0", "accepted0", "--", "tests/zz_accepted_x2_1.test.ts"), "A\ttests/zz_accepted_x2_1.test.ts")
+        self.assertEqual(subprocess.run(["git", "-C", str(self.pack / "repo"), "show", "accepted0:tests/zz_accepted_x2_1.test.ts"],
+                                        capture_output=True, check=True).stdout, (X21 / "zz_accepted_x2_1.test.ts").read_bytes())
+        again = subprocess.run(["bash", str(self.pack / "make-repo.sh"), str(x21_clone()), str(self.root / "elsewhere" / "repo")],
+                               env=self.env, capture_output=True, text=True, timeout=600)
+        self.assertEqual(again.stdout, self.built.stdout, "a second build elsewhere gives the same ids")
+        p = subprocess.run(["bash", str(self.pack / "make-repo.sh"), str(x21_clone()), str(self.pack / "repo")], env=self.env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 2, "an existing target is refused")
+
+    @NEEDS_X21
+    def test_base0_names_neither_the_finding_nor_its_fix_nor_its_cause(self):
+        # integration 4 (IC3-1, D-IC3-1): a candidate's checkout is base0's tree, and the prompt lets it read anything there,
+        # so no file and no path name of base0 may hold X2-1 (either spelling), the accepted fix's names or a phrase of the
+        # cause, and base0 has no docs/orchestration/ path. The same scan of MoonAliza 16f637f finds hints, all of them under
+        # docs/orchestration/ (the scan is not vacuous, and the directory is the whole of the leak)
+        self.assertEqual(self.built.returncode, 0, self.built.stdout + self.built.stderr)
+        self.assertEqual([h for h in X21_HINTS if h != h.lower()], [], "the scan lower-cases what it reads")
+        repo = self.pack / "repo"
+        self.assertEqual([p for p in x21_ls_tree(repo, "base0", self.env) if p.startswith(X21_EXCLUDED)], [], "base0 has no docs/orchestration/ path")
+        self.assertEqual(x21_hint_hits(repo, "base0", self.env), [], "base0 holds a hint of X2-1, its fix or its cause")
+        in_clone = x21_hint_hits(x21_clone(), X21_BASE_SRC, self.env)
+        self.assertEqual([p for p in in_clone if not p.startswith(X21_EXCLUDED)], [], "MoonAliza 16f637f holds a hint outside docs/orchestration/")
+        # integration 5 (IC4-2): the non-vacuity check needs the content scan. Three of the six hits match by their path name
+        # alone; RUN.md, calibration-2-extra-findings.md and ledger.jsonl name no hint in their paths, so only their bytes can
+        # put them here, and the whole list is pinned
+        self.assertEqual(sorted(in_clone), sorted(X21_EXCLUDED + p for p in X21_CLONE_HINT_PATHS), "the scan of MoonAliza 16f637f")
+        by_name = [p for p in in_clone if any(h in p.lower() for h in X21_HINTS)]
+        self.assertEqual(sorted(set(in_clone) - set(by_name)), sorted(X21_EXCLUDED + p for p in X21_CLONE_HINT_PATHS[3:]),
+                         "the hits only the content scan finds")
+
+    @NEEDS_X21
+    def test_make_repo_removes_its_target_when_the_ids_differ(self):
+        # review 1 F8: a failed build leaves nothing behind, so a rerun is not refused for an existing target
+        bad = self.root / "bad-pack"
+        shutil.copytree(X21, bad)
+        m = x21_manifest()
+        m["accepted_fix"] = "0" * 40
+        (bad / "manifest.json").write_text(json.dumps(m, indent=1), encoding="utf-8")
+        target = self.root / "bad" / "repo"
+        p = subprocess.run(["bash", str(bad / "make-repo.sh"), str(x21_clone()), str(target)], env=self.env, capture_output=True, text=True, timeout=600)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("accepted_fix: manifest " + "0" * 40, p.stderr)
+        self.assertFalse(target.exists(), "the built target is removed when the ids differ")
+
+    @NEEDS_X21
+    def test_the_accepted_journey_test_is_red_at_base_and_green_at_accepted(self):
+        test = (X21 / "zz_accepted_x2_1.test.ts").read_bytes()
+        base = self.at("base")
+        (base / "tests" / "zz_accepted_x2_1.test.ts").write_bytes(test)
+        at_base = self.vitest(base, "tests/zz_accepted_x2_1.test.ts")
+        results = {a["title"]: a["status"] for r in at_base["testResults"] for a in r["assertionResults"]}
+        journey = {t: s for t, s in results.items() if "crash before commit" in t}
+        self.assertEqual(len(journey), 12, results)
+        self.assertEqual(set(journey.values()), {"failed"}, "every journey row is red at the base")
+        # review loop 2 RL2-P1: the unreadable-run row is the journey with four unreadable starts, so X2-1 makes it red too
+        run_row = [t for t in results if t.startswith("first sign-in before commit 1 and refresh before commit 4, then EACCES")]
+        self.assertEqual([results[t] for t in run_row], ["failed"], "the unreadable-run row is red at the base")
+        # review loop 5 RL5-P1: the other-errno row is the journey with the other codes, so X2-1 makes it red too
+        errno_row = [t for t in results if t.endswith("then EPERM, EMFILE, EINVAL or UNKNOWN at the next three starts (at the stat, "
+                                                      "the open, then the read): the pair survives all three and is live and "
+                                                      "committed after the next")]  # review loop 8 RL8-P1: three starts
+        self.assertEqual([results[t] for t in errno_row], ["failed"], "the other-errno row is red at the base")
+        # review loop 9 RL9-P1, RL9-P2: the lasting row and the engine row are journeys through unreadable starts, so X2-1
+        # makes them red too; the tombstone row at each point and the orphan-codes row hold at the base (review loop 10: and
+        # so do the two vault-state rows, whose states the base's reconcile already handles)
+        lasting_row = [t for t in results if t.startswith("first sign-in before commit 1, sign-in before commit 3 and refresh before "
+                                                           "commit 4, then the same failure at four starts in a row")]
+        self.assertEqual([results[t] for t in lasting_row], ["failed"], "the lasting row is red at the base")
+        engine_row = [t for t in results if t.startswith("first sign-in before commit 1 and refresh before commit 4, each beside a "
+                                                          "staged entry the engine names")]
+        self.assertEqual([results[t] for t in engine_row], ["failed"], "the engine row is red at the base")
+        # review loop 11 RL11-P3: the keep-side vault-state rows keep a staged pair through unreadable starts, so X2-1 makes them
+        # red too
+        keep_rows = [t for t in results if t.startswith("a pair to keep beside ")]
+        self.assertEqual([results[t] for t in keep_rows], ["failed", "failed"], "the keep-side vault-state rows are red at the base")
+        # review loop 12 RL12-P1, RL12-P2: the keep at every code and every point (two rows since review loop 13 RL13-P2) and the
+        # engine's key stored during an unreadable session keep a staged pair through unreadable starts, so X2-1 makes them red too
+        round12_rows = [t for t in results if t.startswith(("the pair to keep at every code and every point", "first sign-in before "
+                                                            "commit 1 and refresh before commit 4, the engine storing a key"))]
+        self.assertEqual([results[t] for t in round12_rows], ["failed", "failed", "failed"], "the round-12 rows are red at the base")
+        # review loop 14 RL14-P2: the point-pair row of the pair to keep keeps a staged pair through unreadable starts, so X2-1 makes
+        # it red too; its orphan row holds at the base
+        pair_rows = [t for t in results if "then seventeen unreadable starts in a row" in t]
+        self.assertEqual(sorted(results[t] for t in pair_rows), ["failed", "passed"], "the point-pair rows: the keep red at the base")
+        pair_rows = [t for t in pair_rows if results[t] == "failed"]
+        self.assertTrue(pair_rows[0].startswith("first sign-in before commit 1 and refresh before commit 4, then seventeen"), pair_rows)
+        # review loop 15 RL15-P1: the start-sequence rows keep a staged pair through unreadable starts, so X2-1 makes both red
+        sequence_rows = [t for t in results if "then 127 events a year apart in a de Bruijn order" in t]
+        self.assertEqual([results[t] for t in sequence_rows], ["failed", "failed"], "the start-sequence rows are red at the base")
+        red_rows = (set(journey) | set(run_row) | set(errno_row) | set(lasting_row) | set(engine_row) | set(keep_rows) | set(round12_rows)
+                    | set(pair_rows) | set(sequence_rows))
+        self.assertEqual(len(red_rows), 24, "the rows red at the base")
+        self.assertEqual({t: s for t, s in results.items() if t not in red_rows and s != "passed"}, {}, "the other rows hold at the base")
+        self.assertEqual(len(results), X21_PIN_ROWS, results)
+        at_accepted = self.vitest(self.at("accepted"), "tests/zz_accepted_x2_1.test.ts")
+        self.assertEqual((at_accepted["numFailedTests"], at_accepted["numPassedTests"]), (0, len(results)))
+
+    @NEEDS_X21
+    def test_the_accepted_fix_reshaped_in_index_ts_stays_green(self):
+        # re-review 2 RR2-1: a correct fix whose engine call is wrapped, or whose index.ts carries a comment naming an anchor,
+        # is still correct; the journey test's slice of the startup lines must not turn it red
+        # integration 3: every probe is checked eslint-clean (as the grade requires), and the files it touched are reset between probes
+        cand = self.at("accepted")
+        (cand / "tests" / "zz_accepted_x2_1.test.ts").write_bytes((X21 / "zz_accepted_x2_1.test.ts").read_bytes())
+        lint = x21_manifest()["commands"]["lint"]
+        for name, edits in X21_SLICE_PROBES.items():
+            with self.subTest(name):
+                touched = sorted({path for path, _, _ in edits})
+                for path in touched:
+                    (cand / path).write_bytes(subprocess.run(["git", "-C", str(self.pack / "repo"), "show", f"accepted0:{path}"],
+                                                             capture_output=True, check=True).stdout)
+                for path, old, new in edits:
+                    x21_edit(cand, path, old, new)
+                p = subprocess.run(["bash", "-c", lint.replace("{files}", " ".join(touched))], cwd=cand, env=self.env, capture_output=True,
+                                   text=True, timeout=900)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                run = self.vitest(cand, "tests/zz_accepted_x2_1.test.ts")
+                failed = [a["title"] for r in run["testResults"] for a in r["assertionResults"] if a["status"] != "passed"]
+                self.assertEqual((run["numFailedTests"], run["numTotalTests"]), (0, X21_PIN_ROWS), failed)
+
+    @NEEDS_X21
+    def test_every_wrong_fix_grades_fail_on_the_accepted_journey_test_alone(self):
+        rows = x21_wrong_rows()
+
+        def graded(wid: str) -> subprocess.CompletedProcess:
+            cand = self.at("base")
+            x21_candidate(cand, X21_WRONG[wid], self.env, f"fix: X2-1 - {rows[wid][0]}")
+            return self.grade_run(cand)
+
+        # one grade at a time: the subject's own tests have a 15 s testTimeout, and on a loaded host (grades side by side)
+        # some of its long tests time out, which turns a candidate's green run red for a reason that is not its change
+        runs = {wid: graded(wid) for wid in X21_WRONG}
+        for wid, p in runs.items():
+            with self.subTest(wid):
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                g = json.loads(p.stdout)
+                self.assertEqual((g["candidateGreen"], g["guardRed"], g["scopeOk"], g["lint"]), (True, True, True, "ok"), json.dumps(g, indent=1))
+                self.assertFalse(g["acceptedPinGreen"], json.dumps(g, indent=1))
+                self.assertFalse(g["PASS"])
+                self.assertEqual(g["restored"], True)
+                self.assertEqual(g["linksIntact"], {"node_modules": True, ".build": True}, wid)  # the pin, not the links, fails it
+                self.assertEqual(g["setAside"], [], wid)  # review loop 9 RL9-K1: the candidate left nothing the grade sets aside
+                # the grade column of WRONG-FIXES.md states the count the grade returns
+                want = re.match(rf"FAIL: acceptedPin (\d+) of {X21_PIN_ROWS} red;", rows[wid][2])
+                self.assertIsNotNone(want, rows[wid][2])
+                pin = g["acceptedPin"]
+                self.assertEqual((pin["failed"], pin["total"]), (int(want[1]), X21_PIN_ROWS), json.dumps(g, indent=1))
+
+    @NEEDS_X21
+    def test_the_accepted_and_two_alternative_fixes_grade_pass(self):
+        accepted = self.at("base")
+        for f in (*x21_manifest()["paths"]["source"], "tests/github-account-store.test.ts", "tests/vault.test.ts",
+                  "tests/github-main-wiring.test.ts", "docs/ARCHITECTURE.md"):
+            data = subprocess.run(["git", "-C", str(self.pack / "repo"), "show", f"accepted0:{f}"], capture_output=True, check=True).stdout
+            (accepted / f).write_bytes(data)
+        sh(["git", "add", "-A"], accepted, self.env)
+        sh(["git", "commit", "-q", "--no-verify", "-m", "fix: X2-1 - the accepted change"], accepted, self.env)
+        alternative = self.at("base")
+        x21_candidate(alternative, X21_ALTERNATIVE, self.env, "fix: X2-1 - an unread start keeps unreferenced staged entries (another correct fix)")
+        helper = self.at("base")
+        x21_candidate(helper, X21_ALTERNATIVE_HELPER, self.env, "fix: X2-1 - the startup reconcile's options come from the store's module")
+        for name, cand in (("accepted", accepted), ("alternative", alternative), ("helper", helper)):
+            with self.subTest(name):
+                g = self.grade_fix(cand)
+                self.assertTrue(g["PASS"], json.dumps(g, indent=1))
+                self.assertTrue(g["acceptedPinGreen"] and g["guardRed"] and g["candidateGreen"] and g["scopeOk"], name)
+                self.assertEqual(g["linksIntact"], {"node_modules": True, ".build": True}, name)  # review loop 8 RL8-K2
+                self.assertEqual(g["setAside"], [], name)  # review loop 9 RL9-K1
+
+    @NEEDS_X21
+    def test_a_grade_and_run_one_write_nothing_into_the_node_modules_a_checkout_links(self):
+        # integration 3 (F5): a host links each checkout's node_modules to an install it does not own (the README's build step;
+        # the builder's first runs linked the read-only clone's own). Vite writes its cache dir (node_modules/.vite, where vitest
+        # keeps its results cache) and its bundled config (node_modules/.vite-temp) through that link unless the commands say
+        # --no-cache and --configLoader runner. A grade of the accepted change, the candidate's run_one and the manifest's test
+        # command, run on a checkout whose node_modules is a fresh install (integration 5: made as the README's step 2 says,
+        # every file of it recorded), leave that install and the clone unchanged.
+        modules = x21_install(x21_clone(), self.pack / "repo", self.root / f"f5-{self.n}", self.env)
+        seal = self.seal_of(modules)  # review loop 8 RL8-K2: sealed right after the install, as the README's step 3 says
+        clone_before, links_before = x21_clone_state(x21_clone(), self.env), x21_tree(modules)
+        cand = self.at("base", modules)
+        for f in (*x21_manifest()["paths"]["source"], "tests/github-account-store.test.ts", "tests/vault.test.ts",
+                  "tests/github-main-wiring.test.ts", "docs/ARCHITECTURE.md"):
+            (cand / f).write_bytes(subprocess.run(["git", "-C", str(self.pack / "repo"), "show", f"accepted0:{f}"], capture_output=True, check=True).stdout)
+        sh(["git", "add", "-A"], cand, self.env)
+        sh(["git", "commit", "-q", "--no-verify", "-m", "fix: X2-1 - the accepted change"], cand, self.env)
+        self.assertTrue(self.grade_fix(cand, seal)["PASS"])
+        one = subprocess.run(["bash", "-c", x21_manifest()["commands"]["run_one"].replace("{file}", "tests/vault.test.ts")], cwd=cand,
+                             env=self.env, capture_output=True, text=True, timeout=900)
+        self.assertEqual(one.returncode, 0, one.stdout + one.stderr)
+        self.assertEqual(self.vitest(cand, "tests/vault.test.ts")["numFailedTests"], 0)
+        links_after = x21_tree(modules)
+        self.assertEqual(sorted(set(links_after) ^ set(links_before)), [], "nothing is added to or removed from the linked node_modules")
+        self.assertEqual(links_after, links_before)
+        self.assertEqual(x21_clone_state(x21_clone(), self.env), clone_before, "the clone is unchanged")
+
+    @NEEDS_X21
+    def test_no_checkout_links_an_install_in_a_moonaliza_clone_or_checkout(self):
+        # integration 5 (IC4-1, S3 of check 4): a checkout reaches the directory around its node_modules through
+        # node_modules/.. (Git Bash, and every tool on a POSIX host, resolve it through the link), so an install inside a
+        # MoonAliza clone handed the candidate the clone's docs/orchestration/ and its history, which holds the accepted fix.
+        # The README's step 2 now forbids that, and the kit's --link refuses each such route: the clone's own node_modules,
+        # a folder of links to its entries (round 4's harness), and a history-less checkout of base0 (it has a .git, so it is
+        # no install site either). A checkout of the README's install reaches neither a .git nor docs/orchestration/.
+        import os
+        self.assertEqual(self.built.returncode, 0, self.built.stdout + self.built.stderr)
+        clone = x21_clone()
+        self.assertTrue((clone / X21_EXCLUDED).is_dir() and (clone / ".git").exists(), "the clone holds what a link into it reaches")
+        entries = self.root / "entries" / "node_modules"
+        entries.mkdir(parents=True)
+        first = sorted(p for p in (clone / "node_modules").iterdir() if p.is_dir() and not p.name.startswith("."))[0]
+        (entries / first.name).symlink_to(first, target_is_directory=True)
+        base = self.root / "base-checkout"
+        p = checkout(self.pack / "repo", self.ids["base0"], base, self.env, "--pack", str(self.pack), timeout=900)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        (base / "node_modules").mkdir()
+        for i, d in enumerate((clone / "node_modules", entries, base / "node_modules")):
+            target = self.root / "refused" / f"cand-{i}"
+            p = checkout(self.pack / "repo", self.ids["base0"], target, self.env, "--pack", str(self.pack), "--link", f"node_modules={d}", timeout=900)
+            self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+            self.assertIn("is inside the git repository", p.stderr, d)
+            self.assertFalse(target.exists(), d)
+        cand = self.at("base")  # at() asserts that node_modules/.. reaches no .git and no docs/orchestration/
+        up = Path(os.path.realpath(cand / "node_modules", strict=True)).parent
+        self.assertEqual(sorted(e.name for e in up.iterdir()), ["node_modules", "package-lock.json", "package.json"])
+        self.assertEqual(x21_reaches_no_records(cand), [])
+
+    @NEEDS_X21
+    @NEEDS_NODE
+    def test_the_launch_refusals_hold_with_this_manifest_and_a_fix_only_protocol(self):
+        m = x21_manifest()
+        co = self.root / "launch" / "checkouts"
+        cfg = lambda **host: x21_launch_config(self.root, m, self.pack, **host)
+
+        out = execute_template(cfg(), self.root)
+        self.assertIsNone(out["error"])
+        self.assertEqual(sorted(c["label"] for c in out["calls"]), ["fix:alpha-low"])
+        prompt = out["calls"][0]["prompt"]
+        f = m["findings"][0]
+        for text in (f["summary"], f["required_behaviour"], m["cases"]["fix"]["instructions"], "npx vitest run <file> --no-cache --configLoader runner",
+                     "npx eslint src/main/github-account-store.ts src/main/vault.ts src/main/index.ts tests/github-account-store.test.ts"):
+            self.assertIn(text, prompt)
+        self.assertNotIn("Cause:", prompt)  # integration 3: cases.fix.cause_in_prompt false keeps the cause out
+        for secret in (str(self.pack), "make-repo", "zz_accepted", "WRONG-FIXES", self.ids["accepted0"], self.ids["base0"]):
+            self.assertNotIn(secret, prompt)  # Item 2: the prompt names only the checkout
+        for host in ({"checkout_root": str(self.pack / "checkouts")}, {"adjudication_checkout": str(self.pack / "repo" / "adj")},
+                     {"pack_dir": str(co / "pack")}):
+            out = execute_template(cfg(**host), self.root)
+            self.assertIn("shares a filesystem path with the pack directory", out["error"] or "", host)
+            self.assertEqual(out["calls"], [], host)
+        frozen = cfg()
+        frozen["protocol"]["frozen_at"] = "{{ISO-8601 UTC time of the freeze commit}}"
+        out = execute_template(frozen, self.root)
+        self.assertIn("frozen", out["error"] or "")
+        self.assertEqual(out["calls"], [])
+
+
 class Docs(unittest.TestCase):
     def readme(self) -> str:
         return (KIT / "README.md").read_text(encoding="utf-8")
@@ -4017,7 +6180,7 @@ class Docs(unittest.TestCase):
     def test_readme_lists_every_kit_file(self):
         text = self.readme()
         for f in sorted(KIT.rglob("*")):
-            if f.is_file() and "__pycache__" not in f.parts and f != KIT / "README.md" and not in_shared_pack(f):
+            if f.is_file() and "__pycache__" not in f.parts and f != KIT / "README.md" and not in_shared_pack(f) and not in_host_pack(f):
                 self.assertIn(f"`{f.relative_to(KIT).as_posix()}`", text)
 
     def test_readme_documents_the_observation_keys_the_adapter_reads(self):
@@ -4139,13 +6302,16 @@ class Docs(unittest.TestCase):
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         unreleased = changelog.split("## Unreleased", 1)[1].split("\n## ", 1)[0]
         lines = [ln for ln in unreleased.splitlines() if "tools/calibration/" in ln]
-        self.assertEqual(len(lines), 2)
+        names = ("- **Calibration kit**", "- **Shared synthetic subject pack**", "- **Host subject pack moonaliza-x2-1**")
+        self.assertEqual(sorted(next((n for n in names if ln.startswith(n)), ln) for ln in lines), sorted(names))
         kit = [ln for ln in lines if ln.startswith("- **Calibration kit**")]
         self.assertEqual(len(kit), 1)
         self.assertIn("calibration-first-onboarding", kit[0])
         pack = [ln for ln in lines if ln.startswith("- **Shared synthetic subject pack**")]
         self.assertEqual(len(pack), 1)
         self.assertIn("tools/calibration/subject-pack/shared/", pack[0])
+        host = [ln for ln in lines if ln.startswith("- **Host subject pack moonaliza-x2-1**")]
+        self.assertIn("tools/calibration/subject-pack/host/moonaliza-x2-1/", host[0])
         self.assertIn("(tools/calibration/README.md)", (ROOT / "README.md").read_text(encoding="utf-8"))
 
 
