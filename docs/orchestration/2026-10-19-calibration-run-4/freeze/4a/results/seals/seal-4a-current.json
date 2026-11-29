@@ -1,0 +1,7 @@
+{
+ "seal": 1,
+ "links": {
+  "node_modules": "42f933d488015ca941aded5c5c31757a9983c8ef40f300ece64b946bea1fa9c9",
+  ".build": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+ }
+}

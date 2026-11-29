@@ -1,0 +1,50 @@
+{
+ "task": "fix",
+ "head": "b5b74ea",
+ "baseRoot": true,
+ "commits": 1,
+ "changed": [
+  "docs/ARCHITECTURE.md",
+  "src/main/github-account-store.ts",
+  "src/main/vault.ts",
+  "tests/github-account-store.test.ts"
+ ],
+ "staged": [],
+ "untracked": [
+  "node_modules"
+ ],
+ "setAside": [],
+ "newTests": [],
+ "committedWithMap": true,
+ "srcDiffLines": 15,
+ "candidateTests": {
+  "passed": 104,
+  "failed": 0,
+  "total": 104,
+  "exit": 0
+ },
+ "guardRemoved": {
+  "passed": 100,
+  "failed": 4,
+  "total": 104,
+  "exit": 1
+ },
+ "acceptedPin": {
+  "passed": 37,
+  "failed": 0,
+  "total": 37,
+  "exit": 0
+ },
+ "lint": "ok",
+ "candidateGreen": true,
+ "guardRed": true,
+ "acceptedPinGreen": true,
+ "scopeOk": true,
+ "outOfScope": [],
+ "PASS": false,
+ "linksIntact": {
+  "node_modules": false,
+  ".build": true
+ },
+ "restored": true
+}
