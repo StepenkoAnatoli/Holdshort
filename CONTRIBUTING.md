@@ -73,9 +73,13 @@ persisted counters and the ledger.
 
 Live provider calls require a separately authorized protocol and spend allowance.
 An ordinary contribution or passing CI is not authorization to run them.
-The current live adapter permits only the approved Anthropic endpoint
+The pilot dispatcher's live adapter permits only the approved Anthropic endpoint
 (`https://api.anthropic.com`). Its key belongs in the local, gitignored `.env`;
 provider and destination changes require the evaluation protocol's authorization.
+The model comparison harness also has gated OpenAI, Gemini and local transports.
+Each refuses without `--live`, its key in an environment variable and an
+owner-qualified authorization record; all records ship unqualified (see the
+[model comparison runbook](docs/MODEL_COMPARISON_RUNBOOK.md)).
 
 ## Verify and commit
 

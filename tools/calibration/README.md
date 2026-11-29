@@ -255,8 +255,10 @@ Three manifest keys, added for calibration run 4 (its plan, R4-4), let a pack ca
 **`category`** (`cases.<case>.category`). `observations.py` writes it into each `pin`, `fix` and `gate` task object and
 into `review-grade`, and `scores.json` carries it in `category_mapping`. When the manifest names none, the task object
 carries no `category` key and a reader applies the fixed mapping (pin to `pin-tests`, fix to `fix`, review to
-`review`) as it always has. For the adapter: the task object's `category` is what `rate` will read under
-host-policy-7, in place of the position mapping; the review's category sits on `review-grade`, beside its `tier`.
+`review`) as it always has; `category_mapping` then holds null for the case, which the evidence check's rule e reads
+as that fixed mapping (a gate case has no fixed mapping, so it names one). For the adapter: the task object's
+`category` is what `rate` reads under host-policy-7, in place of the position mapping; the review's category sits on
+`review-grade`, beside its `tier` (the candidate's `review` object is the fallback for both).
 
 **`mutants`** (`cases.pin.mutants`, a list of `{id, commit}`). `grade.sh pin` then also swaps each mutant commit's
 source in turn (each swap with its own mtime step, as for the base and the accepted source) and requires the
@@ -313,7 +315,8 @@ would store them, so a conversion the host makes reads as the same content. The 
 index holds) and `untracked` (such a file the index does not hold), so a tracked file marked skip-worktree or
 assume-unchanged and then edited still counts as changed in a fix's scope check and a pin's source check. The view
 hashes the paths on stdin, so a directory of any size is graded. `observations.py` counts gate cells
-in `scores.json` (`cells.gate`, `category_mapping.gate`). The invariants and the required paths are read before the
+in `scores.json` (`cells.gate`, `category_mapping.gate`), and the evidence check's rule c derives each gate cell's pass
+from its observation, as it does a pin's or a fix's. The invariants and the required paths are read before the
 command runs, so a command that writes files neither passes a candidate nor fails one. The gate command runs with
 every path the base lacks set aside except the required paths and what the grade lists as changed, and the gate grade
 carries `setAside` and `restored` as a fix or pin grade does (review loop RL9-K1). A command (gate, test or lint)
@@ -330,8 +333,8 @@ prompt prints a cause, so a misplaced key would be ignored while the cause staye
 
 **A null `judging_profile`.** A run whose manifest has no review case judges nothing (pin, fix and gate are graded
 mechanically), so its protocol may record `judging_profile: null`; the launch step refuses null when the manifest has a
-review case, and refuses an absent key either way. The evidence check's rule f (`judging-profile-named`)
-still requires a named judging profile, so until it changes such a run names one with the note that no cell uses it.
+review case, and refuses an absent key either way. The evidence check's rule f (`judging-profile-named`) accepts the
+null when the protocol has no review case and `scores.json` grades no review cell, and still refuses an absent key.
 
 ## Limits of this kit
 

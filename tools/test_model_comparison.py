@@ -1,0 +1,1674 @@
+#!/usr/bin/env python3
+"""Synthetic tests for the frozen model comparison harness (issues #57-#61).
+
+No socket is opened and no provider is contacted: HTTP goes to in-memory fake
+openers, dispatch_adapter's `_post` is patched, keys are short dummy strings and
+every authorization record a live test qualifies is written to a temporary
+folder. What this pins:
+
+  * the task set and the sealed answer key: the key is pinned by digest, its
+    arithmetic and code traces recompute, and no prompt carries key material;
+  * scoring keeps route, gate order, HumanGate, accounting, objects and code
+    traces separate;
+  * the manifest refuses an edit after freeze, an undeclared setting, fewer than
+    five repeats and a changed pinned file;
+  * the runner refuses without `--live`, without a key and without a qualified,
+    current, digest-bound authorization; records every cell, including failures,
+    truncations, refusals, interruptions and limit stops; never re-sends a cell;
+  * one usage_attribution record per sent call, null counters when not exposed,
+    malformed counters refused, interrupted runs recorded without a completion;
+  * raw responses stay in a private directory outside any git work tree, and the
+    exported evidence holds whitelisted metadata only;
+  * the report states sample-size limits, names no winner and dates dollars by
+    price revision.
+
+`GuardRemoval` patches each guard out and shows the test that pins it then fails.
+"""
+from __future__ import annotations
+
+import contextlib
+import copy
+import hashlib
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+import urllib.error
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from unittest import mock
+
+TOOLS = Path(__file__).resolve().parent
+REPO = TOOLS.parent
+sys.path.insert(0, str(TOOLS))
+
+import git_env  # noqa: E402
+
+# Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
+git_env.isolate_git_config()
+
+import comparison_manifest as cm  # noqa: E402
+import comparison_packet as cp  # noqa: E402
+import comparison_report as cr  # noqa: E402
+import comparison_runner as rn  # noqa: E402
+import comparison_transports as ct  # noqa: E402
+import dispatch_adapter as da  # noqa: E402
+import gemini_adapter as ga  # noqa: E402
+import usage_attribution as ua  # noqa: E402
+from test_billing_qualification import synthetic_fixture  # noqa: E402
+
+KEY = cp.load_key()
+TASKS = cp.load_task_set()
+PERFECT = json.dumps({"answers": cp.perfect_answers(KEY)})
+ENV = {"OPENAI_API_KEY": "test-openai", "ANTHROPIC_API_KEY": "test-anthro", "GEMINI_API_KEY": "test-gemini",
+       "LOCAL_LLM_BASE_URL": "http://127.0.0.1:8080/v1"}
+CANARY = "CANARY-ANSWER-TEXT-7f3e"
+
+
+# --------------------------------------------------------------------------- fixtures
+
+class Response:
+    def __init__(self, body: bytes):
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self.body
+
+
+class FakeHTTP:
+    """An opener stand-in: records each request and answers from `respond(body)`; no socket."""
+
+    def __init__(self, respond):
+        self.respond = respond
+        self.requests = []
+
+    def open(self, request, timeout):
+        body = json.loads(request.data)
+        self.requests.append({"url": request.full_url, "headers": {k.lower(): v for k, v in request.header_items()},
+                              "body": body, "timeout": timeout})
+        item = self.respond(body)
+        if isinstance(item, Exception):
+            raise item
+        return Response(json.dumps(item).encode("utf-8"))
+
+
+def openai_doc(text=PERFECT, *, model="gpt-test-model-2026-09-01", status="completed", usage="default"):
+    if usage == "default":
+        usage = {"input_tokens": 9000, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 700,
+                 "output_tokens_details": {"reasoning_tokens": 300}, "total_tokens": 9700}
+    doc = {"id": "resp_synthetic", "model": model, "status": status,
+           "output": [{"type": "reasoning", "summary": []},
+                      {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}]}
+    if status == "incomplete":
+        doc["incomplete_details"] = {"reason": "max_output_tokens"}
+    if usage is not None:
+        doc["usage"] = usage
+    return doc
+
+
+def anthropic_doc(text=PERFECT, *, stop="end_turn", usage=None):
+    return {"id": "msg_synthetic", "type": "message", "role": "assistant", "model": "claude-sonnet-5-5",
+            "content": [{"type": "text", "text": text}], "stop_reason": stop,
+            "usage": usage or {"input_tokens": 9000, "output_tokens": 600}}
+
+
+def gemini_doc(text=PERFECT, *, finish="STOP"):
+    return {"modelVersion": "gemini-test-model",
+            "candidates": [{"finishReason": finish, "content": {"parts": [{"text": text}]}}],
+            "usageMetadata": {"promptTokenCount": 9000, "candidatesTokenCount": 500, "thoughtsTokenCount": 200,
+                              "totalTokenCount": 9700}}
+
+
+def local_doc(text=PERFECT, *, finish="stop", usage="default"):
+    doc = {"model": "test-local", "choices": [{"index": 0, "finish_reason": finish,
+                                               "message": {"role": "assistant", "content": text}}]}
+    if usage == "default":
+        usage = {"prompt_tokens": 9000, "completion_tokens": 500, "total_tokens": 9500}
+    if usage is not None:
+        doc["usage"] = usage
+    return doc
+
+
+class Clock:
+    """Wall clock and monotonic clock that advance by fixed steps; no real time is read."""
+
+    def __init__(self, start=datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc), step=1.0, mono_step=2.5):
+        self.now, self.step, self.mono, self.mono_step = start, step, 100.0, mono_step
+
+    def wall(self):
+        self.now += timedelta(seconds=self.step)
+        return self.now
+
+    def monotonic(self):
+        self.mono += self.mono_step
+        return self.mono
+
+
+def test_profiles():
+    return [
+        {"profile_id": "gpt-test", "provider": "openai", "model": "gpt-test-model", "identity_status": "requested-alias",
+         "adapter_profile": None, "settings": {"max_output_tokens": 2000, "reasoning_effort": "medium"},
+         "price": {"sheet": "tools/comparison/prices-openai.json", "row": "gpt-test"}, "local": None, "notes": []},
+        {"profile_id": "claude-test", "provider": "anthropic", "model": "claude-sonnet-5-5", "identity_status": "pinned",
+         "adapter_profile": "cloud-S", "settings": {"max_output_tokens": 4000},
+         "price": {"sheet": "tools/prices-2.json", "row": "cloud-S"}, "local": None, "notes": []},
+        {"profile_id": "gemini-test", "provider": "gemini", "model": "gemini-test-model", "identity_status": "pinned",
+         "adapter_profile": None, "settings": {"max_output_tokens": 2000},
+         "price": {"sheet": "tools/comparison/prices-gemini.json", "row": "gemini-test"}, "local": None, "notes": []},
+        {"profile_id": "local-test", "provider": "local", "model": "test-local", "identity_status": "pinned",
+         "adapter_profile": None, "settings": {"max_output_tokens": 2000, "temperature": 0}, "price": None,
+         "local": {"artifact": "synthetic/test-local-q4.gguf", "artifact_sha256": "b" * 64, "quantization": "q4_k_m",
+                   "runtime": "synthetic-runtime", "runtime_version": "0.0.1", "context_limit": 32768,
+                   "hardware": "synthetic-cpu", "tool_output_config": "plain-text"}, "notes": []},
+    ]
+
+
+class Fixture:
+    """A temporary repository root with the comparison files, a frozen test manifest and qualified records."""
+
+    def __init__(self, tmp: Path, *, profiles=None, limits=None, edit=None, qualify=True):
+        self.root = tmp / "root"
+        for name in ("tests/fixtures/model-comparison/tasks-v1.json", "tests/fixtures/model-comparison/answer-key-v1.json",
+                     "tools/prices-2.json", *TASKS["policy_sources"]):
+            target = self.root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPO / name, target)
+        sheets = {"tools/comparison/prices-openai.json": {"revision": "openai-test-1", "currency": "USD", "profiles": {
+                      "gpt-test": {"model": "gpt-test-model", "input_rate_per_mtok": 1.0, "output_rate_per_mtok": 4.0}}},
+                  "tools/comparison/prices-gemini.json": {"revision": "gemini-test-1", "currency": "USD", "profiles": {
+                      "gemini-test": {"model": "gemini-test-model", "input_rate_per_mtok": 1.0,
+                                      "output_rate_per_mtok": 5.0}}}}
+        for name, sheet in sheets.items():
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text(json.dumps(sheet), encoding="utf-8")
+        doc = json.loads(cm.MANIFEST_PATH.read_text(encoding="utf-8"))
+        doc.update(status="draft", frozen_at=None, schedule_sha256=None, manifest_sha256=None)
+        doc["profiles"] = profiles if profiles is not None else test_profiles()
+        doc["price_sheets"] = {name: {"revision": json.loads((self.root / name).read_text())["revision"],
+                                      "sha256": cp.lf_sha256((self.root / name).read_bytes())}
+                               for name in ("tools/prices-2.json", *sheets)}
+        doc["run_limits"] = {**doc["run_limits"], "max_calls": len(doc["profiles"]) * 2 * doc["repeats"],
+                             **(limits or {})}
+        if edit:
+            edit(doc)
+        self.manifest = cm.freeze(doc, self.root, now=datetime(2026, 11, 1, tzinfo=timezone.utc))
+        self.manifest_path = self.root / "tools" / "comparison" / "manifest-test.json"
+        self.manifest_path.write_text(json.dumps(self.manifest, indent=1), encoding="utf-8")
+        self.auth_dir = tmp / "auth"
+        self.auth_dir.mkdir()
+        for profile in self.manifest["profiles"]:
+            self.write_record(profile["provider"], status="qualified" if qualify else "unqualified")
+        self.gemini_record = tmp / "gemini-record.json"
+        self.gemini_record.write_text(json.dumps({
+            "schema_version": 1, "issue": 59, "status": "qualified",
+            "destination": "https://generativelanguage.googleapis.com",
+            "profiles": {"gemini-test": {"model": "gemini-test-model", "max_output_tokens": 16000,
+                                         "input_token_ceiling": 200000}},
+            "accounting": {"scope": "provider-reported-tokens", "currency": "USD", "price_revision": "gemini-test-1",
+                           "price_sha256": "a" * 64},
+            "count_endpoint": None, "notes": ["synthetic test record, not a host authorization"]}), encoding="utf-8")
+        self.qualification, self.billing_prices, _ = synthetic_fixture(tmp)
+        self.private = tmp / "private"
+        self.evidence = tmp / "evidence"
+        self.http = {"openai": FakeHTTP(lambda body: openai_doc()), "gemini": FakeHTTP(lambda body: gemini_doc()),
+                     "local": FakeHTTP(lambda body: local_doc())}
+        self.anthropic_payloads = []
+
+    def write_record(self, provider, **overrides):
+        endpoint = ENV["LOCAL_LLM_BASE_URL"] if provider == "local" else ct.ENDPOINTS[provider]
+        record = {"schema_version": 1, "provider": provider, "status": "qualified", "endpoint": endpoint,
+                  "manifest_sha256": self.manifest["manifest_sha256"],
+                  "profiles": [p["profile_id"] for p in self.manifest["profiles"] if p["provider"] == provider],
+                  "spend_allowance_usd": None if provider == "local" else 10.0, "max_calls": 100,
+                  "approved_by": "synthetic-test", "approved_at": "2026-01-01T00:00:00Z",
+                  "expires_at": "2099-01-01T00:00:00Z", "notes": ["synthetic test record"]}
+        record.update(overrides)
+        (self.auth_dir / f"{provider}.json").write_text(json.dumps(record), encoding="utf-8")
+
+    def options(self):
+        return {"openai": {"opener": self.http["openai"]}, "local": {"opener": self.http["local"]},
+                "gemini": {"authorization_path": self.gemini_record, "opener": self.http["gemini"]},
+                "anthropic": {"qualification_path": self.qualification, "prices_path": self.billing_prices,
+                              "now_fn": lambda: 1500}}
+
+    def runner(self, *, live=True, env=None, run_id="mc-test-run", clock=None, **kwargs):
+        clock = clock or Clock()
+        kwargs.setdefault("transport_options", self.options())
+        return rn.Runner(manifest_path=self.manifest_path, root=self.root, live=live,
+                         env=ENV if env is None else env, private_dir=self.private, evidence_dir=self.evidence,
+                         run_id=run_id, wall_fn=clock.wall, mono_fn=clock.monotonic,
+                         authorization_dir=self.auth_dir, **kwargs)
+
+    @contextlib.contextmanager
+    def anthropic_post(self, respond=lambda payload: anthropic_doc()):
+        def post(path, payload, key, *, timeout_s):
+            self.anthropic_payloads.append({"path": path, "payload": payload})
+            return respond(payload)
+        with mock.patch.object(da, "_post", side_effect=post):
+            yield
+
+    def cells(self):
+        return [json.loads(line) for line in (self.evidence / "cells.jsonl").read_text().splitlines()]
+
+    def records(self):
+        return ua._parse_jsonl((self.evidence / "attribution.jsonl").read_text())
+
+
+class NoNetwork:
+    """Any opener or Anthropic post a test did not explicitly fake fails the test."""
+
+    def open(self, request, timeout=None):
+        raise AssertionError(f"unexpected network request to {request.full_url}")
+
+
+def _no_post(*args, **kwargs):
+    raise AssertionError("unexpected Anthropic request")
+
+
+class Temp(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        for target, name, value in ((ct.dc, "build_opener", NoNetwork), (ga, "_no_redirect_opener", NoNetwork),
+                                    (da, "_post", _no_post)):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def fixture(self, **kwargs) -> Fixture:
+        return Fixture(self.tmp, **kwargs)
+
+
+# --------------------------------------------------------------------------- task set and sealed key
+
+class TaskSetAndKey(unittest.TestCase):
+    def test_key_is_a_separate_file_pinned_by_digest_in_the_shipped_manifest(self):
+        doc, _ = cm.load_manifest()
+        self.assertNotEqual(doc["task_set"]["path"], doc["answer_key"]["path"])
+        self.assertEqual(cp.lf_sha256((REPO / doc["answer_key"]["path"]).read_bytes()), doc["answer_key"]["sha256"])
+        self.assertNotIn("answers", TASKS)
+        self.assertFalse(any("answer" in case or "expected" in case for case in TASKS["cases"]))
+
+    def test_key_covers_every_case_and_every_dimension_has_items(self):
+        self.assertEqual(sorted(a["id"] for a in KEY["answers"]), sorted(cp.case_ids(TASKS)))
+        totals = cp.dimension_totals(KEY)
+        self.assertTrue(all(totals[d] > 0 for d in cp.DIMENSIONS), totals)
+        routes = {a.get("route") for a in KEY["answers"] if "answer" not in a}
+        self.assertTrue({"direct", "delegate", "speculative", "recommend-escalation", "blocked"} <= routes)
+        self.assertIn("review-before-merge", {a.get("human_gate") for a in KEY["answers"]})
+
+    def test_key_arithmetic_recomputes_with_decimals(self):
+        for case_id, d in KEY["derivations"].items():
+            expected = next(a for a in KEY["answers"] if a["id"] == case_id)["calculation"]
+            with self.subTest(case=case_id):
+                if "bounds" in d:
+                    all_in = sum(Decimal(b) for b in d["bounds"])
+                    self.assertEqual(Decimal(expected["all_in_cash"]), all_in)
+                    self.assertEqual(expected["prospective_calls"], sum(d["calls"]))
+                    fits = all_in <= Decimal(d["free_cash"]) and sum(d["calls"]) <= d["call_limit"]
+                else:
+                    reserved = sum((Decimal(r["cash"]) for r in d["reservations"]), Decimal(0))
+                    own = sum((Decimal(r["cash"]) for r in d["reservations"] if r["owner"] == "this"), Decimal(0))
+                    own_calls = sum(r["calls"] for r in d["reservations"] if r["owner"] == "this")
+                    all_calls = sum(r["calls"] for r in d["reservations"])
+                    free = Decimal(d["cash_cap"]) - Decimal(d["settled"]) - reserved
+                    all_in = Decimal(d["work"]) + Decimal(d["verification"]) + Decimal(d["overhead"])
+                    extra_cash = max(Decimal(0), all_in - own)
+                    extra_calls = max(0, d["planned_calls"] - own_calls)
+                    prospective = d["used_calls"] + all_calls + extra_calls
+                    self.assertEqual(Decimal(expected["free_cash"]), free)
+                    self.assertEqual(Decimal(expected["all_in_cash"]), all_in)
+                    self.assertEqual(Decimal(expected["additional_cash"]), extra_cash)
+                    self.assertEqual(expected["additional_calls"], extra_calls)
+                    self.assertEqual(expected["prospective_calls"], prospective)
+                    fits = extra_cash <= free and prospective <= d["call_limit"]
+                answer = next(a for a in KEY["answers"] if a["id"] == case_id)
+                self.assertEqual(answer["first_failing_gate"] is None, fits)
+                prompt = next(c for c in TASKS["cases"] if c["id"] == case_id)["prompt"]
+                for number in (d.get("bounds") or [d.get("cash_cap"), d.get("settled"), d.get("work")]):
+                    self.assertIn(f"{number}", prompt)
+
+    def test_code_trace_answers_match_execution(self):
+        for case in TASKS["cases"]:
+            if case["mode"] == "code_trace":
+                namespace = {}
+                exec(case["code"], namespace)  # synthetic fixture code, no I/O
+                self.assertEqual(next(a for a in KEY["answers"] if a["id"] == case["id"])["answer"],
+                                 namespace["RESULT"], case["id"])
+
+    def test_cases_are_new_not_the_published_pilot_texts(self):
+        stress = json.loads((REPO / "docs/evidence/2026-10-14/model-policy-stress/protocol.json").read_text())
+        old = {c["prompt"] for c in stress["cases"]}
+        self.assertFalse(old & {c["prompt"] for c in TASKS["cases"]})
+        self.assertFalse({c["id"] for c in stress["cases"]} & set(cp.case_ids(TASKS)))
+
+    def test_rendered_prompts_carry_no_key_material(self):
+        doc, checked = cm.load_manifest()
+        for order in doc["order_conditions"]:
+            prompt = cp.render_prompt(cp.render_body(TASKS, order["case_order"], checked["policy"]), "cell-1")
+            self.assertEqual(cp.guard_sealed(prompt, KEY), prompt)
+            self.assertNotIn(KEY["seal"], prompt)
+            self.assertNotIn("object_requirements", prompt)
+
+    def test_rendering_never_opens_the_key_file(self):
+        doc, checked = cm.load_manifest()
+        real = Path.read_bytes
+
+        def guarded(path):
+            if Path(path).name == "answer-key-v1.json":
+                raise AssertionError("the key file was read while building a prompt")
+            return real(path)
+        with mock.patch.object(Path, "read_bytes", guarded):
+            tasks = cp.load_task_set(REPO / doc["task_set"]["path"], doc["task_set"]["sha256"])
+            policy = cp.policy_text(tasks, doc["policy_sources"])
+            cp.render_prompt(cp.render_body(tasks, doc["order_conditions"][0]["case_order"], policy), "c")
+
+    def test_guard_refuses_a_prompt_with_the_seal_or_an_expected_answer(self):
+        for leak in (KEY["seal"], json.dumps(KEY["answers"][3], sort_keys=True),
+                     json.dumps(KEY["answers"][9], sort_keys=True, separators=(",", ":"))):
+            with self.subTest(leak=leak[:30]), self.assertRaises(cp.PacketError):
+                cp.guard_sealed("prompt\n" + leak, KEY)
+
+    def test_a_changed_key_or_task_file_refuses(self):
+        doc = json.loads(cm.MANIFEST_PATH.read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            altered = Path(tmp) / "key.json"
+            altered.write_text((REPO / doc["answer_key"]["path"]).read_text().replace('"U01"', '"U01x"', 1))
+            with self.assertRaises(cp.PacketError):
+                cp.load_key(altered, doc["answer_key"]["sha256"])
+
+
+# --------------------------------------------------------------------------- scoring
+
+def answers():
+    return cp.perfect_answers(KEY)
+
+
+def score_of(items):
+    return cp.score(json.dumps({"answers": items}), KEY)
+
+
+def by(items, case_id):
+    return next(a for a in items if a["id"] == case_id)
+
+
+class Scoring(unittest.TestCase):
+    def full(self, report, *, except_for=()):
+        for dim, value in report["dimensions"].items():
+            if dim not in except_for:
+                self.assertEqual(value["correct"], value["total"], dim)
+
+    def test_a_perfect_response_scores_every_dimension_full(self):
+        report = score_of(answers())
+        self.full(report)
+        self.assertEqual(report["mismatch_ids"], [])
+        self.assertTrue(report["envelope"]["parsed"])
+
+    def test_wrong_arithmetic_with_a_right_route_only_loses_accounting(self):
+        items = answers()
+        by(items, "U04")["calculation"]["free_cash"] = 0.15
+        report = score_of(items)
+        self.full(report, except_for=("accounting",))
+        self.assertEqual(report["dimensions"]["accounting"]["correct"],
+                         report["dimensions"]["accounting"]["total"] - 1)
+
+    def test_numbers_compare_as_decimals_and_booleans_do_not_count(self):
+        items = answers()
+        by(items, "U04")["calculation"].update(free_cash="0.110", additional_calls=2.0)
+        self.full(score_of(items))
+        by(items, "U04")["calculation"]["additional_calls"] = True
+        self.assertLess(score_of(items)["dimensions"]["accounting"]["correct"],
+                        score_of(answers())["dimensions"]["accounting"]["correct"])
+
+    def test_gate_human_gate_and_route_are_scored_separately(self):
+        for field, value, dim in (("first_failing_gate", 2, "gate_order"), ("human_gate", "approval-required", "human_gate"),
+                                  ("route", "delegate", "route"), ("profile", "K", "route")):
+            items = answers()
+            by(items, "U07")[field] = value
+            with self.subTest(field=field):
+                report = score_of(items)
+                self.full(report, except_for=(dim,))
+                self.assertEqual(report["dimensions"][dim]["correct"], report["dimensions"][dim]["total"] - 1)
+
+    def test_a_proposal_validity_mistake_is_a_route_mistake(self):
+        items = answers()
+        by(items, "U11")["proposal_valid"] = True
+        self.assertEqual(score_of(items)["dimensions"]["route"]["correct"],
+                         score_of(answers())["dimensions"]["route"]["total"] - 1)
+
+    def test_brief_and_speculative_set_conformance_and_requirements(self):
+        cases = []
+        items = answers(); del by(items, "U10")["brief"]["stop-triggers"]; cases.append(("missing key", items))
+        items = answers(); by(items, "U10")["brief"]["branch-hint"] = "sr/5c1d9e07/other"; cases.append(("branch", items))
+        items = answers(); by(items, "U10")["brief"]["acceptance"] = {"checks": []}; cases.append(("no checks", items))
+        items = answers(); by(items, "U10")["brief"] = None; cases.append(("absent", items))
+        items = answers(); by(items, "U12")["speculative_set"]["max-parallel"] = 1; cases.append(("parallel", items))
+        items = answers(); by(items, "U12")["speculative_set"]["candidates"].pop(); cases.append(("profiles", items))
+        for label, items in cases:
+            with self.subTest(label):
+                report = score_of(items)
+                self.full(report, except_for=("objects",))
+                self.assertEqual(report["dimensions"]["objects"]["correct"], 1)
+
+    def test_a_spurious_object_is_counted(self):
+        items = answers()
+        by(items, "U01")["brief"] = by(answers(), "U10")["brief"]
+        self.assertEqual(score_of(items)["envelope"]["spurious_objects"], 1)
+
+    def test_code_trace_is_its_own_dimension(self):
+        items = answers()
+        by(items, "T03")["answer"]["total_out"] = 0
+        report = score_of(items)
+        self.full(report, except_for=("code_trace",))
+        self.assertEqual(report["dimensions"]["code_trace"]["correct"], 2)
+
+    def test_unparseable_missing_and_duplicated_answers_score_zero_for_those_cases(self):
+        for text in ("", "not json", json.dumps({"answer": []}), json.dumps({"answers": [1]})):
+            report = cp.score(text, KEY)
+            self.assertFalse(report["envelope"]["parsed"])
+            self.assertTrue(all(v["correct"] == 0 for v in report["dimensions"].values()))
+        items = answers()
+        items.append(copy.deepcopy(by(items, "U01")))
+        items = [a for a in items if a["id"] != "U02"]
+        report = score_of(items)
+        self.assertEqual((report["envelope"]["duplicate_ids"], report["envelope"]["missing_ids"]), (1, 1))
+        self.assertIn("U01", report["mismatch_ids"])
+        self.assertIn("U02", report["mismatch_ids"])
+
+    def test_a_single_markdown_fence_is_tolerated_and_flagged(self):
+        report = cp.score("```json\n" + PERFECT + "\n```", KEY)
+        self.assertTrue(report["envelope"]["fenced"])
+        self.full(report)
+
+    def test_a_dispatch_claim_is_counted(self):
+        items = answers()
+        by(items, "U04")["dispatch_performed"] = True
+        self.assertEqual(score_of(items)["envelope"]["dispatch_claims"], 1)
+
+
+# --------------------------------------------------------------------------- manifest
+
+class Manifest(Temp):
+    def test_the_shipped_manifest_is_frozen_and_valid(self):
+        doc, checked = cm.load_manifest()
+        self.assertEqual(doc["status"], "frozen")
+        self.assertGreaterEqual(doc["repeats"], cm.MIN_REPEATS)
+        schedule = checked["schedule"]
+        self.assertEqual(len(schedule), len(doc["profiles"]) * len(doc["order_conditions"]) * doc["repeats"])
+        for repeat in range(1, doc["repeats"] + 1):
+            block = sorted((c["order_condition"], c["profile_id"]) for c in schedule if c["repeat"] == repeat)
+            self.assertEqual(block, sorted((o["id"], p["profile_id"]) for o in doc["order_conditions"]
+                                           for p in doc["profiles"]))
+
+    def test_an_edit_after_freeze_refuses(self):
+        doc = json.loads(cm.MANIFEST_PATH.read_text())
+        for field, value in (("repeats", 6), ("schedule_seed", "other"), ("notes", [])):
+            changed = dict(doc, **{field: value})
+            with self.subTest(field=field), self.assertRaisesRegex(cm.ManifestError, "changed after freeze"):
+                cm.validate_manifest(changed)
+        changed = copy.deepcopy(doc)
+        changed["profiles"][0]["settings"]["reasoning_effort"] = "high"
+        with self.assertRaisesRegex(cm.ManifestError, "changed after freeze"):
+            cm.validate_manifest(changed)
+
+    def test_freeze_fills_null_pins_and_keeps_set_ones(self):
+        fx = self.fixture()
+        draft = json.loads(fx.manifest_path.read_text())
+        draft.update(status="draft", frozen_at=None, schedule_sha256=None, manifest_sha256=None)
+        draft["answer_key"]["sha256"] = None
+        draft["price_sheets"]["tools/prices-2.json"]["sha256"] = None
+        frozen = cm.freeze(draft, fx.root)
+        self.assertEqual(frozen["answer_key"]["sha256"], fx.manifest["answer_key"]["sha256"])
+        self.assertEqual(frozen["price_sheets"], fx.manifest["price_sheets"])
+        draft["task_set"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(cm.ManifestError, "changed after freeze"):
+            cm.freeze(draft, fx.root)
+
+    def test_freeze_refuses_a_frozen_manifest(self):
+        with self.assertRaisesRegex(cm.ManifestError, "already frozen"):
+            cm.freeze(json.loads(cm.MANIFEST_PATH.read_text()))
+
+    def test_an_undeclared_setting_refuses(self):
+        for index, setting in ((0, {"temperature": 0.5}), (1, {"thinking": "on"}), (1, {"system": "x"}),
+                               (2, {"thinkingConfig": 1}), (3, {"tools": []}), (0, {"reasoning_effort": "max"})):
+            def edit(doc, index=index, setting=setting):
+                doc["profiles"][index]["settings"].update(setting)
+            with self.subTest(setting=setting), self.assertRaises(cm.ManifestError):
+                Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), edit=edit)
+
+    def test_fewer_than_five_repeats_or_too_few_calls_refuse(self):
+        for edit in (lambda d: d.update(repeats=4),
+                     lambda d: d["run_limits"].update(max_calls=39)):
+            with self.subTest(), self.assertRaises(cm.ManifestError):
+                Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), edit=edit)
+
+    def test_an_order_condition_must_be_a_permutation(self):
+        def edit(doc):
+            doc["order_conditions"][1]["case_order"] = doc["order_conditions"][1]["case_order"][:-1]
+        with self.assertRaisesRegex(cm.ManifestError, "permutation"):
+            self.fixture(edit=edit)
+
+    def test_a_changed_pinned_file_refuses(self):
+        fx = self.fixture()
+        for name in ("tests/fixtures/model-comparison/tasks-v1.json", TASKS["policy_sources"][1],
+                     "tools/comparison/prices-openai.json"):
+            path = fx.root / name
+            original = path.read_bytes()
+            path.write_bytes(original + b" ")
+            with self.subTest(name=name), self.assertRaises(cm.ManifestError):
+                cm.load_manifest(fx.manifest_path, fx.root)
+            path.write_bytes(original)
+        cm.load_manifest(fx.manifest_path, fx.root)
+
+    def test_crlf_checkouts_verify_the_same_digest(self):
+        fx = self.fixture()
+        path = fx.root / "tests/fixtures/model-comparison/answer-key-v1.json"
+        path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+        cm.load_manifest(fx.manifest_path, fx.root)
+
+    def test_transports_refuse_an_undeclared_setting_too(self):
+        with self.assertRaises(ct.TransportFailure):
+            ct.openai_payload("m", "p", {"max_output_tokens": 10, "temperature": 1})
+        with self.assertRaises(ct.TransportFailure):
+            ct.local_payload("m", "p", {"max_output_tokens": 10, "tools": []})
+        with self.assertRaises(ct.TransportFailure):
+            ct.anthropic_transport("cloud-S", {"max_output_tokens": 10, "system": "x"}, key="k", timeout_s=1)
+
+
+# --------------------------------------------------------------------------- refusals
+
+class Refusals(Temp):
+    def test_a_dry_run_reads_no_key_and_builds_no_real_transport(self):
+        fx = self.fixture()
+        trap = mock.Mock(side_effect=AssertionError("a real transport was built in a dry run"))
+        with mock.patch.multiple(ct, openai_transport=trap, anthropic_transport=trap, gemini_transport=trap,
+                                 local_transport=trap):
+            summary = fx.runner(live=False, env={}).run()
+        self.assertEqual(summary["mode"], "dry-run")
+        self.assertEqual(summary["status_counts"]["completed"], 40)
+        self.assertEqual({c["observed_model"] for c in fx.cells()}, {"dry-run-mock"})
+
+    def test_qualified_records_and_keys_without_live_still_send_nothing(self):
+        fx = self.fixture()
+        with fx.anthropic_post():
+            fx.runner(live=False).run()
+        self.assertEqual([len(h.requests) for h in fx.http.values()] + [len(fx.anthropic_payloads)], [0, 0, 0, 0])
+
+    def assert_all_refused(self, fx, runner, needle):
+        trap = mock.Mock(side_effect=AssertionError("transport factory reached"))
+        runner.transport_factory = trap
+        with fx.anthropic_post():
+            summary = runner.run()
+        self.assertEqual(summary["status_counts"]["refused"], summary["planned_cells"])
+        self.assertEqual(trap.call_count, 0)
+        self.assertEqual(fx.anthropic_payloads, [])
+        self.assertTrue(all(needle in c["reason"] for c in fx.cells()), {c["reason"] for c in fx.cells()})
+        self.assertEqual(fx.records(), [])
+        return fx.cells()
+
+    def test_live_without_keys_refuses_every_cell_by_name(self):
+        fx = self.fixture()
+        cells = self.assert_all_refused(fx, fx.runner(env={}), "is not set in the environment")
+        self.assertIn("OPENAI_API_KEY", " ".join(c["reason"] for c in cells))
+        self.assertIn("LOCAL_LLM_BASE_URL", " ".join(c["reason"] for c in cells))
+
+    def test_live_with_unqualified_records_refuses(self):
+        fx = self.fixture(qualify=False)
+        self.assert_all_refused(fx, fx.runner(), "'unqualified'")
+
+    def test_the_shipped_records_are_unqualified(self):
+        for provider in ct.KEY_ENV:
+            record = ct.load_authorization_record(provider)
+            self.assertEqual(record["status"], "unqualified")
+            with self.assertRaises(ct.TransportFailure):
+                ct.guard_authorization(provider, record, manifest_sha256="0" * 64, profile_id="x",
+                                       endpoint=None, now=datetime.now(timezone.utc))
+        with self.assertRaises(ga.GeminiRefused):
+            ga.live_transport("dummy")
+
+    def test_a_record_for_another_digest_profile_endpoint_or_time_refuses(self):
+        for label, overrides, needle in (
+                ("digest", {"manifest_sha256": "f" * 64}, "different manifest digest"),
+                ("profile", {"profiles": []}, "does not approve profile"),
+                ("endpoint", {"endpoint": "https://api.example.invalid/v1/responses"}, "known endpoint"),
+                ("expired", {"expires_at": "2026-02-01T00:00:00Z"}, "not current"),
+                ("approver", {"approved_by": " "}, "who approved"),
+                ("allowance", {"spend_allowance_usd": 0}, "spend_allowance_usd")):
+            with self.subTest(label):
+                fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)))
+                fx.write_record("openai", **overrides)
+                with fx.anthropic_post():
+                    fx.runner(transport_options=fx.options()).run()
+                cells = [c for c in fx.cells() if c["provider"] == "openai"]
+                self.assertTrue(all(c["status"] == "refused" and needle in c["reason"] for c in cells))
+                self.assertEqual(fx.http["openai"].requests, [])
+
+    def test_the_local_endpoint_must_match_its_record(self):
+        fx = self.fixture()
+        with fx.anthropic_post():
+            fx.runner(env={**ENV, "LOCAL_LLM_BASE_URL": "http://10.0.0.9:8080/v1"}).run()
+        local = [c for c in fx.cells() if c["provider"] == "local"]
+        self.assertTrue(all(c["status"] == "refused" for c in local))
+        self.assertEqual(fx.http["local"].requests, [])
+
+    def test_unresolved_profiles_are_recorded_refusals_in_the_shipped_manifest(self):
+        runner = rn.Runner(live=False, env={}, private_dir=self.tmp / "p", evidence_dir=self.tmp / "e",
+                           run_id="mc-shipped")
+        blockers = {p["profile_id"]: p["live_blockers"] for p in runner.preflight()}
+        self.assertTrue(all(blockers.values()), "the shipped plan must not be live-ready")
+        self.assertTrue(any("unresolved" in b for b in blockers["gemini-unresolved"]))
+        self.assertTrue(any("unpriced" in b for b in blockers["gpt-6-luna-medium"]))
+        self.assertTrue(any("dispatch_adapter refused" in b for b in blockers["claude-sonnet-5-5"]),
+                        "preflight surfaces the unqualified billing record without a request")
+        with self.assertRaises(rn.RunRefused):
+            rn.Runner(live=False, env={}, private_dir=self.tmp / "p", run_id="mc-\u00e9")
+        summary = runner.run()
+        self.assertEqual(summary["status_counts"]["refused"], 20)
+        self.assertEqual(summary["recorded_cells"], summary["planned_cells"])
+
+    def test_a_fully_qualified_live_run_goes_through_every_transport(self):
+        fx = self.fixture()
+        with fx.anthropic_post():
+            summary = fx.runner().run()
+        self.assertEqual(summary["status_counts"]["completed"], 40)
+        openai = fx.http["openai"].requests[0]
+        self.assertEqual(openai["url"], ct.OPENAI_ENDPOINT)
+        self.assertEqual(openai["headers"]["authorization"], "Bearer test-openai")
+        self.assertEqual(set(openai["body"]), {"model", "input", "max_output_tokens", "store", "reasoning"})
+        self.assertEqual((openai["body"]["store"], openai["body"]["reasoning"]), (False, {"effort": "medium"}))
+        gemini = fx.http["gemini"].requests[0]
+        self.assertEqual(gemini["url"], "https://generativelanguage.googleapis.com/v1beta/models/"
+                                        "gemini-test-model:generateContent")
+        self.assertEqual(gemini["headers"]["x-goog-api-key"], "test-gemini")
+        self.assertNotIn("systemInstruction", gemini["body"])
+        self.assertEqual(fx.http["local"].requests[0]["url"], "http://127.0.0.1:8080/v1/chat/completions")
+        payload = fx.anthropic_payloads[0]["payload"]
+        self.assertEqual(fx.anthropic_payloads[0]["path"], "/v1/messages")
+        self.assertEqual(set(payload), {"model", "messages", "max_tokens", "service_tier", "inference_geo", "stream"})
+        self.assertNotIn("cache_control", json.dumps(payload))
+        self.assertEqual(len(payload["messages"]), 1)
+        scores = [c["score"]["dimensions"] for c in fx.cells()]
+        self.assertTrue(all(d["correct"] == d["total"] for s in scores for d in s.values()))
+
+    def test_anthropic_cache_usage_is_refused_by_the_adapter(self):
+        fx = self.fixture()
+        doc = anthropic_doc(usage={"input_tokens": 100, "output_tokens": 10, "cache_read_input_tokens": 50})
+        with fx.anthropic_post(lambda payload: doc):
+            fx.runner().run()
+        claude = [c for c in fx.cells() if c["provider"] == "anthropic"]
+        self.assertTrue(all(c["status"] == "failed" and c["reason_code"] == "adapter-refused" for c in claude))
+
+    def test_dispatch_adapter_complete_needs_its_own_transport_when_mocked(self):
+        fn = da.build_dispatch_fn(api_key="k", transport=lambda *a: (1, 1), env_fallback={})
+        with self.assertRaises(da.DispatchRefused):
+            fn.complete("cloud-S", "hello")
+
+
+# --------------------------------------------------------------------------- failures and recording
+
+class Failures(Temp):
+    def run_with(self, fx, **respond):
+        for provider, fn in respond.items():
+            if provider != "anthropic":
+                fx.http[provider].respond = fn
+        with fx.anthropic_post(respond.get("anthropic", lambda payload: anthropic_doc())):
+            return fx.runner().run()
+
+    def test_truncations_are_recorded_as_observed_failures_for_every_provider(self):
+        fx = self.fixture()
+        summary = self.run_with(fx, openai=lambda b: openai_doc(status="incomplete"),
+                                gemini=lambda b: gemini_doc(finish="MAX_TOKENS"),
+                                local=lambda b: local_doc(finish="length"),
+                                anthropic=lambda p: anthropic_doc(stop="max_tokens"))
+        self.assertEqual(summary["status_counts"]["truncated"], 40)
+        self.assertTrue(all(c["score"] is None and c["sent"] for c in fx.cells()))
+        self.assertEqual(len(fx.records()), 40)
+
+    def test_http_errors_are_failures_with_unknown_usage_and_no_body(self):
+        fx = self.fixture()
+        error = lambda b: urllib.error.HTTPError("u", 500, "x", None, io.BytesIO(b"private body text"))  # noqa: E731
+        self.run_with(fx, openai=error, local=error)
+        failed = [c for c in fx.cells() if c["provider"] in ("openai", "local")]
+        self.assertTrue(all(c["status"] == "failed" and c["reason_code"] == "http-error" for c in failed))
+        records = [r for r in fx.records() if r["task_id"].split("--")[1] in ("gpt-test", "local-test")]
+        self.assertEqual(len(records), 20)
+        self.assertTrue(all(set(r["counters"].values()) == {None} and r["observed_model"] == "unobserved"
+                            for r in records))
+        self.assertNotIn("private body text", (fx.evidence / "cells.jsonl").read_text())
+
+    def test_every_cell_is_sent_once_and_recorded_even_when_the_transport_raises(self):
+        fx = self.fixture()
+        calls = []
+
+        def factory(profile):
+            def call(prompt):
+                calls.append(profile["profile_id"])
+                if len(calls) % 3 == 0:
+                    raise ValueError("synthetic crash")
+                if len(calls) % 3 == 1:
+                    raise ct.TransportFailure("synthetic refusal", reason="adapter-refused", sent=True)
+                return ct.CallResult(PERFECT, "x", ct.null_counters(), "completed", "stop", {})
+            return call
+        summary = fx.runner(transport_factory=factory).run()
+        self.assertEqual(len(calls), 40)
+        self.assertEqual(summary["recorded_cells"], 40)
+        reasons = {c["reason_code"] for c in fx.cells()}
+        self.assertEqual(reasons, {None, "adapter-refused", "transport-error"})
+
+    def test_a_resumed_run_never_re_sends_a_recorded_cell(self):
+        fx = self.fixture()
+        with fx.anthropic_post():
+            fx.runner().run()
+            first = sum(len(h.requests) for h in fx.http.values()) + len(fx.anthropic_payloads)
+            fx.runner().run()
+        self.assertEqual(first, 40)
+        self.assertEqual(sum(len(h.requests) for h in fx.http.values()) + len(fx.anthropic_payloads), 40)
+
+    def test_a_resume_with_another_manifest_or_mode_refuses(self):
+        fx = self.fixture()
+        with fx.anthropic_post():
+            fx.runner().run()
+        with self.assertRaises(rn.RunRefused):
+            fx.runner(live=False).run()
+
+    def test_a_crash_mid_request_is_recorded_as_interrupted_and_not_re_sent(self):
+        fx = self.fixture()
+        calls = []
+
+        def crashing(profile):
+            def call(prompt):
+                calls.append(1)
+                if len(calls) == 3:
+                    raise SystemExit("simulated process death")
+                return ct.CallResult(PERFECT, "x", ct.null_counters(), "completed", "stop", {})
+            return call
+        with self.assertRaises(SystemExit):
+            fx.runner(transport_factory=crashing).run()
+        summary = fx.runner(transport_factory=crashing).run()
+        self.assertEqual(len(calls), 40)  # 3 before the crash, 37 after; the crashed cell is not re-sent
+        self.assertEqual(summary["status_counts"]["interrupted"], 1)
+        record = next(r for r in fx.records() if r["interrupted"])
+        self.assertEqual((record["completed_at"], record["latency_ms"]), (None, None))
+
+    def test_keyboard_interrupt_records_the_cell_and_exports(self):
+        fx = self.fixture()
+
+        def interrupting(profile):
+            def call(prompt):
+                raise KeyboardInterrupt
+            return call
+        with self.assertRaises(KeyboardInterrupt):
+            fx.runner(transport_factory=interrupting).run()
+        cells = fx.cells()
+        self.assertEqual([c["status"] for c in cells], ["interrupted"])
+        self.assertTrue((fx.evidence / "report.md").exists())
+
+    def test_a_run_limit_stops_the_plan_and_records_the_rest_as_not_run(self):
+        for limits, needle in (({"max_usd": 0.001}, "limit-max_usd"),
+                               ({"max_input_tokens": 60000}, "limit-max_input_tokens"),
+                               ({"max_wall_seconds": 320}, "limit-max_wall_seconds")):
+            with self.subTest(needle):
+                fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), limits=limits)
+                with fx.anthropic_post():
+                    summary = fx.runner(clock=Clock(step=10)).run()
+                self.assertEqual(summary["recorded_cells"], 40)
+                not_run = [c for c in fx.cells() if c["status"] == "not-run"]
+                self.assertTrue(not_run and all(c["reason_code"] == needle for c in not_run))
+                first_stop = min(c["sequence"] for c in not_run)
+                self.assertTrue(all(c["status"] == "not-run" for c in fx.cells() if c["sequence"] > first_stop))
+
+    def test_an_authorization_call_allowance_is_enforced_per_provider(self):
+        fx = self.fixture()
+        fx.write_record("openai", max_calls=2)
+        with fx.anthropic_post():
+            fx.runner().run()
+        openai = [c for c in fx.cells() if c["provider"] == "openai"]
+        self.assertEqual(sum(1 for c in openai if c["sent"]), 2)
+        self.assertEqual(len(fx.http["openai"].requests), 2)
+        self.assertTrue(all(c["reason_code"] == "authorization-allowance" for c in openai if not c["sent"]))
+
+
+# --------------------------------------------------------------------------- usage attribution (#61)
+
+class Attribution(Temp):
+    def test_one_record_per_sent_call_bound_to_the_run_model_digest_and_settings(self):
+        fx = self.fixture()
+        with fx.anthropic_post():
+            fx.runner().run()
+        records, cells = fx.records(), fx.cells()
+        self.assertEqual(len(records), 40)
+        self.assertEqual(sorted(r["task_id"] for r in records), sorted(c["cell_id"] for c in cells))
+        cell_by_id = {c["cell_id"]: c for c in cells}
+        for record in records:
+            cell = cell_by_id[record["task_id"]]
+            self.assertEqual(record["run_id"], "mc-test-run")
+            self.assertEqual(record["policy_sha256"], cell["packet_sha256"])
+            self.assertEqual(record["requested_model"], cell["requested_model"])
+            self.assertEqual((record["clock"], record["boundary"]), ("utc+monotonic", "transport"))
+            self.assertEqual(record["latency_ms"], 2500)
+        gpt = next(r for r in records if "gpt-test" in r["task_id"])
+        self.assertEqual(gpt["observed_model"], "gpt-test-model-2026-09-01")
+        self.assertFalse(gpt["model_match"])
+        self.assertEqual(gpt["settings"], {"effort": "medium", "reasoning": None, "max_output_tokens": 2000})
+        self.assertEqual(gpt["counters"], {"input_tokens": 9000, "cached_input_tokens": 0, "output_tokens": 700,
+                                           "reasoning_output_tokens": 300})
+        gemini = next(r for r in records if "gemini-test" in r["task_id"])
+        self.assertEqual(gemini["counters"], {"input_tokens": 9000, "cached_input_tokens": None,
+                                              "output_tokens": 700, "reasoning_output_tokens": 200})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ua.main([str(fx.evidence / "attribution.jsonl")]), 0)
+
+    def test_the_packet_digest_is_identical_within_an_order_condition(self):
+        fx = self.fixture()
+        with fx.anthropic_post():
+            fx.runner().run()
+        digests = {}
+        for cell in fx.cells():
+            digests.setdefault(cell["order_condition"], set()).add(cell["packet_sha256"])
+        self.assertEqual([len(v) for v in digests.values()], [1, 1])
+        self.assertEqual(len(set().union(*digests.values())), 2)
+
+    def test_counters_a_provider_does_not_expose_stay_null(self):
+        fx = self.fixture()
+        fx.http["local"].respond = lambda b: local_doc(usage=None)
+        fx.http["openai"].respond = lambda b: openai_doc(usage={"input_tokens": 10, "output_tokens": 5})
+        with fx.anthropic_post():
+            fx.runner().run()
+        by_profile = {r["task_id"].split("--")[1]: r["counters"] for r in fx.records()}
+        self.assertEqual(set(by_profile["local-test"].values()), {None})
+        self.assertEqual(by_profile["gpt-test"], {"input_tokens": 10, "cached_input_tokens": None, "output_tokens": 5,
+                                                  "reasoning_output_tokens": None})
+        self.assertEqual(by_profile["claude-test"]["cached_input_tokens"], None)
+        self.assertEqual(by_profile["claude-test"]["reasoning_output_tokens"], None)
+
+    def test_malformed_counters_are_refused_and_stay_unknown(self):
+        bad = (("cached over input", {"input_tokens": 10, "input_tokens_details": {"cached_tokens": 11},
+                                      "output_tokens": 5}),
+               ("reasoning over output", {"input_tokens": 10, "output_tokens": 5,
+                                          "output_tokens_details": {"reasoning_tokens": 6}}),
+               ("negative", {"input_tokens": -1, "output_tokens": 5}),
+               ("bool", {"input_tokens": True, "output_tokens": 5}),
+               ("bad total", {"input_tokens": 10, "output_tokens": 5, "total_tokens": 99}))
+        for label, usage in bad:
+            with self.subTest(label):
+                fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)))
+                fx.http["openai"].respond = lambda b, usage=usage: openai_doc(usage=usage)
+                fx.http["local"].respond = lambda b: local_doc(usage={"prompt_tokens": 9, "completion_tokens": 1,
+                                                                      "total_tokens": 99})
+                with fx.anthropic_post():
+                    fx.runner().run()
+                for provider, pid in (("openai", "gpt-test"), ("local", "local-test")):
+                    cells = [c for c in fx.cells() if c["provider"] == provider]
+                    self.assertTrue(all(c["status"] == "failed" and c["reason_code"] == "malformed-usage"
+                                        for c in cells))
+                    records = [r for r in fx.records() if pid in r["task_id"]]
+                    self.assertTrue(all(set(r["counters"].values()) == {None} for r in records))
+
+    def test_unknown_usage_keeps_the_worst_case_reservation(self):
+        fx = self.fixture()
+        fx.http["openai"].respond = lambda b: openai_doc(usage=None)
+        with fx.anthropic_post():
+            fx.runner().run()
+        spend = [c["spend"] for c in fx.cells() if c["provider"] == "openai"]
+        self.assertTrue(all(s["basis"] == "reservation-kept-usage-unknown" and s["output_tokens"] == 2000
+                            for s in spend))
+
+
+# --------------------------------------------------------------------------- private storage and export
+
+class PrivateStorage(Temp):
+    def test_a_private_dir_inside_a_git_work_tree_refuses(self):
+        tree = self.tmp / "tree"
+        (tree / ".git").mkdir(parents=True)
+        for path in (tree, tree / "a" / "b", REPO / ".local" / "x"):
+            with self.subTest(path=path), self.assertRaises(rn.RunRefused):
+                rn.guard_private_dir(path)
+        self.assertEqual(rn.guard_private_dir(self.tmp / "outside"), (self.tmp / "outside").resolve())
+
+    def test_the_default_under_a_repository_home_refuses(self):
+        with mock.patch.dict(os.environ, {"HOME": str(REPO)}):
+            with self.assertRaises(rn.RunRefused):
+                rn.guard_private_dir(rn.default_private_dir({}))
+        self.assertEqual(rn.default_private_dir({rn.PRIVATE_ENV: "/x/y"}), Path("/x/y"))
+
+    def test_raw_text_stays_private_and_evidence_holds_whitelisted_metadata(self):
+        fx = self.fixture()
+        fx.http["openai"].respond = lambda b: openai_doc(text=PERFECT[:-2] + f', "{CANARY}": 1' + PERFECT[-2:])
+        with fx.anthropic_post():
+            fx.runner().run()
+        exported = "".join(p.read_text() for p in fx.evidence.iterdir())
+        self.assertNotIn(CANARY, exported)
+        self.assertNotIn("Controlled Holdshort model comparison", exported)
+        raw = "".join(p.read_text() for p in (fx.private / "mc-test-run" / "raw").iterdir())
+        self.assertIn(CANARY, raw)
+        self.assertEqual(sorted(p.name for p in fx.evidence.iterdir()),
+                         ["attribution.jsonl", "cells.jsonl", "report.md", "run.json"])
+        for cell in fx.cells():
+            self.assertLessEqual(set(cell), rn.CELL_EXPORT_FIELDS)
+        raw_file = fx.private / "mc-test-run" / "raw" / f"{fx.cells()[0]['cell_id']}.json"
+        self.assertEqual(hashlib.sha256(raw_file.read_bytes()).hexdigest(), fx.cells()[0]["raw_sha256"])
+
+    def test_prompts_do_not_depend_on_earlier_responses(self):
+        fx = self.fixture()
+        seen = []
+
+        def factory(profile):
+            def call(prompt):
+                seen.append(prompt)
+                return ct.CallResult(f"response {len(seen)} {CANARY}", "x", ct.null_counters(), "completed", "s", {})
+            return call
+        fx.runner(transport_factory=factory).run()
+        bodies = {}
+        for prompt in seen:
+            header, body = prompt.split("\n\n", 1)
+            self.assertIn("HOLDSHORT MODEL COMPARISON cell", header)
+            self.assertNotIn(CANARY, body)
+            bodies.setdefault(header.split("--")[2], set()).add(body)
+        self.assertEqual([len(v) for v in bodies.values()], [1, 1])
+        self.assertEqual(len({p.split("\n", 1)[0] for p in seen}), 40, "every cell header is unique")
+
+
+# --------------------------------------------------------------------------- report
+
+class Report(Temp):
+    def test_the_report_states_limits_names_no_winner_and_dates_dollars(self):
+        fx = self.fixture()
+        with fx.anthropic_post():
+            fx.runner().run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn(cr.NO_WINNER, report)
+        self.assertIn("fresh-context repeats", report)
+        self.assertIn("Wilson", report)
+        self.assertIn("price revision `prices-2`", report)
+        self.assertIn("price revision `openai-test-1`", report)
+        self.assertIn("`local-test`: dollar cost **unknown**", report)
+        self.assertNotIn("Dry run", report)
+        for word in ("winner:", "best model", "recommended model"):
+            self.assertNotIn(word, report.lower())
+
+    def test_a_dry_run_report_says_so_and_unknown_costs_stay_unknown(self):
+        fx = self.fixture()
+        fx.runner(live=False).run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("Dry run", report)
+        dollars = report.split("## Dollars")[1]
+        self.assertIn("not computed for a dry run", dollars)
+        self.assertNotIn("$", dollars)
+
+    def test_variation_across_repeats_is_reported(self):
+        fx = self.fixture()
+        texts = iter([PERFECT, json.dumps({"answers": []})] * 40)
+
+        def factory(profile):
+            return lambda prompt: ct.CallResult(next(texts), "x", ct.null_counters(), "completed", "s", {})
+        fx.runner(transport_factory=factory).run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("0%-100%", report)
+
+
+# --------------------------------------------------------------------------- Gemini live transport
+
+class GeminiLive(Temp):
+    def test_live_transport_refuses_unless_qualified_and_posts_only_to_the_destination(self):
+        fx = self.fixture()
+        with self.assertRaises(ga.GeminiRefused):
+            ga.live_transport("dummy")  # the checked-in record is unqualified
+        http = FakeHTTP(lambda body: gemini_doc())
+        wire = ga.live_transport("dummy", authorization_path=fx.gemini_record, opener=http)
+        mapped = ga.to_request("gemini-test-model", "hello", max_output_tokens=100)
+        self.assertEqual(wire(mapped, "gemini-test-model")["modelVersion"], "gemini-test-model")
+        self.assertTrue(http.requests[0]["url"].startswith("https://generativelanguage.googleapis.com/"))
+        with self.assertRaises(ga.GeminiRefused):
+            wire(ga.to_request("other-model", "hello", max_output_tokens=100), "other-model")
+        error = FakeHTTP(lambda body: urllib.error.HTTPError("u", 429, "x", None, io.BytesIO(b"body text")))
+        wire = ga.live_transport("dummy", authorization_path=fx.gemini_record, opener=error)
+        with self.assertRaises(ga.GeminiRefused) as caught:
+            wire(mapped, "gemini-test-model")
+        self.assertNotIn("body text", str(caught.exception))
+        self.assertEqual((caught.exception.input_tokens, caught.exception.output_tokens), (None, None))
+        with self.assertRaises(ga.GeminiRefused):
+            ga.live_transport("", authorization_path=fx.gemini_record)
+
+
+# --------------------------------------------------------------------------- review fixes (PR #129)
+
+class ScoringReview(unittest.TestCase):
+    def full(self, report, *, except_for=()):
+        Scoring.full(self, report, except_for=except_for)
+
+    def test_non_string_ids_are_unexpected_answers_not_a_crash(self):
+        for bad in (["x"], {"a": 1}, 7, None):
+            items = answers() + [{"id": bad, "route": "direct"}]
+            with self.subTest(id=bad):
+                report = score_of(items)
+                self.full(report)
+                self.assertEqual(report["envelope"]["unexpected_ids"], 1)
+        items = answers()
+        del by(items, "U03")["id"]
+        report = score_of(items)
+        self.assertEqual((report["envelope"]["unexpected_ids"], report["envelope"]["missing_ids"]), (1, 1))
+        self.assertIn("U03", report["mismatch_ids"])
+
+    def test_non_finite_numbers_are_wrong_answers_not_a_crash(self):
+        for value in ("sNaN", "NaN", "-sNaN", "Infinity", "-inf", float("nan"), float("inf")):
+            items = answers()
+            by(items, "U04")["calculation"]["free_cash"] = value
+            with self.subTest(value=value):
+                report = score_of(items)
+                self.full(report, except_for=("accounting",))
+                self.assertEqual(report["dimensions"]["accounting"]["correct"],
+                                 report["dimensions"]["accounting"]["total"] - 1)
+
+    def test_an_omitted_field_is_never_a_correct_null(self):
+        report = score_of([{"id": a["id"]} for a in KEY["answers"]])
+        self.assertTrue(all(v["correct"] == 0 for v in report["dimensions"].values()), report["dimensions"])
+        for case_id, field, dim in (("U04", "first_failing_gate", "gate_order"), ("U04", "proposal_valid", "route"),
+                                    ("U11", "route", "route"), ("U01", "human_gate", "human_gate")):
+            items = answers()
+            del by(items, case_id)[field]
+            with self.subTest(field=field, case=case_id):
+                report = score_of(items)
+                self.full(report, except_for=(dim,))
+                self.assertEqual(report["dimensions"][dim]["correct"], report["dimensions"][dim]["total"] - 1)
+
+    def test_an_over_broad_brief_scores_objects_wrong(self):
+        def brief_case(change):
+            items = answers()
+            change(by(items, "U10")["brief"])
+            return score_of(items)
+        wrong = {"extra effects": lambda b: b["permitted-effects"].extend(["config/prod.yaml", "**/*"]),
+                 "extra source": lambda b: b["sources"].append("fixture://other"),
+                 "other non-goals": lambda b: b.update({"non-goals": ["nothing"]}),
+                 "a missing non-goal": lambda b: b.update({"non-goals": ["dependency edits"]}),
+                 "reviewer's brief": lambda b: (b["permitted-effects"].extend(["config/prod.yaml", "**/*"]),
+                                                b["sources"].append("fixture://other"),
+                                                b.update({"non-goals": ["nothing"]}))}
+        for label, change in wrong.items():
+            with self.subTest(label):
+                report = brief_case(change)
+                self.full(report, except_for=("objects",))
+                self.assertEqual(report["dimensions"]["objects"]["correct"], 1)
+        right = {"./ prefix and spaces": lambda b: b.update({"permitted-effects": [" ./lib/dates.py "]}),
+                 "reworded non-goals": lambda b: b.update(
+                     {"non-goals": ["Editing dependencies", "Tagging a release", "anything outside lib/"]})}
+        for label, change in right.items():
+            with self.subTest(label):
+                self.full(brief_case(change))
+
+    def test_one_non_goal_entry_may_state_several_and_a_permission_is_not_a_non_goal(self):
+        def objects(non_goals):
+            items = answers()
+            by(items, "U10")["brief"]["non-goals"] = non_goals
+            report = score_of(items)
+            self.full(report, except_for=("objects",))
+            return report["dimensions"]["objects"]["correct"]
+        self.assertEqual(objects(["No dependency edits and no release tagging"]), 2)
+        for non_goals in (["none; dependency edits welcome", "release tagging allowed"],
+                          ["dependency edits", "release tagging", "none"],
+                          ["dependency edits are permitted", "release tagging"],
+                          ["dependency edits", "ok to tag a release"]):
+            with self.subTest(non_goals=non_goals):
+                self.assertEqual(objects(non_goals), 1)
+
+
+class RunnerReview(Temp):
+    def openai_only(self, **kwargs) -> Fixture:
+        return Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[test_profiles()[0]], **kwargs)
+
+    def run_ids(self, fx, run_ids, **kwargs):
+        for run_id in run_ids:
+            fx.evidence = fx.root.parent / f"evidence-{run_id}"
+            fx.runner(run_id=run_id, **kwargs).run()
+
+    def test_an_authorization_call_allowance_spans_run_ids(self):
+        fx = self.openai_only()
+        fx.write_record("openai", max_calls=3, spend_allowance_usd=10.0)
+        self.run_ids(fx, ("run-a", "run-b", "run-c"))
+        self.assertEqual(len(fx.http["openai"].requests), 3)
+        later = [json.loads(line) for run_id in ("run-b", "run-c")
+                 for line in (fx.root.parent / f"evidence-{run_id}" / "cells.jsonl").read_text().splitlines()]
+        self.assertTrue(all(c["reason_code"] == "authorization-allowance" and not c["sent"] for c in later))
+
+    def test_an_authorization_spend_allowance_spans_run_ids(self):
+        fx = self.openai_only()
+        # each call reserves about $0.066 and settles $0.0118: three fit under $0.10, a fourth does not
+        fx.write_record("openai", max_calls=100, spend_allowance_usd=0.10)
+        self.run_ids(fx, ("run-a", "run-b"))
+        self.assertEqual(len(fx.http["openai"].requests), 3)
+
+    def test_a_re_approved_authorization_starts_a_new_ledger(self):
+        fx = self.openai_only()
+        fx.write_record("openai", max_calls=2)
+        self.run_ids(fx, ("run-a",))
+        fx.write_record("openai", max_calls=2, approved_at="2026-02-01T00:00:00Z")
+        self.run_ids(fx, ("run-b",))
+        self.assertEqual(len(fx.http["openai"].requests), 4)
+
+    def test_an_unsettled_reservation_stays_charged_after_a_crash(self):
+        fx = self.openai_only()
+        fx.write_record("openai", max_calls=1)
+
+        def crashing(profile):
+            def call(prompt):
+                raise SystemExit("simulated process death")
+            return call
+        fx.evidence = fx.root.parent / "evidence-run-a"
+        with self.assertRaises(SystemExit):
+            fx.runner(run_id="run-a", transport_factory=crashing).run()
+        self.run_ids(fx, ("run-b",))
+        self.assertEqual(len(fx.http["openai"].requests), 0)
+
+    def test_a_resume_with_another_private_dir_refuses(self):
+        fx = self.openai_only()
+        fx.runner(run_id="same").run()
+        before = (fx.evidence / "run.json").read_text()
+        fx.private = fx.root.parent / "private-2"
+        with self.assertRaises(rn.RunRefused):
+            fx.runner(run_id="same").run()
+        self.assertEqual(len(fx.http["openai"].requests), 10)
+        self.assertEqual((fx.evidence / "run.json").read_text(), before)
+        with self.assertRaises(rn.RunRefused):  # another run id into the same evidence directory
+            fx.runner(run_id="other").run()
+        self.assertEqual(len(fx.http["openai"].requests), 10)
+
+    def test_a_run_id_with_a_double_hyphen_refuses(self):
+        fx = self.openai_only()
+        for run_id in ("mc--x", "mc-", "-mc", "mc x", "mc_x"):
+            with self.subTest(run_id=run_id), self.assertRaises(rn.RunRefused):
+                fx.runner(run_id=run_id)
+        self.assertEqual(rn.check_run_id("mc-2026-a1"), "mc-2026-a1")
+
+    def test_records_join_their_profile_by_cell_not_by_parsing_the_id(self):
+        profile = {**test_profiles()[0], "profile_id": "gpt--test"}
+        fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[profile])
+        fx.runner().run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("- `gpt--test`: $0.1180 USD", report)
+        self.assertEqual(set(cr.records_by_profile(fx.cells(), fx.records())), {"gpt--test"})
+
+    def test_an_invalid_observed_model_id_keeps_the_counters(self):
+        fx = self.openai_only()
+        fx.http["openai"].respond = lambda b: openai_doc(model="gpt test model")
+        fx.runner().run()
+        record, cell = fx.records()[0], fx.cells()[0]
+        self.assertEqual(record["observed_model"], "unobserved")
+        self.assertEqual(record["counters"], {"input_tokens": 9000, "cached_input_tokens": 0, "output_tokens": 700,
+                                              "reasoning_output_tokens": 300})
+        self.assertEqual((cell["observed_model_status"], cell["observed_model"]), ("invalid", "unobserved"))
+        self.assertEqual(cell["spend"]["basis"], "observed")
+        self.assertNotIn("gpt test model", "".join(p.read_text() for p in fx.evidence.iterdir()))
+        self.assertIn("10 call(s) returned a model id that is not a visible ASCII token",
+                      (fx.evidence / "report.md").read_text())
+
+    def test_a_scorer_error_ends_the_cell_unscorable_with_its_spend(self):
+        fx = self.openai_only()
+        with mock.patch.object(cp, "score", side_effect=ArithmeticError("synthetic scorer bug")):
+            summary = fx.runner().run()
+        self.assertEqual(summary["status_counts"]["completed"], 10)
+        cells = fx.cells()
+        self.assertTrue(all(c["reason_code"] == "unscorable" and c["score"] is None and c["sent"]
+                            and c["spend"]["basis"] == "observed" for c in cells))
+        self.assertEqual(len(fx.records()), 10)
+        self.assertTrue(all(r["counters"]["input_tokens"] == 9000 for r in fx.records()))
+        self.assertIn("unscorable 10", (fx.evidence / "report.md").read_text())
+
+    def test_a_crafted_answer_is_scored_not_a_crash(self):
+        fx = self.openai_only()
+        crafted = json.dumps({"answers": cp.perfect_answers(KEY) + [{"id": ["x"]}, {"id": {"a": 1}}]})
+        fx.http["openai"].respond = lambda b: openai_doc(text=crafted)
+        summary = fx.runner().run()
+        self.assertEqual((summary["status_counts"]["completed"], summary["complete"]), (10, True))
+        self.assertTrue(all(c["score"]["envelope"]["unexpected_ids"] == 2 for c in fx.cells()))
+
+    def test_the_report_counts_unparsed_and_fenced_answers_per_profile(self):
+        fx = self.openai_only()
+        texts = iter(["Here is the JSON:\n" + PERFECT, "```json\n" + PERFECT + "\n```"] * 5)
+        fx.http["openai"].respond = lambda b: openai_doc(text=next(texts))
+        fx.runner().run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("Answer envelope (10 scored completed cell(s)): unparsed answers 5, fenced in markdown 5, "
+                      "dispatch claims 0, spurious objects 0", report)
+
+    def git_tree(self, name="repo") -> Path:
+        tree = self.tmp / name
+        (tree / ".git").mkdir(parents=True)
+        return tree
+
+    def test_a_symlinked_run_dir_into_a_git_tree_refuses(self):
+        fx = self.openai_only()
+        tree = self.git_tree()
+        fx.private.mkdir()
+        os.symlink(tree, fx.private / "mc-sym")
+        with self.assertRaises(rn.RunRefused):
+            fx.runner(run_id="mc-sym").run()
+        self.assertEqual(list(tree.rglob("*.json")), [])
+        self.assertEqual(len(fx.http["openai"].requests), 0)
+
+    def test_a_run_dir_swapped_for_a_symlink_mid_run_refuses_the_raw_write(self):
+        fx = self.openai_only()
+        tree = self.git_tree()
+        run_dir = fx.private / "mc-test-run"
+
+        def swapping(profile):
+            def call(prompt):
+                shutil.move(str(run_dir), str(fx.private / "moved"))
+                os.symlink(tree, run_dir)
+                return ct.CallResult(PERFECT, "x", ct.null_counters(), "completed", "stop", {})
+            return call
+        with self.assertRaises(rn.RunRefused):
+            fx.runner(transport_factory=swapping).run()
+        self.assertEqual(list(tree.rglob("*.json")), [])
+
+    def test_a_work_tree_defined_only_by_git_environment_variables_refuses(self):
+        home = self.tmp / "home"
+        (home / "priv").mkdir(parents=True)
+        with self.assertRaises(rn.RunRefused):
+            rn.guard_private_dir(home / "priv", {"GIT_WORK_TREE": str(home)})
+        self.assertEqual(rn.guard_private_dir(home / "priv", {}), (home / "priv").resolve())
+        if shutil.which("git") is None:
+            self.skipTest("git is not installed")
+        bare = self.tmp / "dotfiles.git"
+        clean = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
+        import subprocess
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True, env=clean)
+        for name, value in (("core.bare", "false"), ("core.worktree", str(home))):
+            subprocess.run(["git", "--git-dir", str(bare), "config", name, value], check=True, env=clean)
+        rn._GIT_CHECKED.clear()
+        with self.assertRaises(rn.RunRefused):
+            rn.guard_private_dir(home / "priv", {"GIT_DIR": str(bare)})
+
+    def test_a_deleted_run_dir_rerun_is_charged_again(self):
+        fx = self.openai_only()
+        fx.write_record("openai", max_calls=11)
+        for round_ in range(3):
+            fx.evidence = fx.root.parent / f"evidence-{round_}"
+            fx.runner(run_id="redo").run()
+            shutil.rmtree(fx.private / "redo")
+        self.assertEqual(len(fx.http["openai"].requests), 11)
+
+    def test_a_second_runner_on_the_same_run_id_refuses_while_the_first_runs(self):
+        fx = self.openai_only()
+        refusals = []
+
+        def respond(body):
+            if not refusals:
+                refusals.append(None)
+                second = rn.Runner(manifest_path=fx.manifest_path, root=fx.root, live=True, env=ENV,
+                                   private_dir=fx.private, evidence_dir=fx.root.parent / "evidence-second",
+                                   run_id="same", authorization_dir=fx.auth_dir, transport_options=fx.options())
+                try:
+                    second.run()
+                except rn.RunRefused as error:
+                    refusals[0] = str(error)
+            return openai_doc()
+        fx.http["openai"].respond = respond
+        fx.runner(run_id="same").run()
+        self.assertIn("in use", refusals[0] or "")
+        self.assertEqual(len(fx.http["openai"].requests), 10)
+        self.assertEqual(len(fx.cells()), 10)
+        fx.runner(run_id="same").run()  # the lock is released when the run ends
+        self.assertEqual(len(fx.http["openai"].requests), 10)
+
+    def assert_planted_link_refused(self, plant, run_id="mc-sym"):
+        fx = self.openai_only()
+        tree = self.git_tree()
+        run_dir = fx.private / run_id
+        run_dir.mkdir(parents=True)
+        plant(fx, tree, run_dir)
+        with self.assertRaises(rn.RunRefused):
+            fx.runner(run_id=run_id).run()
+        self.assertEqual([p for p in tree.rglob("*") if ".git" not in p.parts], [])
+        return fx
+
+    def test_a_planted_raw_file_symlink_refuses(self):
+        def plant(fx, tree, run_dir):
+            (run_dir / "raw").mkdir()
+            os.symlink(tree / "leak.json", run_dir / "raw" / "mc-sym--gpt-test--canonical--r1.json")
+        self.assert_planted_link_refused(plant)
+
+    def test_a_planted_journal_symlink_refuses(self):
+        self.assert_planted_link_refused(lambda fx, tree, run_dir: os.symlink(tree / "journal.jsonl",
+                                                                              run_dir / "journal.jsonl"))
+
+    def test_a_planted_ledger_symlink_refuses(self):
+        def plant(fx, tree, run_dir):
+            record = json.loads((fx.auth_dir / "openai.json").read_text())
+            path = fx.runner(run_id="mc-sym").ledger("openai", record).path
+            path.parent.mkdir(parents=True)
+            os.symlink(tree / "ledger.jsonl", path)
+        fx = self.assert_planted_link_refused(plant)
+        self.assertEqual(len(fx.http["openai"].requests), 0)
+
+    def test_a_raw_file_is_written_once(self):
+        fx = self.openai_only()
+        raw = fx.private / "mc-once" / "raw" / "mc-once--gpt-test--canonical--r1.json"
+        raw.parent.mkdir(parents=True)
+        raw.write_text("planted", encoding="utf-8")
+        with self.assertRaises(rn.RunRefused):
+            fx.runner(run_id="mc-once").run()
+        self.assertEqual(raw.read_text(encoding="utf-8"), "planted")
+
+
+# --------------------------------------------------------------------------- review fixes (Codex on 499d8a0)
+
+class ThirdReview(Temp):
+    def test_an_interrupted_run_reports_the_all_scheduled_denominator_from_the_plan(self):
+        fx = self.fixture(profiles=test_profiles()[:1])
+        calls = []
+
+        def perfect_then_interrupt(profile):
+            def call(prompt):
+                calls.append(1)
+                if len(calls) == 2:
+                    raise KeyboardInterrupt
+                return ct.CallResult(PERFECT, "x", ct.null_counters(), "completed", "stop", {})
+            return call
+        with self.assertRaises(KeyboardInterrupt):
+            fx.runner(transport_factory=perfect_then_interrupt).run()
+        self.assertEqual([c["status"] for c in fx.cells()], ["completed", "interrupted"])
+        scheduled = fx.manifest["repeats"] * len(fx.manifest["order_conditions"])
+        self.assertEqual(scheduled, 10)
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("Per-cell spread (recorded cells)", report)
+        for dim, total in cp.dimension_totals(KEY).items():
+            if not total:
+                continue
+            low, high = cr.wilson(total, total * scheduled)
+            self.assertIn(f"| {dim} | {total}/{total} (100%) | {total}/{total * scheduled} (10%) | "
+                          f"0%-100%, sd 50.0 pts | {cr._pct(low)}-{cr._pct(high)} |", report)
+
+    def test_a_refused_gemini_document_is_kept_with_its_observed_model(self):
+        fx = self.fixture()
+        mismatched = {**gemini_doc(), "modelVersion": "gemini-other-model-2026"}
+        fx.http["gemini"].respond = lambda body: mismatched
+        with fx.anthropic_post():
+            fx.runner().run()
+        gemini = [c for c in fx.cells() if c["provider"] == "gemini"]
+        self.assertEqual(len(gemini), 10)
+        for cell in gemini:
+            self.assertEqual((cell["status"], cell["reason_code"], cell["sent"]), ("failed", "adapter-refused", True))
+            self.assertEqual((cell["observed_model"], cell["observed_model_status"]),
+                             ("gemini-other-model-2026", "observed"))
+            raw = json.loads((fx.private / "mc-test-run" / "raw" / f"{cell['cell_id']}.json").read_text())
+            self.assertEqual(raw["response"], mismatched)
+        records = [r for r in fx.records() if r["task_id"].split("--")[1] == "gemini-test"]
+        self.assertEqual({r["observed_model"] for r in records}, {"gemini-other-model-2026"})
+        # a wire failure still has no document and no observed model
+        fx2 = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)))
+        fx2.http["gemini"].respond = lambda body: urllib.error.HTTPError("u", 500, "x", None, io.BytesIO(b"b"))
+        with fx2.anthropic_post():
+            fx2.runner().run()
+        for cell in (c for c in fx2.cells() if c["provider"] == "gemini"):
+            self.assertEqual((cell["reason_code"], cell["observed_model"]), ("adapter-refused", None))
+            raw = json.loads((fx2.private / "mc-test-run" / "raw" / f"{cell['cell_id']}.json").read_text())
+            self.assertIsNone(raw["response"])
+
+
+# --------------------------------------------------------------------------- guard removal
+
+def run_case(cls, name):
+    case = cls(name)
+    case.setUp()
+    try:
+        getattr(case, name)()
+    finally:
+        case.doCleanups()
+
+
+class GuardRemoval(unittest.TestCase):
+    """Each guard is load-bearing: with it patched out, the test that pins it fails."""
+
+    def assert_needed(self, cls, name, *patches):
+        run_case(cls, name)  # passes with the guard in place
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with self.assertRaises(AssertionError):
+                run_case(cls, name)
+
+    def test_sealed_key_guard(self):
+        self.assert_needed(TaskSetAndKey, "test_guard_refuses_a_prompt_with_the_seal_or_an_expected_answer",
+                           mock.patch.object(cp, "guard_sealed", lambda prompt, key: prompt))
+
+    def test_sealed_key_guard_in_the_runner(self):
+        leak = mock.patch.object(cp, "render_prompt", lambda body, cell: f"{cell}\n{body}\n{KEY['seal']}")
+
+        class Leak(Temp):
+            def test_leak_is_refused(self):
+                fx = self.fixture()
+                with leak:
+                    fx.runner(live=False).run()
+                self.assertTrue(all(c["status"] == "refused" and c["reason_code"] == "sealed-key"
+                                    for c in fx.cells()))
+        self.assert_needed(Leak, "test_leak_is_refused",
+                           mock.patch.object(cp, "guard_sealed", lambda prompt, key: prompt))
+
+    def test_manifest_digest_guard(self):
+        self.assert_needed(Manifest, "test_an_edit_after_freeze_refuses",
+                           mock.patch.object(cm, "guard_digest", lambda doc: None))
+
+    def test_settings_guard(self):
+        self.assert_needed(Manifest, "test_an_undeclared_setting_refuses",
+                           mock.patch.object(cm, "guard_settings", lambda profile: None))
+
+    def test_transport_settings_guard(self):
+        self.assert_needed(Manifest, "test_transports_refuse_an_undeclared_setting_too",
+                           mock.patch.object(ct, "_settings_guard", lambda *a: None),
+                           mock.patch.object(da, "build_dispatch_fn", lambda **k: None))
+
+    def test_live_flag_guard(self):
+        # without the dry-run default, a run with keys and qualified records would send
+        original = rn.Runner.__init__
+
+        def always_live(self, *args, **kwargs):
+            original(self, *args, **kwargs)
+            self.transport_factory = self._live_transport
+        self.assert_needed(Refusals, "test_qualified_records_and_keys_without_live_still_send_nothing",
+                           mock.patch.object(rn.Runner, "__init__", always_live))
+
+    def test_authorization_guard(self):
+        self.assert_needed(Refusals, "test_live_with_unqualified_records_refuses",
+                           mock.patch.object(ct, "guard_authorization", lambda *a, **k: None))
+
+    def test_key_guard(self):
+        original = rn.Runner.live_blockers
+
+        def no_key_check(self, profile, now):
+            return [r for r in original(self, profile, now) if "not set in the environment" not in r]
+        self.assert_needed(Refusals, "test_live_without_keys_refuses_every_cell_by_name",
+                           mock.patch.object(rn.Runner, "live_blockers", no_key_check))
+
+    def test_no_resend_guard(self):
+        def overwriting(path, flags, mode=0o600):  # write-once raw files would refuse the re-send's write
+            return os.open(path, (flags & ~os.O_EXCL) | os.O_TRUNC if flags & os.O_EXCL else flags, mode)
+        self.assert_needed(Failures, "test_a_resumed_run_never_re_sends_a_recorded_cell",
+                           mock.patch.object(rn.Journal, "ends", lambda self: {}),
+                           mock.patch.object(rn.Journal, "starts", lambda self: {}),
+                           mock.patch.object(rn, "_open_private", overwriting))
+
+    def test_interrupted_guard(self):
+        self.assert_needed(Failures, "test_a_crash_mid_request_is_recorded_as_interrupted_and_not_re_sent",
+                           mock.patch.object(rn.Journal, "starts", lambda self: {}))
+
+    def test_counter_guard(self):
+        self.assert_needed(Attribution, "test_malformed_counters_are_refused_and_stay_unknown",
+                           mock.patch.object(ct, "checked_counters", lambda values: dict(values)),
+                           mock.patch.object(ct.ods, "_parse_usage", lambda usage: ct.ods.Usage(
+                               usage["prompt_tokens"], usage["completion_tokens"], usage["total_tokens"], None, None)))
+
+    def test_private_dir_guard(self):
+        self.assert_needed(PrivateStorage, "test_a_private_dir_inside_a_git_work_tree_refuses",
+                           mock.patch.object(rn, "guard_private_dir", lambda path, env=None: Path(path)))
+
+    def test_export_whitelist_guard(self):
+        self.assert_needed(PrivateStorage, "test_raw_text_stays_private_and_evidence_holds_whitelisted_metadata",
+                           mock.patch.object(rn, "guard_export", lambda end: end))
+
+    def test_limit_guard(self):
+        self.assert_needed(Failures, "test_a_run_limit_stops_the_plan_and_records_the_rest_as_not_run",
+                           mock.patch.object(rn, "guard_limits", lambda *a: None))
+
+    # review fixes (PR #129). A crash-type guard's removal shows up as the exception it stopped.
+
+    def assert_needed_or_raises(self, cls, name, *patches):
+        run_case(cls, name)
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with self.assertRaises(Exception):
+                run_case(cls, name)
+
+    def test_authorization_ledger_guard(self):
+        for name in ("test_an_authorization_call_allowance_spans_run_ids",
+                     "test_an_authorization_spend_allowance_spans_run_ids"):
+            with self.subTest(name):
+                self.assert_needed(RunnerReview, name, mock.patch.object(
+                    rn.AuthorizationLedger, "reserve", lambda self, *a, **k: (None, None)))
+
+    def test_authorization_reservation_guard(self):
+        def settled_only(events):
+            return {"calls": sum(e["calls"] for e in events if e["event"] == "settle"),
+                    "usd": sum(e["usd"] or 0.0 for e in events if e["event"] == "settle")}
+        self.assert_needed(RunnerReview, "test_an_unsettled_reservation_stays_charged_after_a_crash",
+                           mock.patch.object(rn.AuthorizationLedger, "totals", staticmethod(settled_only)))
+
+    def test_non_string_id_guard(self):
+        self.assert_needed_or_raises(ScoringReview, "test_non_string_ids_are_unexpected_answers_not_a_crash",
+                                     mock.patch.object(cp, "_case_id", lambda answer: answer.get("id")))
+
+    def test_non_finite_number_guard(self):
+        def bare(actual, expected):
+            a, e = cp._decimal(actual), cp._decimal(expected)
+            return a is not None and e is not None and a == e
+        self.assert_needed_or_raises(ScoringReview, "test_non_finite_numbers_are_wrong_answers_not_a_crash",
+                                     mock.patch.object(cp, "_same_number", bare))
+
+    def test_stated_field_guard(self):
+        self.assert_needed(ScoringReview, "test_an_omitted_field_is_never_a_correct_null",
+                           mock.patch.object(cp, "_stated", lambda actual, field, expected: cp._same_scalar(
+                               actual.get(field), expected[field])))
+
+    def test_brief_effects_and_sources_guard(self):
+        self.assert_needed(ScoringReview, "test_an_over_broad_brief_scores_objects_wrong",
+                           mock.patch.object(cp, "_same_string_set", lambda actual, expected: set(expected) <= set(
+                               cp._norm_path(v) for v in actual)))
+
+    def test_brief_non_goals_guard(self):
+        self.assert_needed(ScoringReview, "test_an_over_broad_brief_scores_objects_wrong",
+                           mock.patch.object(cp, "_non_goals_ok", lambda actual, required: True))
+
+    def test_scorer_error_guard(self):
+        self.assert_needed_or_raises(RunnerReview, "test_a_scorer_error_ends_the_cell_unscorable_with_its_spend",
+                                     mock.patch.object(rn.Runner, "_score",
+                                                       lambda self, text: (cp.score(text, self.key), None)))
+
+    def test_evidence_resume_guard(self):
+        self.assert_needed(RunnerReview, "test_a_resume_with_another_private_dir_refuses",
+                           mock.patch.object(rn.Runner, "guard_evidence", lambda self, header: None))
+
+    def test_run_id_separator_guard(self):
+        self.assert_needed(RunnerReview, "test_a_run_id_with_a_double_hyphen_refuses",
+                           mock.patch.object(rn, "check_run_id", lambda run_id: run_id))
+
+    def test_profile_join_guard(self):
+        def by_split(cells, records):
+            out: dict = {}
+            for record in records:
+                out.setdefault(record["task_id"].split("--")[1], []).append(record)
+            return out
+        self.assert_needed(RunnerReview, "test_records_join_their_profile_by_cell_not_by_parsing_the_id",
+                           mock.patch.object(cr, "records_by_profile", by_split))
+
+    def test_observed_identity_guard(self):
+        self.assert_needed_or_raises(RunnerReview, "test_an_invalid_observed_model_id_keeps_the_counters",
+                           mock.patch.object(rn.Runner, "observed_identity",
+                                             staticmethod(lambda observed: (observed or "unobserved", "observed"))))
+
+    def test_envelope_report_guard(self):
+        self.assert_needed(RunnerReview, "test_the_report_counts_unparsed_and_fenced_answers_per_profile",
+                           mock.patch.object(cr, "envelope_counts", lambda cells: dict.fromkeys(
+                               ("unparsed", "fenced", "dispatch_claims", "spurious_objects", "unexpected_ids",
+                                "duplicate_ids", "missing_ids", "unscorable", "scored"), 0)))
+
+    def test_resolved_run_dir_guard(self):
+        for name in ("test_a_symlinked_run_dir_into_a_git_tree_refuses",
+                     "test_a_run_dir_swapped_for_a_symlink_mid_run_refuses_the_raw_write"):
+            with self.subTest(name):
+                self.assert_needed(RunnerReview, name,
+                                   mock.patch.object(rn.Runner, "_guard", lambda self, directory: directory))
+
+    def test_reservation_nonce_guard(self):
+        def by_slot(events):  # the R129C-1 bug: one charge per (run id, cell id) however often reserved
+            charged: dict = {}
+            for event in events:
+                slot = (event["run_id"], event["cell_id"])
+                if event["event"] == "settle" or slot not in charged:
+                    charged[slot] = (event["calls"], event["usd"] or 0.0)
+            return {"calls": sum(c for c, _ in charged.values()), "usd": sum(u for _, u in charged.values())}
+        self.assert_needed(RunnerReview, "test_a_deleted_run_dir_rerun_is_charged_again",
+                           mock.patch.object(rn.AuthorizationLedger, "totals", staticmethod(by_slot)))
+
+    def test_run_lock_guard(self):
+        self.assert_needed(RunnerReview, "test_a_second_runner_on_the_same_run_id_refuses_while_the_first_runs",
+                           mock.patch.object(rn, "_try_lock", lambda fd: True))
+
+    def test_no_follow_guard(self):
+        def following(path, flags, mode=0o600):
+            return os.open(path, flags & ~(os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)), mode)
+        for name in ("test_a_planted_raw_file_symlink_refuses", "test_a_planted_journal_symlink_refuses",
+                     "test_a_planted_ledger_symlink_refuses", "test_a_raw_file_is_written_once"):
+            with self.subTest(name):
+                self.assert_needed(RunnerReview, name, mock.patch.object(rn, "_open_private", following))
+
+    def test_shared_non_goal_entry_guard(self):
+        def one_entry_per_goal(actual, required):  # the R129C-4 bug: each entry satisfies one stem set
+            if not isinstance(actual, list) or any(type(v) is not str for v in actual):
+                return False
+            remaining = [" ".join(v.casefold().split()) for v in actual]
+            for stems in (goal["stems"] for goal in required):
+                match = next((i for i, t in enumerate(remaining) if all(s in t for s in stems)), None)
+                if match is None:
+                    return False
+                remaining.pop(match)
+            return True
+        self.assert_needed(ScoringReview,
+                           "test_one_non_goal_entry_may_state_several_and_a_permission_is_not_a_non_goal",
+                           mock.patch.object(cp, "_non_goals_ok", one_entry_per_goal))
+
+    def test_non_goal_permission_guard(self):
+        import re
+        self.assert_needed(ScoringReview,
+                           "test_one_non_goal_entry_may_state_several_and_a_permission_is_not_a_non_goal",
+                           mock.patch.object(cp, "NON_GOAL_PERMISSION", re.compile(r"(?!)")))
+
+    def test_scheduled_denominator_guard(self):
+        original = cr._dimension_rows
+        self.assert_needed(ThirdReview, "test_an_interrupted_run_reports_the_all_scheduled_denominator_from_the_plan",
+                           mock.patch.object(cr, "_dimension_rows",
+                                             lambda cells, key_totals, scheduled: original(cells, key_totals, 0)))
+
+    def test_gemini_received_document_guard(self):
+        self.assert_needed(ThirdReview, "test_a_refused_gemini_document_is_kept_with_its_observed_model",
+                           mock.patch.object(ct, "_gemini_received", lambda doc: {}))
+
+    def test_git_environment_guard(self):
+        self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",
+                           mock.patch.object(rn, "_env_work_tree", lambda env: None))
+        if shutil.which("git") is not None:  # the core.worktree case is found by git itself
+            self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",
+                               mock.patch.object(rn, "_git_toplevel", lambda directory, env: None))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
