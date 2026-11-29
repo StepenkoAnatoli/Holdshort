@@ -167,11 +167,24 @@ to run shows `[]`.
 
 ## 5. Live run
 
-Start with a smoke run: one profile per provider, under its own run id, with the
-manifest's `max_calls` at 1 or 2. A wrong key, model alias or token ceiling then
-costs one or two cells, not a provider's whole schedule (see "Limits of these
-guards"). Run the full schedule under a new run id only after the smoke run's
-cells come back `completed` with the model you expected.
+Start with a smoke run, bounded by the authorization record, not the manifest.
+The manifest's `run_limits.max_calls` must cover every scheduled cell, so it
+cannot be lowered. Qualify a smoke record for each provider, as in section 3,
+with:
+
+- the same manifest digest;
+- `profiles` naming one profile;
+- `max_calls: 2`;
+- its own `approved_at`.
+
+Each invocation without `--run-id` starts a new run id. The provider then stops after two calls
+(`authorization-allowance`), and its other cells are recorded but not sent. A
+wrong key, model alias or token ceiling then costs two cells, not a provider's
+whole schedule (see "Limits of these guards").
+
+Only after the smoke cells come back `completed` with the model you expected,
+replace each provider's record with the full one, with its new `approved_at`, and
+run the full schedule in a new invocation. The smoke run's evidence is reported beside the full run's.
 
 ```bash
 python tools/comparison_runner.py run --live --manifest tools/comparison/manifest-v2.json
