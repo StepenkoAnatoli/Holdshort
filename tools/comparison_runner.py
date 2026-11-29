@@ -738,7 +738,21 @@ class Runner:
         return self._end(base, "interrupted", "interrupted",
                          "the run stopped while this request was in flight; it is never re-sent",
                          sent=True, attribution=record, prompt_sha256=start["prompt_sha256"],
-                         spend={**start["reservation"], "basis": "reservation-kept-usage-unknown"})
+                         spend={**start["reservation"], "basis": "reservation-kept-usage-unknown"},
+                         provider_cost_check=self._interrupted_cost_check(profile))
+
+    def _interrupted_cost_check(self, profile: dict):
+        """A sent router cell that never returned has no reported cost: `unknown`, which stops the profile."""
+        return "unknown" if self.live and cm.is_router(profile) else None
+
+    def _cost_check_of(self, event: dict):
+        """An end's provider-cost check; an interrupted live router end journaled without one is `unknown`."""
+        check = event.get("provider_cost_check")
+        if check is None and event.get("status") == "interrupted" and event.get("sent"):
+            profile = self.profiles.get(event["profile_id"])
+            if profile is not None:
+                check = self._interrupted_cost_check(profile)
+        return check
 
     def _score(self, text) -> tuple:
         """(score, None), or (None, the error): a paid answer is recorded, never lost to a scorer bug."""
@@ -918,7 +932,7 @@ class Runner:
             if event["event"] != "end" or event["profile_id"] in stops:
                 continue
             pid = event["profile_id"]
-            if (event.get("identity_check") == "mismatch" or event.get("provider_cost_check") in ROUTER_COST_STOPS
+            if (event.get("identity_check") == "mismatch" or self._cost_check_of(event) in ROUTER_COST_STOPS
                     or event.get("reason_code") in ROUTER_COST_STOPS.values()):
                 stops[pid] = event
             elif answered_cell(event):
@@ -934,7 +948,8 @@ class Runner:
         elif stopped.get("provider_cost_check") == "over-ceiling" or stopped.get("reason_code") == \
                 "provider-cost-over-ceiling":
             why = "reported a cost over its per-call ceiling (provider-cost-over-ceiling)"
-        elif stopped.get("provider_cost_check") == "unknown" or stopped.get("reason_code") == "provider-cost-unknown":
+        elif (stopped.get("provider_cost_check") == "unknown" or stopped.get("reason_code") == "provider-cost-unknown"
+              or stopped.get("status") == "interrupted"):
             why = "returned no valid provider-reported cost, a router's only price basis (provider-cost-unknown)"
         else:
             why = (f"returned HTTP {stopped['http_status']} before any of its cells was answered (a bad or "

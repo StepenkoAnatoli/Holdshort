@@ -3809,6 +3809,105 @@ class RouterCostReview(Temp):
         self.assertTrue(all("manifest-v3.json" in line for line in mapped), mapped)
 
 
+# --------------------------------------------------------------------------- Codex review of #138
+
+class RouterCostCodexReview(Temp):
+    """P2s of the Codex review of #138 (head b86dc46): an interrupted router cell stays a cost-unknown stop across
+    a resume, and a valid usage.cost survives malformed token counters."""
+
+    def router_fx(self, respond=None) -> Fixture:
+        fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[router_profile()], edit=as_exhibit)
+        fx.http["arena"] = HeaderHTTP(respond or (lambda b: probe()), {})
+        return fx
+
+    def crash_then_resume(self, fx, exc, strip_check=False):
+        state = {"sent": 0}
+
+        def factory(profile):
+            def call(prompt):
+                state["sent"] += 1
+                if state["sent"] == 1:
+                    raise exc
+                return ct.parse_openai(probe(), requested=profile["model"], expected_observed="arena-router")
+            return call
+        with self.assertRaises(type(exc)):
+            fx.runner(transport_factory=factory).run()
+        journal = fx.private / "mc-test-run" / "journal.jsonl"
+        if strip_check:  # an interrupted end journaled without the check (as before this fix)
+            events = [json.loads(line) for line in journal.read_text().splitlines()]
+            for event in events:
+                event.pop("provider_cost_check", None)
+            journal.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in events))
+        fx.runner(transport_factory=factory).run()
+        return state["sent"], fx.cells()
+
+    def test_an_interrupted_router_cell_stops_the_profile_across_a_resume(self):
+        for name, exc, strip in (("keyboard interrupt", KeyboardInterrupt(), False),
+                                 ("process death", SystemExit("simulated"), False),
+                                 ("journal without the check", KeyboardInterrupt(), True)):
+            with self.subTest(case=name):
+                fx = self.router_fx()
+                sent, cells = self.crash_then_resume(fx, exc, strip)
+                self.assertEqual(sent, 1)
+                self.assertEqual((cells[0]["status"], cells[0]["spend"]["usd"]), ("interrupted", 0.25))
+                if not strip:
+                    self.assertEqual(cells[0]["provider_cost_check"], "unknown")
+                self.assertEqual([c["reason_code"] for c in cells[1:]], ["profile-stopped"] * 9)
+                self.assertTrue(all("provider-cost-unknown" in c["reason"] for c in cells[1:]))
+
+    def test_an_interrupted_model_cell_still_does_not_stop_its_profile(self):
+        fx = arena_fx(self, profiles=[sol_profile()])
+        state = {"sent": 0}
+
+        def factory(profile):
+            def call(prompt):
+                state["sent"] += 1
+                if state["sent"] == 1:
+                    raise KeyboardInterrupt()
+                return ct.parse_openai(probe_as("gpt-6.1-sol"), requested="gpt-6.1-sol")
+            return call
+        with self.assertRaises(KeyboardInterrupt):
+            fx.runner(transport_factory=factory).run()
+        fx.runner(transport_factory=factory).run()
+        self.assertEqual(state["sent"], 10)
+
+    @staticmethod
+    def malformed(cost):
+        def respond(body):
+            doc = probe()
+            doc["usage"].update(cost=cost, total_tokens=1)  # inconsistent with input + output
+            return doc
+        return respond
+
+    def test_a_valid_cost_survives_malformed_counters(self):
+        doc = self.malformed(0.9)(None)
+        with self.assertRaises(ct.TransportFailure) as caught:
+            ct.parse_openai(doc, requested="coding-router-preview", expected_observed="arena-router")
+        self.assertEqual(caught.exception.reason, "malformed-usage")
+        self.assertEqual(caught.exception.usage_extra["provider_reported_cost_usd"], 0.9)
+
+    def test_an_over_ceiling_cost_with_malformed_counters_is_settled_and_stops(self):
+        fx = self.router_fx(self.malformed(0.9))
+        fx.runner().run()
+        cells = fx.cells()
+        self.assertEqual(len(fx.http["arena"].requests), 1)
+        first = cells[0]
+        self.assertEqual((first["status"], first["reason_code"], first["provider_cost_check"],
+                          first["provider_reported_cost_usd"]), ("failed", "malformed-usage", "over-ceiling", 0.9))
+        self.assertEqual((first["spend"]["usd"], first["spend"]["basis"]), (0.9, "provider-reported"))
+        ledger = [json.loads(line) for line in
+                  next((fx.private / rn.LEDGER_DIR).glob("arena-*.jsonl")).read_text().splitlines()]
+        self.assertEqual([e["usd"] for e in ledger if e["event"] == "settle"], [0.9])
+        self.assertEqual([c["reason_code"] for c in cells[1:]], ["profile-stopped"] * 9)
+
+    def test_a_within_ceiling_cost_with_malformed_counters_is_settled_to_it(self):
+        fx = self.router_fx(self.malformed(0.05))
+        fx.runner().run()
+        self.assertEqual(len(fx.http["arena"].requests), 10)
+        self.assertTrue(all((c["reason_code"], c["provider_cost_check"], c["spend"]["usd"]) ==
+                            ("malformed-usage", "ok", 0.05) for c in fx.cells()))
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):
@@ -4120,6 +4219,14 @@ class GuardRemoval(unittest.TestCase):
         self.assert_needed(RouterCostReview,
                            "test_s3_1_a_truncated_or_answerless_router_cell_without_a_cost_stops_the_profile",
                            mock.patch.object(rn, "ROUTER_COST_STOPS", {}))
+
+    def test_interrupted_router_cost_guard(self):
+        self.assert_needed(RouterCostCodexReview, "test_an_interrupted_router_cell_stops_the_profile_across_a_resume",
+                           mock.patch.object(rn.Runner, "_interrupted_cost_check", lambda runner, profile: None))
+
+    def test_cost_before_counters_guard(self):
+        self.assert_needed(RouterCostCodexReview, "test_a_valid_cost_survives_malformed_counters",
+                           mock.patch.object(ct, "reported_cost", lambda value: None))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",

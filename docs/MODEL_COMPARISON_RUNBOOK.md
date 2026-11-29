@@ -614,7 +614,8 @@ that declares `exhibit: "router-black-box"` is exempt.
 - **Price:** basis `provider-reported` (Arena's `usage.cost`), unverifiable, with
   no price-sheet row. Each call reserves the declared ceiling of $0.25 and is
   settled to the reported cost. Every sent router cell is checked, whatever its
-  status (completed, truncated, no answer, an HTTP error): a missing or malformed
+  status (completed, truncated, no answer, an HTTP error, interrupted, malformed
+  token counters; the cost is read before the counters are checked): a missing or malformed
   `usage.cost`, or 0 for nonzero tokens, keeps the ceiling (`provider-cost-unknown`);
   a cost over the ceiling is kept as spend and charged to the authorization
   (`provider-cost-over-ceiling`, flagged in the report). Either stops the profile,

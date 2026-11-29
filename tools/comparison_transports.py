@@ -432,6 +432,9 @@ def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optiona
             "fingerprint": response_fingerprint(doc, trace_id)}
     usage = doc.get("usage")
     counters = null_counters()
+    if isinstance(usage, dict):
+        # the provider's own cost is read before the token counters are validated, so a failure carries it
+        seen["usage_extra"]["provider_reported_cost_usd"] = reported_cost(usage.get("cost"))
     if usage is not None:
         try:
             if not isinstance(usage, dict):
@@ -456,8 +459,7 @@ def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optiona
             if written is not None and counters["input_tokens"] is not None \
                     and written + (counters["cached_input_tokens"] or 0) > counters["input_tokens"]:
                 raise ValueError("cache_write_tokens and cached_tokens exceed input_tokens")
-            seen["usage_extra"] = {"cache_write_input_tokens": written,
-                                   "provider_reported_cost_usd": reported_cost(usage.get("cost"))}
+            seen["usage_extra"]["cache_write_input_tokens"] = written
         except (ValueError, OverflowError) as error:
             raise TransportFailure(f"malformed usage counters: {error}", reason="malformed-usage", sent=True,
                                    observed_model=observed, raw=doc, **seen) from None
