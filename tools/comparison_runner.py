@@ -544,6 +544,9 @@ class Runner:
                                self.manifest["answer_key"]["sha256"])
         self.bodies = {o["id"]: cp.render_body(self.tasks, o["case_order"], policy)
                        for o in self.manifest["order_conditions"]}
+        # a held-out set kept outside the repository (private_path pins): egress needs the owner's approval per
+        # provider, and the exported evidence carries no per-case detail and no string that echoes the cases
+        self.private_set = "private_path" in self.manifest["task_set"]
         self.live = live
         self.smoke = bool(smoke)
         self.env = dict(os.environ if env is None else env)
@@ -636,10 +639,21 @@ class Runner:
             ct.guard_authorization(provider, record, manifest_sha256=self.manifest["manifest_sha256"],
                                    profile_id=profile["profile_id"],
                                    endpoint=self.env.get(ct.KEY_ENV["local"]) if provider == "local" else None,
-                                   now=now)
+                                   now=now, private_task_set=self.private_set)
         except ct.TransportFailure as error:
             reasons.append(str(error))
         return reasons
+
+    def private_egress_problem(self, profile: dict) -> Optional[str]:
+        """Why a private task set may not go to this profile's provider, or None: the provider's comparison
+        authorization record must carry `private_task_sets: "approved"`. A public set needs no approval."""
+        if not self.private_set:
+            return None
+        try:
+            record = ct.load_authorization_record(profile["provider"], self.authorization_dir)
+        except ct.TransportFailure:
+            record = None
+        return None if ct.private_sets_approved(record) else ct.private_egress_message(profile["provider"])
 
     def adapter_blockers(self, profile: dict) -> list[str]:
         """The Anthropic and Gemini adapters' own qualification records, checked without a request."""
@@ -991,6 +1005,10 @@ class Runner:
                           "smoke run: only the first scheduled cell of each profile is sent")
                 continue
             if self.live:
+                egress = self.private_egress_problem(profile)
+                if egress:  # before every other live check: a held-out set never leaves without the approval
+                    self._end(base, "refused", "private-egress", egress)
+                    continue
                 blockers = self.live_blockers(profile, now)
                 if blockers:
                     self._end(base, "refused", "live-preconditions", "; ".join(blockers))

@@ -4342,6 +4342,87 @@ class HeldoutWorstCase(unittest.TestCase):
         self.assertLess(total, runner.manifest["run_limits"]["max_usd"])
 
 
+class PrivateEgress(Temp):
+    """F10: a private task set goes live only to a provider whose comparison authorization record carries
+    `private_task_sets: "approved"` (the owner's run-time statement that the provider does not train on inputs)."""
+
+    TASKS_NAME, KEY_NAME = PrivateTaskSet.TASKS_NAME, PrivateTaskSet.KEY_NAME
+    private_fx = PrivateTaskSet.private_fx
+
+    def sent(self, fx) -> int:
+        return sum(len(fx.http[name].requests) for name in fx.http) + len(fx.anthropic_payloads)
+
+    def test_without_the_approval_every_live_cell_is_refused_before_sending(self):
+        fx, env = self.private_fx()
+        with fx.anthropic_post():
+            fx.runner(env=env).run()
+        cells = fx.cells()
+        self.assertEqual(self.sent(fx), 0)
+        self.assertTrue(cells and all(c["status"] == "refused" and c["reason_code"] == "private-egress"
+                                      and not c["sent"] for c in cells))
+        self.assertIn("private_task_sets", cells[0]["reason"])
+        self.assertFalse(list(fx.private.glob(f"{rn.LEDGER_DIR}/*")))  # nothing reserved
+
+    def test_the_approval_is_per_provider(self):
+        fx, env = self.private_fx()
+        fx.write_record("openai", private_task_sets="approved")
+        with fx.anthropic_post():
+            fx.runner(env=env).run()
+        by_provider = {}
+        for cell in fx.cells():
+            by_provider.setdefault(cell["provider"], set()).add(cell["reason_code"])
+        self.assertEqual(by_provider["openai"], {None})
+        self.assertEqual(len(fx.http["openai"].requests), 10)
+        for provider in ("anthropic", "gemini", "local"):
+            self.assertEqual(by_provider[provider], {"private-egress"}, provider)
+        self.assertEqual(self.sent(fx), 10)
+
+    def test_preflight_names_the_missing_approval(self):
+        fx, env = self.private_fx()
+        rows = fx.runner(env=env).preflight()
+        self.assertTrue(all(any("private_task_sets" in b for b in r["live_blockers"]) for r in rows))
+        for provider in ("openai", "anthropic", "gemini", "local"):
+            fx.write_record(provider, private_task_sets="approved")
+        rows = fx.runner(env=env).preflight()
+        self.assertFalse(any("private_task_sets" in b for r in rows for b in r["live_blockers"]))
+
+    def test_a_public_set_needs_no_approval_and_a_malformed_value_refuses(self):
+        fx = self.fixture(profiles=[test_profiles()[0]])
+        fx.runner().run()
+        self.assertTrue(all(c["status"] == "completed" for c in fx.cells()))
+        for bad in ("yes", True, None, "APPROVED"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ct.TransportFailure, "private_task_sets"):
+                record = json.loads((fx.auth_dir / "openai.json").read_text())
+                ct.guard_authorization("openai", {**record, "private_task_sets": bad},
+                                       manifest_sha256=fx.manifest["manifest_sha256"], profile_id="gpt-test",
+                                       endpoint=None, now=datetime(2026, 11, 28, 12, tzinfo=timezone.utc))
+        record = json.loads((fx.auth_dir / "openai.json").read_text())
+        ct.guard_authorization("openai", {**record, "private_task_sets": "approved"},
+                               manifest_sha256=fx.manifest["manifest_sha256"], profile_id="gpt-test",
+                               endpoint=None, now=datetime(2026, 11, 28, 12, tzinfo=timezone.utc))
+
+    def test_the_guard_refuses_a_private_set_without_the_approval(self):
+        fx = self.fixture(profiles=[test_profiles()[0]])
+        record = json.loads((fx.auth_dir / "openai.json").read_text())
+        kwargs = dict(manifest_sha256=fx.manifest["manifest_sha256"], profile_id="gpt-test", endpoint=None,
+                      now=datetime(2026, 11, 28, 12, tzinfo=timezone.utc))
+        with self.assertRaises(ct.TransportFailure) as caught:
+            ct.guard_authorization("openai", record, private_task_set=True, **kwargs)
+        self.assertEqual(caught.exception.reason, "private-egress")
+        ct.guard_authorization("openai", {**record, "private_task_sets": "approved"}, private_task_set=True,
+                               **kwargs)
+
+    def test_a_dry_run_of_a_private_set_needs_no_approval(self):
+        fx, env = self.private_fx()
+        fx.runner(live=False, env=env).run()
+        self.assertTrue(all(c["status"] == "completed" for c in fx.cells()))
+
+    def test_the_shipped_records_do_not_carry_it(self):
+        for path in sorted(ct.AUTHORIZATION_DIR.glob("*.json")):
+            with self.subTest(path=path.name):
+                self.assertNotIn("private_task_sets", json.loads(path.read_text()))
+
+
 def run_case(cls, name):
     case = cls(name)
     case.setUp()
@@ -4672,6 +4753,13 @@ class GuardRemoval(unittest.TestCase):
     def test_output_limit_guard(self):
         self.assert_needed(OutputLimitCover, "test_a_new_freeze_refuses_an_output_limit_below_the_schedule",
                            mock.patch.object(cm, "guard_output_limit", lambda doc, schedule, **k: None))
+
+    def test_private_egress_guard(self):
+        for patch in (mock.patch.object(rn.Runner, "private_egress_problem", lambda self, profile: None),
+                      mock.patch.object(ct, "private_sets_approved", lambda record: True)):
+            with self.subTest(patch=patch.attribute):
+                self.assert_needed(PrivateEgress, "test_without_the_approval_every_live_cell_is_refused_before_sending",
+                                   patch)
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",

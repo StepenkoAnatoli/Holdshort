@@ -93,6 +93,11 @@ MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 USER_AGENT = "holdshort-model-comparison/1"
 AUTH_FIELDS = {"schema_version", "provider", "status", "endpoint", "manifest_sha256", "profiles",
                "spend_allowance_usd", "max_calls", "approved_by", "approved_at", "expires_at", "notes"}
+# Optional: the owner's statement, written at run time and never committed, that this provider may receive a private
+# (held-out) task set because it does not train on API inputs. Its only value is "approved".
+PRIVATE_SETS_FIELD = "private_task_sets"
+PRIVATE_SETS_APPROVED = "approved"
+OPTIONAL_AUTH_FIELDS = {PRIVATE_SETS_FIELD}
 COUNTERS = ua.COUNTER_FIELDS
 
 
@@ -224,13 +229,22 @@ def _instant(value, what):
     return parsed
 
 
+def private_sets_approved(record) -> bool:
+    """Whether a comparison authorization record approves sending a private task set to its provider."""
+    return isinstance(record, dict) and record.get(PRIVATE_SETS_FIELD) == PRIVATE_SETS_APPROVED
+
+
 def guard_authorization(provider: str, record, *, manifest_sha256: str, profile_id: str,
-                        endpoint: Optional[str], now: datetime) -> dict:
-    """Refuse unless the record is qualified for this provider, manifest digest and profile."""
+                        endpoint: Optional[str], now: datetime, private_task_set: bool = False) -> dict:
+    """Refuse unless the record is qualified for this provider, manifest digest and profile; for a private task set,
+    unless it also carries `private_task_sets: "approved"` (reason `private-egress`)."""
     def refuse(message):
         raise TransportFailure(message, reason="authorization", sent=False, status="refused")
-    if not isinstance(record, dict) or set(record) != AUTH_FIELDS:
-        refuse(f"comparison authorization must hold exactly {sorted(AUTH_FIELDS)}")
+    if not isinstance(record, dict) or not AUTH_FIELDS <= set(record) <= AUTH_FIELDS | OPTIONAL_AUTH_FIELDS:
+        refuse(f"comparison authorization must hold exactly {sorted(AUTH_FIELDS)}, plus an optional "
+               f"{PRIVATE_SETS_FIELD}")
+    if PRIVATE_SETS_FIELD in record and record[PRIVATE_SETS_FIELD] != PRIVATE_SETS_APPROVED:
+        refuse(f"comparison authorization {PRIVATE_SETS_FIELD} must be {PRIVATE_SETS_APPROVED!r} when present")
     if record["schema_version"] != 1 or record["provider"] != provider:
         refuse(f"comparison authorization is not a version 1 record for {provider}")
     if record["status"] != "qualified":
@@ -259,7 +273,16 @@ def guard_authorization(provider: str, record, *, manifest_sha256: str, profile_
     expires = _instant(record["expires_at"], "expires_at")
     if not approved <= now < expires:
         refuse(f"comparison authorization for {provider} is not current (approved_at <= now < expires_at)")
+    if private_task_set and not private_sets_approved(record):
+        raise TransportFailure(private_egress_message(provider), reason="private-egress", sent=False,
+                               status="refused")
     return record
+
+
+def private_egress_message(provider: str) -> str:
+    return (f"this manifest's task set is private and the {provider} comparison authorization does not carry "
+            f'{PRIVATE_SETS_FIELD}: "{PRIVATE_SETS_APPROVED}" (the owner\'s run-time approval that {provider} does not '
+            "train on API inputs); nothing was sent")
 
 
 def load_authorization_record(provider: str, directory: Path = AUTHORIZATION_DIR):

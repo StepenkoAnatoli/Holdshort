@@ -197,8 +197,13 @@ result supports"). A held-out set lives outside the repository, and its manifest
   case ids or the key's coverage, and its output says so.
 - A private file must resolve, links followed, inside `HOLDSHORT_PRIVATE_TASKS_DIR` and outside the repository.
   Errors name a missing file by its name only.
-- Send a held-out set only to providers that do not train on API inputs: not Gemini's free tier. This is procedure;
-  the harness cannot see a key's tier.
+- **Egress needs the owner's approval per provider.** A live cell of a private set is refused before it is sent,
+  recorded `refused` with reason code `private-egress`, unless that provider's comparison authorization record
+  (section 3) also carries `"private_task_sets": "approved"`. Add it only for a provider that does not train on API
+  inputs (not Gemini's free tier): the harness cannot see a key's tier or a provider's data terms, so the field is
+  the owner's statement that they checked. Like the rest of the record it is written at run time, from the owner's
+  approval, and never committed (the shipped records do not carry it). Its only accepted value is `"approved"`;
+  `preflight` lists the missing approval as a blocker. A dry run needs none.
 
 ## 2. Put the keys in the environment
 
@@ -273,6 +278,9 @@ Edit each provider you will run, in `tools/comparison/authorizations/<provider>.
  "notes": ["..."]
 }
 ```
+
+For a private (held-out) task set, the record also needs `"private_task_sets": "approved"` (section 1, "A
+private, held-out task set"); a public set needs no such field.
 
 The endpoints are exactly `https://api.openai.com/v1/responses`,
 `https://api.arena.ai/v1/responses`, `https://api.anthropic.com` and
