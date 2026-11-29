@@ -196,6 +196,14 @@
    "change": "none; a limit. Cells that ran tests before 18:43:35Z ran without the Electron binary in the shared tree, later ones with it. Three other packages with install scripts (better-sqlite3, esbuild, electron-winstaller) never ran them, in the run or in the reference, so better-sqlite3's native binary is absent; the fix cells' graded tests are green without it. The reference claims only `npm ci` with install scripts blocked plus Electron's installer, not the subject's full CI install",
    "reason": "states what the amended seal does and does not establish",
    "kit_rule": "list every dependency install script in the pack and run the ones the subject's CI runs before sealing"
+  },
+  {
+   "id": "D-1",
+   "at": "2026-11-29T20:25:00Z",
+   "case": "fix (all 12 cells)",
+   "change": "disposition: stage 4a is invalid for qualification (host setup and isolation failure). The frozen-seal grades (all PASS false on linksIntact only) are the run's record. The G-1 re-grade is kept as a diagnostic re-evaluation of the 12 submitted commits only: it may not promote or demote any profile in the host policy. 4a is to be re-run with one dependency tree per cell, sealed after the subject's install scripts run",
+   "reason": "an external adversarial review (GPT, 2026-11-29) found what G-1 cannot repair. The shared tree changed during the run (18:43:35Z), so the 12 cells did not work under equal conditions; cost, time and tool use before and after differ (F18). Equal final seals cannot rule out a temporary change to a tree the cells shared while running (F16), a limit the kit already states. G-1 was written after the equality was seen, so it is not a preregistered result (F19). The lead accepts all three findings",
+   "kit_rule": "no writable tree is shared between cells; each cell links its own copy, sealed equal to the reference"
   }
  ]
 }

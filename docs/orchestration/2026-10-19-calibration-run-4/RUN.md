@@ -1397,3 +1397,18 @@ read only, for the subject trees the packs export.
     at 19:56Z. The test and its fallback were fixed before the result.
 - **LAUNCH correction:** section 2 now runs Electron's installer before sealing. T1 gets its own install
   (`install-t1`, `seal-t1b.json`), and `co-cal5` and `co-cal6` were remade linked to it. Nothing for T1 is frozen.
+
+## 2026-11-29 20:25Z: 4a reclassified (D-1); T1 cells isolated
+
+- An external adversarial review (GPT) of #136–#142, which the lead accepts:
+  - F18: the shared tree changed during the run, so the 12 cells' conditions were not equal.
+  - F16: equal final seals cannot rule out a temporary change made while cells ran.
+  - F19: G-1 is not preregistered.
+- **Disposition D-1:**
+  - 4a is invalid for qualification. Its record is the frozen-seal grades, all PASS false on links only.
+  - The G-1 re-grade is diagnostic only: it shows 12 of 12 submissions correct on substance, and moves no profile.
+  - 4a is to be re-run with per-cell installs.
+- **F20 fixed before the T1 freeze:**
+  - Each of the six linked T1 cells (calibration-5 and calibration-6) now links its own copy of `install-t1`, in
+    `installs-t1/<tag>-<k>`. Each copy seals equal to `seal-t1b.json`.
+  - calibration-7 and calibration-8 link nothing.
