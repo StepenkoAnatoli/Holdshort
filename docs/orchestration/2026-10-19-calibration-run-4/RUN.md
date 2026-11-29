@@ -1427,8 +1427,8 @@ read only, for the subject trees the packs export.
 - [x] **4a re-run.** Done 2026-11-29: `wf_6ce5465a-ba1`, 12 of 12 PASS, now `claude-code-calibration-4` (entry below). All 12 `fix@T3` cells as frozen in `launch/protocol-4a.json`, with one sealed install per cell and
   Electron's installer run before sealing. It gets a new freeze folder and run id; 4a's first run stays as
   `freeze/4a/` (D-1). The owner approved it on 2026-11-29 ("take care of it"). It needs a fresh usage reading at launch.
-- [ ] **host-policy-8 ratification** (LAUNCH section 5, step 8), after the valid 4a re-run. build-core needs a second
-  pass (R4-6).
+- [x] **host-policy-8 ratification** (LAUNCH section 5, step 8), after the valid 4a re-run. Done 2026-11-29 in
+  `4373b6e` on branch `host-policy-8` (entry below). build-core still needs a second pass (R4-6); it is the open part.
 - [ ] Not run-4 items, tracked in the model-comparison reports:
   - the router drift rerun (mid-December 2026);
   - the GPT run on manifest-v3 and the held-out run, when Arena direct-model credit or an OpenAI key arrives;
@@ -1450,3 +1450,21 @@ read only, for the subject trees the packs export.
   records no attempt count; the evidence README says so.
 - The folder moved to `docs/evidence/2026-11-29/claude-code-calibration-4/`. The qualification table, trace stats and
   `trace/calibration-4/` are updated, and so are the tests that pin the real folders.
+
+## 2026-11-29: host-policy-8 ratification (LAUNCH section 5 step 8)
+
+- `4373b6e` (branch `host-policy-8`, from origin/main `cf7d380`; not pushed): host-policy-7 frozen as
+  `hosts/claude-code/trace/policies/host-policy-7.json`. The live policy is revision 8. The adapter README's section
+  'Calibration run 4 (host-policy-8)' quotes the rule behind every change and every withholding.
+- Entries: each policy profile that ran a cell gets the run's run-id entry and `calibration-<n>: <category>[@T<k>] PASS
+  (n=1)`. calibration-4 (`wf_6ce5465a-ba1`): `fix@T3` for nine profiles. calibration-5..8: `build-core`, `build-tests`,
+  `research-collect` and `docs-mechanical` (T1) for cc-haiku-high, cc-sonnet-high and cc-opus-high. No line cites
+  `wf_b034499b-fee` (D-1).
+- Qualified: `build-tests`, `research-collect` and `docs-mechanical` (T1) for those three profiles (rules 1-2, E6,
+  R4-6). Withheld: `build-core` (one pass; rule 2, R4-6) and every `fix@T3` (one pass at T3; rule 5.3). cc-haiku-high's
+  pre-tier fix-x2-1 outcome is not counted as a second T3 pass.
+- The three fable cells ran `claude-fable-5-2`. The policy's fable profiles are `claude-fable-5-1`, so no profile
+  takes the grades and none is added (adapter README, policy finding 1).
+- Headroom raised from calibration-4 cells for cc-haiku-medium, cc-sonnet-low and cc-sonnet-medium. cc-opus-high takes
+  2651000 from `rate`'s sr-pack-4a proposal. `rate` now prints no PROPOSAL.
+- Adapter suite 162 of 162 pass. The regression gate passed through the hook.
