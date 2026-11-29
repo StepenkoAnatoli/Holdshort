@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Gemini `serviceTier` usage field.** The live API now reports `"serviceTier": "standard"` in `usageMetadata`; `tools/gemini_adapter.py` refused it as unmodeled, so the 2026-11-29 smoke cell was paid but unaccounted. A standard tier is now billed at the qualified price row; any other tier or malformed value still refuses with unknown usage.
+
 - **Comparison harness: gap-audit and break-test fixes before the first live run (2026-11-29).**
   docs/MODEL_COMPARISON_RUNBOOK.md has the rules.
   - An HTTP 400, 404 or 422 before a profile's first answer stops that profile for the run id (`profile-stopped`,

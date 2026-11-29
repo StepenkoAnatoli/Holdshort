@@ -373,6 +373,13 @@ def _billable_usage(usage):
         return None, None
     if not isinstance(usage, dict):
         raise GeminiRefused("provider usageMetadata is not an object")
+    # The API reports the service tier that served the call (live 2026-11-29:
+    # "serviceTier": "standard"). Only the standard tier is priced by the qualified
+    # price row; any other tier, or a malformed value, leaves the charge unknown.
+    if "serviceTier" in usage:
+        if usage["serviceTier"] != "standard" or type(usage["serviceTier"]) is not str:
+            raise GeminiRefused("provider serviceTier is not standard; total charge is unknown")
+        usage = {name: value for name, value in usage.items() if name != "serviceTier"}
     unmodeled = sorted(set(usage) - USAGE_FIELDS)
     if unmodeled:
         raise GeminiRefused(f"unmodeled provider usage fields {unmodeled}; total charge is unknown")
