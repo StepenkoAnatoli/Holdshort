@@ -332,11 +332,15 @@ The owner keeps these by procedure; the runner does not.
   evidence check in the resume rule needs `run.json`; without it, and with a
   private directory that has no journal for the run id, every cell is sent
   again (and charged to the other directory's ledger).
-- **A torn ledger line fails closed.** A partial last line (a crash mid-write,
-  a full disk) refuses every further call charged to that authorization. Repair
-  it by hand: keep the file, move the torn fragment out, and count the cell it
-  named as charged in full. A torn journal line likewise refuses the run's
-  resume.
+- **A torn ledger line stops the whole run.** A partial line (a crash
+  mid-write, a full disk) makes the next reservation or settlement charged to
+  that authorization refuse, and the refusal ends the run, not only that
+  provider: the command exits 2 (`REFUSED`), the cells not yet recorded stay
+  unrecorded and no evidence is exported. Each later invocation refuses the
+  same way when it reaches that authorization. Repair it by hand: keep the
+  file, move the torn fragment out, count the cell it named as charged in
+  full, then resume the run id to record the rest and export the evidence. A
+  torn journal line likewise refuses the run's resume.
 - **Windows has no ledger or run lock.** `fcntl` is unavailable, so run one
   process per authorization at a time there. `O_NOFOLLOW` is also unavailable;
   the resolved-directory guard still applies.
