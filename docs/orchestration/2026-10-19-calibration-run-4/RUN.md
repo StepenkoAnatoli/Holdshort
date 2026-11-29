@@ -1433,3 +1433,10 @@ read only, for the subject trees the packs export.
   - the router drift rerun (mid-December 2026);
   - the GPT run on manifest-v3 and the held-out run, when Arena direct-model credit or an OpenAI key arrives;
   - Gemini 4, when Google billing is enabled.
+
+## 2026-11-29T21:33:06Z: 4a re-run freeze (D-1)
+
+- Owner's reading by chat, 2026-11-29T21:32:00Z: weekly 36%, Fable 19% (relayed, with the same deviations as before).
+  The owner's go: "take care of it" (2026-11-29).
+- Gate 4: seven_day headroom 29.3 Mtok against 9.6M. Frozen to `freeze/4a2/` at `6ee779e29248945a6f0cfd08da16b1f6d91d826e`, launched alone.
+- One install per cell, each sealing equal to `seal-4a2.json`.
