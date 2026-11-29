@@ -694,7 +694,8 @@ the packet and no tools. A model trained on data collected after the cases
 were committed, or a chat product that can browse, may have seen the cases and
 the key, so a high score there is not evidence of policy reasoning. A rerun
 after a model's training cutoff passes the commit date needs a new, private
-task set and key (only the key's digest committed). Gemini's free tier uses
+task set and key (only the key's digest committed). `tools/comparison/manifest-heldout-v1.json` is that set: 24 private cases on v3's profiles
+(Gemini's free tier left out), pinned by digest (section 1, "A private, held-out task set"). Gemini's free tier uses
 submitted content to improve Google's products; do not send a sealed task set
 you mean to reuse through it.
 

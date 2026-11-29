@@ -49,7 +49,9 @@ Checks (in order):
                                              storage, report; mock transports only. Followed by
                                              `comparison_manifest.py check` on each shipped manifest
                                              (manifest-v1.json, manifest-v2.json, manifest-v3.json,
-                                             and the router exhibit manifest-router-1.json).
+                                             and the router exhibit manifest-router-1.json; the held-out
+                                             manifest-heldout-v1.json with --structure-only, its cases
+                                             being private).
   N+14. tools/test_conform_spec.py           — §10 object conformance (Brief, SpeculativeSet,
                                              Outcome, NestedBrief bounds, LedgerRecord) with
                                              §12 violations failing the gate.
@@ -140,6 +142,9 @@ CHECKS = [
                                       "tools/comparison/manifest-v3.json"]),
     ("model_comparison_manifest_router_1", [sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
                                             "tools/comparison/manifest-router-1.json"]),
+    # private held-out set: CI has no private files, so everything but the cases is checked
+    ("model_comparison_manifest_heldout_v1", [sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
+                                              "tools/comparison/manifest-heldout-v1.json", "--structure-only"]),
     ("test_project_scope", [sys.executable, "tools/test_project_scope.py"]),
     ("test_task_ids", [sys.executable, "tools/test_task_ids.py"]),
     ("test_host_dry_run", [sys.executable, "tools/test_host_dry_run.py"]),
