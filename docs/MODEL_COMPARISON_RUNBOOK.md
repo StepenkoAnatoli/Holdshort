@@ -242,6 +242,14 @@ quote them with any result.
   dispatch claims, spurious objects, unexpected, duplicate and missing ids, and
   `unscorable` cells (a scorer error: the cell stays `completed` with its spend
   and counters recorded and no score).
+  A Gemini document the adapter refuses after it arrived (a mismatched
+  `modelVersion`, a blocked prompt, unmodeled usage fields) is kept in
+  `raw/<cell-id>.json`, and its `modelVersion` is the cell's `observed_model`.
+- **Interrupted runs:** the report's "All scheduled cells" column and its
+  Wilson interval count every cell the plan scheduled for the profile
+  (repeats x order conditions), so a never-recorded cell counts as unanswered.
+  The per-cell spread covers recorded cells only, and the report says how many
+  were never recorded.
 
 ### Limits of these guards
 

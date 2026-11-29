@@ -56,8 +56,12 @@ def load_evidence(directory: Path):
     return run, cells, ua.export(records)
 
 
-def _dimension_rows(cells: list[dict], key_totals: dict) -> list[str]:
+def _dimension_rows(cells: list[dict], key_totals: dict, scheduled: int) -> list[str]:
+    """One table row per dimension. The all-scheduled denominator and its Wilson interval count
+    every cell the plan scheduled for the profile (`scheduled`), recorded or not, so an
+    interrupted run cannot shrink n; the per-cell spread covers recorded cells only."""
     rows = []
+    n_cells = max(scheduled, len(cells))
     for dim in cp.DIMENSIONS:
         per_cell = []
         correct = total_completed = 0
@@ -69,7 +73,7 @@ def _dimension_rows(cells: list[dict], key_totals: dict) -> list[str]:
                 per_cell.append(d["correct"] / d["total"] if d["total"] else None)
             else:
                 per_cell.append(0.0 if key_totals.get(dim) else None)
-        total_all = key_totals.get(dim, 0) * len(cells)
+        total_all = key_totals.get(dim, 0) * n_cells
         fractions = [f for f in per_cell if f is not None]
         if not total_all:
             continue
@@ -212,8 +216,13 @@ def build_report(directory: Path) -> str:
         reasons = sorted({c["reason_code"] for c in mine if c["reason_code"]})
         if reasons:
             out += [f"Non-completed reason codes: {', '.join(f'`{r}`' for r in reasons)}.", ""]
-        out += ["| Dimension | Completed cells | All scheduled cells | Per-cell spread | Wilson 95% (all) |",
-                "| --- | --- | --- | --- | --- |"] + _dimension_rows(mine, key_totals) + [""]
+        out += ["| Dimension | Completed cells | All scheduled cells | Per-cell spread (recorded cells) "
+                "| Wilson 95% (all) |",
+                "| --- | --- | --- | --- | --- |"] + _dimension_rows(mine, key_totals, per_profile) + [""]
+        if len(mine) < per_profile:
+            out += [f"{per_profile - len(mine)} of {per_profile} scheduled cell(s) were never recorded; they "
+                    "count as unanswered in the all-scheduled column and its interval, and are not in the "
+                    "per-cell spread.", ""]
         for order in run["order_conditions"]:
             subset = [c for c in mine if c["order_condition"] == order]
             route = [c["score"]["dimensions"]["route"] for c in subset if c["status"] == "completed" and c["score"]]

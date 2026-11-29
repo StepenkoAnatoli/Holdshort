@@ -329,6 +329,13 @@ def anthropic_transport(adapter_profile: str, settings: dict, *, key: str, timeo
 
 # --------------------------------------------------------------------------- Gemini via gemini_adapter
 
+def _gemini_received(doc) -> dict:
+    """What a received document the adapter refused still tells: itself and its model id."""
+    if not isinstance(doc, dict):
+        return {}
+    return {"raw": doc, "observed_model": doc.get("modelVersion")}
+
+
 def gemini_transport(profile_id: str, model: str, settings: dict, *, key: str, timeout_s: float,
                      authorization_path: Path = ga.AUTHORIZATION_PATH, opener=None) -> Callable:
     _settings_guard("gemini", settings, {"max_output_tokens", "temperature"})
@@ -351,14 +358,19 @@ def gemini_transport(profile_id: str, model: str, settings: dict, *, key: str, t
             mapped = ga.to_request(model, prompt, max_output_tokens=settings["max_output_tokens"], settings=extra)
         except ga.GeminiRefused as error:
             raise TransportFailure(str(error), reason="undeclared-setting", sent=False, status="refused") from None
-        try:
-            doc = wire(mapped, model)
-            result = ga.parse_response(doc, model=model, max_output_tokens=settings["max_output_tokens"])
-        except ga.GeminiRefused as error:
+        def refused(error, received):
             known = {"input_tokens": error.input_tokens, "output_tokens": error.output_tokens}
             counters = None if known["input_tokens"] is None else {**null_counters(), **known}
-            raise TransportFailure(f"gemini_adapter refused: {error}", reason="adapter-refused", sent=True,
-                                   counters=counters) from None
+            return TransportFailure(f"gemini_adapter refused: {error}", reason="adapter-refused", sent=True,
+                                    counters=counters, **received)
+        try:
+            doc = wire(mapped, model)
+        except ga.GeminiRefused as error:  # wire failure: no document was received
+            raise refused(error, {}) from None
+        try:
+            result = ga.parse_response(doc, model=model, max_output_tokens=settings["max_output_tokens"])
+        except ga.GeminiRefused as error:  # a received, paid-for document the adapter will not accept
+            raise refused(error, _gemini_received(doc)) from None
         usage = doc.get("usageMetadata") or {}
         counters = null_counters() if result.input_tokens is None else checked_counters({
             "input_tokens": result.input_tokens,                       # promptTokenCount, includes cached

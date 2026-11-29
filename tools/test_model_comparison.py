@@ -1360,6 +1360,61 @@ class RunnerReview(Temp):
         self.assertEqual(raw.read_text(encoding="utf-8"), "planted")
 
 
+# --------------------------------------------------------------------------- review fixes (Codex on 499d8a0)
+
+class ThirdReview(Temp):
+    def test_an_interrupted_run_reports_the_all_scheduled_denominator_from_the_plan(self):
+        fx = self.fixture(profiles=test_profiles()[:1])
+        calls = []
+
+        def perfect_then_interrupt(profile):
+            def call(prompt):
+                calls.append(1)
+                if len(calls) == 2:
+                    raise KeyboardInterrupt
+                return ct.CallResult(PERFECT, "x", ct.null_counters(), "completed", "stop", {})
+            return call
+        with self.assertRaises(KeyboardInterrupt):
+            fx.runner(transport_factory=perfect_then_interrupt).run()
+        self.assertEqual([c["status"] for c in fx.cells()], ["completed", "interrupted"])
+        scheduled = fx.manifest["repeats"] * len(fx.manifest["order_conditions"])
+        self.assertEqual(scheduled, 10)
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("Per-cell spread (recorded cells)", report)
+        for dim, total in cp.dimension_totals(KEY).items():
+            if not total:
+                continue
+            low, high = cr.wilson(total, total * scheduled)
+            self.assertIn(f"| {dim} | {total}/{total} (100%) | {total}/{total * scheduled} (10%) | "
+                          f"0%-100%, sd 50.0 pts | {cr._pct(low)}-{cr._pct(high)} |", report)
+
+    def test_a_refused_gemini_document_is_kept_with_its_observed_model(self):
+        fx = self.fixture()
+        mismatched = {**gemini_doc(), "modelVersion": "gemini-other-model-2026"}
+        fx.http["gemini"].respond = lambda body: mismatched
+        with fx.anthropic_post():
+            fx.runner().run()
+        gemini = [c for c in fx.cells() if c["provider"] == "gemini"]
+        self.assertEqual(len(gemini), 10)
+        for cell in gemini:
+            self.assertEqual((cell["status"], cell["reason_code"], cell["sent"]), ("failed", "adapter-refused", True))
+            self.assertEqual((cell["observed_model"], cell["observed_model_status"]),
+                             ("gemini-other-model-2026", "observed"))
+            raw = json.loads((fx.private / "mc-test-run" / "raw" / f"{cell['cell_id']}.json").read_text())
+            self.assertEqual(raw["response"], mismatched)
+        records = [r for r in fx.records() if r["task_id"].split("--")[1] == "gemini-test"]
+        self.assertEqual({r["observed_model"] for r in records}, {"gemini-other-model-2026"})
+        # a wire failure still has no document and no observed model
+        fx2 = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)))
+        fx2.http["gemini"].respond = lambda body: urllib.error.HTTPError("u", 500, "x", None, io.BytesIO(b"b"))
+        with fx2.anthropic_post():
+            fx2.runner().run()
+        for cell in (c for c in fx2.cells() if c["provider"] == "gemini"):
+            self.assertEqual((cell["reason_code"], cell["observed_model"]), ("adapter-refused", None))
+            raw = json.loads((fx2.private / "mc-test-run" / "raw" / f"{cell['cell_id']}.json").read_text())
+            self.assertIsNone(raw["response"])
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):
@@ -1596,6 +1651,16 @@ class GuardRemoval(unittest.TestCase):
         self.assert_needed(ScoringReview,
                            "test_one_non_goal_entry_may_state_several_and_a_permission_is_not_a_non_goal",
                            mock.patch.object(cp, "NON_GOAL_PERMISSION", re.compile(r"(?!)")))
+
+    def test_scheduled_denominator_guard(self):
+        original = cr._dimension_rows
+        self.assert_needed(ThirdReview, "test_an_interrupted_run_reports_the_all_scheduled_denominator_from_the_plan",
+                           mock.patch.object(cr, "_dimension_rows",
+                                             lambda cells, key_totals, scheduled: original(cells, key_totals, 0)))
+
+    def test_gemini_received_document_guard(self):
+        self.assert_needed(ThirdReview, "test_a_refused_gemini_document_is_kept_with_its_observed_model",
+                           mock.patch.object(ct, "_gemini_received", lambda doc: {}))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",

@@ -139,3 +139,25 @@ Verification:
   because `O_EXCL` fires before `O_NOFOLLOW`. It now reports that the file is a
   symlink. The earlier report said the runbook asked Windows users for one run
   per authorization, but the runbook did not say so. It does now.
+
+### Third review (Codex on 499d8a0)
+
+Codex review on `499d8a0` raised two P2 findings. Both are fixed here.
+
+| Finding | Severity | Was | Now |
+| --- | --- | --- | --- |
+| R129D-1 | P2 | The "All scheduled cells" denominator was `items x recorded cells`. One perfect and one interrupted cell of a ten-cell profile reported 16/32 (50%) on route, with the Wilson interval on n = 32. | `_dimension_rows` takes the profile's scheduled cell count (repeats x order conditions) and uses `max(scheduled, recorded)`, so the same run reports 16/160 (10%) with the interval on n = 160. The spread column is headed "(recorded cells)", and the report states how many scheduled cells were never recorded. |
+| R129D-2 | P2 | In `gemini_transport`, the wire call and `ga.parse_response` shared one `except`. A received document that the adapter refused (mismatched `modelVersion`, blocked prompt, unmodeled usage fields) was dropped: `raw` was null and the model was unobserved, for a paid call. | The wire call and the parse are separate. A parse refusal carries `raw=doc` and `observed_model=doc["modelVersion"]`; the counters are as before. A wire failure still has no document. The OpenAI and local transports already parse outside the wire call and keep the document. The Anthropic transport cannot get the document, because `dispatch_adapter.complete()` checks it before returning, and that file stays unchanged (CLAUDE.md). |
+
+Verification:
+
+- Verified: both new tests failed before the fix (`16/32 (50%)` in the report;
+  `(None, 'unobserved')` for the Gemini cells) and pass after it. Two new
+  guard-removal proofs: `_dimension_rows` with the scheduled count forced to 0,
+  and `_gemini_received` returning nothing. With each patched in, the test
+  that pins it fails.
+- Verified: `test_model_comparison.py` passes 126 tests,
+  `test_dispatch_adapter.py` 33 and `test_gemini_adapter.py` 38. The dry run of
+  `manifest-v1.json` records every cell and the report re-renders.
+  `tools/dispatch_adapter.py` is unchanged.
+- Untested: a live Gemini refusal.
