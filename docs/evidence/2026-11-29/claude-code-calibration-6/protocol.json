@@ -1,0 +1,128 @@
+{
+ "schema_version": 1,
+ "kit_version": "1",
+ "status": "frozen",
+ "run_id": "wf_ddeefeb5-a5c",
+ "frozen_at": "2026-11-29T20:54:29Z",
+ "revision": "6ee779e29248945a6f0cfd08da16b1f6d91d826e",
+ "host": "Claude Code (subscription), a cloud Linux session; calibration-6, build-tests T1, 3 cells: sub-agents launched by the workflow tool from the filled run.js, as many at a time as the harness schedules (run 3: three)",
+ "subject_pack": {
+  "pack": "moonaliza-t1-build-tests",
+  "pack_version": "1",
+  "kind": "host",
+  "manifest_sha256": "161e6cc11b85b91c42895f5883d5b7e9aeb60d202b95a4397dc0fe86a4583aa5"
+ },
+ "profiles": [
+  {
+   "key": "haiku-high",
+   "model": "haiku",
+   "effort": "high"
+  },
+  {
+   "key": "sonnet-high",
+   "model": "sonnet",
+   "effort": "high"
+  },
+  {
+   "key": "opus-high",
+   "model": "opus",
+   "effort": "high"
+  }
+ ],
+ "review_only_profiles": [],
+ "runs_per_profile_per_task": 1,
+ "retry_limit": 0,
+ "cases": [
+  {
+   "id": "pin",
+   "category": "build-tests",
+   "tier": "T1",
+   "base": "1a5af99e0407ede4a3481c1464891984f327ae1b",
+   "grading": "mechanical (grade.sh pin)",
+   "pass_rule": "the candidate's new tests are red at its head (the base, where the three rules' guards are removed) AND red with each single-rule mutant's source swapped in AND green with the shipped module swapped in AND no file under the source directory changes AND eslint is clean on the new file",
+   "mutants": [
+    "M-bound",
+    "M-parse",
+    "M-redirect"
+   ]
+  }
+ ],
+ "sources": {
+  "tools/calibration/subject-pack/host/moonaliza-t1-build-tests/manifest.json": "161e6cc11b85b91c42895f5883d5b7e9aeb60d202b95a4397dc0fe86a4583aa5",
+  "tools/calibration/run.template.js": "a812794ca2021e2c64cc966f6722d5672c6f8b00801adc85b03a117526b4fbf4",
+  "tools/calibration/grade.sh": "bd6a8cf451329767636e46ea25911ae182fa30ac724cffab4fd40db707e13636",
+  "tools/calibration/historyless-checkout.sh": "afc018a6c4c6b3d39a16bf6a443be6c2447eba4310f2de3eed398ca5bf08d787",
+  "tools/calibration/grader.prompt.md": "92f6df216f23ad80219ef872584cd6e2269a532feab62d09f5d00d964a148adb",
+  "tools/calibration/lens.prompt.md": "f815068d3e53b93765daf6ab4117827aee82e13b8ad9c5c3c4d388165e069f61",
+  "tools/calibration/cluster.prompt.md": "4ca30e79f21b268b9e1c7d1c9442372f0b09c4df60e3526edbcbb24fbd488d10",
+  "tools/calibration/classification.md": "7ac50fef660220c4fcb19420c227bfc87ce9772a8d231085b1f7d1631ca7b5e2",
+  "tools/calibration/observations.py": "ca724fdc98e5015b018a66971e69aa4ac3f6dc48a6d84d6d410bf8f25cd28fa2",
+  "tools/prices-2.json": "8373519c39e6075bd9d223648c058785c302e9fffa728e153e58bd10ad2e96c4",
+  "run.js (the filled template, kept outside the evidence folder)": "644607f3227f2b8d53a67d233d633700872b29276450ca1d63d3dd56502f973d"
+ },
+ "source_hash_convention": "SHA-256 of UTF-8 text with CRLF/CR normalized to LF",
+ "metrics": [
+  "pass per case and the grader fields plus PASS/PARTIAL/FAIL (review), with raw and adjudicated falseBlocking",
+  "lint_clean per case",
+  "tokens and wall time per agent from the harness run file",
+  "self-reported mistakes verbatim",
+  "estimated cash per cell, estimate-only",
+  "usage-window movement over the run (readings with nothing in flight before and after)"
+ ],
+ "accounting": {
+  "mode": "estimate-only",
+  "prices_source": "tools/prices-2.json (revision prices-2, sha256 8373519c39e6075bd9d223648c058785c302e9fffa728e153e58bd10ad2e96c4): rows cloud-C, cloud-S, cloud-O, cloud-F",
+  "rates_per_mtok": {
+   "haiku": {
+    "input": 0.1,
+    "output": 0.5
+   },
+   "sonnet": {
+    "input": 2.0,
+    "output": 10.0
+   },
+   "opus": {
+    "input": 4.0,
+    "output": 20.0
+   }
+  },
+  "statement": "estimate-only: the rates applied to harness-reported tokens as an all-input..all-output range; cache pricing and the Haiku row's over-100k-token rates not modelled; not a bill; unknown tokens null"
+ },
+ "timing": "host-observed wall time per agent from the harness run file, including scheduling",
+ "privacy": "MoonAliza's own code: the pack repository's two root commits, exported without MoonAliza's docs/orchestration/ records and without its history; the finding, its cause and the accepted test are recorded by hash in the manifest's source_hashes; no credentials",
+ "limits": [
+  "three stated rules of src/main/github-oauth.ts with one single-rule mutant each (M-bound, M-parse, M-redirect); the base is the module with all three guards removed (FU-5)",
+  "base0 drops the shipped rows that pin the three rules in four test files; the base no longer shows four request-shape checks",
+  "one run per profile and case, retry limit 0; a single grade is one observation, not a qualification by itself",
+  "mechanical grading only (no review case, no grader, clustering or lenses); the judging profile is named and unused",
+  "tokens are the harness's reported counts; model labels are the requested aliases",
+  "the box is a cloud Linux container; wall time includes scheduling and other work beside the run; Windows (CRLF checkouts, Git Bash) is not exercised",
+  "the kit runs candidate code and is not a sandbox (tools/calibration/README.md, Limits of this kit)",
+  "no model ranking, no T2 claim (a T2 request routes to the cheapest profile qualified at T3) and no claim outside the host's own categories (R4-9)"
+ ],
+ "classification": {
+  "prongs": [
+   "holds",
+   "reachable",
+   "forbidden"
+  ],
+  "document": "tools/calibration/classification.md",
+  "lens_schema": "tools/calibration/lens.prompt.md (it carries all three prongs; a lens votes real only on all three)"
+ },
+ "judging_profile": {
+  "key": "opus-high",
+  "model": "opus",
+  "effort": "high",
+  "qualification": "host-policy-7 cc-opus-high review@T1: accepted outcomes sr-host-review seq 3, sr-host-rereview1 seq 3 and sr-host-rereview2 seq 3 (trace/outcomes/), and calibration-1..3 review PASS; named because the plan (R4-8) fills it; no cell of this run uses it (the manifest has no review case)",
+  "limitation": null
+ },
+ "relayed_operator_text": {
+  "text": "go T1 but review the gpt review first.\n[screenshot of the Claude usage page at 22:53 UTC+2, transcribed by the lead: Weekly limits - All models 35% used, resets Sat 19:59; Fable only 19% used, resets Sat 19:59; \"Heads up. At this pace you'll run out Tuesday night, before Saturday's reset.\"]\nDid you fixed it: All 12 stage 4a cells did the task correctly. They failed on a technicality caused by my setup, not by the models?\n",
+  "statement": "the harness relays this operator text into every worker; the candidate preamble reconciles it"
+ },
+ "usage_window_readings": {
+  "before": "2026-11-29T20:53:00Z five_hour 0 (resets 2026-11-30T01:53:00Z) seven_day 0.35 (resets 2026-12-05T17:59:00Z); weekly Fable 0.19 (not modelled); source: owner chat message, Claude usage page (deviation from usage-windows.source, RUN.md); nothing in flight",
+  "after": "taken after the run with nothing in flight; recorded by amendment"
+ },
+ "amendments": []
+}

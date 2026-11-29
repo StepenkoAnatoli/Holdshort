@@ -77,8 +77,11 @@ class Table(unittest.TestCase):
             scores = json.loads((ROOT / rel / "scores.json").read_text())
             for p, s in scores["profiles"].items():
                 want |= {("claude-code", p, CATEGORY[c]) for c, e in s.items() if c in CATEGORY and e is not None}
+        # run 4's T1 kit runs (calibration-5..8): three profiles, one category each, named by the protocol's case
+        want |= {("claude-code", p, c) for p in ("haiku-high", "sonnet-high", "opus-high")
+                 for c in ("build-core", "build-tests", "research-collect", "docs-mechanical")}
         self.assertEqual(set(self.rows), want)
-        self.assertEqual(len(self.rows), 39)  # 12 profiles x 3 categories, plus 3 review-only profiles
+        self.assertEqual(len(self.rows), 51)  # 12 profiles x 3 categories, 3 review-only profiles, 3 x 4 T1 categories
 
     def test_model_effort_and_config_as_the_protocols_name_them(self):
         row = self.rows[("claude-code", "opus-max", "review")]

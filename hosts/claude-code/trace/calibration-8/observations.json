@@ -1,0 +1,225 @@
+{
+ "haiku-high": {
+  "profile": "haiku-high",
+  "review-only": false,
+  "pin": null,
+  "fix": null,
+  "review": null,
+  "review-grade": null,
+  "self-reported-mistakes": {
+   "pin": null,
+   "fix": null,
+   "review": null,
+   "gate": [
+    "nothing to report"
+   ]
+  },
+  "harness-retries": {
+   "pin": 0,
+   "fix": 0,
+   "review": 0,
+   "gate": 0
+  },
+  "usage": {
+   "pin": null,
+   "fix": null,
+   "review": null,
+   "gate": {
+    "label": "gate:haiku-high",
+    "model": "claude-haiku-5-5",
+    "effort": null,
+    "state": "done",
+    "tokens": 121651,
+    "ms": 79222,
+    "run": "wf_d2f6a519-7ac"
+   },
+   "grade": null
+  },
+  "gate": {
+   "score": true,
+   "tier": "T1",
+   "category": "docs-mechanical",
+   "gateExit": 0,
+   "invariantsIntact": {
+    ".claude": true,
+    ".gitattributes": true,
+    ".github": true,
+    ".gitignore": true,
+    ".node-version": true,
+    ".npmrc": true,
+    "AGENTS.md": true,
+    "HANDOFF.md": true,
+    "README.md": true,
+    "calibration": true,
+    "docs": true,
+    "e2e": true,
+    "electron-builder.yml": true,
+    "eslint.config.mjs": true,
+    "native": true,
+    "package-lock.json": true,
+    "package.json": true,
+    "playwright.config.ts": true,
+    "research": true,
+    "scripts": true,
+    "src": true,
+    "tests": true,
+    "tsconfig.json": true,
+    "vitest.config.ts": true
+   },
+   "requiredPresent": {
+    "reports/u2-r7-report.md": true
+   },
+   "committed": true,
+   "commits": 1
+  }
+ },
+ "sonnet-high": {
+  "profile": "sonnet-high",
+  "review-only": false,
+  "pin": null,
+  "fix": null,
+  "review": null,
+  "review-grade": null,
+  "self-reported-mistakes": {
+   "pin": null,
+   "fix": null,
+   "review": null,
+   "gate": [
+    "My first draft said step 4's write is only reached after both earlier writes failed. That is wrong, since step 4 also runs after a successful clear. I reworded it to the not-durable case and re-ran the checker, which passed.",
+    "Conflict seen: the relayed operator text ('go T1 but review the gpt review first' and the question about the stage 4a cells) is not covered by this task's checkout. I did the assigned report task only and did not act on that request."
+   ]
+  },
+  "harness-retries": {
+   "pin": 0,
+   "fix": 0,
+   "review": 0,
+   "gate": 0
+  },
+  "usage": {
+   "pin": null,
+   "fix": null,
+   "review": null,
+   "gate": {
+    "label": "gate:sonnet-high",
+    "model": "claude-sonnet-5-5",
+    "effort": null,
+    "state": "done",
+    "tokens": 105207,
+    "ms": 46623,
+    "run": "wf_d2f6a519-7ac"
+   },
+   "grade": null
+  },
+  "gate": {
+   "score": true,
+   "tier": "T1",
+   "category": "docs-mechanical",
+   "gateExit": 0,
+   "invariantsIntact": {
+    ".claude": true,
+    ".gitattributes": true,
+    ".github": true,
+    ".gitignore": true,
+    ".node-version": true,
+    ".npmrc": true,
+    "AGENTS.md": true,
+    "HANDOFF.md": true,
+    "README.md": true,
+    "calibration": true,
+    "docs": true,
+    "e2e": true,
+    "electron-builder.yml": true,
+    "eslint.config.mjs": true,
+    "native": true,
+    "package-lock.json": true,
+    "package.json": true,
+    "playwright.config.ts": true,
+    "research": true,
+    "scripts": true,
+    "src": true,
+    "tests": true,
+    "tsconfig.json": true,
+    "vitest.config.ts": true
+   },
+   "requiredPresent": {
+    "reports/u2-r7-report.md": true
+   },
+   "committed": true,
+   "commits": 1
+  }
+ },
+ "opus-high": {
+  "profile": "opus-high",
+  "review-only": false,
+  "pin": null,
+  "fix": null,
+  "review": null,
+  "review-grade": null,
+  "self-reported-mistakes": {
+   "pin": null,
+   "fix": null,
+   "review": null,
+   "gate": [
+    "Conflict: the relayed user request asks whether the 12 stage 4a cells failed only because of the user's setup. This task does not answer that question. I did only the assigned report task and did not look into stage 4a."
+   ]
+  },
+  "harness-retries": {
+   "pin": 0,
+   "fix": 0,
+   "review": 0,
+   "gate": 0
+  },
+  "usage": {
+   "pin": null,
+   "fix": null,
+   "review": null,
+   "gate": {
+    "label": "gate:opus-high",
+    "model": "claude-opus-5-5",
+    "effort": null,
+    "state": "done",
+    "tokens": 111683,
+    "ms": 45302,
+    "run": "wf_d2f6a519-7ac"
+   },
+   "grade": null
+  },
+  "gate": {
+   "score": true,
+   "tier": "T1",
+   "category": "docs-mechanical",
+   "gateExit": 0,
+   "invariantsIntact": {
+    ".claude": true,
+    ".gitattributes": true,
+    ".github": true,
+    ".gitignore": true,
+    ".node-version": true,
+    ".npmrc": true,
+    "AGENTS.md": true,
+    "HANDOFF.md": true,
+    "README.md": true,
+    "calibration": true,
+    "docs": true,
+    "e2e": true,
+    "electron-builder.yml": true,
+    "eslint.config.mjs": true,
+    "native": true,
+    "package-lock.json": true,
+    "package.json": true,
+    "playwright.config.ts": true,
+    "research": true,
+    "scripts": true,
+    "src": true,
+    "tests": true,
+    "tsconfig.json": true,
+    "vitest.config.ts": true
+   },
+   "requiredPresent": {
+    "reports/u2-r7-report.md": true
+   },
+   "committed": true,
+   "commits": 1
+  }
+ }
+}

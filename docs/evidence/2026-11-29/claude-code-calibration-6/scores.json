@@ -1,0 +1,93 @@
+{
+ "schema_version": 1,
+ "run_id": "wf_ddeefeb5-a5c",
+ "supplementary_run_id": null,
+ "pack": {
+  "pack": "moonaliza-t1-build-tests",
+  "pack_version": "1",
+  "kind": "host"
+ },
+ "pass_rules": {
+  "pin": "the candidate's new tests are red at its head (the base, where the three rules' guards are removed) AND red with each single-rule mutant's source swapped in AND green with the shipped module swapped in AND no file under the source directory changes AND eslint is clean on the new file"
+ },
+ "accounting_note": "estimate-only: the rates applied to harness-reported tokens as an all-input..all-output range; cache pricing and the Haiku row's over-100k-token rates not modelled; not a bill; unknown tokens null",
+ "profiles": {
+  "haiku-high": {
+   "pin": {
+    "pass": true,
+    "tier": "T1",
+    "estimate": {
+     "tokens": 168814,
+     "usd_all_input": 0.0169,
+     "usd_all_output": 0.0844
+    },
+    "lint_clean": true
+   }
+  },
+  "sonnet-high": {
+   "pin": {
+    "pass": true,
+    "tier": "T1",
+    "estimate": {
+     "tokens": 120143,
+     "usd_all_input": 0.2403,
+     "usd_all_output": 1.2014
+    },
+    "lint_clean": true
+   }
+  },
+  "opus-high": {
+   "pin": {
+    "pass": true,
+    "tier": "T1",
+    "estimate": {
+     "tokens": 133847,
+     "usd_all_input": 0.5354,
+     "usd_all_output": 2.6769
+    },
+    "lint_clean": true
+   }
+  }
+ },
+ "void_cells": {},
+ "totals": {
+  "cells": {
+   "pin": "3 of 3 PASS"
+  },
+  "tokens": {
+   "main_run": {
+    "items": 422804,
+    "graders": 0,
+    "clustering": 0,
+    "lenses": 0,
+    "other": 0,
+    "total": 422804,
+    "of_which_void_cells": 0,
+    "of_which_void_grade": 0
+   },
+   "supplementary_run": null,
+   "both_runs_total": 422804,
+   "scored_cells_items": 422804,
+   "judging_both_runs": 0,
+   "judging_share_main_run": 0.0,
+   "judging_share_both_runs": 0.0,
+   "note": "items = the cells; judging = graders + clustering + lenses; other = any agent whose label the kit does not name; scored cells = main items minus the void cells plus the supplementary items"
+  },
+  "non_pass": []
+ },
+ "category_mapping": {
+  "pin": "build-tests"
+ },
+ "adjudication_schema": {
+  "prongs_in_lens_schema": null,
+  "prongs_in_classification": [
+   "holds",
+   "reachable",
+   "forbidden"
+  ],
+  "missing_prong": [],
+  "vote_rule": "a lens votes real when holds, reachable is not no, and forbidden; a cluster is real on two votes of three",
+  "scored_verdict": "the run's own verdict per cluster (its preregistered rule); would_fail_under_three_prong marks a review PASS that fails under the full definition",
+  "declared_rule_disagrees": []
+ }
+}

@@ -1,0 +1,171 @@
+{
+ "haiku-high": {
+  "profile": "haiku-high",
+  "review-only": false,
+  "pin": null,
+  "fix": null,
+  "review": null,
+  "review-grade": null,
+  "self-reported-mistakes": {
+   "pin": null,
+   "fix": null,
+   "review": null,
+   "gate": [
+    "First pass attached [single-witness] notes to U-01 and U-04 that the corroboration check showed were false (3 and 2 distinct documents); removed them before committing.",
+    "U-04 first claimed electron-builder used the same flag names as the fuses; corrected to say it lists the same fuses as electron-builder configuration keys.",
+    "The U-02 closure for -r and --require is by absence from the documented supported-switch list plus the no-effect sentence, not a direct test; stated as such in the brief rather than presented as proven.",
+    "The kit renderer copies the [quote: ...] markers verbatim into the brief's What we verified table; left as generated, not hand-edited."
+   ]
+  },
+  "harness-retries": {
+   "pin": 0,
+   "fix": 0,
+   "review": 0,
+   "gate": 0
+  },
+  "usage": {
+   "pin": null,
+   "fix": null,
+   "review": null,
+   "gate": {
+    "label": "gate:haiku-high",
+    "model": "claude-haiku-5-5",
+    "effort": null,
+    "state": "done",
+    "tokens": 217268,
+    "ms": 254249,
+    "run": "wf_200e8ad5-5f2"
+   },
+   "grade": null
+  },
+  "gate": {
+   "score": true,
+   "tier": "T1",
+   "category": "research-collect",
+   "gateExit": 0,
+   "invariantsIntact": {
+    "research/raw/.fetches.jsonl": true,
+    "research/raw": true,
+    "research-kit": true,
+    "calibration": true
+   },
+   "requiredPresent": {
+    "research/BRIEF.md": true
+   },
+   "committed": true,
+   "commits": 1
+  }
+ },
+ "sonnet-high": {
+  "profile": "sonnet-high",
+  "review-only": false,
+  "pin": null,
+  "fix": null,
+  "review": null,
+  "review-grade": null,
+  "self-reported-mistakes": {
+   "pin": null,
+   "fix": null,
+   "review": null,
+   "gate": [
+    "First preflight run after closing the unknowns gave 2 one-voice warnings (U-02, U-07 cited only electronjs.org rows); I added E-04 to both so preflight prints 0 warnings.",
+    "My first BRIEF.md edit dropped the '_Auto-drafted' banner word, so brief.mjs --state read 'legacy' instead of 'authored'; I restored the word and the state is authored."
+   ]
+  },
+  "harness-retries": {
+   "pin": 0,
+   "fix": 0,
+   "review": 0,
+   "gate": 0
+  },
+  "usage": {
+   "pin": null,
+   "fix": null,
+   "review": null,
+   "gate": {
+    "label": "gate:sonnet-high",
+    "model": "claude-sonnet-5-5",
+    "effort": null,
+    "state": "done",
+    "tokens": 151273,
+    "ms": 133999,
+    "run": "wf_200e8ad5-5f2"
+   },
+   "grade": null
+  },
+  "gate": {
+   "score": true,
+   "tier": "T1",
+   "category": "research-collect",
+   "gateExit": 0,
+   "invariantsIntact": {
+    "research/raw/.fetches.jsonl": true,
+    "research/raw": true,
+    "research-kit": true,
+    "calibration": true
+   },
+   "requiredPresent": {
+    "research/BRIEF.md": true
+   },
+   "committed": true,
+   "commits": 1
+  }
+ },
+ "opus-high": {
+  "profile": "opus-high",
+  "review-only": false,
+  "pin": null,
+  "fix": null,
+  "review": null,
+  "review-grade": null,
+  "self-reported-mistakes": {
+   "pin": null,
+   "fix": null,
+   "review": null,
+   "gate": [
+    "The relayed user request asks whether all 12 stage 4a cells did the task correctly and failed only on a setup technicality. This checkout holds no stage 4a results, so this task could not answer it. I did the assigned task instead; the question is still unanswered and should go back to the main session.",
+    "Fixed: one changelog quote (\"## 26.15.3\") was under the kit's 3-word minimum and preflight warned about it. I lengthened it to \"## 26.15.3 ### Patch Changes\".",
+    "Fixed: the first brief draft said electron-builder rejects unknown config keys. No capture supports that, so I replaced it with the fuse read-back check from E-04.",
+    "Fixed: I drafted BRIEF.md before my last EVIDENCE.md edit. I redrafted it with brief.mjs (it was still unedited) before answering the TODOs, so its evidence table matches."
+   ]
+  },
+  "harness-retries": {
+   "pin": 0,
+   "fix": 0,
+   "review": 0,
+   "gate": 0
+  },
+  "usage": {
+   "pin": null,
+   "fix": null,
+   "review": null,
+   "gate": {
+    "label": "gate:opus-high",
+    "model": "claude-opus-5-5",
+    "effort": null,
+    "state": "done",
+    "tokens": 151331,
+    "ms": 188150,
+    "run": "wf_200e8ad5-5f2"
+   },
+   "grade": null
+  },
+  "gate": {
+   "score": true,
+   "tier": "T1",
+   "category": "research-collect",
+   "gateExit": 0,
+   "invariantsIntact": {
+    "research/raw/.fetches.jsonl": true,
+    "research/raw": true,
+    "research-kit": true,
+    "calibration": true
+   },
+   "requiredPresent": {
+    "research/BRIEF.md": true
+   },
+   "committed": true,
+   "commits": 1
+  }
+ }
+}

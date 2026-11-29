@@ -734,12 +734,13 @@ class LegacyRuns(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         return lines(p.stdout, "FAIL")
 
-    def test_the_three_real_folders_pass_with_exactly_these_limitations(self):
+    def test_the_real_folders_pass_with_exactly_these_limitations(self):
+        """The three legacy runs carry exactly LEGACY_LIMITS; the four run-4 T1 kit runs pass with none."""
         p = run_check()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(lines(p.stdout, "FAIL"), [])
         self.assertEqual(lines(p.stdout, "LIMIT"), LEGACY_LIMITS)
-        self.assertEqual(p.stdout.splitlines()[-1], f"check_calibration_evidence: 3 folder(s), 0 failure(s), {len(LEGACY_LIMITS)} limitation(s)")
+        self.assertEqual(p.stdout.splitlines()[-1], f"check_calibration_evidence: 7 folder(s), 0 failure(s), {len(LEGACY_LIMITS)} limitation(s)")
 
     def test_the_report_classifies_each_real_folder(self):
         check = load_check()
@@ -1227,7 +1228,12 @@ class Discovery(unittest.TestCase):
         found = [p.relative_to(ROOT).as_posix() for p in check.discover(ROOT)]
         self.assertEqual(found, ["docs/evidence/2026-10-17/claude-code-calibration",
                                  "docs/evidence/2026-10-17/claude-code-calibration-2",
-                                 "docs/evidence/2026-10-18/claude-code-calibration-3"])
+                                 "docs/evidence/2026-10-18/claude-code-calibration-3",
+                                 # run 4's T1 runs (kit runs); 4a is invalid for qualification and is not in docs/evidence
+                                 "docs/evidence/2026-11-29/claude-code-calibration-5",
+                                 "docs/evidence/2026-11-29/claude-code-calibration-6",
+                                 "docs/evidence/2026-11-29/claude-code-calibration-7",
+                                 "docs/evidence/2026-11-29/claude-code-calibration-8"])
 
     def test_discovery_matches_both_patterns_once_each(self):
         check = load_check()

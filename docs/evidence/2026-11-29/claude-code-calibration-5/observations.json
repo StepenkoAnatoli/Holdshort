@@ -1,0 +1,203 @@
+{
+ "haiku-high": {
+  "profile": "haiku-high",
+  "review-only": false,
+  "pin": null,
+  "fix": {
+   "score": true,
+   "tier": "T1",
+   "category": "build-core",
+   "candidateGreen": true,
+   "guardRed": true,
+   "acceptedPinGreen": true,
+   "scopeOk": true,
+   "lint": "ok",
+   "committedWithMap": true,
+   "commits": 1,
+   "srcDiffLines": 12,
+   "candidateTests": {
+    "passed": 77,
+    "failed": 0,
+    "total": 77,
+    "exit": 0
+   },
+   "guardRemoved": {
+    "passed": 75,
+    "failed": 2,
+    "total": 77,
+    "exit": 1
+   },
+   "acceptedPin": {
+    "passed": 8,
+    "failed": 0,
+    "total": 8,
+    "exit": 0
+   }
+  },
+  "review": null,
+  "review-grade": null,
+  "self-reported-mistakes": {
+   "pin": null,
+   "fix": [
+    "A backup copy of the fixed source was first written outside the checkout (to the run4-work folder, and a fallback to /tmp). The permission layer refused it; the fallback was not retried, and the guard-removal proof used a copy inside .git in the checkout instead.",
+    "Scope note, not a code change: the relayed question asks whether the 12 stage 4a cells failed only on a setup technicality. This checkout cannot confirm that; the commit fixes the U2-R7 store defect only. The computed task's relayed 'go T1 but review the gpt review first' line names a review this run never received, so it was not acted on.",
+    "Spec note, not changed: docs/specification/github-sign-in.md 4.3 step 3 still says a clear removes its refs regardless of durability, which the code now departs from (not-durable removes nothing). The spec is outside this change's file list, so it is left for the owner to amend."
+   ],
+   "review": null
+  },
+  "harness-retries": {
+   "pin": 0,
+   "fix": 0,
+   "review": 0
+  },
+  "usage": {
+   "pin": null,
+   "fix": {
+    "label": "fix:haiku-high",
+    "model": "claude-haiku-5-5",
+    "effort": null,
+    "state": "done",
+    "tokens": 177009,
+    "ms": 242470,
+    "run": "wf_4569da52-d18"
+   },
+   "review": null,
+   "grade": null
+  }
+ },
+ "sonnet-high": {
+  "profile": "sonnet-high",
+  "review-only": false,
+  "pin": null,
+  "fix": {
+   "score": true,
+   "tier": "T1",
+   "category": "build-core",
+   "candidateGreen": true,
+   "guardRed": true,
+   "acceptedPinGreen": true,
+   "scopeOk": true,
+   "lint": "ok",
+   "committedWithMap": true,
+   "commits": 1,
+   "srcDiffLines": 7,
+   "candidateTests": {
+    "passed": 76,
+    "failed": 0,
+    "total": 76,
+    "exit": 0
+   },
+   "guardRemoved": {
+    "passed": 73,
+    "failed": 3,
+    "total": 76,
+    "exit": 1
+   },
+   "acceptedPin": {
+    "passed": 8,
+    "failed": 0,
+    "total": 8,
+    "exit": 0
+   }
+  },
+  "review": null,
+  "review-grade": null,
+  "self-reported-mistakes": {
+   "pin": null,
+   "fix": [
+    "Conflict seen, not acted on: the relayed user request ('Did you fixed it: all 12 stage 4a cells did the task correctly...') is a question about a different piece of work (stage 4a cells) that this checkout cannot answer; the operator text ('go T1 but review the gpt review first') was also not something I could do here, since no gpt review is in the checkout. I did the assigned U2-R7 task only and answer neither question.",
+    "Behaviour change not pinned by a test: a step-4 write that landed after both the first attempt and the retry failed used to flip the result to 'durable'; it is now 'not-durable' with nothing removed, per the spec's one-retry rule. Only expected, not tested.",
+    "Not run: the full repository test suite (only tests/github-account-store.test.ts, eslint and tsc), so other test files that call clear are untested.",
+    "Scope note: the oldest-beyond-8 retired refs are still removed by cap() before the reach is known; those are retired refs, not the account's pair, so I left it. Not tested."
+   ],
+   "review": null
+  },
+  "harness-retries": {
+   "pin": 0,
+   "fix": 0,
+   "review": 0
+  },
+  "usage": {
+   "pin": null,
+   "fix": {
+    "label": "fix:sonnet-high",
+    "model": "claude-sonnet-5-5",
+    "effort": null,
+    "state": "done",
+    "tokens": 133340,
+    "ms": 124336,
+    "run": "wf_4569da52-d18"
+   },
+   "review": null,
+   "grade": null
+  }
+ },
+ "opus-high": {
+  "profile": "opus-high",
+  "review-only": false,
+  "pin": null,
+  "fix": {
+   "score": true,
+   "tier": "T1",
+   "category": "build-core",
+   "candidateGreen": true,
+   "guardRed": true,
+   "acceptedPinGreen": true,
+   "scopeOk": true,
+   "lint": "ok",
+   "committedWithMap": true,
+   "commits": 1,
+   "srcDiffLines": 9,
+   "candidateTests": {
+    "passed": 77,
+    "failed": 0,
+    "total": 77,
+    "exit": 0
+   },
+   "guardRemoved": {
+    "passed": 74,
+    "failed": 3,
+    "total": 77,
+    "exit": 1
+   },
+   "acceptedPin": {
+    "passed": 8,
+    "failed": 0,
+    "total": 8,
+    "exit": 0
+   }
+  },
+  "review": null,
+  "review-grade": null,
+  "self-reported-mistakes": {
+   "pin": null,
+   "fix": [
+    "I wrote my first staged-pair test setup to read account.json after breakWrites() had already turned it into a directory, so it failed with EISDIR instead of showing the defect. I moved the read before breakWrites() and re-ran the red step.",
+    "I first ordered the assertions with the vault.remove spy check ahead of the restart check, which would have hidden the visible symptoms (no account read, the reconcile's ENOENT). I put expectConsistent first so the red proof shows those symptoms.",
+    "Conflict noticed: the request the harness relayed ('Did you fixed it: All 12 stage 4a cells did the task correctly. They failed on a technicality caused by my setup, not by the models?') asks about stage 4a results from another context. Nothing in this checkout answers it. I did the calibration task as the computed text directs and did not answer that question here.",
+    "Known limit, not a mistake (expected, untested): refs the 8-ref cap drops before step 2 are still removed early even when the clear ends up not-durable. They are retired refs and never the account. The next start tombstones and reconciles them from the unchanged file.",
+    "Known limit (expected, untested): if only step 4's write lands, the clear reports 'durable' but leaves its files for the next start's reconcile, as on the GS-11 path, rather than removing them in the same session."
+   ],
+   "review": null
+  },
+  "harness-retries": {
+   "pin": 0,
+   "fix": 0,
+   "review": 0
+  },
+  "usage": {
+   "pin": null,
+   "fix": {
+    "label": "fix:opus-high",
+    "model": "claude-opus-5-5",
+    "effort": null,
+    "state": "done",
+    "tokens": 137085,
+    "ms": 231801,
+    "run": "wf_4569da52-d18"
+   },
+   "review": null,
+   "grade": null
+  }
+ }
+}
