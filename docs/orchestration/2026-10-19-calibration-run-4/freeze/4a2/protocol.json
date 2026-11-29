@@ -2,7 +2,7 @@
  "schema_version": 1,
  "kit_version": "1",
  "status": "frozen",
- "run_id": null,
+ "run_id": "wf_6ce5465a-ba1",
  "frozen_at": "2026-11-29T21:33:06Z",
  "revision": "6ee779e29248945a6f0cfd08da16b1f6d91d826e",
  "host": "Claude Code (subscription), a cloud Linux session; stage 4a, 12 fix@T3 cells: sub-agents launched by the workflow tool from the filled run.js, as many at a time as the harness schedules (run 3: three)",
