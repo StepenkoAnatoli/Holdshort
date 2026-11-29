@@ -1412,3 +1412,12 @@ read only, for the subject trees the packs export.
   - Each of the six linked T1 cells (calibration-5 and calibration-6) now links its own copy of `install-t1`, in
     `installs-t1/<tag>-<k>`. Each copy seals equal to `seal-t1b.json`.
   - calibration-7 and calibration-8 link nothing.
+
+## 2026-11-29T20:54:29Z: T1 freeze (calibration-5 to calibration-8) and launch
+
+- Owner's reading and go by chat, 2026-11-29T20:53:00Z: weekly 35%, Fable 19%, no five-hour window (relayed; the
+  same deviations as the 4a entry). The same reading is 4a's after reading (amendment A-2).
+- Gate 4: seven_day headroom 30 Mtok against the four runs' 2.67M. All four are frozen in one commit at `6ee779e29248945a6f0cfd08da16b1f6d91d826e` and
+  launched in sequence.
+- Isolation: calibration-5 and calibration-6 link one install copy per cell (F20); calibration-7 and calibration-8
+  link none.
