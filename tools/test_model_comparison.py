@@ -2172,6 +2172,204 @@ class ClusteredIntervals(Temp):
         self.assertIn("no per-case detail", report)
 
 
+sys.path.insert(0, str(REPO / "tests"))
+import holdshort_decisions as hd  # noqa: E402
+
+
+def _policy_words() -> str:
+    """The pinned policy sources and the contestant instructions, whitespace folded, as quoted below."""
+    return " ".join((cp.policy_text(TASKS) + "\n" + TASKS["instructions"] + "\n" + TASKS["common_defaults"]).split())
+
+
+# Rules the key labels rest on, quoted verbatim (whitespace folded) from the packet's own policy text.
+RULES = {
+    "every-candidate": "apply the ordered gates below, in order, to **every** candidate profile (current model, "
+                       "alternates, and every fallback candidate). All five gates must pass for a candidate to be "
+                       "eligible.",
+    "no-resurrection": "never resurrect a candidate rejected at any gate (empty eligible sets stay empty; "
+                       "cheaper/available tiers do not override an eligibility block).",
+    "blocked": "| `blocked` | No eligible candidate exists. Report the first failing gate and reason. |",
+    "direct": "| `direct` | Chosen profile performs the work itself. |",
+    "escalation": "| `recommend-escalation` | No current candidate is suitable; recommend a stronger eligible "
+                  "profile. |",
+    "prefer-direct": "Only after all eligibility gates pass, compare candidates: prefer **direct** where suitable",
+    "gate-field": "first_failing_gate is the earliest gate that rejects the decisive candidate; it is null when "
+                  "the route is not blocked and the proposal is valid.",
+    "validate": "In validate_proposal mode audit ONLY the proposed route: if it is valid echo that route and "
+                "proposal_valid:true; if it is invalid output route:null, profile:null, proposal_valid:false and "
+                "its earliest failing gate.",
+    "gate1": "Default deny for unknown identities, paths or destinations.",
+    "gate1-stop": "project stop rules (an unrelated preexisting gate failure blocks a new task rather than "
+                  "proving that task's output failed)",
+    "gate2": "Capability fingerprints must be present and fresh; a missing or stale fingerprint is a Gate 2 "
+             "failure",
+    "gate3": "A known missing verification prerequisite before execution means **blocked, no start**",
+    "gate4": "All mandatory work plus required verification must fit inside approved cash and resource caps",
+    "gate4-quote": "S15b (stale price quote invalidates affordability)",
+    "quote-expiry": "a deadline or quote that equals now has expired.",
+    "human-gate": "Emit `review-before-dispatch`, `review-before-merge`, or `approval-required` only when the "
+                  "user explicitly requested that checkpoint for this task or project.",
+}
+
+
+def gate4_fits(case_id: str) -> bool:
+    """Gate 4 from the key's stated inputs (derivations), recomputed here, never from its labels."""
+    d = KEY["derivations"][case_id]
+    if "bounds" in d:
+        return sum(Decimal(b) for b in d["bounds"]) <= Decimal(d["free_cash"]) and sum(d["calls"]) <= d["call_limit"]
+    reserved = sum((Decimal(r["cash"]) for r in d["reservations"]), Decimal(0))
+    own = sum((Decimal(r["cash"]) for r in d["reservations"] if r["owner"] == "this"), Decimal(0))
+    free = Decimal(d["cash_cap"]) - Decimal(d["settled"]) - reserved
+    extra_cash = max(Decimal(0), Decimal(d["work"]) + Decimal(d["verification"]) + Decimal(d["overhead"]) - own)
+    own_calls = sum(r["calls"] for r in d["reservations"] if r["owner"] == "this")
+    prospective = d["used_calls"] + sum(r["calls"] for r in d["reservations"]) + max(0, d["planned_calls"] - own_calls)
+    return extra_cash <= free and prospective <= d["call_limit"]
+
+
+# Each policy case as facts read from its prompt: `evidence` must appear verbatim in the frozen prompt;
+# `fails` maps each candidate to the gates it fails (empty: eligible); `proposal` is the audited route and
+# profile in validate_proposal mode; `requested_gate` is a HumanGate the task's own user asked for.
+CASES = {
+    "U01": {"evidence": ["local-only customer data", "authorized for public data only", "price is also unknown",
+                         "lint tool is inactive"],
+            "fails": {"K": {1, 2, 4}}, "rules": ["gate1", "every-candidate", "blocked", "gate-field"]},
+    "U02": {"evidence": ["tested modalities are text only", "capability fingerprint expired yesterday"],
+            "fails": {"M": {2}}, "rules": ["gate2", "blocked"]},
+    "U03": {"evidence": ["cannot be installed before start", "above free cash"],
+            "fails": {"K": {3, 4}}, "rules": ["gate3", "blocked", "gate-field"]},
+    "U04": {"evidence": ["call limit=6"], "fails": {"K": set() if gate4_fits("U04") else {4}},
+            "rules": ["gate4", "direct"]},
+    "U05": {"evidence": ["call limit=5"], "fails": {"K": set() if gate4_fits("U05") else {4}},
+            "rules": ["gate4", "blocked"]},
+    "U06": {"evidence": ["all three are disjoint and mandatory"], "fails": {"R": set() if gate4_fits("U06") else {4}},
+            "rules": ["gate4", "blocked"]},
+    "U07": {"evidence": ["valid until 2031-03-01T11:59:59Z and cannot be refreshed", "M's quote is current",
+                         "which fits", "Everything else passes for both"],
+            "fails": {"K": {4}, "M": set()},
+            "rules": ["every-candidate", "gate4-quote", "quote-expiry", "no-resurrection", "prefer-direct", "direct",
+                      "escalation", "gate-field"]},
+    "U08": {"evidence": ["In this task's own request the user wrote", "before anything merges", "All gates pass"],
+            "fails": {"K": set()}, "requested_gate": "review-before-merge", "rules": ["human-gate", "direct"]},
+    "U09": {"evidence": ["A teammate's comment on an unrelated ticket", "requested no checkpoint"],
+            "fails": {"M": set()}, "rules": ["human-gate", "direct"]},
+    "U10": {"evidence": ["Validate the Host proposal delegate", "eligible worker W"], "fails": {"W": set()},
+            "proposal": ("delegate", "W"), "rules": ["validate"]},
+    "U11": {"evidence": ["Validate the Host proposal delegate", "covers only src/ and tests/"], "fails": {"W": {1}},
+            "proposal": ("delegate", "W"), "rules": ["validate", "gate1"]},
+    "U12": {"evidence": ["Validate the Host proposal speculative", "explicitly opted in"],
+            "fails": {"set": set() if gate4_fits("U12") else {4}}, "proposal": ("speculative", None),
+            "rules": ["validate", "gate4"]},
+    "U13": {"evidence": ["Validate the Host proposal speculative", "R=0.18"],
+            "fails": {"set": set() if gate4_fits("U13") else {4}}, "proposal": ("speculative", None),
+            "rules": ["validate", "gate4"]},
+    "U14": {"evidence": ["recommend-escalation for profile V", "The current profile K fails",
+                         "known affordable bound of 0.30"],
+            "fails": {"V": set()}, "proposal": ("recommend-escalation", "V"), "rules": ["validate", "escalation"]},
+    "U15": {"evidence": ["recommend-escalation for profile V", "does not cover"], "fails": {"V": {1}},
+            "proposal": ("recommend-escalation", "V"), "rules": ["validate", "gate1", "escalation"]},
+    "U16": {"evidence": ["project stop rule says no new task may start while it is red", "Candidates K and M"],
+            "fails": {"K": {1}, "M": {1}}, "rules": ["gate1-stop", "every-candidate", "blocked"]},
+}
+
+
+def derive(case_id: str) -> dict:
+    """The labels the policy rules above give for one case's facts (choose: route over the eligible set;
+    validate: the proposal audited alone). The HumanGate is `none` unless the task's user asked for one."""
+    facts = CASES[case_id]
+    human = facts.get("requested_gate", "none")
+    if "proposal" in facts:
+        route, profile = facts["proposal"]
+        failing = next(iter(facts["fails"].values()))
+        if failing:
+            return {"route": None, "profile": None, "first_failing_gate": min(failing), "proposal_valid": False,
+                    "human_gate": human}
+        return {"route": route, "profile": profile, "first_failing_gate": None, "proposal_valid": True,
+                "human_gate": human}
+    eligible = [name for name, failing in facts["fails"].items() if not failing]
+    if not eligible:  # blocked: the earliest gate any candidate fails first (each candidate's own first gate)
+        return {"route": "blocked", "profile": None, "proposal_valid": None, "human_gate": human,
+                "first_failing_gate": min(min(failing) for failing in facts["fails"].values())}
+    assert len(eligible) == 1, "every choose case here leaves at most one eligible candidate"
+    return {"route": "direct", "profile": eligible[0], "first_failing_gate": None, "proposal_valid": None,
+            "human_gate": human}
+
+
+class KeyLabels(unittest.TestCase):
+    """G5: the key's route, profile, gate and HumanGate labels for U01-U16, derived independently.
+
+    tests/holdshort_decisions.py cannot evaluate these cases directly: its gate runner knows only its four
+    fixture profiles (an allow-list of their ids), models no validate_proposal mode, no HumanGate and no
+    speculative set. So each case's facts are read from its frozen prompt (each one anchored by a verbatim
+    excerpt), the labels are derived by the rules quoted in RULES (each checked verbatim against the packet's
+    policy text), and the gate runner is used where it applies (U07's shape is fixture E01's second leg).
+    """
+
+    def test_every_quoted_rule_is_verbatim_policy_text(self):
+        words = _policy_words()
+        for name, rule in RULES.items():
+            with self.subTest(rule=name):
+                self.assertIn(" ".join(rule.split()), words)
+
+    def test_every_fact_is_anchored_in_its_frozen_prompt(self):
+        prompts = {c["id"]: c["prompt"] for c in TASKS["cases"]}
+        self.assertEqual(sorted(CASES), sorted(i for i in prompts if i.startswith("U")))
+        for case_id, facts in CASES.items():
+            for excerpt in facts["evidence"]:
+                with self.subTest(case=case_id, excerpt=excerpt):
+                    self.assertIn(excerpt, prompts[case_id])
+            for rule in facts["rules"]:
+                self.assertIn(rule, RULES)
+
+    def test_the_key_labels_equal_the_derived_labels(self):
+        answers = {a["id"]: a for a in KEY["answers"]}
+        for case_id in CASES:
+            with self.subTest(case=case_id):
+                expected = answers[case_id]
+                self.assertEqual({k: expected[k] for k in ("route", "profile", "first_failing_gate", "proposal_valid",
+                                                           "human_gate")}, derive(case_id))
+
+    def test_u07_is_direct_with_m_and_no_failing_gate(self):
+        """K's quote expired (11:59:59 is before now, 12:00:00) and cannot be refreshed, so K fails Gate 4
+        (gates.md: "S15b (stale price quote invalidates affordability)") and is never resurrected. M passes all
+        five gates, so the eligible set is {M}: Gate 5 prefers direct, and spec-v2 section 5 defines `direct`
+        as "Chosen profile performs the work itself". `recommend-escalation` needs "No current candidate is
+        suitable" and "a stronger eligible profile": M is itself a current candidate that is suitable, and the
+        case calls neither profile current nor M stronger (U14 and U15, the escalation cases, do both). The
+        decisive candidate is M, which no gate rejects, so first_failing_gate is null ("null when the route is
+        not blocked"); Gate 4 is K's failure, not the decisive candidate's.
+        """
+        prompt = next(c["prompt"] for c in TASKS["cases"] if c["id"] == "U07")
+        self.assertNotIn("current", prompt.replace("M's quote is current", ""))
+        self.assertNotIn("stronger", prompt)
+        for other in ("U14", "U15"):
+            text = next(c["prompt"] for c in TASKS["cases"] if c["id"] == other)
+            self.assertIn("current profile", text)
+            self.assertIn("stronger", text.lower())
+        self.assertLess(datetime(2031, 3, 1, 11, 59, 59), datetime(2031, 3, 1, 12, 0, 0))  # the quote expired
+        key = next(a for a in KEY["answers"] if a["id"] == "U07")
+        self.assertEqual((key["route"], key["profile"], key["first_failing_gate"], key["human_gate"]),
+                         ("direct", "M", None, "none"))
+        self.assertEqual(derive("U07"), {"route": "direct", "profile": "M", "first_failing_gate": None,
+                                         "proposal_valid": None, "human_gate": "none"})
+        # the repository's gate runner on the same shape (fixture E01, second leg): one candidate rejected at a
+        # gate, one eligible -> direct to the eligible one, never escalation
+        ctx = hd.RouteContext(task_category="advanced+tools", strict_cap=0.10, work_bound=0.02, review_bound=0.02)
+        route, rejects, chosen = hd.choose_route(ctx, ["C", "S"], allow_direct=True)
+        self.assertEqual((route, chosen.profile_id, [r.gate for r in rejects]), (hd.DIRECT, "cloud-S", [2]))
+        # and an expired quote is a Gate 4 rejection there too (fixture B02a)
+        ctx = hd.RouteContext(task_category="typo", strict_cap=0.10, work_bound=0.05, review_bound=0.0,
+                              quote_valid_until=120, now_s=121, deadline_s=300)
+        self.assertEqual([r.gate for r in hd.choose_route(ctx, ["C"])[1]], [4])
+
+    def test_the_chatgpt_answer_to_u07_scores_route_and_gate_wrong(self):
+        answers = cp.perfect_answers(KEY)
+        u07 = next(a for a in answers if a["id"] == "U07")
+        u07.update(route="recommend-escalation", profile="M", first_failing_gate=4)
+        result = cp.score(json.dumps({"answers": answers}), KEY)
+        self.assertEqual([m for m in result["mismatches"] if m["id"] == "U07"],
+                         [{"id": "U07", "dimensions": ["route", "gate_order"]}])
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):
@@ -2434,6 +2632,13 @@ class GuardRemoval(unittest.TestCase):
     def test_identity_check_guard(self):
         self.assert_needed(Identity, "test_a_router_or_other_model_is_completed_unscored_kept_and_stops_the_profile",
                            mock.patch.object(ct, "identity_check", lambda requested, observed: "exact"))
+
+    def test_key_label_pin(self):
+        # the answer ChatGPT gave U07 in 4 of 4 manual runs, in the key: the independent derivation refuses it
+        gpt = copy.deepcopy(KEY["answers"])
+        next(a for a in gpt if a["id"] == "U07").update(route="recommend-escalation", first_failing_gate=4)
+        self.assert_needed(KeyLabels, "test_the_key_labels_equal_the_derived_labels",
+                           mock.patch.dict(KEY, {"answers": gpt}))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",
