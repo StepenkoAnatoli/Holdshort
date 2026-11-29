@@ -24,6 +24,12 @@ owner provides it (section 1).
    - (b) A kit or checker change that accepts a frozen folder that has not run yet. This is a unit of its own.
 
    The commands below write `$E` for whichever path is chosen.
+
+   **Lead decision (2026-11-29): (a).** Freeze in `docs/orchestration/2026-10-19-calibration-run-4/freeze/<launch>/`
+   and move the folder into `docs/evidence/<date>/claude-code-calibration-<n>/` in the results commit. Name the
+   evidence folders with the run number the adapter reads (`calibration-4` for 4a and `calibration-5` to
+   `calibration-8` for the T1 runs, per R4-8). That way the evidence check and the qualification table number them
+   by name rather than by position. No checker change is made for this.
 3. **#131 is not merged yet.** The T1 packs are on `build/sr-packs-t1` (head f7c5332). Their manifests are read from
    there, so the T1 protocols' hashes are the branch's. 4a's pack is on main (#122, 6d04b8f).
 4. **No request file, no `decide`.** A calibration run is outside routing. The adapter README ('How to add evidence',
@@ -171,6 +177,13 @@ The standing rules still apply: stop and save at seven_day 0.90, and no new laun
 | the four T1 runs from one reading | 2.67M | 0.134 | 0.040 | 0.51 | 0.759 |
 
 The T1 medians are R4-6's figures, taken in the plan's category order.
+
+**Lead decision (2026-11-29): the upper estimate binds.** 4a is admitted only at five_hour 0.17 or below. R4-2's
+"below 0.30" was set before Gate 4's lead-reserve figure, and it would let the upper estimate overrun stop-at. Between
+0.17 and 0.41, either wait for the five-hour reset or split 4a into two launches of six cells, each from its own
+reading and each admitted against half the upper estimate (4.8M, admitted up to 0.41). The protocol's `profiles`
+list is split in its declared order, and both halves share one freeze. The T1 runs follow R4-7: one launch each, in
+the window after 4a.
 
 R4-2 also asks for a clean reading below five_hour 0.30, launched alone. At 0.30, Gate 4's limit admits up to 7.0M
 tokens, not the plan's upper 9.6M. Which estimate binds is the lead's call (R4-2's range). The three fable cells also
