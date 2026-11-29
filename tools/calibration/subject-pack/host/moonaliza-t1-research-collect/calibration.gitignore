@@ -1,0 +1,2 @@
+# Lineage: placed at calibration/.gitignore by make-repo.sh. Each time the Research Kit reads its machine config it writes a snapshot beside it (lib/machine.mjs, lastGoodPath), so a candidate who runs the kit as told leaves this file; it is machine state, not part of the answer, and ignored here it does not break the calibration invariant.
+/research-kit.config.json.last-good

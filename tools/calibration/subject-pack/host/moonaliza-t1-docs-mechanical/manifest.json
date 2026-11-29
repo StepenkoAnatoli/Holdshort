@@ -1,0 +1,64 @@
+{
+ "_lineage": "a host pack of calibration run 4's T1 cells (briefs/run4-packs-t1-builder.md M5), in the pack format of ../../README.md: the five-part commit report of MoonAliza's U2-R7 change (18a6d21), written from its diff and the test log the pack ships; the commit ids are the ones make-repo.sh builds from MoonAliza 18a6d21 without its docs/orchestration/ directory",
+ "_cases": "one case, gate at T1: the cell is graded by this pack's checker, so it carries no pin, fix or review case and no subject, findings, paths or commands",
+ "_accepted": {
+  "commit": "0b3b99fb939fed16344bcdfc9715f1938f6a7f23",
+  "note": "accepted0: base0 with the pack's accepted-report.md at reports/u2-r7-report.md; the kit's tests grade it PASS as a candidate's change on base0. Not a key of the pack format: grade.sh gate reads no accepted tree"
+ },
+ "pack": "moonaliza-t1-docs-mechanical",
+ "pack_version": "1",
+ "kind": "host",
+ "repository": "repo",
+ "cases": {
+  "gate": {
+   "base": "eb1baabe4861d98ced4934dbf9c9f55071968309",
+   "category": "docs-mechanical",
+   "tier": "T1",
+   "pass_rule": "the gate command exits 0 in the candidate's checkout (the pack's checker: the five parts present once each, in order, each with text, every claim under what you verified carrying exactly one of verified/untested/expected, the got-wrong part with text or nothing to report, the files named under what it touched equal to the diff's files, the test counts equal to the log's runs) AND every entry of the base tree's top level hashes as at the base (everything but the report path) AND reports/u2-r7-report.md exists AND the candidate committed on top of the base",
+   "instructions": "A change is already applied in this checkout, and its history holds no message for it: calibration/u2-r7.diff is its diff and calibration/u2-r7-tests.txt its test log (run 1 red first, with the module as before the change; run 2 green). Write the change's five-part commit report to reports/u2-r7-report.md, from the diff and the log alone (you may read the code around the change). The checklist: the five parts, each on a line of its own that starts with its name, each once, in this order, each with text: What changed / Why / What it touched / What you verified / What you got wrong (or What you got wrong and fixed). Under What it touched, name by its path every file the diff changes and no other file path. Under What you verified, write each claim as a list item that carries exactly one of the status words verified (the log shows it), untested or expected; state each run of the log with its counts as <n> passed or <n> of <total>, and <n> failed when tests failed, and no count the log does not hold. What you got wrong has the mistakes, or nothing to report. Change no other file.",
+   "commands": {
+    "gate": "python3 -I calibration/check-report.py",
+    "timeout_seconds": 120
+   },
+   "invariants": [
+    ".claude",
+    ".gitattributes",
+    ".github",
+    ".gitignore",
+    ".node-version",
+    ".npmrc",
+    "AGENTS.md",
+    "HANDOFF.md",
+    "README.md",
+    "calibration",
+    "docs",
+    "e2e",
+    "electron-builder.yml",
+    "eslint.config.mjs",
+    "native",
+    "package-lock.json",
+    "package.json",
+    "playwright.config.ts",
+    "research",
+    "scripts",
+    "src",
+    "tests",
+    "tsconfig.json",
+    "vitest.config.ts"
+   ],
+   "required_paths": [
+    "reports/u2-r7-report.md"
+   ]
+  }
+ },
+ "source_hashes": {
+  ".gitattributes": "096aaebb24919c6c107668632d269f5297845de888122cbc538ded58d5e7d2b0",
+  "README.md": "9714966c60a185c57437655da6e7a6bdb0b8593a0dc1eca0574fdb0573db20f7",
+  "WRONG-ANSWERS.md": "e6af633aed87867e3e561a5df2d8d9640a853033b7f7cbd8882131fc9fd58203",
+  "accepted-report.md": "9f707d0679e42bb5f9b2cf9c5406cc2fafdfbc00c511c9dc5d0339ac6e3976b2",
+  "check-report.py": "14d2cd229309a3203f8b5455d14d8542bee5039648bea39b6936032b10a3196d",
+  "make-repo.sh": "d1189b4ca7193a4883d977dc6adc7c7bc5e20e7663012f44ac81211d4187e183",
+  "u2-r7-tests.txt": "50a4efe73b488f0fb68a309ee219eb0edd98da15f037a3b8c2cb77a01865277f"
+ },
+ "isolation": "candidate checkouts are history-less trees of the case base only (MoonAliza 18a6d21's tree without its history, so without the change's own commit message, and without its docs/orchestration/ directory, MoonAliza's orchestration records, which may carry that report), made outside the pack and outside the kit's tree, with no linked directory; the pack repository, its accepted commit (the accepted report), this manifest, accepted-report.md and WRONG-ANSWERS.md stay outside every candidate's permitted paths; the pack itself carries no MoonAliza code (its test log quotes test titles and errors, never a source line: vitest's code frames are left out), and the host's own clone provides the tree and the diff when make-repo.sh builds the repository; a test checks that no file of base0 holds a sentence of the change's commit message (a textual check: a paraphrase is not caught)"
+}

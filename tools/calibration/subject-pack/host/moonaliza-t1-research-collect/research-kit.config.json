@@ -1,0 +1,5 @@
+{
+  "_lineage": "the Research Kit machine config of the research-collect cell (calibration run 4): make-repo.sh places it at calibration/research-kit.config.json and the gate command names it in RESEARCH_KIT_CONFIG, so the verdict does not depend on the host's own config (the kit reads only role and evidencePolicy of these keys)",
+  "role": "builder",
+  "evidencePolicy": "pluralist"
+}
