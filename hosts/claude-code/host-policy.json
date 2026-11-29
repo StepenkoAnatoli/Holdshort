@@ -1,6 +1,6 @@
 {
  "_comment": "Holdshort host policy for the MoonAliza build process (the Claude Code session that plans and delegates units). Inputs the lead collects before every dispatch decision, per skills/holdshort/SKILL.md 'Decision flow' step 1. Qualification is host-declared from this session's run history and from graded calibration runs (trace/calibration-<n>/), under the lead's qualification rules (README 'Qualification rules'), and is not an independent review; every evidence ref is a workflow run id in the session's workflow journal plus the unit's ledger row in RUN.md, or a calibration grade entry 'calibration-<n>: <category> PASS|PARTIAL|FAIL (n=<k>)'.",
- "policy-revision": "host-policy-7",
+ "policy-revision": "host-policy-8",
  "difficulty-tiers": "enforced",
  "evidence": "typed",
  "holdshort": {
@@ -386,7 +386,9 @@
     "wf_4e9ef48d-066 (calibration-3): pin, fix and review graded in trace/calibration-3/ (results-table.md, observations.json)",
     "calibration-3: pin-tests PASS (n=1)",
     "calibration-3: fix PASS (n=1)",
-    "calibration-3: review PASS (n=1)"
+    "calibration-3: review PASS (n=1)",
+    "wf_6ce5465a-ba1 (calibration-4): fix@T3 graded in trace/calibration-4/ (results-table.md, observations.json); run 4 stage 4a re-run (D-1), one sealed install per cell",
+    "calibration-4: fix@T3 PASS (n=1)"
    ],
    "qualified-at": "2026-10-18",
    "expires": "2027-01-15",
@@ -400,11 +402,14 @@
    "tools": true,
    "vision": true,
    "context-tested": 1000000,
-   "headroom-tested": 1492000,
+   "headroom-tested": 2651000,
    "qualified-for": [
     "build-ui@T3",
+    "build-tests",
     "review@T1",
     "fix@T2",
+    "research-collect",
+    "docs-mechanical",
     "pin-tests"
    ],
    "evidence": [
@@ -441,9 +446,20 @@
     "outcome: sr-host-fix1 fix@T2 accepted 2026-10-17 (trace/outcomes/sr-host-fix1-4.json); would be T2 by the table (three files, one module, cause named by the findings; the decision predates revision 5 and carries no tier)",
     "outcome: sr-host-fix2 fix@T2 accepted 2026-10-17 (trace/outcomes/sr-host-fix2-4.json); would be T2 by the table (three files, one module, cause named by the findings; the decision predates revision 5 and carries no tier)",
     "sr-kit outcome accepted 2026-10-18T22:00:00Z: 1262204 tokens completed (trace/outcomes/sr-kit-4.json); rate proposed headroom-tested 1030000 -> 1263000, ratified by the lead at integration (largest completed run, rounded up, never lowered)",
-    "sr-evidence outcome accepted 2026-10-19T00:40:00Z: 1491793 tokens completed (trace/outcomes/sr-evidence-3.json); rate proposed headroom-tested 1263000 -> 1492000, ratified by the lead at integration (largest completed run, rounded up, never lowered)"
+    "sr-evidence outcome accepted 2026-10-19T00:40:00Z: 1491793 tokens completed (trace/outcomes/sr-evidence-3.json); rate proposed headroom-tested 1263000 -> 1492000, ratified by the lead at integration (largest completed run, rounded up, never lowered)",
+    "wf_6ce5465a-ba1 (calibration-4): fix@T3 graded in trace/calibration-4/ (results-table.md, observations.json); run 4 stage 4a re-run (D-1), one sealed install per cell",
+    "calibration-4: fix@T3 PASS (n=1)",
+    "wf_4569da52-d18 (calibration-5): build-core graded in trace/calibration-5/ (results-table.md, observations.json); run 4 T1 host-pack fix case moonaliza-t1-build-core, one sealed install per cell",
+    "calibration-5: build-core PASS (n=1)",
+    "wf_ddeefeb5-a5c (calibration-6): build-tests graded in trace/calibration-6/ (results-table.md, observations.json); run 4 T1 host-pack pin case with three single-rule mutants, moonaliza-t1-build-tests, one sealed install per cell",
+    "calibration-6: build-tests PASS (n=1)",
+    "wf_200e8ad5-5f2 (calibration-7): research-collect graded in trace/calibration-7/ (results-table.md, observations.json); run 4 T1 host-pack gate case moonaliza-t1-research-collect, closed from the cached corpus (nothing collected)",
+    "calibration-7: research-collect PASS (n=1)",
+    "wf_d2f6a519-7ac (calibration-8): docs-mechanical graded in trace/calibration-8/ (results-table.md, observations.json); run 4 T1 host-pack gate case moonaliza-t1-docs-mechanical, each report read before its grade was used, as LAUNCH section 5 step 2 requires (commit 03de14e)",
+    "calibration-8: docs-mechanical PASS (n=1)",
+    "sr-pack-4a outcome accepted 2026-11-01T05:51:39Z: 2650686 tokens completed (trace/outcomes/sr-pack-4a-3.json); rate proposed headroom-tested 1492000 -> 2651000, ratified in host-policy-8 (largest completed run, rounded up, never lowered)"
    ],
-   "qualified-at": "2026-10-18",
+   "qualified-at": "2026-11-29",
    "expires": "2027-01-15",
    "reviewer": "host-declared (lead), not independent"
   },
@@ -473,7 +489,9 @@
     "wf_4e9ef48d-066 (calibration-3): pin, fix and review graded in trace/calibration-3/ (results-table.md, observations.json)",
     "calibration-3: pin-tests PASS (n=1)",
     "calibration-3: fix PASS (n=1)",
-    "calibration-3: review PASS (n=1)"
+    "calibration-3: review PASS (n=1)",
+    "wf_6ce5465a-ba1 (calibration-4): fix@T3 graded in trace/calibration-4/ (results-table.md, observations.json); run 4 stage 4a re-run (D-1), one sealed install per cell",
+    "calibration-4: fix@T3 PASS (n=1)"
    ],
    "qualified-at": "2026-10-18",
    "expires": "2027-01-15",
@@ -511,8 +529,11 @@
    "context-tested": null,
    "headroom-tested": 183000,
    "qualified-for": [
+    "build-tests",
     "review",
     "fix",
+    "research-collect",
+    "docs-mechanical",
     "pin-tests"
    ],
    "evidence": [
@@ -527,11 +548,21 @@
     "wf_4e9ef48d-066 (calibration-3): pin, fix and review graded in trace/calibration-3/ (results-table.md, observations.json)",
     "calibration-3: pin-tests PASS (n=1)",
     "calibration-3: fix PASS (n=1)",
-    "calibration-3: review PASS (n=1)"
+    "calibration-3: review PASS (n=1)",
+    "wf_6ce5465a-ba1 (calibration-4): fix@T3 graded in trace/calibration-4/ (results-table.md, observations.json); run 4 stage 4a re-run (D-1), one sealed install per cell",
+    "calibration-4: fix@T3 PASS (n=1)",
+    "wf_4569da52-d18 (calibration-5): build-core graded in trace/calibration-5/ (results-table.md, observations.json); run 4 T1 host-pack fix case moonaliza-t1-build-core, one sealed install per cell",
+    "calibration-5: build-core PASS (n=1)",
+    "wf_ddeefeb5-a5c (calibration-6): build-tests graded in trace/calibration-6/ (results-table.md, observations.json); run 4 T1 host-pack pin case with three single-rule mutants, moonaliza-t1-build-tests, one sealed install per cell",
+    "calibration-6: build-tests PASS (n=1)",
+    "wf_200e8ad5-5f2 (calibration-7): research-collect graded in trace/calibration-7/ (results-table.md, observations.json); run 4 T1 host-pack gate case moonaliza-t1-research-collect, closed from the cached corpus (nothing collected)",
+    "calibration-7: research-collect PASS (n=1)",
+    "wf_d2f6a519-7ac (calibration-8): docs-mechanical graded in trace/calibration-8/ (results-table.md, observations.json); run 4 T1 host-pack gate case moonaliza-t1-docs-mechanical, each report read before its grade was used, as LAUNCH section 5 step 2 requires (commit 03de14e)",
+    "calibration-8: docs-mechanical PASS (n=1)"
    ],
-   "qualified-at": "2026-10-18",
+   "qualified-at": "2026-11-29",
    "expires": "2027-01-15",
-   "reviewer": "host-declared (lead) from calibration-1, calibration-2 and calibration-3 grades"
+   "reviewer": "host-declared (lead) from calibration-1 to calibration-8 grades"
   },
   {
    "id": "cc-sonnet-medium",
@@ -541,7 +572,7 @@
    "tools": true,
    "vision": true,
    "context-tested": null,
-   "headroom-tested": 128000,
+   "headroom-tested": 137000,
    "qualified-for": [
     "fix",
     "pin-tests"
@@ -558,7 +589,9 @@
     "wf_4e9ef48d-066 (calibration-3): pin, fix and review graded in trace/calibration-3/ (results-table.md, observations.json)",
     "calibration-3: pin-tests PASS (n=1)",
     "calibration-3: fix PASS (n=1)",
-    "calibration-3: review PASS (n=1)"
+    "calibration-3: review PASS (n=1)",
+    "wf_6ce5465a-ba1 (calibration-4): fix@T3 graded in trace/calibration-4/ (results-table.md, observations.json); run 4 stage 4a re-run (D-1), one sealed install per cell; headroom-tested is its largest completed run (136786 tokens) rounded up to the next thousand",
+    "calibration-4: fix@T3 PASS (n=1)"
    ],
    "qualified-at": "2026-10-18",
    "expires": "2027-01-15",
@@ -572,7 +605,7 @@
    "tools": true,
    "vision": true,
    "context-tested": null,
-   "headroom-tested": 114000,
+   "headroom-tested": 128000,
    "qualified-for": [
     "review",
     "fix",
@@ -590,7 +623,9 @@
     "wf_4e9ef48d-066 (calibration-3): pin, fix and review graded in trace/calibration-3/ (results-table.md, observations.json)",
     "calibration-3: pin-tests PASS (n=1)",
     "calibration-3: fix PASS (n=1)",
-    "calibration-3: review PASS (n=1)"
+    "calibration-3: review PASS (n=1)",
+    "wf_6ce5465a-ba1 (calibration-4): fix@T3 graded in trace/calibration-4/ (results-table.md, observations.json); run 4 stage 4a re-run (D-1), one sealed install per cell; headroom-tested is its largest completed run (127649 tokens) rounded up to the next thousand",
+    "calibration-4: fix@T3 PASS (n=1)"
    ],
    "qualified-at": "2026-10-18",
    "expires": "2027-01-15",
@@ -606,7 +641,10 @@
    "context-tested": 1000000,
    "headroom-tested": 726000,
    "qualified-for": [
+    "build-tests",
     "fix",
+    "research-collect",
+    "docs-mechanical",
     "pin-tests"
    ],
    "evidence": [
@@ -623,11 +661,21 @@
     "calibration-3: pin-tests PASS (n=1)",
     "calibration-3: fix PASS (n=1)",
     "calibration-3: review PASS (n=1)",
-    "outcome: fix-x2-1 fix@T3 accepted 2026-10-18 (trace/outcomes/fix-x2-1-3.json); would be T3 by the table: one pass at T3, not a qualification"
+    "outcome: fix-x2-1 fix@T3 accepted 2026-10-18 (trace/outcomes/fix-x2-1-3.json); would be T3 by the table: one pass at T3, not a qualification",
+    "wf_6ce5465a-ba1 (calibration-4): fix@T3 graded in trace/calibration-4/ (results-table.md, observations.json); run 4 stage 4a re-run (D-1), one sealed install per cell",
+    "calibration-4: fix@T3 PASS (n=1)",
+    "wf_4569da52-d18 (calibration-5): build-core graded in trace/calibration-5/ (results-table.md, observations.json); run 4 T1 host-pack fix case moonaliza-t1-build-core, one sealed install per cell",
+    "calibration-5: build-core PASS (n=1)",
+    "wf_ddeefeb5-a5c (calibration-6): build-tests graded in trace/calibration-6/ (results-table.md, observations.json); run 4 T1 host-pack pin case with three single-rule mutants, moonaliza-t1-build-tests, one sealed install per cell",
+    "calibration-6: build-tests PASS (n=1)",
+    "wf_200e8ad5-5f2 (calibration-7): research-collect graded in trace/calibration-7/ (results-table.md, observations.json); run 4 T1 host-pack gate case moonaliza-t1-research-collect, closed from the cached corpus (nothing collected)",
+    "calibration-7: research-collect PASS (n=1)",
+    "wf_d2f6a519-7ac (calibration-8): docs-mechanical graded in trace/calibration-8/ (results-table.md, observations.json); run 4 T1 host-pack gate case moonaliza-t1-docs-mechanical, each report read before its grade was used, as LAUNCH section 5 step 2 requires (commit 03de14e)",
+    "calibration-8: docs-mechanical PASS (n=1)"
    ],
-   "qualified-at": "2026-10-18",
+   "qualified-at": "2026-11-29",
    "expires": "2027-01-15",
-   "reviewer": "host-declared (lead) from calibration-1 and calibration-2 grades"
+   "reviewer": "host-declared (lead) from calibration-1 to calibration-8 grades"
   },
   {
    "id": "cc-haiku-medium",
@@ -637,7 +685,7 @@
    "tools": true,
    "vision": false,
    "context-tested": 1000000,
-   "headroom-tested": 183000,
+   "headroom-tested": 187000,
    "qualified-for": [
     "fix",
     "pin-tests"
@@ -654,7 +702,9 @@
     "wf_4e9ef48d-066 (calibration-3): pin, fix and review graded in trace/calibration-3/ (results-table.md, observations.json)",
     "calibration-3: pin-tests PASS (n=1)",
     "calibration-3: fix PASS (n=1)",
-    "calibration-3: review PASS (n=1)"
+    "calibration-3: review PASS (n=1)",
+    "wf_6ce5465a-ba1 (calibration-4): fix@T3 graded in trace/calibration-4/ (results-table.md, observations.json); run 4 stage 4a re-run (D-1), one sealed install per cell; headroom-tested is its largest completed run (186534 tokens) rounded up to the next thousand",
+    "calibration-4: fix@T3 PASS (n=1)"
    ],
    "qualified-at": "2026-10-18",
    "expires": "2027-01-15",
@@ -686,7 +736,10 @@
     "calibration-3: pin-tests PASS (n=1)",
     "calibration-3: fix PASS (n=1)",
     "calibration-3: review PASS (n=1)",
-    "demoted from fix 2026-10-18: two consecutive verification-failed outcomes (fix-u7-r3 seq 4, fix-x2-2 seq 3; rate proposal ratified); re-qualification needs two later passes"
+    "demoted from fix 2026-10-18: two consecutive verification-failed outcomes (fix-u7-r3 seq 4, fix-x2-2 seq 3; rate proposal ratified); re-qualification needs two later passes",
+    "wf_6ce5465a-ba1 (calibration-4): fix@T3 graded in trace/calibration-4/ (results-table.md, observations.json); run 4 stage 4a re-run (D-1), one sealed install per cell; the agent's structured return failed the harness's schema check (usage state error, no self-report), and its committed fix was graded mechanically like every other cell",
+    "calibration-4: fix@T3 PASS (n=1)",
+    "fix@T3 PASS 2026-11-29 (calibration-4): one of the two later passes the 2026-10-18 demotion needs, at T3 (rule 5.4); not a re-qualification"
    ],
    "qualified-at": "2026-10-18",
    "expires": "2027-01-15",
