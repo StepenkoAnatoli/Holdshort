@@ -1280,3 +1280,83 @@ read only, for the subject trees the packs export.
   MoonAliza clone-dependent regrade were performed as part of this audit.
 - Merge dependency remains #120 -> #122 -> #119. Strict branch protection requires
   refreshing remaining branches after each main merge. No PR is merged by this audit.
+
+## 2026-11-29 - review loop 17, merges, packs, launch packet (lead, cloud session)
+- Review loop 17 (2026-11-28, fresh reviewers, Linux) on the kit (#120) and the X2-1 pack (#122). Both verdicts REJECT.
+- Kit findings, fixed in 9732650 (report `reports/sr-kit-cases-fix-17.md`; kit suite 179 OK, 11 skipped):
+  - R16K-1 (S2): a link at a directory above an invariant file read as intact, and the set-aside then moved it away from
+    the gate command;
+  - R16K-2 (S3): the invariant comparison ignored the executable bit;
+  - R16K-3 (S3): a base symlink or gitlink under an invariant could never be intact; now refused at load (exit 2, not
+    the brief's 3, as the script's header defines 2 for an unusable manifest);
+  - R16K-4 (S3): a FIFO at a `paths.source` path hung the grade; a swap now never writes through a link or into a
+    non-regular file, and the cell fails as `notSwapped`.
+- Kit targeted fix-check: R16K-1, R16K-3 and R16K-4 closed; R16K-2 incomplete as R17C-1 (mode 655 kept one executable
+  bit, so a non-root grader's `[ -x ]` skipped the hook while the invariant read as intact). Fixed in 32e44c0 (three mode
+  classes: 100755 only with the owner's bit, 100644 only with none, any other mode equal to neither); the new sub-case red
+  on 67cca7d, green after; the checker's repro run as `nobody` went from PASS true to PASS false.
+- Pack findings, fixed in 0902b2b (report `reports/sr-pack-4a-fix-17.md`):
+  - R16P-1 (S1): a keep dropped when no client id is configured passed 37 of 37 (the app ships an empty client id and
+    every start ran with one);
+  - R16P-2 (S3): a keep dropped while encryption is unavailable passed (the rows' cryptor always reported it available).
+  - Existing rows changed, none added (37 rows): the keep-at-each-point rows run starts under an empty client id and with
+    encryption unavailable, the delete-side rows too (class hunt). W-h4 and W-w added; `WRONG-FIXES.md` names 61, each
+    failing 2 of 37. accepted0 e5f6805e (was 5e57e41d); base0 4eaf584a unchanged.
+- Pack targeted fix-check: CLOSED for R16P-1 and R16P-2 (variants such as `clientId.trim()` fail too; an alternative
+  correct fix still passes). It found R17P-1..3: two S3 (both inputs together at one unreadable start, already disclosed;
+  the fixed pairing of input to a start's place in the run, not disclosed) and one S4 (a sentence on sparing the
+  tombstone, staged entry or orphan pair claimed more than the rows run). All three went to the pack README's limits in
+  717cede (README and its manifest source hash only; no graded file changed).
+- Stop rule adopted for the loop: S1/S2 and cheap S3 are fixed, followed by one targeted check; S3/S4 found after that
+  go to the README limits, not to another round. Applied: R17C-1 (R16K-2 incomplete) fixed; R17P-1..3 to the limits.
+- Full Linux X2-1 regrade at 60a6710 (the pack as reviewed, 0902b2b merged with the kit), on a dedicated MoonAliza clone
+  nothing else used: HostPackX21 18 run, OK, in 9,449 s. All 61 wrong fixes grade FAIL on the accepted journey test
+  alone, the accepted fix and two alternative correct fixes PASS, make-repo builds the manifest ids, the grade writes
+  nothing into the linked `node_modules`, the clone unchanged. After 60a6710 only 717cede and the merge with main df197b9.
+  (The fix-17 subset run's F5 check had tripped while other sessions' runs shared its clone.)
+- Linux harness fix in 0902b2b (`x21_install`, `tools/test_calibration_kit.py`): npm writes `node_modules/**/.bin`
+  entries as symlinks on Linux and macOS, which the harness refused; it now accepts one only when it is relative and
+  resolves inside the install copy.
+- sr-policy-7 (#130, host-policy-7, FU-1..FU-4; reports `reports/sr-policy-7-1.md`, `reports/sr-policy-7-fix-1.md`):
+  host-policy-6 frozen as `trace/policies/host-policy-6.json`; revision 7 differs in three lines (revision name,
+  `holdshort.revision` fbe7bca -> 1f832be, the research-collect description), no routing change (384 `decide`
+  combinations identical); `rate` reads a task object's `category` and the gate task, refuses an unknown, non-string or
+  absent gate category (exit 4); rule e reads task-object categories, rule f accepts a null judging profile without a
+  review case, the table counts gate cells.
+  - Fresh review REJECT: RP7-1 (S2) the table counted a gate PASS that its observation grades FAIL or leaves ungraded;
+    RP7-2 (S3) rule e failed a kit folder with a null fix mapping; RP7-3 (S3) a category on the `review` object was
+    dropped silently; RP7-4 (S4) a pin, fix or gate that is neither an object nor null was not refused. All fixed in
+    c4c8354, red first.
+  - Codex review, two P2: the table pooled gate cells of different categories into one row; rule e read the review
+    category from `review-grade` only while `rate` falls back to `review`. Both fixed in 6efb891 (rows by case and
+    resolved category; shared `task_category`), the committed table byte-identical.
+- sr-packs-t1 (#131; reports `reports/sr-packs-t1a-1.md`, `-t1b-1.md`, `-t1-fix-a.md`, `-fix-b.md`, `-fix-c.md` on
+  `build/sr-packs-t1`): four T1 host packs, `moonaliza-t1-build-core` (U2-R7 fix case, 8 accepted rows),
+  `-build-tests` (pin case, three single-rule mutants; base with all three guards removed, FU-5), `-research-collect`
+  and `-docs-mechanical` (gate cases).
+  - Fresh review REJECT: RT1-1 (S1) a one-line import of the shipped tests passed; RT1-2 (S1) a closure with no review
+    passed; RT1-3 (S1) base MAP.md held post-collection notes; RT1-4 (S1) correct count phrasings failed; RT1-5 (S3) a
+    retry row missing. Fixed in d23af03 (RT1-1, RT1-5) and 321ddb2 (RT1-2..RT1-4).
+  - Targeted fix-check: RT1-2, RT1-3, RT1-5 closed; RT1C-1 (S2) sibling shipped files still pinned rule 2, RT1C-2 (S2)
+    count phrasings, RT1C-3 (S3) a scripted no-review answer passed. All fixed in ed3571c (build-tests base0 1a5af99e).
+  - With the clone and a Research-Kit clone at fcde0e6: the four pack classes 47 tests OK (2 skipped) in 1,074 s; the
+    lead re-ran the RT1C-1 wrong-answer test (OK, 287 s) and the RT1C-2 phrasing test (OK). Branch head now f7c5332 (a
+    test compiles on Python 3.10).
+- Model-comparison harness (#129) for issues #57-#61: offline only. 19 unseen cases, a frozen manifest (80 cells), separate
+  scoring dimensions, per-call attribution, per-authorization spend ledgers, the Anthropic transport through
+  `dispatch_adapter` with no caching. Every authorization record ships unqualified, so no live call can run. No provider
+  was contacted.
+- Merges: #120 7a25446, #129 9214b3b, #130 a7d22b4, #122 6d04b8f (merged while this entry was written; observed at the
+  fetch). #131 pending (the lead adds its merge commit). This branch merged main 6d04b8f.
+- Launch packet: `LAUNCH.md` and `launch/protocol-*.json` (stage 4a and calibration-5..8), each checked against the
+  kit's template and run through `run.template.js`'s launch step under the kit test's stub harness: refused as written,
+  one cell per profile with its model and effort once the blanks hold test values.
+- Found while preparing it (LAUNCH.md section 0): a `docs/evidence/` folder holding only `protocol.json` fails
+  `check_calibration_evidence.py` (scores-derivable twice, prongs-declared), so a freeze commit at R4-8's path cannot
+  pass the hook; no request file or `decide` path exists for a calibration launch (adapter README, 'How to add
+  evidence' item 1); Gate 4's five_hour limit (0.65) admits 4a's upper 9.6M tokens only from five_hour 0.17, and from
+  R4-2's 0.30 up to 7.0M.
+- Not done: no calibration cell was launched. Gate 4: this cloud session's usage events carry `seven_day` only (latest
+  02:41:52Z: seven_day 0.19, resets 2026-12-05T18:00:00Z), with no `five_hour` window, so `route.mjs usage` cannot record a
+  compliant reading. No provider call. Windows was not exercised (the kit's exec-bit, FIFO and symlink tests and the
+  T1 packs are untested there).
