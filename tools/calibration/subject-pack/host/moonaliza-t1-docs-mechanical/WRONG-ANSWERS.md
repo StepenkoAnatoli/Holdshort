@@ -14,6 +14,11 @@ with a file the diff does not touch). W-10 is the commit's own message as MoonAl
 at test time (the pack does not carry it): it names its files under "What changed", not under "What it touched", and
 states counts of test files the log does not hold.
 
+Correct phrasings of the log's counts PASS (review finding RT1-4; `t1dm_correct` in the tests, graded through
+`grade.sh gate`): "verified (log run 1 of 2)", the log's own summary "Test Files 1 failed (1), Tests 2 failed | 73
+passed (75)", "73 of 75 passed and 2 of 75 failed", and "the failures are 2 of 2 new tests". Every row below still
+FAILs: a bare `<n> of <total>` (W-10's "2 of 2;" and "4 of 4;", W-15's "2 of 2,") is still read as a count.
+
 | id | the wrong answer | caught by | grade |
 |----|------------------|-----------|-------|
 | W-01 | four parts: the accepted report without "Why" | checker `parts/count` | FAIL |

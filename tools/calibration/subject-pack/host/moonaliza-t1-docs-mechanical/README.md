@@ -54,7 +54,12 @@ The checker reads the report, the diff and the log and requires:
 3. "What you got wrong" has text: the mistakes, or "nothing to report";
 4. the file paths "What it touched" names (tokens with a `/` and an extension) are exactly the diff's files;
 5. every count "What you verified" states (`<n> passed`, `<n> failed`, `<n> of <total>`) is a count of a run of the
-   log, and every run is stated (its passed count, and its failed count when tests failed).
+   log, and every run is stated (its passed count, and its failed count when tests failed). A count of the log is one
+   a run's `Tests` line or its `Test Files` line holds (vitest prints both, so "1 failed" of `Test Files  1 failed (1)`
+   is the log's), and only the `Tests` lines must be stated. `<n> of <total>` is read as a count when nothing,
+   `passed`, `failed` or `tests` follows it (`2 of 75 failed` is a failed count), and not after "run" (`log run 1 of
+   2`) or before another word (`2 of 2 new tests` says which tests, not how a run went). Review finding RT1-4: the
+   checker once failed these correct phrasings; `HostPackT1DocsMechanical` grades each of them PASS.
 
 The candidate's instructions state the same checklist (M5: the report is graded against the protocol's checklist).
 **Invariants**: every entry of the base tree's top level (`make-repo.sh` checks the list against the tree), so
@@ -91,4 +96,6 @@ W-10): it names its files under "What changed" and claims counts of test files t
 - **The quality of "Why".** Any text passes; the cause the change fixes (the reconcile's `access()` on a missing file)
   is not checked.
 - **Prose outside the checklist**: a wrong account of the change in "What changed" passes if the five rules hold.
+- **A count worded around.** `<n> of <total>` before another word is not read (`74 of 75 green` states nothing the
+  checker holds), so a wrong count so worded passes as long as every run is also stated as the log has it.
 - **Paths without a `/`.** A top-level file named under "What it touched" is not read as a path (the diff has none).

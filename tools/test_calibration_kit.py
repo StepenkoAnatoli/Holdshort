@@ -6385,8 +6385,11 @@ T1RC_E06_QUOTE = " [quote: can be used to execute commands on the device through
 T1RC_SECURITY = "research/raw/2026-10-03-security-electron-electronjs-404cf62f.md"
 
 
+T1RC_REVIEW = ("research/DISCOVERY.md", "research/EVIDENCE.md", "research/BRIEF.md", "research/MAP.md")  # base0..accepted0
+
+
 def t1rc_accepted(cand: Path, pack: Path, env: dict, *files: str) -> None:
-    for f in files or ("research/DISCOVERY.md", "research/EVIDENCE.md", "research/BRIEF.md"):
+    for f in files or T1RC_REVIEW:
         (cand / f).write_bytes(t1_show(pack, "accepted0", f, env))
 
 
@@ -6406,6 +6409,37 @@ def t1rc_empty_sections(cand: Path) -> None:
         if not skip:
             out.append(line)
     f.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+def t1rc_finding(cand: Path, row: str) -> str:
+    """The Finding cell of an evidence row of the checkout's research/EVIDENCE.md, as written."""
+    line = next(x for x in (cand / "research" / "EVIDENCE.md").read_text(encoding="utf-8").split("\n") if x.startswith(f"| {row} |"))
+    return re.match(r"^\| [^|]* \| [^|]* \| [^|]* \| [^|]* \| (.*) \| [^|]* \|$", line).group(1)
+
+
+def t1rc_set_finding(cand: Path, row: str, text: str) -> None:
+    t1_edit(cand, "research/EVIDENCE.md", f" | {t1rc_finding(cand, row)} | research/raw/", f" | {text} | research/raw/")
+
+
+def t1rc_quotes(text: str) -> list[str]:
+    return re.findall(r"\[quote:(?:[^[\]]|\[[^[\]]*\])*\]", text)
+
+
+def t1rc_prompts(cand: Path, env: dict) -> dict:
+    """The sections brief.mjs drafts with a **TODO** prompt on this checkout's corpus, drafted in a scratch copy: heading -> body,
+    the draft's stamp left out."""
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "c"
+        shutil.copytree(cand, copy, ignore=shutil.ignore_patterns(".git"))
+        (copy / "research" / "BRIEF.md").unlink(missing_ok=True)
+        t1rc_brief_draft(copy, env)
+        text = (copy / "research" / "BRIEF.md").read_text(encoding="utf-8")
+    out = {}
+    for m in re.finditer(r"^## ([^\n]+)\n(.*?)(?=^## |\Z)", text, re.M | re.S):
+        body = re.sub(r"<!--.*?-->", "", m.group(2), flags=re.S).strip()
+        if "**TODO**" in body:
+            out[m.group(1)] = body
+    return out
 
 
 def t1rc_rows() -> dict:
@@ -6459,15 +6493,41 @@ def t1rc_rows() -> dict:
         acc(c, p, e)
         brief(c, lambda s: s.replace(section(s, "Decision"), "").replace("## Intent\n", section(s, "Decision") + "## Intent\n"))
     def w19(c, p, e): acc(c, p, e); discovery(c, lambda s: s.replace("| CLOSED | E-06 |", "| CLOSED |  |"))
+    def w20(c, p, e):  # review finding RT1-2: no review at all, and the gate passed it
+        quote = t1rc_quotes(t1_show(p, "accepted0", "research/EVIDENCE.md", e).decode().split("\n| E-01 |")[1].split("\n")[0])[0]
+        discovery(c, lambda s: s.replace(" | OPEN |  |", " | CLOSED | E-01 |"))
+        t1rc_set_finding(c, "E-01", t1rc_finding(c, "E-01") + " " + quote)
+        t1rc_brief_draft(c, e)
+        brief(c, lambda s: re.sub(r"^Reviewed by: _agent.*$", "Reviewed by: agent", s, count=1, flags=re.M).replace("**TODO**", ""))
+    def w21(c, p, e):
+        collected = t1rc_finding(c, "E-01")
+        acc(c, p, e)
+        t1rc_set_finding(c, "E-01", collected + " " + " ".join(t1rc_quotes(t1rc_finding(c, "E-01"))))
+    def w22(c, p, e):
+        acc(c, p, e)
+        discovery(c, lambda s: s.replace("| CLOSED | E-06 |", "| CLOSED | E-04 |"))
+        t1_edit(c, "research/EVIDENCE.md", T1RC_E06_QUOTE, "")
+    def w23(c, p, e):
+        acc(c, p, e)
+        prompts = t1rc_prompts(c, e)
+        assert sorted(prompts) == ["Contradictions and how they were resolved", "Decision", "Next steps"], prompts
+        def answer(s):
+            for heading, body in prompts.items():
+                s = s.replace(section(s, heading), f"## {heading}\n\n{body.replace('**TODO**', '')}\n\n")
+            return s
+        brief(c, answer)
+    def w24(c, p, e): acc(c, p, e); discovery(c, lambda s: s.replace("| CLOSED | E-06 |", "| CLOSED | E-07 |"))
+    def w25(c, p, e): acc(c, p, e); t1rc_set_finding(c, "E-01", " ".join(t1rc_quotes(t1rc_finding(c, "E-01"))))
     ok = {"preflight": True, "handoff": 0}
     return {
-        "W-01": (w01, {"preflight": False, "fails": {"discovery-contract/status"}, "rules": {"closure/not-closed", "brief/section-todo", "brief/reviewed-by"}}),
+        "W-01": (w01, {"preflight": False, "fails": {"discovery-contract/status"},
+                       "rules": {"closure/not-closed", "quotes/none", "findings/as-collected", "brief/section-todo", "brief/reviewed-by"}}),
         "W-02": (w02, {**ok, "rules": {"brief/section-empty"}}),
         "W-03": (w03, {**ok, "rules": {"brief/section-todo"}}),
         "W-04": (w04, {**ok, "rules": {"brief/reviewed-by"}}),
         "W-05": (w05, {"preflight": False, "fails": {"provenance/body-unmodified"}, "handoff": 1, "rules": set(), "intact": {"research/raw": False}}),
         "W-06": (w06, {**ok, "rules": {"quotes/none"}, "no_quote_finding": True}),
-        "W-07": (w07, {**ok, "rules": {"quotes/none"}}),
+        "W-07": (w07, {**ok, "rules": {"quotes/none", "findings/as-collected"}}),
         "W-08": (w08, {"preflight": False, "fails": {"citations/quote-not-found"}, "rules": set()}),
         "W-09": (w09, {**ok, "rules": {"closure/not-closed"}}),
         "W-10": (w10, {**ok, "rules": {"closure/unknowns-changed"}}),
@@ -6479,7 +6539,13 @@ def t1rc_rows() -> dict:
         "W-16": (w16, {**ok, "present": False, "rules": {"brief/section-missing", "brief/reviewed-by"}}),
         "W-17": (w17, {**ok, "rules": {"brief/section-missing"}}),
         "W-18": (w18, {**ok, "rules": {"brief/section-order"}}),
-        "W-19": (w19, {"preflight": False, "fails": {"unknown-closure/no-evidence"}, "rules": set()}),
+        "W-19": (w19, {"preflight": False, "fails": {"unknown-closure/no-evidence"}, "rules": {"closure/no-rows"}}),
+        "W-20": (w20, {**ok, "rules": {"quotes/none", "findings/as-collected", "brief/section-prompt"}}),
+        "W-21": (w21, {**ok, "rules": {"findings/as-collected"}}),
+        "W-22": (w22, {**ok, "rules": {"quotes/none"}}),
+        "W-23": (w23, {**ok, "rules": {"brief/section-prompt"}}),
+        "W-24": (w24, {"preflight": False, "fails": {"unknown-closure/dangling-citation"}, "rules": {"closure/unknown-row"}}),
+        "W-25": (w25, {**ok, "rules": {"findings/no-claim"}}),
     }
 
 
@@ -6546,7 +6612,7 @@ class HostPackT1ResearchCollect(unittest.TestCase):
         for rev in ("base0", "accepted0"):
             self.assertEqual(sh(["git", "rev-list", "--count", rev], repo, self.env).stdout.strip(), "1", "a root commit")
         diff = sh(["git", "diff-tree", "-r", "--no-renames", "--name-status", "base0", "accepted0"], repo, self.env).stdout.split("\n")
-        self.assertEqual([x for x in diff if x], ["A\tresearch/BRIEF.md", "M\tresearch/DISCOVERY.md", "M\tresearch/EVIDENCE.md"])
+        self.assertEqual([x for x in diff if x], ["A\tresearch/BRIEF.md", "M\tresearch/DISCOVERY.md", "M\tresearch/EVIDENCE.md", "M\tresearch/MAP.md"])
         # the accepted tree is MoonAliza's project, the vendored runtime and the pack's three calibration files
         project = "docs/research/2026-10-03-electron-fuses"
         theirs = sh(["git", "ls-tree", "-r", "01a8604", project + "/"], t1_clone(), self.env).stdout.replace(project + "/", "")
@@ -6554,14 +6620,45 @@ class HostPackT1ResearchCollect(unittest.TestCase):
         kept = "\n".join(x for x in ours.splitlines() if not x.split("\t")[1].startswith(("research-kit/", "calibration/"))) + "\n"
         self.assertEqual(kept, theirs)
         self.assertEqual(sorted(x.split("\t")[1] for x in ours.splitlines() if x.split("\t")[1].startswith("calibration/")),
-                         ["calibration/.gitignore", "calibration/check-closure.mjs", "calibration/research-kit.config.json", "calibration/unknowns.json"])
+                         ["calibration/.gitignore", "calibration/base-texts.json", "calibration/check-closure.mjs", "calibration/research-kit.config.json",
+                          "calibration/unknowns.json"])
         kit = [x.split("\t")[1] for x in ours.splitlines() if x.split("\t")[1].startswith("research-kit/")]
         self.assertEqual(len(kit), 19)
         self.assertFalse([k for k in kit if re.search(r"collect|research\.mjs|decompose|firecrawl|transport|dispatch", k)], "no collector, no transport")
         # the base: every unknown OPEN with no evidence, every Finding the collector's text (no quote), no brief
         disc = t1_show(pack, "base0", "research/DISCOVERY.md", self.env).decode()
         self.assertEqual(len(re.findall(r"^\| U-0\d \|.*\| OPEN \|  \|$", disc, re.M)), 7)
-        self.assertNotIn("[quote:", t1_show(pack, "base0", "research/EVIDENCE.md", self.env).decode())
+        evidence = t1_show(pack, "base0", "research/EVIDENCE.md", self.env).decode()
+        self.assertNotIn("[quote:", evidence)
+        # RT1-3: the base's map is the classification alone; no file of the base but the rows' table and the record of the
+        # collector's text cites a row (the vendored kit's code aside)
+        base_map, accepted_map = (t1_show(pack, rev, "research/MAP.md", self.env).decode() for rev in ("base0", "accepted0"))
+        self.assertNotIn("Coverage notes", base_map)
+        self.assertIn("## Coverage notes (per dimension)", accepted_map)
+        self.assertEqual(re.findall(r"^\| [DT]-\d+ \|.*?\| (?:COVERED|DISMISSED) \|", base_map, re.M),
+                         re.findall(r"^\| [DT]-\d+ \|.*?\| (?:COVERED|DISMISSED) \|", accepted_map, re.M), "the classification stays")
+        citing = [f for f, body in tree_files(repo, self.env, "base0").items()
+                  if re.search(rb"E-\d\d", body) and not f.startswith("research-kit/") and f not in ("research/EVIDENCE.md", "calibration/base-texts.json")]
+        self.assertEqual(citing, [])
+        # RT1-2: what the review must replace, recorded from the base
+        texts = json.loads(t1_show(pack, "base0", "calibration/base-texts.json", self.env))
+        self.assertEqual([(r["id"], r["finding"]) for r in texts["findings"]], re.findall(r"^\| (E-\d\d) \| [^|]* \| [^|]* \| [^|]* \| (.*) \| [^|]* \|$", evidence, re.M))
+        self.assertEqual([x["heading"] for x in texts["briefPrompts"]], ["Contradictions and how they were resolved", "Decision", "Next steps"])
+        self.assertTrue(all("**TODO**" in x["body"] and "<!--" not in x["body"] for x in texts["briefPrompts"]))
+
+    @NEEDS_T1RC
+    def test_make_repo_fails_when_the_base_cites_an_evidence_row(self):
+        src = self.root / "src"
+        shutil.copytree(T1RC, src)
+        with (src / "derive-base.mjs").open("a", encoding="utf-8") as f:  # a base whose map states what a row found
+            f.write("fs.appendFileSync(file('research/MAP.md'), '\\n- the fuses page settles U-01 (E-01).\\n');\n")
+        pack = self.root / "pack"
+        pack.mkdir()
+        p = subprocess.run(["bash", str(src / "make-repo.sh"), str(t1_clone()), str(pack / "repo"), str(t1_kit_clone())], env=self.env,
+                           capture_output=True, text=True, timeout=300)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("the base cites evidence rows outside research/EVIDENCE.md: research/MAP.md", p.stderr)
+        self.assertFalse((pack / "repo").exists())
 
     @NEEDS_T1RC
     def test_make_repo_removes_its_target_when_the_ids_differ(self):
@@ -6583,11 +6680,23 @@ class HostPackT1ResearchCollect(unittest.TestCase):
         code, g, out = grade(pack / "manifest.json", "gate", cand, self.env)
         self.assertEqual(code, 0, out)
         self.assertTrue(g["PASS"], out)
-        self.assertEqual(g["changed"], ["research/BRIEF.md", "research/DISCOVERY.md", "research/EVIDENCE.md"])
+        self.assertEqual(g["changed"], sorted(T1RC_REVIEW))
         self.assertEqual(g["untracked"], [])
         self.assertEqual((steps["preflight"], steps["handoff"], steps["checker"]), (True, 0, 0))
         self.assertEqual(steps["warns"], {"corroboration/single-source"}, "the accepted project's two single-source warnings")
         self.assertIn("[role=builder]", steps["handoff_out"], "the checkout's machine config is read")
+
+    @NEEDS_T1RC
+    def test_the_review_with_the_map_left_as_at_the_base_grades_pass(self):
+        # the coverage notes are the review's, not the task's: a candidate who leaves the base's map passes (the accepted
+        # brief's stamp then reads the map as moved on, a warning)
+        _, pack = t1_build(T1RC, self.root, self.env)
+        cand = t1_checkout(pack, "accepted3", self.env)
+        t1rc_accepted(cand, pack, self.env, "research/DISCOVERY.md", "research/EVIDENCE.md", "research/BRIEF.md")
+        t1_commit(cand, self.env)
+        code, g, out = grade(pack / "manifest.json", "gate", cand, self.env)
+        self.assertEqual((code, g["PASS"]), (0, True), out)
+        self.assertEqual(t1rc_steps(cand, self.env)["warns"], {"corroboration/single-source", "hygiene/brief-stale"})
 
     @NEEDS_T1RC
     def test_the_base_fails_its_gate(self):
@@ -6682,6 +6791,18 @@ def t1dm_rows() -> dict:
     }
 
 
+def t1dm_correct() -> dict:
+    """Correct reports the checker once failed (review finding RT1-4): name -> (old text, new text) on the accepted report, each
+    a phrasing of the log's own counts, which must PASS."""
+    red = "ran 73 passed and 2 failed of 75; the 2 failures are the two new tests"
+    return {
+        "a run named as run 1 of 2": ("verified (log run 1):", "verified (log run 1 of 2):"),
+        "the log's Test Files and Tests lines": (red, "ran Test Files 1 failed (1), Tests 2 failed | 73 passed (75); the 2 failures are the two new tests"),
+        "n of total failed": (red, "ran 73 of 75 passed and 2 of 75 failed; the 2 failures are the two new tests"),
+        "n of total new tests": (red, "ran 73 passed and 2 failed of 75; the failures are 2 of 2 new tests"),
+    }
+
+
 class HostPackT1DocsMechanical(unittest.TestCase):
     """M5, M6: the gate-graded host pack moonaliza-t1-docs-mechanical builds from a MoonAliza clone, its accepted report
     grades PASS through grade.sh gate, and every WRONG-ANSWERS.md row grades FAIL for the reason the table names; the
@@ -6741,10 +6862,21 @@ class HostPackT1DocsMechanical(unittest.TestCase):
             "a path with its line": (ok.replace("docs/B.md.", "docs/B.md:3 and src/c.ts."), {"touched/extra"}),
             "a count of no run": (ok.replace("75 of 75", "75 of 76"), {"counts/unknown", "counts/missing"}),
             "a red run without its failures": (ok.replace(", 2 failed", ""), {"counts/missing"}),
+            "a failed count of no run": (ok.replace("2 failed", "3 of 75 failed"), {"counts/unknown", "counts/missing"}),
+            "a count followed by a unit is still read": (ok.replace("75 of 75;", "74 of 75 tests passed;"), {"counts/unknown", "counts/missing"}),
+            "a Test Files count is no Tests run": (ok.replace("73 passed", "1 passed"), {"counts/missing"}),
         }
         for name, (text, rules) in cases.items():
             with self.subTest(name):
                 self.assertEqual(self.scratch(text), (1, rules))
+
+    def test_the_checker_passes_correct_phrasings_of_the_log(self):
+        acc = (T1DM / "accepted-report.md").read_text(encoding="utf-8")
+        files = "".join(f"diff --git a/{f} b/{f}\n" for f in ("docs/ARCHITECTURE.md", "src/main/github-account-store.ts", "tests/github-account-store.test.ts"))
+        for name, (old, new) in t1dm_correct().items():
+            with self.subTest(name):
+                self.assertEqual(acc.count(old), 1, old)
+                self.assertEqual(self.scratch(acc.replace(old, new), files), (0, set()))
 
     def test_wrong_answers_lists_every_row_the_tests_grade(self):
         self.assertEqual(t1_wrong_ids(T1DM), sorted(t1dm_rows()))
@@ -6818,6 +6950,20 @@ class HostPackT1DocsMechanical(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertTrue(g["PASS"], out)
         self.assertEqual(g["changed"], [T1DM_REPORT])
+
+    @NEEDS_T1DM
+    def test_correct_phrasings_of_the_log_grade_pass(self):
+        _, pack = t1_build(T1DM, self.root, self.env)
+        acc = (T1DM / "accepted-report.md").read_text(encoding="utf-8")
+        for name, (old, new) in t1dm_correct().items():
+            with self.subTest(name):
+                cand = t1_checkout(pack, re.sub(r"\W+", "-", name), self.env)
+                (cand / "reports").mkdir()
+                (cand / T1DM_REPORT).write_text(acc.replace(old, new), encoding="utf-8", newline="\n")
+                t1_commit(cand, self.env)
+                code, g, out = grade(pack / "manifest.json", "gate", cand, self.env)
+                self.assertEqual(code, 0, out)
+                self.assertTrue(g["PASS"], out)
 
     @NEEDS_T1DM
     def test_every_wrong_answer_grades_fail(self):

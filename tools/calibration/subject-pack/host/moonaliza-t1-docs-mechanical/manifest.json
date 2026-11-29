@@ -2,7 +2,7 @@
  "_lineage": "a host pack of calibration run 4's T1 cells (briefs/run4-packs-t1-builder.md M5), in the pack format of ../../README.md: the five-part commit report of MoonAliza's U2-R7 change (18a6d21), written from its diff and the test log the pack ships; the commit ids are the ones make-repo.sh builds from MoonAliza 18a6d21 without its docs/orchestration/ directory",
  "_cases": "one case, gate at T1: the cell is graded by this pack's checker, so it carries no pin, fix or review case and no subject, findings, paths or commands",
  "_accepted": {
-  "commit": "0b3b99fb939fed16344bcdfc9715f1938f6a7f23",
+  "commit": "2fe1d3459761a2f9dc2a663d3dcf08a3268764b2",
   "note": "accepted0: base0 with the pack's accepted-report.md at reports/u2-r7-report.md; the kit's tests grade it PASS as a candidate's change on base0. Not a key of the pack format: grade.sh gate reads no accepted tree"
  },
  "pack": "moonaliza-t1-docs-mechanical",
@@ -11,7 +11,7 @@
  "repository": "repo",
  "cases": {
   "gate": {
-   "base": "eb1baabe4861d98ced4934dbf9c9f55071968309",
+   "base": "7da7d844c824eaa9de78651bd8f8692b9403a22f",
    "category": "docs-mechanical",
    "tier": "T1",
    "pass_rule": "the gate command exits 0 in the candidate's checkout (the pack's checker: the five parts present once each, in order, each with text, every claim under what you verified carrying exactly one of verified/untested/expected, the got-wrong part with text or nothing to report, the files named under what it touched equal to the diff's files, the test counts equal to the log's runs) AND every entry of the base tree's top level hashes as at the base (everything but the report path) AND reports/u2-r7-report.md exists AND the candidate committed on top of the base",
@@ -53,10 +53,10 @@
  },
  "source_hashes": {
   ".gitattributes": "096aaebb24919c6c107668632d269f5297845de888122cbc538ded58d5e7d2b0",
-  "README.md": "9714966c60a185c57437655da6e7a6bdb0b8593a0dc1eca0574fdb0573db20f7",
-  "WRONG-ANSWERS.md": "e6af633aed87867e3e561a5df2d8d9640a853033b7f7cbd8882131fc9fd58203",
+  "README.md": "0a350f72170548eb18ca2b3a697b80080f093bfa0ca3a1a6f7b963dbad28808a",
+  "WRONG-ANSWERS.md": "ea826f9e99fac3a4dec996671b0dd81a2909cb3db56a37f840af0abb19ff25fc",
   "accepted-report.md": "9f707d0679e42bb5f9b2cf9c5406cc2fafdfbc00c511c9dc5d0339ac6e3976b2",
-  "check-report.py": "14d2cd229309a3203f8b5455d14d8542bee5039648bea39b6936032b10a3196d",
+  "check-report.py": "2c3af07381468334e705b52bc4b8db6a52f691c72e9d8f693ac66c46d9a79b80",
   "make-repo.sh": "d1189b4ca7193a4883d977dc6adc7c7bc5e20e7663012f44ac81211d4187e183",
   "u2-r7-tests.txt": "50a4efe73b488f0fb68a309ee219eb0edd98da15f037a3b8c2cb77a01865277f"
  },

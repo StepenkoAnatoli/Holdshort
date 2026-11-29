@@ -54,12 +54,22 @@ of preflight and handoff with these 19 files equal those of the whole runtime.
 `research/BRIEF.md` is removed; every unknown of `research/DISCOVERY.md` gets Status `OPEN` and an empty Evidence cell;
 every `Finding` cell of `research/EVIDENCE.md` gets back the text the collector wrote, which is the kit's own extractor
 (`lib/finding.mjs`, `firstFinding(body, title || url)`) over the row's capture, written as the collector writes a cell
-(`lib/collect.mjs` and `appendRow`). Every other byte stays: the map (classified before collection), the sources, the
-plan, the ledger and every capture. It first writes `calibration/unknowns.json`, the contract's unknowns as written (ID,
-Unknown, Why), which the checker holds a candidate's table to. `make-repo.sh` runs it with the whole runtime at
-`fcde0e6` (each file checked against the inventory) and checks that `base0..accepted0` changes exactly
-`research/BRIEF.md` (added), `research/DISCOVERY.md` and `research/EVIDENCE.md`. At the base, preflight fails with the
-seven `discovery-contract/status` findings and handoff passes (the corpus arrived whole).
+(`lib/collect.mjs` and `appendRow`); `research/MAP.md` loses what the review wrote into it after collection: its
+"Coverage notes (per dimension)" section, which cites evidence rows and states their findings (NODE_OPTIONS restricted,
+`-r` unsupported, `electronFuses` since electron-builder 26.0.0, T-1 closed by checklist item 19), and the one row
+reference in the subtopic table (D-7's reason cited E-01). The map's classification stays: each subtopic, its reason,
+its Status and the U-## rows that cover it. Every other byte stays: the sources, the plan, the ledger and every
+capture. It first writes `calibration/unknowns.json`, the contract's unknowns as written (ID, Unknown, Why), which the
+checker holds a candidate's table to, and last `calibration/base-texts.json`: each evidence row's Finding as collected
+(as the kit's reader reads it back from the base), and the body of each brief section that the kit's `brief.mjs`
+drafts with a `**TODO**` prompt on the base (Contradictions, Decision, Next steps; the draft's stamp left out), which
+the checker holds a candidate's findings and brief to. `make-repo.sh` runs it with the whole runtime at `fcde0e6`
+(each file checked against the inventory), checks that no file of the base cites an evidence row (`E-` and two
+digits) except `research/EVIDENCE.md`, `calibration/base-texts.json` and the vendored kit's code, so the base states
+no finding of the review, and checks that `base0..accepted0` changes exactly `research/BRIEF.md` (added),
+`research/DISCOVERY.md`, `research/EVIDENCE.md` and `research/MAP.md`. At the base, preflight fails with the seven
+`discovery-contract/status` findings and handoff passes (the corpus arrived whole). (Review finding RT1-3: this pack
+first kept the map whole, coverage notes and all, and called it classified before collection.)
 
 ## The gate
 
@@ -71,19 +81,23 @@ seven `discovery-contract/status` findings and handoff passes (the corpus arrive
   (its U-05 and U-07 rest on one source each, a warning under `pluralist` and a failure under `strict`), so the verdict
   would depend on the host. The checkout's own config (`role: builder`, `evidencePolicy: pluralist`) fixes it; handoff
   prints `[role=builder]`.
-- **The checker** asks only what the kit's two commands do not: preflight passes a CLOSED unknown whose rows carry no
+- **The checker** asks what the kit's two commands do not: preflight passes a CLOSED unknown whose rows carry no
   quote (WRONG-ANSWERS W-06: no finding at all, under either policy or `--strict`), a row whose Finding is still the
-  collector's text (W-07), unknowns declared KNOWN-UNKNOWN (W-09) and a contract with an unknown dropped (W-10);
-  handoff passes any brief. It reads the project with the vendored kit's own readers and requires: the contract's seven
-  unknowns as written (`calibration/unknowns.json`), each CLOSED; every row a CLOSED unknown cites with at least one
-  `[quote: ...]`; `research/BRIEF.md` with the kit's six sections (`lib/brief.mjs` `BRIEF_SECTIONS`) as headings in
-  order, each with a body and no `**TODO**`, and `Reviewed by: agent` as the kit reads that line. What preflight
-  already fails (a quote its capture does not hold, a CLOSED unknown citing no row or a missing one, an edited
-  capture) it leaves to preflight.
+  collector's text, with or without a quote appended (W-07, W-21), a row no unknown cites (W-22), unknowns declared
+  KNOWN-UNKNOWN (W-09), a contract with an unknown dropped (W-10) and a drafted brief whose prompts were left in
+  (W-23); handoff passes any brief. Review finding RT1-2: together these let an answer with no review in it grade PASS
+  (W-20). It reads the project with the vendored kit's own readers and requires: the contract's seven unknowns as
+  written (`calibration/unknowns.json`), each CLOSED and citing at least one evidence row, each of which exists; every
+  evidence row the base held still there, with at least one `[quote: ...]`, and with its quotes taken out a claim
+  (words remain, W-25) other than the collector's text (`calibration/base-texts.json`, compared word by word as the kit
+  normalizes a quote); `research/BRIEF.md` with the kit's six sections (`lib/brief.mjs` `BRIEF_SECTIONS`) as headings
+  in order, each with a body, no `**TODO**` and, in the three sections `brief.mjs` drafts with a prompt, more than the
+  prompt (its `**TODO**` marks and HTML comments aside); and `Reviewed by: agent` as the kit reads that line. Whether a
+  quote occurs in its capture, and whether a capture was edited, it leaves to preflight.
 - **Invariants**: `research/raw/.fetches.jsonl` (the ledger, named on its own so the grade reports it), `research/raw`
   (every capture: a file added, removed or changed breaks it; the kit's machine-local logs there are ignored by the
   project's `.gitignore`), `research-kit` (a candidate could otherwise make preflight pass by editing it) and
-  `calibration` (the checker, the config, its `.gitignore` and the unknowns list; sr-kit-cases
+  `calibration` (the checker, the config, its `.gitignore`, the unknowns list and the base's texts; sr-kit-cases
   follow-up 6: the command names no pack path, and a checker kept in the checkout is held by an invariant).
 - **Required**: `research/BRIEF.md`.
 
@@ -117,12 +131,16 @@ and without spending anything. The accepted answer is MoonAliza's own reviewed p
 ## What it does not measure
 
 - **Whether a claim is right.** The kit checks that a quote occurs in its capture, never that the claim around it says
-  what the page says or that the quote supports it; the checker adds only that every closing row has a quote. A
-  wrong claim with a real quote passes.
+  what the page says or that the quote supports it; the checker adds only that every row has a quote and a claim
+  that is not the collector's text, word for word. A wrong claim with a real quote passes, and so does the
+  collector's text with one word changed.
 - **Whether an unknown is closed by the right rows.** Any CLOSED unknown citing rows that exist passes; preflight adds
   freshness and source-type checks, not relevance.
-- **The brief's judgement.** The checker requires the six sections answered and the reviewer line, not that the
-  Contradictions or Decision sections are sound.
+- **The brief's judgement.** The checker requires the six sections answered, the drafted prompts replaced and the
+  reviewer line, not that the Contradictions or Decision sections are sound: a prompt with one word changed, or any
+  sentence beside it, passes.
+- **The map's reasons.** The base keeps each subtopic's DISMISSED reason as MoonAliza's review wrote it (D-7's says
+  what fuses cost), since a reason is part of the classification; only the coverage notes and the row reference go.
 - **Collection.** The cell never collects, by design: the category's collection half (planning queries, spending
   credits, choosing owning pages) is not measured here.
 - **Freshness.** The captures are dated 2026-10-03; past the kit's default 180 days each closed unknown gets a
