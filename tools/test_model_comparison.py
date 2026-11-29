@@ -4595,6 +4595,170 @@ class ResponseLevelInterval(Temp):
         self.assertEqual(cr.cell_interval(one, "route"), (1, None))
 
 
+ECHO = "CONFIDENTIALTOKEN731"      # a token only the synthetic private case text holds
+KEY_ONLY = "KEYONLYMARK5521"        # a token only the synthetic private key holds (its seal)
+CASE_IDS = [case["id"] for case in TASKS["cases"]]
+
+
+def synthetic_private_fx(test, profiles=None) -> tuple:
+    """A private set: the public cases with ECHO (and harness words that must survive) in U01's prompt, and a
+    key sealed with KEY_ONLY, kept outside the fixture repository and pinned by digest."""
+    tasks_dir = Path(tempfile.mkdtemp(dir=test.tmp)) / "private-tasks"
+    (tasks_dir / "heldout").mkdir(parents=True)
+    tasks, key = copy.deepcopy(TASKS), copy.deepcopy(KEY)
+    tasks["cases"][0]["prompt"] += f" Ticket {ECHO} completed for arena-test via the requested profile."
+    key["seal"] = KEY_ONLY
+    (tasks_dir / PrivateTaskSet.TASKS_NAME).write_text(json.dumps(tasks, indent=1), encoding="utf-8")
+    (tasks_dir / PrivateTaskSet.KEY_NAME).write_text(json.dumps(key, indent=1), encoding="utf-8")
+    env = {**ENV, cm.PRIVATE_TASKS_ENV: str(tasks_dir)}
+
+    def edit(doc):
+        doc["task_set"] = {"private_path": PrivateTaskSet.TASKS_NAME, "sha256": None}
+        doc["answer_key"] = {"private_path": PrivateTaskSet.KEY_NAME, "sha256": None}
+    with mock.patch.dict(os.environ, {cm.PRIVATE_TASKS_ENV: str(tasks_dir)}):
+        fx = Fixture(Path(tempfile.mkdtemp(dir=test.tmp)), edit=edit, profiles=profiles or [arena_profile()])
+    for provider in {p["provider"] for p in fx.manifest["profiles"]}:
+        fx.write_record(provider, private_task_sets="approved")
+    return fx, env
+
+
+def exported_text(directory: Path) -> str:
+    return "".join(f.read_text(errors="replace") for f in sorted(Path(directory).rglob("*")) if f.is_file())
+
+
+class PrivateAggregates(Temp):
+    """F9: a private set's exported cells carry no per-case scores or denominators; the report still shows the
+    aggregates and case-clustered intervals, computed at export from the private journal."""
+
+    def test_cells_carry_no_per_case_detail_and_the_report_keeps_its_intervals(self):
+        fx, env = synthetic_private_fx(self, profiles=two_arena_profiles())
+        fx.runner(live=False, env=env).run()
+        for cell in fx.cells():
+            self.assertNotIn("cases", cell["score"])
+            self.assertNotIn("mismatch_ids", cell["score"])
+            self.assertEqual(cell["score"]["dimensions"]["route"]["total"], 16)
+        journal = [json.loads(x) for x in next(fx.private.rglob("journal.jsonl")).read_text().splitlines()]
+        self.assertTrue(all("cases" in e["score"] for e in journal if e["event"] == "end"))  # kept privately
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("| route | 16 | 10 of 10 |", report)
+        self.assertIn("`arena-test` - `arena-open-test`", report)
+        self.assertNotIn("Not computed: the evidence has no per-case detail", report)
+        self.assertIn("Private task set", report)
+        for case_id in CASE_IDS:
+            self.assertNotIn(case_id, report)
+            self.assertNotIn(case_id, (fx.evidence / "cells.jsonl").read_text())
+        run = json.loads((fx.evidence / "run.json").read_text())
+        self.assertIs(run["private_task_set"], True)
+
+    def test_a_public_run_keeps_its_per_case_detail(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        run = json.loads((fx.evidence / "run.json").read_text())
+        self.assertIs(run["private_task_set"], False)
+        for cell in fx.cells():
+            self.assertIn("cases", cell["score"])
+            self.assertIn("mismatch_ids", cell["score"])
+
+    def test_a_rerender_from_the_evidence_alone_says_the_detail_is_private(self):
+        fx, env = synthetic_private_fx(self)
+        fx.runner(live=False, env=env).run()
+        report = cr.build_report(fx.evidence)
+        self.assertIn("no per-case detail", report)
+        self.assertIn("There are 16 policy cases; 5 for accounting, 2 for objects and 3 for code traces", report)
+        route = sum(c["score"]["dimensions"]["route"]["correct"] for c in fx.cells())
+        self.assertIn(f"| route | {route}/160 (", report)  # the aggregates need no per-case detail
+
+    def test_a_rescore_keeps_the_detail_private(self):
+        fx, env = synthetic_private_fx(self)
+        fx.runner(live=False, env=env, run_id="mc-private-agg").run()
+        result = fx.runner(live=False, env=env, run_id="mc-private-agg",
+                           transport_factory=no_transport).rescore()
+        for cell in map(json.loads, Path(result["cells"]).read_text().splitlines()):
+            self.assertNotIn("cases", cell["score"])
+            self.assertNotIn("mismatch_ids", cell["score"])
+        report = Path(result["report"]).read_text()
+        self.assertIn("| route | 16 | 10 of 10 |", report)
+        for case_id in CASE_IDS:
+            self.assertNotIn(case_id, report)
+
+
+class PrivateRedaction(Temp):
+    """F6: for a private set, every exported string of 6 or more characters that is in the private packet bodies or
+    the sealed key (and not in public text: the policy, the manifest, the price sheets, the harness source) is
+    replaced before any exported file is written, and the replacements are counted in run.json."""
+
+    def echoing(self, fx):
+        def respond(body):
+            doc = openai_doc(model=ECHO)
+            doc.update(id=f"resp-{ECHO}", service_tier=KEY_ONLY)
+            return doc
+        fx.http["arena"].respond = respond
+
+    def test_a_provider_echo_never_reaches_the_evidence(self):
+        fx, env = synthetic_private_fx(self)
+        self.echoing(fx)
+        fx.runner(env=env).run()
+        self.assertEqual(len(fx.http["arena"].requests), 1)  # identity-mismatch: the profile stops
+        exported = exported_text(fx.evidence)
+        self.assertNotIn(ECHO, exported)
+        self.assertNotIn(KEY_ONLY, exported)
+        first = min(fx.cells(), key=lambda c: c["sequence"])
+        self.assertEqual((first["status"], first["reason_code"]), ("completed", "identity-mismatch"))
+        self.assertEqual(first["observed_model"], rn.REDACTED)
+        self.assertEqual(first["reason"], rn.REDACTED)
+        self.assertEqual(first["response_fingerprint"], {"response_id": rn.REDACTED, "service_tier": rn.REDACTED,
+                                                         "trace_id": None})
+        self.assertEqual(first["profile_id"], "arena-test")  # harness and manifest strings are public
+        self.assertEqual([r["observed_model"] for r in fx.records()], ["unobserved"])
+        run = json.loads((fx.evidence / "run.json").read_text())
+        self.assertEqual(run["private_text_redactions"], 5)
+        self.assertIn(rn.REDACTED, (fx.evidence / "report.md").read_text())
+        raw = next(fx.private.rglob("raw/*.json")).read_text()
+        self.assertIn(ECHO, raw)  # the private raw response keeps what the provider sent
+
+    def test_a_scored_echo_is_redacted_in_cells_attribution_and_report(self):
+        fx, env = synthetic_private_fx(self)
+
+        def factory(profile):
+            return lambda prompt: ct.CallResult(PERFECT, ECHO, ct.null_counters(), "completed", "stop", {})
+        fx.runner(live=False, env=env, transport_factory=factory).run()
+        exported = exported_text(fx.evidence)
+        self.assertNotIn(ECHO, exported)
+        self.assertTrue(all(c["observed_model"] == rn.REDACTED and c["status"] == "completed" for c in fx.cells()))
+        self.assertEqual(json.loads((fx.evidence / "run.json").read_text())["private_text_redactions"], 20)
+
+    def test_the_rescore_outputs_are_scanned_too(self):
+        fx, env = synthetic_private_fx(self)
+
+        def factory(profile):
+            return lambda prompt: ct.CallResult(PERFECT, ECHO, ct.null_counters(), "completed", "stop", {})
+        fx.runner(live=False, env=env, transport_factory=factory, run_id="mc-redact").run()
+        result = fx.runner(live=False, env=env, run_id="mc-redact", transport_factory=no_transport).rescore()
+        for name in ("cells", "report"):
+            self.assertNotIn(ECHO, Path(result[name]).read_text())
+        self.assertIn("redacted", Path(result["report"]).read_text())
+
+    def test_a_public_set_is_not_scanned(self):
+        fx = arena_fx(self)
+
+        def factory(profile):
+            return lambda prompt: ct.CallResult(PERFECT, ECHO, ct.null_counters(), "completed", "stop", {})
+        fx.runner(live=False, transport_factory=factory).run()
+        self.assertTrue(all(c["observed_model"] == ECHO for c in fx.cells()))
+        self.assertNotIn("private_text_redactions", json.loads((fx.evidence / "run.json").read_text()))
+
+    def test_the_scanner_rules(self):
+        text = rn.PrivateText(private=f"case body {ECHO} short ab12 and policy words completed", public="completed")
+        self.assertTrue(text.offending(ECHO))
+        self.assertTrue(text.offending(f"observed model {ECHO} is not the requested id"))
+        self.assertTrue(text.offending(f"resp-{ECHO}"))
+        self.assertFalse(text.offending("ab12"))         # under 6 characters
+        self.assertFalse(text.offending("completed"))    # also public
+        self.assertFalse(text.offending("unrelated text"))
+        self.assertEqual(text.scrub({"a": [ECHO, 3, None, "fine"]}), {"a": [rn.REDACTED, 3, None, "fine"]})
+        self.assertEqual(text.count, 1)
+
+
 def run_case(cls, name):
     case = cls(name)
     case.setUp()
@@ -4952,6 +5116,15 @@ class GuardRemoval(unittest.TestCase):
                 run_path.write_text(json.dumps(run))
         self.assert_needed(UnscoredDenominators, "test_total_failure_shows_zero_of_n",
                            mock.patch.object(cr, "build_report", without))
+
+    def test_private_redaction_guard(self):
+        self.assert_needed(PrivateRedaction, "test_a_provider_echo_never_reaches_the_evidence",
+                           mock.patch.object(rn.PrivateText, "offending", lambda self, text: []))
+
+    def test_private_case_detail_guard(self):
+        self.assert_needed(PrivateAggregates,
+                           "test_cells_carry_no_per_case_detail_and_the_report_keeps_its_intervals",
+                           mock.patch.object(rn, "strip_case_detail", lambda cell: cell))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",

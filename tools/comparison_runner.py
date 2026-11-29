@@ -113,6 +113,19 @@ CELL_EXPORT_FIELDS = frozenset({
     "observed_model_status", "score", "spend", "sent", "latency_ms", "identity_check", "identity_source",
     "settings_echo", "cache_write_input_tokens", "provider_reported_cost_usd", "response_fingerprint",
     "provider_cost_check"})
+# A private (held-out) task set's exported strings are scanned before any evidence file is written (external review
+# F6): one of REDACT_MIN or more characters that is in the rendered private packet bodies or the sealed key's JSON
+# text, and in no public text (the policy sources, the manifest, its price sheets, the harness source), is replaced.
+REDACTED = "<redacted: matches private task text>"
+REDACT_MIN = 6
+# public text a provider string may repeat without revealing the private cases: the harness's own vocabulary
+# (statuses, reason codes, reason sentences) and every module whose words reach the evidence
+HARNESS_SOURCES = ("comparison_runner.py", "comparison_transports.py", "comparison_manifest.py",
+                   "comparison_packet.py", "comparison_report.py", "usage_attribution.py", "pricing.py",
+                   "dispatch_adapter.py", "dispatch_core.py", "gemini_adapter.py", "offline_deepseek_adapter.py",
+                   "conform_spec.py")
+_WORD_RUN = re.compile(r"[A-Za-z0-9_]+")
+_TOKEN_RUN = re.compile(r"[A-Za-z0-9_.:/+@-]+")
 # a router cell's provider-cost check: `ok`, or one of these, which stop the profile (Fable review S2-1, S3-1)
 ROUTER_COST_STOPS = {"unknown": "provider-cost-unknown", "over-ceiling": "provider-cost-over-ceiling"}
 # who asserts the observed model id: Arena's `model` is the gateway's report, not the serving provider's
@@ -136,6 +149,78 @@ def answered_cell(end: dict) -> bool:
 
 class RunRefused(RuntimeError):
     """The run as a whole cannot start or continue."""
+
+
+class PrivateText:
+    """The private-text scan of a held-out set's exported evidence (external review F6).
+
+    A string is offending when it, one of its whitespace-separated words, one of its runs of letters, digits and
+    `_`, or one of its runs of token characters (`.:/+@-` too) has REDACT_MIN or more characters, occurs in the
+    private text and does not occur in the public text. The parts are checked because a harness sentence may carry
+    a provider token ("observed model X is ..."); the public exemption keeps the harness's own words (`completed`,
+    a profile id, a reason code) that a case may also happen to contain. `count` counts replaced strings."""
+
+    def __init__(self, private: str, public: str):
+        self.private, self.public = private, public
+        self.count = 0
+        self._memo: dict = {}
+
+    def _hit(self, candidate: str) -> bool:
+        if len(candidate) < REDACT_MIN:
+            return False
+        if candidate not in self._memo:
+            self._memo[candidate] = candidate in self.private and candidate not in self.public
+        return self._memo[candidate]
+
+    def offending(self, text: str) -> list:
+        parts = {text, *text.split(), *_WORD_RUN.findall(text),
+                 *(run.strip(".:/+@-_") for run in _TOKEN_RUN.findall(text))}
+        return sorted((part for part in parts if self._hit(part)), key=len, reverse=True)
+
+    def scrub(self, value):
+        """`value` with every offending string replaced by REDACTED (dict keys are the harness's own)."""
+        if isinstance(value, str):
+            if self.offending(value):
+                self.count += 1
+                return REDACTED
+            return value
+        if isinstance(value, dict):
+            return {k: self.scrub(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self.scrub(v) for v in value]
+        return value
+
+    def scrub_record(self, record: dict) -> dict:
+        """An attribution record: an offending observed_model becomes `unobserved` (REDACTED is no identifier, and
+        the record must stay valid); any other offending field refuses the export (they are harness-built)."""
+        record = dict(record)
+        if type(record.get("observed_model")) is str and self.offending(record["observed_model"]):
+            record["observed_model"] = "unobserved"
+            self.count += 1
+        before = self.count
+        if self.scrub(record) != record or self.count != before:
+            raise RunRefused("an attribution record field other than observed_model matches private task text; "
+                             "no evidence is exported")
+        return record
+
+    def scrub_text(self, text: str) -> str:
+        """Free text (a report): each offending part of a line is replaced in place."""
+        lines = []
+        for line in text.split("\n"):
+            for part in self.offending(line):
+                if part in line:
+                    self.count += line.count(part)
+                    line = line.replace(part, REDACTED)
+            lines.append(line)
+        return "\n".join(lines)
+
+
+def strip_case_detail(cell: dict) -> dict:
+    """A private set's exported cell: no per-case scores or denominators (`score.cases`) and no case ids tied to
+    a score (`score.mismatch_ids`); that detail stays in the private journal (external review F9)."""
+    if not cell.get("score"):
+        return cell
+    return {**cell, "score": {k: v for k, v in cell["score"].items() if k not in ("cases", "mismatch_ids")}}
 
 
 # --------------------------------------------------------------------------- private storage
@@ -548,6 +633,18 @@ class Runner:
         # a held-out set kept outside the repository (private_path pins): egress needs the owner's approval per
         # provider, and the exported evidence carries no per-case detail and no string that echoes the cases
         self.private_set = "private_path" in self.manifest["task_set"]
+        self._private_corpus = self._public_corpus = None
+        if self.private_set:
+            key_text = cm.pinned_path(self.manifest["answer_key"], self.root, self._pin_env).read_text(
+                encoding="utf-8")
+            self._private_corpus = "\n".join([*self.bodies.values(), key_text,
+                                              json.dumps(self.key, ensure_ascii=False),
+                                              json.dumps(self.key, ensure_ascii=False, sort_keys=True)])
+            tools = Path(__file__).resolve().parent
+            self._public_corpus = "\n".join(
+                [policy, Path(manifest_path).read_text(encoding="utf-8"),
+                 *((self.root / sheet).read_text(encoding="utf-8") for sheet in self.manifest["price_sheets"]),
+                 *((tools / name).read_text(encoding="utf-8") for name in HARNESS_SOURCES)])
         self.live = live
         self.smoke = bool(smoke)
         self.env = dict(os.environ if env is None else env)
@@ -577,6 +674,14 @@ class Runner:
 
     def _guard(self, directory: Path) -> Path:
         return guard_private_dir(directory, self.env)
+
+    def private_text(self) -> PrivateText:
+        """A fresh private-text scan (its own count) for one export; a private set only."""
+        return PrivateText(self._private_corpus, self._public_corpus)
+
+    def _case_detail(self, ends: list):
+        """{cell id: score.cases} from journal ends: a private report's per-case input, passed in memory."""
+        return {e["cell_id"]: e["score"]["cases"] for e in ends if (e.get("score") or {}).get("cases")}
 
     def _default_evidence(self, live: bool) -> Path:
         return (self.root / "docs" / "evidence" / "model-comparison" / self.run_id if live
@@ -1129,7 +1234,13 @@ class Runner:
                            "reason": None if error is None else
                            f"the scorer raised {type(error).__name__} on re-score; the answer is kept privately"}
                     rescored += 1
-                cells.append(guard_export(end))
+                cells.append(end)
+        detail = self._case_detail(cells) if self.private_set else None
+        cells = [guard_export(end) for end in cells]
+        scan = None
+        if self.private_set:
+            scan = self.private_text()
+            cells = scan.scrub([strip_case_detail(c) for c in cells])
         stamp = self.wall_fn().strftime("%Y%m%dT%H%M%SZ")
         cells_path = self.evidence_dir / f"cells-rescore-{stamp}.jsonl"
         report_path = self.evidence_dir / f"report-rescore-{stamp}.md"
@@ -1146,9 +1257,16 @@ class Runner:
                 f"private raw responses (each checked against its journaled sha256) with the current scorer and "
                 f"the answer key `{shown.name}` (`{key_sha256}`). The original `report.md` and `cells.jsonl` are "
                 "unchanged, and no provider was contacted. Cells recorded unscored on purpose "
-                "(`identity-mismatch`) stay unscored.")
+                "(`identity-mismatch`) stay unscored."
+                + (f" Private task set: {scan.count} exported string(s) that matched private task text were "
+                   f"redacted (`{REDACTED}`)." if scan is not None else ""))
         body = "".join(json.dumps(c, sort_keys=True) + "\n" for c in cells)
-        report = cr.build_report(self.evidence_dir, cells=cells, note=note)
+        report = cr.build_report(self.evidence_dir, cells=cells, note=note, case_detail=detail)
+        if scan is not None:
+            backstop = self.private_text()
+            report = backstop.scrub_text(report)
+            if backstop.count:
+                report += f"\n> {backstop.count} further string(s) in this report were redacted.\n"
         cells_path.write_text(body, encoding="utf-8")
         report_path.write_text(report, encoding="utf-8")
         return {"run_id": self.run_id, "rescored": rescored, "key_sha256": key_sha256,
@@ -1162,6 +1280,12 @@ class Runner:
         header = self.journal.first("run-start")
         cells = [guard_export(e) for e in ends]
         records = [e["attribution"] for e in ends if e["attribution"] is not None]
+        scan = detail = None
+        if self.private_set:  # before any file is written: no per-case detail, no string echoing the cases
+            scan = self.private_text()
+            detail = self._case_detail(ends)
+            cells = scan.scrub([strip_case_detail(c) for c in cells])
+            records = [scan.scrub_record(r) for r in records]
         counts = {s: sum(1 for e in ends if e["status"] == s) for s in STATUSES}
         prices = {}
         for profile in self.manifest["profiles"]:
@@ -1193,7 +1317,11 @@ class Runner:
                "prices": prices, "run_limits": self.manifest["run_limits"],
                "harness": self.manifest["harness"], "protocol": self.manifest["protocol"],
                "clock": "utc+monotonic", "boundary": "transport",
-               "private_raw_responses": "kept outside the repository; only their sha256 is exported"}
+               "private_raw_responses": "kept outside the repository; only their sha256 is exported",
+               "private_task_set": self.private_set}
+        if scan is not None:
+            run = scan.scrub(run)
+            run["private_text_redactions"] = scan.count
         self.evidence_dir.mkdir(parents=True, exist_ok=True)
         (self.evidence_dir / "run.json").write_text(json.dumps(run, indent=1, sort_keys=True) + "\n", encoding="utf-8")
         (self.evidence_dir / "cells.jsonl").write_text(
@@ -1203,7 +1331,16 @@ class Runner:
             import comparison_report as cr
         except ImportError:
             from tools import comparison_report as cr
-        (self.evidence_dir / "report.md").write_text(cr.build_report(self.evidence_dir), encoding="utf-8")
+        report = cr.build_report(self.evidence_dir, case_detail=detail)
+        if scan is not None:  # a backstop: the report is built from scanned evidence and the harness's own text
+            backstop = self.private_text()
+            report = backstop.scrub_text(report)
+            if backstop.count:
+                run["private_text_redactions"] += backstop.count
+                (self.evidence_dir / "run.json").write_text(json.dumps(run, indent=1, sort_keys=True) + "\n",
+                                                            encoding="utf-8")
+                report = self.private_text().scrub_text(cr.build_report(self.evidence_dir, case_detail=detail))
+        (self.evidence_dir / "report.md").write_text(report, encoding="utf-8")
         return run
 
 

@@ -191,6 +191,21 @@ result supports"). A held-out set lives outside the repository, and its manifest
 - `freeze`, `run`, `rescore`, `render` and `preflight` read the files from there, check them against the pinned
   digests, and refuse naming the variable when it is unset. The evidence holds digests and case ids, never case
   text.
+- **Aggregates only in the evidence.** A private run's exported cells carry no per-case scores or denominators
+  (`score.cases`) and no case ids tied to a score (`score.mismatch_ids`); that detail stays in the private journal.
+  The report still shows the aggregates, the case-clustered intervals and the paired differences: the runner
+  computes them at export (and at `rescore`) from the journal and passes them to the report builder in memory, so
+  `report.md` holds no per-case row. Re-rendering with `comparison_report.py <dir>` from the evidence alone shows
+  the aggregates and says the per-case intervals are not available. `run.json` says `"private_task_set": true`.
+- **Provider strings are scanned.** Before any evidence file is written (`cells.jsonl`, `attribution.jsonl`,
+  `run.json`, `report.md`, and a re-score's `cells-rescore-*` and `report-rescore-*`), every exported string, its
+  words and its token runs of 6 or more characters are checked: one that occurs in the rendered private packet
+  bodies or the sealed key's JSON text, and in no public text (the policy sources, the manifest, its price sheets,
+  the harness source), is replaced with `<redacted: matches private task text>` (in an attribution record, an
+  observed model becomes `unobserved`, and any other matching field refuses the export). `run.json` counts the
+  replacements (`private_text_redactions`). The public exemption keeps the harness's own words (a status, a profile
+  id, a reason code) that a case may also contain; a provider repeating public policy text is not redacted. The
+  private raw responses keep what the provider sent.
 - CI has no private files, so a private manifest's gate entry in `tools/run_regression.py` runs
   `comparison_manifest.py check --structure-only`. That checks the fields, the digest, the profiles, prices, limits,
   the schedule, the public policy sources and the shape of each order condition. It does not check the cases, the

@@ -568,10 +568,17 @@ def _cache_write_lines(run: dict, cells: list[dict]) -> list[str]:
              "a cost, not a warm-prefix credit.", ""] + out + [""])
 
 
-def build_report(directory: Path, cells: list = None, note: str = None) -> str:
-    """The report for an evidence directory; `cells` replaces its cells.jsonl (a re-score), `note` heads it."""
+def build_report(directory: Path, cells: list = None, note: str = None, case_detail: dict = None) -> str:
+    """The report for an evidence directory; `cells` replaces its cells.jsonl (a re-score), `note` heads it.
+
+    `case_detail` ({cell id: score.cases}) is a private run's per-case detail, read from its private journal and
+    passed in memory: the case-clustered intervals and paired differences use it, and the report prints only
+    aggregates, so no per-case row and no case id tied to a score reaches it."""
     run, exported, records = load_evidence(directory)
     cells = exported if cells is None else cells
+    if case_detail:
+        cells = [{**c, "score": {**c["score"], "cases": case_detail[c["cell_id"]]}}
+                 if c.get("score") and c["cell_id"] in case_detail else c for c in cells]
     key_totals = None
     for cell in cells:
         if cell.get("score"):
@@ -593,6 +600,14 @@ def build_report(directory: Path, cells: list = None, note: str = None) -> str:
         out += ["> **Smoke run.** Only the first scheduled cell of each resolved profile was sent; every other "
                 "cell is recorded `not-run` (`smoke-only`). It checks keys, model ids, settings and identity "
                 "before the full run; its figures are not a comparison.", ""]
+    if run.get("private_task_set"):
+        out += ["> **Private task set.** Per-case scores and per-case denominators stay in the private journal: "
+                "`cells.jsonl` and this report hold aggregates only, and no case id is tied to a score. The "
+                "case-clustered intervals and paired differences are computed at export from the private journal"
+                + ("." if case_detail else "; this rendering has no per-case detail, so they are not shown (the "
+                   "runner's export and re-score compute them).")
+                + f" {run.get('private_text_redactions', 0)} exported string(s) that matched private task text "
+                f"were replaced with `<redacted: matches private task text>`.", ""]
     if run["mode"] != "live":
         out += ["> **Dry run.** Every answer below came from the offline mock contestant, not from a model. "
                 "It exercises recording, scoring and reporting only.", ""]
