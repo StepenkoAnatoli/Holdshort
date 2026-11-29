@@ -93,7 +93,11 @@ STATUSES = ("completed", "truncated", "failed", "refused", "interrupted", "not-r
 CELL_EXPORT_FIELDS = frozenset({
     "cell_id", "sequence", "repeat", "order_condition", "profile_id", "provider", "requested_model",
     "observed_model", "status", "reason_code", "reason", "packet_sha256", "prompt_sha256", "raw_sha256",
-    "observed_model_status", "score", "spend", "sent", "latency_ms"})
+    "observed_model_status", "score", "spend", "sent", "latency_ms", "identity_check", "identity_source",
+    "settings_echo"})
+# who asserts the observed model id: Arena's `model` is the gateway's report, not the serving provider's
+IDENTITY_SOURCE = {"arena": "gateway", "openai": "provider", "anthropic": "provider", "gemini": "provider",
+                   "local": "provider"}
 LEDGER_DIR = "authorization-ledgers"
 # a rejected key, missing credit or access: with no answered cell before it, the provider stops
 STOP_HTTP_STATUSES = (401, 402, 403)
@@ -589,7 +593,8 @@ class Runner:
                 "requested_model": profile["model"], "observed_model": None, "packet_sha256": cp.body_sha256(body),
                 "observed_model_status": None,
                 "prompt_sha256": None, "raw_sha256": None, "score": None, "spend": None, "sent": False,
-                "latency_ms": None, "attribution": None, "reason_code": None, "reason": None, "http_status": None}
+                "latency_ms": None, "attribution": None, "reason_code": None, "reason": None, "http_status": None,
+                "identity_check": None, "identity_source": None, "settings_echo": None}
 
     def _end(self, base: dict, status: str, reason_code: Optional[str], reason: Optional[str], **fields):
         event = {**base, **fields, "status": status, "reason_code": reason_code,
@@ -677,6 +682,8 @@ class Runner:
         counters = result.counters if result else failure.counters
         observed = result.observed_model if result else failure.observed_model
         observed_id, observed_status = self.observed_identity(observed)
+        outcome = result if result else failure
+        identity, echo = getattr(outcome, "identity", None), getattr(outcome, "echo", None)
         record = self._attribution(base, profile, observed, started, completed, counters) if sent else None
         known = (record or {}).get("counters") or ct.null_counters()
         in_t, out_t = known["input_tokens"], known["output_tokens"]
@@ -689,7 +696,9 @@ class Runner:
         common = dict(sent=sent, attribution=record, prompt_sha256=prompt_sha, raw_sha256=raw_sha, spend=spend,
                       observed_model=None if observed_status == "unobserved" else observed_id,
                       observed_model_status=observed_status, latency_ms=(record or {}).get("latency_ms"),
-                      http_status=None if failure is None else failure.http_status)
+                      http_status=None if failure is None else failure.http_status, identity_check=identity,
+                      identity_source=IDENTITY_SOURCE[profile["provider"]] if sent and observed is not None else None,
+                      settings_echo=echo)
         if result:
             scored, error = self._score(result.text)
             if error is not None:

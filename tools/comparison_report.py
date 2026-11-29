@@ -222,7 +222,22 @@ def build_report(directory: Path) -> str:
         invalid = sum(1 for c in mine if c.get("observed_model_status") == "invalid")
         out += [f"Observed model identities: {', '.join(f'`{m}`' for m in observed) or 'none observed'}"
                 + (f"; {invalid} call(s) returned a model id that is not a visible ASCII token (recorded as "
-                   "unobserved, not exported)" if invalid else "") + ".", ""]
+                   "unobserved, not exported)" if invalid else "") + "."
+                + (" These ids are **gateway-reported**: Arena's response `model` field, not confirmed by the "
+                   "serving provider." if profile["provider"] == "arena" else ""), ""]
+        mismatched = sum(1 for c in mine if c.get("identity_check") == "mismatch")
+        dated = sum(1 for c in mine if c.get("identity_check") == "dated")
+        if mismatched or dated:
+            out += [f"Identity check: {dated} answer(s) from a dated snapshot of the requested id (accepted); "
+                    f"{mismatched} from another model (`identity-mismatch`: completed, not scored, spend kept, "
+                    "and the profile stopped).", ""]
+        echoes = [c["settings_echo"] for c in mine if c.get("settings_echo")]
+        echoed = sorted({str(e["reasoning_effort"]) for e in echoes if e.get("reasoning_effort_echoed")})
+        differs = sum(1 for e in echoes if e.get("reasoning_effort_differs"))
+        if echoes:
+            out += [f"Echoed reasoning effort: {', '.join(f'`{e}`' for e in echoed) or 'not echoed'}"
+                    + (f"; **{differs} call(s) echoed an effort other than the requested setting** (flagged, "
+                       "not failed)" if differs else "") + ".", ""]
         env = envelope_counts(mine)
         out += [f"Answer envelope ({env['scored']} scored completed cell(s)): "
                 + ", ".join(f"{label} {env[name]}" for name, label in ENVELOPE_FLAGS)

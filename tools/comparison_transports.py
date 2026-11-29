@@ -22,6 +22,15 @@ reuse the repository's adapters instead of re-implementing them:
     parser unchanged (`store: false`, no `system`, no caching fields). The
     response's `model` is the observed identity; a router model id refuses.
 
+Identity (openai and arena): `parse_openai` compares the response's `model` with
+the requested id (`identity_check`). The exact id, or the requested id followed
+by one dated snapshot suffix `-YYYY-MM-DD` naming a real calendar date, is
+accepted. Anything else (`arena-router`, another model, no model) is an
+`identity-mismatch`: the answer is kept privately, not scored, its spend is
+kept, and the runner stops that profile. Arena's `model` is reported by the
+gateway, not by the serving provider. An echoed `reasoning.effort` is recorded;
+one that differs from the requested setting is flagged, not failed.
+
 Live egress needs, per provider, the runner's `--live` flag, a key from the
 named environment variable and a qualified comparison authorization record bound
 to the frozen manifest digest (`guard_authorization`). Every record ships
@@ -39,7 +48,7 @@ import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -74,9 +83,12 @@ class TransportFailure(RuntimeError):
 
     def __init__(self, message: str, *, reason: str, sent: bool, counters: Optional[dict] = None,
                  observed_model: Optional[str] = None, raw=None, status: str = "failed",
-                 http_status: Optional[int] = None):
+                 http_status: Optional[int] = None, identity: Optional[str] = None,
+                 echo: Optional[dict] = None):
         super().__init__(message)
         self.http_status = http_status
+        self.identity = identity
+        self.echo = echo
         self.reason = reason
         self.sent = sent
         self.counters = counters
@@ -93,6 +105,8 @@ class CallResult:
     status: str                # completed | truncated
     finish: str
     raw: dict = field(repr=False)
+    identity: Optional[str] = None   # exact | dated | mismatch, where the transport checks it
+    echo: Optional[dict] = None      # settings the provider echoed (reasoning effort)
 
 
 def null_counters() -> dict:
@@ -217,6 +231,41 @@ def _settings_guard(provider: str, settings: dict, allowed: set) -> None:
                                reason="undeclared-setting", sent=False, status="refused")
 
 
+# --------------------------------------------------------------------------- identity and echoed settings
+
+DATED_SUFFIX = re.compile(r"-([0-9]{4})-([0-9]{2})-([0-9]{2})")
+
+
+def identity_check(requested, observed) -> str:
+    """`exact`, `dated` (the requested id plus one `-YYYY-MM-DD` snapshot suffix that is a real calendar date)
+    or `mismatch` (anything else: another model, a router, a longer or malformed suffix, no model)."""
+    if type(requested) is not str or type(observed) is not str or not requested:
+        return "mismatch"
+    if observed == requested:
+        return "exact"
+    if observed.startswith(requested):
+        match = DATED_SUFFIX.fullmatch(observed[len(requested):])
+        if match:
+            try:
+                date(*(int(part) for part in match.groups()))
+            except ValueError:
+                return "mismatch"
+            return "dated"
+    return "mismatch"
+
+
+def reasoning_echo(doc: dict, requested_effort) -> dict:
+    """The reasoning effort the response echoes (a short token, or None when it carries none) and whether it
+    differs from the requested setting. A difference is flagged, never a failure."""
+    reasoning = doc.get("reasoning")
+    if not isinstance(reasoning, dict) or "effort" not in reasoning:
+        return {"reasoning_effort_echoed": False, "reasoning_effort": None, "reasoning_effort_differs": False}
+    value = reasoning["effort"]
+    return {"reasoning_effort_echoed": True,
+            "reasoning_effort": None if value is None else _provider_token(value),
+            "reasoning_effort_differs": requested_effort is not None and value != requested_effort}
+
+
 # --------------------------------------------------------------------------- OpenAI Responses
 
 def openai_payload(model: str, prompt: str, settings: dict, *, provider: str = "openai") -> dict:
@@ -228,10 +277,15 @@ def openai_payload(model: str, prompt: str, settings: dict, *, provider: str = "
     return payload
 
 
-def parse_openai(doc) -> CallResult:
+def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optional[str] = None) -> CallResult:
+    """A Responses document. With `requested`, the observed model is checked (identity_check): a usable answer
+    from another model raises `identity-mismatch` with status completed, so it is recorded, kept and unscored."""
     if not isinstance(doc, dict):
         raise TransportFailure("provider response is not an object", reason="malformed-response", sent=True)
     observed = doc.get("model") if type(doc.get("model")) is str else None
+    identity = None if requested is None else identity_check(requested, observed)
+    echo = reasoning_echo(doc, requested_effort)
+    seen = {"identity": identity, "echo": echo}
     usage = doc.get("usage")
     counters = null_counters()
     if usage is not None:
@@ -253,7 +307,7 @@ def parse_openai(doc) -> CallResult:
                 raise ValueError("total_tokens is not input_tokens + output_tokens")
         except ValueError as error:
             raise TransportFailure(f"malformed usage counters: {error}", reason="malformed-usage", sent=True,
-                                   observed_model=observed, raw=doc) from None
+                                   observed_model=observed, raw=doc, **seen) from None
     status = doc.get("status")
     texts = []
     refused = False
@@ -269,11 +323,17 @@ def parse_openai(doc) -> CallResult:
         reason = (doc.get("incomplete_details") or {}).get("reason")
         raise TransportFailure(f"response incomplete ({_provider_token(reason)}); truncated output is an observed failure",
                                reason="truncated", sent=True, counters=counters, observed_model=observed,
-                               raw=doc, status="truncated")
+                               raw=doc, status="truncated", **seen)
     if status != "completed" or refused or not text.strip():
         raise TransportFailure(f"response status {_provider_token(status)} without a usable answer", reason="no-answer",
-                               sent=True, counters=counters, observed_model=observed, raw=doc)
-    return CallResult(text, observed, counters, "completed", "completed", doc)
+                               sent=True, counters=counters, observed_model=observed, raw=doc, **seen)
+    if identity == "mismatch":
+        raise TransportFailure(
+            f"observed model {_provider_token(observed)} is neither the requested {requested} nor it with a dated "
+            "snapshot suffix; the answer is kept privately, not scored, and the profile stops",
+            reason="identity-mismatch", status="completed", sent=True, counters=counters, observed_model=observed,
+            raw=doc, **seen)
+    return CallResult(text, observed, counters, "completed", "completed", doc, **seen)
 
 
 def _responses_transport(provider: str, endpoint: str, model: str, settings: dict, *, key: str, timeout_s: float,
@@ -284,7 +344,7 @@ def _responses_transport(provider: str, endpoint: str, model: str, settings: dic
     def call(prompt: str) -> CallResult:
         payload = openai_payload(model, prompt, settings, provider=provider)
         doc = _post_json(endpoint, payload, {"authorization": f"Bearer {key}"}, timeout_s=timeout_s, opener=http)
-        return parse_openai(doc)
+        return parse_openai(doc, requested=model, requested_effort=settings.get("reasoning_effort"))
     call.payload = lambda prompt: openai_payload(model, prompt, settings, provider=provider)
     return call
 

@@ -22,9 +22,12 @@ folder. What this pins:
   * the report states sample-size limits, names no winner and dates dollars by
     price revision.
   * Arena: the Responses key set at the pinned endpoint, router models refused,
-    a 402 recorded with no key or body, observed-model mismatches recorded, and
-    manifest-v2's pins, prices and worst case; a 401/402/403 before any answer
-    stops its provider.
+    a 402 recorded with no key or body, and manifest-v2's pins, prices and worst
+    case; a 401/402/403 before any answer stops its provider.
+  * the gap audit and break test of 2026-11-29: a 400/404/422 stops its profile,
+    `--smoke`, the identity check (exact id or one dated suffix; anything else is
+    an unscored identity-mismatch that stops the profile), the echoed reasoning
+    effort, nonzero cached input in the report.
 
 `GuardRemoval` patches each guard out and shows the test that pins it then fails.
 """
@@ -1245,7 +1248,9 @@ class RunnerReview(Temp):
         self.assertEqual((cell["observed_model_status"], cell["observed_model"]), ("invalid", "unobserved"))
         self.assertEqual(cell["spend"]["basis"], "observed")
         self.assertNotIn("gpt test model", "".join(p.read_text() for p in fx.evidence.iterdir()))
-        self.assertIn("10 call(s) returned a model id that is not a visible ASCII token",
+        # not the requested id either: an unscored identity-mismatch that stops the profile (G2)
+        self.assertEqual((cell["status"], cell["reason_code"]), ("completed", "identity-mismatch"))
+        self.assertIn("1 call(s) returned a model id that is not a visible ASCII token",
                       (fx.evidence / "report.md").read_text())
 
     def test_a_scorer_error_ends_the_cell_unscorable_with_its_spend(self):
@@ -1560,19 +1565,6 @@ class Arena(Temp):
                     self.assertTrue(all("(max_output_tokens)" in r for r in reasons))
                 else:
                     self.assertTrue(all("<unrecognized>" in r for r in reasons))
-
-    def test_an_observed_model_mismatch_is_recorded_as_observed(self):
-        for observed in ("arena-router", "gpt-6-luna-2026-10-01"):
-            with self.subTest(observed=observed):
-                fx = self.arena_fx()
-                fx.http["arena"].respond = lambda b, observed=observed: openai_doc(model=observed)
-                summary = fx.runner().run()
-                self.assertEqual(summary["status_counts"]["completed"], 10)
-                self.assertEqual({(c["requested_model"], c["observed_model"], c["observed_model_status"])
-                                  for c in fx.cells()}, {("gpt-6-luna", observed, "observed")})
-                self.assertEqual({(r["requested_model"], r["observed_model"]) for r in fx.records()},
-                                 {("gpt-6-luna", observed)})
-                self.assertIn(f"`{observed}`", (fx.evidence / "report.md").read_text())
 
     def test_preflight_names_the_arena_key_variable(self):
         fx = self.arena_fx()
@@ -1899,6 +1891,107 @@ class Smoke(Temp):
             1 for p in cm.load_manifest()[0]["profiles"] if p["identity_status"] != "unresolved"))
 
 
+class Identity(Temp):
+    """G2: the observed model is checked against the requested one; the echoed reasoning effort is recorded."""
+
+    def test_the_identity_check_accepts_only_the_id_or_one_real_dated_suffix(self):
+        accepted = {"gpt-6-luna": "exact", "gpt-6-luna-2026-10-01": "dated", "gpt-6-luna-2024-02-29": "dated"}
+        rejected = ("arena-router", "gpt-6-luna-mini", "gpt-6-luna-2026-13-01", "gpt-6-luna-2026-02-30",
+                    "gpt-6-luna-2025-02-29", "gpt-6-luna-20261001", "gpt-6-luna-2026-10-1", "gpt-6-luna-2026-10-01-x",
+                    "gpt-6-luna-2026-10-01-2026-10-02", "gpt-6-luna2026-10-01", "gpt-6-luna-latest", "GPT-6-LUNA",
+                    "gpt-6", "", None, 7, "gpt-6-luna\n", "gpt-6-luna-２０２６-10-01")
+        for observed, verdict in accepted.items():
+            self.assertEqual(ct.identity_check("gpt-6-luna", observed), verdict, observed)
+        for observed in rejected:
+            self.assertEqual(ct.identity_check("gpt-6-luna", observed), "mismatch", observed)
+        self.assertEqual(ct.identity_check(None, "gpt-6-luna"), "mismatch")
+
+    def test_a_router_or_other_model_is_completed_unscored_kept_and_stops_the_profile(self):
+        for observed in ("arena-router", "gpt-6-astra", None):
+            with self.subTest(observed=observed):
+                fx = arena_fx(self, profiles=two_arena_profiles())
+
+                def respond(body, observed=observed):
+                    if body["model"] != "gpt-6-luna":
+                        return openai_doc(model=body["model"])
+                    doc = openai_doc(model=observed)
+                    if observed is None:
+                        del doc["model"]
+                    return doc
+                fx.http["arena"].respond = respond
+                fx.runner().run()
+                luna = sorted((c for c in fx.cells() if c["profile_id"] == "arena-test"), key=lambda c: c["sequence"])
+                first, rest = luna[0], luna[1:]
+                self.assertEqual((first["status"], first["reason_code"], first["score"], first["sent"]),
+                                 ("completed", "identity-mismatch", None, True))
+                self.assertEqual(first["identity_check"], "mismatch")
+                self.assertEqual(first["spend"]["basis"], "observed")
+                self.assertGreater(first["spend"]["usd"], 0)
+                self.assertTrue(all(c["status"] == "refused" and c["reason_code"] == "profile-stopped"
+                                    and "identity-mismatch" in c["reason"] and not c["sent"] for c in rest))
+                self.assertEqual(sum(1 for r in fx.http["arena"].requests if r["body"]["model"] == "gpt-6-luna"), 1)
+                self.assertEqual([c["status"] for c in fx.cells() if c["profile_id"] == "arena-open-test"],
+                                 ["completed"] * 10)
+                raw = next(fx.private.rglob(f"raw/{first['cell_id']}.json")).read_text()
+                self.assertIn("answers", raw)  # the paid answer is kept privately
+                self.assertIn("identity-mismatch", (fx.evidence / "report.md").read_text())
+
+    def test_the_exact_id_and_a_dated_snapshot_are_scored(self):
+        for observed, verdict in (("gpt-6-luna", "exact"), ("gpt-6-luna-2026-10-01", "dated")):
+            with self.subTest(observed=observed):
+                fx = arena_fx(self)
+                fx.http["arena"].respond = lambda b, observed=observed: openai_doc(model=observed)
+                summary = fx.runner().run()
+                self.assertEqual(summary["status_counts"]["completed"], 10)
+                self.assertTrue(all(c["score"] and c["identity_check"] == verdict for c in fx.cells()))
+                self.assertEqual({(c["requested_model"], c["observed_model"], c["observed_model_status"])
+                                  for c in fx.cells()}, {("gpt-6-luna", observed, "observed")})
+                self.assertEqual({(r["requested_model"], r["observed_model"]) for r in fx.records()},
+                                 {("gpt-6-luna", observed)})
+                self.assertIn(f"`{observed}`", (fx.evidence / "report.md").read_text())
+
+    def test_arena_identity_is_marked_gateway_reported(self):
+        fx = arena_fx(self, profiles=[arena_profile(), test_profiles()[0]])
+        fx.runner().run()
+        sources = {(c["provider"], c["identity_source"]) for c in fx.cells()}
+        self.assertEqual(sources, {("arena", "gateway"), ("openai", "provider")})
+        self.assertIn("gateway-reported", (fx.evidence / "report.md").read_text())
+
+    def test_the_echoed_reasoning_effort_is_recorded_and_a_difference_only_flagged(self):
+        for echoed, differs in (("medium", False), ("low", True), (None, True)):
+            with self.subTest(echoed=echoed):
+                fx = arena_fx(self)
+
+                def respond(body, echoed=echoed):
+                    doc = openai_doc(model=body["model"])
+                    doc["reasoning"] = {"effort": echoed, "summary": None}
+                    return doc
+                fx.http["arena"].respond = respond
+                summary = fx.runner().run()
+                self.assertEqual(summary["status_counts"]["completed"], 10)  # never a failure
+                self.assertTrue(all(c["settings_echo"] == {"reasoning_effort_echoed": True,
+                                                           "reasoning_effort": echoed,
+                                                           "reasoning_effort_differs": differs}
+                                    for c in fx.cells()))
+                report = (fx.evidence / "report.md").read_text()
+                self.assertEqual("echoed an effort other than the requested setting" in report, differs)
+        fx = arena_fx(self)
+        fx.runner().run()  # no reasoning object in the response: not echoed, not flagged
+        self.assertTrue(all(c["settings_echo"]["reasoning_effort_echoed"] is False for c in fx.cells()))
+
+    def test_an_echoed_effort_never_exports_response_text(self):
+        fx = arena_fx(self)
+
+        def respond(body):
+            doc = openai_doc(model=body["model"])
+            doc["reasoning"] = {"effort": CANARY + " free text"}
+            return doc
+        fx.http["arena"].respond = respond
+        fx.runner().run()
+        self.assertNotIn(CANARY, (fx.evidence / "cells.jsonl").read_text())
+        self.assertNotIn(CANARY, (fx.evidence / "report.md").read_text())
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):
@@ -2157,6 +2250,10 @@ class GuardRemoval(unittest.TestCase):
     def test_profile_stop_guard(self):
         self.assert_needed(ProfileStop, "test_a_400_404_or_422_before_any_answer_stops_that_profile_only",
                            mock.patch.object(rn.Runner, "_profile_stops", lambda self: {}))
+
+    def test_identity_check_guard(self):
+        self.assert_needed(Identity, "test_a_router_or_other_model_is_completed_unscored_kept_and_stops_the_profile",
+                           mock.patch.object(ct, "identity_check", lambda requested, observed: "exact"))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",
