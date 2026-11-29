@@ -1424,7 +1424,7 @@ read only, for the subject trees the packs export.
 
 ## Open items (kept current; the lead closes each when free)
 
-- [ ] **4a re-run.** All 12 `fix@T3` cells as frozen in `launch/protocol-4a.json`, with one sealed install per cell and
+- [x] **4a re-run.** Done 2026-11-29: `wf_6ce5465a-ba1`, 12 of 12 PASS, now `claude-code-calibration-4` (entry below). All 12 `fix@T3` cells as frozen in `launch/protocol-4a.json`, with one sealed install per cell and
   Electron's installer run before sealing. It gets a new freeze folder and run id; 4a's first run stays as
   `freeze/4a/` (D-1). The owner approved it on 2026-11-29 ("take care of it"). It needs a fresh usage reading at launch.
 - [ ] **host-policy-8 ratification** (LAUNCH section 5, step 8), after the valid 4a re-run. build-core needs a second
@@ -1440,3 +1440,13 @@ read only, for the subject trees the packs export.
   The owner's go: "take care of it" (2026-11-29).
 - Gate 4: seven_day headroom 29.3 Mtok against 9.6M. Frozen to `freeze/4a2/` at `6ee779e29248945a6f0cfd08da16b1f6d91d826e`, launched alone.
 - One install per cell, each sealing equal to `seal-4a2.json`.
+
+## 2026-11-29 22:50Z: 4a re-run results (claude-code-calibration-4)
+
+- `wf_6ce5465a-ba1`: 12 cells, 2.19M subagent tokens, 61 min. Graded with `seal-4a2.json`: **12 of 12 PASS**, links
+  intact in every cell.
+- haiku-low's structured return failed the harness's schema check five times (state `error`, no self-report). Its
+  committed fix was graded mechanically and passes. `observations.json` reads `harness-retries` 0 because the run file
+  records no attempt count; the evidence README says so.
+- The folder moved to `docs/evidence/2026-11-29/claude-code-calibration-4/`. The qualification table, trace stats and
+  `trace/calibration-4/` are updated, and so are the tests that pin the real folders.

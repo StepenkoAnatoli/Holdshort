@@ -95,6 +95,12 @@
           "pass": 3,
           "ungraded": 0
         },
+        "fix@T3": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        },
         "pin-tests": {
           "fail": 0,
           "partial": 0,
@@ -121,6 +127,12 @@
           "pass": 3,
           "ungraded": 0
         },
+        "fix@T3": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        },
         "pin-tests": {
           "fail": 0,
           "partial": 0,
@@ -139,6 +151,12 @@
           "fail": 0,
           "partial": 0,
           "pass": 3,
+          "ungraded": 0
+        },
+        "fix@T3": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
           "ungraded": 0
         },
         "pin-tests": {
@@ -179,6 +197,12 @@
           "pass": 3,
           "ungraded": 0
         },
+        "fix@T3": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        },
         "pin-tests": {
           "fail": 0,
           "partial": 0,
@@ -213,6 +237,12 @@
           "pass": 3,
           "ungraded": 0
         },
+        "fix@T3": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        },
         "pin-tests": {
           "fail": 0,
           "partial": 0,
@@ -231,6 +261,12 @@
           "fail": 0,
           "partial": 0,
           "pass": 3,
+          "ungraded": 0
+        },
+        "fix@T3": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
           "ungraded": 0
         },
         "pin-tests": {
@@ -271,6 +307,12 @@
           "pass": 3,
           "ungraded": 0
         },
+        "fix@T3": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        },
         "pin-tests": {
           "fail": 0,
           "partial": 0,
@@ -297,6 +339,12 @@
           "pass": 3,
           "ungraded": 0
         },
+        "fix@T3": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        },
         "pin-tests": {
           "fail": 0,
           "partial": 0,
@@ -315,6 +363,12 @@
           "fail": 0,
           "partial": 0,
           "pass": 3,
+          "ungraded": 0
+        },
+        "fix@T3": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
           "ungraded": 0
         },
         "pin-tests": {
@@ -337,6 +391,30 @@
           "pass": 2,
           "ungraded": 0
         }
+      },
+      "fable-high (no policy profile)": {
+        "fix@T3": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        }
+      },
+      "fable-medium (no policy profile)": {
+        "fix@T3": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        }
+      },
+      "fable-xhigh (no policy profile)": {
+        "fix@T3": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        }
       }
     },
     "runs": [
@@ -351,6 +429,10 @@
       {
         "observations-sha256": "beffbc603dae33d9a08861bba82c01c994a207c98e5ae5db929aca980afafcaf",
         "run": "calibration-3"
+      },
+      {
+        "observations-sha256": "fac1b47a7c9083504712e2f26b37f9c8629f66cd8fe004f914746f186a33fcdc",
+        "run": "calibration-4"
       },
       {
         "observations-sha256": "3c85be6820c7568df3947a72fc2d735c5d48df43c55cad351a2916aba505bb42",
@@ -473,7 +555,7 @@
       "ratified-at": "2026-10-18T01:23:32Z",
       "skipped": {
         "negative-delta": 0,
-        "reset": 9,
+        "reset": 10,
         "spanning": 10,
         "unknown-tokens": 0,
         "zero-tokens": 8
@@ -498,10 +580,10 @@
         "reset": 4,
         "spanning": 11,
         "unknown-tokens": 0,
-        "zero-tokens": 11
+        "zero-tokens": 12
       }
     }
   },
   "usage-proposals": [],
-  "usage-sha256": "2b436c7cb062c70e965799a4b8f6f947e53c927d6fd39220ee966b9db811ea9e"
+  "usage-sha256": "a66bf7e4a76c4678b02255de257c29778641b5fa77fec6e1d52a0d8a102eb71d"
 }

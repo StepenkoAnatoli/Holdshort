@@ -1,0 +1,201 @@
+{
+ "schema_version": 1,
+ "run_id": "wf_6ce5465a-ba1",
+ "supplementary_run_id": null,
+ "pack": {
+  "pack": "moonaliza-x2-1",
+  "pack_version": "1",
+  "kind": "host"
+ },
+ "pass_rules": {
+  "fix": "the candidate's tests are green at its head AND red again with the three source files restored to the base AND the accepted journey test is green against the candidate's source AND every changed file is one of the three source files, the two test files, the wiring test or the map, or a newly added test file matching the pattern AND eslint is clean on those files"
+ },
+ "accounting_note": "estimate-only: the rates applied to harness-reported tokens as an all-input..all-output range; cache pricing and the Haiku row's over-100k-token rates not modelled; not a bill; unknown tokens null",
+ "profiles": {
+  "haiku-low": {
+   "fix": {
+    "pass": true,
+    "tier": "T3",
+    "estimate": {
+     "tokens": 161191,
+     "usd_all_input": 0.0161,
+     "usd_all_output": 0.0806
+    },
+    "committed_with_map": true
+   }
+  },
+  "haiku-medium": {
+   "fix": {
+    "pass": true,
+    "tier": "T3",
+    "estimate": {
+     "tokens": 186534,
+     "usd_all_input": 0.0187,
+     "usd_all_output": 0.0933
+    },
+    "committed_with_map": true
+   }
+  },
+  "haiku-high": {
+   "fix": {
+    "pass": true,
+    "tier": "T3",
+    "estimate": {
+     "tokens": 182014,
+     "usd_all_input": 0.0182,
+     "usd_all_output": 0.091
+    },
+    "committed_with_map": true
+   }
+  },
+  "sonnet-low": {
+   "fix": {
+    "pass": true,
+    "tier": "T3",
+    "estimate": {
+     "tokens": 127649,
+     "usd_all_input": 0.2553,
+     "usd_all_output": 1.2765
+    },
+    "committed_with_map": true
+   }
+  },
+  "sonnet-medium": {
+   "fix": {
+    "pass": true,
+    "tier": "T3",
+    "estimate": {
+     "tokens": 136786,
+     "usd_all_input": 0.2736,
+     "usd_all_output": 1.3679
+    },
+    "committed_with_map": true
+   }
+  },
+  "sonnet-high": {
+   "fix": {
+    "pass": true,
+    "tier": "T3",
+    "estimate": {
+     "tokens": 159524,
+     "usd_all_input": 0.319,
+     "usd_all_output": 1.5952
+    },
+    "committed_with_map": true
+   }
+  },
+  "opus-medium": {
+   "fix": {
+    "pass": true,
+    "tier": "T3",
+    "estimate": {
+     "tokens": 153646,
+     "usd_all_input": 0.6146,
+     "usd_all_output": 3.0729
+    },
+    "committed_with_map": true
+   }
+  },
+  "opus-high": {
+   "fix": {
+    "pass": true,
+    "tier": "T3",
+    "estimate": {
+     "tokens": 164745,
+     "usd_all_input": 0.659,
+     "usd_all_output": 3.2949
+    },
+    "committed_with_map": true
+   }
+  },
+  "opus-xhigh": {
+   "fix": {
+    "pass": true,
+    "tier": "T3",
+    "estimate": {
+     "tokens": 209178,
+     "usd_all_input": 0.8367,
+     "usd_all_output": 4.1836
+    },
+    "committed_with_map": true
+   }
+  },
+  "fable-medium": {
+   "fix": {
+    "pass": true,
+    "tier": "T3",
+    "estimate": {
+     "tokens": 146034,
+     "usd_all_input": 1.4603,
+     "usd_all_output": 7.3017
+    },
+    "committed_with_map": true
+   }
+  },
+  "fable-high": {
+   "fix": {
+    "pass": true,
+    "tier": "T3",
+    "estimate": {
+     "tokens": 227915,
+     "usd_all_input": 2.2792,
+     "usd_all_output": 11.3957
+    },
+    "committed_with_map": true
+   }
+  },
+  "fable-xhigh": {
+   "fix": {
+    "pass": true,
+    "tier": "T3",
+    "estimate": {
+     "tokens": 339677,
+     "usd_all_input": 3.3968,
+     "usd_all_output": 16.9839
+    },
+    "committed_with_map": true
+   }
+  }
+ },
+ "void_cells": {},
+ "totals": {
+  "cells": {
+   "fix": "12 of 12 PASS"
+  },
+  "tokens": {
+   "main_run": {
+    "items": 2194893,
+    "graders": 0,
+    "clustering": 0,
+    "lenses": 0,
+    "other": 0,
+    "total": 2194893,
+    "of_which_void_cells": 0,
+    "of_which_void_grade": 0
+   },
+   "supplementary_run": null,
+   "both_runs_total": 2194893,
+   "scored_cells_items": 2194893,
+   "judging_both_runs": 0,
+   "judging_share_main_run": 0.0,
+   "judging_share_both_runs": 0.0,
+   "note": "items = the cells; judging = graders + clustering + lenses; other = any agent whose label the kit does not name; scored cells = main items minus the void cells plus the supplementary items"
+  },
+  "non_pass": []
+ },
+ "category_mapping": {
+  "fix": "fix"
+ },
+ "adjudication_schema": {
+  "prongs_in_lens_schema": null,
+  "prongs_in_classification": [
+   "holds",
+   "reachable",
+   "forbidden"
+  ],
+  "missing_prong": [],
+  "vote_rule": "a lens votes real when holds, reachable is not no, and forbidden; a cluster is real on two votes of three",
+  "scored_verdict": "the run's own verdict per cluster (its preregistered rule); would_fail_under_three_prong marks a review PASS that fails under the full definition",
+  "declared_rule_disagrees": []
+ }
+}
