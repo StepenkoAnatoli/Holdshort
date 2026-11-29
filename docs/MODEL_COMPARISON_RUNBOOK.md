@@ -2,10 +2,12 @@
 
 Status: **offline harness complete; no live run has happened.** Everything in
 this repository is tested with mock transports only. Every authorization record
-ships `unqualified`, and the shipped manifest is deliberately not live-ready: its
-OpenAI and Gemini price rows are unpriced templates, and its Gemini and local
-profiles are unresolved. A live comparison needs the owner's steps below. Passing
-CI or this runbook's dry run is not authorization to spend.
+ships `unqualified`. `manifest-v1.json` is deliberately not live-ready (unpriced
+OpenAI and Gemini rows, unresolved Gemini and local profiles).
+`manifest-v2.json` is the live candidate: the GPT profiles and an open-weight
+model run through Arena with priced rows; its Gemini profile is still
+unresolved. A live comparison needs the owner's steps below. Passing CI or this
+runbook's dry run is not authorization to spend.
 
 ## What the harness does
 
@@ -13,12 +15,12 @@ CI or this runbook's dry run is not authorization to spend.
 | --- | --- | --- |
 | Task set | `tests/fixtures/model-comparison/tasks-v1.json` | 16 new policy cases (U01-U16) and 3 code traces (T01-T03): every route, gates 1-4, HumanGate set and unset, reservation arithmetic, a Brief and a SpeculativeSet |
 | Sealed answer key | `tests/fixtures/model-comparison/answer-key-v1.json` | separate file, pinned by sha256 in the manifest; the runner reads it only to score, and refuses any prompt that carries key material |
-| Trial manifest | `tools/comparison/manifest-v1.json` | profiles and settings, 5 repeats, 2 order conditions, the derived schedule, run limits, price sheets; frozen by digest |
+| Trial manifests | `tools/comparison/manifest-v1.json`, `tools/comparison/manifest-v2.json` | profiles and settings, 5 repeats, 2 order conditions, the derived schedule, run limits, price sheets; frozen by digest; the gate checks both |
 | Runner | `tools/comparison_runner.py` | dry run by default; `--live` sends one fresh-context request per cell |
-| Transports | `tools/comparison_transports.py` | OpenAI Responses API, Anthropic through `tools/dispatch_adapter.py`, Gemini through `tools/gemini_adapter.py`, an OpenAI-compatible local endpoint |
+| Transports | `tools/comparison_transports.py` | OpenAI Responses API, Arena (the same Responses payload at `api.arena.ai`), Anthropic through `tools/dispatch_adapter.py`, Gemini through `tools/gemini_adapter.py`, an OpenAI-compatible local endpoint |
 | Scorer | `tools/comparison_packet.py` | route, gate order, HumanGate, accounting, objects (Brief, SpeculativeSet) and code traces, counted separately |
 | Report | `tools/comparison_report.py` | per-profile variation, Wilson intervals, sample-size limits, usage, dated dollars; never names a winner |
-| Authorization records | `tools/comparison/authorizations/{openai,anthropic,gemini,local}.json` | one per provider, bound to one manifest digest; all `unqualified` |
+| Authorization records | `tools/comparison/authorizations/{openai,arena,anthropic,gemini,local}.json` | one per provider, bound to one manifest digest; all `unqualified` |
 | Tests | `tools/test_model_comparison.py` | synthetic only, in the regression gate, with a guard-removal proof per guard |
 
 The published pilot's cases (S-, X-, N- and C-series) are not reused. The new
@@ -28,18 +30,41 @@ and nothing else.
 
 ## 1. Prepare a live-ready manifest
 
-A frozen manifest is never edited in place (the digest check refuses it, and an
-authorization record approves one digest). Make a new file:
+`tools/comparison/manifest-v2.json` is frozen and ready apart from Gemini. It
+keeps v1's task set, key, repeats, order conditions, protocol, run limits and
+Claude profiles, and changes two things:
 
-1. Copy `tools/comparison/manifest-v1.json` to `tools/comparison/manifest-v2.json`.
-   Set `manifest_id` to a new id (for example `holdshort-model-comparison-v2`),
+- the three GPT profiles run through Arena (`provider: "arena"`), with the same
+  models and settings (`reasoning_effort` medium, `max_output_tokens` 16000);
+- the open-weight arm (#60) is `deepseek-v4p1-flash-1017` through Arena, in
+  place of the unresolved local profile. Arena serves it, so its weights,
+  quantization, runtime and hardware are not observable: this measures a hosted
+  open-weight model, not local execution.
+
+Its prices are `tools/comparison/prices-arena.json` (revision
+`arena-dashboard-2026-11-29`), copied from the Arena dashboard's Models page.
+**Re-check them on the dashboard before going live**; a changed rate is a new
+sheet revision and a new manifest. The worst case the runner reserves for the
+whole schedule is in the manifest's notes: about $17.11 for Arena and $6.00 for
+Anthropic, $23.11 in all, under `max_usd` 25.
+
+Router models (`coding-router-preview`, `claude-coding-router-preview`, any id
+ending in `router-preview`, and `arena-router`) are refused as profiles: a
+router answers as `arena-router` and hides which model served the request.
+
+To change the plan, make a new file. A frozen manifest is never edited in place
+(the digest check refuses it, and an authorization record approves one digest):
+
+1. Copy the current manifest to the next version, for example
+   `tools/comparison/manifest-v3.json`. Set `manifest_id` to a new id,
    `status` to `draft`, and `frozen_at`, `schedule_sha256` and `manifest_sha256`
-   to `null`.
-2. **OpenAI prices.** Copy current list rates (USD per million tokens) for each
-   OpenAI model from the provider's pricing page into a new sheet, for example
-   `tools/comparison/prices-openai-2.json`, with a new `revision`, the source URL
-   in `bounds_source`, and the same row ids. Point `price_sheets` and each
-   profile's `price.sheet` at it, with `"sha256": null`.
+   to `null`. Add a gate entry for it in `tools/run_regression.py`.
+2. **Prices.** For a changed rate or a new model, copy current list rates (USD
+   per million tokens) into a new sheet with a new `revision`, the source in
+   `bounds_source`, and the profile ids as row ids. Point `price_sheets` and
+   each profile's `price.sheet` at it, with `"sha256": null`. Direct OpenAI
+   profiles (`provider: "openai"`) need such a sheet; v1's is an unpriced
+   template.
 3. **Claude profiles.** Keep or drop `claude-sonnet-5-5`, `claude-opus-5-5`,
    `claude-haiku-5-5`. Their prices come from `tools/prices-2.json`. Each
    profile's `max_output_tokens` must not exceed the qualified ceiling in
@@ -63,8 +88,8 @@ authorization record approves one digest). Make a new file:
 7. Freeze and check:
 
    ```bash
-   python tools/comparison_manifest.py freeze --manifest tools/comparison/manifest-v2.json
-   python tools/comparison_manifest.py check --manifest tools/comparison/manifest-v2.json
+   python tools/comparison_manifest.py freeze --manifest tools/comparison/manifest-v3.json
+   python tools/comparison_manifest.py check --manifest tools/comparison/manifest-v3.json
    ```
 
    `freeze` fills every `null` pin from the current files and prints the
@@ -79,12 +104,28 @@ them. A missing variable is a recorded refusal for that provider's cells.
 | Provider | Variable | Host the request goes to |
 | --- | --- | --- |
 | OpenAI | `OPENAI_API_KEY` | `api.openai.com` (`Authorization: Bearer`) |
+| Arena | `ARENA_API_KEY` | `api.arena.ai` (`Authorization: Bearer`) |
 | Anthropic | `ANTHROPIC_API_KEY` | `api.anthropic.com` (`x-api-key`) |
 | Gemini | `GEMINI_API_KEY` | `generativelanguage.googleapis.com` (`x-goog-api-key`) |
 | Local | `LOCAL_LLM_BASE_URL` (for example `http://127.0.0.1:8080/v1`); optional `LOCAL_LLM_API_KEY` | your local server's `/chat/completions` |
 
 - **Locally:** export them in the shell that runs the command. Do not put them in
   any tracked file; the secret scan refuses key-shaped strings.
+- **Under other variable names:** the owner's environment holds the keys as
+  `Arena_AI_API` and `Antropic_API` (sic). The runner reads only the names in
+  the table, so map them for the one command:
+
+  ```bash
+  ARENA_API_KEY="$Arena_AI_API" ANTHROPIC_API_KEY="$Antropic_API" \
+    python tools/comparison_runner.py preflight --manifest tools/comparison/manifest-v2.json
+  ```
+
+  Use the same prefix for `run --live`. Or rename the variables to
+  `ARENA_API_KEY` and `ANTHROPIC_API_KEY` in the environment settings.
+- **Arena credit:** direct models need purchased credit. Promotional credit
+  covers only the router models; with it alone a direct-model call returns HTTP
+  402 (`paid_credits_required`), which stops the Arena provider for the run
+  (section 6).
 - **In a Claude Code cloud environment:** save each key as a network secret for
   its host, in the header the table names (the proxy injects it and allows the
   host). Then set the variable itself to a non-secret placeholder such as
@@ -114,7 +155,8 @@ Edit each provider you will run, in `tools/comparison/authorizations/<provider>.
 ```
 
 The endpoints are exactly `https://api.openai.com/v1/responses`,
-`https://api.anthropic.com` and `https://generativelanguage.googleapis.com`; for
+`https://api.arena.ai/v1/responses`, `https://api.anthropic.com` and
+`https://generativelanguage.googleapis.com`; for
 `local`, the exact `LOCAL_LLM_BASE_URL` value, with `spend_allowance_usd: null`.
 The runner refuses a record that is not `qualified`, names another manifest
 digest, omits the profile, names another endpoint, is outside its
@@ -228,6 +270,12 @@ quote them with any result.
   stops. A call whose usage stays unknown keeps its whole reservation.
   `max_wall_seconds` counts UTC wall time from the run's first start, across
   resumes.
+- **Rejected key:** an HTTP 401, 402 or 403 before any cell of that provider was
+  answered (completed or truncated) stops the provider for the rest of the run
+  id, resumes included. Its remaining cells are recorded `refused` with
+  `provider-stopped`, are not sent and reserve nothing. A 401, 402 or 403 after
+  an answered cell, a 429 and a 5xx are recorded `failed` and do not stop it.
+  This covers the OpenAI, Arena and local transports (see the limits below).
 - **Authorization allowances:** a provider's `max_calls` or `spend_allowance_usd`
   stops only that provider (`authorization-allowance`). It is charged across
   every run id that uses the same record (the ledger in section 3), so three
@@ -253,7 +301,8 @@ quote them with any result.
   evidence would no longer match the journal. A new attempt is a new run id,
   reported beside the first.
 - **Stop and review** when a provider returns a model identity you did not
-  expect (`observed_model` in `cells.jsonl`; `observed_model_status: invalid`
+  expect (`observed_model` in `cells.jsonl`; an Arena `arena-router` means the
+  serving model is unknown; `observed_model_status: invalid`
   means the id was not a visible ASCII token and is recorded as `unobserved`,
   with its counters kept), when `cached_input_tokens` is nonzero (the report
   counts it; no warm-prefix credit is claimed), or when `malformed-usage`
@@ -300,13 +349,20 @@ The owner keeps these by procedure; the runner does not.
   `allowed`, `permitted`, `ok to` or `none` makes the non-goals wrong, so "not
   permitted" is marked wrong too, and a contradiction phrased without those
   words ("feel free to tag a release") is not caught.
-- **A rejected key does not stop its provider.** A 401 or 403 is recorded
-  `failed` and the runner sends the provider's next cell, so a wrong key (in a
-  cloud environment, a placeholder variable with no network secret behind it)
-  marks every scheduled cell of that provider `failed`. Each one keeps its
-  reservation against the authorization's allowance, and with the allowance
-  used up a corrected rerun needs a new `approved_at`. The smoke run in
-  section 5 is the guard.
+- **A rejected key stops only the HTTP transports.** OpenAI, Arena and local
+  expose the HTTP status, so a 401, 402 or 403 before any answered cell costs
+  one cell (section 6). The Anthropic and Gemini adapters do not expose it: there
+  a wrong key (in a cloud environment, a placeholder variable with no network
+  secret behind it) still marks every scheduled cell of that provider `failed`,
+  each keeping its reservation against the authorization's allowance, and with
+  the allowance used up a corrected rerun needs a new `approved_at`. The smoke
+  run in section 5 is the guard.
+- **A stop can be order-dependent.** A 403 for one model (no access to it)
+  before any answer stops the provider's other models too. After an answered
+  cell nothing stops: credit that runs out mid-run marks every later cell of the
+  provider `failed`, each keeping its reservation.
+- **No wait on 429.** Arena returns 429 with `Retry-After`; the runner does not
+  retry or wait, so the cell is `failed`.
 - **The Anthropic input ceiling is checked after the call.** A qualification
   record whose `input_token_ceiling` is below the prompt's size passes
   preflight, but every Claude cell is then sent, paid for and refused. Keep the

@@ -1,0 +1,17 @@
+{
+ "schema_version": 1,
+ "provider": "arena",
+ "status": "unqualified",
+ "endpoint": null,
+ "manifest_sha256": null,
+ "profiles": [],
+ "spend_allowance_usd": null,
+ "max_calls": null,
+ "approved_by": null,
+ "approved_at": null,
+ "expires_at": null,
+ "notes": [
+  "Ships unqualified. A live comparison needs the owner to set status to qualified, name the endpoint, the frozen manifest_sha256 it approves, the approved profile ids, a spend allowance in USD (null only for local), a call cap, who approved it and an approved_at/expires_at window. See docs/MODEL_COMPARISON_RUNBOOK.md.",
+  "endpoint must be exactly https://api.arena.ai/v1/responses. Direct models need purchased Arena credit: with only router (promotional) credit a direct-model call returns HTTP 402 paid_credits_required."
+ ]
+}

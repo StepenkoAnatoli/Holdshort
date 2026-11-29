@@ -1,0 +1,32 @@
+{
+ "_comment": "Arena list rates, USD per million tokens, for the rows manifest-v2 uses. Re-check them on the Arena dashboard before a live run; a changed rate is a new revision and a new manifest.",
+ "revision": "arena-dashboard-2026-11-29",
+ "currency": "USD",
+ "source": "Arena dashboard Models page, owner's screenshot, 2026-11-29; cache prices omitted (no cache credit claimed)",
+ "profiles": {
+  "gpt-6-luna-medium": {
+   "model": "gpt-6-luna",
+   "input_rate_per_mtok": 0.1,
+   "output_rate_per_mtok": 0.5,
+   "bounds_source": "Arena dashboard Models page, owner's screenshot, 2026-11-29; cache prices omitted (no cache credit claimed)"
+  },
+  "gpt-6.1-sol-medium": {
+   "model": "gpt-6.1-sol",
+   "input_rate_per_mtok": 2,
+   "output_rate_per_mtok": 10,
+   "bounds_source": "Arena dashboard Models page, owner's screenshot, 2026-11-29; cache prices omitted (no cache credit claimed)"
+  },
+  "gpt-6-astra-medium": {
+   "model": "gpt-6-astra",
+   "input_rate_per_mtok": 10,
+   "output_rate_per_mtok": 50,
+   "bounds_source": "Arena dashboard Models page, owner's screenshot, 2026-11-29; cache prices omitted (no cache credit claimed)"
+  },
+  "deepseek-v4p1-flash-1017": {
+   "model": "deepseek-v4p1-flash-1017",
+   "input_rate_per_mtok": 0.3,
+   "output_rate_per_mtok": 1.2,
+   "bounds_source": "Arena dashboard Models page, owner's screenshot, 2026-11-29; cache prices omitted (no cache credit claimed)"
+  }
+ }
+}

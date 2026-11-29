@@ -16,12 +16,17 @@ reuse the repository's adapters instead of re-implementing them:
     qualified;
   * **local** - an OpenAI-compatible `/chat/completions` endpoint for an
     open-weight model (issue #60), with usage parsed by the DeepSeek adapter's
-    chat-completions usage parser.
+    chat-completions usage parser;
+  * **arena** - Arena's OpenAI-compatible gateway
+    (`POST https://api.arena.ai/v1/responses`): the OpenAI Responses payload and
+    parser unchanged (`store: false`, no `system`, no caching fields). The
+    response's `model` is the observed identity; a router model id refuses.
 
 Live egress needs, per provider, the runner's `--live` flag, a key from the
 named environment variable and a qualified comparison authorization record bound
 to the frozen manifest digest (`guard_authorization`). Every record ships
-`unqualified`. Errors never echo a response body or a key.
+`unqualified`. Errors never echo a response body or a key; an HTTP error keeps
+only its status (`TransportFailure.http_status`).
 
 Counters are the four `tools/usage_attribution.py` counters; a counter the
 provider does not expose is None, never 0, and subsets are never added twice.
@@ -39,22 +44,25 @@ from pathlib import Path
 from typing import Callable, Optional
 
 try:
+    import comparison_manifest as cm
     import dispatch_adapter as da
     import dispatch_core as dc
     import gemini_adapter as ga
     import offline_deepseek_adapter as ods
     import usage_attribution as ua
 except ImportError:
-    from tools import dispatch_adapter as da, dispatch_core as dc, gemini_adapter as ga
+    from tools import comparison_manifest as cm, dispatch_adapter as da, dispatch_core as dc, gemini_adapter as ga
     from tools import offline_deepseek_adapter as ods, usage_attribution as ua
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AUTHORIZATION_DIR = REPO_ROOT / "tools" / "comparison" / "authorizations"
 OPENAI_ENDPOINT = "https://api.openai.com/v1/responses"
-ENDPOINTS = {"openai": OPENAI_ENDPOINT, "anthropic": da.APPROVED_ENDPOINT, "gemini": ga.KNOWN_ENDPOINTS[0]}
+ARENA_ENDPOINT = "https://api.arena.ai/v1/responses"
+ENDPOINTS = {"openai": OPENAI_ENDPOINT, "anthropic": da.APPROVED_ENDPOINT, "gemini": ga.KNOWN_ENDPOINTS[0],
+             "arena": ARENA_ENDPOINT}
 # Key environment variables; LOCAL_LLM_BASE_URL is the local endpoint, LOCAL_LLM_API_KEY optional.
 KEY_ENV = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY",
-           "local": "LOCAL_LLM_BASE_URL"}
+           "local": "LOCAL_LLM_BASE_URL", "arena": "ARENA_API_KEY"}
 LOCAL_KEY_ENV = "LOCAL_LLM_API_KEY"
 AUTH_FIELDS = {"schema_version", "provider", "status", "endpoint", "manifest_sha256", "profiles",
                "spend_allowance_usd", "max_calls", "approved_by", "approved_at", "expires_at", "notes"}
@@ -65,8 +73,10 @@ class TransportFailure(RuntimeError):
     """A failed or refused call, with what is known about it. `sent` says whether a request left."""
 
     def __init__(self, message: str, *, reason: str, sent: bool, counters: Optional[dict] = None,
-                 observed_model: Optional[str] = None, raw=None, status: str = "failed"):
+                 observed_model: Optional[str] = None, raw=None, status: str = "failed",
+                 http_status: Optional[int] = None):
         super().__init__(message)
+        self.http_status = http_status
         self.reason = reason
         self.sent = sent
         self.counters = counters
@@ -173,7 +183,7 @@ def _post_json(url: str, payload: dict, headers: dict, *, timeout_s: float, open
         error.close()
         # the body may hold request material; only the status is kept
         raise TransportFailure(f"provider HTTP request failed with status {code}; usage is unknown",
-                               reason="http-error", sent=True) from None
+                               reason="http-error", sent=True, http_status=code) from None
     except urllib.error.URLError:
         raise TransportFailure("provider connection failed; usage is unknown", reason="connection",
                                sent=True) from None
@@ -200,8 +210,8 @@ def _settings_guard(provider: str, settings: dict, allowed: set) -> None:
 
 # --------------------------------------------------------------------------- OpenAI Responses
 
-def openai_payload(model: str, prompt: str, settings: dict) -> dict:
-    _settings_guard("openai", settings, {"max_output_tokens", "reasoning_effort"})
+def openai_payload(model: str, prompt: str, settings: dict, *, provider: str = "openai") -> dict:
+    _settings_guard(provider, settings, {"max_output_tokens", "reasoning_effort"})
     payload = {"model": model, "input": prompt, "max_output_tokens": settings["max_output_tokens"],
                "store": False}
     if "reasoning_effort" in settings:
@@ -257,17 +267,39 @@ def parse_openai(doc) -> CallResult:
     return CallResult(text, observed, counters, "completed", "completed", doc)
 
 
-def openai_transport(model: str, settings: dict, *, key: str, timeout_s: float, opener=None) -> Callable:
+def _responses_transport(provider: str, endpoint: str, model: str, settings: dict, *, key: str, timeout_s: float,
+                         opener) -> Callable:
     timeout_s = _timeout(timeout_s)
     http = opener or dc.build_opener()
 
     def call(prompt: str) -> CallResult:
-        payload = openai_payload(model, prompt, settings)
-        doc = _post_json(OPENAI_ENDPOINT, payload, {"authorization": f"Bearer {key}"},
-                         timeout_s=timeout_s, opener=http)
+        payload = openai_payload(model, prompt, settings, provider=provider)
+        doc = _post_json(endpoint, payload, {"authorization": f"Bearer {key}"}, timeout_s=timeout_s, opener=http)
         return parse_openai(doc)
-    call.payload = lambda prompt: openai_payload(model, prompt, settings)
+    call.payload = lambda prompt: openai_payload(model, prompt, settings, provider=provider)
     return call
+
+
+def openai_transport(model: str, settings: dict, *, key: str, timeout_s: float, opener=None) -> Callable:
+    return _responses_transport("openai", OPENAI_ENDPOINT, model, settings, key=key, timeout_s=timeout_s,
+                                opener=opener)
+
+
+# --------------------------------------------------------------------------- Arena (OpenAI-compatible gateway)
+
+def arena_payload(model: str, prompt: str, settings: dict) -> dict:
+    """The OpenAI Responses payload, key set unchanged: no system, no caching fields, store false."""
+    return openai_payload(model, prompt, settings, provider="arena")
+
+
+def arena_transport(model: str, settings: dict, *, key: str, timeout_s: float, opener=None) -> Callable:
+    """Arena's Responses endpoint, pinned. Arena does no fallback; its `model` field is recorded as observed."""
+    try:
+        cm.guard_router(model, "arena transport")
+    except cm.ManifestError as error:
+        raise TransportFailure(str(error), reason="router-model", sent=False, status="refused") from None
+    return _responses_transport("arena", ARENA_ENDPOINT, model, settings, key=key, timeout_s=timeout_s,
+                                opener=opener)
 
 
 # --------------------------------------------------------------------------- Anthropic via dispatch_adapter

@@ -24,6 +24,11 @@ Rules this runner enforces:
     against a worst-case reservation before each call (input bounded by the
     prompt's UTF-8 byte count, output by the declared ceiling, dollars by the
     pinned price row); a call whose usage stays unknown keeps its reservation;
+  * **a rejected key stops its provider**: an HTTP 401, 402 or 403 before any
+    cell of that provider was answered (completed or truncated) records the
+    provider's remaining cells `refused` (`provider-stopped`), unsent and with no
+    reservation, for the rest of the run id, resumes included. Only transports
+    that expose the HTTP status (OpenAI, Arena, local) can trigger it;
   * **authorization allowances** (a record's `max_calls`, `spend_allowance_usd`)
     span every run id: a per-authorization ledger in the private root is
     reserved before each send and settled after it under the reservation's own
@@ -81,6 +86,8 @@ CELL_EXPORT_FIELDS = frozenset({
     "observed_model", "status", "reason_code", "reason", "packet_sha256", "prompt_sha256", "raw_sha256",
     "observed_model_status", "score", "spend", "sent", "latency_ms"})
 LEDGER_DIR = "authorization-ledgers"
+# a rejected key, missing credit or access: with no answered cell before it, the provider stops
+STOP_HTTP_STATUSES = (401, 402, 403)
 
 
 class RunRefused(RuntimeError):
@@ -475,6 +482,9 @@ class Runner:
         if provider == "openai":
             return ct.openai_transport(profile["model"], settings, key=self.env[ct.KEY_ENV["openai"]],
                                        timeout_s=timeout, **options)
+        if provider == "arena":
+            return ct.arena_transport(profile["model"], settings, key=self.env[ct.KEY_ENV["arena"]],
+                                      timeout_s=timeout, **options)
         if provider == "anthropic":
             return ct.anthropic_transport(profile["adapter_profile"], settings, key=self.env[ct.KEY_ENV["anthropic"]],
                                           timeout_s=timeout, **options)
@@ -558,7 +568,7 @@ class Runner:
                 "requested_model": profile["model"], "observed_model": None, "packet_sha256": cp.body_sha256(body),
                 "observed_model_status": None,
                 "prompt_sha256": None, "raw_sha256": None, "score": None, "spend": None, "sent": False,
-                "latency_ms": None, "attribution": None, "reason_code": None, "reason": None}
+                "latency_ms": None, "attribution": None, "reason_code": None, "reason": None, "http_status": None}
 
     def _end(self, base: dict, status: str, reason_code: Optional[str], reason: Optional[str], **fields):
         event = {**base, **fields, "status": status, "reason_code": reason_code,
@@ -657,7 +667,8 @@ class Runner:
             spend = {"input_tokens": 0, "output_tokens": 0, "usd": 0.0, "basis": "not-sent"}
         common = dict(sent=sent, attribution=record, prompt_sha256=prompt_sha, raw_sha256=raw_sha, spend=spend,
                       observed_model=None if observed_status == "unobserved" else observed_id,
-                      observed_model_status=observed_status, latency_ms=(record or {}).get("latency_ms"))
+                      observed_model_status=observed_status, latency_ms=(record or {}).get("latency_ms"),
+                      http_status=None if failure is None else failure.http_status)
         if result:
             scored, error = self._score(result.text)
             if error is not None:
@@ -723,6 +734,21 @@ class Runner:
         return AuthorizationLedger(self.private_root, provider, self.manifest["manifest_sha256"],
                                    record["approved_at"], self._guard)
 
+    def _provider_stops(self) -> dict:
+        """provider -> the journaled end that stopped it: a 401/402/403 before any answered cell of that
+        provider in this run id. Read from the journal, so a resume keeps the stop."""
+        stops, answered = {}, set()
+        for event in self.journal.events:
+            if event["event"] != "end":
+                continue
+            provider = event["provider"]
+            if event["status"] in ("completed", "truncated"):
+                answered.add(provider)
+            elif (event.get("http_status") in STOP_HTTP_STATUSES and provider not in answered
+                  and provider not in stops):
+                stops[provider] = event
+        return stops
+
     def _run_cells(self, ends, totals, run_start) -> None:
         stop = None
         for cell in self.schedule:
@@ -737,6 +763,13 @@ class Runner:
             now = self.wall_fn()
             if profile["identity_status"] == "unresolved":
                 self._end(base, "refused", "unresolved-model", "model identity is unresolved in the manifest")
+                continue
+            stopped = self._provider_stops().get(profile["provider"])
+            if stopped is not None:
+                self._end(base, "refused", "provider-stopped",
+                          f"{profile['provider']} returned HTTP {stopped['http_status']} on {stopped['cell_id']} "
+                          "before any of its cells was answered (a rejected key, missing credit or access); the "
+                          "provider is stopped for this run and this cell was not sent")
                 continue
             if self.live:
                 blockers = self.live_blockers(profile, now)

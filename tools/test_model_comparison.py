@@ -21,6 +21,10 @@ folder. What this pins:
     exported evidence holds whitelisted metadata only;
   * the report states sample-size limits, names no winner and dates dollars by
     price revision.
+  * Arena: the Responses key set at the pinned endpoint, router models refused,
+    a 402 recorded with no key or body, observed-model mismatches recorded, and
+    manifest-v2's pins, prices and worst case; a 401/402/403 before any answer
+    stops its provider.
 
 `GuardRemoval` patches each guard out and shows the test that pins it then fails.
 """
@@ -31,6 +35,7 @@ import copy
 import hashlib
 import io
 import json
+import math
 import os
 import shutil
 import sys
@@ -65,7 +70,7 @@ KEY = cp.load_key()
 TASKS = cp.load_task_set()
 PERFECT = json.dumps({"answers": cp.perfect_answers(KEY)})
 ENV = {"OPENAI_API_KEY": "test-openai", "ANTHROPIC_API_KEY": "test-anthro", "GEMINI_API_KEY": "test-gemini",
-       "LOCAL_LLM_BASE_URL": "http://127.0.0.1:8080/v1"}
+       "ARENA_API_KEY": "test-arena", "LOCAL_LLM_BASE_URL": "http://127.0.0.1:8080/v1"}
 CANARY = "CANARY-ANSWER-TEXT-7f3e"
 
 
@@ -173,6 +178,17 @@ def test_profiles():
     ]
 
 
+def arena_profile(profile_id="arena-test", model="gpt-6-luna", settings=None):
+    return {"profile_id": profile_id, "provider": "arena", "model": model, "identity_status": "requested-alias",
+            "adapter_profile": None,
+            "settings": settings or {"max_output_tokens": 2000, "reasoning_effort": "medium"},
+            "price": {"sheet": "tools/comparison/prices-arena.json", "row": profile_id}, "local": None, "notes": []}
+
+
+def http_error(code, body=b"private body text"):
+    return urllib.error.HTTPError("https://api.arena.ai/v1/responses", code, "x", None, io.BytesIO(body))
+
+
 class Fixture:
     """A temporary repository root with the comparison files, a frozen test manifest and qualified records."""
 
@@ -187,7 +203,11 @@ class Fixture:
                       "gpt-test": {"model": "gpt-test-model", "input_rate_per_mtok": 1.0, "output_rate_per_mtok": 4.0}}},
                   "tools/comparison/prices-gemini.json": {"revision": "gemini-test-1", "currency": "USD", "profiles": {
                       "gemini-test": {"model": "gemini-test-model", "input_rate_per_mtok": 1.0,
-                                      "output_rate_per_mtok": 5.0}}}}
+                                      "output_rate_per_mtok": 5.0}}},
+                  "tools/comparison/prices-arena.json": {"revision": "arena-test-1", "currency": "USD", "profiles": {
+                      "arena-test": {"model": "gpt-6-luna", "input_rate_per_mtok": 0.1, "output_rate_per_mtok": 0.5},
+                      "arena-open-test": {"model": "deepseek-v4p1-flash-1017", "input_rate_per_mtok": 0.3,
+                                          "output_rate_per_mtok": 1.2}}}}
         for name, sheet in sheets.items():
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             (self.root / name).write_text(json.dumps(sheet), encoding="utf-8")
@@ -221,7 +241,8 @@ class Fixture:
         self.private = tmp / "private"
         self.evidence = tmp / "evidence"
         self.http = {"openai": FakeHTTP(lambda body: openai_doc()), "gemini": FakeHTTP(lambda body: gemini_doc()),
-                     "local": FakeHTTP(lambda body: local_doc())}
+                     "local": FakeHTTP(lambda body: local_doc()),
+                     "arena": FakeHTTP(lambda body: openai_doc(model=body["model"]))}
         self.anthropic_payloads = []
 
     def write_record(self, provider, **overrides):
@@ -237,6 +258,7 @@ class Fixture:
 
     def options(self):
         return {"openai": {"opener": self.http["openai"]}, "local": {"opener": self.http["local"]},
+                "arena": {"opener": self.http["arena"]},
                 "gemini": {"authorization_path": self.gemini_record, "opener": self.http["gemini"]},
                 "anthropic": {"qualification_path": self.qualification, "prices_path": self.billing_prices,
                               "now_fn": lambda: 1500}}
@@ -618,7 +640,7 @@ class Refusals(Temp):
         fx = self.fixture()
         with fx.anthropic_post():
             fx.runner(live=False).run()
-        self.assertEqual([len(h.requests) for h in fx.http.values()] + [len(fx.anthropic_payloads)], [0, 0, 0, 0])
+        self.assertEqual([len(h.requests) for h in fx.http.values()] + [len(fx.anthropic_payloads)], [0] * 5)
 
     def assert_all_refused(self, fx, runner, needle):
         trap = mock.Mock(side_effect=AssertionError("transport factory reached"))
@@ -1430,6 +1452,282 @@ class ThirdReview(Temp):
             self.assertIsNone(raw["response"])
 
 
+# --------------------------------------------------------------------------- Arena gateway
+
+MANIFEST_V1_SHA256 = "c8b2af112a28b184039a616333f9aac5d91e79aa9122af5aebcffb2e89796dcb"
+V2_PATH = TOOLS / "comparison" / "manifest-v2.json"
+# Arena dashboard Models page, owner's screenshot, 2026-11-29 (input, output USD per million tokens)
+ARENA_RATES = {"gpt-6-luna": (0.10, 0.50), "gpt-6.1-sol": (2, 10), "gpt-6-astra": (10, 50),
+               "deepseek-v4p1-flash-1017": (0.30, 1.20)}
+BUDGETS = {"arena": 50, "anthropic": 18}
+
+
+class Arena(Temp):
+    def arena_fx(self, profiles=None, **kwargs) -> Fixture:
+        return Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=profiles or [arena_profile()], **kwargs)
+
+    def private_text(self, fx) -> str:
+        return "".join(p.read_text(errors="replace") for p in fx.private.rglob("*") if p.is_file())
+
+    def test_the_arena_payload_is_the_responses_key_set(self):
+        payload = ct.arena_payload("gpt-6-luna", "hello", {"max_output_tokens": 10, "reasoning_effort": "medium"})
+        self.assertEqual(payload, {"model": "gpt-6-luna", "input": "hello", "max_output_tokens": 10, "store": False,
+                                   "reasoning": {"effort": "medium"}})
+        payload = ct.arena_payload("deepseek-v4p1-flash-1017", "hello", {"max_output_tokens": 10})
+        self.assertEqual(set(payload), {"model", "input", "max_output_tokens", "store"})
+        for extra in ({"temperature": 0}, {"system": "x"}, {"cache_control": {}}, {"instructions": "x"}):
+            with self.subTest(extra=extra), self.assertRaises(ct.TransportFailure):
+                ct.arena_payload("gpt-6-luna", "hello", {"max_output_tokens": 10, **extra})
+
+    def test_a_live_arena_run_posts_only_to_the_pinned_endpoint_with_the_arena_key(self):
+        self.assertEqual(ct.ENDPOINTS["arena"], "https://api.arena.ai/v1/responses")
+        self.assertEqual(ct.KEY_ENV["arena"], "ARENA_API_KEY")
+        fx = self.arena_fx()
+        summary = fx.runner().run()
+        self.assertEqual(summary["status_counts"]["completed"], 10)
+        requests = fx.http["arena"].requests
+        self.assertEqual(len(requests), 10)
+        for request in requests:
+            self.assertEqual(request["url"], "https://api.arena.ai/v1/responses")
+            self.assertEqual(request["headers"]["authorization"], "Bearer test-arena")
+            self.assertEqual(set(request["body"]), {"model", "input", "max_output_tokens", "store", "reasoning"})
+            self.assertIs(request["body"]["store"], False)
+            self.assertNotIn("cache_control", json.dumps(request["body"]))
+        self.assertTrue(all(c["provider"] == "arena" and c["score"] for c in fx.cells()))
+
+    def test_the_arena_record_pins_its_endpoint(self):
+        for endpoint in ("https://api.arena.ai/v1/chat/completions", "https://api.arena.ai/v1",
+                         ct.OPENAI_ENDPOINT, None):
+            with self.subTest(endpoint=endpoint):
+                fx = self.arena_fx()
+                fx.write_record("arena", endpoint=endpoint)
+                fx.runner().run()
+                self.assertTrue(all(c["status"] == "refused" and "known endpoint" in c["reason"]
+                                    for c in fx.cells()))
+                self.assertEqual(fx.http["arena"].requests, [])
+
+    def test_an_unqualified_arena_record_refuses(self):
+        record = ct.load_authorization_record("arena")
+        self.assertEqual((record["status"], record["endpoint"]), ("unqualified", None))
+        with self.assertRaisesRegex(ct.TransportFailure, "'unqualified'"):
+            ct.guard_authorization("arena", record, manifest_sha256="0" * 64, profile_id="x", endpoint=None,
+                                   now=datetime.now(timezone.utc))
+        fx = self.arena_fx(qualify=False)
+        fx.runner().run()
+        self.assertTrue(all(c["status"] == "refused" and "'unqualified'" in c["reason"] for c in fx.cells()))
+        self.assertEqual(fx.http["arena"].requests, [])
+
+    def test_a_router_model_is_refused_at_validation(self):
+        for model in ("coding-router-preview", "claude-coding-router-preview", "any-router-preview",
+                      "arena-router"):
+            def edit(doc, model=model):
+                doc["profiles"][0]["model"] = model
+            with self.subTest(model=model):
+                with self.assertRaisesRegex(cm.ManifestError, "router"):
+                    Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[arena_profile()], edit=edit)
+                with self.assertRaisesRegex(ct.TransportFailure, "router"):
+                    ct.arena_transport(model, {"max_output_tokens": 10}, key="k", timeout_s=1, opener=NoNetwork())
+
+    def test_a_402_is_a_failed_cell_with_no_key_or_body_leak(self):
+        fx = self.arena_fx()
+        body = json.dumps({"error": {"code": "paid_credits_required", "message": CANARY}}).encode("utf-8")
+        fx.http["arena"].respond = lambda b: http_error(402, body)
+        fx.runner().run()
+        failed = [c for c in fx.cells() if c["status"] == "failed"]
+        self.assertEqual(len(failed), 1)
+        cell = failed[0]
+        self.assertEqual((cell["reason_code"], cell["sent"]), ("http-error", True))
+        self.assertIn("402", cell["reason"])
+        self.assertEqual(cell["spend"]["basis"], "reservation-kept-usage-unknown")
+        exported = "".join(p.read_text() for p in fx.evidence.iterdir())
+        for needle in ("test-arena", "paid_credits_required", CANARY):
+            self.assertNotIn(needle, exported)
+            self.assertNotIn(needle, self.private_text(fx))
+
+    def test_an_observed_model_mismatch_is_recorded_as_observed(self):
+        for observed in ("arena-router", "gpt-6-luna-2026-10-01"):
+            with self.subTest(observed=observed):
+                fx = self.arena_fx()
+                fx.http["arena"].respond = lambda b, observed=observed: openai_doc(model=observed)
+                summary = fx.runner().run()
+                self.assertEqual(summary["status_counts"]["completed"], 10)
+                self.assertEqual({(c["requested_model"], c["observed_model"], c["observed_model_status"])
+                                  for c in fx.cells()}, {("gpt-6-luna", observed, "observed")})
+                self.assertEqual({(r["requested_model"], r["observed_model"]) for r in fx.records()},
+                                 {("gpt-6-luna", observed)})
+                self.assertIn(f"`{observed}`", (fx.evidence / "report.md").read_text())
+
+    def test_preflight_names_the_arena_key_variable(self):
+        fx = self.arena_fx()
+        missing = fx.runner(env={}).preflight()[0]
+        self.assertEqual((missing["key_variable"], missing["key_present"]), ("ARENA_API_KEY", False))
+        self.assertIn("ARENA_API_KEY is not set in the environment", missing["live_blockers"])
+        ready = fx.runner(run_id="mc-other").preflight()[0]
+        self.assertEqual((ready["key_present"], ready["live_blockers"]), (True, []))
+
+
+class ProviderStop(Temp):
+    def two_providers(self) -> Fixture:
+        return Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[arena_profile(), test_profiles()[0]])
+
+    def test_a_401_402_or_403_before_any_answer_stops_the_provider(self):
+        for code in (401, 402, 403):
+            with self.subTest(code=code):
+                fx = self.two_providers()
+                fx.http["arena"].respond = lambda b, code=code: http_error(code)
+                fx.runner().run()
+                arena = [c for c in fx.cells() if c["provider"] == "arena"]
+                self.assertEqual(len(fx.http["arena"].requests), 1)
+                self.assertEqual(sorted(c["status"] for c in arena), ["failed"] + ["refused"] * 9)
+                stopped = [c for c in arena if c["status"] == "refused"]
+                self.assertTrue(all(c["reason_code"] == "provider-stopped" and not c["sent"]
+                                    and f"HTTP {code}" in c["reason"] for c in stopped))
+                self.assertEqual(len([r for r in fx.records() if r["requested_model"] == "gpt-6-luna"]), 1)
+                self.assertEqual(len(fx.http["openai"].requests), 10)  # only that provider stops
+
+    def test_the_stop_reserves_no_further_allowance(self):
+        fx = self.two_providers()
+        fx.http["arena"].respond = lambda b: http_error(401)
+        fx.runner().run()
+        ledger = next((fx.private / rn.LEDGER_DIR).glob("arena-*.jsonl")).read_text().splitlines()
+        self.assertEqual(sum(1 for line in ledger if json.loads(line)["event"] == "reserve"), 1)
+
+    def test_an_auth_error_after_an_answer_does_not_stop_the_provider(self):
+        fx = self.two_providers()
+        calls = []
+
+        def respond(body):
+            calls.append(1)
+            return openai_doc(model=body["model"]) if len(calls) == 1 else http_error(402)
+        fx.http["arena"].respond = respond
+        fx.runner().run()
+        arena = [c for c in fx.cells() if c["provider"] == "arena"]
+        self.assertEqual(len(fx.http["arena"].requests), 10)
+        self.assertEqual(sorted(c["status"] for c in arena), ["completed"] + ["failed"] * 9)
+
+    def test_other_http_errors_do_not_stop_the_provider(self):
+        for code in (429, 500):
+            with self.subTest(code=code):
+                fx = self.two_providers()
+                fx.http["arena"].respond = lambda b, code=code: http_error(code)
+                fx.runner().run()
+                self.assertEqual(len(fx.http["arena"].requests), 10)
+
+    def test_the_stop_survives_a_resume(self):
+        fx = self.two_providers()
+        state = {"arena": 0, "crashed": False}
+
+        def factory(profile):
+            def call(prompt):
+                if profile["provider"] == "arena":
+                    state["arena"] += 1
+                    raise ct.TransportFailure("provider HTTP request failed with status 401; usage is unknown",
+                                              reason="http-error", sent=True, http_status=401)
+                if state["arena"] and not state["crashed"]:
+                    state["crashed"] = True
+                    raise SystemExit("simulated process death")
+                return ct.CallResult(PERFECT, "x", ct.null_counters(), "completed", "stop", {})
+            return call
+        with self.assertRaises(SystemExit):
+            fx.runner(transport_factory=factory).run()
+        self.assertTrue(state["crashed"])
+        fx.runner(transport_factory=factory).run()
+        self.assertEqual(state["arena"], 1)
+        arena = [c for c in fx.cells() if c["provider"] == "arena"]
+        self.assertEqual(sum(1 for c in arena if c["reason_code"] == "provider-stopped"), 9)
+
+
+class ManifestV2(Temp):
+    def load(self):
+        v1 = json.loads(cm.MANIFEST_PATH.read_text(encoding="utf-8"))
+        v2, checked = cm.load_manifest(V2_PATH)
+        return v1, v2, checked
+
+    def test_v2_is_frozen_and_valid_and_v1_is_untouched(self):
+        v1, v2, checked = self.load()
+        self.assertEqual(cm.load_manifest()[0]["manifest_sha256"], MANIFEST_V1_SHA256)
+        self.assertEqual((v2["manifest_id"], v2["status"]), ("holdshort-model-comparison-v2", "frozen"))
+        self.assertNotEqual(v2["manifest_sha256"], v1["manifest_sha256"])
+        self.assertEqual(len(checked["schedule"]), 80)
+        self.assertEqual(cm.main(["check", "--manifest", str(V2_PATH)]), 0)
+
+    def test_v2_keeps_v1_except_the_arena_moves(self):
+        v1, v2, _ = self.load()
+        for name in ("issues", "task_set", "answer_key", "policy_sources", "order_conditions", "repeats",
+                     "schedule_seed", "run_limits", "protocol"):
+            self.assertEqual(v2[name], v1[name], name)
+        old = {p["profile_id"]: p for p in v1["profiles"]}
+        new = {p["profile_id"]: p for p in v2["profiles"]}
+        for pid in ("claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "gemini-unresolved"):
+            self.assertEqual(new[pid], old[pid], pid)
+        self.assertEqual(v2["price_sheets"]["tools/prices-2.json"], v1["price_sheets"]["tools/prices-2.json"])
+        for pid in ("gpt-6-luna-medium", "gpt-6.1-sol-medium", "gpt-6-astra-medium"):
+            self.assertEqual((new[pid]["provider"], new[pid]["model"], new[pid]["settings"]),
+                             ("arena", old[pid]["model"], {"max_output_tokens": 16000, "reasoning_effort": "medium"}))
+            self.assertEqual(new[pid]["price"], {"sheet": "tools/comparison/prices-arena.json", "row": pid})
+        open_weight = new["deepseek-v4p1-flash-1017"]
+        self.assertEqual((open_weight["provider"], open_weight["model"]), ("arena", "deepseek-v4p1-flash-1017"))
+        self.assertEqual(sorted({p["provider"] for p in v2["profiles"]}), ["anthropic", "arena", "gemini"])
+        self.assertEqual(len(v2["profiles"]), len(v1["profiles"]))
+
+    def test_v2_prices_are_the_dashboard_rates(self):
+        _, v2, _ = self.load()
+        sheet = json.loads((REPO / "tools/comparison/prices-arena.json").read_text(encoding="utf-8"))
+        self.assertEqual(sheet["revision"], "arena-dashboard-2026-11-29")
+        self.assertEqual(v2["price_sheets"]["tools/comparison/prices-arena.json"]["revision"], sheet["revision"])
+        for profile in v2["profiles"]:
+            if profile["provider"] != "arena":
+                continue
+            row = sheet["profiles"][profile["price"]["row"]]
+            self.assertEqual((row["model"], (row["input_rate_per_mtok"], row["output_rate_per_mtok"])),
+                             (profile["model"], ARENA_RATES[profile["model"]]))
+            self.assertIn("owner's screenshot, 2026-11-29", row["bounds_source"])
+
+    def worst_case(self):
+        runner = rn.Runner(manifest_path=V2_PATH, live=False, env={}, private_dir=self.tmp / "p",
+                           evidence_dir=self.tmp / "e", run_id="r" * 80)  # the longest run id
+        totals = {}
+        for cell in runner.schedule:
+            profile = runner.profiles[cell["profile_id"]]
+            if profile["identity_status"] == "unresolved":
+                continue  # a recorded refusal: nothing is reserved or sent
+            prompt = cp.render_prompt(runner.bodies[cell["order_condition"]], runner._cell_id(cell))
+            _, row = rn.price_row(runner.manifest, profile, REPO)
+            usd = rn._usd(row, len(prompt.encode("utf-8")), profile["settings"]["max_output_tokens"])
+            totals[profile["provider"]] = totals.get(profile["provider"], 0.0) + usd
+        return runner.manifest, totals
+
+    def test_v2_worst_case_fits_the_budgets_and_the_notes_state_it(self):
+        manifest, totals = self.worst_case()
+        self.assertEqual(sorted(totals), ["anthropic", "arena"])
+        notes = " ".join(manifest["notes"])
+        for provider, usd in totals.items():
+            self.assertLessEqual(usd, BUDGETS[provider], provider)
+            self.assertIn(f"${math.ceil(usd * 100) / 100:.2f}", notes, provider)
+        self.assertLessEqual(sum(totals.values()), manifest["run_limits"]["max_usd"])
+        self.assertIn(f"${math.ceil(sum(totals.values()) * 100) / 100:.2f}", notes)
+
+    def test_v2_preflight_and_dry_run(self):
+        runner = rn.Runner(manifest_path=V2_PATH, live=False, env={}, private_dir=self.tmp / "p",
+                           evidence_dir=self.tmp / "e", run_id="mc-v2")
+        rows = {r["profile_id"]: r for r in runner.preflight()}
+        for pid in ("gpt-6-luna-medium", "gpt-6.1-sol-medium", "gpt-6-astra-medium", "deepseek-v4p1-flash-1017"):
+            self.assertEqual(rows[pid]["key_variable"], "ARENA_API_KEY")
+            self.assertIn("ARENA_API_KEY is not set in the environment", rows[pid]["live_blockers"])
+            self.assertTrue(any("'unqualified'" in b for b in rows[pid]["live_blockers"]))
+            self.assertFalse(any("unpriced" in b for b in rows[pid]["live_blockers"]))
+        self.assertTrue(all(rows[pid]["live_blockers"] for pid in rows), "the shipped plan must not be live-ready")
+        summary = runner.run()
+        self.assertEqual((summary["status_counts"]["completed"], summary["status_counts"]["refused"]), (70, 10))
+
+    def test_the_regression_gate_checks_both_manifests(self):
+        import run_regression
+        checks = [cmd for _, cmd in run_regression.CHECKS if "tools/comparison_manifest.py" in cmd]
+        self.assertIn([sys.executable, "tools/comparison_manifest.py", "check"], checks)
+        self.assertIn([sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
+                       "tools/comparison/manifest-v2.json"], checks)
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):
@@ -1676,6 +1974,14 @@ class GuardRemoval(unittest.TestCase):
     def test_gemini_received_document_guard(self):
         self.assert_needed(ThirdReview, "test_a_refused_gemini_document_is_kept_with_its_observed_model",
                            mock.patch.object(ct, "_gemini_received", lambda doc: {}))
+
+    def test_router_model_guard(self):
+        self.assert_needed(Arena, "test_a_router_model_is_refused_at_validation",
+                           mock.patch.object(cm, "guard_router", lambda model, what: None))
+
+    def test_provider_stop_guard(self):
+        self.assert_needed(ProviderStop, "test_a_401_402_or_403_before_any_answer_stops_the_provider",
+                           mock.patch.object(rn.Runner, "_provider_stops", lambda self: {}))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",

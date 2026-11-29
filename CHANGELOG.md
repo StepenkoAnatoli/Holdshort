@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Arena as a fifth comparison provider** (docs/MODEL_COMPARISON_RUNBOOK.md). Provider `arena` sends the OpenAI
+  Responses payload unchanged to `https://api.arena.ai/v1/responses` with `ARENA_API_KEY`; its record
+  (`tools/comparison/authorizations/arena.json`) ships `unqualified` and pins that endpoint. Router models are refused
+  as profiles. A new frozen `tools/comparison/manifest-v2.json` runs the three GPT profiles and
+  `deepseek-v4p1-flash-1017` (the open-weight arm, #60) through Arena, priced from
+  `tools/comparison/prices-arena.json` (Arena dashboard, 2026-11-29); Claude and Gemini are as in v1, and the
+  gate checks both manifests. An HTTP 401, 402 or 403 before any answered cell now stops that provider for the
+  rest of the run (OpenAI, Arena and local transports).
+
 - **Final-review fixes (2026-11-29).**
   - Two stale launch protocols: the run-4 protocols for research-collect and docs-mechanical, and LAUNCH.md's table,
     named the T1 packs as they were before #131's last fix, with old manifest hashes and old bases. Both are updated.

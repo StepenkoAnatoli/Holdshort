@@ -12,6 +12,9 @@ refuses, naming the field, when:
     sheet) changed;
   * a profile declares a setting its provider transport does not model (an
     undeclared setting is never dropped or passed through);
+  * a profile names a router model (`arena-router`, or an id ending in
+    `router-preview`): a router hides which model served the request, so its
+    identity is unobservable;
   * fewer than five fresh-context repeats are declared, an order condition is
     not a permutation of the task set, or the schedule differs from the one the
     seed derives;
@@ -44,11 +47,12 @@ except ImportError:
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = REPO_ROOT / "tools" / "comparison" / "manifest-v1.json"
 MIN_REPEATS = 5
-PROVIDERS = ("openai", "anthropic", "gemini", "local")
+PROVIDERS = ("openai", "anthropic", "gemini", "local", "arena")
 # The settings each transport maps onto its request. Anything else refuses here and
 # again in the transport, so a setting cannot ride along undeclared.
 ALLOWED_SETTINGS = {
     "openai": {"max_output_tokens", "reasoning_effort"},
+    "arena": {"max_output_tokens", "reasoning_effort"},  # the OpenAI Responses payload at api.arena.ai
     "anthropic": {"max_output_tokens"},       # dispatch_adapter's qualified plain-text scope: no thinking,
                                               # no system prompt, no cache_control (CLAUDE.md)
     "gemini": {"max_output_tokens", "temperature"},
@@ -64,6 +68,8 @@ TOP_FIELDS = {"schema_version", "manifest_id", "issues", "status", "frozen_at", 
               "policy_sources", "order_conditions", "repeats", "schedule_seed", "schedule_sha256",
               "run_limits", "price_sheets", "profiles", "protocol", "harness", "notes", "manifest_sha256"}
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}")
+# Router models answer as `arena-router` and hide which model served the request.
+ROUTER_MODEL = re.compile(r"arena-router|.*router-preview")
 
 
 class ManifestError(ValueError):
@@ -103,6 +109,13 @@ def guard_digest(doc: dict) -> None:
     if manifest_digest(doc) != doc["manifest_sha256"]:
         _refuse("manifest changed after freeze (manifest_sha256 mismatch); a changed plan is a new "
                 "manifest with a new id")
+
+
+def guard_router(model, what: str) -> None:
+    """Refuse a router model id: the model that answers is not observable, so it is no comparison profile."""
+    if type(model) is str and ROUTER_MODEL.fullmatch(model):
+        _refuse(f"{what}: {model} is a router model; it hides which model served the request, so its "
+                "identity is unobservable and it cannot be a comparison profile")
 
 
 def guard_settings(profile: dict) -> None:
@@ -145,6 +158,7 @@ def _profile(profile, sheets: dict) -> None:
             _refuse(f"profile {pid}: an unresolved profile names no model")
     elif type(profile["model"]) is not str or not TOKEN.fullmatch(profile["model"]):
         _refuse(f"profile {pid}: model must be a short visible token")
+    guard_router(profile["model"], f"profile {pid}")
     if profile["provider"] == "anthropic":
         if type(profile["adapter_profile"]) is not str:
             _refuse(f"profile {pid}: an anthropic profile names its dispatch_adapter profile")
