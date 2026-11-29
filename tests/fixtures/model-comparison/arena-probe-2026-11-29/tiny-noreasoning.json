@@ -1,0 +1,116 @@
+{
+ "access_programs": null,
+ "background": false,
+ "billing": {
+  "payer": "developer"
+ },
+ "completed_at": 1795975620,
+ "created_at": 1795975620,
+ "error": null,
+ "frequency_penalty": 0.0,
+ "id": "resp_03500aa608c543bc016b0c69c4292087d1be167f3614c2ef65",
+ "image": {
+  "context_compression": "disabled"
+ },
+ "incomplete_details": null,
+ "input_transformations": [],
+ "instructions": null,
+ "max_output_tokens": 256,
+ "max_tool_calls": null,
+ "metadata": {},
+ "model": "arena-router",
+ "moderation": null,
+ "object": "response",
+ "output": [
+  {
+   "content": [],
+   "encrypted_content": "redacted-opaque-encrypted-reasoning",
+   "id": "rs_03500aa608c543bc016b0c69c4b3c887d1a8286658aa819c45",
+   "summary": [],
+   "type": "reasoning"
+  },
+  {
+   "content": [
+    {
+     "annotations": [],
+     "logprobs": [],
+     "text": "ok",
+     "type": "output_text"
+    }
+   ],
+   "id": "msg_03500aa608c543bc016b0c69c4b86487d18edfcb17c3f9c532",
+   "phase": "final_answer",
+   "role": "assistant",
+   "status": "completed",
+   "type": "message"
+  }
+ ],
+ "parallel_tool_calls": true,
+ "presence_penalty": 0.0,
+ "previous_response_id": null,
+ "prompt_cache_key": null,
+ "prompt_cache_retention": "24h",
+ "reasoning": {
+  "context": "all_turns",
+  "effort": "medium",
+  "mode": "standard",
+  "summary": null
+ },
+ "safety_identifier": "osi_redacted",
+ "service_tier": "default",
+ "status": "completed",
+ "store": false,
+ "temperature": 1.0,
+ "text": {
+  "format": {
+   "type": "text"
+  },
+  "verbosity": "medium"
+ },
+ "tool_choice": "auto",
+ "tool_usage": {
+  "image_gen": {
+   "input_tokens": 0,
+   "input_tokens_details": {
+    "image_tokens": 0,
+    "text_tokens": 0
+   },
+   "output_tokens": 0,
+   "output_tokens_details": {
+    "image_tokens": 0,
+    "text_tokens": 0
+   },
+   "total_tokens": 0
+  },
+  "web_search": {
+   "num_requests": 0
+  }
+ },
+ "tools": [],
+ "top_logprobs": 0,
+ "top_p": 0.98,
+ "truncation": "disabled",
+ "usage": {
+  "cost": 9.299999999999999e-06,
+  "cost_details": {
+   "upstream_inference_completions_cost": 8e-06,
+   "upstream_inference_cost": 9.299999999999999e-06,
+   "upstream_inference_prompt_cost": 1.3e-06
+  },
+  "input_tokens": 13,
+  "input_tokens_details": {
+   "cache_write_tokens": 0,
+   "cache_write_tokens_details": {
+    "ttl_12h_tokens": 0,
+    "ttl_30m_tokens": 0
+   },
+   "cached_tokens": 0
+  },
+  "output_tokens": 16,
+  "output_tokens_details": {
+   "reasoning_tokens": 9
+  },
+  "total_tokens": 29
+ },
+ "user": null
+}

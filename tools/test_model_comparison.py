@@ -28,6 +28,15 @@ folder. What this pins:
     `--smoke`, the identity check (exact id or one dated suffix; anything else is
     an unscored identity-mismatch that stops the profile), the echoed reasoning
     effort, nonzero cached input in the report.
+  * the live probe of 2026-11-29: every comparison HTTP request sends the fixed `ct.USER_AGENT` (`holdshort-model-comparison/1`)
+    User-Agent (Arena's Cloudflare front refuses urllib's default with a 403); the real Arena Responses
+    document parses; Arena's automatic cache writes are a cell counter priced at the row's cache-write rate and
+    reserved at max(input, write), its `usage.cost` is recorded and reconciled; manifest-v3 is v2 with
+    prices-arena-2.json, and v1, v2 and their sheets stay byte-identical.
+  * the router black-box exhibit (manifest-router-1): guard_router stays the default refusal, exempting only a
+    `kind: "router"` profile in a router exhibit; its identity is `arena-router` exactly, never a model's and
+    never satisfying one; it reserves a $0.25 ceiling and settles to the reported `usage.cost`, and a missing or
+    malformed cost stops it; its report section stands apart from the model tables and paired differences.
 
 `GuardRemoval` patches each guard out and shows the test that pins it then fails.
 """
@@ -46,6 +55,8 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+import urllib.request
+import urllib.response
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -65,6 +76,7 @@ import comparison_packet as cp  # noqa: E402
 import comparison_report as cr  # noqa: E402
 import comparison_runner as rn  # noqa: E402
 import comparison_transports as ct  # noqa: E402
+import dispatch_core as dc  # noqa: E402
 import dispatch_adapter as da  # noqa: E402
 import gemini_adapter as ga  # noqa: E402
 import usage_attribution as ua  # noqa: E402
@@ -211,7 +223,9 @@ class Fixture:
                   "tools/comparison/prices-arena.json": {"revision": "arena-test-1", "currency": "USD", "profiles": {
                       "arena-test": {"model": "gpt-6-luna", "input_rate_per_mtok": 0.1, "output_rate_per_mtok": 0.5},
                       "arena-open-test": {"model": "deepseek-v4p1-flash-1017", "input_rate_per_mtok": 0.3,
-                                          "output_rate_per_mtok": 1.2}}}}
+                                          "output_rate_per_mtok": 1.2},
+                      "arena-sol-test": {"model": "gpt-6.1-sol", "input_rate_per_mtok": 2.0,
+                                         "output_rate_per_mtok": 10.0, "cache_write_rate_per_mtok": 2.5}}}}
         for name, sheet in sheets.items():
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             (self.root / name).write_text(json.dumps(sheet), encoding="utf-8")
@@ -1576,6 +1590,314 @@ class Arena(Temp):
         self.assertEqual((ready["key_present"], ready["live_blockers"]), (True, []))
 
 
+class UserAgent(unittest.TestCase):
+    """The HTTP transports name themselves. Arena's edge refuses urllib's default `Python-urllib/3.x` agent with
+    HTTP 403 (Cloudflare error 1010; observed 2026-11-29 on GET /v1/models and POST /v1/responses), which would stop
+    the provider at its first cell. Every request the Responses and local transports build carries USER_AGENT."""
+
+    def test_the_agent_is_a_fixed_product_token(self):
+        self.assertRegex(ct.USER_AGENT, r"^holdshort-model-comparison/[0-9]+$")
+
+    def test_arena_openai_and_local_requests_carry_it(self):
+        for name, build in (
+                ("arena", lambda http: ct.arena_transport("gpt-6-luna", {"max_output_tokens": 10}, key="k",
+                                                          timeout_s=1, opener=http)),
+                ("openai", lambda http: ct.openai_transport("gpt-6-luna", {"max_output_tokens": 10}, key="k",
+                                                            timeout_s=1, opener=http)),
+                ("local", lambda http: ct.local_transport("local-model", {"max_output_tokens": 10},
+                                                          base_url="http://127.0.0.1:8080/v1", key=None,
+                                                          timeout_s=1, opener=http))):
+            with self.subTest(provider=name):
+                http = FakeHTTP(lambda body: openai_doc(model=body["model"]))
+                try:
+                    build(http)("hello")
+                except ct.TransportFailure:
+                    pass  # the local fake answers in the Responses shape; only the request matters here
+                self.assertEqual(http.requests[0]["headers"].get("user-agent"), ct.USER_AGENT)
+
+    def test_urllib_keeps_it_instead_of_its_default(self):
+        """Through the real opener (dc.build_opener), the request reaches the socket layer with USER_AGENT,
+        not `Python-urllib/3.x`."""
+        seen = []
+
+        class Capture(urllib.request.BaseHandler):
+            handler_order = 100  # before the real HTTPS handler; nothing leaves the process
+
+            def https_open(self, request):
+                seen.append(dict(request.header_items()))
+                response = urllib.response.addinfourl(
+                    io.BytesIO(json.dumps(openai_doc(model="gpt-6-luna")).encode()), {}, request.full_url, 200)
+                response.msg = "OK"
+                return response
+
+        opener = dc.build_opener()
+        opener.add_handler(Capture())
+        ct.arena_transport("gpt-6-luna", {"max_output_tokens": 10}, key="k", timeout_s=1, opener=opener)("hello")
+        self.assertEqual({k.lower(): v for k, v in seen[0].items()}.get("user-agent"), ct.USER_AGENT)
+
+
+class ArenaResponseShape(unittest.TestCase):
+    """The envelope Arena actually returned on 2026-11-29 (two owner-approved `coding-router-preview` probes; keys
+    and value types copied, content synthetic): extra usage keys (`cost`, `cost_details`, `cache_write_tokens`
+    within `input_tokens_details`), `tool_usage`, several reasoning items before the message, and a `reasoning` echo
+    with `context` and `mode`. parse_openai reads it unchanged; the router's `arena-router` stays a mismatch."""
+
+    @staticmethod
+    def arena_doc(model):
+        doc = openai_doc(model=model, usage={
+            "cost": 0.1148, "cost_details": {"upstream_inference_cost": 0.1148,
+                                             "upstream_inference_prompt_cost": 0.0328,
+                                             "upstream_inference_completions_cost": 0.0819},
+            "input_tokens": 13140, "input_tokens_details": {
+                "cache_write_tokens": 13137, "cache_write_tokens_details": {"ttl_12h_tokens": 0,
+                                                                            "ttl_30m_tokens": 13137},
+                "cached_tokens": 0},
+            "output_tokens": 8194, "output_tokens_details": {"reasoning_tokens": 5866}, "total_tokens": 21334})
+        doc["output"] = [{"type": "reasoning", "summary": []}] * 12 + doc["output"][-1:]
+        doc.update(object="response", reasoning={"context": "all_turns", "effort": "max", "mode": "standard",
+                                                 "summary": None},
+                   prompt_cache_retention="24h", service_tier="default", store=False, input_transformations=[],
+                   tool_usage={"web_search": {"num_requests": 0}}, incomplete_details=None)
+        return doc
+
+    def test_a_direct_model_answer_in_arenas_shape_parses(self):
+        result = ct.parse_openai(self.arena_doc("gpt-6-luna"), requested="gpt-6-luna", requested_effort="medium")
+        self.assertEqual(result.text, PERFECT)
+        self.assertEqual(result.counters, {"input_tokens": 13140, "cached_input_tokens": 0, "output_tokens": 8194,
+                                           "reasoning_output_tokens": 5866})
+        self.assertEqual(result.identity, "exact")
+        self.assertEqual(result.echo, {"reasoning_effort_echoed": True, "reasoning_effort": "max",
+                                       "reasoning_effort_differs": True})
+
+    def test_the_router_shape_is_an_unscored_mismatch_with_its_counters(self):
+        with self.assertRaises(ct.TransportFailure) as caught:
+            ct.parse_openai(self.arena_doc("arena-router"), requested="coding-router-preview",
+                            requested_effort="medium")
+        failure = caught.exception
+        self.assertEqual((failure.reason, failure.status, failure.observed_model),
+                         ("identity-mismatch", "completed", "arena-router"))
+        self.assertEqual(failure.counters["output_tokens"], 8194)
+
+    def test_the_cell_header_leads_the_prompt_so_no_two_cells_share_a_cached_prefix(self):
+        """Arena retains a prompt cache for 24 h (`prompt_cache_retention`); a prefix cache matches from the first
+        token, and each cell's prompt differs within its first line, so no cell is served warm from another."""
+        one, two = cp.render_prompt("packet body", "mc-a--p--1"), cp.render_prompt("packet body", "mc-a--p--2")
+        first_difference = next(i for i, (a, b) in enumerate(zip(one, two)) if a != b)
+        self.assertLess(first_difference, 100)
+        self.assertLess(first_difference, one.index("\n"))
+
+
+class PrivateTaskSet(Temp):
+    """A held-out task set and key kept outside the public repository: the manifest pins them by digest under
+    `private_path`, resolved against HOLDSHORT_PRIVATE_TASKS_DIR, so a frozen manifest is published without the
+    cases. CI, which has no private files, checks such a manifest with `check --structure-only`."""
+
+    TASKS_NAME, KEY_NAME = "heldout/tasks.json", "heldout/key.json"
+
+    def private_fx(self, *, kinds=("private", "private")) -> tuple[Fixture, dict]:
+        tasks_dir = Path(tempfile.mkdtemp(dir=self.tmp)) / "private-tasks"
+        (tasks_dir / "heldout").mkdir(parents=True)
+        shutil.copyfile(REPO / "tests/fixtures/model-comparison/tasks-v1.json", tasks_dir / self.TASKS_NAME)
+        shutil.copyfile(REPO / "tests/fixtures/model-comparison/answer-key-v1.json", tasks_dir / self.KEY_NAME)
+        env = {**ENV, cm.PRIVATE_TASKS_ENV: str(tasks_dir)}
+
+        def edit(doc):
+            for name, kind, private in (("task_set", kinds[0], self.TASKS_NAME), ("answer_key", kinds[1],
+                                                                                  self.KEY_NAME)):
+                if kind == "private":
+                    doc[name] = {"private_path": private, "sha256": None}
+        with mock.patch.dict(os.environ, {cm.PRIVATE_TASKS_ENV: str(tasks_dir)}):
+            fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), edit=edit)
+        return fx, env
+
+    def test_freeze_pins_the_private_files_by_digest_and_never_their_path_in_the_repository(self):
+        fx, env = self.private_fx()
+        self.assertEqual(set(fx.manifest["task_set"]), {"private_path", "sha256"})
+        self.assertEqual(fx.manifest["task_set"]["sha256"],
+                         cp.lf_sha256((Path(env[cm.PRIVATE_TASKS_ENV]) / self.TASKS_NAME).read_bytes()))
+        self.assertFalse((fx.root / self.TASKS_NAME).exists())
+
+    def test_a_dry_run_reads_the_private_set_and_exports_none_of_its_text(self):
+        fx, env = self.private_fx()
+        summary = fx.runner(live=False, env=env).run()
+        self.assertEqual(summary["status_counts"]["completed"], len(fx.manifest["profiles"]) * 10)
+        exported = "".join(f.read_text(errors="replace") for f in fx.evidence.rglob("*") if f.is_file())
+        for case in TASKS["cases"]:
+            with self.subTest(case=case["id"]):
+                self.assertNotIn(case["prompt"][:60], exported)
+        run = json.loads((fx.evidence / "run.json").read_text())
+        self.assertEqual(run["task_set_sha256"], fx.manifest["task_set"]["sha256"])
+
+    def test_without_the_private_directory_the_manifest_refuses_and_names_the_variable(self):
+        fx, env = self.private_fx()
+        env = {k: v for k, v in env.items() if k != cm.PRIVATE_TASKS_ENV}
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(cm.PRIVATE_TASKS_ENV, None)
+            with self.assertRaisesRegex(cm.ManifestError, cm.PRIVATE_TASKS_ENV):
+                fx.runner(live=False, env=env)
+
+    def test_the_private_directory_must_be_absolute_and_outside_the_repository(self):
+        fx, env = self.private_fx()
+        inside = fx.root / "private-in-repo"
+        shutil.copytree(env[cm.PRIVATE_TASKS_ENV], inside)
+        for bad, why in (("relative/dir", "absolute"), (str(inside), "outside the repository")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(cm.ManifestError, why):
+                fx.runner(live=False, env={**env, cm.PRIVATE_TASKS_ENV: bad})
+
+    def test_a_private_path_must_stay_inside_the_private_directory(self):
+        ref = {"private_path": "../escape.json", "sha256": "0" * 64}
+        for bad in ("../escape.json", "/etc/passwd", "a/../../b.json", ""):
+            with self.subTest(bad=bad), self.assertRaises(cm.ManifestError):
+                cm.pinned_path({**ref, "private_path": bad}, REPO, {cm.PRIVATE_TASKS_ENV: str(self.tmp)})
+
+    def test_the_task_set_and_key_must_be_both_private_or_both_public(self):
+        for kinds in (("private", "public"), ("public", "private")):
+            with self.subTest(kinds=kinds), self.assertRaisesRegex(cm.ManifestError, "both"):
+                self.private_fx(kinds=kinds)
+
+    def test_a_changed_private_file_refuses(self):
+        fx, env = self.private_fx()
+        path = Path(env[cm.PRIVATE_TASKS_ENV]) / self.KEY_NAME
+        path.write_text(path.read_text().replace('"U01"', '"U01" ', 1))
+        with self.assertRaises(cm.ManifestError):
+            fx.runner(live=False, env=env)
+
+    def test_render_and_rescore_read_the_private_set_too(self):
+        fx, env = self.private_fx()
+        with mock.patch.dict(os.environ, {cm.PRIVATE_TASKS_ENV: env[cm.PRIVATE_TASKS_ENV]}):
+            prompt = rn.render_manual(fx.manifest_path, "canonical", "manual-1", fx.root)
+        self.assertIn(TASKS["cases"][0]["prompt"][:60], prompt)
+
+    def test_structure_only_check_verifies_digest_and_schedule_without_the_cases(self):
+        fx, env = self.private_fx()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stdout(out):
+            os.environ.pop(cm.PRIVATE_TASKS_ENV, None)
+            code = cm.main(["check", "--manifest", str(fx.manifest_path), "--root", str(fx.root), "--structure-only"])
+            self.assertEqual(code, 0)
+            self.assertIn("structure only", out.getvalue())
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cm.main(["check", "--manifest", str(fx.manifest_path), "--root", str(fx.root)]), 2)
+        doc = json.loads(fx.manifest_path.read_text())
+        doc["repeats"] = 6
+        fx.manifest_path.write_text(json.dumps(doc))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cm.main(["check", "--manifest", str(fx.manifest_path), "--root", str(fx.root),
+                                      "--structure-only"]), 2)
+
+
+class PrivateTaskSetReview(Temp):
+    """Fable review of the private-set change (2026-11-29): structure-only checks what it can, containment is
+    checked on the final file, a private run's report never borrows the public key, and paths are not printed."""
+
+    TASKS_NAME, KEY_NAME = PrivateTaskSet.TASKS_NAME, PrivateTaskSet.KEY_NAME
+    private_fx = PrivateTaskSet.private_fx
+
+    def check_structure(self, fx, edit):
+        doc = json.loads(fx.manifest_path.read_text())
+        edit(doc)
+        doc["schedule_sha256"] = cp.canonical_sha256(cm.derive_schedule(doc))
+        doc["manifest_sha256"] = cm.manifest_digest(doc)
+        fx.manifest_path.write_text(json.dumps(doc))
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            return cm.main(["check", "--manifest", str(fx.manifest_path), "--root", str(fx.root),
+                            "--structure-only"])
+
+    def test_structure_only_still_checks_the_public_policy_sources_and_the_case_orders(self):
+        fx, _ = self.private_fx()
+        source = next(iter(fx.manifest["policy_sources"]))
+        edits = {
+            "policy digest": lambda doc: doc["policy_sources"].update({source: "0" * 64}),
+            "policy not a dict": lambda doc: doc.update(policy_sources="x"),
+            "order not a list": lambda doc: doc["order_conditions"][0].update(case_order="garbage"),
+            "duplicate case": lambda doc: doc["order_conditions"][0].update(
+                case_order=doc["order_conditions"][0]["case_order"][:-1] + doc["order_conditions"][0]["case_order"][:1]),
+            "orders cover different cases": lambda doc: doc["order_conditions"][1].update(
+                case_order=doc["order_conditions"][1]["case_order"][:-1] + ["Z99"]),
+        }
+        for name, edit in edits.items():
+            with self.subTest(edit=name):
+                fresh, _ = self.private_fx()
+                self.assertEqual(self.check_structure(fresh, edit), 2)
+
+    def test_structure_only_checks_private_path_syntax_and_digest_format(self):
+        """Codex P2 on #139: a bad private_path or a malformed digest refuses without the private files."""
+        for name, edit in {
+            "traversal": lambda doc: doc["task_set"].update(private_path="../tasks.json"),
+            "absolute": lambda doc: doc["answer_key"].update(private_path="/etc/key.json"),
+            "bad digest": lambda doc: doc["task_set"].update(sha256="not-a-digest"),
+            "short digest": lambda doc: doc["answer_key"].update(sha256="ab" * 31),
+        }.items():
+            with self.subTest(edit=name):
+                fresh, _ = self.private_fx()
+                self.assertEqual(self.check_structure(fresh, edit), 2)
+
+    def test_structure_only_output_names_what_it_did_not_verify(self):
+        fx, _ = self.private_fx()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stdout(out):
+            os.environ.pop(cm.PRIVATE_TASKS_ENV, None)
+            cm.main(["check", "--manifest", str(fx.manifest_path), "--root", str(fx.root), "--structure-only"])
+        for words in ("task set and answer key were not read", "case ids", "key's coverage"):
+            self.assertIn(words, out.getvalue())
+
+    def test_a_private_file_that_resolves_into_the_repository_refuses(self):
+        outside = Path(tempfile.mkdtemp(dir=self.tmp))
+        (outside / "link").symlink_to(REPO / "tests/fixtures/model-comparison")
+        for base, relative in ((REPO.parent, f"{REPO.name}/tests/fixtures/model-comparison/tasks-v1.json"),
+                               (outside, "link/tasks-v1.json")):
+            with self.subTest(relative=relative), self.assertRaisesRegex(cm.ManifestError, "outside the repository"):
+                cm.pinned_path({"private_path": relative, "sha256": "0" * 64}, REPO,
+                               {cm.PRIVATE_TASKS_ENV: str(base)})
+
+    def test_a_private_file_that_resolves_outside_the_private_directory_refuses(self):
+        base, elsewhere = Path(tempfile.mkdtemp(dir=self.tmp)), Path(tempfile.mkdtemp(dir=self.tmp))
+        (base / "away").symlink_to(elsewhere)
+        with self.assertRaisesRegex(cm.ManifestError, "inside the private task directory"):
+            cm.pinned_path({"private_path": "away/tasks.json", "sha256": "0" * 64}, REPO,
+                           {cm.PRIVATE_TASKS_ENV: str(base)})
+
+    def test_a_name_with_a_control_character_refuses_cleanly(self):
+        for bad in ("a\u0000b.json", "a\nb.json", "a b.json", "C:x.json"):
+            with self.subTest(bad=bad), self.assertRaises(cm.ManifestError):
+                cm.pinned_path({"private_path": bad, "sha256": "0" * 64}, REPO, {cm.PRIVATE_TASKS_ENV: str(self.tmp)})
+
+    def test_freeze_names_a_missing_private_file_without_its_directory(self):
+        base = Path(tempfile.mkdtemp(dir=self.tmp)) / "secret-dir"
+        base.mkdir()
+        doc = json.loads(cm.MANIFEST_PATH.read_text())
+        doc.update(status="draft", frozen_at=None, schedule_sha256=None, manifest_sha256=None,
+                   task_set={"private_path": "missing-tasks.json", "sha256": None},
+                   answer_key={"private_path": "missing-key.json", "sha256": None})
+        with self.assertRaises(cm.ManifestError) as caught:
+            cm.freeze(doc, REPO, env={cm.PRIVATE_TASKS_ENV: str(base)})
+        self.assertIn("missing-tasks.json", str(caught.exception))
+        self.assertNotIn("secret-dir", str(caught.exception))
+
+    def test_a_private_runs_report_never_borrows_the_public_keys_totals(self):
+        fx, env = self.private_fx()
+        fx.runner(live=False, env=env).run()
+        cells = [{**c, "score": None} for c in fx.cells()]
+        run = json.loads((fx.evidence / "run.json").read_text())
+        public = cp.dimension_totals(cp.load_key())
+        report = cr.build_report(fx.evidence, cells=cells)
+        self.assertEqual(run["answer_key_sha256"], cp.lf_sha256(cp.KEY_PATH.read_bytes()))  # v1 copy: same digest
+        scheduled = f"0/{public['route'] * 10} "  # route items in a profile's 10 scheduled cells, none answered
+        self.assertIn(scheduled, report)
+        run["answer_key_sha256"] = "f" * 64  # a held-out key
+        (fx.evidence / "run.json").write_text(json.dumps(run))
+        report = cr.build_report(fx.evidence, cells=cells)
+        self.assertNotIn(scheduled, report)
+
+    def test_rescore_reads_the_private_key(self):
+        fx, env = self.private_fx()
+        fx.runner(live=False, env=env, run_id="mc-private-rescore").run()
+        runner = fx.runner(live=False, env=env, run_id="mc-private-rescore")
+        with contextlib.redirect_stdout(io.StringIO()):
+            runner.rescore()
+        self.assertTrue(list(fx.evidence.glob("cells-rescore-*.jsonl")))
+
+
 class ProviderStop(Temp):
     def two_providers(self) -> Fixture:
         return Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[arena_profile(), test_profiles()[0]])
@@ -1750,6 +2072,33 @@ class ManifestV2(Temp):
         self.assertIn([sys.executable, "tools/comparison_manifest.py", "check"], checks)
         self.assertIn([sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
                        "tools/comparison/manifest-v2.json"], checks)
+
+
+class HeldoutManifest(unittest.TestCase):
+    """The shipped held-out manifest: frozen, private pins only, no free-tier Gemini profile, and checked by the
+    gate with --structure-only (CI has no private files)."""
+    PATH = TOOLS / "comparison" / "manifest-heldout-v1.json"
+
+    def test_the_gate_checks_it_structure_only(self):
+        import run_regression
+        checks = [cmd for _, cmd in run_regression.CHECKS if "tools/comparison_manifest.py" in cmd]
+        self.assertIn([sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
+                       "tools/comparison/manifest-heldout-v1.json", "--structure-only"], checks)
+
+    def test_it_is_frozen_and_passes_structure_only_without_the_private_files(self):
+        with mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stdout(io.StringIO()):
+            os.environ.pop(cm.PRIVATE_TASKS_ENV, None)
+            self.assertEqual(cm.main(["check", "--manifest", str(self.PATH), "--structure-only"]), 0)
+        doc = json.loads(self.PATH.read_text())
+        self.assertEqual(doc["status"], "frozen")
+
+    def test_it_pins_only_private_files_and_sends_nothing_to_gemini(self):
+        doc = json.loads(self.PATH.read_text())
+        for name in ("task_set", "answer_key"):
+            self.assertEqual(set(doc[name]), {"private_path", "sha256"})
+            self.assertFalse((REPO / doc[name]["private_path"]).exists())
+        self.assertNotIn("gemini", {p["provider"] for p in doc["profiles"]})
+        self.assertEqual(doc["run_limits"]["max_calls"], len(doc["profiles"]) * 2 * doc["repeats"])
 
 
 # --------------------------------------------------------------------------- gap audit and break test (2026-11-29)
@@ -3024,6 +3373,880 @@ class GeminiResolved(Temp):
         self.assertTrue(row["live_blockers"])  # the shipped records stay unqualified
 
 
+# --------------------------------------------------------------------------- live probe of 2026-11-29: User-Agent
+
+class CaptureHandler(urllib.request.BaseHandler):
+    """A handler that answers every http(s) request itself, after urllib's own request processors ran (so the
+    opener's default headers are on the request it sees); no socket is opened."""
+
+    handler_order = 100  # before HTTPHandler / HTTPSHandler, which would open a connection
+
+    def __init__(self, body):
+        self.body = body
+        self.requests = []
+
+    def _answer(self, request):
+        self.requests.append(request)
+        response = Response(json.dumps(self.body).encode("utf-8"))
+        response.code, response.msg = 200, "OK"
+        response.info = lambda: {}
+        return response
+
+    http_open = https_open = _answer
+
+
+class UserAgentRun(Temp):
+    """Arena's Cloudflare front answers HTTP 403 (`error code: 1010`) to urllib's default `Python-urllib/3.x`
+    User-Agent: every comparison HTTP request names the harness instead (live probe, 2026-11-29)."""
+
+    def test_the_user_agent_is_one_fixed_constant(self):
+        self.assertNotIn("Python-urllib", ct.USER_AGENT)
+        self.assertEqual(sum(1 for line in Path(ct.__file__).read_text().splitlines()
+                             if line.startswith("USER_AGENT = ")), 1)
+
+    def test_arena_openai_and_local_requests_send_it(self):
+        fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[arena_profile(), test_profiles()[0],
+                                                                      test_profiles()[3]])
+        fx.runner().run()
+        for provider in ("arena", "openai", "local"):
+            requests = fx.http[provider].requests
+            self.assertEqual(len(requests), 10, provider)
+            for request in requests:
+                self.assertEqual(request["headers"]["user-agent"], ct.USER_AGENT, provider)
+                self.assertEqual(request["headers"]["content-type"], "application/json", provider)
+        self.assertEqual(fx.http["arena"].requests[0]["headers"]["authorization"], "Bearer test-arena")
+
+    def test_a_real_opener_does_not_add_the_python_default(self):
+        # through a real OpenerDirector, whose request processors add `Python-urllib/3.x` unless one is set
+        handler = CaptureHandler(openai_doc(model="gpt-6-luna"))
+        opener = urllib.request.build_opener(handler)
+        call = ct.arena_transport("gpt-6-luna", {"max_output_tokens": 10}, key="k", timeout_s=1, opener=opener)
+        self.assertEqual(call("hello").status, "completed")
+        (request,) = handler.requests
+        self.assertEqual(request.get_header("User-agent"), ct.USER_AGENT)
+        self.assertNotIn("Python-urllib", json.dumps(request.header_items()))
+
+    def test_a_caller_header_cannot_replace_it(self):
+        handler = CaptureHandler({"ok": True})
+        ct._post_json("https://api.arena.ai/v1/responses", {}, {"User-Agent": "Python-urllib/3.12"}, timeout_s=1,
+                      opener=urllib.request.build_opener(handler))
+        self.assertEqual(handler.requests[0].get_header("User-agent"), ct.USER_AGENT)
+
+
+# --------------------------------------------------------------------------- live probe of 2026-11-29: Arena cost
+
+PROBE_DIR = REPO / "tests" / "fixtures" / "model-comparison" / "arena-probe-2026-11-29"
+V3_PATH = TOOLS / "comparison" / "manifest-v3.json"
+# committed live evidence pins v2 and its sheets: they stay byte-identical (sha256 of the files as committed)
+V2_FILE_SHA256 = "7e2b29a58113616f301d470bee0422d26384cc29a6b970db6354a4e32db1b9ca"
+V2_MANIFEST_SHA256 = "1195105b3148510d93d4bdfa37eea816aafd6f027b8f0422971cddb71487790e"
+V1_FILE_SHA256 = "81a7ed66ac7865ceb54bd96f9df846ed387d516a69407ffc29daa7c4146735ad"
+PRICES_ARENA_SHA256 = "0b1fb58fefc320b83f3be4667a6c250e004575cca2ae51a053b2f32d833e644c"
+# the Arena dashboard's cache-write rates for the GPT rows (1.25x input), 2026-11-29
+ARENA_WRITE_RATES = {"gpt-6-luna": 0.125, "gpt-6.1-sol": 2.50, "gpt-6-astra": 12.50,
+                     "deepseek-v4p1-flash-1017": 0.30}
+
+
+def probe(name="packet-medium"):
+    """A real Arena Responses document from the owner-approved probe of 2026-11-29 (router requests). Two opaque
+    values are redacted: `safety_identifier` and the reasoning item's `encrypted_content`."""
+    return json.loads((PROBE_DIR / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def probe_as(model, name="packet-medium"):
+    doc = probe(name)
+    doc["model"] = model
+    return doc
+
+
+def sol_profile():
+    return arena_profile("arena-sol-test", "gpt-6.1-sol", {"max_output_tokens": 16000, "reasoning_effort": "medium"})
+
+
+class ArenaProbeDocument(unittest.TestCase):
+    """The real document parses with parse_openai; its cache writes and cost are read beside the counters."""
+
+    def test_the_real_document_shape(self):
+        doc = probe()
+        self.assertEqual(sorted(doc), sorted(
+            "access_programs background billing completed_at created_at error frequency_penalty id image "
+            "incomplete_details input_transformations instructions max_output_tokens max_tool_calls metadata model "
+            "moderation object output parallel_tool_calls presence_penalty previous_response_id prompt_cache_key "
+            "prompt_cache_retention reasoning safety_identifier service_tier status store temperature text "
+            "tool_choice tool_usage tools top_logprobs top_p truncation usage user".split()))
+        self.assertEqual([item["type"] for item in doc["output"]], ["reasoning", "message"])
+        self.assertEqual(doc["reasoning"], {"context": "all_turns", "effort": "medium", "mode": "standard",
+                                            "summary": None})
+        self.assertEqual(doc["model"], "arena-router")
+
+    def test_cache_writes_and_the_reported_cost_are_read(self):
+        result = ct.parse_openai(probe_as("gpt-6.1-sol"), requested="gpt-6.1-sol", requested_effort="medium")
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.counters, {"input_tokens": 13140, "cached_input_tokens": 0, "output_tokens": 2507,
+                                           "reasoning_output_tokens": 200})
+        self.assertEqual(result.usage_extra, {"cache_write_input_tokens": 13137,
+                                              "provider_reported_cost_usd": 0.0579185})
+        self.assertEqual(json.loads(result.text)["answers"][0]["id"], "U01")
+        tiny = ct.parse_openai(probe_as("gpt-6-luna", "tiny-noreasoning"), requested="gpt-6-luna")
+        self.assertEqual(tiny.usage_extra, {"cache_write_input_tokens": 0,
+                                            "provider_reported_cost_usd": 9.299999999999999e-06})
+
+    def test_a_document_without_them_reads_none_never_zero(self):
+        result = ct.parse_openai(openai_doc(model="gpt-6-luna"), requested="gpt-6-luna")
+        self.assertEqual(result.usage_extra, {"cache_write_input_tokens": None, "provider_reported_cost_usd": None})
+
+    def test_malformed_cache_writes_are_malformed_usage(self):
+        for written in (-1, "13137", 1.5, True, 13141, 2 ** 60):
+            doc = probe_as("gpt-6.1-sol")
+            doc["usage"]["input_tokens_details"]["cache_write_tokens"] = written
+            with self.subTest(written=written), self.assertRaises(ct.TransportFailure) as caught:
+                ct.parse_openai(doc, requested="gpt-6.1-sol")
+            self.assertEqual(caught.exception.reason, "malformed-usage")
+        doc = probe_as("gpt-6.1-sol")
+        doc["usage"]["input_tokens_details"]["cached_tokens"] = 10  # 13137 written + 10 read > 13140 input
+        with self.assertRaises(ct.TransportFailure) as caught:
+            ct.parse_openai(doc, requested="gpt-6.1-sol")
+        self.assertEqual(caught.exception.reason, "malformed-usage")
+
+    def test_a_malformed_reported_cost_is_unknown_not_a_number(self):
+        for cost in (-0.1, "0.05", True, float("nan"), float("inf"), None, 1e9):
+            doc = probe_as("gpt-6.1-sol")
+            doc["usage"]["cost"] = cost
+            with self.subTest(cost=cost):
+                result = ct.parse_openai(doc, requested="gpt-6.1-sol")
+                self.assertIsNone(result.usage_extra["provider_reported_cost_usd"])
+
+
+class ArenaCacheWriteCost(Temp):
+    """Cache writes are a counter in the cell, the journal and the report, priced at the row's cache-write rate;
+    the reservation takes the input bound at max(input rate, cache-write rate)."""
+
+    def sol_fx(self, profiles=None) -> Fixture:
+        fx = arena_fx(self, profiles=profiles or [sol_profile()])
+        fx.http["arena"].respond = lambda b: probe_as(b["model"])
+        return fx
+
+    def test_the_counter_is_in_the_cell_the_journal_and_priced_at_the_write_rate(self):
+        fx = self.sol_fx()
+        summary = fx.runner().run()
+        self.assertEqual(summary["status_counts"]["completed"], 10)
+        expected = (3 * 2.0 + 13137 * 2.5 + 2507 * 10.0) / 1e6  # the write-rate row reproduces Arena's cost
+        self.assertAlmostEqual(expected, 0.0579185, places=12)
+        for cell in fx.cells():
+            self.assertEqual(cell["cache_write_input_tokens"], 13137)
+            self.assertEqual(cell["provider_reported_cost_usd"], 0.0579185)
+            self.assertEqual(cell["spend"]["basis"], "observed")
+            self.assertAlmostEqual(cell["spend"]["usd"], expected, places=12)
+        ends = [e for e in rn.Journal(fx.private / "mc-test-run" / "journal.jsonl").events if e["event"] == "end"]
+        self.assertTrue(all(e["cache_write_input_tokens"] == 13137 for e in ends))
+
+    def test_the_reservation_uses_the_higher_of_input_and_write_rates(self):
+        fx = self.sol_fx()
+        fx.runner().run()
+        starts = [e for e in rn.Journal(fx.private / "mc-test-run" / "journal.jsonl").events if e["event"] == "start"]
+        for start in starts:
+            reserved = start["reservation"]
+            self.assertAlmostEqual(reserved["usd"], (reserved["input_tokens"] * 2.5 + 16000 * 10.0) / 1e6, places=12)
+        # a write rate below the input rate never lowers the reservation
+        row = {"model": "m", "input_rate_per_mtok": 2.0, "output_rate_per_mtok": 10.0, "cache_write_rate_per_mtok": 1.0}
+        self.assertAlmostEqual(rn._reservation_usd(row, 1000, 100), (1000 * 2.0 + 100 * 10.0) / 1e6, places=12)
+        no_write = {"model": "m", "input_rate_per_mtok": 2.0, "output_rate_per_mtok": 10.0}
+        self.assertAlmostEqual(rn._reservation_usd(no_write, 1000, 100), (1000 * 2.0 + 100 * 10.0) / 1e6, places=12)
+
+    def test_a_row_without_a_write_rate_prices_writes_at_input_and_says_so(self):
+        fx = arena_fx(self)  # arena-test: gpt-6-luna at 0.1 / 0.5, no cache-write rate
+        fx.http["arena"].respond = lambda b: probe_as(b["model"])
+        fx.runner().run()
+        cell = fx.cells()[0]
+        self.assertAlmostEqual(cell["spend"]["usd"], (13140 * 0.1 + 2507 * 0.5) / 1e6, places=12)
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn(cr.WRITE_AT_INPUT_RATE, report)
+
+    def test_a_malformed_write_rate_makes_the_row_unpriced(self):
+        fx = self.sol_fx()
+        _, row = rn.price_row(fx.manifest, fx.manifest["profiles"][0], fx.root)
+        self.assertEqual(row["cache_write_rate_per_mtok"], 2.5)
+        for bad in (-1, "2.5", float("nan"), True):
+            with self.subTest(rate=bad), mock.patch.object(rn.cp, "read_json", return_value={
+                    "revision": "x", "profiles": {"arena-sol-test": {**row, "cache_write_rate_per_mtok": bad}}}):
+                self.assertEqual(rn.price_row(fx.manifest, fx.manifest["profiles"][0], fx.root), ("x", None))
+
+    def test_the_report_counts_writes_prices_them_and_reconciles_with_the_reported_cost(self):
+        fx = self.sol_fx()
+        fx.runner().run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("`arena-sol-test`: 131370 cache-write input token(s) over 10 of 10 sent call(s)", report)
+        self.assertIn(f"${10 * 0.0579185:.4f} USD", report)
+        self.assertIn(cr.WRITE_AT_WRITE_RATE, report)
+        self.assertIn(f"`arena-sol-test` reconciliation over the 10 call(s) with both figures: harness-computed "
+                      f"${10 * 0.0579185:.4f} vs provider-reported ${10 * 0.0579185:.4f} (difference +0.0000 USD)",
+                      report)
+        self.assertIn("0 call(s) reported cached input", report)
+
+    def test_cache_reads_stay_counted_uncredited_and_flagged(self):
+        fx = self.sol_fx()
+        doc = probe_as("gpt-6.1-sol")
+        doc["usage"]["input_tokens_details"]["cached_tokens"] = 3
+        fx.http["arena"].respond = lambda b: doc
+        fx.runner().run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("10 call(s) reported cached input", report)
+        self.assertIn("cached input is billed at the full input rate", report)
+        cell = fx.cells()[0]
+        self.assertAlmostEqual(cell["spend"]["usd"], 0.0579185, places=12)  # the 3 read tokens at the input rate
+
+    def test_a_provider_without_a_reported_cost_says_so(self):
+        fx = self.fixture(profiles=[test_profiles()[0]])
+        fx.runner().run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("`gpt-test` reconciliation: the provider reported no cost for these calls", report)
+        self.assertTrue(all(c["cache_write_input_tokens"] is None and c["provider_reported_cost_usd"] is None
+                            for c in fx.cells()))
+
+    def test_the_committed_live_evidence_still_renders(self):
+        for directory in sorted((REPO / "docs" / "evidence" / "model-comparison").iterdir()):
+            with self.subTest(run=directory.name):
+                report = cr.build_report(directory)
+                self.assertIn("## Dollars", report)
+
+
+class ManifestV3(Temp):
+    """v3 is v2 with the Arena profiles priced from prices-arena-2.json (cache-write rates); v1, v2 and their
+    sheets are byte-identical."""
+
+    def test_v1_v2_and_their_sheets_are_byte_identical(self):
+        def sha(path):
+            return hashlib.sha256((REPO / path).read_bytes()).hexdigest()
+        self.assertEqual(sha("tools/comparison/manifest-v2.json"), V2_FILE_SHA256)
+        self.assertEqual(sha("tools/comparison/manifest-v1.json"), V1_FILE_SHA256)
+        self.assertEqual(sha("tools/comparison/prices-arena.json"), PRICES_ARENA_SHA256)
+        v2, _ = cm.load_manifest(V2_PATH)
+        self.assertEqual(v2["manifest_sha256"], V2_MANIFEST_SHA256)
+        for path, ref in v2["price_sheets"].items():
+            self.assertEqual(cp.lf_sha256((REPO / path).read_bytes()), ref["sha256"], path)
+
+    def test_v3_is_frozen_and_valid(self):
+        v3, checked = cm.load_manifest(V3_PATH)
+        self.assertEqual((v3["manifest_id"], v3["status"]), ("holdshort-model-comparison-v3", "frozen"))
+        self.assertEqual(len(checked["schedule"]), 80)
+        self.assertEqual(cm.main(["check", "--manifest", str(V3_PATH)]), 0)
+
+    def test_v3_differs_from_v2_only_in_the_arena_sheet_and_what_follows_from_it(self):
+        v2 = json.loads(V2_PATH.read_text(encoding="utf-8"))
+        v3 = json.loads(V3_PATH.read_text(encoding="utf-8"))
+        same = ("schema_version", "issues", "task_set", "answer_key", "policy_sources", "order_conditions", "repeats",
+                "schedule_seed", "schedule_sha256", "protocol", "harness")
+        for name in same:
+            self.assertEqual(v3[name], v2[name], name)
+        # max_usd is the smallest whole dollar over the higher worst case (the notes say why)
+        self.assertEqual({k: v for k, v in v3["run_limits"].items() if k != "max_usd"},
+                         {k: v for k, v in v2["run_limits"].items() if k != "max_usd"})
+        old_sheets = dict(v2["price_sheets"])
+        del old_sheets["tools/comparison/prices-arena.json"]
+        new_sheets = dict(v3["price_sheets"])
+        self.assertEqual(new_sheets.pop("tools/comparison/prices-arena-2.json")["revision"],
+                         "arena-dashboard-2026-11-29b")
+        self.assertEqual(new_sheets, old_sheets)
+        for old, new in zip(v2["profiles"], v3["profiles"]):
+            if old["provider"] == "arena":
+                self.assertEqual(new["price"], {"sheet": "tools/comparison/prices-arena-2.json", "row": old["price"]["row"]})
+                self.assertEqual({k: v for k, v in new.items() if k != "price"},
+                                 {k: v for k, v in old.items() if k != "price"})
+            else:
+                self.assertEqual(new, old)
+
+    def test_the_new_sheet_adds_the_write_rates(self):
+        sheet = json.loads((REPO / "tools/comparison/prices-arena-2.json").read_text(encoding="utf-8"))
+        old = json.loads((REPO / "tools/comparison/prices-arena.json").read_text(encoding="utf-8"))
+        self.assertEqual(sheet["revision"], "arena-dashboard-2026-11-29b")
+        self.assertEqual(sorted(sheet["profiles"]), sorted(old["profiles"]))
+        for row_id, row in sheet["profiles"].items():
+            base = old["profiles"][row_id]
+            for name in ("model", "input_rate_per_mtok", "output_rate_per_mtok"):
+                self.assertEqual(row[name], base[name], (row_id, name))
+            self.assertEqual(row["cache_write_rate_per_mtok"], ARENA_WRITE_RATES[row["model"]], row_id)
+        deepseek = sheet["profiles"]["deepseek-v4p1-flash-1017"]
+        self.assertEqual(deepseek["cache_write_rate_per_mtok"], deepseek["input_rate_per_mtok"])
+        self.assertIn("no cache-write price", deepseek["cache_write_note"])
+
+    def worst_case(self):
+        runner = rn.Runner(manifest_path=V3_PATH, live=False, env={}, private_dir=self.tmp / "p",
+                           evidence_dir=self.tmp / "e", run_id="r" * 80)  # the longest run id
+        totals = {}
+        for cell in runner.schedule:
+            profile = runner.profiles[cell["profile_id"]]
+            prompt = cp.render_prompt(runner.bodies[cell["order_condition"]], runner._cell_id(cell))
+            _, row = rn.price_row(runner.manifest, profile, REPO)
+            usd = rn._reservation_usd(row, len(prompt.encode("utf-8")), profile["settings"]["max_output_tokens"])
+            totals[profile["provider"]] = totals.get(profile["provider"], 0.0) + usd
+        return runner.manifest, totals
+
+    def test_v3_worst_case_fits_the_budgets_and_the_notes_state_it(self):
+        manifest, totals = self.worst_case()
+        notes = " ".join(manifest["notes"])
+        for provider, usd in totals.items():
+            self.assertLessEqual(usd, BUDGETS.get(provider, manifest["run_limits"]["max_usd"]), provider)
+            self.assertIn(f"${math.ceil(usd * 100) / 100:.2f}", notes, provider)
+        total = sum(totals.values())
+        self.assertIn(f"${math.ceil(total * 100) / 100:.2f}", notes)
+        self.assertEqual(manifest["run_limits"]["max_usd"], math.floor(total) + 1)
+
+    def test_the_regression_gate_checks_v3(self):
+        import run_regression
+        self.assertIn([sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
+                       "tools/comparison/manifest-v3.json"], [cmd for _, cmd in run_regression.CHECKS])
+
+
+# --------------------------------------------------------------------------- router black-box exhibit
+
+ROUTER_PATH = TOOLS / "comparison" / "manifest-router-1.json"
+ROUTER_PRICE = {"basis": "provider-reported", "verifiable": False, "per_call_ceiling_usd": 0.25}
+
+
+def router_profile(**overrides):
+    profile = {"profile_id": "arena-router", "provider": "arena", "model": "coding-router-preview", "kind": "router",
+               "expected_observed_model": "arena-router", "identity_status": "requested-alias",
+               "adapter_profile": None, "settings": {"max_output_tokens": 16000, "reasoning_effort": "medium"},
+               "price": dict(ROUTER_PRICE), "local": None, "notes": []}
+    profile.update(overrides)
+    return profile
+
+
+def as_exhibit(doc):
+    doc["exhibit"] = "router-black-box"
+
+
+class HeaderResponse(Response):
+    def __init__(self, body: bytes, headers: dict):
+        super().__init__(body)
+        self.headers = headers
+
+
+class HeaderHTTP(FakeHTTP):
+    """FakeHTTP whose responses also carry headers (Arena's trace id)."""
+
+    def __init__(self, respond, headers):
+        super().__init__(respond)
+        self.headers = headers
+
+    def open(self, request, timeout):
+        body = json.loads(request.data)
+        self.requests.append({"url": request.full_url, "headers": {k.lower(): v for k, v in request.header_items()},
+                              "body": body, "timeout": timeout})
+        item = self.respond(body)
+        if isinstance(item, Exception):
+            raise item
+        return HeaderResponse(json.dumps(item).encode("utf-8"), self.headers)
+
+
+class RouterManifest(Temp):
+    """guard_router stays the default refusal; only a kind: router profile in a router exhibit is exempt."""
+
+    def build(self, profiles, edit=as_exhibit):
+        return Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=profiles, edit=edit)
+
+    def test_the_shipped_exhibit_is_frozen_and_reuses_v2s_plan(self):
+        router, checked = cm.load_manifest(ROUTER_PATH)
+        v2, _ = cm.load_manifest(V2_PATH)
+        self.assertEqual((router["manifest_id"], router["status"], router["exhibit"]),
+                         ("holdshort-router-exhibit-1", "frozen", "router-black-box"))
+        for name in ("task_set", "answer_key", "policy_sources", "order_conditions", "repeats", "schedule_seed",
+                     "protocol"):
+            self.assertEqual(router[name], v2[name], name)
+        self.assertEqual(len(checked["schedule"]), 10)
+        (profile,) = router["profiles"]
+        self.assertEqual({k: profile[k] for k in ("profile_id", "provider", "model", "kind", "expected_observed_model",
+                                                  "settings", "price")},
+                         {"profile_id": "arena-router", "provider": "arena", "model": "coding-router-preview",
+                          "kind": "router", "expected_observed_model": "arena-router",
+                          "settings": {"max_output_tokens": 16000, "reasoning_effort": "medium"},
+                          "price": ROUTER_PRICE})
+        self.assertEqual(router["price_sheets"], {})
+        self.assertEqual((router["run_limits"]["max_usd"], router["run_limits"]["max_calls"]), (5, 11))
+        self.assertEqual(cm.main(["check", "--manifest", str(ROUTER_PATH)]), 0)
+
+    def test_v2_and_v3_are_untouched_and_hold_no_router(self):
+        self.assertEqual(hashlib.sha256(V2_PATH.read_bytes()).hexdigest(), V2_FILE_SHA256)
+        for path in (V2_PATH, V3_PATH):
+            doc, _ = cm.load_manifest(path)
+            self.assertNotIn("exhibit", doc)
+            self.assertFalse(any(cm.is_router(p) for p in doc["profiles"]), path.name)
+
+    def test_the_default_refusal_stands_without_a_router_exhibit(self):
+        with self.assertRaisesRegex(cm.ManifestError, "router exhibit"):
+            self.build([router_profile()], edit=None)  # no exhibit declared
+        with self.assertRaisesRegex(cm.ManifestError, "router model"):
+            self.build([arena_profile(model="coding-router-preview")], edit=as_exhibit)  # kind model: refused
+        with self.assertRaisesRegex(cm.ManifestError, "router model"):
+            self.build([arena_profile(model="coding-router-preview")], edit=None)
+        with self.assertRaisesRegex(cm.ManifestError, "only router profiles"):
+            self.build([router_profile(), arena_profile()])  # a model profile beside the router
+        with self.assertRaisesRegex(cm.ManifestError, "exhibit must be"):
+            self.build([router_profile()], edit=lambda d: d.update(exhibit="model-comparison"))
+
+    def test_a_router_profile_is_narrow(self):
+        cases = {
+            "runs through arena": router_profile(provider="openai"),
+            "requests a router model id": router_profile(model="gpt-6.1-sol"),
+            "must be a router id": router_profile(expected_observed_model="gpt-6.1-sol"),
+            "no price-sheet row": router_profile(price={"sheet": "tools/comparison/prices-arena.json",
+                                                        "row": "arena-test"}),
+            "positive ceiling": router_profile(price={**ROUTER_PRICE, "per_call_ceiling_usd": 0}),
+            "verifiable: false": router_profile(price={**ROUTER_PRICE, "verifiable": True}),
+            "kind must be one of": router_profile(kind="black-box"),
+        }
+        for message, profile in cases.items():
+            with self.subTest(message), self.assertRaisesRegex(cm.ManifestError, message):
+                self.build([profile])
+        model = arena_profile()
+        model["expected_observed_model"] = "arena-router"
+        with self.assertRaisesRegex(cm.ManifestError, "profile fields must be exactly"):
+            self.build([model], edit=None)  # a model profile carries no expected_observed_model
+
+    def test_the_arena_model_transport_still_refuses_router_ids(self):
+        for model in ("coding-router-preview", "arena-router"):
+            with self.assertRaisesRegex(ct.TransportFailure, "router"):
+                ct.arena_transport(model, {"max_output_tokens": 10}, key="k", timeout_s=1, opener=NoNetwork())
+        with self.assertRaisesRegex(ct.TransportFailure, "router ids"):
+            ct.arena_router_transport("gpt-6.1-sol", "arena-router", {"max_output_tokens": 10}, key="k",
+                                      timeout_s=1, opener=NoNetwork())
+        with self.assertRaisesRegex(ct.TransportFailure, "router ids"):
+            ct.arena_router_transport("coding-router-preview", "gpt-6.1-sol", {"max_output_tokens": 10}, key="k",
+                                      timeout_s=1, opener=NoNetwork())
+
+    def test_the_regression_gate_checks_the_exhibit(self):
+        import run_regression
+        self.assertIn([sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
+                       "tools/comparison/manifest-router-1.json"], [cmd for _, cmd in run_regression.CHECKS])
+
+
+class RouterRun(Temp):
+    """Identity, price and stops for a router exhibit, with the real probe document as the answer."""
+
+    def router_fx(self, respond=None, headers=None) -> Fixture:
+        fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[router_profile()], edit=as_exhibit)
+        fx.http["arena"] = HeaderHTTP(respond or (lambda b: probe()), headers or {})
+        return fx
+
+    def test_a_router_answer_is_scored_and_settled_to_the_reported_cost(self):
+        fx = self.router_fx(headers={"x-arena-trace-id": "trace-0001"})
+        summary = fx.runner().run()
+        self.assertEqual(summary["status_counts"]["completed"], 10)
+        for request in fx.http["arena"].requests:
+            self.assertEqual(request["body"]["model"], "coding-router-preview")
+            self.assertEqual(set(request["body"]), {"model", "input", "max_output_tokens", "store", "reasoning"})
+            self.assertEqual(request["url"], "https://api.arena.ai/v1/responses")
+        for cell in fx.cells():
+            self.assertEqual((cell["identity_check"], cell["observed_model"], cell["identity_source"]),
+                             ("exact", "arena-router", "gateway"))
+            self.assertIsNotNone(cell["score"])
+            self.assertEqual(cell["spend"], {"input_tokens": 13140, "output_tokens": 2507, "usd": 0.0579185,
+                                             "basis": "provider-reported"})
+            self.assertEqual(cell["response_fingerprint"], {
+                "response_id": "resp_0726065918cf4464016b0c69a719fc87d1a30737f4ddad0848", "service_tier": "default",
+                "trace_id": "trace-0001"})
+        journal = rn.Journal(fx.private / "mc-test-run" / "journal.jsonl").events
+        self.assertTrue(all(e["reservation"]["usd"] == 0.25 for e in journal if e["event"] == "start"))
+        ledger = [json.loads(line) for line in
+                  next((fx.private / rn.LEDGER_DIR).glob("arena-*.jsonl")).read_text().splitlines()]
+        self.assertEqual({e["usd"] for e in ledger if e["event"] == "reserve"}, {0.25})
+        self.assertEqual({e["usd"] for e in ledger if e["event"] == "settle"}, {0.0579185})
+        run = json.loads((fx.evidence / "run.json").read_text())
+        self.assertEqual(run["exhibit"], "router-black-box")
+        self.assertEqual(run["prices"]["arena-router"], {"price_revision": None, "sheet": None, "row": None,
+                                                         **ROUTER_PRICE})
+        self.assertEqual(run["profiles"][0]["kind"], "router")
+
+    def test_a_real_model_id_is_an_identity_mismatch_that_stops_the_router(self):
+        for observed in ("gpt-6.1-sol", "arena-router-2026-11-29", "coding-router-preview", None):
+            with self.subTest(observed=observed):
+                fx = self.router_fx(lambda b, observed=observed: {**probe(), "model": observed})
+                fx.runner().run()
+                cells = fx.cells()
+                self.assertEqual(len(fx.http["arena"].requests), 1)
+                first = cells[0]
+                self.assertEqual((first["status"], first["reason_code"], first["identity_check"], first["score"]),
+                                 ("completed", "identity-mismatch", "mismatch", None))
+                self.assertEqual(first["spend"]["basis"], "provider-reported")
+                self.assertEqual([c["reason_code"] for c in cells[1:]], ["profile-stopped"] * 9)
+
+    def test_arena_router_never_satisfies_a_model_profile(self):
+        fx = arena_fx(self, profiles=[sol_profile()])
+        fx.http["arena"].respond = lambda b: probe()  # the router's real answer, model arena-router
+        fx.runner().run()
+        cells = fx.cells()
+        self.assertEqual((cells[0]["reason_code"], cells[0]["identity_check"], cells[0]["score"]),
+                         ("identity-mismatch", "mismatch", None))
+        self.assertEqual(len(fx.http["arena"].requests), 1)
+        self.assertEqual(ct.router_identity_check("arena-router", "gpt-6.1-sol"), "mismatch")
+        self.assertEqual(ct.identity_check("gpt-6.1-sol", "arena-router"), "mismatch")
+
+    def test_a_missing_or_malformed_reported_cost_stops_the_router(self):
+        for cost in ("absent", None, -1, "0.05", float("nan")):
+            def respond(b, cost=cost):
+                doc = probe()
+                if cost == "absent":
+                    del doc["usage"]["cost"]
+                else:
+                    doc["usage"]["cost"] = cost
+                return doc
+            with self.subTest(cost=cost):
+                fx = self.router_fx(respond)
+                fx.runner().run()
+                cells = fx.cells()
+                self.assertEqual(len(fx.http["arena"].requests), 1)
+                self.assertEqual((cells[0]["status"], cells[0]["reason_code"], cells[0]["score"]),
+                                 ("completed", "provider-cost-unknown", None))
+                self.assertEqual((cells[0]["spend"]["usd"], cells[0]["spend"]["basis"]),
+                                 (0.25, "reservation-kept-usage-unknown"))
+                self.assertEqual([c["reason_code"] for c in cells[1:]], ["profile-stopped"] * 9)
+                self.assertTrue(all("provider-cost-unknown" in c["reason"] for c in cells[1:]))
+
+    def test_the_ceiling_is_the_reservation_against_the_run_limit(self):
+        fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[router_profile()], edit=as_exhibit,
+                     limits={"max_usd": 1})
+        fx.http["arena"] = HeaderHTTP(lambda b: probe(), {})
+        fx.runner().run()
+        # each call reserves the 0.25 ceiling and settles to the reported 0.0579185, so all 10 fit under $1;
+        # had the ceiling stayed charged, the fifth call would have been stopped
+        self.assertEqual(len(fx.http["arena"].requests), 10)
+        fx2 = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[router_profile()], edit=as_exhibit,
+                      limits={"max_usd": 0.2})
+        fx2.http["arena"] = HeaderHTTP(lambda b: probe(), {})
+        fx2.runner().run()
+        self.assertEqual(fx2.http["arena"].requests, [])
+        self.assertTrue(all(c["reason_code"] == "limit-max_usd" for c in fx2.cells()))
+
+    def test_preflight_needs_no_price_row(self):
+        fx = self.router_fx()
+        (row,) = fx.runner().preflight()
+        self.assertEqual(row["live_blockers"], [])
+
+    def test_fingerprints_never_export_response_text(self):
+        fx = self.router_fx(lambda b: {**probe(), "id": CANARY + " text", "service_tier": ["x"]},
+                            headers={"x-arena-trace-id": "has space " + CANARY})
+        fx.runner().run()
+        exported = "".join(p.read_text() for p in fx.evidence.iterdir())
+        self.assertNotIn(CANARY, exported)
+        self.assertEqual(fx.cells()[0]["response_fingerprint"], {
+            "response_id": "<unrecognized>", "service_tier": "<unrecognized>", "trace_id": "<unrecognized>"})
+
+    def test_the_shipped_exhibit_dry_runs(self):
+        runner = rn.Runner(manifest_path=ROUTER_PATH, live=False, env={}, private_dir=self.tmp / "p",
+                           evidence_dir=self.tmp / "e", run_id="mc-router-dry")
+        rows = runner.preflight()
+        self.assertIn("ARENA_API_KEY is not set in the environment", rows[0]["live_blockers"])
+        self.assertFalse(any("unpriced" in b for b in rows[0]["live_blockers"]))
+        summary = runner.run()
+        self.assertEqual(summary["status_counts"]["completed"], 10)
+        self.assertIn("## Black-box router (not a model)", (self.tmp / "e" / "report.md").read_text())
+
+
+class RouterReport(Temp):
+    """The exhibit is reported in its own section, never in model tables or paired differences."""
+
+    def report(self, respond=None):
+        fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[router_profile()], edit=as_exhibit)
+        fx.http["arena"] = HeaderHTTP(respond or (lambda b: probe()), {"x-arena-trace-id": "trace-0001"})
+        fx.runner().run()
+        return fx, (fx.evidence / "report.md").read_text()
+
+    def test_the_section_and_what_it_states(self):
+        fx, report = self.report()
+        section = report.split("## Black-box router (not a model)", 1)[1]
+        for needle in ("not a model", "Run date: 2026-11-28", "preview",
+                       "already exposed to Arena by the 2026-11-29 format probe", "30-minute",
+                       "provider-reported", "unverifiable", "$0.25", "trace-0001",
+                       "resp_0726065918cf4464016b0c69a719fc87d1a30737f4ddad0848", "`default`",
+                       "1-2 weeks"):
+            self.assertIn(needle, section, needle)
+        self.assertIn(f"${10 * 0.0579185:.4f}", section)
+
+    def test_it_is_excluded_from_model_tables_and_paired_differences(self):
+        _, report = self.report()
+        models = report.split("## Per-profile results", 1)[1].split("## Black-box router (not a model)", 1)[0]
+        self.assertNotIn("arena-router", models)
+        self.assertEqual(report.count("### `arena-router`"), 1)  # once, in the router section only
+        paired = report.split("## Paired per-case differences", 1)[1].split("##", 1)[0]
+        self.assertNotIn("arena-router", paired)
+        dollars = report.split("## Dollars", 1)[1]
+        self.assertNotIn("`arena-router`: dollar cost", dollars)
+
+    def test_per_cell_dispersion_and_the_order_split_are_shown(self):
+        _, report = self.report()
+        section = report.split("## Black-box router (not a model)", 1)[1]
+        self.assertIn("### Per-cell results", section)
+        self.assertEqual(sum(1 for line in section.splitlines() if line.startswith("| ") and "`resp_" in line), 10)
+        self.assertIn("### Dispersion across cells", section)
+        self.assertIn("### Order-condition split", section)
+        for order in ("canonical", "shuffled"):
+            self.assertIn(f"| `{order}` | 5 of 5 |", section)
+
+    def test_a_mixed_run_json_keeps_models_and_routers_apart(self):
+        # a report over evidence that holds a router beside a model (never produced by a valid manifest) still
+        # keeps the router out of the model tables and the paired differences
+        fx = arena_fx(self, profiles=[sol_profile(), arena_profile()])
+        fx.runner().run()
+        run = json.loads((fx.evidence / "run.json").read_text())
+        run["profiles"][1].update(kind="router", expected_observed_model="arena-router")
+        (fx.evidence / "run.json").write_text(json.dumps(run))
+        report = cr.build_report(fx.evidence)
+        paired = report.split("## Paired per-case differences", 1)[1].split("##", 1)[0]
+        self.assertNotIn("arena-test", paired)
+        self.assertIn("## Black-box router (not a model)", report)
+
+    def test_the_runbook_section(self):
+        text = (REPO / "docs" / "MODEL_COMPARISON_RUNBOOK.md").read_text(encoding="utf-8")
+        section = text.split("## Router black-box exhibit", 1)[1].split("\n## ", 1)[0]
+        for needle in ('ARENA_API_KEY="$Arena_AI_API"', "manifest-router-1.json", "router-only", "1-2 weeks",
+                       "--smoke"):
+            self.assertIn(needle, section)
+
+
+# --------------------------------------------------------------------------- Fable review of the router exhibit
+
+class RouterCostReview(Temp):
+    """S2-1, S2-2, S3-1 and the S4s of the Fable review of build/arena-router: every sent router cell without a
+    valid reported cost, or with one over the per-call ceiling, stops the profile, and what was spent is kept."""
+
+    def router_fx(self, respond, **kwargs) -> Fixture:
+        fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[router_profile()], edit=as_exhibit, **kwargs)
+        fx.http["arena"] = HeaderHTTP(respond, {})
+        return fx
+
+    @staticmethod
+    def with_usage(**changes):
+        def respond(body):
+            doc = probe()
+            doc["usage"].update(changes)
+            return doc
+        return respond
+
+    def ledger(self, fx):
+        return [json.loads(line) for line in
+                next((fx.private / rn.LEDGER_DIR).glob("arena-*.jsonl")).read_text().splitlines()]
+
+    def test_s2_1_a_cost_over_the_ceiling_stops_the_profile_and_is_kept_as_spend(self):
+        fx = self.router_fx(self.with_usage(cost=0.9), limits={"max_usd": 5})
+        fx.runner().run()
+        cells = fx.cells()
+        self.assertEqual(len(fx.http["arena"].requests), 1)
+        first = cells[0]
+        self.assertEqual((first["status"], first["reason_code"], first["score"], first["provider_cost_check"]),
+                         ("completed", "provider-cost-over-ceiling", None, "over-ceiling"))
+        self.assertEqual((first["spend"]["usd"], first["spend"]["basis"]), (0.9, "provider-reported"))
+        self.assertEqual([c["reason_code"] for c in cells[1:]], ["profile-stopped"] * 9)
+        self.assertTrue(all("over its per-call ceiling" in c["reason"] for c in cells[1:]))
+        self.assertEqual([e["usd"] for e in self.ledger(fx) if e["event"] == "settle"], [0.9])
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("1 call(s) reported a cost over the $0.25 per-call ceiling", report)
+        self.assertIn("$0.9000", report)
+
+    def test_s2_2_an_overflowing_cost_is_unknown_on_every_responses_path(self):
+        self.assertIsNone(ct.reported_cost(10 ** 400))
+        self.assertIsNone(ct.reported_cost(-(10 ** 400)))
+        doc = probe_as("gpt-6.1-sol")
+        doc["usage"]["cost"] = 10 ** 400
+        self.assertIsNone(ct.parse_openai(doc, requested="gpt-6.1-sol").usage_extra["provider_reported_cost_usd"])
+        for profile, provider in ((sol_profile(), "arena"), (test_profiles()[0], "openai")):
+            with self.subTest(provider=provider):
+                fx = arena_fx(self, profiles=[profile])
+
+                def respond(body):
+                    model_doc = probe_as(body["model"])
+                    model_doc["usage"]["cost"] = 10 ** 400
+                    return model_doc
+                fx.http[provider].respond = respond
+                fx.runner().run()
+                cells = fx.cells()
+                self.assertTrue(all(c["status"] == "completed" and c["score"] and c["raw_sha256"] for c in cells))
+                self.assertTrue(all(c["provider_reported_cost_usd"] is None for c in cells))
+        fx = self.router_fx(self.with_usage(cost=10 ** 400))
+        fx.runner().run()
+        cells = fx.cells()
+        self.assertEqual((cells[0]["reason_code"], len(fx.http["arena"].requests)), ("provider-cost-unknown", 1))
+        self.assertIsNotNone(cells[0]["raw_sha256"])
+
+    def test_s3_1_a_truncated_or_answerless_router_cell_without_a_cost_stops_the_profile(self):
+        def truncated(body):
+            doc = probe()
+            doc.update(status="incomplete", incomplete_details={"reason": "max_output_tokens"})
+            del doc["usage"]["cost"]
+            return doc
+
+        def answerless(body):
+            doc = probe()
+            doc["output"] = doc["output"][:1]  # the reasoning item only
+            del doc["usage"]["cost"]
+            return doc
+        for name, respond, status, reason in (("truncated", truncated, "truncated", "truncated"),
+                                              ("no answer", answerless, "failed", "no-answer"),
+                                              ("http 500", lambda b: http_error(500), "failed", "http-error")):
+            with self.subTest(case=name):
+                fx = self.router_fx(respond)
+                fx.runner().run()
+                cells = fx.cells()
+                self.assertEqual(len(fx.http["arena"].requests), 1)
+                self.assertEqual((cells[0]["status"], cells[0]["reason_code"], cells[0]["provider_cost_check"]),
+                                 (status, reason, "unknown"))
+                self.assertEqual((cells[0]["spend"]["usd"], cells[0]["spend"]["basis"]),
+                                 (0.25, "reservation-kept-usage-unknown"))
+                self.assertEqual([c["reason_code"] for c in cells[1:]], ["profile-stopped"] * 9)
+
+    def test_s3_1_a_truncated_router_cell_with_a_cost_does_not_stop(self):
+        def truncated(body):
+            doc = probe()
+            doc.update(status="incomplete", incomplete_details={"reason": "max_output_tokens"})
+            return doc
+        fx = self.router_fx(truncated)
+        fx.runner().run()
+        self.assertEqual(len(fx.http["arena"].requests), 10)
+        self.assertTrue(all(c["provider_cost_check"] == "ok" and c["spend"]["usd"] == 0.0579185
+                            for c in fx.cells()))
+
+    def test_s4_a_zero_cost_with_nonzero_tokens_is_unknown(self):
+        fx = self.router_fx(self.with_usage(cost=0))
+        fx.runner().run()
+        cells = fx.cells()
+        self.assertEqual((cells[0]["reason_code"], cells[0]["provider_cost_check"]),
+                         ("provider-cost-unknown", "unknown"))
+        self.assertEqual(len(fx.http["arena"].requests), 1)
+
+    def test_s4_a_cost_without_token_counters_counts_the_reserved_token_bounds(self):
+        def respond(body):
+            doc = probe()
+            for name in ("input_tokens", "output_tokens", "total_tokens"):
+                del doc["usage"][name]
+            return doc
+        fx = self.router_fx(respond)
+        fx.runner().run()
+        starts = {e["cell_id"]: e for e in rn.Journal(fx.private / "mc-test-run" / "journal.jsonl").events
+                  if e["event"] == "start"}
+        for cell in fx.cells():
+            reserved = starts[cell["cell_id"]]["reservation"]
+            self.assertEqual(cell["spend"], {"input_tokens": reserved["input_tokens"],
+                                             "output_tokens": reserved["output_tokens"], "usd": 0.0579185,
+                                             "basis": "provider-reported"})
+        # the run limit sees those bounds: a max_input_tokens that fits one reserved prompt stops the second call
+        one = starts[fx.cells()[0]["cell_id"]]["reservation"]["input_tokens"]
+        fx2 = self.router_fx(respond, limits={"max_input_tokens": one + 100})
+        fx2.runner().run()
+        self.assertEqual(len(fx2.http["arena"].requests), 1)
+        self.assertEqual(fx2.cells()[1]["reason_code"], "limit-max_input_tokens")
+
+    def test_s4_the_runbook_runs_the_gpt_arm_on_v3(self):
+        text = (REPO / "docs" / "MODEL_COMPARISON_RUNBOOK.md").read_text(encoding="utf-8")
+        lines = text.splitlines()
+        for command in ("run --live --smoke --manifest", "run --live --manifest"):
+            found = [line for line in lines if command in line]
+            self.assertTrue(found, command)
+            self.assertTrue(all("manifest-v3.json" in line for line in found), found)
+        # the key-mapping example (ARENA_API_KEY="$Arena_AI_API" ... preflight) names v3 too
+        mapped = [lines[i + 1] for i, line in enumerate(lines)
+                  if 'ARENA_API_KEY="$Arena_AI_API" ANTHROPIC_API_KEY' in line]
+        self.assertTrue(mapped)
+        self.assertTrue(all("manifest-v3.json" in line for line in mapped), mapped)
+
+
+# --------------------------------------------------------------------------- Codex review of #138
+
+class RouterCostCodexReview(Temp):
+    """P2s of the Codex review of #138 (head b86dc46): an interrupted router cell stays a cost-unknown stop across
+    a resume, and a valid usage.cost survives malformed token counters."""
+
+    def router_fx(self, respond=None) -> Fixture:
+        fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[router_profile()], edit=as_exhibit)
+        fx.http["arena"] = HeaderHTTP(respond or (lambda b: probe()), {})
+        return fx
+
+    def crash_then_resume(self, fx, exc, strip_check=False):
+        state = {"sent": 0}
+
+        def factory(profile):
+            def call(prompt):
+                state["sent"] += 1
+                if state["sent"] == 1:
+                    raise exc
+                return ct.parse_openai(probe(), requested=profile["model"], expected_observed="arena-router")
+            return call
+        with self.assertRaises(type(exc)):
+            fx.runner(transport_factory=factory).run()
+        journal = fx.private / "mc-test-run" / "journal.jsonl"
+        if strip_check:  # an interrupted end journaled without the check (as before this fix)
+            events = [json.loads(line) for line in journal.read_text().splitlines()]
+            for event in events:
+                event.pop("provider_cost_check", None)
+            journal.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in events))
+        fx.runner(transport_factory=factory).run()
+        return state["sent"], fx.cells()
+
+    def test_an_interrupted_router_cell_stops_the_profile_across_a_resume(self):
+        for name, exc, strip in (("keyboard interrupt", KeyboardInterrupt(), False),
+                                 ("process death", SystemExit("simulated"), False),
+                                 ("journal without the check", KeyboardInterrupt(), True)):
+            with self.subTest(case=name):
+                fx = self.router_fx()
+                sent, cells = self.crash_then_resume(fx, exc, strip)
+                self.assertEqual(sent, 1)
+                self.assertEqual((cells[0]["status"], cells[0]["spend"]["usd"]), ("interrupted", 0.25))
+                if not strip:
+                    self.assertEqual(cells[0]["provider_cost_check"], "unknown")
+                self.assertEqual([c["reason_code"] for c in cells[1:]], ["profile-stopped"] * 9)
+                self.assertTrue(all("provider-cost-unknown" in c["reason"] for c in cells[1:]))
+
+    def test_an_interrupted_model_cell_still_does_not_stop_its_profile(self):
+        fx = arena_fx(self, profiles=[sol_profile()])
+        state = {"sent": 0}
+
+        def factory(profile):
+            def call(prompt):
+                state["sent"] += 1
+                if state["sent"] == 1:
+                    raise KeyboardInterrupt()
+                return ct.parse_openai(probe_as("gpt-6.1-sol"), requested="gpt-6.1-sol")
+            return call
+        with self.assertRaises(KeyboardInterrupt):
+            fx.runner(transport_factory=factory).run()
+        fx.runner(transport_factory=factory).run()
+        self.assertEqual(state["sent"], 10)
+
+    @staticmethod
+    def malformed(cost):
+        def respond(body):
+            doc = probe()
+            doc["usage"].update(cost=cost, total_tokens=1)  # inconsistent with input + output
+            return doc
+        return respond
+
+    def test_a_valid_cost_survives_malformed_counters(self):
+        doc = self.malformed(0.9)(None)
+        with self.assertRaises(ct.TransportFailure) as caught:
+            ct.parse_openai(doc, requested="coding-router-preview", expected_observed="arena-router")
+        self.assertEqual(caught.exception.reason, "malformed-usage")
+        self.assertEqual(caught.exception.usage_extra["provider_reported_cost_usd"], 0.9)
+
+    def test_an_over_ceiling_cost_with_malformed_counters_is_settled_and_stops(self):
+        fx = self.router_fx(self.malformed(0.9))
+        fx.runner().run()
+        cells = fx.cells()
+        self.assertEqual(len(fx.http["arena"].requests), 1)
+        first = cells[0]
+        self.assertEqual((first["status"], first["reason_code"], first["provider_cost_check"],
+                          first["provider_reported_cost_usd"]), ("failed", "malformed-usage", "over-ceiling", 0.9))
+        self.assertEqual((first["spend"]["usd"], first["spend"]["basis"]), (0.9, "provider-reported"))
+        ledger = [json.loads(line) for line in
+                  next((fx.private / rn.LEDGER_DIR).glob("arena-*.jsonl")).read_text().splitlines()]
+        self.assertEqual([e["usd"] for e in ledger if e["event"] == "settle"], [0.9])
+        self.assertEqual([c["reason_code"] for c in cells[1:]], ["profile-stopped"] * 9)
+
+    def test_a_within_ceiling_cost_with_malformed_counters_is_settled_to_it(self):
+        fx = self.router_fx(self.malformed(0.05))
+        fx.runner().run()
+        self.assertEqual(len(fx.http["arena"].requests), 10)
+        self.assertTrue(all((c["reason_code"], c["provider_cost_check"], c["spend"]["usd"]) ==
+                            ("malformed-usage", "ok", 0.05) for c in fx.cells()))
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):
@@ -3062,6 +4285,15 @@ class GuardRemoval(unittest.TestCase):
                                     for c in fx.cells()))
         self.assert_needed(Leak, "test_leak_is_refused",
                            mock.patch.object(cp, "guard_sealed", lambda prompt, key: prompt))
+
+    def test_user_agent_guard(self):
+        real = urllib.request.Request
+
+        def without_agent(*args, headers=None, **kwargs):
+            headers = {k: v for k, v in (headers or {}).items() if k.lower() != "user-agent"}
+            return real(*args, headers=headers, **kwargs)
+        self.assert_needed(UserAgent, "test_urllib_keeps_it_instead_of_its_default",
+                           mock.patch.object(ct.urllib.request, "Request", without_agent))
 
     def test_manifest_digest_guard(self):
         self.assert_needed(Manifest, "test_an_edit_after_freeze_refuses",
@@ -3297,6 +4529,52 @@ class GuardRemoval(unittest.TestCase):
     def test_price_row_model_guard(self):
         self.assert_needed(PriceRowModel, "test_a_price_row_for_another_model_refuses_at_freeze",
                            mock.patch.object(cm, "guard_price_rows", lambda doc, root: None))
+
+    def test_user_agent_run_guard(self):
+        self.assert_needed(UserAgentRun, "test_a_real_opener_does_not_add_the_python_default",
+                           mock.patch.object(ct, "USER_AGENT", "Python-urllib/3.12"))
+
+    def test_cache_write_rate_guard(self):
+        self.assert_needed(ArenaCacheWriteCost, "test_the_counter_is_in_the_cell_the_journal_and_priced_at_the_write_rate",
+                           mock.patch.object(rn, "cache_write_rate", lambda row, input_rate: input_rate))
+
+    def test_cache_write_reservation_guard(self):
+        self.assert_needed(ArenaCacheWriteCost, "test_the_reservation_uses_the_higher_of_input_and_write_rates",
+                           mock.patch.object(rn, "_reservation_usd", lambda row, i, o: rn._usd(row, i, o)))
+
+    def test_router_identity_guard(self):
+        self.assert_needed(RouterRun, "test_a_real_model_id_is_an_identity_mismatch_that_stops_the_router",
+                           mock.patch.object(ct, "router_identity_check", lambda expected, observed: "exact"))
+
+    def test_router_profile_guard(self):
+        self.assert_needed(RouterManifest, "test_a_router_profile_is_narrow",
+                           mock.patch.object(cm, "guard_router_profile", lambda profile, exhibit: None))
+
+    def test_router_cost_stop_guard(self):
+        real = rn.Runner._profile_stops
+
+        def without_cost_stops(runner):
+            return {pid: end for pid, end in real(runner).items() if end.get("reason_code") != "provider-cost-unknown"}
+        self.assert_needed(RouterRun, "test_a_missing_or_malformed_reported_cost_stops_the_router",
+                           mock.patch.object(rn.Runner, "_profile_stops", without_cost_stops))
+
+    def test_router_ceiling_guard(self):
+        real = rn.router_cost
+        self.assert_needed(RouterCostReview, "test_s2_1_a_cost_over_the_ceiling_stops_the_profile_and_is_kept_as_spend",
+                           mock.patch.object(rn, "router_cost", lambda r, c, i, o: real(r, float("inf"), i, o)))
+
+    def test_router_cost_any_status_guard(self):
+        self.assert_needed(RouterCostReview,
+                           "test_s3_1_a_truncated_or_answerless_router_cell_without_a_cost_stops_the_profile",
+                           mock.patch.object(rn, "ROUTER_COST_STOPS", {}))
+
+    def test_interrupted_router_cost_guard(self):
+        self.assert_needed(RouterCostCodexReview, "test_an_interrupted_router_cell_stops_the_profile_across_a_resume",
+                           mock.patch.object(rn.Runner, "_interrupted_cost_check", lambda runner, profile: None))
+
+    def test_cost_before_counters_guard(self):
+        self.assert_needed(RouterCostCodexReview, "test_a_valid_cost_survives_malformed_counters",
+                           mock.patch.object(ct, "reported_cost", lambda value: None))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",

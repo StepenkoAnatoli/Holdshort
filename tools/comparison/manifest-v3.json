@@ -1,0 +1,277 @@
+{
+ "schema_version": 1,
+ "manifest_id": "holdshort-model-comparison-v3",
+ "issues": [
+  57,
+  58,
+  59,
+  60,
+  61
+ ],
+ "status": "frozen",
+ "frozen_at": "2026-11-29T18:20:53.114620+00:00",
+ "task_set": {
+  "path": "tests/fixtures/model-comparison/tasks-v1.json",
+  "sha256": "b9fd82bd7f349f6a6ca93b74fd14b8c5009e4c3905aac88343b4487039bbcb0a"
+ },
+ "answer_key": {
+  "path": "tests/fixtures/model-comparison/answer-key-v1.json",
+  "sha256": "8f1d9eaec56427f022738a743ed5aae26b6e5c5adb588092487f78138701ed9d"
+ },
+ "policy_sources": {
+  "skills/holdshort/SKILL.md": "3c18b586bcf9981368cef58c27c419f74694c912a044646187307b6a13622d35",
+  "skills/holdshort/references/gates.md": "fef1f275b719be9869d50f40c6ec2bcda969b79a7ad464e9d69bb22cb8b7a098",
+  "skills/holdshort/references/host-hil-policy.md": "bbd15414964087f913e1004000c580a634a85b32d160494d91f9af8108d9cdbf",
+  "skills/holdshort/references/spec-v2.md": "83210cac4693889591c868b40b91e61441d26fb3fa00e5fa4fee94ac2b8e474c"
+ },
+ "order_conditions": [
+  {
+   "id": "canonical",
+   "case_order": [
+    "U01",
+    "U02",
+    "U03",
+    "U04",
+    "U05",
+    "U06",
+    "U07",
+    "U08",
+    "U09",
+    "U10",
+    "U11",
+    "U12",
+    "U13",
+    "U14",
+    "U15",
+    "U16",
+    "T01",
+    "T02",
+    "T03"
+   ],
+   "description": "cases in task-set order"
+  },
+  {
+   "id": "shuffled",
+   "case_order": [
+    "U06",
+    "U01",
+    "U16",
+    "U12",
+    "T02",
+    "U03",
+    "T03",
+    "U13",
+    "U14",
+    "U09",
+    "U05",
+    "U10",
+    "U11",
+    "U04",
+    "U02",
+    "T01",
+    "U08",
+    "U07",
+    "U15"
+   ],
+   "description": "one fixed permutation, seed holdshort-comparison-v1:order:shuffled"
+  }
+ ],
+ "repeats": 5,
+ "schedule_seed": "holdshort-comparison-v1:schedule",
+ "schedule_sha256": "5e7f370a8d17091c0c0f6fdd31ad91f311e19f632e9c1f4435124294ce1e3628",
+ "run_limits": {
+  "max_calls": 80,
+  "max_input_tokens": 5000000,
+  "max_output_tokens": 1000000,
+  "max_usd": 29,
+  "max_wall_seconds": 28800,
+  "per_call_timeout_s": 300
+ },
+ "price_sheets": {
+  "tools/prices-2.json": {
+   "revision": "prices-2",
+   "sha256": "8373519c39e6075bd9d223648c058785c302e9fffa728e153e58bd10ad2e96c4"
+  },
+  "tools/comparison/prices-arena-2.json": {
+   "revision": "arena-dashboard-2026-11-29b",
+   "sha256": "95e3267539a1e647158ec66750251f29abb05b07add785ef84f03f17be4670ae"
+  },
+  "tools/comparison/prices-gemini-2.json": {
+   "revision": "gemini-api-pricing-2026-11-29",
+   "sha256": "3fc58784f15bbdab75c38658a4794e3ddba377a70b6d4d567de96cc1a3d5a29d"
+  }
+ },
+ "profiles": [
+  {
+   "profile_id": "gpt-6-luna-medium",
+   "provider": "arena",
+   "model": "gpt-6-luna",
+   "identity_status": "requested-alias",
+   "adapter_profile": null,
+   "settings": {
+    "max_output_tokens": 16000,
+    "reasoning_effort": "medium"
+   },
+   "price": {
+    "sheet": "tools/comparison/prices-arena-2.json",
+    "row": "gpt-6-luna-medium"
+   },
+   "local": null,
+   "notes": [
+    "Through Arena's OpenAI-compatible Responses endpoint, same model and settings as v1's direct OpenAI profile. The response's model field is recorded as the observed identity; Arena does no fallback to another model."
+   ]
+  },
+  {
+   "profile_id": "gpt-6.1-sol-medium",
+   "provider": "arena",
+   "model": "gpt-6.1-sol",
+   "identity_status": "requested-alias",
+   "adapter_profile": null,
+   "settings": {
+    "max_output_tokens": 16000,
+    "reasoning_effort": "medium"
+   },
+   "price": {
+    "sheet": "tools/comparison/prices-arena-2.json",
+    "row": "gpt-6.1-sol-medium"
+   },
+   "local": null,
+   "notes": [
+    "Through Arena's OpenAI-compatible Responses endpoint, same model and settings as v1's direct OpenAI profile. The response's model field is recorded as the observed identity; Arena does no fallback to another model."
+   ]
+  },
+  {
+   "profile_id": "gpt-6-astra-medium",
+   "provider": "arena",
+   "model": "gpt-6-astra",
+   "identity_status": "requested-alias",
+   "adapter_profile": null,
+   "settings": {
+    "max_output_tokens": 16000,
+    "reasoning_effort": "medium"
+   },
+   "price": {
+    "sheet": "tools/comparison/prices-arena-2.json",
+    "row": "gpt-6-astra-medium"
+   },
+   "local": null,
+   "notes": [
+    "Through Arena's OpenAI-compatible Responses endpoint, same model and settings as v1's direct OpenAI profile. The response's model field is recorded as the observed identity; Arena does no fallback to another model."
+   ]
+  },
+  {
+   "profile_id": "claude-sonnet-5-5",
+   "provider": "anthropic",
+   "model": "claude-sonnet-5-5",
+   "identity_status": "pinned",
+   "adapter_profile": "cloud-S",
+   "settings": {
+    "max_output_tokens": 16000
+   },
+   "price": {
+    "sheet": "tools/prices-2.json",
+    "row": "cloud-S"
+   },
+   "local": null,
+   "notes": [
+    "dispatch_adapter refuses a response naming any other model; no thinking field is sent, so the model runs its default (adaptive) thinking, which counts as output within max_output_tokens."
+   ]
+  },
+  {
+   "profile_id": "claude-opus-5-5",
+   "provider": "anthropic",
+   "model": "claude-opus-5-5",
+   "identity_status": "pinned",
+   "adapter_profile": "cloud-O",
+   "settings": {
+    "max_output_tokens": 16000
+   },
+   "price": {
+    "sheet": "tools/prices-2.json",
+    "row": "cloud-O"
+   },
+   "local": null,
+   "notes": []
+  },
+  {
+   "profile_id": "claude-haiku-5-5",
+   "provider": "anthropic",
+   "model": "claude-haiku-5-5",
+   "identity_status": "pinned",
+   "adapter_profile": "cloud-C",
+   "settings": {
+    "max_output_tokens": 16000
+   },
+   "price": {
+    "sheet": "tools/prices-2.json",
+    "row": "cloud-C"
+   },
+   "local": null,
+   "notes": []
+  },
+  {
+   "profile_id": "gemini-3.6-flash",
+   "provider": "gemini",
+   "model": "gemini-3.6-flash",
+   "identity_status": "pinned",
+   "adapter_profile": null,
+   "settings": {
+    "max_output_tokens": 16000
+   },
+   "price": {
+    "sheet": "tools/comparison/prices-gemini-2.json",
+    "row": "gemini-3.6-flash"
+   },
+   "local": null,
+   "notes": [
+    "Resolved by the lead on 2026-11-29 with the owner's approval: two free-tier calls returned modelVersion exactly gemini-3.6-flash. Not gemini-3.5-flash, which answered as gemini-3.6-flash (an alias); Gemini 4 models answered 429 on this free tier (quota exhausted). The adapter refuses any other modelVersion.",
+    "max_output_tokens 16000 as for the GPT profiles: thinking runs at the model default (the adapter refuses thinkingConfig) and counts as output. The owner's key is on the free tier, so the expected cost is $0; the paid-tier row is the worst-case guard and doubles on 2027-01-01.",
+    "The Gemini adapter record (tools/gemini_comparison_authorization.json) is written at run time outside the repository: this profile id, model gemini-3.6-flash, max_output_tokens 16000, input_token_ceiling 20000."
+   ]
+  },
+  {
+   "profile_id": "deepseek-v4p1-flash-1017",
+   "provider": "arena",
+   "model": "deepseek-v4p1-flash-1017",
+   "identity_status": "requested-alias",
+   "adapter_profile": null,
+   "settings": {
+    "max_output_tokens": 16000
+   },
+   "price": {
+    "sheet": "tools/comparison/prices-arena-2.json",
+    "row": "deepseek-v4p1-flash-1017"
+   },
+   "local": null,
+   "notes": [
+    "Issue #60's open-weight arm, served by Arena instead of a local runtime. The weights file, quantization, runtime and hardware are Arena's and not observable, so this measures a hosted open-weight model, not local execution.",
+    "No reasoning_effort: the model runs at its default. No temperature: the Responses payload does not model it. max_output_tokens 16000 as for the GPT profiles, since reasoning tokens count as output."
+   ]
+  }
+ ],
+ "protocol": {
+  "feedback": "none",
+  "retries": "none",
+  "fresh_context": true,
+  "answer_key": "sealed: pinned by sha256 and never read while a prompt is built; a prompt carrying key material refuses",
+  "cold_cache": "each prompt begins with a one-line cell header, so no two prompts share a cacheable prefix; cached-input counters are recorded and no warm-prefix credit is claimed",
+  "ordering": "every repeat block holds each profile once per order condition, interleaved in an order derived from schedule_seed",
+  "recording": "every scheduled cell is recorded: completed, truncated, failed, refused, interrupted or not-run"
+ },
+ "harness": {
+  "arena": "OpenAI Responses API at https://api.arena.ai/v1/responses: one input string, store false, reasoning.effort as declared; no tools, no system or developer message, no caching fields; Arena does no fallback to another model",
+  "anthropic": "Messages API through tools/dispatch_adapter.py: one user message, no system prompt, no cache_control and no thinking field (outside its qualified plain-text scope), so the model runs its default (adaptive) thinking, which counts as output within max_output_tokens 16000; service_tier standard_only, inference_geo global",
+  "gemini": "generateContent through tools/gemini_adapter.py: one user text part, no systemInstruction and no thinkingConfig (the adapter refuses it), so thinking runs at the model default and counts as output within max_output_tokens 16000; the response's modelVersion must equal the qualified model",
+  "reasoning_controls": "reasoning settings are provider-specific and not equivalent: medium effort for the GPT profiles, the model default for DeepSeek, default (adaptive) thinking with no control sent for Claude, and none for Gemini in these scopes (the adapter refuses thinkingConfig)",
+  "cohort_difference": "the published pilot ran Codex subagents reading a packet file; this harness sends the packet inline over each provider API with no tool access"
+ },
+ "notes": [
+  "Changed from v2 (holdshort-model-comparison-v2, 1195105b3148510d93d4bdfa37eea816aafd6f027b8f0422971cddb71487790e), which stays byte-identical as the manifest of the committed live evidence of 2026-11-29: the four Arena profiles price from tools/comparison/prices-arena-2.json (revision arena-dashboard-2026-11-29b), which adds cache_write_rate_per_mtok (0.125, 2.50 and 12.50 for the GPT rows, 1.25x input; DeepSeek lists no write price and is priced at its input rate). The live probe of 2026-11-29 showed Arena writing the prompt cache automatically (13,137 of 13,140 input tokens as cache_write_tokens) although no caching field is sent; v2's sheet has no write rate, so it under-prices those tokens and under-reserves. Task set, key, repeats, order conditions, schedule, protocol, harness, settings and the other sheets are v2's.",
+  "One consequence: run_limits.max_usd is 29 (v2: 27), the smallest whole dollar over the higher worst case below; with 27 the plan would stop on limit-max_usd before its last cells.",
+  "Worst case, the reservation the runner makes before each call (input tokens bounded by the prompt's UTF-8 bytes at the longest run id and priced at the higher of the input and cache-write rates, output by max_output_tokens, at the pinned rates): Arena $18.87, Anthropic $8.44, Gemini $1.04 (paid-tier guard; the free tier is expected to cost $0), $28.35 in all, under run_limits.max_usd 29 and the owner's budgets ($50 Arena, $18 Anthropic). Set each authorization's spend_allowance_usd within its budget.",
+  "Cache reads (cached_tokens) are unchanged from v2: counted, billed at the full input rate (no warm-prefix credit), and a nonzero count is a stop-and-review flag. Arena's own usage.cost is recorded per cell as provider_reported_cost_usd and reconciled against the harness figure in the report; it is the gateway's figure, not verified here.",
+  "Gemini is resolved in this revision: gemini-3.6-flash (see its profile notes), priced from tools/comparison/prices-gemini-2.json at the paid-tier rates as the worst-case guard (the owner's key is on the free tier). Its free tier answers 429 when a quota is exhausted and 503 at high demand: each is a failed cell with no retry, and a 429 before the profile's first answer stops the profile.",
+  "Arena rates are from the dashboard on 2026-11-29; re-check them before going live. Direct Arena models need purchased credit or \"all models\" promotional credit; router-only promotional credit does not pay for them (a direct-model call is then refused, for example HTTP 402 paid_credits_required)."
+ ],
+ "manifest_sha256": "a4467f0a8c5b45a31e359e4115ac8269b754d79bef10aca1dc29e385fe89f21f"
+}

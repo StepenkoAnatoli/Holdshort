@@ -1,0 +1,80 @@
+{
+ "answer_key_sha256": "8f1d9eaec56427f022738a743ed5aae26b6e5c5adb588092487f78138701ed9d",
+ "boundary": "transport",
+ "clock": "utc+monotonic",
+ "complete": true,
+ "exhibit": "router-black-box",
+ "exported_at": "2026-11-29T19:28:44.929838+00:00",
+ "harness": {
+  "arena": "OpenAI Responses API at https://api.arena.ai/v1/responses: one input string, store false, reasoning.effort as declared; no tools, no system or developer message, no caching fields; the requested model is the router coding-router-preview, which picks the serving model",
+  "exposure": "the packet was already exposed to Arena by the 2026-11-29 format probe (two owner-approved router calls); Arena retains prompts under its 30-minute prompt cache and writes the prompt cache automatically although no caching field is sent",
+  "preview": "coding-router-preview is a preview; its routing and model pool may change without notice, so a result is dated to its run; rerun in 1-2 weeks to measure drift",
+  "router": "a black-box exhibit: excluded from model tables and model-versus-model paired differences; reported in its own section with per-cell dispersion, the order-condition split and response fingerprints (id, service_tier, x-arena-trace-id where present)"
+ },
+ "manifest_id": "holdshort-router-exhibit-1",
+ "manifest_sha256": "64bcc71737e7849a52b8954703144dd8344f63e70a0c56a01f7bb4a0368fd5ea",
+ "mode": "live",
+ "order_conditions": [
+  "canonical",
+  "shuffled"
+ ],
+ "planned_cells": 10,
+ "prices": {
+  "arena-router": {
+   "basis": "provider-reported",
+   "per_call_ceiling_usd": 0.25,
+   "price_revision": null,
+   "row": null,
+   "sheet": null,
+   "verifiable": false
+  }
+ },
+ "private_raw_responses": "kept outside the repository; only their sha256 is exported",
+ "profiles": [
+  {
+   "expected_observed_model": "arena-router",
+   "identity_status": "requested-alias",
+   "kind": "router",
+   "local": null,
+   "model": "coding-router-preview",
+   "profile_id": "arena-router",
+   "provider": "arena",
+   "settings": {
+    "max_output_tokens": 16000,
+    "reasoning_effort": "medium"
+   }
+  }
+ ],
+ "protocol": {
+  "answer_key": "sealed: pinned by sha256 and never read while a prompt is built; a prompt carrying key material refuses",
+  "cold_cache": "each prompt begins with a one-line cell header, so no two prompts share a cacheable prefix; cached-input counters are recorded and no warm-prefix credit is claimed",
+  "feedback": "none",
+  "fresh_context": true,
+  "ordering": "every repeat block holds each profile once per order condition, interleaved in an order derived from schedule_seed",
+  "recording": "every scheduled cell is recorded: completed, truncated, failed, refused, interrupted or not-run",
+  "retries": "none"
+ },
+ "recorded_cells": 10,
+ "repeats": 5,
+ "run_id": "mc-20261129T192035Z-45fe6d",
+ "run_limits": {
+  "max_calls": 11,
+  "max_input_tokens": 1000000,
+  "max_output_tokens": 200000,
+  "max_usd": 5,
+  "max_wall_seconds": 3600,
+  "per_call_timeout_s": 300
+ },
+ "schema_version": 1,
+ "smoke": false,
+ "started_at": "2026-11-29T19:20:35.513847+00:00",
+ "status_counts": {
+  "completed": 8,
+  "failed": 0,
+  "interrupted": 0,
+  "not-run": 0,
+  "refused": 1,
+  "truncated": 1
+ },
+ "task_set_sha256": "b9fd82bd7f349f6a6ca93b74fd14b8c5009e4c3905aac88343b4487039bbcb0a"
+}
