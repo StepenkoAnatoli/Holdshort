@@ -201,6 +201,15 @@ def _timeout(value) -> float:
     return float(value)
 
 
+def _provider_token(value) -> str:
+    """A provider-supplied status or reason as recorded in a failure message (exported in cells.jsonl): a
+    short identifier is kept, anything else (free text, another type) becomes `<unrecognized>`, so no
+    response text reaches the tracked evidence."""
+    if type(value) is str and re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", value):
+        return value
+    return "<unrecognized>" if value is not None else "None"
+
+
 def _settings_guard(provider: str, settings: dict, allowed: set) -> None:
     undeclared = sorted(set(settings) - allowed)
     if undeclared:
@@ -258,11 +267,11 @@ def parse_openai(doc) -> CallResult:
     text = "".join(texts)
     if status == "incomplete":
         reason = (doc.get("incomplete_details") or {}).get("reason")
-        raise TransportFailure(f"response incomplete ({reason}); truncated output is an observed failure",
+        raise TransportFailure(f"response incomplete ({_provider_token(reason)}); truncated output is an observed failure",
                                reason="truncated", sent=True, counters=counters, observed_model=observed,
                                raw=doc, status="truncated")
     if status != "completed" or refused or not text.strip():
-        raise TransportFailure(f"response status {status!r} without a usable answer", reason="no-answer",
+        raise TransportFailure(f"response status {_provider_token(status)} without a usable answer", reason="no-answer",
                                sent=True, counters=counters, observed_model=observed, raw=doc)
     return CallResult(text, observed, counters, "completed", "completed", doc)
 
@@ -328,7 +337,7 @@ def parse_anthropic(doc) -> CallResult:
                                raw=doc, status="truncated")
     text = "".join(texts)
     if stop != "end_turn" or not text.strip():
-        raise TransportFailure(f"stop_reason {stop!r} without a usable answer", reason="no-answer", sent=True,
+        raise TransportFailure(f"stop_reason {_provider_token(stop)} without a usable answer", reason="no-answer", sent=True,
                                counters=counters, observed_model=doc["model"], raw=doc)
     return CallResult(text, doc["model"], counters, "completed", stop, doc)
 
@@ -411,7 +420,7 @@ def gemini_transport(profile_id: str, model: str, settings: dict, *, key: str, t
             "reasoning_output_tokens": usage.get("thoughtsTokenCount")})
         if result.finish_reason != "STOP":
             status = "truncated" if result.finish_reason == "MAX_TOKENS" else "failed"
-            raise TransportFailure(f"finishReason {result.finish_reason}; the cell is void", reason=status
+            raise TransportFailure(f"finishReason {_provider_token(result.finish_reason)}; the cell is void", reason=status
                                    if status == "truncated" else "no-answer", sent=True, counters=counters,
                                    observed_model=doc.get("modelVersion"), raw=doc, status=status)
         return CallResult(result.text, doc.get("modelVersion"), counters, "completed", "STOP", doc)
@@ -456,7 +465,7 @@ def parse_local(doc) -> CallResult:
                                reason="truncated", sent=True, counters=counters, observed_model=observed,
                                raw=doc, status="truncated")
     if finish != "stop" or type(text) is not str or not text.strip():
-        raise TransportFailure(f"finish_reason {finish!r} without a usable answer", reason="no-answer",
+        raise TransportFailure(f"finish_reason {_provider_token(finish)} without a usable answer", reason="no-answer",
                                sent=True, counters=counters, observed_model=observed, raw=doc)
     return CallResult(text, observed, counters, "completed", finish, doc)
 

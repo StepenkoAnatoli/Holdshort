@@ -1544,6 +1544,23 @@ class Arena(Temp):
             self.assertNotIn(needle, exported)
             self.assertNotIn(needle, self.private_text(fx))
 
+    def test_provider_status_text_never_reaches_the_exported_reason(self):
+        incomplete = openai_doc(model="gpt-6-luna", status="incomplete")
+        incomplete["incomplete_details"] = {"reason": CANARY + " a sentence from the response"}
+        cases = {"incomplete": incomplete, "status": openai_doc(model="gpt-6-luna", status=CANARY + " text"),
+                 "known": openai_doc(model="gpt-6-luna", status="incomplete")}
+        for name, doc in cases.items():
+            with self.subTest(case=name):
+                fx = self.arena_fx()
+                fx.http["arena"].respond = lambda b, doc=doc: doc
+                fx.runner().run()
+                reasons = {c["reason"] for c in fx.cells()}
+                self.assertFalse(any(CANARY in r for r in reasons))
+                if name == "known":
+                    self.assertTrue(all("(max_output_tokens)" in r for r in reasons))
+                else:
+                    self.assertTrue(all("<unrecognized>" in r for r in reasons))
+
     def test_an_observed_model_mismatch_is_recorded_as_observed(self):
         for observed in ("arena-router", "gpt-6-luna-2026-10-01"):
             with self.subTest(observed=observed):
