@@ -86,7 +86,7 @@ automatically, although the harness sends no caching field: of the packet's
 (30-minute TTL), and Arena's `usage.cost` billed them at the cache-write rate,
 1.25x input for the GPT models. v2's sheet lists no write rate, so it under-prices
 those tokens and under-reserves. `tools/comparison/manifest-v3.json`
-(`a4467f0a8c5b45a31e359e4115ac8269b754d79bef10aca1dc29e385fe89f21f`) is v2 except:
+(`df9f4962a60688abd5e83272bc59fe71f4b974841a43757acd31ed850454ea0b`) is v2 except:
 
 - the four Arena profiles price from `tools/comparison/prices-arena-2.json`
   (revision `arena-dashboard-2026-11-29b`), which adds `cache_write_rate_per_mtok`:
@@ -96,7 +96,17 @@ those tokens and under-reserves. `tools/comparison/manifest-v3.json`
 - `run_limits.max_usd` is 29 (v2: 27): each call now reserves its input bound at
   max(input rate, cache-write rate), so the worst case is Arena $18.87, Anthropic
   $8.44 and Gemini $1.04, $28.35 in all, and 27 would stop the plan before its
-  last cells.
+  last cells;
+- `run_limits.max_output_tokens` is 1280000 (v2: 1000000), the schedule's 80 cells
+  x 16000. `freeze` and `check` now refuse a limit below the sum of every scheduled
+  cell's `max_output_tokens`, for every manifest frozen from 2026-11-29T20:00Z
+  (`OUTPUT_LIMIT_RULE_SINCE`); v1, v2 and router-1, frozen earlier, are exempt and
+  unchanged. v3 was refrozen in place for this before any run or qualified
+  authorization used it (previous digest
+  `a4467f0a8c5b45a31e359e4115ac8269b754d79bef10aca1dc29e385fe89f21f`; its notes
+  record it), and so was the held-out manifest (1120000 for 70 cells; previous
+  digest `d669a079fbf40526bd4f5d34f5d2e15f8f2ed7401e6f107f32d5ab9dc0f40b51`, now
+  `0f2be68f622e1b715f386f61c68e383677fb8eb5127abd414aac989649a65e53`).
 
 What the harness records: each cell's `cache_write_input_tokens` (a subset of
 input, in the journal, `cells.jsonl` and the report), priced at the row's
@@ -151,8 +161,9 @@ To change the plan, make a new file. A frozen manifest is never edited in place
    `tool_output_config`. Keep weights and machine logs out of the repository.
    Or remove the profile.
 6. Adjust `run_limits` if needed: `max_calls` must cover the schedule (profiles x
-   order conditions x repeats), `max_usd` caps the whole run, and
-   `per_call_timeout_s` bounds each request.
+   order conditions x repeats), `max_output_tokens` the sum of every scheduled
+   cell's `max_output_tokens` (freeze refuses less), `max_usd` caps the whole run,
+   and `per_call_timeout_s` bounds each request.
 7. Freeze and check:
 
    ```bash

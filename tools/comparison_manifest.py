@@ -25,7 +25,11 @@ refuses, naming the field, when:
     not a permutation of the task set, or the schedule differs from the one the
     seed derives;
   * the call limit cannot cover the schedule (there are no retries, so the plan
-    needs exactly one call per cell);
+    needs exactly one call per cell), or `run_limits.max_output_tokens` is below
+    the sum of every scheduled cell's `max_output_tokens` (the plan would stop on
+    `limit-max_output_tokens` before its last cells). The output rule applies to
+    every new freeze; a manifest frozen before it (`OUTPUT_LIMIT_RULE_SINCE`: v1,
+    v2 and router-1, which back committed evidence) is exempt;
   * a resolved, priced profile's price row is missing, names no model, or names
     another model than the profile (a row priced for another model would reserve
     the wrong worst case). An Anthropic row is the profile's `adapter_profile`
@@ -89,6 +93,12 @@ ROUTER_MODEL = re.compile(r"arena-router|.*router-preview")
 ROUTER_EXHIBIT = "router-black-box"
 PROFILE_KINDS = ("model", "router")
 ROUTER_PRICE_FIELDS = {"basis", "verifiable", "per_call_ceiling_usd"}
+
+
+# run_limits.max_output_tokens must cover the schedule's output ceilings (external review F12, 2026-11-29). A
+# manifest frozen before this instant is exempt: v2 (80 x 16000 against 1,000,000) backs committed live evidence
+# and is never refrozen. A draft (freeze) is always checked.
+OUTPUT_LIMIT_RULE_SINCE = datetime(2026, 11, 29, 20, 0, tzinfo=timezone.utc)
 
 
 class ManifestError(ValueError):
@@ -162,6 +172,28 @@ def guard_router_profile(profile: dict, exhibit) -> None:
             or price["verifiable"] is not False or type(ceiling) not in (int, float) or not 0 < ceiling <= 100):
         _refuse(f"profile {pid}: a router profile's price is exactly {{basis: provider-reported, verifiable: false, "
                 "per_call_ceiling_usd: a positive ceiling}}, with no price-sheet row (the serving model is unknown)")
+
+
+def _frozen_before(frozen_at, instant: datetime) -> bool:
+    """True when `frozen_at` is an aware ISO-8601 instant before `instant`; anything else is not exempt."""
+    try:
+        parsed = datetime.fromisoformat(frozen_at) if type(frozen_at) is str else None
+    except ValueError:
+        return False
+    return parsed is not None and parsed.tzinfo is not None and parsed < instant
+
+
+def guard_output_limit(doc: dict, schedule: list, *, require_frozen: bool) -> None:
+    """Refuse run_limits.max_output_tokens below the sum of every scheduled cell's output ceiling (each cell
+    reserves its profile's max_output_tokens), for a draft or a manifest frozen under this rule."""
+    if require_frozen and _frozen_before(doc.get("frozen_at"), OUTPUT_LIMIT_RULE_SINCE):
+        return
+    ceilings = {p["profile_id"]: p["settings"]["max_output_tokens"] for p in doc["profiles"]}
+    worst = sum(ceilings[cell["profile_id"]] for cell in schedule)
+    if doc["run_limits"]["max_output_tokens"] < worst:
+        _refuse(f"run_limits.max_output_tokens {doc['run_limits']['max_output_tokens']} cannot cover the schedule's "
+                f"output ceilings ({worst} tokens: each cell reserves its profile's max_output_tokens), so the plan "
+                "would stop on limit-max_output_tokens before its last cells")
 
 
 def guard_settings(profile: dict) -> None:
@@ -438,6 +470,7 @@ def validate_manifest(doc, root: Path = REPO_ROOT, *, require_frozen: bool = Tru
     if limits["max_calls"] < len(schedule):
         _refuse(f"run_limits.max_calls {limits['max_calls']} cannot cover the {len(schedule)} scheduled cells "
                 "(one call per cell; there are no retries)")
+    guard_output_limit(doc, schedule, require_frozen=require_frozen)
     if require_frozen and cp.canonical_sha256(schedule) != doc["schedule_sha256"]:
         _refuse("the derived schedule differs from schedule_sha256")
     protocol = doc["protocol"]

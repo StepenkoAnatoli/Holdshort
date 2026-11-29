@@ -3638,9 +3638,13 @@ class ManifestV3(Temp):
                 "schedule_seed", "schedule_sha256", "protocol", "harness")
         for name in same:
             self.assertEqual(v3[name], v2[name], name)
-        # max_usd is the smallest whole dollar over the higher worst case (the notes say why)
-        self.assertEqual({k: v for k, v in v3["run_limits"].items() if k != "max_usd"},
-                         {k: v for k, v in v2["run_limits"].items() if k != "max_usd"})
+        # max_usd is the smallest whole dollar over the higher worst case (the notes say why), and
+        # max_output_tokens covers the schedule's 80 x 16000 (the F12 refreeze; v2 is exempt and unchanged)
+        changed = ("max_usd", "max_output_tokens")
+        self.assertEqual({k: v for k, v in v3["run_limits"].items() if k not in changed},
+                         {k: v for k, v in v2["run_limits"].items() if k not in changed})
+        self.assertEqual((v2["run_limits"]["max_output_tokens"], v3["run_limits"]["max_output_tokens"]),
+                         (1_000_000, 1_280_000))
         old_sheets = dict(v2["price_sheets"])
         del old_sheets["tools/comparison/prices-arena.json"]
         new_sheets = dict(v3["price_sheets"])
@@ -4249,6 +4253,95 @@ class RouterCostCodexReview(Temp):
 
 # --------------------------------------------------------------------------- guard removal
 
+# --------------------------------------------------------------------------- external review (2026-11-29)
+
+def output_worst_case(doc: dict) -> int:
+    """The output tokens the whole schedule may reserve: each scheduled cell's profile ceiling."""
+    ceilings = {p["profile_id"]: p["settings"]["max_output_tokens"] for p in doc["profiles"]}
+    return sum(ceilings[c["profile_id"]] for c in cm.derive_schedule(doc))
+
+
+HELDOUT_PATH = TOOLS / "comparison" / "manifest-heldout-v1.json"
+
+
+class OutputLimitCover(Temp):
+    """F12: run_limits.max_output_tokens covers every scheduled cell's output ceiling, for new freezes."""
+
+    def test_a_new_freeze_refuses_an_output_limit_below_the_schedule(self):
+        def edit(doc):
+            doc["run_limits"]["max_output_tokens"] = output_worst_case(doc) - 1
+        with self.assertRaisesRegex(cm.ManifestError, "max_output_tokens"):
+            self.fixture(edit=edit)
+
+        def exact(doc):
+            doc["run_limits"]["max_output_tokens"] = output_worst_case(doc)
+        self.fixture(edit=exact)  # the exact worst case fits
+
+    def test_a_manifest_frozen_after_the_rule_with_a_short_limit_refuses_at_check(self):
+        fx = self.fixture()
+        doc = json.loads(fx.manifest_path.read_text())
+        doc["run_limits"]["max_output_tokens"] = output_worst_case(doc) - 1
+        doc["frozen_at"] = "2026-12-01T00:00:00+00:00"
+        doc["manifest_sha256"] = cm.manifest_digest(doc)
+        with self.assertRaisesRegex(cm.ManifestError, "max_output_tokens"):
+            cm.validate_manifest(doc, fx.root)
+        doc["frozen_at"] = "2026-11-28T00:00:00+00:00"  # frozen before the rule, as v1 and v2 were
+        doc["manifest_sha256"] = cm.manifest_digest(doc)
+        cm.validate_manifest(doc, fx.root)
+
+    def test_the_older_manifests_still_check_unchanged(self):
+        for path in (cm.MANIFEST_PATH, V2_PATH, ROUTER_PATH):
+            with self.subTest(path=path.name), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cm.main(["check", "--manifest", str(path)]), 0)
+        v2 = json.loads(V2_PATH.read_text())  # exempt: frozen before the rule, with 80 x 16000 over 1,000,000
+        self.assertLess(v2["run_limits"]["max_output_tokens"], output_worst_case(v2))
+
+    def test_v3_and_heldout_cover_their_schedules(self):
+        for path in (V3_PATH, HELDOUT_PATH):
+            with self.subTest(path=path.name):
+                doc = json.loads(path.read_text())
+                self.assertGreaterEqual(doc["run_limits"]["max_output_tokens"], output_worst_case(doc))
+                self.assertGreaterEqual(doc["frozen_at"], cm.OUTPUT_LIMIT_RULE_SINCE.isoformat())
+        self.assertEqual(output_worst_case(json.loads(V3_PATH.read_text())), 1_280_000)
+        self.assertEqual(output_worst_case(json.loads(HELDOUT_PATH.read_text())), 1_120_000)
+
+    def test_the_refreezes_are_recorded_in_the_notes(self):
+        for path, old in ((V3_PATH, "a4467f0a8c5b45a31e359e4115ac8269b754d79bef10aca1dc29e385fe89f21f"),
+                          (HELDOUT_PATH, "d669a079fbf40526bd4f5d34f5d2e15f8f2ed7401e6f107f32d5ab9dc0f40b51")):
+            with self.subTest(path=path.name):
+                doc = json.loads(path.read_text())
+                notes = " ".join(doc["notes"])
+                self.assertIn(old, notes)
+                self.assertIn("max_output_tokens", notes)
+        heldout = " ".join(json.loads(HELDOUT_PATH.read_text())["notes"])
+        self.assertIn(json.loads(V3_PATH.read_text())["manifest_sha256"], heldout)  # names v3's current digest
+
+
+@unittest.skipUnless(os.environ.get(cm.PRIVATE_TASKS_ENV), "needs the private held-out files")
+class HeldoutWorstCase(unittest.TestCase):
+    """F11: the held-out worst case in the notes is the runner's reservation, rounded up to the cent."""
+
+    def test_the_notes_state_the_reservation_rounded_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = rn.Runner(manifest_path=HELDOUT_PATH, live=False, private_dir=Path(tmp) / "p",
+                               evidence_dir=Path(tmp) / "e", run_id="r" * 80)  # the longest run id
+        totals, sizes = {}, set()
+        for cell in runner.schedule:
+            profile = runner.profiles[cell["profile_id"]]
+            size = len(cp.render_prompt(runner.bodies[cell["order_condition"]], runner._cell_id(cell)).encode("utf-8"))
+            sizes.add(size)
+            _, row = rn.price_row(runner.manifest, profile, REPO)
+            totals[profile["provider"]] = totals.get(profile["provider"], 0.0) + rn._reservation_usd(
+                row, size, profile["settings"]["max_output_tokens"])
+        notes = " ".join(runner.manifest["notes"])
+        for provider, usd in totals.items():
+            self.assertIn(f"${math.ceil(usd * 100) / 100:.2f}", notes, provider)
+        total = sum(totals.values())
+        self.assertIn(f"${math.ceil(total * 100) / 100:.2f} in all", notes)
+        self.assertIn(f"{min(sizes):,}-{max(sizes):,} bytes", notes)
+        self.assertLess(total, runner.manifest["run_limits"]["max_usd"])
+
+
 def run_case(cls, name):
     case = cls(name)
     case.setUp()
@@ -4575,6 +4668,10 @@ class GuardRemoval(unittest.TestCase):
     def test_cost_before_counters_guard(self):
         self.assert_needed(RouterCostCodexReview, "test_a_valid_cost_survives_malformed_counters",
                            mock.patch.object(ct, "reported_cost", lambda value: None))
+
+    def test_output_limit_guard(self):
+        self.assert_needed(OutputLimitCover, "test_a_new_freeze_refuses_an_output_limit_below_the_schedule",
+                           mock.patch.object(cm, "guard_output_limit", lambda doc, schedule, **k: None))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",
