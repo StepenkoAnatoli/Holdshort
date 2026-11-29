@@ -37,6 +37,9 @@ except ImportError:
 
 CACHED_AT_INPUT_RATE = ("cached input is billed at the full input rate (the sheet has no cache price and no "
                         "warm-prefix credit is claimed)")
+WRITE_AT_WRITE_RATE = "cache-write input is billed at the sheet's cache-write rate, not again at the input rate"
+WRITE_AT_INPUT_RATE = ("cache-write input is billed at the input rate: the sheet lists no cache-write rate, so "
+                       "this may understate the cost")
 NO_WINNER = ("No production model is selected or ranked from this sample. Differences that fit inside the "
              "intervals below, or that rest on a few cells, are not evidence that one model is better.")
 
@@ -275,9 +278,32 @@ def envelope_counts(cells: list[dict]) -> dict:
     return counts
 
 
+def _money(value) -> str:
+    return f"${value:.4f}"
+
+
+def _reconciliation(pid: str, mine: list, computed: dict, reported: dict) -> str:
+    """Harness-computed (list rates x provider-reported tokens) against the provider's own cost, over the calls
+    that have both; neither figure is a provider bill."""
+    both = [r["task_id"] for r in mine if computed.get(r["task_id"]) is not None
+            and reported.get(r["task_id"]) is not None]
+    if not any(reported.get(r["task_id"]) is not None for r in mine):
+        return (f"  - `{pid}` reconciliation: the provider reported no cost for these calls (Arena reports "
+                "`usage.cost`; the other providers do not), so only the harness figure is shown.")
+    ours = math.fsum(computed[t] for t in both)
+    theirs = math.fsum(reported[t] for t in both)
+    unreported = sum(1 for r in mine if reported.get(r["task_id"]) is None)
+    return (f"  - `{pid}` reconciliation over the {len(both)} call(s) with both figures: harness-computed "
+            f"{_money(ours)} vs provider-reported {_money(theirs)} (difference {ours - theirs:+.4f} USD)"
+            + (f"; {unreported} call(s) reported no cost" if unreported else "") + ". The provider-reported "
+            "figure is the gateway's own `usage.cost`; it is recorded, not verified here.")
+
+
 def _cost_lines(run: dict, cells: list[dict], records: list[dict]) -> list[str]:
     lines = []
     by_profile = records_by_profile(cells, records)
+    written_of = {c["cell_id"]: c.get("cache_write_input_tokens") for c in cells}
+    reported = {c["cell_id"]: c.get("provider_reported_cost_usd") for c in cells}
     for profile in run["profiles"]:
         pid = profile["profile_id"]
         price = run["prices"].get(pid) or {}
@@ -291,7 +317,7 @@ def _cost_lines(run: dict, cells: list[dict], records: list[dict]) -> list[str]:
                    f"no usable price row (sheet revision {price.get('price_revision')!r})")
             lines.append(f"- `{pid}`: dollar cost **unknown** - {why}.")
             continue
-        total, unknown, assumptions = 0.0, 0, set()
+        total, unknown, assumptions, computed = 0.0, 0, set(), {}
         for record in mine:
             counters = record["counters"]
             if counters["input_tokens"] is None:
@@ -308,18 +334,51 @@ def _cost_lines(run: dict, cells: list[dict], records: list[dict]) -> list[str]:
                 estimate["billing_assumptions"] = [a for a in estimate["billing_assumptions"]
                                                    if not a.startswith("cached input is billed at")]
                 estimate["billing_assumptions"].append(CACHED_AT_INPUT_RATE)
+            cost = estimate["cost_usd"]
+            written = written_of.get(record["task_id"])
+            if cost is not None and written:
+                # Arena's automatic prompt-cache writes: the written part of input at the cache-write rate
+                write_rate = price["row"].get("cache_write_rate_per_mtok")
+                if write_rate is None:
+                    estimate["billing_assumptions"].append(WRITE_AT_INPUT_RATE)
+                else:
+                    cost += written * (write_rate - rate_in) / 1_000_000.0
+                    estimate["billing_assumptions"].append(WRITE_AT_WRITE_RATE)
             assumptions.update(estimate["billing_assumptions"])
-            if estimate["cost_usd"] is None:
+            computed[record["task_id"]] = cost
+            if cost is None:
                 unknown += 1
             else:
-                total += estimate["cost_usd"]
+                total += cost
         figure = (f"**unknown** ({unknown} of {len(mine)} calls lack the counters to price)" if unknown else
                   f"${total:.4f} USD")
         lines.append(f"- `{pid}`: {figure}; price revision `{price['price_revision']}` "
                      f"({price.get('sheet')}); assumptions: "
                      f"{'; '.join(sorted(assumptions)) or 'input and output billed at the sheet rates'}. "
                      "Provider-reported tokens times list rates, not a provider bill.")
+        lines.append(_reconciliation(pid, mine, computed, reported))
     return lines
+
+
+def _cache_write_lines(run: dict, cells: list[dict]) -> list[str]:
+    """Arena's automatic prompt-cache writes per profile: a counter inside input, never a warm-prefix credit."""
+    out = []
+    for profile in run["profiles"]:
+        mine = [c for c in cells if c["profile_id"] == profile["profile_id"] and c.get("sent")]
+        values = [c.get("cache_write_input_tokens") for c in mine]
+        if not any(values):
+            continue
+        known = [v for v in values if v is not None]
+        out.append(f"- `{profile['profile_id']}`: {sum(known)} cache-write input token(s) over "
+                   f"{sum(1 for v in known if v)} of {len(mine)} sent call(s)"
+                   + (f" ({len(values) - len(known)} call(s) did not report the counter)" if len(known) < len(values)
+                      else "") + ".")
+    if not out:
+        return ["Cache writes: no call reported cache-write input tokens.", ""]
+    return (["Cache writes (`cache_write_input_tokens`, inside input): Arena writes its prompt cache "
+             "automatically although no caching field is sent, and bills those tokens at the cache-write rate. "
+             "They are priced at the row's cache-write rate (the input rate where the sheet lists none); this is "
+             "a cost, not a warm-prefix credit.", ""] + out + [""])
 
 
 def build_report(directory: Path, cells: list = None, note: str = None) -> str:
@@ -441,8 +500,9 @@ def build_report(directory: Path, cells: list = None, note: str = None) -> str:
                    f"{t['latency_ms_median'] if t['latency_ms_median'] is not None else 'unknown'} | {t['interrupted']} |")
     warm = sum(1 for r in records if (r["counters"]["cached_input_tokens"] or 0) > 0)
     out += ["", f"Cold-cache rule: {warm} call(s) reported cached input. Each prompt starts with a per-cell header "
-            "so no two prompts share a prefix; no warm-prefix credit is claimed.", "",
-            "## Dollars", ""] + (_cost_lines(run, cells, records) if run["mode"] == "live" else [
+            "so no two prompts share a prefix; no warm-prefix credit is claimed.", ""]
+    out += _cache_write_lines(run, cells)
+    out += ["## Dollars", ""] + (_cost_lines(run, cells, records) if run["mode"] == "live" else [
                 "Dollar figures are not computed for a dry run: mock counters are not provider usage."]) + [""]
     return "\n".join(out) + "\n"
 

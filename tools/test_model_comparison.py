@@ -29,7 +29,10 @@ folder. What this pins:
     an unscored identity-mismatch that stops the profile), the echoed reasoning
     effort, nonzero cached input in the report.
   * the live probe of 2026-11-29: every comparison HTTP request sends the fixed `holdshort-comparison/1.0`
-    User-Agent (Arena's Cloudflare front refuses urllib's default with a 403).
+    User-Agent (Arena's Cloudflare front refuses urllib's default with a 403); the real Arena Responses
+    document parses; Arena's automatic cache writes are a cell counter priced at the row's cache-write rate and
+    reserved at max(input, write), its `usage.cost` is recorded and reconciled; manifest-v3 is v2 with
+    prices-arena-2.json, and v1, v2 and their sheets stay byte-identical.
 
 `GuardRemoval` patches each guard out and shows the test that pins it then fails.
 """
@@ -214,7 +217,9 @@ class Fixture:
                   "tools/comparison/prices-arena.json": {"revision": "arena-test-1", "currency": "USD", "profiles": {
                       "arena-test": {"model": "gpt-6-luna", "input_rate_per_mtok": 0.1, "output_rate_per_mtok": 0.5},
                       "arena-open-test": {"model": "deepseek-v4p1-flash-1017", "input_rate_per_mtok": 0.3,
-                                          "output_rate_per_mtok": 1.2}}}}
+                                          "output_rate_per_mtok": 1.2},
+                      "arena-sol-test": {"model": "gpt-6.1-sol", "input_rate_per_mtok": 2.0,
+                                         "output_rate_per_mtok": 10.0, "cache_write_rate_per_mtok": 2.5}}}}
         for name, sheet in sheets.items():
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             (self.root / name).write_text(json.dumps(sheet), encoding="utf-8")
@@ -3085,6 +3090,270 @@ class UserAgent(Temp):
         self.assertEqual(handler.requests[0].get_header("User-agent"), "holdshort-comparison/1.0")
 
 
+# --------------------------------------------------------------------------- live probe of 2026-11-29: Arena cost
+
+PROBE_DIR = REPO / "tests" / "fixtures" / "model-comparison" / "arena-probe-2026-11-29"
+V3_PATH = TOOLS / "comparison" / "manifest-v3.json"
+# committed live evidence pins v2 and its sheets: they stay byte-identical (sha256 of the files as committed)
+V2_FILE_SHA256 = "7e2b29a58113616f301d470bee0422d26384cc29a6b970db6354a4e32db1b9ca"
+V2_MANIFEST_SHA256 = "1195105b3148510d93d4bdfa37eea816aafd6f027b8f0422971cddb71487790e"
+V1_FILE_SHA256 = "81a7ed66ac7865ceb54bd96f9df846ed387d516a69407ffc29daa7c4146735ad"
+PRICES_ARENA_SHA256 = "0b1fb58fefc320b83f3be4667a6c250e004575cca2ae51a053b2f32d833e644c"
+# the Arena dashboard's cache-write rates for the GPT rows (1.25x input), 2026-11-29
+ARENA_WRITE_RATES = {"gpt-6-luna": 0.125, "gpt-6.1-sol": 2.50, "gpt-6-astra": 12.50,
+                     "deepseek-v4p1-flash-1017": 0.30}
+
+
+def probe(name="packet-medium"):
+    """A real Arena Responses document from the owner-approved probe of 2026-11-29 (router requests). Two opaque
+    values are redacted: `safety_identifier` and the reasoning item's `encrypted_content`."""
+    return json.loads((PROBE_DIR / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def probe_as(model, name="packet-medium"):
+    doc = probe(name)
+    doc["model"] = model
+    return doc
+
+
+def sol_profile():
+    return arena_profile("arena-sol-test", "gpt-6.1-sol", {"max_output_tokens": 16000, "reasoning_effort": "medium"})
+
+
+class ArenaProbeDocument(unittest.TestCase):
+    """The real document parses with parse_openai; its cache writes and cost are read beside the counters."""
+
+    def test_the_real_document_shape(self):
+        doc = probe()
+        self.assertEqual(sorted(doc), sorted(
+            "access_programs background billing completed_at created_at error frequency_penalty id image "
+            "incomplete_details input_transformations instructions max_output_tokens max_tool_calls metadata model "
+            "moderation object output parallel_tool_calls presence_penalty previous_response_id prompt_cache_key "
+            "prompt_cache_retention reasoning safety_identifier service_tier status store temperature text "
+            "tool_choice tool_usage tools top_logprobs top_p truncation usage user".split()))
+        self.assertEqual([item["type"] for item in doc["output"]], ["reasoning", "message"])
+        self.assertEqual(doc["reasoning"], {"context": "all_turns", "effort": "medium", "mode": "standard",
+                                            "summary": None})
+        self.assertEqual(doc["model"], "arena-router")
+
+    def test_cache_writes_and_the_reported_cost_are_read(self):
+        result = ct.parse_openai(probe_as("gpt-6.1-sol"), requested="gpt-6.1-sol", requested_effort="medium")
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.counters, {"input_tokens": 13140, "cached_input_tokens": 0, "output_tokens": 2507,
+                                           "reasoning_output_tokens": 200})
+        self.assertEqual(result.usage_extra, {"cache_write_input_tokens": 13137,
+                                              "provider_reported_cost_usd": 0.0579185})
+        self.assertEqual(json.loads(result.text)["answers"][0]["id"], "U01")
+        tiny = ct.parse_openai(probe_as("gpt-6-luna", "tiny-noreasoning"), requested="gpt-6-luna")
+        self.assertEqual(tiny.usage_extra, {"cache_write_input_tokens": 0,
+                                            "provider_reported_cost_usd": 9.299999999999999e-06})
+
+    def test_a_document_without_them_reads_none_never_zero(self):
+        result = ct.parse_openai(openai_doc(model="gpt-6-luna"), requested="gpt-6-luna")
+        self.assertEqual(result.usage_extra, {"cache_write_input_tokens": None, "provider_reported_cost_usd": None})
+
+    def test_malformed_cache_writes_are_malformed_usage(self):
+        for written in (-1, "13137", 1.5, True, 13141, 2 ** 60):
+            doc = probe_as("gpt-6.1-sol")
+            doc["usage"]["input_tokens_details"]["cache_write_tokens"] = written
+            with self.subTest(written=written), self.assertRaises(ct.TransportFailure) as caught:
+                ct.parse_openai(doc, requested="gpt-6.1-sol")
+            self.assertEqual(caught.exception.reason, "malformed-usage")
+        doc = probe_as("gpt-6.1-sol")
+        doc["usage"]["input_tokens_details"]["cached_tokens"] = 10  # 13137 written + 10 read > 13140 input
+        with self.assertRaises(ct.TransportFailure) as caught:
+            ct.parse_openai(doc, requested="gpt-6.1-sol")
+        self.assertEqual(caught.exception.reason, "malformed-usage")
+
+    def test_a_malformed_reported_cost_is_unknown_not_a_number(self):
+        for cost in (-0.1, "0.05", True, float("nan"), float("inf"), None, 1e9):
+            doc = probe_as("gpt-6.1-sol")
+            doc["usage"]["cost"] = cost
+            with self.subTest(cost=cost):
+                result = ct.parse_openai(doc, requested="gpt-6.1-sol")
+                self.assertIsNone(result.usage_extra["provider_reported_cost_usd"])
+
+
+class ArenaCacheWriteCost(Temp):
+    """Cache writes are a counter in the cell, the journal and the report, priced at the row's cache-write rate;
+    the reservation takes the input bound at max(input rate, cache-write rate)."""
+
+    def sol_fx(self, profiles=None) -> Fixture:
+        fx = arena_fx(self, profiles=profiles or [sol_profile()])
+        fx.http["arena"].respond = lambda b: probe_as(b["model"])
+        return fx
+
+    def test_the_counter_is_in_the_cell_the_journal_and_priced_at_the_write_rate(self):
+        fx = self.sol_fx()
+        summary = fx.runner().run()
+        self.assertEqual(summary["status_counts"]["completed"], 10)
+        expected = (3 * 2.0 + 13137 * 2.5 + 2507 * 10.0) / 1e6  # the write-rate row reproduces Arena's cost
+        self.assertAlmostEqual(expected, 0.0579185, places=12)
+        for cell in fx.cells():
+            self.assertEqual(cell["cache_write_input_tokens"], 13137)
+            self.assertEqual(cell["provider_reported_cost_usd"], 0.0579185)
+            self.assertEqual(cell["spend"]["basis"], "observed")
+            self.assertAlmostEqual(cell["spend"]["usd"], expected, places=12)
+        ends = [e for e in rn.Journal(fx.private / "mc-test-run" / "journal.jsonl").events if e["event"] == "end"]
+        self.assertTrue(all(e["cache_write_input_tokens"] == 13137 for e in ends))
+
+    def test_the_reservation_uses_the_higher_of_input_and_write_rates(self):
+        fx = self.sol_fx()
+        fx.runner().run()
+        starts = [e for e in rn.Journal(fx.private / "mc-test-run" / "journal.jsonl").events if e["event"] == "start"]
+        for start in starts:
+            reserved = start["reservation"]
+            self.assertAlmostEqual(reserved["usd"], (reserved["input_tokens"] * 2.5 + 16000 * 10.0) / 1e6, places=12)
+        # a write rate below the input rate never lowers the reservation
+        row = {"model": "m", "input_rate_per_mtok": 2.0, "output_rate_per_mtok": 10.0, "cache_write_rate_per_mtok": 1.0}
+        self.assertAlmostEqual(rn._reservation_usd(row, 1000, 100), (1000 * 2.0 + 100 * 10.0) / 1e6, places=12)
+        no_write = {"model": "m", "input_rate_per_mtok": 2.0, "output_rate_per_mtok": 10.0}
+        self.assertAlmostEqual(rn._reservation_usd(no_write, 1000, 100), (1000 * 2.0 + 100 * 10.0) / 1e6, places=12)
+
+    def test_a_row_without_a_write_rate_prices_writes_at_input_and_says_so(self):
+        fx = arena_fx(self)  # arena-test: gpt-6-luna at 0.1 / 0.5, no cache-write rate
+        fx.http["arena"].respond = lambda b: probe_as(b["model"])
+        fx.runner().run()
+        cell = fx.cells()[0]
+        self.assertAlmostEqual(cell["spend"]["usd"], (13140 * 0.1 + 2507 * 0.5) / 1e6, places=12)
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn(cr.WRITE_AT_INPUT_RATE, report)
+
+    def test_a_malformed_write_rate_makes_the_row_unpriced(self):
+        fx = self.sol_fx()
+        _, row = rn.price_row(fx.manifest, fx.manifest["profiles"][0], fx.root)
+        self.assertEqual(row["cache_write_rate_per_mtok"], 2.5)
+        for bad in (-1, "2.5", float("nan"), True):
+            with self.subTest(rate=bad), mock.patch.object(rn.cp, "read_json", return_value={
+                    "revision": "x", "profiles": {"arena-sol-test": {**row, "cache_write_rate_per_mtok": bad}}}):
+                self.assertEqual(rn.price_row(fx.manifest, fx.manifest["profiles"][0], fx.root), ("x", None))
+
+    def test_the_report_counts_writes_prices_them_and_reconciles_with_the_reported_cost(self):
+        fx = self.sol_fx()
+        fx.runner().run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("`arena-sol-test`: 131370 cache-write input token(s) over 10 of 10 sent call(s)", report)
+        self.assertIn(f"${10 * 0.0579185:.4f} USD", report)
+        self.assertIn(cr.WRITE_AT_WRITE_RATE, report)
+        self.assertIn(f"`arena-sol-test` reconciliation over the 10 call(s) with both figures: harness-computed "
+                      f"${10 * 0.0579185:.4f} vs provider-reported ${10 * 0.0579185:.4f} (difference +0.0000 USD)",
+                      report)
+        self.assertIn("0 call(s) reported cached input", report)
+
+    def test_cache_reads_stay_counted_uncredited_and_flagged(self):
+        fx = self.sol_fx()
+        doc = probe_as("gpt-6.1-sol")
+        doc["usage"]["input_tokens_details"]["cached_tokens"] = 3
+        fx.http["arena"].respond = lambda b: doc
+        fx.runner().run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("10 call(s) reported cached input", report)
+        self.assertIn("cached input is billed at the full input rate", report)
+        cell = fx.cells()[0]
+        self.assertAlmostEqual(cell["spend"]["usd"], 0.0579185, places=12)  # the 3 read tokens at the input rate
+
+    def test_a_provider_without_a_reported_cost_says_so(self):
+        fx = self.fixture(profiles=[test_profiles()[0]])
+        fx.runner().run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("`gpt-test` reconciliation: the provider reported no cost for these calls", report)
+        self.assertTrue(all(c["cache_write_input_tokens"] is None and c["provider_reported_cost_usd"] is None
+                            for c in fx.cells()))
+
+    def test_the_committed_live_evidence_still_renders(self):
+        for directory in sorted((REPO / "docs" / "evidence" / "model-comparison").iterdir()):
+            with self.subTest(run=directory.name):
+                report = cr.build_report(directory)
+                self.assertIn("## Dollars", report)
+
+
+class ManifestV3(Temp):
+    """v3 is v2 with the Arena profiles priced from prices-arena-2.json (cache-write rates); v1, v2 and their
+    sheets are byte-identical."""
+
+    def test_v1_v2_and_their_sheets_are_byte_identical(self):
+        def sha(path):
+            return hashlib.sha256((REPO / path).read_bytes()).hexdigest()
+        self.assertEqual(sha("tools/comparison/manifest-v2.json"), V2_FILE_SHA256)
+        self.assertEqual(sha("tools/comparison/manifest-v1.json"), V1_FILE_SHA256)
+        self.assertEqual(sha("tools/comparison/prices-arena.json"), PRICES_ARENA_SHA256)
+        v2, _ = cm.load_manifest(V2_PATH)
+        self.assertEqual(v2["manifest_sha256"], V2_MANIFEST_SHA256)
+        for path, ref in v2["price_sheets"].items():
+            self.assertEqual(cp.lf_sha256((REPO / path).read_bytes()), ref["sha256"], path)
+
+    def test_v3_is_frozen_and_valid(self):
+        v3, checked = cm.load_manifest(V3_PATH)
+        self.assertEqual((v3["manifest_id"], v3["status"]), ("holdshort-model-comparison-v3", "frozen"))
+        self.assertEqual(len(checked["schedule"]), 80)
+        self.assertEqual(cm.main(["check", "--manifest", str(V3_PATH)]), 0)
+
+    def test_v3_differs_from_v2_only_in_the_arena_sheet_and_what_follows_from_it(self):
+        v2 = json.loads(V2_PATH.read_text(encoding="utf-8"))
+        v3 = json.loads(V3_PATH.read_text(encoding="utf-8"))
+        same = ("schema_version", "issues", "task_set", "answer_key", "policy_sources", "order_conditions", "repeats",
+                "schedule_seed", "schedule_sha256", "protocol", "harness")
+        for name in same:
+            self.assertEqual(v3[name], v2[name], name)
+        # max_usd is the smallest whole dollar over the higher worst case (the notes say why)
+        self.assertEqual({k: v for k, v in v3["run_limits"].items() if k != "max_usd"},
+                         {k: v for k, v in v2["run_limits"].items() if k != "max_usd"})
+        old_sheets = dict(v2["price_sheets"])
+        del old_sheets["tools/comparison/prices-arena.json"]
+        new_sheets = dict(v3["price_sheets"])
+        self.assertEqual(new_sheets.pop("tools/comparison/prices-arena-2.json")["revision"],
+                         "arena-dashboard-2026-11-29b")
+        self.assertEqual(new_sheets, old_sheets)
+        for old, new in zip(v2["profiles"], v3["profiles"]):
+            if old["provider"] == "arena":
+                self.assertEqual(new["price"], {"sheet": "tools/comparison/prices-arena-2.json", "row": old["price"]["row"]})
+                self.assertEqual({k: v for k, v in new.items() if k != "price"},
+                                 {k: v for k, v in old.items() if k != "price"})
+            else:
+                self.assertEqual(new, old)
+
+    def test_the_new_sheet_adds_the_write_rates(self):
+        sheet = json.loads((REPO / "tools/comparison/prices-arena-2.json").read_text(encoding="utf-8"))
+        old = json.loads((REPO / "tools/comparison/prices-arena.json").read_text(encoding="utf-8"))
+        self.assertEqual(sheet["revision"], "arena-dashboard-2026-11-29b")
+        self.assertEqual(sorted(sheet["profiles"]), sorted(old["profiles"]))
+        for row_id, row in sheet["profiles"].items():
+            base = old["profiles"][row_id]
+            for name in ("model", "input_rate_per_mtok", "output_rate_per_mtok"):
+                self.assertEqual(row[name], base[name], (row_id, name))
+            self.assertEqual(row["cache_write_rate_per_mtok"], ARENA_WRITE_RATES[row["model"]], row_id)
+        deepseek = sheet["profiles"]["deepseek-v4p1-flash-1017"]
+        self.assertEqual(deepseek["cache_write_rate_per_mtok"], deepseek["input_rate_per_mtok"])
+        self.assertIn("no cache-write price", deepseek["cache_write_note"])
+
+    def worst_case(self):
+        runner = rn.Runner(manifest_path=V3_PATH, live=False, env={}, private_dir=self.tmp / "p",
+                           evidence_dir=self.tmp / "e", run_id="r" * 80)  # the longest run id
+        totals = {}
+        for cell in runner.schedule:
+            profile = runner.profiles[cell["profile_id"]]
+            prompt = cp.render_prompt(runner.bodies[cell["order_condition"]], runner._cell_id(cell))
+            _, row = rn.price_row(runner.manifest, profile, REPO)
+            usd = rn._reservation_usd(row, len(prompt.encode("utf-8")), profile["settings"]["max_output_tokens"])
+            totals[profile["provider"]] = totals.get(profile["provider"], 0.0) + usd
+        return runner.manifest, totals
+
+    def test_v3_worst_case_fits_the_budgets_and_the_notes_state_it(self):
+        manifest, totals = self.worst_case()
+        notes = " ".join(manifest["notes"])
+        for provider, usd in totals.items():
+            self.assertLessEqual(usd, BUDGETS.get(provider, manifest["run_limits"]["max_usd"]), provider)
+            self.assertIn(f"${math.ceil(usd * 100) / 100:.2f}", notes, provider)
+        total = sum(totals.values())
+        self.assertIn(f"${math.ceil(total * 100) / 100:.2f}", notes)
+        self.assertEqual(manifest["run_limits"]["max_usd"], math.floor(total) + 1)
+
+    def test_the_regression_gate_checks_v3(self):
+        import run_regression
+        self.assertIn([sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
+                       "tools/comparison/manifest-v3.json"], [cmd for _, cmd in run_regression.CHECKS])
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):
@@ -3362,6 +3631,14 @@ class GuardRemoval(unittest.TestCase):
     def test_user_agent_guard(self):
         self.assert_needed(UserAgent, "test_a_real_opener_does_not_add_the_python_default",
                            mock.patch.object(ct, "USER_AGENT", "Python-urllib/3.12"))
+
+    def test_cache_write_rate_guard(self):
+        self.assert_needed(ArenaCacheWriteCost, "test_the_counter_is_in_the_cell_the_journal_and_priced_at_the_write_rate",
+                           mock.patch.object(rn, "cache_write_rate", lambda row, input_rate: input_rate))
+
+    def test_cache_write_reservation_guard(self):
+        self.assert_needed(ArenaCacheWriteCost, "test_the_reservation_uses_the_higher_of_input_and_write_rates",
+                           mock.patch.object(rn, "_reservation_usd", lambda row, i, o: rn._usd(row, i, o)))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",

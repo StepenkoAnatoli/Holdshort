@@ -39,6 +39,13 @@ only its status (`TransportFailure.http_status`).
 
 Counters are the four `tools/usage_attribution.py` counters; a counter the
 provider does not expose is None, never 0, and subsets are never added twice.
+Two more usage facts ride beside them (`usage_extra`), never inside an
+attribution record: `cache_write_input_tokens` (Arena's
+`input_tokens_details.cache_write_tokens`, a subset of input: Arena writes its
+prompt cache automatically although no caching field is sent, and bills those
+tokens at the cache-write rate) and `provider_reported_cost_usd` (Arena's
+`usage.cost`, the gateway's own figure, recorded for reconciliation and not
+verifiable here).
 """
 from __future__ import annotations
 
@@ -91,8 +98,9 @@ class TransportFailure(RuntimeError):
     def __init__(self, message: str, *, reason: str, sent: bool, counters: Optional[dict] = None,
                  observed_model: Optional[str] = None, raw=None, status: str = "failed",
                  http_status: Optional[int] = None, identity: Optional[str] = None,
-                 echo: Optional[dict] = None):
+                 echo: Optional[dict] = None, usage_extra: Optional[dict] = None):
         super().__init__(message)
+        self.usage_extra = usage_extra
         self.http_status = http_status
         self.identity = identity
         self.echo = echo
@@ -114,6 +122,7 @@ class CallResult:
     raw: dict = field(repr=False)
     identity: Optional[str] = None   # exact | dated | mismatch, where the transport checks it
     echo: Optional[dict] = None      # settings the provider echoed (reasoning effort)
+    usage_extra: Optional[dict] = None  # cache_write_input_tokens, provider_reported_cost_usd (Responses only)
 
 
 def key_value(env, name: str):
@@ -136,6 +145,23 @@ def key_problem(env, name: str) -> Optional[str]:
 
 def null_counters() -> dict:
     return {name: None for name in COUNTERS}
+
+
+USAGE_EXTRA_FIELDS = ("cache_write_input_tokens", "provider_reported_cost_usd")
+# a provider-reported cost above this is not a per-call figure; it is recorded as unknown
+MAX_REPORTED_COST_USD = 1_000_000
+
+
+def null_usage_extra() -> dict:
+    return {name: None for name in USAGE_EXTRA_FIELDS}
+
+
+def reported_cost(value) -> Optional[float]:
+    """A provider-reported dollar figure (Arena's `usage.cost`): a finite number from 0 to MAX_REPORTED_COST_USD,
+    else None (absent or malformed; never guessed, never 0)."""
+    if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= MAX_REPORTED_COST_USD:
+        return None
+    return float(value)
 
 
 def checked_counters(values: dict) -> dict:
@@ -350,7 +376,7 @@ def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optiona
     observed = doc.get("model") if type(doc.get("model")) is str else None
     identity = None if requested is None else identity_check(requested, observed)
     echo = reasoning_echo(doc, requested_effort)
-    seen = {"identity": identity, "echo": echo}
+    seen = {"identity": identity, "echo": echo, "usage_extra": null_usage_extra()}
     usage = doc.get("usage")
     counters = null_counters()
     if usage is not None:
@@ -370,6 +396,15 @@ def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optiona
             if total is not None and None not in (counters["input_tokens"], counters["output_tokens"]) \
                     and total != counters["input_tokens"] + counters["output_tokens"]:
                 raise ValueError("total_tokens is not input_tokens + output_tokens")
+            # Arena: prompt-cache writes, a subset of input apart from the cache reads (cached_tokens)
+            written = inputs.get("cache_write_tokens")
+            if written is not None and (type(written) is not int or not 0 <= written <= ua.LARGEST_NUMBER):
+                raise ValueError("cache_write_tokens must be a non-negative integer")
+            if written is not None and counters["input_tokens"] is not None \
+                    and written + (counters["cached_input_tokens"] or 0) > counters["input_tokens"]:
+                raise ValueError("cache_write_tokens and cached_tokens exceed input_tokens")
+            seen["usage_extra"] = {"cache_write_input_tokens": written,
+                                   "provider_reported_cost_usd": reported_cost(usage.get("cost"))}
         except ValueError as error:
             raise TransportFailure(f"malformed usage counters: {error}", reason="malformed-usage", sent=True,
                                    observed_model=observed, raw=doc, **seen) from None

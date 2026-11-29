@@ -26,7 +26,13 @@ Rules this runner enforces:
   * **run limits** (calls, input/output tokens, dollars, wall time) are checked
     against a worst-case reservation before each call (input bounded by the
     prompt's UTF-8 byte count, output by the declared ceiling, dollars by the
-    pinned price row); a call whose usage stays unknown keeps its reservation;
+    pinned price row, the input at the higher of its input and cache-write
+    rates, since Arena may write the whole prompt to its cache); a call whose
+    usage stays unknown keeps its reservation;
+  * **cache writes** (Arena's `cache_write_tokens`) are a cell counter,
+    `cache_write_input_tokens`, priced at the row's `cache_write_rate_per_mtok`
+    (at the input rate when the row has none); the provider's own `usage.cost`
+    is recorded as `provider_reported_cost_usd` for the report's reconciliation;
   * **a rejected key stops its provider**: an HTTP 401, 402 or 403 before any
     cell of that provider was answered (completed or truncated) records the
     provider's remaining cells `refused` (`provider-stopped`), unsent and with no
@@ -97,7 +103,7 @@ CELL_EXPORT_FIELDS = frozenset({
     "cell_id", "sequence", "repeat", "order_condition", "profile_id", "provider", "requested_model",
     "observed_model", "status", "reason_code", "reason", "packet_sha256", "prompt_sha256", "raw_sha256",
     "observed_model_status", "score", "spend", "sent", "latency_ms", "identity_check", "identity_source",
-    "settings_echo"})
+    "settings_echo", "cache_write_input_tokens", "provider_reported_cost_usd"})
 # who asserts the observed model id: Arena's `model` is the gateway's report, not the serving provider's
 IDENTITY_SOURCE = {"arena": "gateway", "openai": "provider", "anthropic": "provider", "gemini": "provider",
                    "local": "provider"}
@@ -444,13 +450,36 @@ def price_row(manifest: dict, profile: dict, root: Path):
         pricing.validate_profile(row)
     except pricing.UnpriceableProfile:
         return sheet.get("revision"), None
+    if "cache_write_rate_per_mtok" in row and not pricing._rate_ok(row["cache_write_rate_per_mtok"]):
+        return sheet.get("revision"), None  # a malformed write rate cannot price a write, so the row is unpriced
     return sheet.get("revision"), row
 
 
-def _usd(row, input_tokens, output_tokens):
+def cache_write_rate(row: dict, input_rate: float) -> float:
+    """The row's cache-write rate per MTok; the input rate when the row lists none (v1/v2 sheets)."""
+    return row.get("cache_write_rate_per_mtok", input_rate)
+
+
+def _usd(row, input_tokens, output_tokens, cache_write_tokens=None):
+    """List-price dollars: input at the input rate, the cache-written part of it at the cache-write rate (cache
+    reads at the input rate: no warm-prefix credit), output at the output rate."""
     if row is None or input_tokens is None or output_tokens is None:
         return None
-    return pricing.token_cost(row, input_tokens, output_tokens)
+    cost = pricing.token_cost(row, input_tokens, output_tokens)
+    if cache_write_tokens:
+        input_rate, _ = pricing.select_rates(row, input_tokens)
+        cost += cache_write_tokens * (cache_write_rate(row, input_rate) - input_rate) / 1_000_000.0
+    return cost
+
+
+def _reservation_usd(row, input_bound, output_bound):
+    """The worst case of one call: the input bound at max(input rate, cache-write rate), the output bound at the
+    output rate. Arena may write the whole prompt to its cache, so input alone at the input rate under-reserves."""
+    if row is None:
+        return None
+    input_rate, _ = pricing.select_rates(row, input_bound)
+    written = input_bound if cache_write_rate(row, input_rate) > input_rate else None
+    return _usd(row, input_bound, output_bound, written)
 
 
 def guard_limits(limits: dict, totals: dict, reservation: dict, elapsed_s: float) -> Optional[str]:
@@ -632,7 +661,8 @@ class Runner:
                 "observed_model_status": None,
                 "prompt_sha256": None, "raw_sha256": None, "score": None, "spend": None, "sent": False,
                 "latency_ms": None, "attribution": None, "reason_code": None, "reason": None, "http_status": None,
-                "identity_check": None, "identity_source": None, "settings_echo": None}
+                "identity_check": None, "identity_source": None, "settings_echo": None,
+                "cache_write_input_tokens": None, "provider_reported_cost_usd": None}
 
     def _end(self, base: dict, status: str, reason_code: Optional[str], reason: Optional[str], **fields):
         event = {**base, **fields, "status": status, "reason_code": reason_code,
@@ -729,10 +759,14 @@ class Runner:
         observed_id, observed_status = self.observed_identity(observed)
         outcome = result if result else failure
         identity, echo = getattr(outcome, "identity", None), getattr(outcome, "echo", None)
+        extra = {**ct.null_usage_extra(), **((getattr(outcome, "usage_extra", None) or {}) if sent else {})}
         record = self._attribution(base, profile, observed, started, completed, counters) if sent else None
         known = (record or {}).get("counters") or ct.null_counters()
         in_t, out_t = known["input_tokens"], known["output_tokens"]
-        usd = _usd(row, in_t, out_t)
+        written = extra["cache_write_input_tokens"]
+        if written is not None and (in_t is None or written > in_t):
+            written = None  # never priced against counters that were set aside as unknown
+        usd = _usd(row, in_t, out_t, written)
         spend = ({"input_tokens": in_t, "output_tokens": out_t, "usd": usd, "basis": "observed"}
                  if in_t is not None and out_t is not None and (usd is not None or row is None)
                  else {**reservation, "basis": "reservation-kept-usage-unknown"})
@@ -744,7 +778,8 @@ class Runner:
                       http_status=None if failure is None else failure.http_status, identity_check=identity,
                       identity_source=None if not sent or observed is None else (
                           IDENTITY_SOURCE[profile["provider"]] if self.live else "dry-run-mock"),
-                      settings_echo=echo)
+                      settings_echo=echo, cache_write_input_tokens=written,
+                      provider_reported_cost_usd=extra["provider_reported_cost_usd"])
         if result:
             scored, error = self._score(result.text)
             if error is not None:
@@ -904,7 +939,8 @@ class Runner:
             _, row = price_row(self.manifest, profile, self.root)
             in_bound = len(prompt.encode("utf-8"))
             out_bound = profile["settings"]["max_output_tokens"]
-            reservation = {"input_tokens": in_bound, "output_tokens": out_bound, "usd": _usd(row, in_bound, out_bound)}
+            reservation = {"input_tokens": in_bound, "output_tokens": out_bound,
+                           "usd": _reservation_usd(row, in_bound, out_bound)}
             elapsed = (now - run_start).total_seconds()
             stop = guard_limits(self.manifest["run_limits"], totals, reservation, elapsed)
             if stop is not None:

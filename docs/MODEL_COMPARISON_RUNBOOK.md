@@ -6,7 +6,11 @@ ships `unqualified`. `manifest-v1.json` is deliberately not live-ready (unpriced
 OpenAI and Gemini rows, unresolved Gemini and local profiles).
 `manifest-v2.json` is the live candidate: the GPT profiles and an open-weight
 model run through Arena with priced rows, the Claude profiles through
-dispatch_adapter, and Gemini as `gemini-3.6-flash` through gemini_adapter. A live comparison needs the owner's steps below. Passing CI or this
+dispatch_adapter, and Gemini as `gemini-3.6-flash` through gemini_adapter. It ran
+the Claude and Gemini arms on 2026-11-29 and stays byte-identical, since that
+evidence pins it. `manifest-v3.json` is v2 with the Arena profiles priced from
+`prices-arena-2.json`, which adds Arena's cache-write rates; **the paid GPT run
+uses v3** (section 1). A live comparison needs the owner's steps below. Passing CI or this
 runbook's dry run is not authorization to spend.
 
 ## What the harness does
@@ -15,7 +19,7 @@ runbook's dry run is not authorization to spend.
 | --- | --- | --- |
 | Task set | `tests/fixtures/model-comparison/tasks-v1.json` | 16 new policy cases (U01-U16) and 3 code traces (T01-T03): every route, gates 1-4, HumanGate set and unset, reservation arithmetic, a Brief and a SpeculativeSet |
 | Sealed answer key | `tests/fixtures/model-comparison/answer-key-v1.json` | separate file, pinned by sha256 in the manifest; the runner reads it only to score, and refuses any prompt that carries key material |
-| Trial manifests | `tools/comparison/manifest-v1.json`, `tools/comparison/manifest-v2.json` | profiles and settings, 5 repeats, 2 order conditions, the derived schedule, run limits, price sheets; frozen by digest; the gate checks both |
+| Trial manifests | `tools/comparison/manifest-v1.json`, `tools/comparison/manifest-v2.json`, `tools/comparison/manifest-v3.json` | profiles and settings, 5 repeats, 2 order conditions, the derived schedule, run limits, price sheets; frozen by digest; the gate checks each |
 | Runner | `tools/comparison_runner.py` | dry run by default; `--live` sends one fresh-context request per cell |
 | Transports | `tools/comparison_transports.py` | OpenAI Responses API, Arena (the same Responses payload at `api.arena.ai`), Anthropic through `tools/dispatch_adapter.py`, Gemini through `tools/gemini_adapter.py`, an OpenAI-compatible local endpoint |
 | Scorer | `tools/comparison_packet.py` | route, gate order, HumanGate, accounting, objects (Brief, SpeculativeSet) and code traces, counted separately |
@@ -73,6 +77,37 @@ whole schedule is in the manifest's notes: about $17.11 for Arena, $8.44 for
 Anthropic and $1.04 for Gemini (a paid-tier guard; the owner's free-tier key is
 expected to cost $0), $26.58 in all, under `max_usd` 27 (and under the $50 Arena
 and $18 Anthropic budgets).
+
+### manifest-v3: Arena's cache writes (the paid GPT run)
+
+The live probe of 2026-11-29 showed that Arena writes its prompt cache
+automatically, although the harness sends no caching field: of the packet's
+13,140 input tokens, 13,137 came back as `input_tokens_details.cache_write_tokens`
+(30-minute TTL), and Arena's `usage.cost` billed them at the cache-write rate,
+1.25x input for the GPT models. v2's sheet lists no write rate, so it under-prices
+those tokens and under-reserves. `tools/comparison/manifest-v3.json`
+(`a4467f0a8c5b45a31e359e4115ac8269b754d79bef10aca1dc29e385fe89f21f`) is v2 except:
+
+- the four Arena profiles price from `tools/comparison/prices-arena-2.json`
+  (revision `arena-dashboard-2026-11-29b`), which adds `cache_write_rate_per_mtok`:
+  0.125, 2.50 and 12.50 for `gpt-6-luna`, `gpt-6.1-sol` and `gpt-6-astra`.
+  DeepSeek lists a cache-read price and no write price, so its write rate is its
+  input rate (0.30), as the row's `cache_write_note` says;
+- `run_limits.max_usd` is 29 (v2: 27): each call now reserves its input bound at
+  max(input rate, cache-write rate), so the worst case is Arena $18.87, Anthropic
+  $8.44 and Gemini $1.04, $28.35 in all, and 27 would stop the plan before its
+  last cells.
+
+What the harness records: each cell's `cache_write_input_tokens` (a subset of
+input, in the journal, `cells.jsonl` and the report), priced at the row's
+cache-write rate (at the input rate, with a note, for a row that lists none), and
+Arena's own `usage.cost` as `provider_reported_cost_usd`. The report prints, per
+profile, the harness-computed cost against the provider-reported one as a
+reconciliation line. Cache **reads** (`cached_tokens`) are unchanged: counted,
+billed at the full input rate with no warm-prefix credit, and a stop-and-review
+flag (section 6). Use `manifest-v3.json` in place of `manifest-v2.json` in the
+commands below for the GPT run, and bind the Arena authorization records to its
+digest.
 
 Router models (`coding-router-preview`, `claude-coding-router-preview`, any id
 ending in `router-preview`, and `arena-router`) are refused as profiles: a
@@ -449,8 +484,10 @@ evidence, report or intervals.
   expect (`observed_model` in `cells.jsonl`; `observed_model_status: invalid`
   means the id was not a visible ASCII token and is recorded as `unobserved`,
   with its counters kept), when the report flags an echoed reasoning effort, when `cached_input_tokens` is nonzero (the report
-  counts it and prices it at the full input rate, since the sheets carry no cache
-  price; no warm-prefix credit is claimed), or when `malformed-usage`
+  counts it and prices it at the full input rate, since the sheets carry no cache-read
+  price; no warm-prefix credit is claimed; cache **writes**, `cache_write_input_tokens`,
+  are expected on Arena and priced at the write rate, section 1), when a profile's
+  reconciliation line shows the harness and provider-reported costs apart, or when `malformed-usage`
   appears. Each profile's report section counts unparsed and fenced answers,
   dispatch claims, spurious objects, unexpected, duplicate and missing ids, and
   `unscorable` cells (a scorer error: the cell stays `completed` with its spend
