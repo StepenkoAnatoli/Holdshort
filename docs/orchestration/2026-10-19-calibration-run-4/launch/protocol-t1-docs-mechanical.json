@@ -10,7 +10,7 @@
   "pack": "moonaliza-t1-docs-mechanical",
   "pack_version": "1",
   "kind": "host",
-  "manifest_sha256": "d58567962366af649c7e039bfefc6d469a0c4656960ac11eb5ea3f20a6c1c485"
+  "manifest_sha256": "6c83b18325f2d9451180c7af04dd7d509f2c409921cf60023ba5e33a648cdad5"
  },
  "profiles": [
   {
@@ -37,13 +37,13 @@
    "id": "gate",
    "category": "docs-mechanical",
    "tier": "T1",
-   "base": "d50d56f49043c629f7ddd0eadb385f5ea93b75c8",
+   "base": "614120dc6e45d925e4bf14e6f5df7c66bf38ce10",
    "grading": "mechanical (grade.sh gate)",
    "pass_rule": "the gate command exits 0 in the candidate's checkout (the pack's checker: the five parts present once each, in order, each with text, every claim under what you verified carrying exactly one of verified/untested/expected, the got-wrong part with text or nothing to report, the files named under what it touched equal to the diff's files, the test counts equal to the log's runs) AND every entry of the base tree's top level hashes as at the base (everything but the report path) AND reports/u2-r7-report.md exists AND the candidate committed on top of the base"
   }
  ],
  "sources": {
-  "tools/calibration/subject-pack/host/moonaliza-t1-docs-mechanical/manifest.json": "d58567962366af649c7e039bfefc6d469a0c4656960ac11eb5ea3f20a6c1c485",
+  "tools/calibration/subject-pack/host/moonaliza-t1-docs-mechanical/manifest.json": "6c83b18325f2d9451180c7af04dd7d509f2c409921cf60023ba5e33a648cdad5",
   "tools/calibration/run.template.js": "a812794ca2021e2c64cc966f6722d5672c6f8b00801adc85b03a117526b4fbf4",
   "tools/calibration/grade.sh": "bd6a8cf451329767636e46ea25911ae182fa30ac724cffab4fd40db707e13636",
   "tools/calibration/historyless-checkout.sh": "afc018a6c4c6b3d39a16bf6a443be6c2447eba4310f2de3eed398ca5bf08d787",

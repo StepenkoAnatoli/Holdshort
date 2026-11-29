@@ -431,6 +431,21 @@ class Scoring(unittest.TestCase):
         self.assertLess(score_of(items)["dimensions"]["accounting"]["correct"],
                         score_of(answers())["dimensions"]["accounting"]["correct"])
 
+    def test_a_profile_named_where_the_key_has_none_loses_the_route(self):
+        nulls = [c for c in answers() if "profile" in c and c["profile"] is None]
+        self.assertTrue(nulls)
+        base = score_of(answers())["dimensions"]["route"]["correct"]
+        for change in ({"profile": "cloud-O"}, None):
+            items = answers()
+            for case in items:
+                if any(case["id"] == n["id"] for n in nulls):
+                    if change is None:
+                        del case["profile"]
+                    else:
+                        case.update(change)
+            with self.subTest(change=change):
+                self.assertEqual(score_of(items)["dimensions"]["route"]["correct"], base - len(nulls))
+
     def test_gate_human_gate_and_route_are_scored_separately(self):
         for field, value, dim in (("first_failing_gate", 2, "gate_order"), ("human_gate", "approval-required", "human_gate"),
                                   ("route", "delegate", "route"), ("profile", "K", "route")):

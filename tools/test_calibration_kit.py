@@ -3350,7 +3350,44 @@ class Hygiene(unittest.TestCase):
             self.assertEqual(len(self.scan(Path(d))), len(samples))
 
 
-NEEDS_NODE = unittest.skipUnless(shutil.which("node"), "node is not installed: the workflow template cannot be executed here")
+RUN4_LAUNCH = ROOT / "docs" / "orchestration" / "2026-10-19-calibration-run-4"
+
+
+class LaunchPacket(unittest.TestCase):
+    """The run-4 launch packet (launch/protocol-*.json, LAUNCH.md) names the packs as they are in this tree.
+
+    A freeze copies a protocol into freeze/<launch>/; nothing else checks the packet's hashes and bases against the
+    files, so a pack rebuilt after the packet was written would freeze with stale ids."""
+
+    def protocols(self):
+        found = sorted((RUN4_LAUNCH / "launch").glob("protocol-*.json"))
+        self.assertEqual(len(found), 5, found)
+        return [(p, json.loads(p.read_text())) for p in found]
+
+    def test_each_protocol_hashes_its_sources_and_its_manifest_as_they_are(self):
+        for path, pr in self.protocols():
+            sp = pr["subject_pack"]
+            manifest = ROOT / "tools" / "calibration" / "subject-pack" / sp["kind"] / sp["pack"] / "manifest.json"
+            digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            with self.subTest(protocol=path.name):
+                self.assertEqual(sp["manifest_sha256"], digest)
+                for name, want in pr["sources"].items():
+                    if (ROOT / name).is_file():
+                        self.assertEqual(want, hashlib.sha256((ROOT / name).read_bytes()).hexdigest(), name)
+
+    def test_each_case_base_is_its_manifest_base_and_the_launch_table_lists_it(self):
+        table = (RUN4_LAUNCH / "LAUNCH.md").read_text()
+        for path, pr in self.protocols():
+            sp = pr["subject_pack"]
+            manifest = json.loads((ROOT / "tools" / "calibration" / "subject-pack" / sp["kind"] / sp["pack"] /
+                                   "manifest.json").read_text())
+            for case in pr["cases"]:
+                with self.subTest(protocol=path.name, case=case["id"]):
+                    self.assertEqual(case["base"], manifest["cases"][case["id"]]["base"])
+                    self.assertIn(f"`{case['base']}`", table)
+
+
+NEEDS_NODE =unittest.skipUnless(shutil.which("node"), "node is not installed: the workflow template cannot be executed here")
 
 
 class RunTemplate(unittest.TestCase):

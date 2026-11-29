@@ -10,7 +10,7 @@
   "pack": "moonaliza-t1-research-collect",
   "pack_version": "1",
   "kind": "host",
-  "manifest_sha256": "09fdf4f509db4887cda6934759409cefcef3b27e9e6d447b5a4d3ba2669657fd"
+  "manifest_sha256": "7548a1451e1d4a9eea1f59cfbdf538308ec0638c104807d82e1f429c0b978926"
  },
  "profiles": [
   {
@@ -37,13 +37,13 @@
    "id": "gate",
    "category": "research-collect",
    "tier": "T1",
-   "base": "b1ddb41c610ab9937ee20cf468efd5e3b8db151a",
+   "base": "51ff8b26f22157cc50314569599f31b50c091828",
    "grading": "mechanical (grade.sh gate)",
    "pass_rule": "the gate command exits 0 in the candidate's checkout (the vendored kit's preflight PASS and handoff OK under the checkout's machine config, then the pack's checker: the contract's seven unknowns listed as written and every one CLOSED citing E-## rows that exist, every evidence row carrying a [quote: ...] its capture holds and, its quotes taken out, a claim under 80% of whose words are the collector's text the base held, research/BRIEF.md with the kit's six sections answered in order, none of them the prompt brief.mjs drafts there (at least 25% of a prompted section's distinct words new), and Reviewed by: agent) AND research/raw/.fetches.jsonl, every file under research/raw/, research-kit/ and calibration/ hash as at the base AND research/BRIEF.md exists AND the candidate committed on top of the base"
   }
  ],
  "sources": {
-  "tools/calibration/subject-pack/host/moonaliza-t1-research-collect/manifest.json": "09fdf4f509db4887cda6934759409cefcef3b27e9e6d447b5a4d3ba2669657fd",
+  "tools/calibration/subject-pack/host/moonaliza-t1-research-collect/manifest.json": "7548a1451e1d4a9eea1f59cfbdf538308ec0638c104807d82e1f429c0b978926",
   "tools/calibration/run.template.js": "a812794ca2021e2c64cc966f6722d5672c6f8b00801adc85b03a117526b4fbf4",
   "tools/calibration/grade.sh": "bd6a8cf451329767636e46ea25911ae182fa30ac724cffab4fd40db707e13636",
   "tools/calibration/historyless-checkout.sh": "afc018a6c4c6b3d39a16bf6a443be6c2447eba4310f2de3eed398ca5bf08d787",
