@@ -18,3 +18,5 @@
 /tools/calibration/lens.prompt.md text eol=lf
 /tools/calibration/observations.py text eol=lf
 /tools/calibration/run.template.js text eol=lf
+# The pre-commit hook is a bash script without the .sh suffix: LF like every .sh file.
+/.githooks/pre-commit text eol=lf
