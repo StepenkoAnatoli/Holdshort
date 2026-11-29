@@ -204,7 +204,16 @@ result supports"). A held-out set lives outside the repository, and its manifest
   observed model becomes `unobserved`, and any other matching field refuses the export). `run.json` counts the
   replacements (`private_text_redactions`). The public exemption keeps the harness's own words (a status, a profile
   id, a reason code) that a case may also contain; a provider repeating public policy text is not redacted. The
-  private raw responses keep what the provider sent.
+  provider-controlled fields (the observed model, the reason, the response fingerprint, echoed settings) get a
+  stricter test, since provider text reaches them only as short tokens: split on non-alphanumerics and
+  casefolded, any private-only token of 3 or more characters, any private-only pair of adjacent words, or any
+  3-character run of a private-only identifier (a token holding a letter and a digit) redacts the field. A reason is
+  checked word by word, skipping the run's own cell ids. This also redacts some random response ids (about 4% of
+  32-hex ids on the held-out set); the fingerprint is then lost, never the cell. The private raw responses keep
+  what the provider sent.
+- **The run id is checked first.** A `--run-id` that shares a private-only word with the set (it would be in
+  every exported cell id) refuses at start, before any cell is sent; the word is not printed. A generated run id
+  that collides is drawn again.
 - CI has no private files, so a private manifest's gate entry in `tools/run_regression.py` runs
   `comparison_manifest.py check --structure-only`. That checks the fields, the digest, the profiles, prices, limits,
   the schedule, the public policy sources and the shape of each order condition. It does not check the cases, the

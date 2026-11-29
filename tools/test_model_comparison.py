@@ -4621,6 +4621,9 @@ class ResponseLevelInterval(Temp):
 ECHO = "CONFIDENTIALTOKEN731"      # a token only the synthetic private case text holds
 KEY_ONLY = "KEYONLYMARK5521"        # a token only the synthetic private key holds (its seal)
 CASE_IDS = [case["id"] for case in TASKS["cases"]]
+SHORT_ID = "Q7Z3K"                  # a short identifier-like token only the private case holds
+SHORT_WORD = "zqxv"                 # a short private-only word
+PUBLIC_WORDS_SENTENCE = "stops cost answer every model"  # public words in an order only the private case has
 
 
 def synthetic_private_fx(test, profiles=None) -> tuple:
@@ -4629,7 +4632,8 @@ def synthetic_private_fx(test, profiles=None) -> tuple:
     tasks_dir = Path(tempfile.mkdtemp(dir=test.tmp)) / "private-tasks"
     (tasks_dir / "heldout").mkdir(parents=True)
     tasks, key = copy.deepcopy(TASKS), copy.deepcopy(KEY)
-    tasks["cases"][0]["prompt"] += f" Ticket {ECHO} completed for arena-test via the requested profile."
+    tasks["cases"][0]["prompt"] += (f" Ticket {ECHO} completed for arena-test via the requested profile. Ref "
+                                    f"{SHORT_ID} for {SHORT_WORD}. {PUBLIC_WORDS_SENTENCE}.")
     key["seal"] = KEY_ONLY
     (tasks_dir / PrivateTaskSet.TASKS_NAME).write_text(json.dumps(tasks, indent=1), encoding="utf-8")
     (tasks_dir / PrivateTaskSet.KEY_NAME).write_text(json.dumps(key, indent=1), encoding="utf-8")
@@ -4780,6 +4784,120 @@ class PrivateRedaction(Temp):
         self.assertFalse(text.offending("unrelated text"))
         self.assertEqual(text.scrub({"a": [ECHO, 3, None, "fine"]}), {"a": [rn.REDACTED, 3, None, "fine"]})
         self.assertEqual(text.count, 1)
+
+
+class PrivateRedactionStrict(Temp):
+    """Breaker review 4: provider-controlled export fields (observed model, reason tokens, response fingerprint,
+    echoed settings) are redacted on any private-only token of 3+ characters, any 3+ character run of a private-only
+    identifier, or a private-only pair of adjacent words; the public-text exemption stays."""
+
+    def echo_run(self, observed):
+        fx, env = synthetic_private_fx(self)
+
+        def factory(profile):
+            return lambda prompt: ct.CallResult(PERFECT, observed, ct.null_counters(), "completed", "stop", {})
+        fx.runner(live=False, env=env, transport_factory=factory).run()
+        return fx
+
+    def assert_redacted(self, fx, *needles):
+        exported = exported_text(fx.evidence).casefold()
+        for needle in needles:
+            self.assertNotIn(needle.casefold(), exported)
+        self.assertTrue(all(c["observed_model"] == rn.REDACTED for c in fx.cells()))
+
+    def test_a_short_identifier_is_redacted(self):
+        self.assert_redacted(self.echo_run(SHORT_ID), SHORT_ID)
+
+    def test_a_run_of_an_identifier_is_redacted(self):
+        self.assert_redacted(self.echo_run(f"resp_{SHORT_ID[1:4]}"), SHORT_ID[1:4])
+
+    def test_a_short_private_word_is_redacted(self):
+        self.assert_redacted(self.echo_run(f"model-{SHORT_WORD}"), SHORT_WORD)
+
+    def test_an_embedded_sentence_of_public_words_is_redacted(self):
+        fx = self.echo_run("x-" + "-".join(PUBLIC_WORDS_SENTENCE.split()))
+        self.assert_redacted(fx, "-".join(PUBLIC_WORDS_SENTENCE.split()))
+
+    def test_the_fingerprint_and_reason_tokens_are_scanned(self):
+        fx, env = synthetic_private_fx(self)
+
+        def respond(body):
+            doc = openai_doc(model=f"m-{SHORT_ID}")
+            doc.update(id="resp_ok", service_tier=SHORT_WORD)
+            return doc
+        fx.http["arena"].respond = respond
+        fx.runner(env=env).run()
+        first = min(fx.cells(), key=lambda c: c["sequence"])
+        self.assertEqual((first["observed_model"], first["reason"]), (rn.REDACTED, rn.REDACTED))
+        self.assertEqual(first["response_fingerprint"]["service_tier"], rn.REDACTED)
+        self.assertEqual(first["response_fingerprint"]["response_id"], "resp_ok")  # public tokens are kept
+        exported = exported_text(fx.evidence).casefold()
+        self.assertNotIn(SHORT_ID.casefold(), exported)
+        self.assertNotIn(SHORT_WORD, exported)
+
+    def test_the_scanner_rules(self):
+        fx, env = synthetic_private_fx(self)
+        text = fx.runner(live=False, env=env).private_text()
+        words = PUBLIC_WORDS_SENTENCE.split()
+        self.assertFalse(any(w in text.private_tokens for w in words))  # every word alone is public
+        self.assertTrue(text.strict_offending("prefix " + PUBLIC_WORDS_SENTENCE))
+        self.assertTrue(text.strict_offending(SHORT_ID.lower()))
+        self.assertFalse(text.strict_offending("gpt-6-luna"))
+        for harness in ("the run stopped while this request was in flight; it is never re-sent",
+                        "smoke run: only the first scheduled cell of each profile is sent"):
+            self.assertFalse(text.strict_offending(harness, per_word=True), harness)
+        self.assertFalse(text.strict_offending("ab"))
+        known = rn.PrivateText(text.private, text.public, (text.private_tokens, text.private_pairs, text.fragments),
+                               known={f"mc-{SHORT_WORD}--arena-test--canonical--r1"})
+        reason = f"arena-test returned HTTP 404 on mc-{SHORT_WORD}--arena-test--canonical--r1; the profile is stopped"
+        self.assertTrue(text.strict_offending(reason, per_word=True))
+        self.assertFalse(known.strict_offending(reason, per_word=True))  # the run's own cell id is harness text
+
+
+class PrivateRunId(Temp):
+    """Breaker review 1: a run id (and so every cell id) sharing a private-only word with the private set refuses at
+    init, before any cell is sent: otherwise the export would refuse after every cell was paid."""
+
+    def test_a_run_id_with_a_private_word_refuses_before_any_call(self):
+        fx, env = synthetic_private_fx(self)
+        calls = []
+
+        def factory(profile):
+            calls.append(profile["profile_id"])
+            return lambda prompt: ct.CallResult(PERFECT, "x", ct.null_counters(), "completed", "stop", {})
+        for run_id in (f"mc-{ECHO}", f"mc-{SHORT_WORD}-1", f"mc-run-{SHORT_ID}"):
+            with self.subTest(run_id=run_id):
+                with self.assertRaisesRegex(rn.RunRefused, "run id") as caught:
+                    fx.runner(env=env, run_id=run_id, transport_factory=factory)
+                for word in (ECHO, SHORT_WORD, SHORT_ID):
+                    self.assertNotIn(word.casefold(), str(caught.exception).casefold())
+        self.assertEqual(calls, [])
+        self.assertEqual(len(fx.http["arena"].requests), 0)
+        self.assertFalse(list(fx.private.rglob("journal.jsonl")))
+
+    def test_a_plain_run_id_and_a_default_one_work(self):
+        fx, env = synthetic_private_fx(self)
+        fx.runner(env=env, run_id="mc-plain-1").run()
+        self.assertTrue(all(c["status"] == "completed" for c in fx.cells()))
+        for _ in range(20):  # a generated run id is never refused for a timestamp the cases happen to share
+            rn.Runner(manifest_path=fx.manifest_path, root=fx.root, live=False, env=env, private_dir=fx.private,
+                      evidence_dir=self.tmp / "e2")
+        real, seen = rn.Runner._check_private_run_id, []
+
+        def first_collides(runner, explicit=True):
+            seen.append(runner.run_id)
+            if len(seen) == 1:
+                raise rn.RunRefused("collides")
+            return real(runner, explicit)
+        with mock.patch.object(rn.Runner, "_check_private_run_id", first_collides):
+            runner = rn.Runner(manifest_path=fx.manifest_path, root=fx.root, live=False, env=env,
+                               private_dir=fx.private, evidence_dir=self.tmp / "e3")
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(runner.run_id, seen[1])  # a colliding generated id is drawn again
+
+    def test_a_public_set_does_not_check_the_run_id(self):
+        fx = arena_fx(self)
+        fx.runner(run_id=f"mc-{SHORT_WORD}-1").run()
 
 
 def run_case(cls, name):
@@ -5142,12 +5260,25 @@ class GuardRemoval(unittest.TestCase):
 
     def test_private_redaction_guard(self):
         self.assert_needed(PrivateRedaction, "test_a_provider_echo_never_reaches_the_evidence",
+                           mock.patch.object(rn.PrivateText, "offending", lambda self, text: []),
+                           mock.patch.object(rn.PrivateText, "strict_offending", lambda self, text, per_word=False:
+                                             False))
+        self.assert_needed(PrivateRedaction, "test_the_scanner_rules",
                            mock.patch.object(rn.PrivateText, "offending", lambda self, text: []))
 
     def test_private_case_detail_guard(self):
         self.assert_needed(PrivateAggregates,
                            "test_cells_carry_no_per_case_detail_and_the_report_keeps_its_intervals",
                            mock.patch.object(rn, "strip_case_detail", lambda cell: cell))
+
+    def test_strict_provider_field_guard(self):
+        self.assert_needed(PrivateRedactionStrict, "test_a_short_identifier_is_redacted",
+                           mock.patch.object(rn.PrivateText, "strict_offending", lambda self, text, per_word=False:
+                                             False))
+
+    def test_private_run_id_guard(self):
+        self.assert_needed(PrivateRunId, "test_a_run_id_with_a_private_word_refuses_before_any_call",
+                           mock.patch.object(rn.Runner, "_check_private_run_id", lambda self, explicit=True: None))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",

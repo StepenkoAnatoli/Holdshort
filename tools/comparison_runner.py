@@ -125,6 +125,14 @@ HARNESS_SOURCES = ("comparison_runner.py", "comparison_transports.py", "comparis
                    "dispatch_adapter.py", "dispatch_core.py", "gemini_adapter.py", "offline_deepseek_adapter.py",
                    "conform_spec.py")
 _WORD_RUN = re.compile(r"[A-Za-z0-9_]+")
+_ALNUM_RUN = re.compile(r"[a-z0-9]+")
+# Provider text reaches the evidence only as short tokens (an observed model id, a fingerprint, an echoed setting, a
+# status or reason token inside a harness reason), so these fields get the stricter scan (breaker review 4): a
+# private-only token of STRICT_MIN or more characters, a STRICT_MIN-character run of a private-only identifier, or a
+# private-only pair of adjacent words. A reason is checked word by word: its other words are the harness's.
+STRICT_MIN = 3
+PROVIDER_FIELDS = {"observed_model": "whole", "reason": "per-word", "response_fingerprint": "whole",
+                   "settings_echo": "whole"}
 _TOKEN_RUN = re.compile(r"[A-Za-z0-9_.:/+@-]+")
 # a router cell's provider-cost check: `ok`, or one of these, which stop the profile (Fable review S2-1, S3-1)
 ROUTER_COST_STOPS = {"unknown": "provider-cost-unknown", "over-ceiling": "provider-cost-over-ceiling"}
@@ -160,10 +168,52 @@ class PrivateText:
     a provider token ("observed model X is ..."); the public exemption keeps the harness's own words (`completed`,
     a profile id, a reason code) that a case may also happen to contain. `count` counts replaced strings."""
 
-    def __init__(self, private: str, public: str):
+    def __init__(self, private: str, public: str, index: tuple = None, known=()):
         self.private, self.public = private, public
+        # the run's own harness-built ids (its run id and cell ids, already checked against the private text):
+        # inside a reason they are the harness's words, never provider text
+        self.known = {k.casefold() for k in known}
         self.count = 0
         self._memo: dict = {}
+        self.private_tokens, self.private_pairs, self.fragments = index or self.build_index(private, public)
+        self._fragment_lengths = sorted({len(f) for f in self.fragments})
+
+    @staticmethod
+    def build_index(private: str, public: str) -> tuple:
+        """(private-only tokens, private-only adjacent word pairs, minimal private-only identifier runs), all
+        casefolded and split on non-alphanumerics. An identifier is a private-only token holding a letter and a
+        digit; a run is its shortest substring of STRICT_MIN or more characters, from each start, in no public
+        text (any longer run from that start then is in no public text either)."""
+        private_cf, public_cf = private.casefold(), public.casefold()
+        private_words, public_words = _ALNUM_RUN.findall(private_cf), _ALNUM_RUN.findall(public_cf)
+        public_tokens, public_pairs = set(public_words), set(zip(public_words, public_words[1:]))
+        tokens = {w for w in private_words if len(w) >= STRICT_MIN and w not in public_tokens}
+        pairs = {pair for pair in zip(private_words, private_words[1:])
+                 if pair not in public_pairs and len(pair[0]) + len(pair[1]) + 1 >= REDACT_MIN}
+        fragments = set()
+        for word in tokens:
+            if not (any(c.isdigit() for c in word) and any(c.isalpha() for c in word)):
+                continue
+            for start in range(len(word) - STRICT_MIN + 1):
+                for end in range(start + STRICT_MIN, len(word) + 1):
+                    if word[start:end] not in public_cf:
+                        fragments.add(word[start:end])
+                        break
+        return tokens, pairs, fragments
+
+    def strict_offending(self, text: str, per_word: bool = False) -> bool:
+        """The provider-field test: a private-only token or adjacent pair (within each whitespace-separated word of a
+        reason, else in the whole field), or a run of a private-only identifier anywhere in the field."""
+        folded = text.casefold()
+        if per_word:
+            folded = " ".join(w for w in folded.split() if w.strip(";,.:()[]'\"`") not in self.known)
+        for chunk in (folded.split() if per_word else [folded]):
+            words = _ALNUM_RUN.findall(chunk)
+            if any(w in self.private_tokens for w in words) or any(p in self.private_pairs
+                                                                     for p in zip(words, words[1:])):
+                return True
+        return any(folded[i:i + n] in self.fragments
+                   for n in self._fragment_lengths for i in range(len(folded) - n + 1))
 
     def _hit(self, candidate: str) -> bool:
         if len(candidate) < REDACT_MIN:
@@ -177,28 +227,31 @@ class PrivateText:
                  *(run.strip(".:/+@-_") for run in _TOKEN_RUN.findall(text))}
         return sorted((part for part in parts if self._hit(part)), key=len, reverse=True)
 
-    def scrub(self, value):
-        """`value` with every offending string replaced by REDACTED (dict keys are the harness's own)."""
+    def scrub(self, value, _mode=None):
+        """`value` with every offending string replaced by REDACTED (dict keys are the harness's own); a
+        PROVIDER_FIELDS value gets the strict test too."""
         if isinstance(value, str):
-            if self.offending(value):
+            if self.offending(value) or (_mode is not None and self.strict_offending(value, _mode == "per-word")):
                 self.count += 1
                 return REDACTED
             return value
         if isinstance(value, dict):
-            return {k: self.scrub(v) for k, v in value.items()}
+            return {k: self.scrub(v, _mode or PROVIDER_FIELDS.get(k)) for k, v in value.items()}
         if isinstance(value, list):
-            return [self.scrub(v) for v in value]
+            return [self.scrub(v, _mode) for v in value]
         return value
 
     def scrub_record(self, record: dict) -> dict:
         """An attribution record: an offending observed_model becomes `unobserved` (REDACTED is no identifier, and
         the record must stay valid); any other offending field refuses the export (they are harness-built)."""
         record = dict(record)
-        if type(record.get("observed_model")) is str and self.offending(record["observed_model"]):
+        observed = record.get("observed_model")
+        if type(observed) is str and (self.offending(observed) or self.strict_offending(observed)):
             record["observed_model"] = "unobserved"
             self.count += 1
         before = self.count
-        if self.scrub(record) != record or self.count != before:
+        if self.scrub({k: v for k, v in record.items() if k != "observed_model"}) != {
+                k: v for k, v in record.items() if k != "observed_model"} or self.count != before:
             raise RunRefused("an attribution record field other than observed_model matches private task text; "
                              "no evidence is exported")
         return record
@@ -633,7 +686,7 @@ class Runner:
         # a held-out set kept outside the repository (private_path pins): egress needs the owner's approval per
         # provider, and the exported evidence carries no per-case detail and no string that echoes the cases
         self.private_set = "private_path" in self.manifest["task_set"]
-        self._private_corpus = self._public_corpus = None
+        self._private_corpus = self._public_corpus = self._private_index = None
         if self.private_set:
             key_text = cm.pinned_path(self.manifest["answer_key"], self.root, self._pin_env).read_text(
                 encoding="utf-8")
@@ -654,9 +707,18 @@ class Runner:
         self.transport_options = transport_options or {}
         self.transport_factory = transport_factory or (self._live_transport if live else self._mock_transport)
         self.private_root = guard_private_dir(chosen_private_dir(private_dir, self.env), self.env)
-        self.run_id = check_run_id(
-            run_id or f"mc-{'smoke-' if self.smoke else ''}{self.wall_fn().strftime('%Y%m%dT%H%M%SZ')}-"
-                      f"{secrets.token_hex(3)}")
+        for attempt in range(1 if run_id else 10):
+            self.run_id = check_run_id(
+                run_id or f"mc-{'smoke-' if self.smoke else ''}{self.wall_fn().strftime('%Y%m%dT%H%M%SZ')}-"
+                          f"{secrets.token_hex(3)}")
+            if not self.private_set:
+                break
+            try:
+                self._check_private_run_id(explicit=bool(run_id))
+                break
+            except RunRefused:
+                if run_id or attempt == 9:  # a generated id that collides is drawn again
+                    raise
         self.run_dir = self.private_root / self.run_id
         self._guard(self.run_dir)  # a <root>/<run-id> symlink is judged by where it points
         self._evidence_explicit = evidence_dir is not None
@@ -677,7 +739,25 @@ class Runner:
 
     def private_text(self) -> PrivateText:
         """A fresh private-text scan (its own count) for one export; a private set only."""
-        return PrivateText(self._private_corpus, self._public_corpus)
+        if self._private_index is None:
+            self._private_index = PrivateText.build_index(self._private_corpus, self._public_corpus)
+        known = ({self.run_id, *(self._cell_id(c) for c in self.schedule)}
+                 if getattr(self, "run_id", None) else ())
+        return PrivateText(self._private_corpus, self._public_corpus, self._private_index, known)
+
+    def _check_private_run_id(self, explicit: bool = True) -> None:
+        """Refuse a run id that shares a private-only word with a private set: it is exported in every cell id, cell
+        reason and attribution record, so the export would refuse after every cell was sent. Checked before any
+        cell is sent; the word is never printed. An explicit run id gets the strict token test too (an operator's
+        word from the cases is refused); a generated one (a timestamp and random hex) only the export's test."""
+        scan = self.private_text()
+        if explicit and scan.strict_offending(self.run_id):
+            raise RunRefused("this run id shares a word with the private task set, and it would be exported in every "
+                             "cell id; choose another run id (no cell was sent)")
+        for cell in self.schedule:
+            if scan.offending(self._cell_id(cell)):
+                raise RunRefused("this run id shares a word with the private task set, and it would be exported in "
+                                 "every cell id; choose another run id (no cell was sent)")
 
     def _case_detail(self, ends: list):
         """{cell id: score.cases} from journal ends: a private report's per-case input, passed in memory."""
