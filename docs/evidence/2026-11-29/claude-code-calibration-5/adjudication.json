@@ -1,0 +1,10 @@
+{
+ "run": "wf_4569da52-d18",
+ "supplementary-run": null,
+ "declared-prongs": [
+  "holds",
+  "reachable",
+  "forbidden"
+ ],
+ "clusters": []
+}

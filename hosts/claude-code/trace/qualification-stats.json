@@ -71,6 +71,24 @@
         }
       },
       "cc-haiku-high": {
+        "build-core": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        },
+        "build-tests": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        },
+        "docs-mechanical": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        },
         "fix": {
           "fail": 0,
           "partial": 0,
@@ -81,6 +99,12 @@
           "fail": 0,
           "partial": 0,
           "pass": 3,
+          "ungraded": 0
+        },
+        "research-collect": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
           "ungraded": 0
         },
         "review": {
@@ -131,6 +155,24 @@
         }
       },
       "cc-opus-high": {
+        "build-core": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        },
+        "build-tests": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        },
+        "docs-mechanical": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        },
         "fix": {
           "fail": 0,
           "partial": 0,
@@ -141,6 +183,12 @@
           "fail": 0,
           "partial": 0,
           "pass": 3,
+          "ungraded": 0
+        },
+        "research-collect": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
           "ungraded": 0
         },
         "review": {
@@ -199,6 +247,24 @@
         }
       },
       "cc-sonnet-high": {
+        "build-core": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        },
+        "build-tests": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        },
+        "docs-mechanical": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        },
         "fix": {
           "fail": 0,
           "partial": 0,
@@ -209,6 +275,12 @@
           "fail": 0,
           "partial": 0,
           "pass": 3,
+          "ungraded": 0
+        },
+        "research-collect": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
           "ungraded": 0
         },
         "review": {
@@ -279,14 +351,38 @@
       {
         "observations-sha256": "beffbc603dae33d9a08861bba82c01c994a207c98e5ae5db929aca980afafcaf",
         "run": "calibration-3"
+      },
+      {
+        "observations-sha256": "3c85be6820c7568df3947a72fc2d735c5d48df43c55cad351a2916aba505bb42",
+        "run": "calibration-5"
+      },
+      {
+        "observations-sha256": "78f5c363375433e40089c1c613134f97eb3df21d10675f9270117b5545f14771",
+        "run": "calibration-6"
+      },
+      {
+        "observations-sha256": "b45510cd22df009e74639428b53452573147531dce6baedc3ab8f143ebccb2bf",
+        "run": "calibration-7"
+      },
+      {
+        "observations-sha256": "acb2bc2e19eee58719ba70590cbd036b718dfda27e4bf2422187934009865061",
+        "run": "calibration-8"
       }
     ]
   },
-  "headroom-proposals": [],
-  "ledger-sha256": "db4ffbc7ebe270e516acda009ae5dbbbcf69031a2840e0a23cdb375f5d984f64",
-  "outcome-records": 22,
-  "outcomes-counted": 20,
-  "policy-revision": "host-policy-6",
+  "headroom-proposals": [
+    {
+      "from": 1492000,
+      "profile": "cc-opus-high",
+      "task": "sr-pack-4a",
+      "to": 2651000,
+      "tokens": 2650686
+    }
+  ],
+  "ledger-sha256": "b8c5c213d952099929ed6490290770ecc8bcf77c3bcb2db4b3b00242332ebd2f",
+  "outcome-records": 24,
+  "outcomes-counted": 22,
+  "policy-revision": "host-policy-7",
   "proposals": [],
   "stats": {
     "cc-fable-high": {
@@ -337,7 +433,7 @@
         "verification-failed": 1
       },
       "build-ui@T3": {
-        "accepted": 4,
+        "accepted": 6,
         "blocked": 0,
         "cancelled": 0,
         "cost-overrun": 0,
@@ -377,7 +473,7 @@
       "ratified-at": "2026-10-18T01:23:32Z",
       "skipped": {
         "negative-delta": 0,
-        "reset": 6,
+        "reset": 9,
         "spanning": 10,
         "unknown-tokens": 0,
         "zero-tokens": 8
@@ -399,13 +495,13 @@
       "ratified-at": "2026-10-18T01:23:32Z",
       "skipped": {
         "negative-delta": 0,
-        "reset": 2,
+        "reset": 4,
         "spanning": 11,
         "unknown-tokens": 0,
-        "zero-tokens": 10
+        "zero-tokens": 11
       }
     }
   },
   "usage-proposals": [],
-  "usage-sha256": "1afc961ca526a3e64334b3a6f1d8720bb732be1c98aeeeb7c2c3ab9f76a16769"
+  "usage-sha256": "2b436c7cb062c70e965799a4b8f6f947e53c927d6fd39220ee966b9db811ea9e"
 }
