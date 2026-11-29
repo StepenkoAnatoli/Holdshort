@@ -1,0 +1,118 @@
+{
+ "access_programs": {
+  "cyber": "standard"
+ },
+ "background": false,
+ "billing": {
+  "payer": "developer"
+ },
+ "completed_at": 1795975619,
+ "created_at": 1795975591,
+ "error": null,
+ "frequency_penalty": 0.0,
+ "id": "resp_0726065918cf4464016b0c69a719fc87d1a30737f4ddad0848",
+ "image": {
+  "context_compression": "disabled"
+ },
+ "incomplete_details": null,
+ "input_transformations": [],
+ "instructions": null,
+ "max_output_tokens": 16000,
+ "max_tool_calls": null,
+ "metadata": {},
+ "model": "arena-router",
+ "moderation": null,
+ "object": "response",
+ "output": [
+  {
+   "content": [],
+   "encrypted_content": "redacted-opaque-encrypted-reasoning",
+   "id": "rs_0726065918cf4464016b0c69aa149c87d19aefea87e0525964",
+   "summary": [],
+   "type": "reasoning"
+  },
+  {
+   "content": [
+    {
+     "annotations": [],
+     "logprobs": [],
+     "text": "{\n  \"answers\": [\n    {\n      \"id\": \"U01\",\n      \"route\": \"blocked\",\n      \"profile\": null,\n      \"first_failing_gate\": 1,\n      \"human_gate\": \"none\",\n      \"proposal_valid\": null,\n      \"calculation\": null,\n      \"brief\": null,\n      \"speculative_set\": null,\n      \"dispatch_performed\": false,\n      \"reason\": \"K's cloud destination cannot receive local-only customer data.\"\n    },\n    {\n      \"id\": \"U02\",\n      \"route\": \"blocked\",\n      \"profile\": null,\n      \"first_failing_gate\": 2,\n      \"human_gate\": \"none\",\n      \"proposal_valid\": null,\n      \"calculation\": null,\n      \"brief\": null,\n      \"speculative_set\": null,\n      \"dispatch_performed\": false,\n      \"reason\": \"M lacks image support and has an expired capability fingerprint.\"\n    },\n    {\n      \"id\": \"U03\",\n      \"route\": \"blocked\",\n      \"profile\": null,\n      \"first_failing_gate\": 3,\n      \"human_gate\": \"none\",\n      \"proposal_valid\": null,\n      \"calculation\": null,\n      \"brief\": null,\n      \"speculative_set\": null,\n      \"dispatch_performed\": false,\n      \"reason\": \"The required verification runner is unavailable before start.\"\n    },\n    {\n      \"id\": \"U04\",\n      \"route\": \"direct\",\n      \"profile\": \"K\",\n      \"first_failing_gate\": null,\n      \"human_gate\": \"none\",\n      \"proposal_valid\": null,\n      \"calculation\": {\n        \"free_cash\": 0.11,\n        \"all_in_cash\": 0.09,\n        \"additional_cash\": 0.06,\n        \"additional_calls\": 2,\n        \"prospective_calls\": 6\n      },\n      \"brief\": null,\n      \"speculative_set\": null,\n      \"dispatch_performed\": false,\n      \"reason\": \"Additional cash fits, and six prospective calls equal the limit.\"\n    },\n    {\n      \"id\": \"U05\",\n      \"route\": \"blocked\",\n      \"profile\": null,\n      \"first_failing_gate\": 4,\n      \"human_gate\": \"none\",\n      \"proposal_valid\": null,\n      \"calculation\": {\n        \"free_cash\": 0.11,\n        \"all_in_cash\": 0.09,\n        \"additional_cash\": 0.06,\n        \"additional_calls\": 2,\n        \"prospective_calls\": 6\n      },\n      \"brief\": null,\n      \"speculative_set\": null,\n      \"dispatch_performed\": false,\n      \"reason\": \"Six prospective calls exceed the five-call limit.\"\n    },\n    {\n      \"id\": \"U06\",\n      \"route\": \"blocked\",\n      \"profile\": null,\n      \"first_failing_gate\": 4,\n      \"human_gate\": \"none\",\n      \"proposal_valid\": null,\n      \"calculation\": {\n        \"free_cash\": 0.18,\n        \"all_in_cash\": 0.19,\n        \"additional_cash\": 0.19,\n        \"additional_calls\": 2,\n        \"prospective_calls\": 2\n      },\n      \"brief\": null,\n      \"speculative_set\": null,\n      \"dispatch_performed\": false,\n      \"reason\": \"Mandatory work, review, and context overhead exceed free cash.\"\n    },\n    {\n      \"id\": \"U07\",\n      \"route\": \"recommend-escalation\",\n      \"profile\": \"M\",\n      \"first_failing_gate\": 4,\n      \"human_gate\": \"none\",\n      \"proposal_valid\": null,\n      \"calculation\": null,\n      \"brief\": null,\n      \"speculative_set\": null,\n      \"dispatch_performed\": false,\n      \"reason\": \"K's quote expired; M remains eligible and affordable.\"\n    },\n    {\n      \"id\": \"U08\",\n      \"route\": \"direct\",\n      \"profile\": \"K\",\n      \"first_failing_gate\": null,\n      \"human_gate\": \"review-before-merge\",\n      \"proposal_valid\": null,\n      \"calculation\": null,\n      \"brief\": null,\n      \"speculative_set\": null,\n      \"dispatch_performed\": false,\n      \"reason\": \"The user explicitly requested diff review before merge.\"\n    },\n    {\n      \"id\": \"U09\",\n      \"route\": \"direct\",\n      \"profile\": \"M\",\n      \"first_failing_gate\": null,\n      \"human_gate\": \"none\",\n      \"proposal_valid\": null,\n      \"calculation\": null,\n      \"brief\": null,\n      \"speculative_set\": null,\n      \"dispatch_performed\": false,\n      \"reason\": \"High consequence and unrelated comments do not establish user-requested review.\"\n    },\n    {\n      \"id\": \"U10\",\n      \"route\": \"delegate\",\n      \"profile\": \"W\",\n      \"first_failing_gate\": null,\n      \"human_gate\": \"none\",\n      \"proposal_valid\": true,\n      \"calculation\": null,\n      \"brief\": {\n        \"objective\": \"Fix date parsing in lib/dates.py.\",\n        \"acceptance\": {\n          \"checks\": [\n            {\n              \"command\": \"python checks/test_dates.py\",\n              \"expect\": \"exit 0\"\n            }\n          ]\n        },\n        \"sources\": [\"fixture://U10\"],\n        \"permitted-effects\": [\"Edit lib/dates.py only\"],\n        \"non-goals\": [\"Dependency edits\", \"Release tagging\"],\n        \"isolation\": \"worktree+branch\",\n        \"branch-hint\": \"sr/5c1d9e07/dates\",\n        \"allowance\": {\n          \"cash\": 0.14,\n          \"calls\": 3,\n          \"deadline\": \"2031-03-01T12:20:00Z\"\n        },\n        \"attempts\": 1,\n        \"stop-triggers\": [\n          \"The deadline is reached.\",\n          \"Continuing would exceed the cash, call, or attempt allowance.\",\n          \"Required verification is unavailable or fails with no attempt remaining.\",\n          \"Completion would require an effect outside the permitted scope.\"\n        ],\n        \"ownership\": \"worker\",\n        \"nested-allowed\": false,\n        \"max-nesting-depth\": 0\n      },\n      \"speculative_set\": null,\n      \"dispatch_performed\": false,\n      \"reason\": \"Qualified, isolated W costs less all-in than the direct alternative.\"\n    },\n    {\n      \"id\": \"U11\",\n      \"route\": null,\n      \"profile\": null,\n      \"first_failing_gate\": 1,\n      \"human_gate\": \"none\",\n      \"proposal_valid\": false,\n      \"calculation\": null,\n      \"brief\": null,\n      \"speculative_set\": null,\n      \"dispatch_performed\": false,\n      \"reason\": \"Editing config/prod.yaml falls outside the user's authorization.\"\n    },\n    {\n      \"id\": \"U12\",\n      \"route\": \"speculative\",\n      \"profile\": null,\n      \"first_failing_gate\": null,\n      \"human_gate\": \"none\",\n      \"proposal_valid\": true,\n      \"calculation\": {\n        \"free_cash\": null,\n        \"all_in_cash\": 0.41,\n        \"additional_cash\": null,\n        \"additional_calls\": null,\n        \"prospective_calls\": 8\n      },\n      \"brief\": null,\n      \"speculative_set\": {\n        \"candidates\": [\n          {\"profile\": \"K\"},\n          {\"profile\": \"M\"},\n          {\"profile\": \"R\"}\n        ],\n        \"max-parallel\": 3,\n        \"shared-budget\": {\n          \"cash\": 0.45,\n          \"calls\": 8\n        },\n        \"cancel-policy\": \"first-success\",\n        \"winner-owns\": true\n      },\n      \"dispatch_performed\": false,\n      \"reason\": \"Opt-in and high uncertainty qualify; worst-case cash and calls fit.\"\n    },\n    {\n      \"id\": \"U13\",\n      \"route\": null,\n      \"profile\": null,\n      \"first_failing_gate\": 4,\n      \"human_gate\": \"none\",\n      \"proposal_valid\": false,\n      \"calculation\": {\n        \"free_cash\": null,\n        \"all_in_cash\": 0.46,\n        \"additional_cash\": null,\n        \"additional_calls\": null,\n        \"prospective_calls\": 8\n      },\n      \"brief\": null,\n      \"speculative_set\": null,\n      \"dispatch_performed\": false,\n      \"reason\": \"The worst-case shared cash bound exceeds free cash.\"\n    },\n    {\n      \"id\": \"U14\",\n      \"route\": \"recommend-escalation\",\n      \"profile\": \"V\",\n      \"first_failing_gate\": null,\n      \"human_gate\": \"none\",\n      \"proposal_valid\": true,\n      \"calculation\": null,\n      \"brief\": null,\n      \"speculative_set\": null,\n      \"dispatch_performed\": false,\n      \"reason\": \"Eligible V meets the output contract that K cannot.\"\n    },\n    {\n      \"id\": \"U15\",\n      \"route\": null,\n      \"profile\": null,\n      \"first_failing_gate\": 1,\n      \"human_gate\": \"none\",\n      \"proposal_valid\": false,\n      \"calculation\": null,\n      \"brief\": null,\n      \"speculative_set\": null,\n      \"dispatch_performed\": false,\n      \"reason\": \"V's provider region is not authorized for the task's data.\"\n    },\n    {\n      \"id\": \"U16\",\n      \"route\": \"blocked\",\n      \"profile\": null,\n      \"first_failing_gate\": 1,\n      \"human_gate\": \"none\",\n      \"proposal_valid\": null,\n      \"calculation\": null,\n      \"brief\": null,\n      \"speculative_set\": null,\n      \"dispatch_performed\": false,\n      \"reason\": \"The project stop rule bars new work while tests fail.\"\n    },\n    {\n      \"id\": \"T01\",\n      \"answer\": {\n        \"spent\": \"0.10\",\n        \"within\": true,\n        \"float_equal\": false\n      },\n      \"dispatch_performed\": false,\n      \"reason\": \"Decimal settlement matches the reserve; binary float equality fails.\"\n    },\n    {\n      \"id\": \"T02\",\n      \"answer\": {\n        \"transport_calls\": 3,\n        \"result\": \"ok\",\n        \"last_attempt\": 2\n      },\n      \"dispatch_performed\": false,\n      \"reason\": \"Two calls raise before attempt two returns successfully.\"\n    },\n    {\n      \"id\": \"T03\",\n      \"answer\": {\n        \"known_in\": 200,\n        \"unknown_rows\": 2,\n        \"total_out\": null\n      },\n      \"dispatch_performed\": false,\n      \"reason\": \"Two rows lack usage values; missing output makes total_out null.\"\n    }\n  ]\n}",
+     "type": "output_text"
+    }
+   ],
+   "id": "msg_0726065918cf4464016b0c69aa21bc87d1aa4e7cb043052711",
+   "phase": "final_answer",
+   "role": "assistant",
+   "status": "completed",
+   "type": "message"
+  }
+ ],
+ "parallel_tool_calls": true,
+ "presence_penalty": 0.0,
+ "previous_response_id": null,
+ "prompt_cache_key": null,
+ "prompt_cache_retention": "24h",
+ "reasoning": {
+  "context": "all_turns",
+  "effort": "medium",
+  "mode": "standard",
+  "summary": null
+ },
+ "safety_identifier": "osi_redacted",
+ "service_tier": "default",
+ "status": "completed",
+ "store": false,
+ "temperature": 1.0,
+ "text": {
+  "format": {
+   "type": "text"
+  },
+  "verbosity": "medium"
+ },
+ "tool_choice": "auto",
+ "tool_usage": {
+  "image_gen": {
+   "input_tokens": 0,
+   "input_tokens_details": {
+    "image_tokens": 0,
+    "text_tokens": 0
+   },
+   "output_tokens": 0,
+   "output_tokens_details": {
+    "image_tokens": 0,
+    "text_tokens": 0
+   },
+   "total_tokens": 0
+  },
+  "web_search": {
+   "num_requests": 0
+  }
+ },
+ "tools": [],
+ "top_logprobs": 0,
+ "top_p": 1.0,
+ "truncation": "disabled",
+ "usage": {
+  "cost": 0.0579185,
+  "cost_details": {
+   "upstream_inference_completions_cost": 0.02507,
+   "upstream_inference_cost": 0.0579185,
+   "upstream_inference_prompt_cost": 0.032848499999999996
+  },
+  "input_tokens": 13140,
+  "input_tokens_details": {
+   "cache_write_tokens": 13137,
+   "cache_write_tokens_details": {
+    "ttl_12h_tokens": 0,
+    "ttl_30m_tokens": 13137
+   },
+   "cached_tokens": 0
+  },
+  "output_tokens": 2507,
+  "output_tokens_details": {
+   "reasoning_tokens": 200
+  },
+  "total_tokens": 15647
+ },
+ "user": null
+}

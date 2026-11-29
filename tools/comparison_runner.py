@@ -26,7 +26,13 @@ Rules this runner enforces:
   * **run limits** (calls, input/output tokens, dollars, wall time) are checked
     against a worst-case reservation before each call (input bounded by the
     prompt's UTF-8 byte count, output by the declared ceiling, dollars by the
-    pinned price row); a call whose usage stays unknown keeps its reservation;
+    pinned price row, the input at the higher of its input and cache-write
+    rates, since Arena may write the whole prompt to its cache); a call whose
+    usage stays unknown keeps its reservation;
+  * **cache writes** (Arena's `cache_write_tokens`) are a cell counter,
+    `cache_write_input_tokens`, priced at the row's `cache_write_rate_per_mtok`
+    (at the input rate when the row has none); the provider's own `usage.cost`
+    is recorded as `provider_reported_cost_usd` for the report's reconciliation;
   * **a rejected key stops its provider**: an HTTP 401, 402 or 403 before any
     cell of that provider was answered (completed or truncated) records the
     provider's remaining cells `refused` (`provider-stopped`), unsent and with no
@@ -38,6 +44,14 @@ Rules this runner enforces:
     was answered records the profile's remaining cells `refused`
     (`profile-stopped`), unsent and with no reservation, for the rest of the run
     id, resumes included;
+  * **a router exhibit** (a manifest with `exhibit: "router-black-box"`): its
+    `kind: "router"` profile goes through `arena_router_transport`; each call
+    reserves the declared `per_call_ceiling_usd` and settles to the
+    provider-reported `usage.cost` (basis `provider-reported`, unverifiable).
+    Every sent router cell, whatever its status, is checked: a missing,
+    malformed or zero-for-nonzero-tokens cost (`provider-cost-unknown`) keeps
+    the ceiling, and a cost over the ceiling (`provider-cost-over-ceiling`) is
+    kept as spend; either stops the profile;
   * **smoke** (`--smoke`): only the first scheduled cell of each resolved profile
     is sent; every other cell is recorded `not-run` (`smoke-only`), and the run
     header, `run.json` and the report say "smoke";
@@ -97,7 +111,10 @@ CELL_EXPORT_FIELDS = frozenset({
     "cell_id", "sequence", "repeat", "order_condition", "profile_id", "provider", "requested_model",
     "observed_model", "status", "reason_code", "reason", "packet_sha256", "prompt_sha256", "raw_sha256",
     "observed_model_status", "score", "spend", "sent", "latency_ms", "identity_check", "identity_source",
-    "settings_echo"})
+    "settings_echo", "cache_write_input_tokens", "provider_reported_cost_usd", "response_fingerprint",
+    "provider_cost_check"})
+# a router cell's provider-cost check: `ok`, or one of these, which stop the profile (Fable review S2-1, S3-1)
+ROUTER_COST_STOPS = {"unknown": "provider-cost-unknown", "over-ceiling": "provider-cost-over-ceiling"}
 # who asserts the observed model id: Arena's `model` is the gateway's report, not the serving provider's
 IDENTITY_SOURCE = {"arena": "gateway", "openai": "provider", "anthropic": "provider", "gemini": "provider",
                    "local": "provider"}
@@ -434,8 +451,9 @@ class AuthorizationLedger:
 # --------------------------------------------------------------------------- pricing / limits
 
 def price_row(manifest: dict, profile: dict, root: Path):
-    """(revision, row) or (None, None) when the profile is unpriced; never a guessed rate."""
-    if profile["price"] is None:
+    """(revision, row) or (None, None) when the profile is unpriced (a router: priced by the provider's report);
+    never a guessed rate."""
+    if profile["price"] is None or cm.is_router(profile):
         return None, None
     ref = profile["price"]
     sheet = cp.read_json(root / ref["sheet"], manifest["price_sheets"][ref["sheet"]]["sha256"])
@@ -444,13 +462,47 @@ def price_row(manifest: dict, profile: dict, root: Path):
         pricing.validate_profile(row)
     except pricing.UnpriceableProfile:
         return sheet.get("revision"), None
+    if "cache_write_rate_per_mtok" in row and not pricing._rate_ok(row["cache_write_rate_per_mtok"]):
+        return sheet.get("revision"), None  # a malformed write rate cannot price a write, so the row is unpriced
     return sheet.get("revision"), row
 
 
-def _usd(row, input_tokens, output_tokens):
+def cache_write_rate(row: dict, input_rate: float) -> float:
+    """The row's cache-write rate per MTok; the input rate when the row lists none (v1/v2 sheets)."""
+    return row.get("cache_write_rate_per_mtok", input_rate)
+
+
+def _usd(row, input_tokens, output_tokens, cache_write_tokens=None):
+    """List-price dollars: input at the input rate, the cache-written part of it at the cache-write rate (cache
+    reads at the input rate: no warm-prefix credit), output at the output rate."""
     if row is None or input_tokens is None or output_tokens is None:
         return None
-    return pricing.token_cost(row, input_tokens, output_tokens)
+    cost = pricing.token_cost(row, input_tokens, output_tokens)
+    if cache_write_tokens:
+        input_rate, _ = pricing.select_rates(row, input_tokens)
+        cost += cache_write_tokens * (cache_write_rate(row, input_rate) - input_rate) / 1_000_000.0
+    return cost
+
+
+def _reservation_usd(row, input_bound, output_bound):
+    """The worst case of one call: the input bound at max(input rate, cache-write rate), the output bound at the
+    output rate. Arena may write the whole prompt to its cache, so input alone at the input rate under-reserves."""
+    if row is None:
+        return None
+    input_rate, _ = pricing.select_rates(row, input_bound)
+    written = input_bound if cache_write_rate(row, input_rate) > input_rate else None
+    return _usd(row, input_bound, output_bound, written)
+
+
+def router_cost(reported, ceiling, in_t, out_t) -> tuple:
+    """(usable cost or None, check) for a sent router cell: `unknown` when the report is absent or malformed, or is
+    0 while the tokens are nonzero or unknown; `over-ceiling` when it exceeds the declared per-call ceiling; else
+    `ok`."""
+    if reported == 0 and (in_t is None or out_t is None or in_t + out_t > 0):
+        reported = None
+    if reported is None:
+        return None, "unknown"
+    return reported, "over-ceiling" if reported > ceiling else "ok"
 
 
 def guard_limits(limits: dict, totals: dict, reservation: dict, elapsed_s: float) -> Optional[str]:
@@ -538,6 +590,9 @@ class Runner:
         if provider == "openai":
             return ct.openai_transport(profile["model"], settings, key=self.env[ct.KEY_ENV["openai"]],
                                        timeout_s=timeout, **options)
+        if provider == "arena" and cm.is_router(profile):
+            return ct.arena_router_transport(profile["model"], profile["expected_observed_model"], settings,
+                                             key=self.env[ct.KEY_ENV["arena"]], timeout_s=timeout, **options)
         if provider == "arena":
             return ct.arena_transport(profile["model"], settings, key=self.env[ct.KEY_ENV["arena"]],
                                       timeout_s=timeout, **options)
@@ -562,7 +617,7 @@ class Runner:
             mapped = ct.da.MODEL_FOR_PROFILE.get(profile["adapter_profile"])
             if mapped != profile["model"]:
                 reasons.append("manifest model differs from dispatch_adapter's profile mapping")
-        if provider != "local":
+        if provider != "local" and not cm.is_router(profile):  # a router's ceiling is checked by the manifest
             revision, row = price_row(self.manifest, profile, self.root)
             if row is None:
                 reasons.append(f"price row is unpriced (sheet revision {revision!r}); dollar limits cannot be "
@@ -632,7 +687,9 @@ class Runner:
                 "observed_model_status": None,
                 "prompt_sha256": None, "raw_sha256": None, "score": None, "spend": None, "sent": False,
                 "latency_ms": None, "attribution": None, "reason_code": None, "reason": None, "http_status": None,
-                "identity_check": None, "identity_source": None, "settings_echo": None}
+                "identity_check": None, "identity_source": None, "settings_echo": None,
+                "cache_write_input_tokens": None, "provider_reported_cost_usd": None, "response_fingerprint": None,
+                "provider_cost_check": None}
 
     def _end(self, base: dict, status: str, reason_code: Optional[str], reason: Optional[str], **fields):
         event = {**base, **fields, "status": status, "reason_code": reason_code,
@@ -681,7 +738,21 @@ class Runner:
         return self._end(base, "interrupted", "interrupted",
                          "the run stopped while this request was in flight; it is never re-sent",
                          sent=True, attribution=record, prompt_sha256=start["prompt_sha256"],
-                         spend={**start["reservation"], "basis": "reservation-kept-usage-unknown"})
+                         spend={**start["reservation"], "basis": "reservation-kept-usage-unknown"},
+                         provider_cost_check=self._interrupted_cost_check(profile))
+
+    def _interrupted_cost_check(self, profile: dict):
+        """A sent router cell that never returned has no reported cost: `unknown`, which stops the profile."""
+        return "unknown" if self.live and cm.is_router(profile) else None
+
+    def _cost_check_of(self, event: dict):
+        """An end's provider-cost check; an interrupted live router end journaled without one is `unknown`."""
+        check = event.get("provider_cost_check")
+        if check is None and event.get("status") == "interrupted" and event.get("sent"):
+            profile = self.profiles.get(event["profile_id"])
+            if profile is not None:
+                check = self._interrupted_cost_check(profile)
+        return check
 
     def _score(self, text) -> tuple:
         """(score, None), or (None, the error): a paid answer is recorded, never lost to a scorer bug."""
@@ -729,13 +800,27 @@ class Runner:
         observed_id, observed_status = self.observed_identity(observed)
         outcome = result if result else failure
         identity, echo = getattr(outcome, "identity", None), getattr(outcome, "echo", None)
+        extra = {**ct.null_usage_extra(), **((getattr(outcome, "usage_extra", None) or {}) if sent else {})}
         record = self._attribution(base, profile, observed, started, completed, counters) if sent else None
         known = (record or {}).get("counters") or ct.null_counters()
         in_t, out_t = known["input_tokens"], known["output_tokens"]
-        usd = _usd(row, in_t, out_t)
+        written = extra["cache_write_input_tokens"]
+        if written is not None and (in_t is None or written > in_t):
+            written = None  # never priced against counters that were set aside as unknown
+        usd = _usd(row, in_t, out_t, written)
         spend = ({"input_tokens": in_t, "output_tokens": out_t, "usd": usd, "basis": "observed"}
                  if in_t is not None and out_t is not None and (usd is not None or row is None)
                  else {**reservation, "basis": "reservation-kept-usage-unknown"})
+        cost_check = None
+        if self.live and cm.is_router(profile) and sent:
+            # the router's price basis is the provider's own report: a figure over the ceiling is kept as spend
+            # (and charged to the ledger); none keeps the ceiling. A missing token counter counts its reserved bound.
+            reported, cost_check = router_cost(extra["provider_reported_cost_usd"],
+                                               profile["price"]["per_call_ceiling_usd"], in_t, out_t)
+            spend = ({"input_tokens": reservation["input_tokens"] if in_t is None else in_t,
+                      "output_tokens": reservation["output_tokens"] if out_t is None else out_t,
+                      "usd": reported, "basis": "provider-reported"}
+                     if reported is not None else {**reservation, "basis": "reservation-kept-usage-unknown"})
         if not sent:
             spend = {"input_tokens": 0, "output_tokens": 0, "usd": 0.0, "basis": "not-sent"}
         common = dict(sent=sent, attribution=record, prompt_sha256=prompt_sha, raw_sha256=raw_sha, spend=spend,
@@ -744,7 +829,17 @@ class Runner:
                       http_status=None if failure is None else failure.http_status, identity_check=identity,
                       identity_source=None if not sent or observed is None else (
                           IDENTITY_SOURCE[profile["provider"]] if self.live else "dry-run-mock"),
-                      settings_echo=echo)
+                      settings_echo=echo, cache_write_input_tokens=written,
+                      provider_reported_cost_usd=extra["provider_reported_cost_usd"],
+                      response_fingerprint=getattr(outcome, "fingerprint", None) if sent else None,
+                      provider_cost_check=cost_check)
+        if result and cost_check in ROUTER_COST_STOPS:
+            return self._end(base, "completed", ROUTER_COST_STOPS[cost_check],
+                             "the router's provider-reported cost is "
+                             + ("missing, malformed, or 0 for nonzero tokens" if cost_check == "unknown" else
+                                f"over its per-call ceiling of ${profile['price']['per_call_ceiling_usd']:.2f}")
+                             + "; the answer is kept privately, not scored, and the profile stops",
+                             score=None, **common)
         if result:
             scored, error = self._score(result.text)
             if error is not None:
@@ -837,7 +932,8 @@ class Runner:
             if event["event"] != "end" or event["profile_id"] in stops:
                 continue
             pid = event["profile_id"]
-            if event.get("identity_check") == "mismatch":
+            if (event.get("identity_check") == "mismatch" or self._cost_check_of(event) in ROUTER_COST_STOPS
+                    or event.get("reason_code") in ROUTER_COST_STOPS.values()):
                 stops[pid] = event
             elif answered_cell(event):
                 answered.add(pid)
@@ -849,6 +945,12 @@ class Runner:
     def _profile_stop_reason(profile_id: str, stopped: dict) -> str:
         if stopped.get("identity_check") == "mismatch":
             why = "answered as a model other than the requested one (identity-mismatch)"
+        elif stopped.get("provider_cost_check") == "over-ceiling" or stopped.get("reason_code") == \
+                "provider-cost-over-ceiling":
+            why = "reported a cost over its per-call ceiling (provider-cost-over-ceiling)"
+        elif (stopped.get("provider_cost_check") == "unknown" or stopped.get("reason_code") == "provider-cost-unknown"
+              or stopped.get("status") == "interrupted"):
+            why = "returned no valid provider-reported cost, a router's only price basis (provider-cost-unknown)"
         else:
             why = (f"returned HTTP {stopped['http_status']} before any of its cells was answered (a bad or "
                    "unsupported model id, a malformed request, or a rate limit or exhausted quota)")
@@ -904,7 +1006,9 @@ class Runner:
             _, row = price_row(self.manifest, profile, self.root)
             in_bound = len(prompt.encode("utf-8"))
             out_bound = profile["settings"]["max_output_tokens"]
-            reservation = {"input_tokens": in_bound, "output_tokens": out_bound, "usd": _usd(row, in_bound, out_bound)}
+            reservation = {"input_tokens": in_bound, "output_tokens": out_bound,
+                           "usd": (profile["price"]["per_call_ceiling_usd"] if cm.is_router(profile)
+                                   else _reservation_usd(row, in_bound, out_bound))}
             elapsed = (now - run_start).total_seconds()
             stop = guard_limits(self.manifest["run_limits"], totals, reservation, elapsed)
             if stop is not None:
@@ -1041,6 +1145,9 @@ class Runner:
             revision, row = price_row(self.manifest, profile, self.root)
             prices[profile["profile_id"]] = {
                 "price_revision": revision, "sheet": (profile["price"] or {}).get("sheet"), "row": row}
+            if cm.is_router(profile):
+                prices[profile["profile_id"]].update(
+                    {k: profile["price"][k] for k in ("basis", "verifiable", "per_call_ceiling_usd")})
         run = {"schema_version": 1, "run_id": self.run_id, "mode": header["mode"],
                "smoke": bool(header.get("smoke", False)),
                "manifest_id": self.manifest["manifest_id"], "manifest_sha256": self.manifest["manifest_sha256"],
@@ -1051,8 +1158,11 @@ class Runner:
                "complete": len(ends) == len(self.schedule), "status_counts": counts,
                "repeats": self.manifest["repeats"],
                "order_conditions": [o["id"] for o in self.manifest["order_conditions"]],
-               "profiles": [{k: p[k] for k in ("profile_id", "provider", "model", "identity_status", "settings",
-                                                "local")} for p in self.manifest["profiles"]],
+               "profiles": [{**{k: p[k] for k in ("profile_id", "provider", "model", "identity_status", "settings",
+                                                   "local")},
+                             **({k: p[k] for k in ("kind", "expected_observed_model")} if cm.is_router(p) else {})}
+                            for p in self.manifest["profiles"]],
+               "exhibit": self.manifest.get("exhibit"),
                "prices": prices, "run_limits": self.manifest["run_limits"],
                "harness": self.manifest["harness"], "protocol": self.manifest["protocol"],
                "clock": "utc+monotonic", "boundary": "transport",
