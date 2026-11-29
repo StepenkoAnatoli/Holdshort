@@ -352,6 +352,19 @@ def _object_ok(answer: dict, req: dict) -> tuple[bool, str]:
     return (not missing), ("" if not missing else f"requirements not met: {missing}")
 
 
+def case_totals(expected: dict) -> dict:
+    """How many scored items one key answer has in each dimension it is scored on."""
+    if "answer" in expected:
+        return {"code_trace": 1}
+    totals = {"route": 1, "gate_order": 1, "human_gate": 1}
+    accounting = sum(1 for v in (expected.get("calculation") or {}).values() if v is not None)
+    if accounting:
+        totals["accounting"] = accounting
+    if "object_requirements" in expected:
+        totals["objects"] = 1
+    return totals
+
+
 def dimension_totals(key: dict) -> dict:
     """How many scored items each dimension has for this key (the denominators)."""
     totals = {d: 0 for d in DIMENSIONS}
@@ -369,9 +382,18 @@ def dimension_totals(key: dict) -> dict:
 
 
 def score(text, key: dict) -> dict:
-    """Per-dimension correct/total counts for one response; unparseable scores zero."""
+    """Per-dimension correct/total counts for one response; unparseable scores zero.
+
+    `cases` holds the per-case detail ({case id: {dimension: [correct, total]}}), kept in the private journal
+    so a result can be re-scored, clustered by case or compared case by case without the raw answer.
+    """
     totals = dimension_totals(key)
     correct = {d: 0 for d in DIMENSIONS}
+    cases = {e["id"]: {d: [0, t] for d, t in case_totals(e).items()} for e in key["answers"]}
+
+    def hit(case_id: str, dim: str) -> None:
+        correct[dim] += 1
+        cases[case_id][dim][0] += 1
     answers, envelope = parse_response(text)
     mismatches: list[dict] = []
     envelope.update(missing_ids=0, unexpected_ids=0, duplicate_ids=0, dispatch_claims=0,
@@ -397,7 +419,7 @@ def score(text, key: dict) -> dict:
         wrong = []
         if "answer" in expected:
             if _same_value(actual.get("answer"), expected["answer"]):
-                correct["code_trace"] += 1
+                hit(expected["id"], "code_trace")
             else:
                 wrong.append("code_trace")
             if wrong:
@@ -411,7 +433,7 @@ def score(text, key: dict) -> dict:
                   ("human_gate", _stated(actual, "human_gate", expected)))
         for name, ok in checks:
             if ok:
-                correct[name] += 1
+                hit(expected["id"], name)
             else:
                 wrong.append(name)
         calc = actual.get("calculation") if isinstance(actual.get("calculation"), dict) else {}
@@ -419,14 +441,14 @@ def score(text, key: dict) -> dict:
             if value is None:
                 continue
             if _same_number(calc.get(field), value):
-                correct["accounting"] += 1
+                hit(expected["id"], "accounting")
             else:
                 wrong.append(f"accounting.{field}")
         requirement = expected.get("object_requirements")
         if requirement is not None:
             ok, why = _object_ok(actual, requirement)
             if ok:
-                correct["objects"] += 1
+                hit(expected["id"], "objects")
             else:
                 wrong.append("objects")
         else:
@@ -436,7 +458,7 @@ def score(text, key: dict) -> dict:
             mismatches.append({"id": expected["id"], "dimensions": wrong})
     return {"dimensions": {d: {"correct": correct[d], "total": totals[d]} for d in DIMENSIONS},
             "envelope": envelope, "mismatch_ids": [m["id"] for m in mismatches],
-            "mismatches": mismatches}
+            "mismatches": mismatches, "cases": cases}
 
 
 def perfect_answers(key: dict) -> list[dict]:

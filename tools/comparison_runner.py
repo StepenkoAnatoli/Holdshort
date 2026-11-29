@@ -5,6 +5,7 @@
     python tools/comparison_runner.py preflight           # what a live run would refuse, and why
     python tools/comparison_runner.py run --live          # live: per-provider key + qualified records
     python tools/comparison_runner.py run --live --smoke  # live smoke: the first cell of each profile only
+    python tools/comparison_runner.py rescore --run-id <id>  # re-score the private raw files; no provider call
 
 The schedule comes from the frozen manifest (tools/comparison_manifest.py). Each
 cell is one fresh-context request: a single user message holding the cell header
@@ -476,9 +477,8 @@ class Runner:
                       f"{secrets.token_hex(3)}")
         self.run_dir = self.private_root / self.run_id
         self._guard(self.run_dir)  # a <root>/<run-id> symlink is judged by where it points
-        default_evidence = (self.root / "docs" / "evidence" / "model-comparison" / self.run_id if live
-                            else self.root / ".local" / "model-comparison" / self.run_id)
-        self.evidence_dir = Path(evidence_dir or default_evidence)
+        self._evidence_explicit = evidence_dir is not None
+        self.evidence_dir = Path(evidence_dir or self._default_evidence(live))
         self.journal = Journal(self.run_dir / "journal.jsonl", guard=self._guard)
         self.profiles = {p["profile_id"]: p for p in self.manifest["profiles"]}
         self.smoke_cells = set()  # the first scheduled cell of each profile: all a smoke run sends
@@ -492,6 +492,10 @@ class Runner:
 
     def _guard(self, directory: Path) -> Path:
         return guard_private_dir(directory, self.env)
+
+    def _default_evidence(self, live: bool) -> Path:
+        return (self.root / "docs" / "evidence" / "model-comparison" / self.run_id if live
+                else self.root / ".local" / "model-comparison" / self.run_id)
 
     # -- transports
 
@@ -650,6 +654,13 @@ class Runner:
         try:
             return cp.score(text, self.key), None
         except Exception as error:  # noqa: BLE001 - the cell ends `unscorable` with its spend recorded
+            return None, error
+
+    @staticmethod
+    def _score_with(text, key: dict) -> tuple:
+        try:
+            return cp.score(text, key), None
+        except Exception as error:  # noqa: BLE001 - the cell stays unscorable, as at call time
             return None, error
 
     def _call(self, cell: dict, base: dict, profile: dict, transport, prompt: str, reservation: dict, row):
@@ -882,6 +893,91 @@ class Runner:
             for name in totals:
                 totals[name] += settled[name]
 
+    # -- re-score
+
+    def _raw_text(self, end: dict):
+        """The answer text of a journaled cell, from its private raw file, checked against the journaled sha256."""
+        path = self.run_dir / "raw" / f"{end['cell_id']}.json"
+        self._guard(path.parent)
+        try:
+            fd = _open_private(path, os.O_RDONLY)
+        except FileNotFoundError:
+            raise RunRefused(f"the raw response for {end['cell_id']} is missing; nothing is re-scored") from None
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read()
+        if hashlib.sha256(data).hexdigest() != end["raw_sha256"]:
+            raise RunRefused(f"the raw response for {end['cell_id']} does not match its journaled sha256; nothing "
+                             "is re-scored")
+        return json.loads(data.decode("utf-8")).get("text")
+
+    def rescore(self, key_path: Optional[Path] = None, key_sha256: Optional[str] = None) -> dict:
+        """Re-score every completed cell from its private raw file with the current scorer and a pinned key.
+
+        The key defaults to the manifest's (path and sha256); another key needs its sha256. Writes
+        `cells-rescore-<utc>.jsonl` and `report-rescore-<utc>.md` next to the original evidence, which is never
+        rewritten. Builds no transport and contacts no provider. Cells recorded unscored on purpose
+        (identity-mismatch) stay unscored; every raw file is checked against its journaled sha256 first.
+        """
+        if key_path is None:
+            key_path = self.root / self.manifest["answer_key"]["path"]
+            key_sha256 = self.manifest["answer_key"]["sha256"]
+        elif not key_sha256:
+            raise RunRefused("a re-score key other than the manifest's needs --key-sha256: it is pinned by digest")
+        try:
+            key = cp.load_key(Path(key_path), key_sha256)
+        except cp.PacketError as error:
+            raise RunRefused(f"re-score key refused: {error}") from None
+        with self.journal.locked():  # never while a run on this id is writing
+            header = self.journal.first("run-start")
+            if header is None:
+                raise RunRefused(f"no journal for run {self.run_id!r} in this private directory; nothing to "
+                                 "re-score")
+            if header["manifest_sha256"] != self.manifest["manifest_sha256"]:
+                raise RunRefused("this run id was recorded under a different manifest digest")
+            if not self._evidence_explicit:
+                self.evidence_dir = Path(self._default_evidence(header["mode"] == "live"))
+            existing = self.evidence_dir / "run.json"
+            try:
+                found = json.loads(existing.read_text(encoding="utf-8")).get("run_id")
+            except (OSError, ValueError, AttributeError):
+                found = None
+            if found != self.run_id:
+                raise RunRefused(f"{self.evidence_dir} holds no exported evidence for {self.run_id!r}; a re-score "
+                                 "writes next to it")
+            cells, rescored = [], 0
+            for end in sorted(self.journal.ends().values(), key=lambda e: e["sequence"]):
+                if (end["status"] == "completed" and end.get("reason_code") in (None, "unscorable")
+                        and end.get("raw_sha256")):
+                    scored, error = self._score_with(self._raw_text(end), key)
+                    end = {**end, "score": scored, "reason_code": None if error is None else "unscorable",
+                           "reason": None if error is None else
+                           f"the scorer raised {type(error).__name__} on re-score; the answer is kept privately"}
+                    rescored += 1
+                cells.append(guard_export(end))
+        stamp = self.wall_fn().strftime("%Y%m%dT%H%M%SZ")
+        cells_path = self.evidence_dir / f"cells-rescore-{stamp}.jsonl"
+        report_path = self.evidence_dir / f"report-rescore-{stamp}.md"
+        if cells_path.exists() or report_path.exists():
+            raise RunRefused(f"a re-score stamped {stamp} already exists; it is never overwritten")
+        try:
+            import comparison_report as cr
+        except ImportError:
+            from tools import comparison_report as cr
+        shown = Path(key_path)
+        with contextlib.suppress(ValueError):
+            shown = shown.resolve().relative_to(self.root.resolve())
+        note = (f"> **Re-score** at {self.wall_fn().isoformat()}: {rescored} completed cell(s) re-scored from their "
+                f"private raw responses (each checked against its journaled sha256) with the current scorer and "
+                f"the answer key `{shown.name}` (`{key_sha256}`). The original `report.md` and `cells.jsonl` are "
+                "unchanged, and no provider was contacted. Cells recorded unscored on purpose "
+                "(`identity-mismatch`) stay unscored.")
+        body = "".join(json.dumps(c, sort_keys=True) + "\n" for c in cells)
+        report = cr.build_report(self.evidence_dir, cells=cells, note=note)
+        cells_path.write_text(body, encoding="utf-8")
+        report_path.write_text(report, encoding="utf-8")
+        return {"run_id": self.run_id, "rescored": rescored, "key_sha256": key_sha256,
+                "cells": str(cells_path), "report": str(report_path)}
+
     # -- export
 
     def export(self) -> dict:
@@ -941,7 +1037,7 @@ def guard_export(end: dict) -> dict:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Frozen model comparison runner (dry run unless --live)")
-    parser.add_argument("command", choices=["run", "preflight"])
+    parser.add_argument("command", choices=["run", "preflight", "rescore"])
     parser.add_argument("--manifest", type=Path, default=cm.MANIFEST_PATH)
     parser.add_argument("--live", action="store_true", help="send real provider requests (needs keys and "
                         "qualified authorization records)")
@@ -950,12 +1046,20 @@ def main(argv=None) -> int:
     parser.add_argument("--run-id", default=None, help="resume this run id (never re-sends a recorded cell)")
     parser.add_argument("--smoke", action="store_true", help="send only the first scheduled cell of each resolved "
                         "profile; the evidence and report say smoke")
+    parser.add_argument("--key", type=Path, default=None, help="rescore: an answer key other than the manifest's")
+    parser.add_argument("--key-sha256", default=None, help="rescore: that key's sha256 (required with --key)")
     args = parser.parse_args(argv)
+    if args.command == "rescore" and not args.run_id:
+        print("comparison_runner: REFUSED - rescore needs --run-id", file=sys.stderr)
+        return 2
     try:
         runner = Runner(manifest_path=args.manifest, live=args.live, private_dir=args.private_dir,
                         evidence_dir=args.evidence_dir, run_id=args.run_id, smoke=args.smoke)
         if args.command == "preflight":
             print(json.dumps(runner.preflight(), indent=1))
+            return 0
+        if args.command == "rescore":
+            print(json.dumps(runner.rescore(key_path=args.key, key_sha256=args.key_sha256), indent=1))
             return 0
         summary = runner.run()
     except KeyboardInterrupt:

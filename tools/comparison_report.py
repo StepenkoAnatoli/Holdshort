@@ -173,8 +173,10 @@ def _cost_lines(run: dict, cells: list[dict], records: list[dict]) -> list[str]:
     return lines
 
 
-def build_report(directory: Path) -> str:
-    run, cells, records = load_evidence(directory)
+def build_report(directory: Path, cells: list = None, note: str = None) -> str:
+    """The report for an evidence directory; `cells` replaces its cells.jsonl (a re-score), `note` heads it."""
+    run, exported, records = load_evidence(directory)
+    cells = exported if cells is None else cells
     key_totals = None
     for cell in cells:
         if cell.get("score"):
@@ -184,6 +186,8 @@ def build_report(directory: Path) -> str:
         key = cp.load_key()
         key_totals = cp.dimension_totals(key) if key else {}
     out = [f"# Model comparison report: `{run['run_id']}`", ""]
+    if note:
+        out += [note, ""]
     if run.get("smoke"):
         out += ["> **Smoke run.** Only the first scheduled cell of each resolved profile was sent; every other "
                 "cell is recorded `not-run` (`smoke-only`). It checks keys, model ids, settings and identity "

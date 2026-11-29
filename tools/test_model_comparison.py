@@ -1992,6 +1992,115 @@ class Identity(Temp):
         self.assertNotIn(CANARY, (fx.evidence / "report.md").read_text())
 
 
+def fixed_key(tmp: Path) -> tuple:
+    """A corrected key (U01's route changed), written outside the repository and pinned by its digest."""
+    key = copy.deepcopy(KEY)
+    case = next(a for a in key["answers"] if a["id"] == "U01")
+    case.update(route="direct", profile="K", first_failing_gate=None)
+    path = tmp / "answer-key-fixed.json"
+    path.write_text(json.dumps(key), encoding="utf-8")
+    return path, cp.lf_sha256(path.read_bytes())
+
+
+def no_transport(profile):
+    raise AssertionError("a re-score built a provider transport")
+
+
+class Rescore(Temp):
+    """G4: the journal keeps per-case detail, and `rescore` re-scores the private raw files offline."""
+
+    def test_the_journal_keeps_each_cells_per_case_score_detail(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        journal = [json.loads(line) for line in next(fx.private.rglob("journal.jsonl")).read_text().splitlines()]
+        ends = [e for e in journal if e["event"] == "end"]
+        self.assertEqual(len(ends), 10)
+        for end in ends:
+            cases = end["score"]["cases"]
+            self.assertEqual(sorted(cases), sorted(cp.case_ids(TASKS)))
+            self.assertEqual(cases["U01"], {"route": [1, 1], "gate_order": [1, 1], "human_gate": [1, 1]})
+            self.assertEqual(cases["U04"]["accounting"], [5, 5])
+            self.assertEqual(cases["T01"], {"code_trace": [1, 1]})
+        detail = cp.score(json.dumps({"answers": []}), KEY)["cases"]
+        self.assertEqual(detail["U10"], {"route": [0, 1], "gate_order": [0, 1], "human_gate": [0, 1],
+                                         "objects": [0, 1]})
+        self.assertEqual({d: sum(c.get(d, [0, 0])[1] for c in detail.values()) for d in cp.DIMENSIONS},
+                         cp.dimension_totals(KEY))
+
+    def test_a_rescore_with_a_corrected_key_writes_a_new_report_and_contacts_no_provider(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        before = {p.name: p.read_bytes() for p in fx.evidence.iterdir()}
+        key_path, key_sha = fixed_key(self.tmp)
+        result = fx.runner(transport_factory=no_transport).rescore(key_path=key_path, key_sha256=key_sha)
+        self.assertEqual(result["rescored"], 10)
+        self.assertEqual(len(fx.http["arena"].requests), 10)  # only the original run's
+        for name, data in before.items():
+            self.assertEqual((fx.evidence / name).read_bytes(), data, name)  # the original is never rewritten
+        cells = [json.loads(line) for line in Path(result["cells"]).read_text().splitlines()]
+        self.assertEqual(len(cells), 10)
+        self.assertTrue(all(c["score"]["dimensions"]["route"] == {"correct": 15, "total": 16} for c in cells))
+        self.assertTrue(all("U01" in c["score"]["mismatch_ids"] for c in cells))
+        report = Path(result["report"]).read_text()
+        self.assertEqual(Path(result["report"]).parent, fx.evidence)
+        self.assertIn("Re-score", report)
+        self.assertIn(key_sha, report)
+        self.assertIn("no provider was contacted", report)
+
+    def test_a_rescore_with_the_pinned_key_reproduces_the_scores(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        result = fx.runner(transport_factory=no_transport).rescore()
+        again = {c["cell_id"]: c["score"] for c in map(json.loads, Path(result["cells"]).read_text().splitlines())}
+        self.assertEqual(again, {c["cell_id"]: c["score"] for c in fx.cells()})
+
+    def test_an_unscorable_cell_is_scored_by_a_rescore(self):
+        fx = arena_fx(self)
+        with mock.patch.object(cp, "score", side_effect=RuntimeError("scorer bug")):
+            fx.runner().run()
+        self.assertTrue(all(c["reason_code"] == "unscorable" for c in fx.cells()))
+        result = fx.runner(transport_factory=no_transport).rescore()
+        cells = [json.loads(line) for line in Path(result["cells"]).read_text().splitlines()]
+        self.assertTrue(all(c["reason_code"] is None and c["score"]["dimensions"]["route"]["correct"] == 16
+                            for c in cells))
+
+    def test_a_tampered_raw_file_refuses_and_writes_nothing(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        raw = next(fx.private.rglob("raw/*.json"))
+        raw.write_text(raw.read_text().replace("answers", "answerz"))
+        names = sorted(p.name for p in fx.evidence.iterdir())
+        with self.assertRaisesRegex(rn.RunRefused, "sha256"):
+            fx.runner(transport_factory=no_transport).rescore()
+        self.assertEqual(sorted(p.name for p in fx.evidence.iterdir()), names)
+
+    def test_a_rescore_key_must_be_pinned(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        key_path, _ = fixed_key(self.tmp)
+        with self.assertRaisesRegex(rn.RunRefused, "key-sha256"):
+            fx.runner(transport_factory=no_transport).rescore(key_path=key_path)
+        with self.assertRaisesRegex(rn.RunRefused, "changed after freeze"):
+            fx.runner(transport_factory=no_transport).rescore(key_path=key_path, key_sha256="0" * 64)
+
+    def test_a_rescore_of_an_unknown_run_refuses(self):
+        fx = arena_fx(self)
+        with self.assertRaisesRegex(rn.RunRefused, "no journal"):
+            fx.runner(run_id="mc-never-ran", transport_factory=no_transport).rescore()
+
+    def test_the_rescore_command(self):
+        private, evidence = self.tmp / "p", self.tmp / "e"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(rn.main(["run", "--run-id", "mc-cli", "--private-dir", str(private),
+                                      "--evidence-dir", str(evidence)]), 0)
+            self.assertEqual(rn.main(["rescore", "--run-id", "mc-cli", "--private-dir", str(private),
+                                      "--evidence-dir", str(evidence)]), 0)
+        self.assertEqual(len(list(evidence.glob("report-rescore-*.md"))), 1)
+        self.assertEqual(len(list(evidence.glob("cells-rescore-*.jsonl"))), 1)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rn.main(["rescore", "--private-dir", str(private)]), 2)  # a run id is required
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):

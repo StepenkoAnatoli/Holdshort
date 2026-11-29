@@ -267,6 +267,24 @@ python tools/usage_attribution.py docs/evidence/model-comparison/<run-id>/attrib
 python tools/comparison_report.py docs/evidence/model-comparison/<run-id>
 ```
 
+Re-score after a scorer or key fix, without a new paid run:
+
+```bash
+python tools/comparison_runner.py rescore --run-id <run-id> --manifest tools/comparison/manifest-v2.json
+# or with a corrected key, pinned by its digest:
+python tools/comparison_runner.py rescore --run-id <run-id> --manifest tools/comparison/manifest-v2.json \
+  --key <path-to-key.json> --key-sha256 <its sha256>
+```
+
+It re-scores every completed cell from its private raw file (each checked
+against the sha256 in the journal; a mismatch refuses and writes nothing) with
+the current scorer, and writes `cells-rescore-<utc>.jsonl` and
+`report-rescore-<utc>.md` next to the original evidence. The original
+`report.md` and `cells.jsonl` are never rewritten, no transport is built and no
+provider is contacted. Cells recorded `identity-mismatch` stay unscored. Use the
+same `--private-dir` as the run. The journal keeps each cell's per-case score
+detail (`score.cases`: `{case: {dimension: [correct, total]}}`).
+
 Commit only the evidence directory. The report states the sample's limits;
 quote them with any result.
 
