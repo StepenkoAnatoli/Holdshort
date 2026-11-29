@@ -282,6 +282,14 @@ adds two runs per model, explicit reservation arithmetic, proposal checks, and
 code traces. It records calculation errors, schema fixes, and remaining runtime
 gaps with replayable evidence. Usage and billed cost remain unknown.
 
+A [frozen comparison harness](docs/MODEL_COMPARISON_RUNBOOK.md) prepares the
+follow-up: 19 new cases with a sealed answer key, five fresh-context repeats per
+model in two declared orders, separate scores for route, gate order, HumanGate,
+arithmetic and required objects, and one usage record per call. It runs GPT,
+Claude, Gemini and a local model through gated transports. It has run only with
+mock transports; every authorization record is unqualified until the owner
+approves a live run.
+
 ## Documentation
 
 | Start here when you want to… | Read |
@@ -295,6 +303,8 @@ gaps with replayable evidence. Usage and billed cost remain unknown.
 | Check the current pilot inputs, recovery fixes, and architecture review | [Pilot readiness review](docs/PILOT_READINESS_REVIEW_2026-10-16.md) |
 | Export and interpret token counters | [Usage telemetry guide](docs/USAGE_TELEMETRY.md) |
 | Calibrate a new model or effort before it enters a host policy | [Calibration kit](tools/calibration/README.md) |
+| Compare models on the frozen unseen task set, and go live | [Model comparison runbook](docs/MODEL_COMPARISON_RUNBOOK.md) |
+| Attribute usage and latency to each model call | [Usage attribution](docs/USAGE_ATTRIBUTION.md) |
 | Check reservation arithmetic in model answers | [Reservation comparison fixtures](docs/RESERVATION_COMPARISON_FIXTURES.md) |
 | Review the local pilot and its limits | [Pilot report](docs/PHASE4_PILOT_REPORT.md) |
 | Trace milestones and historical releases | [Project completion record](docs/PROJECT_COMPLETION.md) |

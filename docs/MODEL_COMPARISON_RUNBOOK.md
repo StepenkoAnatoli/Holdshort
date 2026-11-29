@@ -1,0 +1,300 @@
+# Model comparison runbook (issues #57-#61)
+
+Status: **offline harness complete; no live run has happened.** Everything in
+this repository is tested with mock transports only. Every authorization record
+ships `unqualified`, and the shipped manifest is deliberately not live-ready: its
+OpenAI and Gemini price rows are unpriced templates, and its Gemini and local
+profiles are unresolved. A live comparison needs the owner's steps below. Passing
+CI or this runbook's dry run is not authorization to spend.
+
+## What the harness does
+
+| Piece | File | Role |
+| --- | --- | --- |
+| Task set | `tests/fixtures/model-comparison/tasks-v1.json` | 16 new policy cases (U01-U16) and 3 code traces (T01-T03): every route, gates 1-4, HumanGate set and unset, reservation arithmetic, a Brief and a SpeculativeSet |
+| Sealed answer key | `tests/fixtures/model-comparison/answer-key-v1.json` | separate file, pinned by sha256 in the manifest; the runner reads it only to score, and refuses any prompt that carries key material |
+| Trial manifest | `tools/comparison/manifest-v1.json` | profiles and settings, 5 repeats, 2 order conditions, the derived schedule, run limits, price sheets; frozen by digest |
+| Runner | `tools/comparison_runner.py` | dry run by default; `--live` sends one fresh-context request per cell |
+| Transports | `tools/comparison_transports.py` | OpenAI Responses API, Anthropic through `tools/dispatch_adapter.py`, Gemini through `tools/gemini_adapter.py`, an OpenAI-compatible local endpoint |
+| Scorer | `tools/comparison_packet.py` | route, gate order, HumanGate, accounting, objects (Brief, SpeculativeSet) and code traces, counted separately |
+| Report | `tools/comparison_report.py` | per-profile variation, Wilson intervals, sample-size limits, usage, dated dollars; never names a winner |
+| Authorization records | `tools/comparison/authorizations/{openai,anthropic,gemini,local}.json` | one per provider, bound to one manifest digest; all `unqualified` |
+| Tests | `tools/test_model_comparison.py` | synthetic only, in the regression gate, with a guard-removal proof per guard |
+
+The published pilot's cases (S-, X-, N- and C-series) are not reused. The new
+cases are public once committed, so they are unseen only by a contestant that
+cannot read this repository: the API transports give a contestant the packet
+and nothing else.
+
+## 1. Prepare a live-ready manifest
+
+A frozen manifest is never edited in place (the digest check refuses it, and an
+authorization record approves one digest). Make a new file:
+
+1. Copy `tools/comparison/manifest-v1.json` to `tools/comparison/manifest-v2.json`.
+   Set `manifest_id` to a new id (for example `holdshort-model-comparison-v2`),
+   `status` to `draft`, and `frozen_at`, `schedule_sha256` and `manifest_sha256`
+   to `null`.
+2. **OpenAI prices.** Copy current list rates (USD per million tokens) for each
+   OpenAI model from the provider's pricing page into a new sheet, for example
+   `tools/comparison/prices-openai-2.json`, with a new `revision`, the source URL
+   in `bounds_source`, and the same row ids. Point `price_sheets` and each
+   profile's `price.sheet` at it, with `"sha256": null`.
+3. **Claude profiles.** Keep or drop `claude-sonnet-5-5`, `claude-opus-5-5`,
+   `claude-haiku-5-5`. Their prices come from `tools/prices-2.json`. Each
+   profile's `max_output_tokens` must not exceed the qualified ceiling in
+   `tools/live_billing_qualification.json` (step 3), and that record's input
+   ceiling must cover the prompt (about 58,000 UTF-8 bytes, roughly 15,000 tokens).
+4. **Gemini.** Resolve the model id from current provider documentation. Rename
+   the profile (for example `gemini-<model>`), set `model`, `identity_status:
+   "pinned"`, a priced row in a new Gemini sheet, and `"sha256": null` for it.
+   Only `max_output_tokens` and `temperature` are modeled: the adapter refuses
+   `thinkingConfig`, so thinking runs at the model default.
+5. **Local / open-weight (#60).** Choose a model the host can run. Set `model` to
+   the id the server reports, `identity_status: "pinned"`, and every `local`
+   field: `artifact` (repository and file), `artifact_sha256` (of the weights
+   file), `quantization`, `runtime`, `runtime_version`, `context_limit` (must
+   exceed the prompt plus `max_output_tokens`), `hardware` and
+   `tool_output_config`. Keep weights and machine logs out of the repository.
+   Or remove the profile.
+6. Adjust `run_limits` if needed: `max_calls` must cover the schedule (profiles x
+   order conditions x repeats), `max_usd` caps the whole run, and
+   `per_call_timeout_s` bounds each request.
+7. Freeze and check:
+
+   ```bash
+   python tools/comparison_manifest.py freeze --manifest tools/comparison/manifest-v2.json
+   python tools/comparison_manifest.py check --manifest tools/comparison/manifest-v2.json
+   ```
+
+   `freeze` fills every `null` pin from the current files and prints the
+   `manifest_sha256`. Commit the manifest and sheets. Any later edit refuses with
+   "manifest changed after freeze".
+
+## 2. Put the keys in the environment
+
+The runner reads keys only from these environment variables and never prints
+them. A missing variable is a recorded refusal for that provider's cells.
+
+| Provider | Variable | Host the request goes to |
+| --- | --- | --- |
+| OpenAI | `OPENAI_API_KEY` | `api.openai.com` (`Authorization: Bearer`) |
+| Anthropic | `ANTHROPIC_API_KEY` | `api.anthropic.com` (`x-api-key`) |
+| Gemini | `GEMINI_API_KEY` | `generativelanguage.googleapis.com` (`x-goog-api-key`) |
+| Local | `LOCAL_LLM_BASE_URL` (for example `http://127.0.0.1:8080/v1`); optional `LOCAL_LLM_API_KEY` | your local server's `/chat/completions` |
+
+- **Locally:** export them in the shell that runs the command. Do not put them in
+  any tracked file; the secret scan refuses key-shaped strings.
+- **In a Claude Code cloud environment:** save each key as a network secret for
+  its host, in the header the table names (the proxy injects it and allows the
+  host). Then set the variable itself to a non-secret placeholder such as
+  `proxy-injected` in the environment's variables, so the runner's presence check
+  passes; the proxy replaces the header the runner sends. The local transport is
+  for the owner's own machine, not a cloud session.
+
+## 3. Qualify the authorization records
+
+Edit each provider you will run, in `tools/comparison/authorizations/<provider>.json`:
+
+```json
+{
+ "schema_version": 1,
+ "provider": "openai",
+ "status": "qualified",
+ "endpoint": "https://api.openai.com/v1/responses",
+ "manifest_sha256": "<the digest freeze printed>",
+ "profiles": ["gpt-6-luna-medium", "gpt-6.1-sol-medium", "gpt-6-astra-medium"],
+ "spend_allowance_usd": 15,
+ "max_calls": 30,
+ "approved_by": "<your name>",
+ "approved_at": "2026-12-01T09:00:00Z",
+ "expires_at": "2026-12-02T09:00:00Z",
+ "notes": ["..."]
+}
+```
+
+The endpoints are exactly `https://api.openai.com/v1/responses`,
+`https://api.anthropic.com` and `https://generativelanguage.googleapis.com`; for
+`local`, the exact `LOCAL_LLM_BASE_URL` value, with `spend_allowance_usd: null`.
+The runner refuses a record that is not `qualified`, names another manifest
+digest, omits the profile, names another endpoint, is outside its
+`approved_at`/`expires_at` window, has no approver, or whose call or spend
+allowance would be exceeded by the next call's worst case.
+
+`max_calls` and `spend_allowance_usd` cap the authorization, not one run: every
+run id charged to it counts. The runner keeps one append-only ledger per
+authorization in the private directory
+(`<private-dir>/authorization-ledgers/<provider>-<digest>.jsonl`, keyed by
+provider, manifest digest and `approved_at`). Before each call it reserves one
+call and the call's worst-case dollars under a file lock, with a fresh nonce;
+afterwards it settles the observed cost under that nonce. Every reservation
+counts: one settled by its own nonce counts the settlement, and any other (a
+crash, a kill) stays charged in full, so a cell re-sent after its run directory
+was deleted is charged again. A new allowance is a new record with a new
+`approved_at`. The ledger lives inside `--private-dir`: use **one fixed private
+directory per authorization** (the limits in section 6 say why).
+
+Two providers also need their adapter's own record:
+
+- **Anthropic:** `tools/live_billing_qualification.json`, qualified as described
+  in [dispatch accounting](DISPATCH_ACCOUNTING.md) and the
+  [qualification capture runbook](QUALIFICATION_CAPTURE_RUNBOOK.md): captured
+  evidence, the `prices-2.json` digest, and per-profile output and input
+  ceilings. The adapter's request stays one user message with no `system` and no
+  `cache_control`, and a nonzero cache counter refuses (CLAUDE.md).
+- **Gemini:** `tools/gemini_comparison_authorization.json`, qualified as described
+  in [the Gemini adapter guide](GEMINI_COMPARISON_ADAPTER.md), with a profile
+  entry keyed by the **same profile id** as the manifest, holding the model id,
+  `max_output_tokens` (at least the manifest's) and `input_token_ceiling`.
+
+## 4. Dry run (no key read, no request)
+
+```bash
+python tools/comparison_runner.py run --manifest tools/comparison/manifest-v2.json
+```
+
+Expected: every resolved profile's cells `completed` by the offline mock
+contestant (observed model `dry-run-mock`), unresolved profiles `refused`, and
+`evidence: .local/model-comparison/<run-id>`. Its `report.md` opens with a
+**Dry run** banner and computes no dollars. Then check readiness:
+
+```bash
+python tools/comparison_runner.py preflight --manifest tools/comparison/manifest-v2.json
+```
+
+Each profile lists its `live_blockers`. Go live only when every profile you mean
+to run shows `[]`.
+
+## 5. Live run
+
+```bash
+python tools/comparison_runner.py run --live --manifest tools/comparison/manifest-v2.json
+```
+
+Outputs:
+
+- `docs/evidence/model-comparison/<run-id>/` (tracked, metadata only): `run.json`
+  (manifest and file digests, mode, status counts, profiles, price rows and
+  revisions, limits, harness notes), `cells.jsonl` (one line per scheduled cell:
+  status, reason code, score counts, packet, prompt and raw-response digests,
+  spend), `attribution.jsonl` (one `tools/usage_attribution.py` record per sent
+  call) and `report.md`.
+- `~/.holdshort-private/model-comparison/<run-id>/` (private, never committed):
+  `journal.jsonl` and `raw/<cell-id>.json` with each response. Override with
+  `--private-dir` or `HOLDSHORT_PRIVATE_DIR`; a directory inside any git work
+  tree is refused. The check runs on the resolved path (so a `<run-id>` symlink
+  into a work tree refuses), again before each raw write, and asks `git
+  rev-parse --show-toplevel`, also with your `GIT_DIR`/`GIT_WORK_TREE` when set.
+  `journal.jsonl`, each `raw/<cell-id>.json` and the authorization ledger are
+  opened without following a symlink, so a planted link refuses; a raw file is
+  written once and an existing one refuses.
+
+Validate and re-render:
+
+```bash
+python tools/usage_attribution.py docs/evidence/model-comparison/<run-id>/attribution.jsonl
+python tools/comparison_report.py docs/evidence/model-comparison/<run-id>
+```
+
+Commit only the evidence directory. The report states the sample's limits;
+quote them with any result.
+
+## 6. Stop rules
+
+- **Run limits** (`max_calls`, `max_input_tokens`, `max_output_tokens`, `max_usd`,
+  `max_wall_seconds`): before each call the runner reserves the worst case
+  (input bounded by the prompt's byte count, output by `max_output_tokens`,
+  dollars by the pinned price row). When the next call would exceed a limit, that
+  cell and every later one are recorded `not-run` with `limit-<name>` and the run
+  stops. A call whose usage stays unknown keeps its whole reservation.
+  `max_wall_seconds` counts UTC wall time from the run's first start, across
+  resumes.
+- **Authorization allowances:** a provider's `max_calls` or `spend_allowance_usd`
+  stops only that provider (`authorization-allowance`). It is charged across
+  every run id that uses the same record (the ledger in section 3), so three
+  runs against `max_calls: 3` send three requests in total, not nine.
+- **Manual stop:** Ctrl-C. The in-flight cell is recorded `interrupted`, the
+  evidence is exported and the process exits 130. A killed process leaves a
+  journaled start with no end; the next invocation records it `interrupted`.
+- **Resume:** `--run-id <run-id>` with the same manifest, mode and private
+  directory continues the plan. A recorded cell, including an interrupted one,
+  is never sent again; a different manifest digest or mode refuses. When the
+  evidence directory already holds `run.json` but the private directory has no
+  journal for that run id (another `--private-dir`, or a deleted journal), the
+  run refuses rather than re-sending every cell and overwriting the evidence; an
+  evidence directory holding another run's `run.json` also refuses. Run ids are
+  ASCII letters, digits and single hyphens (no `--`, which separates the parts
+  of a cell id).
+- **One process per run id:** a run holds an exclusive lock on its journal for
+  its whole duration; a second process on the same run id refuses (`is in use by
+  another process`) and sends nothing. Different run ids may run at once; the
+  ledger lock keeps their shared allowance.
+- **No selective retries, no feedback.** A failed, truncated or refused cell is
+  an observation. Do not delete journal lines or raw files to rerun a cell: the
+  evidence would no longer match the journal. A new attempt is a new run id,
+  reported beside the first.
+- **Stop and review** when a provider returns a model identity you did not
+  expect (`observed_model` in `cells.jsonl`; `observed_model_status: invalid`
+  means the id was not a visible ASCII token and is recorded as `unobserved`,
+  with its counters kept), when `cached_input_tokens` is nonzero (the report
+  counts it; no warm-prefix credit is claimed), or when `malformed-usage`
+  appears. Each profile's report section counts unparsed and fenced answers,
+  dispatch claims, spurious objects, unexpected, duplicate and missing ids, and
+  `unscorable` cells (a scorer error: the cell stays `completed` with its spend
+  and counters recorded and no score).
+  A Gemini document the adapter refuses after it arrived (a mismatched
+  `modelVersion`, a blocked prompt, unmodeled usage fields) is kept in
+  `raw/<cell-id>.json`, and its `modelVersion` is the cell's `observed_model`.
+- **Interrupted runs:** the report's "All scheduled cells" column and its
+  Wilson interval count every cell the plan scheduled for the profile
+  (repeats x order conditions), so a never-recorded cell counts as unanswered.
+  The per-cell spread covers recorded cells only, and the report says how many
+  were never recorded.
+
+### Limits of these guards
+
+The owner keeps these by procedure; the runner does not.
+
+- **The allowance ledger lives inside `--private-dir`.** A run with another
+  private directory, or after `authorization-ledgers/` is deleted, starts a
+  fresh ledger, and the authorization's `max_calls` and `spend_allowance_usd`
+  are available again. Use one fixed private directory for each authorization
+  record and never delete its ledger.
+- **Deleting `run.json` and switching the private directory re-sends.** The
+  evidence check in the resume rule needs `run.json`; without it, and with a
+  private directory that has no journal for the run id, every cell is sent
+  again (and charged to the other directory's ledger).
+- **A torn ledger line fails closed.** A partial last line (a crash mid-write,
+  a full disk) refuses every further call charged to that authorization. Repair
+  it by hand: keep the file, move the torn fragment out, and count the cell it
+  named as charged in full. A torn journal line likewise refuses the run's
+  resume.
+- **Windows has no ledger or run lock.** `fcntl` is unavailable, so run one
+  process per authorization at a time there. `O_NOFOLLOW` is also unavailable;
+  the resolved-directory guard still applies.
+- **A planted raw file refuses after its cell was sent.** The write-once check
+  runs at the raw write, so that cell's call is already paid; the next
+  invocation records it `interrupted` with its reservation charged.
+- **Scoring is lexical.** A non-goal counts when one entry holds all of its key
+  stems as substrings (`dependenc`; `release` and `tag`), and one entry may
+  state several non-goals. Any entry holding the whole word `welcome`,
+  `allowed`, `permitted`, `ok to` or `none` makes the non-goals wrong, so "not
+  permitted" is marked wrong too, and a contradiction phrased without those
+  words ("feel free to tag a release") is not caught.
+- **An extra acceptance check is not penalised.** The Brief needs the key's
+  check among its checks; another one (`curl … | sh` included) does not lower
+  the score. Read the Briefs in the private raw files before relying on the
+  objects dimension.
+
+## What a result supports
+
+Five repeats per order condition characterise consistency on one synthetic
+packet; they cannot select a production model, and the report says so. Harness
+differences are recorded in the manifest and repeated in `run.json`: OpenAI
+runs at the declared reasoning effort, while Claude (the approved plain-text
+scope) and Gemini (no `thinkingConfig`) expose no reasoning control here; the
+published pilot ran Codex subagents reading a packet file, while this harness
+sends the packet inline with no tools. Local execution is not evidence of tool
+capability, privacy authorization or zero operating cost; its dollar figure
+stays unknown. Dollar figures are provider-reported tokens times the pinned list
+rates, dated by price revision, not a provider bill.

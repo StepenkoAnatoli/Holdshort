@@ -11,10 +11,12 @@ failure its lines are printed and nothing is written (exit 1). Without --check t
 docs/evidence/qualification-table.md), exit 0. With --check nothing is written; exit 0 when PATH holds exactly the
 generated table, else 1.
 
-One row per (host, profile, category): the profile's model, effort and config as the folder's protocol names them,
+One row per (host, profile, case and its category): the profile's model, effort and config as the folder's protocol names them,
 the grade per run in run order, the adjudication schema and prongs each run's review grade rests on, the caveats, and
 a pass count that excludes every caveated PASS. Profiles are labelled as the folders label them; a host adapter's
-profile ids are not assumed.
+profile ids are not assumed. A gate cell (calibration run 4) counts under the category scores.json category_mapping.gate
+names, which the check's rule e holds to the gate task objects; a gate has no fixed mapping, so a run with a gate cell
+and no gate category is refused (host-policy-7 G2).
 """
 from __future__ import annotations
 
@@ -35,8 +37,12 @@ def _load_check():
 
 
 CHECK = _load_check()
-CASES = ("pin", "fix", "review")
-LEGACY_CATEGORY = {"pin": "pin-tests", "fix": "fix", "review": "review"}  # the host's rule 4 for the pin case
+CASES = ("pin", "fix", "review", "gate")
+LEGACY_CATEGORY = {"pin": "pin-tests", "fix": "fix", "review": "review"}  # the host's rule 4 for the pin case; no gate
+
+
+class Refused(Exception):
+    """A run the table cannot place: a gate cell with no category."""
 
 DOES_NOT_SUPPORT = (
     "No ordering between models: each cell is one observation under one run's protocol; no row ranks a model, an effort "
@@ -86,8 +92,12 @@ class Run:
         self.folder, self.protocol, self.scores = report.folder, report.protocol, report.scores
         self.category = dict(LEGACY_CATEGORY)
         mapping = self.scores.get("category_mapping")
-        if isinstance(mapping, dict):  # the check accepted it: pin is pin-tests
+        if isinstance(mapping, dict):  # the check accepted it: the fixed mapping, or the task objects' category
             self.category.update({c: mapping[c] for c in CASES if isinstance(mapping.get(c), str)})
+        gated = [p for p, sc in (self.scores.get("profiles") or {}).items() if isinstance(sc, dict) and sc.get("gate") is not None]
+        if gated and "gate" not in self.category:
+            raise Refused(f"{CHECK.label(self.folder)}: the gate cell of {gated[0]}, but scores.json names no category_mapping.gate: "
+                          "a gate has no fixed mapping, so the table cannot place it (host-policy-7 G2)")
 
     def label(self) -> str:
         return f"run {self.n} ({self.scores.get('run_id') or self.protocol.get('run_id')})"
@@ -122,6 +132,11 @@ class Run:
         return (grade + (f" ({', '.join(caveats)})" if caveats else "")), grade, caveats
 
 
+def categories_of(runs: list[Run], profile: str, case: str) -> list[str]:
+    """The categories the profile's case cells count under, in run order: one row each."""
+    return list(dict.fromkeys(run.category[case] for run in runs if run.cell(profile, case)))
+
+
 def host_section(host: str, runs: list[Run]) -> list[str]:
     out = [f"## Host: {host}", "", "| run | folder | run id | supplementary run | kind | review grades rest on |", "|---|---|---|---|---|---|"]
     for run in runs:
@@ -143,11 +158,10 @@ def host_section(host: str, runs: list[Run]) -> list[str]:
     out += ["", "| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for p in order:
         names = lambda k: " / ".join(dict.fromkeys(str(e.get(k)) for e in seen[p] if e.get(k) is not None)) or "not named"  # noqa: E731
-        for case in CASES:
-            cells = [(run, run.cell(p, case)) for run in runs]
-            if not any(c for _, c in cells):
-                continue
-            categories = sorted({run.category[case] for run, c in cells if c})
+        for case, category in ((case, cat) for case in CASES for cat in categories_of(runs, p, case)):
+            # one row per case and category: a run whose case counts under another category holds no cell in this row,
+            # so two categories' grades are never pooled (sr-policy-7 fix 2)
+            cells = [(run, run.cell(p, case) if run.category.get(case) == category else None) for run in runs]
             tiers = sorted({str(((run.scores.get("profiles") or {}).get(p) or {}).get(case, {}).get("tier")) for run, c in cells
                             if c and isinstance(((run.scores.get("profiles") or {}).get(p) or {}).get(case), dict)
                             and ((run.scores.get("profiles") or {}).get(p) or {}).get(case, {}).get("tier")})
@@ -155,7 +169,7 @@ def host_section(host: str, runs: list[Run]) -> list[str]:
             counted = sum(1 for _, c in graded if c[1] == "PASS" and not c[2])
             caveats = "; ".join(f"run {run.n}: {', '.join(c[2])}" for run, c in cells if c and c[2]) or "-"
             adjudication = "mechanical" if case != "review" else "; ".join(run.adjudication() for run, c in cells if c)
-            row = [p, names("model"), names("effort"), names("config"), " / ".join(categories), ", ".join(tiers) or "not recorded"]
+            row = [p, names("model"), names("effort"), names("config"), category, ", ".join(tiers) or "not recorded"]
             row += [c[0] if c else "-" for _, c in cells]
             row += [f"{counted} of {len(graded)}", adjudication, caveats]
             out.append("| " + " | ".join(esc(v) for v in row) + " |")
@@ -216,7 +230,11 @@ def main(argv=None) -> int:
             print(f"FAIL {CHECK.label(r.folder)} {rule}: {text}")
         print("qualification_table: refused: the evidence check fails; nothing written")
         return 1
-    text = generate(reports=reports)
+    try:
+        text = generate(reports=reports)
+    except Refused as e:
+        print(f"qualification_table: refused: {e}; nothing written")
+        return 1
     shown = CHECK.label(a.table)
     if a.check:
         try:
