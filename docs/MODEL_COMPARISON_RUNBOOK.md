@@ -307,6 +307,44 @@ detail (`score.cases`: `{case: {dimension: [correct, total]}}`).
 Commit only the evidence directory. The report states the sample's limits;
 quote them with any result.
 
+### A manual arm (ChatGPT by hand): manual, not comparable
+
+A model run by hand in a chat product is a different harness: its system
+prompt, memory, tools, browsing and model routing are not the API's, and the
+harness records none of its usage or identity. Its results are reported
+**separately, marked "manual, not comparable"**, and never merged into a run's
+evidence, report or intervals.
+
+1. Print the exact prompt a cell would send (the same header and packet body
+   the runner builds, checked by the sealed-key guard; nothing is sent or
+   recorded):
+
+   ```bash
+   python tools/comparison_runner.py render --manifest tools/comparison/manifest-v2.json \
+     --order canonical --cell-id manual-chatgpt-01 > prompt.txt
+   ```
+
+   Use `--order shuffled` for the other order condition and a new
+   `--cell-id` for each attempt. The same functions are
+   `comparison_runner.render_manual`, or `comparison_packet.render_body` and
+   `render_prompt`.
+2. Paste it into a new, temporary chat with memory, custom instructions, tools
+   and browsing off. Record the date and the model label and picker setting the
+   product shows. Send nothing else and no follow-up.
+3. Save the reply exactly as returned (`reply.json`) and score it against the
+   key v2 pins:
+
+   ```bash
+   python tools/comparison_packet.py reply.json
+   ```
+
+   The scorer is strict (see "Scoring is strict JSON" below): prose around the
+   JSON scores zero.
+4. Report every attempt, with its date, label, setting, order and score, as
+   "manual, not comparable". The repository is public and the cases are in it,
+   so a chat product that can browse may have seen them (see "What a result
+   supports").
+
 ## 6. Stop rules
 
 - **Run limits** (`max_calls`, `max_input_tokens`, `max_output_tokens`, `max_usd`,
@@ -401,7 +439,7 @@ The owner keeps these by procedure; the runner does not.
   evidence check in the resume rule needs `run.json`; without it, and with a
   private directory that has no journal for the run id, every cell is sent
   again (and charged to the other directory's ledger).
-- **A torn ledger line stops the whole run.** A partial line (a crash
+- **A torn ledger line stops the whole run, by choice.** A partial line (a crash
   mid-write, a full disk) makes the next reservation or settlement charged to
   that authorization refuse, and the refusal ends the run, not only that
   provider: the command exits 2 (`REFUSED`), the cells not yet recorded stay
@@ -411,7 +449,8 @@ The owner keeps these by procedure; the runner does not.
   full, then resume the run id to record the rest and export the evidence. A
   torn journal line likewise refuses the run's resume.
 - **Windows has no ledger or run lock.** `fcntl` is unavailable, so run one
-  process per authorization at a time there. `O_NOFOLLOW` is also unavailable;
+  process per authorization at a time there, and never two processes on one
+  run id. `O_NOFOLLOW` is also unavailable;
   the resolved-directory guard still applies.
 - **A planted raw file refuses after its cell was sent.** The write-once check
   runs at the raw write, so that cell's call is already paid; the next
@@ -434,8 +473,25 @@ The owner keeps these by procedure; the runner does not.
   before any answer stops the provider's other models too. After an answered
   cell nothing stops: credit that runs out mid-run marks every later cell of the
   provider `failed`, each keeping its reservation.
-- **No wait on 429.** Arena returns 429 with `Retry-After`; the runner does not
-  retry or wait, so the cell is `failed`.
+- **No retries for transient failures.** A 429 (Arena sends `Retry-After`), a
+  5xx (including 503 `billing_unavailable_provider`), a dropped connection or a
+  timeout is a `failed` cell: the runner neither retries nor waits (the
+  protocol declares `retries: none`). The cell scores zero in "All scheduled
+  cells" and keeps its reservation, even where the provider says a 429 is not
+  charged. Read the reason codes before reading a profile's scores as model
+  quality; a rerun is a new run id, reported beside the first.
+- **Scoring is strict JSON.** An answer must be one bare JSON document or one
+  markdown fence around it. One line of prose before the JSON makes it
+  unparsed, and it scores zero on every dimension, so format compliance is
+  mixed into every dimension. This stays: the protocol is frozen with v2. The
+  report counts unparsed and fenced answers per profile, and `rescore` can
+  apply a different scorer later without a new run.
+- **The body bound covers the comparison's HTTP transports only.** OpenAI,
+  Arena and local read at most 8 MiB; `tools/dispatch_adapter.py` (Anthropic)
+  and `tools/gemini_adapter.py` read the whole body.
+- **The identity check covers OpenAI and Arena.** Anthropic's adapter refuses
+  any model id but the qualified one; Gemini's adapter checks `modelVersion`;
+  the local transport records the reported id without checking it.
 - **The Anthropic input ceiling is checked after the call.** A qualification
   record whose `input_token_ceiling` is below the prompt's size passes
   preflight, but every Claude cell is then sent, paid for and refused. Keep the
@@ -449,8 +505,23 @@ The owner keeps these by procedure; the runner does not.
 ## What a result supports
 
 Five repeats per order condition characterise consistency on one synthetic
-packet; they cannot select a production model, and the report says so. Harness
-differences are recorded in the manifest and repeated in `run.json`: OpenAI
+packet; they cannot select a production model, and the report says so. The
+unit of uncertainty is the case: 16 policy cases, and only 5 accounting, 2
+object and 3 code-trace cases, so those three dimensions are nearly
+uninformative.
+
+**Contamination.** The repository is public and the task set and its sealed
+key are committed in plain text, with no canary string. The cases are unseen
+only by a contestant that cannot read this repository: the API arms here get
+the packet and no tools. A model trained on data collected after the cases
+were committed, or a chat product that can browse, may have seen the cases and
+the key, so a high score there is not evidence of policy reasoning. A rerun
+after a model's training cutoff passes the commit date needs a new, private
+task set and key (only the key's digest committed). Gemini's free tier uses
+submitted content to improve Google's products; do not send a sealed task set
+you mean to reuse through it.
+
+Harness differences are recorded in the manifest and repeated in `run.json`: OpenAI
 runs at the declared reasoning effort, while Claude (the approved plain-text
 scope) and Gemini (no `thinkingConfig`) expose no reasoning control here; the
 published pilot ran Codex subagents reading a packet file, while this harness

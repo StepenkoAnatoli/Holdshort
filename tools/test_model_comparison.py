@@ -2629,6 +2629,41 @@ class ResponseBodies(Temp):
         self.assertEqual(summary["status_counts"]["completed"], 10)
 
 
+class ManualArm(Temp):
+    """G10: `render` prints the exact prompt a cell would send, for a manual (not comparable) arm."""
+
+    def test_render_is_the_runners_prompt_and_carries_no_key(self):
+        runner = rn.Runner(manifest_path=V2_PATH, live=False, env={}, private_dir=self.tmp / "p",
+                           evidence_dir=self.tmp / "e", run_id="manual")
+        for order in ("canonical", "shuffled"):
+            with self.subTest(order=order):
+                prompt = rn.render_manual(V2_PATH, order, "manual-chatgpt-01")
+                self.assertEqual(prompt, cp.render_prompt(runner.bodies[order], "manual-chatgpt-01"))
+                self.assertNotIn(KEY["seal"], prompt)
+                self.assertTrue(prompt.startswith("HOLDSHORT MODEL COMPARISON cell manual-chatgpt-01"))
+
+    def test_the_render_command(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(rn.main(["render", "--manifest", str(V2_PATH), "--cell-id", "manual-1"]), 0)
+        self.assertEqual(out.getvalue(), rn.render_manual(V2_PATH, "canonical", "manual-1"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rn.main(["render", "--manifest", str(V2_PATH), "--cell-id", "manual-1",
+                                      "--order", "reversed"]), 2)
+            self.assertEqual(rn.main(["render", "--manifest", str(V2_PATH)]), 2)  # a cell id is required
+        self.assertFalse((self.tmp / "p").exists())
+
+    def test_a_manual_reply_scores_with_the_packet_cli(self):
+        reply = self.tmp / "reply.json"
+        reply.write_text(PERFECT, encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cp.main([str(reply)]), 0)
+        self.assertEqual(json.loads(out.getvalue())["dimensions"]["route"], {"correct": 16, "total": 16})
+        self.assertEqual(cm.load_manifest(V2_PATH)[0]["answer_key"]["sha256"],
+                         cp.lf_sha256(cp.KEY_PATH.read_bytes()))  # the packet CLI's key is v2's pinned key
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):

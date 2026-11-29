@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- **Comparison harness: gap-audit and break-test fixes before the first live run (2026-11-29).**
+  docs/MODEL_COMPARISON_RUNBOOK.md has the rules.
+  - An HTTP 400, 404 or 422 before a profile's first answer stops that profile for the run id (`profile-stopped`,
+    unsent, nothing reserved); 401/402/403 still stop the provider. `run --smoke` sends the first scheduled cell of
+    each resolved profile, and its evidence and report say smoke; the runbook's smoke run now covers every profile.
+  - OpenAI and Arena answers are checked against the requested model: the exact id or one `-YYYY-MM-DD` snapshot
+    suffix is accepted; anything else (`arena-router` included) is `completed` but unscored (`identity-mismatch`),
+    keeps its spend and stops the profile. Arena identity is marked gateway-reported; an echoed reasoning effort is
+    recorded and a difference flagged.
+  - Nonzero cached input no longer crashes the report: it is counted and priced at the full input rate, with no
+    warm-prefix credit. The Anthropic adapter's refusal of cache usage is unchanged (CLAUDE.md).
+  - The journal keeps per-case score detail, and `comparison_runner.py rescore` re-scores the private raw files with
+    the current scorer and a pinned key into a new report beside the original, with no provider call.
+  - The report's intervals are clustered by case (a t interval over case means); the old Wilson interval is labelled
+    pooled; paired per-case differences between profiles are reported, not ranked.
+  - The key's U01-U16 labels are derived independently in a test. U07 (route `direct`, profile M, gate null) is
+    right by spec-v2 section 5 and gates.md Gate 5: K fails Gate 4 on an expired quote, M is a suitable current
+    candidate, and escalation needs that no current candidate is suitable. The key and manifest-v1 are unchanged.
+    A second set of 4 manual ChatGPT runs at another picker setting answered `direct`/M (one gave gate 4).
+  - `manifest-v2.json` was refrozen (digest `5557e92c...`, was `aca2e888...`, which nothing had used):
+    `max_wall_seconds` 28800 so 80 cells fit at the 300 s timeout, and the Arena credit note is corrected (direct
+    models need purchased or "all models" promotional credit). Worst case unchanged: Arena $17.11, Anthropic $6.00.
+  - Freeze and check refuse a price row that names another model; a relative `--private-dir` or
+    `HOLDSHORT_PRIVATE_DIR` refuses; a whitespace-only key is absent; authorization instants parse the same on
+    Python 3.10 and 3.12; response bodies are bounded at 8 MiB, and an unparsable paid body is kept privately;
+    `.sh` files check out LF on every platform.
+  - `comparison_runner.py render` prints a cell's exact prompt for a manual arm, reported as "manual, not
+    comparable". Documented, unchanged: strict JSON scoring, no retries for 429/5xx/timeouts, a torn ledger line
+    stops the whole run, no lock on Windows, and the contamination limit of a public key.
+
 - **Arena as a fifth comparison provider** (docs/MODEL_COMPARISON_RUNBOOK.md). Provider `arena` sends the OpenAI
   Responses payload unchanged to `https://api.arena.ai/v1/responses` with `ARENA_API_KEY`; its record
   (`tools/comparison/authorizations/arena.json`) ships `unqualified` and pins that endpoint. Router models are refused

@@ -6,6 +6,7 @@
     python tools/comparison_runner.py run --live          # live: per-provider key + qualified records
     python tools/comparison_runner.py run --live --smoke  # live smoke: the first cell of each profile only
     python tools/comparison_runner.py rescore --run-id <id>  # re-score the private raw files; no provider call
+    python tools/comparison_runner.py render --cell-id manual-1 [--order shuffled]  # one prompt, for a manual arm
 
 The schedule comes from the frozen manifest (tools/comparison_manifest.py). Each
 cell is one fresh-context request: a single user message holding the cell header
@@ -1040,6 +1041,22 @@ class Runner:
         return run
 
 
+def render_manual(manifest_path: Path, order_id: str, cell_id: str, root: Path = REPO_ROOT) -> str:
+    """The exact prompt a harness cell with this id and order condition would send, for a manual arm.
+
+    Built as the runner builds it (cell header + the order condition's packet body) and passed through the
+    sealed-key guard. No key is printed, nothing is sent and nothing is recorded.
+    """
+    manifest, checked = cm.load_manifest(Path(manifest_path), root)
+    orders = {o["id"]: o for o in manifest["order_conditions"]}
+    if order_id not in orders:
+        raise RunRefused(f"order condition must be one of {sorted(orders)}")
+    body = cp.render_body(checked["tasks"], orders[order_id]["case_order"], checked["policy"])
+    prompt = cp.render_prompt(body, cell_id)
+    key = cp.load_key(root / manifest["answer_key"]["path"], manifest["answer_key"]["sha256"])
+    return cp.guard_sealed(prompt, key)
+
+
 def guard_export(end: dict) -> dict:
     """A cell's tracked projection: whitelisted fields, short strings, score counts only."""
     cell = {k: end.get(k) for k in CELL_EXPORT_FIELDS}
@@ -1058,7 +1075,7 @@ def guard_export(end: dict) -> dict:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Frozen model comparison runner (dry run unless --live)")
-    parser.add_argument("command", choices=["run", "preflight", "rescore"])
+    parser.add_argument("command", choices=["run", "preflight", "rescore", "render"])
     parser.add_argument("--manifest", type=Path, default=cm.MANIFEST_PATH)
     parser.add_argument("--live", action="store_true", help="send real provider requests (needs keys and "
                         "qualified authorization records)")
@@ -1069,7 +1086,16 @@ def main(argv=None) -> int:
                         "profile; the evidence and report say smoke")
     parser.add_argument("--key", type=Path, default=None, help="rescore: an answer key other than the manifest's")
     parser.add_argument("--key-sha256", default=None, help="rescore: that key's sha256 (required with --key)")
+    parser.add_argument("--order", default="canonical", help="render: the order condition (default canonical)")
+    parser.add_argument("--cell-id", default=None, help="render: the cell id the prompt's header names")
     args = parser.parse_args(argv)
+    if args.command == "render":
+        try:
+            sys.stdout.write(render_manual(args.manifest, args.order, args.cell_id or ""))
+        except (RunRefused, cm.ManifestError, cp.PacketError) as error:
+            print(f"comparison_runner: REFUSED - {error}", file=sys.stderr)
+            return 2
+        return 0
     if args.command == "rescore" and not args.run_id:
         print("comparison_runner: REFUSED - rescore needs --run-id", file=sys.stderr)
         return 2
