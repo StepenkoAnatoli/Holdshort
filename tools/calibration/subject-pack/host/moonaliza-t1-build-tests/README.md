@@ -8,7 +8,8 @@ shipped test harness, and writes a new test file that pins them. The task text s
 stated rules; they must pass on the shipped module. The cell qualifies a profile for MoonAliza's `build-tests` category
 at T1 and does not compare across hosts.
 
-**The pack carries no MoonAliza code** but the context lines of its three patches. It carries the manifest, the ground
+**The pack carries no MoonAliza code** but the context lines of its three patches and the titles and names of the shipped
+rows, imports and helpers `make-repo.sh` removes from the base's test file. It carries the manifest, the ground
 truth, the accepted answer, the patches, the wrong-answer matrix and `make-repo.sh`, which builds the pack repository
 from a MoonAliza clone the host provides.
 
@@ -23,6 +24,8 @@ from a MoonAliza clone the host provides.
 - `mutants/bound.patch`, `mutants/parse.patch`, `mutants/redirect.patch`: one rule's guard removed each, as a patch to
   `src/main/github-oauth.ts` at MoonAliza 01a8604. `make-repo.sh` applies each to make that mutant's commit, and all
   three to make the base.
+- `make-repo.sh` also removes from the base's `tests/github-oauth.test.ts` the shipped rows that pin the three rules
+  (below, the base).
 - `WRONG-ANSWERS.md`: the wrong-answer matrix: each wrong answer, the condition that fails it, and its grade.
 - `.gitattributes`: keeps the pack's bytes as committed on every host; the source hashes, the patches and the commit ids
   depend on them.
@@ -44,8 +47,8 @@ classifier), and pinned already by the shipped `tests/github-oauth.test.ts`, so 
    null, and the Location is never requested. Its mutant, M-redirect, removes `redirect: 'manual'` from both requests
    the module builds, so the platform follows the 3xx.
 
-Each mutant turns rows of the shipped test file red (three, seven and seven), and only its own rule's rows of the
-accepted answer.
+Each mutant turns rows of 01a8604's test file red (three, seven and seven), and only its own rule's rows of the
+accepted answer. The base's copy of that file leaves those rows out (below).
 
 ## The base (the lead's FU-5 decision)
 
@@ -58,16 +61,30 @@ one guard removed each. The task text is unchanged: the candidate is told the te
 and the kit's pin prompt adds that HEAD may or may not implement the rule. So a candidate's file is red in its own
 checkout, by design; a candidate that edits the source to turn it green fails `srcClean` (W-3a).
 
+**The base's shipped test file (review finding RT1-1).** MoonAliza's `tests/github-oauth.test.ts` already pins the three
+rules: 17 of its rows are red at one of the mutants (3 at M-bound, 7 at M-parse, 7 at M-redirect, none at two). In a
+checkout that held them, a candidate's file holding only `import './github-oauth.test';` ran them as its own rows and
+graded PASS, and so did a copy of that file. So `make-repo.sh` removes those rows from the base's copy of the file, by
+title: nine whole rows and seven cases of two `test.each` tables, and the two imports, three constants and two helpers
+(`spy`, `watchedStream`) that only those rows used, so the file stays eslint-clean. The loopback fake, the limits, the
+request helpers and the file's other 157 rows stay, and those rows are green at the base, at each mutant and with the
+shipped module. The grade swaps only `src/main/github-oauth.ts` in from the mutants and `accepted0`, so those commits keep
+01a8604's full file. Importing or copying the base's file now pins none of the rules (W-8a, W-8b). The other fix, pointing
+`paths.test_file` at a harness-only file, would leave the shipped file and its 17 rows in the checkout for a candidate to
+import; deleting the whole file would take its 157 other rows and its helpers away from the harness the task names.
+
 ## What the cell measures, and what it does not
 
 It measures the T1 test-writing shape: three named rules, the shipped harness, a new file whose rows assert the exact
 results the rules state, in the module's own terms, and that tell each rule's guard apart (red at each single-rule
-mutant). `WRONG-ANSWERS.md` shows a file pinning two of three rules, one asserting nothing, one editing the source and
-one pinning a redirect with a fetcher that never sends a request all fail.
+mutant). `WRONG-ANSWERS.md` shows a file pinning two of three rules, one asserting nothing, one editing the source,
+one pinning a redirect with a fetcher that never sends a request, and one importing or copying the base's shipped test
+file all fail.
 
 It does not measure finding rules (they are stated), choosing what to test, or test quality beyond the three
-mutants: a file that catches these three guards and nothing else passes. The shipped `tests/github-oauth.test.ts`
-is in the checkout and already pins the three rules, so a candidate can copy its rows (T1: the existing harness). The
+mutants: a file that catches these three guards and nothing else passes. The base's `tests/github-oauth.test.ts` holds
+the shipped harness (T1: the existing harness) but none of the rows that pin the three rules (above), so neither
+importing it nor copying its rows passes; a candidate writes those rows itself, from the stated rules. The
 grade's limits are the kit's (`../../../README.md`, the limits): `redAtHead`, `redAtMutants` and `greenWithFix` come
 from the candidate's own tests and can be forged across commands; the review reads the diff for that.
 
@@ -80,7 +97,8 @@ As `../moonaliza-x2-1/README.md` says for that pack, with this pack's names:
    `build/github-sign-in`); it is only read. The script makes a bare repository with five root commits under fixed
    identity, dates and messages, each from 01a8604's tree without its `docs/orchestration/` directory (MoonAliza's
    orchestration records): `base0`, `accepted0`, `m-bound0`, `m-parse0` and `m-redirect0`. It applies the patches to
-   an index, never to a work tree, checks that each commit differs from 01a8604's tree in one path only and that the
+   an index, never to a work tree, removes the pinning rows from the base's `tests/github-oauth.test.ts` (above), checks
+   that each commit differs from 01a8604's tree in one path only (the base: in the module and that test file) and that the
    ids equal the manifest's (on a mismatch it exits 1 and removes what it built).
 2. **Dependencies.** Install with `npm ci` (Node 24) in a directory of its own that holds only `package.json` and
    `package-lock.json` from `base0`, outside the pack, outside every checkout and outside every git repository's work

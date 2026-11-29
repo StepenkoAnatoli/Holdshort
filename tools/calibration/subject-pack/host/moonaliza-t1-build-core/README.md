@@ -36,8 +36,9 @@ two test rows and the map's U2 sentence.
 ## What the cell measures, and what it does not
 
 It measures the T1 build shape: one named rule, one source file, one test file in the shipped harness, and the map
-sentence the repository's rule asks for. The accepted test's seven rows pin both halves of the rule (no file removed
-when nothing reached disk; files removed when it did), so a change that keeps the files too often fails as surely as
+sentence the repository's rule asks for. The accepted test's eight rows pin both halves of the rule (no file removed
+when nothing reached disk; files removed when it did, by each write that can carry a clear, at the first attempt and at
+the retry), so a change that keeps the files too often fails as surely as
 one that still deletes them (`WRONG-ANSWERS.md`). The pass rule admits no new test file (`paths.new_test_pattern`
 matches only the accepted test's path) and no change outside the source, the test file and the map.
 

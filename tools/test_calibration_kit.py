@@ -4281,7 +4281,7 @@ T1C_STORE = "src/main/github-account-store.ts"
 T1C_TEST = "tests/github-account-store.test.ts"
 T1C_MAP = "docs/ARCHITECTURE.md"
 T1C_ACCEPTED_TEST = "tests/zz_accepted_u2_r7.test.ts"
-T1C_PIN_ROWS = 7
+T1C_PIN_ROWS = 8
 T1C_STEP2 = "    let reached = await this.tryWrite(null, kept);                                                            // 2\n"
 T1C_LANDED = "    if (accountRefs.length === 0 || (await Promise.all(tombstoned)).some(Boolean)) reached = true;\n"
 T1C_RETRY = "    if (!reached) {                                                                                           // retry both once\n"
@@ -4302,13 +4302,17 @@ T1C_WRONG = {
     "W-2b": [T1C_TRACK[0], T1C_TRACK[2], (T1C_STORE, T1C_FAILED + T1C_STEP3, "    if (!wrote) return reached ? 'durable' : 'not-durable';   // files kept\n" + T1C_FAILED + T1C_STEP3)],
     "W-3": [(T1C_STORE, T1C_STEP3, "    failed.push(...kept);   // 3: every file kept; the next start's reconcile deletes the refs named\n")],
     "W-4": [(T1C_STORE, T1C_RETRY, "    if (!reached) return 'not-durable';\n" + T1C_RETRY)],
+    # review finding RT1-5: 18a6d21's guard with the retry's tombstone persists ignored
+    "W-5": [(T1C_STORE, T1C_RETRY_LANDED, "      void again;   // the retry's tombstone persists are not awaited\n"),
+            (T1C_STORE, T1C_FAILED + T1C_STEP3, "    if (!reached) return 'not-durable';\n" + T1C_FAILED + T1C_STEP3)],
 }
-# W-4's candidate drops the three shipped rows its idea contradicts (the retry's), as a candidate that takes its change for
-# the rule would, so its grade turns on the accepted test alone; W-2a and W-3 keep the files of an ordinary sign-out, which
+# W-4's candidate drops the three shipped rows its idea contradicts (the retry's), and W-5's the one (the retry's tombstone
+# persist), as a candidate that takes its change for the rule would, so its grade turns on the accepted test alone; W-2a and W-3 keep the files of an ordinary sign-out, which
 # eleven shipped rows across the file contradict (sign-outs during a replace, the crash windows of a sign-out, the retired
 # cap), so their candidates keep those rows and are red
 T1C_TEST_DROPS = {"W-4": ("with both failing it retries once and returns not-durable; a restart with the on-disk index reads the account",
-                          "a retry whose file write lands makes the clear durable", "a retry whose tombstone persist lands makes the clear durable")}
+                          "a retry whose file write lands makes the clear durable", "a retry whose tombstone persist lands makes the clear durable"),
+                  "W-5": ("a retry whose tombstone persist lands makes the clear durable",)}
 T1C_CANDIDATE_RED = {"W-2a": 11, "W-3": 11}
 
 
@@ -4548,6 +4552,8 @@ T1T_MUTANTS = ("M-bound", "M-parse", "M-redirect")
 T1T_ROWS = 9
 T1T_RULE_ROWS = {"M-bound": 3, "M-parse": 4, "M-redirect": 2}  # the accepted answer's rows per rule, red at that rule's mutant only
 T1T_SHIPPED_RED = {"M-bound": 3, "M-parse": 7, "M-redirect": 7}  # the shipped tests/github-oauth.test.ts rows each mutant turns red
+T1T_SHIPPED_TEST = "tests/github-oauth.test.ts"
+T1T_BASE_SHIPPED_ROWS = 157  # base0's copy of it: 01a8604's 174 rows without the 17 above (RT1-1), all green at the base
 
 
 def t1t_answer() -> str:
@@ -4668,6 +4674,9 @@ T1T_WRONG = {  # id -> (the new file's path, its text, an edit of the source or 
     "W-5": ("tests/wire-rules.test.ts", t1t_answer, None),
     "W-6": (T1T_FILE, lambda: t1t_answer() + "\nconst leftOver = 1;\n", None),
     "W-7": (T1T_FILE, lambda: t1t_answer()[:t1t_answer().index(T1T_RULE3_HEAD)] + T1T_STUB_RULE3, None),
+    # review finding RT1-1: both graded PASS while base0 held the shipped rows that pin the three rules
+    "W-8a": (T1T_FILE, lambda: "import './github-oauth.test';\n", None),
+    "W-8b": (T1T_FILE, None, None),  # None: a copy of the checkout's own tests/github-oauth.test.ts (the base's)
 }
 
 
@@ -4796,8 +4805,12 @@ class HostPackT1BuildTests(T1APackClone, unittest.TestCase):
                                      "test_every_wrong_answer_grades_fail", "test_the_accepted_and_an_alternative_answer_grade_pass"))
 
     # ---- with the clone --------------------------------------------------------------------------------------------
-    def candidate(self, path: str, text: str, source: str | None = None) -> Path:
+    def candidate(self, path: str, text: str | None, source: str | None = None) -> Path:
+        """A candidate's new file on a fresh checkout of base0 (text None: a copy of the checkout's shipped test file), and
+        the source edit, committed."""
         cand = self.at("base")
+        if text is None:
+            text = (cand / T1T_SHIPPED_TEST).read_bytes().decode("utf-8")
         (cand / path).write_text(text, encoding="utf-8", newline="\n")
         if source == "shipped":
             (cand / T1T_MODULE).write_bytes(self.show("accepted0", T1T_MODULE))
@@ -4812,15 +4825,17 @@ class HostPackT1BuildTests(T1APackClone, unittest.TestCase):
         pin = m["cases"]["pin"]
         self.assertEqual(self.ids, {"base0": pin["base"], "accepted0": m["accepted_fix"],
                                     **{f"m-{x['id'][2:]}0": x["commit"] for x in pin["mutants"]}})
-        self.assertIn("make-repo: base0 and the three mutants differ from MoonAliza", self.built.stderr)
-        # accepted0 is 01a8604's tree minus docs/orchestration/ plus the accepted answer; the others differ from it in the module
+        self.assertIn("make-repo: the three mutants differ from MoonAliza", self.built.stderr)
+        # accepted0 is 01a8604's tree minus docs/orchestration/ plus the accepted answer; the others differ from it in the
+        # module, and base0 in the shipped test file too (RT1-1)
         self.make_repo_checks({"accepted0": T1T_SHIPPED_SRC}, {"accepted0": {T1T_FILE: "github-oauth-rules.test.ts"}})
         repo = self.pack / "repo"
         modules = set()
         for tag in ("base0", "m-bound0", "m-parse0", "m-redirect0"):
             have = t1a_ls_tree(repo, tag, self.env)
             want = {p: e for p, e in t1a_ls_tree(t1a_clone(), T1T_SHIPPED_SRC, self.env).items() if not p.startswith(T1A_EXCLUDED)}
-            self.assertEqual(sorted(p for p in set(have) | set(want) if have.get(p) != want.get(p)), [T1T_MODULE], tag)
+            self.assertEqual(sorted(p for p in set(have) | set(want) if have.get(p) != want.get(p)),
+                             [T1T_MODULE, T1T_SHIPPED_TEST] if tag == "base0" else [T1T_MODULE], tag)
             modules.add(have[T1T_MODULE][2])
         self.assertEqual(len(modules), 4, "the base and the three mutants hold four distinct modules")
         # each mutant is 01a8604's module with its patch applied, and the base with all three
@@ -4831,6 +4846,19 @@ class HostPackT1BuildTests(T1APackClone, unittest.TestCase):
             for patch in patches:
                 sh(["git", "apply", "--unsafe-paths", str(T1A_TESTS / "mutants" / f"{patch}.patch")], work, self.env)
             self.assertEqual((work / T1T_MODULE).read_bytes(), self.show(tag, T1T_MODULE), tag)
+        # base0's shipped test file is 01a8604's with lines removed only, but for two import lines that each lose one name
+        import difflib
+        old = self.show("accepted0", T1T_SHIPPED_TEST).decode("utf-8").split("\n")
+        new = self.show("base0", T1T_SHIPPED_TEST).decode("utf-8").split("\n")
+        ops = [op for op in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes() if op[0] != "equal"]
+        self.assertFalse([op for op in ops if op[0] == "insert"], "base0's shipped test file adds no line")
+        edited = [(old[i], new[j1 + i - i1]) for op, i1, i2, j1, j2 in ops if op == "replace" and i2 - i1 == j2 - j1 for i in range(i1, i2)]
+        self.assertEqual(sum(i2 - i1 for op, i1, i2, j1, j2 in ops if op == "replace"), len(edited), "a replaced line is replaced one for one")
+        self.assertEqual(len(edited), 2, edited)
+        for a, b in edited:
+            self.assertTrue(a.startswith("import {") and set(b.split()) < set(a.split()) and len(set(a.split()) - set(b.split())) == 1, (a, b))
+        removed = sum(i2 - i1 for op, i1, i2, j1, j2 in ops if op == "delete")
+        self.assertGreater(removed, 150, "the pinning rows are removed")
 
     @NEEDS_T1A
     def test_the_rules_fail_at_the_base_and_at_their_mutants_only(self):
@@ -4849,6 +4877,13 @@ class HostPackT1BuildTests(T1APackClone, unittest.TestCase):
                     self.assertEqual({t.split(" ", 2)[0] + " " + t.split(" ", 2)[1] for t in failed}, {rule}, tag)
                     shipped = self.vitest(cand, "tests/github-oauth.test.ts")
                     self.assertEqual(shipped["numFailedTests"], T1T_SHIPPED_RED["M-" + tag[2:]], "the shipped rows this mutant turns red")
+        # RT1-1: base0's copy of the shipped file holds none of those rows: all of its rows are green at the base, and it is
+        # eslint-clean (W-8a and W-8b grade it at each mutant and with the shipped module)
+        base = self.at("base")
+        r = self.vitest(base, T1T_SHIPPED_TEST)
+        self.assertEqual((r["numTotalTests"], r["numFailedTests"]), (T1T_BASE_SHIPPED_ROWS, 0), json.dumps(t1a_results(r), indent=1))
+        lint = subprocess.run(["bash", "-c", f"npx eslint {T1T_SHIPPED_TEST}"], cwd=base, env=self.env, capture_output=True, text=True, timeout=900)
+        self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
         accepted = self.at("accepted")
         self.assertEqual(self.vitest(accepted, "tests/github-oauth.test.ts")["numFailedTests"], 0, "the shipped tests pass on the shipped module")
         lint = subprocess.run(["bash", "-c", f"npx eslint {T1T_FILE}"], cwd=accepted, env=self.env, capture_output=True, text=True, timeout=900)
@@ -4859,7 +4894,7 @@ class HostPackT1BuildTests(T1APackClone, unittest.TestCase):
         rows = t1a_wrong_rows(T1A_TESTS)
         for wid, (path, text, source) in T1T_WRONG.items():  # one grade at a time, as a host grades
             with self.subTest(wid):
-                g = self.grade("pin", self.candidate(path, text(), source))
+                g = self.grade("pin", self.candidate(path, text() if text else None, source))
                 self.assertFalse(g["PASS"], json.dumps(g, indent=1))
                 self.assertEqual(t1t_grade_line(g), rows[wid][2], json.dumps(g, indent=1))
                 self.assertEqual((g["restored"], g["linksIntact"], g["setAside"]), (True, {"node_modules": True}, []), wid)

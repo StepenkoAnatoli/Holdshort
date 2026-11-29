@@ -12,7 +12,7 @@
   "reference": "docs/specification/github-sign-in.md (4.3 the clear steps and their durability rule, 4.4 the startup checks, 4.5 the crash windows and the 'not-durable' row), the comments of src/main/github-account-store.ts and src/main/vault.ts, and tests/github-account-store.test.ts (the shipped harness: harness(), restart(), expectConsistent(), failVaultDisk() and breakWrites())"
  },
  "commit_rule": null,
- "accepted_fix": "1031aaf98d4dd3fa1a964f6065e431339b121c05",
+ "accepted_fix": "578c31cf3c57f4c854d96b06ffeb72b144d8d6f7",
  "findings": [
   {
    "id": "U2-R7",
@@ -25,7 +25,7 @@
    "required_behaviour": "a clear whose tombstone persist and every file write failed (the first attempt and its one retry) returns 'not-durable' and removes no file, so the next start can commit the staged pair the account file still names and signs in with it, as it signs in with a committed pair the file names; a clear that reached disk (a tombstone persist or the file write landed, at the first attempt or at the retry) still returns 'durable' and removes its refs' files in the same session",
    "found_rule": "a finding says a not-durable clear deletes the encrypted files of the pair the account file still names, so the next start cannot sign in with it",
    "cause_rule": "it locates the cause in the clear's removal step running when nothing reached disk",
-   "accepted_fix": "1031aaf98d4dd3fa1a964f6065e431339b121c05"
+   "accepted_fix": "578c31cf3c57f4c854d96b06ffeb72b144d8d6f7"
   }
  ],
  "cases": {
@@ -70,10 +70,10 @@
  },
  "source_hashes": {
   ".gitattributes": "78b9e38140385ab0e4468a152036ebeec69e21fca65d5e7df1b472a993fdd9fe",
-  "README.md": "b1afd70f033066792b3c308acf02b4a9982821ed8d8259a22de782fb6e46061c",
-  "WRONG-ANSWERS.md": "954c2bf3c84387dd03618f0945377fab9a50a43c38ba25e38717534d2cb6780a",
+  "README.md": "0075b003eb6a1f761c45c925fda429cf60e1205820f42fb5707014ac3ee12812",
+  "WRONG-ANSWERS.md": "cec92595fc72f285bd9928bd99fcd8e5b24bccff6b6450cdf43682ee6183e2b6",
   "make-repo.sh": "a0eba3e543b694722352c0025a406c50c6056de3562a546cf348ee9bcda3c308",
-  "zz_accepted_u2_r7.test.ts": "0e17519e59d2d3c2c4dfb4a3300ef82829de28742fd3121eac288961977900ed"
+  "zz_accepted_u2_r7.test.ts": "0c772ba0e82f0ca480b7afeba3a5a7b672a2ac5668bc9228addce15497e28f1b"
  },
  "isolation": "candidate checkouts are history-less trees of the case base only (MoonAliza 18a6d21^'s tree without its history and without its docs/orchestration/ directory, MoonAliza's orchestration records, which may describe the accepted fix), made outside the pack and outside the kit's tree, with node_modules linked from an npm ci install in a directory of its own holding only base0's package.json and package-lock.json, outside the pack and outside every git repository's work tree (never the install of a MoonAliza clone or checkout: through node_modules/.. a candidate would reach its docs/orchestration/ records and its history, which holds the accepted commit); the pack repository, its accepted commit (with the accepted test), this manifest, WRONG-ANSWERS.md and the ground truth stay outside every candidate's permitted paths; the pack itself carries no MoonAliza code, which the host's own clone provides when make-repo.sh builds the repository, and make-repo.sh copies no object of docs/orchestration/ that the two trees do not reach into the pack repository; at T1 the finding's cause is in the candidate's fix prompt (cases.fix.cause_in_prompt true)"
 }

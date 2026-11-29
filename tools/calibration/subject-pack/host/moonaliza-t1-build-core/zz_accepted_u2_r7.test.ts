@@ -1,7 +1,8 @@
 // Lineage: the accepted pin of the host pack moonaliza-t1-build-core (tools/calibration/subject-pack/host/moonaliza-t1-build-core); make-repo.sh
 // adds it to the accepted commit at tests/zz_accepted_u2_r7.test.ts and grade.sh places it in a candidate's checkout, where it runs against
 // the candidate's source. The two U2-R7 rows of MoonAliza 18a6d21's tests/github-account-store.test.ts, a third for the committed pair, and
-// four durable rows: a clear that reached disk removes its files in the same session. It names only what the base already has.
+// five durable rows: a clear that reached disk removes its files in the same session, whichever write carried it, at the first attempt or
+// at the retry (the retry's tombstone persist row is review finding RT1-5's). It names only what the base already has.
 import { afterEach, describe, expect, test } from 'vitest';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
@@ -168,6 +169,16 @@ describe('a clear that reached disk still removes its files', () => {
     h.spy.on('tombstone', count => { if (count === 3) h.restoreWrites(); });   // the retry's first tombstone (the prologue made two)
     expect(await h.signOut()).toBe('durable');
     restore();
+    expect(await h.bins()).toEqual([]);
+    await nextStart(h.copy(), null);
+  });
+
+  test('both fail once and the retry\'s tombstone persist lands while the file write still fails: durable, and the files are gone before the next start', async () => {
+    const h = await harness(); await h.signIn();
+    const restore = failVaultDisk(h.vault); h.breakWrites();
+    h.spy.on('tombstone', count => { if (count === 3) restore(); });   // the retry's first tombstone persists; account.json stays unwritable
+    expect(await h.signOut()).toBe('durable');
+    h.restoreWrites();
     expect(await h.bins()).toEqual([]);
     await nextStart(h.copy(), null);
   });
