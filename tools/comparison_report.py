@@ -18,6 +18,12 @@ sample is a handful of repeats on one frozen task set, so it cannot select a
 production model. Usage comes from the attributed records (unknown stays
 unknown); every dollar figure names its price revision and billing assumptions,
 or is reported as unknown.
+
+A `kind: "router"` profile (a router exhibit) is not a model: it is reported in
+its own section, "Black-box router (not a model)", with per-cell dispersion,
+the order-condition split, response fingerprints and its provider-reported
+(unverifiable) cost, and is left out of the model tables, the model usage table
+and every paired difference.
 """
 from __future__ import annotations
 
@@ -42,6 +48,29 @@ WRITE_AT_INPUT_RATE = ("cache-write input is billed at the input rate: the sheet
                        "this may understate the cost")
 NO_WINNER = ("No production model is selected or ranked from this sample. Differences that fit inside the "
              "intervals below, or that rest on a few cells, are not evidence that one model is better.")
+ROUTER_HEADING = "## Black-box router (not a model)"
+ROUTER_NOT_A_MODEL = (
+    "Arena's router chooses a model for each request and answers as `{observed}`, so which model served a cell is "
+    "unobservable. It is a black box, **not a model**: it is excluded from the model tables, the model usage table "
+    "and every model-versus-model paired difference, and nothing here is evidence about any model.")
+ROUTER_PREVIEW = (
+    "Status: `{model}` is a **preview**. Arena may change its routing, its pool of models and their versions at any "
+    "time, so this describes the router on the run date only. Rerun the exhibit in 1-2 weeks, as a new run id, to "
+    "measure drift.")
+ROUTER_EXPOSURE = (
+    "Exposure: this packet was already exposed to Arena by the 2026-11-29 format probe (two owner-approved router "
+    "calls), and Arena retains prompts under its 30-minute prompt cache (the probe's usage reported its cache "
+    "writes with a 30-minute TTL). The router's answers are not fresh-context answers to unseen material in the "
+    "sense the protocol intends.")
+ROUTER_PRICE = (
+    "Price basis: provider-reported (Arena's `usage.cost`), **unverifiable**: no price-sheet row exists, since the "
+    "serving model is unknown. Each call reserved the declared ceiling of ${ceiling:.2f} and was settled to the "
+    "reported cost; a call without a valid reported cost keeps its ceiling and stops the profile "
+    "(`provider-cost-unknown`).")
+
+
+def is_router(profile: dict) -> bool:
+    return profile.get("kind") == "router"
 
 
 def wilson(correct: int, total: int, z: float = 1.96):
@@ -305,6 +334,8 @@ def _cost_lines(run: dict, cells: list[dict], records: list[dict]) -> list[str]:
     written_of = {c["cell_id"]: c.get("cache_write_input_tokens") for c in cells}
     reported = {c["cell_id"]: c.get("provider_reported_cost_usd") for c in cells}
     for profile in run["profiles"]:
+        if is_router(profile):
+            continue  # its provider-reported cost is in the black-box router section
         pid = profile["profile_id"]
         price = run["prices"].get(pid) or {}
         mine = by_profile.get(pid, [])
@@ -358,6 +389,101 @@ def _cost_lines(run: dict, cells: list[dict], records: list[dict]) -> list[str]:
                      "Provider-reported tokens times list rates, not a provider bill.")
         lines.append(_reconciliation(pid, mine, computed, reported))
     return lines
+
+
+def _fingerprint_text(value) -> str:
+    return "n/a" if value is None else f"`{value}`"
+
+
+def _router_lines(run: dict, profile: dict, mine: list, records: list, cases, per_profile: int) -> list:
+    """One router profile: what it is, per-cell dispersion, the order-condition split, fingerprints, its cost."""
+    pid = profile["profile_id"]
+    price = run["prices"].get(pid) or {}
+    output_of = {r["task_id"]: r["counters"]["output_tokens"] for r in records}
+    statuses = {s: sum(1 for c in mine if c["status"] == s) for s in run["status_counts"]}
+    started = run["started_at"]
+    out = [f"### `{pid}` ({profile['provider']}, requested `{profile['model']}`, expected to answer as "
+           f"`{profile.get('expected_observed_model')}`)", "",
+           ROUTER_NOT_A_MODEL.format(observed=profile.get("expected_observed_model")), "",
+           f"Run date: {started[:10]} (started {started}).", "",
+           ROUTER_PREVIEW.format(model=profile["model"]), "", ROUTER_EXPOSURE, ""]
+    ceiling = price.get("per_call_ceiling_usd")
+    out += [ROUTER_PRICE.format(ceiling=ceiling) if ceiling is not None else
+            "Price basis: provider-reported, **unverifiable** (no price-sheet row).", ""]
+    out += [f"Settings: `{json.dumps(profile['settings'], sort_keys=True)}`. Cells: "
+            + (", ".join(f"{k} {v}" for k, v in statuses.items() if v) or "none recorded") + "."]
+    exact = sum(1 for c in mine if c.get("identity_check") == "exact")
+    mismatched = sum(1 for c in mine if c.get("identity_check") == "mismatch")
+    observed = sorted({c["observed_model"] for c in mine if c.get("observed_model")})
+    out += [f"Identity: {exact} cell(s) answered exactly as `{profile.get('expected_observed_model')}`; "
+            f"{mismatched} answered as anything else (`identity-mismatch`: unscored, and the profile stopped). "
+            f"Observed: {', '.join(f'`{m}`' for m in observed) or 'none'}"
+            + (" (gateway-reported)." if run["mode"] == "live" else "."), ""]
+    reasons = sorted({c["reason_code"] for c in mine if c["reason_code"]})
+    if reasons:
+        out += [f"Reason codes: {', '.join(f'`{r}`' for r in reasons)}.", ""]
+    dims = list(cp.DIMENSIONS)
+    out += ["### Per-cell results", "",
+            "Each row is one fresh-context request, in schedule order. Response fingerprints are the response `id`, "
+            "its `service_tier` and the `x-arena-trace-id` header where the response carried them.", "",
+            "| Seq | Order | Repeat | Status | " + " | ".join(dims)
+            + " | Output tokens | Cache-write input | Reported cost | Response id | Service tier | Trace id |",
+            "| --- | --- | --- | --- |" + " --- |" * len(dims) + " --- | --- | --- | --- | --- | --- |"]
+    for cell in sorted(mine, key=lambda c: c["sequence"]):
+        score = (cell.get("score") or {}).get("dimensions") if cell["status"] == "completed" else None
+        parts = [f"{score[d]['correct']}/{score[d]['total']}" if score else "-" for d in dims]
+        fingerprint = cell.get("response_fingerprint") or {}
+        cost = cell.get("provider_reported_cost_usd")
+        output = output_of.get(cell["cell_id"])
+        out.append(f"| {cell['sequence']} | `{cell['order_condition']}` | {cell['repeat']} | {cell['status']}"
+                   + (f" (`{cell['reason_code']}`)" if cell["reason_code"] else "") + " | " + " | ".join(parts)
+                   + f" | {'n/a' if output is None else output} | "
+                   f"{'n/a' if cell.get('cache_write_input_tokens') is None else cell['cache_write_input_tokens']} | "
+                   f"{'n/a' if cost is None else f'${cost:.4f}'} | "
+                   f"{_fingerprint_text(fingerprint.get('response_id'))} | "
+                   f"{_fingerprint_text(fingerprint.get('service_tier'))} | "
+                   f"{_fingerprint_text(fingerprint.get('trace_id'))} |")
+    out += ["", "### Dispersion across cells", "",
+            "Over the scored cells: each dimension's per-cell fraction correct, its range and its standard "
+            "deviation. A non-answered cell is counted apart, never as a wrong answer.", "",
+            "| Dimension | Scored cells | Mean | Min-max | SD (pts) |", "| --- | --- | --- | --- | --- |"]
+    used = scored(mine)
+    for dim in dims:
+        fractions = [c["score"]["dimensions"][dim]["correct"] / c["score"]["dimensions"][dim]["total"]
+                     for c in used if c["score"]["dimensions"][dim]["total"]]
+        if not fractions:
+            out.append(f"| {dim} | 0 | n/a | n/a | n/a |")
+            continue
+        out.append(f"| {dim} | {len(fractions)} | {_pct(statistics.fmean(fractions))} | "
+                   f"{_pct(min(fractions))}-{_pct(max(fractions))} | {statistics.pstdev(fractions) * 100:.1f} |")
+    out += ["", f"{non_answered(mine, per_profile)} of {max(per_profile, len(mine))} scheduled cell(s) have no "
+            "scored answer.", "", "Case-clustered 95% intervals (scored cells only, t over case means):", "",
+            "| Dimension | Cases | Scored cells used | Mean over cases | Case-clustered 95% |",
+            "| --- | --- | --- | --- | --- |"] + _clustered_rows(mine, cases, per_profile)
+    out += ["", "### Order-condition split", "",
+            "Pooled correct / total items over each order condition's scored cells. A difference between the rows "
+            "is an order effect only as far as five repeats allow.", "",
+            "| Order | Scored cells | " + " | ".join(dims) + " | Reported cost |",
+            "| --- | --- |" + " --- |" * len(dims) + " --- |"]
+    for order in run["order_conditions"]:
+        subset = [c for c in mine if c["order_condition"] == order]
+        hit = scored(subset)
+        parts = []
+        for dim in dims:
+            got = sum(c["score"]["dimensions"][dim]["correct"] for c in hit)
+            of = sum(c["score"]["dimensions"][dim]["total"] for c in hit)
+            parts.append(f"{got}/{of} ({_pct(got / of if of else None)})")
+        costs = [c["provider_reported_cost_usd"] for c in subset if c.get("provider_reported_cost_usd") is not None]
+        out.append(f"| `{order}` | {len(hit)} of {len(subset)} | " + " | ".join(parts)
+                   + f" | {_money(math.fsum(costs))} over {len(costs)} call(s) |")
+    sent = [c for c in mine if c.get("sent")]
+    reported = [c["provider_reported_cost_usd"] for c in sent if c.get("provider_reported_cost_usd") is not None]
+    kept = math.fsum((c.get("spend") or {}).get("usd") or 0.0 for c in sent
+                     if (c.get("spend") or {}).get("basis") == "reservation-kept-usage-unknown")
+    out += ["", f"Cost: provider-reported {_money(math.fsum(reported))} over {len(reported)} of {len(sent)} sent "
+            f"call(s), unverifiable" + (f"; {_money(kept)} more is kept as reservations for calls whose cost is "
+                                        "unknown (budget, not observed cost)" if kept else "") + ".", ""]
+    return out
 
 
 def _cache_write_lines(run: dict, cells: list[dict]) -> list[str]:
@@ -423,11 +549,22 @@ def build_report(directory: Path, cells: list = None, note: str = None) -> str:
             "conditions and ordinary run-to-run variation are separated only as far as the declared conditions "
             "allow. The task set is one synthetic packet; it is not a workload sample.", ""]
     cases = case_map(cells, run)
+    routers = [p for p in run["profiles"] if is_router(p)]
+    router_ids = {p["profile_id"] for p in routers}
+    model_run = {**run, "profiles": [p for p in run["profiles"] if not is_router(p)]}
+    model_cells = [c for c in cells if c["profile_id"] not in router_ids]
+    model_ids = {c["cell_id"] for c in model_cells}
+    model_records = [r for r in records if r["task_id"] in model_ids]
+    if routers:
+        out += [f"This run holds a black-box router exhibit ({', '.join(f'`{p}`' for p in sorted(router_ids))}): it "
+                f"is reported under \"{ROUTER_HEADING[3:]}\", never as a model.", ""]
     out += ["## Protocol and harness differences", ""]
     out += [f"- {name}: {value}" for name, value in sorted(run.get("protocol", {}).items())]
     out += [f"- {name}: {value}" for name, value in sorted(run.get("harness", {}).items())] + [""]
     out += ["## Per-profile results", ""]
-    for profile in run["profiles"]:
+    if not model_run["profiles"]:
+        out += ["No model profile in this run.", ""]
+    for profile in model_run["profiles"]:
         pid = profile["profile_id"]
         mine = [c for c in cells if c["profile_id"] == pid]
         statuses = {s: sum(1 for c in mine if c["status"] == s) for s in run["status_counts"]}
@@ -484,25 +621,36 @@ def build_report(directory: Path, cells: list = None, note: str = None) -> str:
             out.append(f"- order `{order}`: {len(route)}/{len(subset)} cells completed; route "
                        f"{got}/{of} ({_pct(got / of if of else None)}) on completed cells.")
         out.append("")
-    out += _paired_lines(run, cells, cases, per_profile)
+    out += _paired_lines(model_run, model_cells, cases, per_profile)
+    if routers:
+        out += [ROUTER_HEADING, ""]
+        for profile in routers:
+            mine = [c for c in cells if c["profile_id"] == profile["profile_id"]]
+            mine_ids = {c["cell_id"] for c in mine}
+            out += _router_lines(run, profile, mine, [r for r in records if r["task_id"] in mine_ids], cases,
+                                 per_profile)
     out += ["## Usage and latency (attributed records)", "",
             "Counters are provider-reported where exposed and null otherwise; cached input is inside input and "
             "reasoning inside output, never added twice. Latency is the `utc+monotonic` transport interval "
             "(see tools/comparison_runner.py), not provider-side inference time.", "",
             "| Observed model | Calls | Input | Cached input | Output | Reasoning | Median latency ms | Interrupted |",
             "| --- | --- | --- | --- | --- | --- | --- | --- |"]
-    for model, t in ua.by_model(records).items():
+    for model, t in ua.by_model(model_records).items():
         def cell(name):
             return "unknown" if t[name] is None else f"{t[name]} ({t[name + '_unknown']} unknown)" \
                 if t[name + "_unknown"] else str(t[name])
         out.append(f"| `{model}` | {t['observations']} | {cell('input_tokens')} | {cell('cached_input_tokens')} "
                    f"| {cell('output_tokens')} | {cell('reasoning_output_tokens')} | "
                    f"{t['latency_ms_median'] if t['latency_ms_median'] is not None else 'unknown'} | {t['interrupted']} |")
-    warm = sum(1 for r in records if (r["counters"]["cached_input_tokens"] or 0) > 0)
+    if routers:
+        out += ["", "The black-box router's calls are left out of this table (see its own section)."]
+    warm = sum(1 for r in records if (r["counters"]["cached_input_tokens"] or 0) > 0)  # routers included
     out += ["", f"Cold-cache rule: {warm} call(s) reported cached input. Each prompt starts with a per-cell header "
             "so no two prompts share a prefix; no warm-prefix credit is claimed.", ""]
     out += _cache_write_lines(run, cells)
-    out += ["## Dollars", ""] + (_cost_lines(run, cells, records) if run["mode"] == "live" else [
+    dollars = _cost_lines(model_run, model_cells, model_records) if model_run["profiles"] else [
+        "No model profile in this run; the black-box router's provider-reported cost is in its own section."]
+    out += ["## Dollars", ""] + (dollars if run["mode"] == "live" else [
                 "Dollar figures are not computed for a dry run: mock counters are not provider usage."]) + [""]
     return "\n".join(out) + "\n"
 

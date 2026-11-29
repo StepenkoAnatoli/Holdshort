@@ -20,7 +20,12 @@ reuse the repository's adapters instead of re-implementing them:
   * **arena** - Arena's OpenAI-compatible gateway
     (`POST https://api.arena.ai/v1/responses`): the OpenAI Responses payload and
     parser unchanged (`store: false`, no `system`, no caching fields). The
-    response's `model` is the observed identity; a router model id refuses.
+    response's `model` is the observed identity; a router model id refuses;
+  * **arena router** (`arena_router_transport`) - only for a `kind: "router"`
+    profile of a router exhibit manifest: the same payload with a router id;
+    the observed model must equal the profile's `expected_observed_model`
+    (`arena-router`) exactly, and the response must report `usage.cost`
+    (its price basis), else the cell is kept unscored and the profile stops.
 
 Identity (openai and arena): `parse_openai` compares the response's `model` with
 the requested id (`identity_check`). The exact id, or the requested id followed
@@ -98,9 +103,11 @@ class TransportFailure(RuntimeError):
     def __init__(self, message: str, *, reason: str, sent: bool, counters: Optional[dict] = None,
                  observed_model: Optional[str] = None, raw=None, status: str = "failed",
                  http_status: Optional[int] = None, identity: Optional[str] = None,
-                 echo: Optional[dict] = None, usage_extra: Optional[dict] = None):
+                 echo: Optional[dict] = None, usage_extra: Optional[dict] = None,
+                 fingerprint: Optional[dict] = None):
         super().__init__(message)
         self.usage_extra = usage_extra
+        self.fingerprint = fingerprint
         self.http_status = http_status
         self.identity = identity
         self.echo = echo
@@ -123,6 +130,7 @@ class CallResult:
     identity: Optional[str] = None   # exact | dated | mismatch, where the transport checks it
     echo: Optional[dict] = None      # settings the provider echoed (reasoning effort)
     usage_extra: Optional[dict] = None  # cache_write_input_tokens, provider_reported_cost_usd (Responses only)
+    fingerprint: Optional[dict] = None  # response_id, service_tier, trace_id where the response carries them
 
 
 def key_value(env, name: str):
@@ -266,7 +274,13 @@ def unparsed_body(body: bytes) -> dict:
     return {"unparsed_body": body.decode("utf-8", errors="replace"), "unparsed_body_bytes": len(body)}
 
 
-def _post_json(url: str, payload: dict, headers: dict, *, timeout_s: float, opener) -> dict:
+# Response headers kept as metadata fingerprints when present (Arena's request trace id).
+FINGERPRINT_HEADERS = ("x-arena-trace-id",)
+
+
+def _post_json(url: str, payload: dict, headers: dict, *, timeout_s: float, opener,
+               received: Optional[dict] = None) -> dict:
+    """POST one JSON document; `received`, when given, gets the FINGERPRINT_HEADERS the response carries."""
     # the User-Agent is fixed: a caller's header of any letter case is dropped, never sent beside it
     headers = {k: v for k, v in headers.items() if k.lower() != "user-agent"}
     request = urllib.request.Request(method="POST", url=url, data=json.dumps(payload).encode("utf-8"),
@@ -276,6 +290,10 @@ def _post_json(url: str, payload: dict, headers: dict, *, timeout_s: float, open
     try:
         with opener.open(request, timeout=timeout_s) as response:
             body = response.read(MAX_RESPONSE_BYTES + 1)
+            got = getattr(response, "headers", None)
+            if received is not None and got is not None and callable(getattr(got, "get", None)):
+                for name in FINGERPRINT_HEADERS:
+                    received[name] = got.get(name)
         if len(body) > MAX_RESPONSE_BYTES:
             raise TransportFailure(f"provider response exceeds {MAX_RESPONSE_BYTES} bytes; it is not parsed or "
                                    "kept, and usage is unknown", reason="response-too-large", sent=True)
@@ -324,6 +342,30 @@ def _settings_guard(provider: str, settings: dict, allowed: set) -> None:
 # --------------------------------------------------------------------------- identity and echoed settings
 
 DATED_SUFFIX = re.compile(r"-([0-9]{4})-([0-9]{2})-([0-9]{2})")
+FINGERPRINT_TOKEN = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+
+
+def fingerprint_token(value) -> Optional[str]:
+    """A response metadata value as exported: a short visible token, `<unrecognized>` for anything else (free
+    text, another type), None when absent."""
+    if value is None:
+        return None
+    return value if type(value) is str and FINGERPRINT_TOKEN.fullmatch(value) else "<unrecognized>"
+
+
+def response_fingerprint(doc: dict, trace_id=None) -> dict:
+    """`id`, `service_tier` and the `x-arena-trace-id` header, where present: they tie a cell to the provider's
+    record of the request without exporting any response text."""
+    return {"response_id": fingerprint_token(doc.get("id")), "service_tier": fingerprint_token(doc.get("service_tier")),
+            "trace_id": fingerprint_token(trace_id)}
+
+
+def router_identity_check(expected, observed) -> str:
+    """`exact` when a router answered as its expected router id, else `mismatch`: no dated suffix, and no real
+    model id (which would mean the gateway named a model the exhibit does not measure)."""
+    if type(expected) is str and expected and type(observed) is str and observed == expected:
+        return "exact"
+    return "mismatch"
 
 
 def identity_check(requested, observed) -> str:
@@ -367,16 +409,22 @@ def openai_payload(model: str, prompt: str, settings: dict, *, provider: str = "
     return payload
 
 
-def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optional[str] = None) -> CallResult:
+def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optional[str] = None, *,
+                 expected_observed: Optional[str] = None, trace_id=None) -> CallResult:
     """A Responses document. With `requested`, the observed model is checked (identity_check): a usable answer
-    from another model raises `identity-mismatch` with status completed, so it is recorded, kept and unscored."""
+    from another model raises `identity-mismatch` with status completed, so it is recorded, kept and unscored.
+    With `expected_observed` (a router profile), the observed model must equal it exactly instead."""
     if not isinstance(doc, dict):
         raise TransportFailure("provider response is not an object", reason="malformed-response", sent=True,
                                raw={"unexpected_document": doc})
     observed = doc.get("model") if type(doc.get("model")) is str else None
-    identity = None if requested is None else identity_check(requested, observed)
+    if expected_observed is not None:
+        identity = router_identity_check(expected_observed, observed)
+    else:
+        identity = None if requested is None else identity_check(requested, observed)
     echo = reasoning_echo(doc, requested_effort)
-    seen = {"identity": identity, "echo": echo, "usage_extra": null_usage_extra()}
+    seen = {"identity": identity, "echo": echo, "usage_extra": null_usage_extra(),
+            "fingerprint": response_fingerprint(doc, trace_id)}
     usage = doc.get("usage")
     counters = null_counters()
     if usage is not None:
@@ -428,23 +476,37 @@ def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optiona
         raise TransportFailure(f"response status {_provider_token(status)} without a usable answer", reason="no-answer",
                                sent=True, counters=counters, observed_model=observed, raw=doc, **seen)
     if identity == "mismatch":
+        why = (f"is not the router's expected {expected_observed} (a router profile accepts that id exactly)"
+               if expected_observed is not None else
+               f"is neither the requested {requested} nor it with a dated snapshot suffix")
         raise TransportFailure(
-            f"observed model {_provider_token(observed)} is neither the requested {requested} nor it with a dated "
-            "snapshot suffix; the answer is kept privately, not scored, and the profile stops",
-            reason="identity-mismatch", status="completed", sent=True, counters=counters, observed_model=observed,
-            raw=doc, **seen)
+            f"observed model {_provider_token(observed)} {why}; the answer is kept privately, not scored, and the "
+            "profile stops", reason="identity-mismatch", status="completed", sent=True, counters=counters,
+            observed_model=observed, raw=doc, **seen)
     return CallResult(text, observed, counters, "completed", "completed", doc, **seen)
 
 
 def _responses_transport(provider: str, endpoint: str, model: str, settings: dict, *, key: str, timeout_s: float,
-                         opener) -> Callable:
+                         opener, expected_observed: Optional[str] = None) -> Callable:
     timeout_s = _timeout(timeout_s)
     http = opener or dc.build_opener()
 
     def call(prompt: str) -> CallResult:
         payload = openai_payload(model, prompt, settings, provider=provider)
-        doc = _post_json(endpoint, payload, {"authorization": f"Bearer {key}"}, timeout_s=timeout_s, opener=http)
-        return parse_openai(doc, requested=model, requested_effort=settings.get("reasoning_effort"))
+        received: dict = {}
+        doc = _post_json(endpoint, payload, {"authorization": f"Bearer {key}"}, timeout_s=timeout_s, opener=http,
+                         received=received)
+        result = parse_openai(doc, requested=model, requested_effort=settings.get("reasoning_effort"),
+                              expected_observed=expected_observed, trace_id=received.get("x-arena-trace-id"))
+        if expected_observed is not None and result.usage_extra["provider_reported_cost_usd"] is None:
+            # the router's only price basis is its own report: without it the call cannot be settled
+            raise TransportFailure(
+                "the router response reports no valid usage.cost, its only price basis; the answer is kept "
+                "privately, not scored, its reservation is kept, and the profile stops",
+                reason="provider-cost-unknown", status="completed", sent=True, counters=result.counters,
+                observed_model=result.observed_model, raw=result.raw, identity=result.identity, echo=result.echo,
+                usage_extra=result.usage_extra, fingerprint=result.fingerprint)
+        return result
     call.payload = lambda prompt: openai_payload(model, prompt, settings, provider=provider)
     return call
 
@@ -469,6 +531,19 @@ def arena_transport(model: str, settings: dict, *, key: str, timeout_s: float, o
         raise TransportFailure(str(error), reason="router-model", sent=False, status="refused") from None
     return _responses_transport("arena", ARENA_ENDPOINT, model, settings, key=key, timeout_s=timeout_s,
                                 opener=opener)
+
+
+def arena_router_transport(model: str, expected_observed: str, settings: dict, *, key: str, timeout_s: float,
+                           opener=None) -> Callable:
+    """A router exhibit's transport: the Arena payload with a router id. The observed model must equal
+    `expected_observed` exactly; a missing or malformed `usage.cost` keeps the cell unscored and stops the profile.
+    Only for a `kind: "router"` profile of a router exhibit manifest; arena_transport still refuses router ids."""
+    if (type(model) is not str or not cm.ROUTER_MODEL.fullmatch(model) or type(expected_observed) is not str
+            or not cm.ROUTER_MODEL.fullmatch(expected_observed)):
+        raise TransportFailure("arena router transport: the requested and expected ids must both be router ids",
+                               reason="router-model", sent=False, status="refused")
+    return _responses_transport("arena", ARENA_ENDPOINT, model, settings, key=key, timeout_s=timeout_s,
+                                opener=opener, expected_observed=expected_observed)
 
 
 # --------------------------------------------------------------------------- Anthropic via dispatch_adapter

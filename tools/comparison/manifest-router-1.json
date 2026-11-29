@@ -1,0 +1,139 @@
+{
+ "schema_version": 1,
+ "manifest_id": "holdshort-router-exhibit-1",
+ "issues": [
+  57,
+  58,
+  59,
+  60,
+  61
+ ],
+ "status": "frozen",
+ "frozen_at": "2026-11-29T18:28:44.094748+00:00",
+ "exhibit": "router-black-box",
+ "task_set": {
+  "path": "tests/fixtures/model-comparison/tasks-v1.json",
+  "sha256": "b9fd82bd7f349f6a6ca93b74fd14b8c5009e4c3905aac88343b4487039bbcb0a"
+ },
+ "answer_key": {
+  "path": "tests/fixtures/model-comparison/answer-key-v1.json",
+  "sha256": "8f1d9eaec56427f022738a743ed5aae26b6e5c5adb588092487f78138701ed9d"
+ },
+ "policy_sources": {
+  "skills/holdshort/SKILL.md": "3c18b586bcf9981368cef58c27c419f74694c912a044646187307b6a13622d35",
+  "skills/holdshort/references/gates.md": "fef1f275b719be9869d50f40c6ec2bcda969b79a7ad464e9d69bb22cb8b7a098",
+  "skills/holdshort/references/host-hil-policy.md": "bbd15414964087f913e1004000c580a634a85b32d160494d91f9af8108d9cdbf",
+  "skills/holdshort/references/spec-v2.md": "83210cac4693889591c868b40b91e61441d26fb3fa00e5fa4fee94ac2b8e474c"
+ },
+ "order_conditions": [
+  {
+   "id": "canonical",
+   "case_order": [
+    "U01",
+    "U02",
+    "U03",
+    "U04",
+    "U05",
+    "U06",
+    "U07",
+    "U08",
+    "U09",
+    "U10",
+    "U11",
+    "U12",
+    "U13",
+    "U14",
+    "U15",
+    "U16",
+    "T01",
+    "T02",
+    "T03"
+   ],
+   "description": "cases in task-set order"
+  },
+  {
+   "id": "shuffled",
+   "case_order": [
+    "U06",
+    "U01",
+    "U16",
+    "U12",
+    "T02",
+    "U03",
+    "T03",
+    "U13",
+    "U14",
+    "U09",
+    "U05",
+    "U10",
+    "U11",
+    "U04",
+    "U02",
+    "T01",
+    "U08",
+    "U07",
+    "U15"
+   ],
+   "description": "one fixed permutation, seed holdshort-comparison-v1:order:shuffled"
+  }
+ ],
+ "repeats": 5,
+ "schedule_seed": "holdshort-comparison-v1:schedule",
+ "schedule_sha256": "463e2c7e38c836a33d92304d70385ab6d7be13967d44342154dab6ab6d789a72",
+ "run_limits": {
+  "max_calls": 11,
+  "max_input_tokens": 1000000,
+  "max_output_tokens": 200000,
+  "max_usd": 5,
+  "max_wall_seconds": 3600,
+  "per_call_timeout_s": 300
+ },
+ "price_sheets": {},
+ "profiles": [
+  {
+   "profile_id": "arena-router",
+   "provider": "arena",
+   "model": "coding-router-preview",
+   "kind": "router",
+   "expected_observed_model": "arena-router",
+   "identity_status": "requested-alias",
+   "adapter_profile": null,
+   "settings": {
+    "max_output_tokens": 16000,
+    "reasoning_effort": "medium"
+   },
+   "price": {
+    "basis": "provider-reported",
+    "verifiable": false,
+    "per_call_ceiling_usd": 0.25
+   },
+   "local": null,
+   "notes": [
+    "A black-box exhibit, not a model profile: Arena's coding-router-preview chooses the serving model per request and answers as arena-router, so the model behind a cell is unobservable. The runner accepts the observed model arena-router exactly; any other id, a real model id included, is an unscored identity-mismatch and stops the profile.",
+    "Priced by Arena's own usage.cost (unverifiable: no price-sheet row, since the serving model is unknown). Each call reserves the declared ceiling of $0.25 and is settled to the reported cost; a missing or malformed usage.cost stops the profile. The 2026-11-29 probe reported $0.0579185 for this packet.",
+    "Router-only promotional credit pays for it (direct models need purchased or all-models credit)."
+   ]
+  }
+ ],
+ "protocol": {
+  "feedback": "none",
+  "retries": "none",
+  "fresh_context": true,
+  "answer_key": "sealed: pinned by sha256 and never read while a prompt is built; a prompt carrying key material refuses",
+  "cold_cache": "each prompt begins with a one-line cell header, so no two prompts share a cacheable prefix; cached-input counters are recorded and no warm-prefix credit is claimed",
+  "ordering": "every repeat block holds each profile once per order condition, interleaved in an order derived from schedule_seed",
+  "recording": "every scheduled cell is recorded: completed, truncated, failed, refused, interrupted or not-run"
+ },
+ "harness": {
+  "arena": "OpenAI Responses API at https://api.arena.ai/v1/responses: one input string, store false, reasoning.effort as declared; no tools, no system or developer message, no caching fields; the requested model is the router coding-router-preview, which picks the serving model",
+  "router": "a black-box exhibit: excluded from model tables and model-versus-model paired differences; reported in its own section with per-cell dispersion, the order-condition split and response fingerprints (id, service_tier, x-arena-trace-id where present)",
+  "exposure": "the packet was already exposed to Arena by the 2026-11-29 format probe (two owner-approved router calls); Arena retains prompts under its 30-minute prompt cache and writes the prompt cache automatically although no caching field is sent",
+  "preview": "coding-router-preview is a preview; its routing and model pool may change without notice, so a result is dated to its run; rerun in 1-2 weeks to measure drift"
+ },
+ "notes": [
+  "Follows the Fable design review of the router exhibit: v2's task set, key, policy sources, order conditions, repeats, schedule seed and protocol, with one router profile (5 repeats x 2 order conditions = 10 cells). manifest-v2 and manifest-v3 are unchanged and still refuse router models.",
+  "Worst case: 10 cells at the $0.25 per-call ceiling, $2.50, plus $0.25 for a smoke cell (its own run id), under run_limits.max_usd 5. max_calls 11 covers the 10 cells and a smoke cell.",
+  "Rerun the exhibit in 1-2 weeks as a new run id (and a new authorization approved_at) to measure drift; report each run with its date."
+ ],
+ "manifest_sha256": "64bcc71737e7849a52b8954703144dd8344f63e70a0c56a01f7bb4a0368fd5ea"
+}

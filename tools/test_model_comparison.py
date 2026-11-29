@@ -33,6 +33,10 @@ folder. What this pins:
     document parses; Arena's automatic cache writes are a cell counter priced at the row's cache-write rate and
     reserved at max(input, write), its `usage.cost` is recorded and reconciled; manifest-v3 is v2 with
     prices-arena-2.json, and v1, v2 and their sheets stay byte-identical.
+  * the router black-box exhibit (manifest-router-1): guard_router stays the default refusal, exempting only a
+    `kind: "router"` profile in a router exhibit; its identity is `arena-router` exactly, never a model's and
+    never satisfying one; it reserves a $0.25 ceiling and settles to the reported `usage.cost`, and a missing or
+    malformed cost stops it; its report section stands apart from the model tables and paired differences.
 
 `GuardRemoval` patches each guard out and shows the test that pins it then fails.
 """
@@ -3354,6 +3358,312 @@ class ManifestV3(Temp):
                        "tools/comparison/manifest-v3.json"], [cmd for _, cmd in run_regression.CHECKS])
 
 
+# --------------------------------------------------------------------------- router black-box exhibit
+
+ROUTER_PATH = TOOLS / "comparison" / "manifest-router-1.json"
+ROUTER_PRICE = {"basis": "provider-reported", "verifiable": False, "per_call_ceiling_usd": 0.25}
+
+
+def router_profile(**overrides):
+    profile = {"profile_id": "arena-router", "provider": "arena", "model": "coding-router-preview", "kind": "router",
+               "expected_observed_model": "arena-router", "identity_status": "requested-alias",
+               "adapter_profile": None, "settings": {"max_output_tokens": 16000, "reasoning_effort": "medium"},
+               "price": dict(ROUTER_PRICE), "local": None, "notes": []}
+    profile.update(overrides)
+    return profile
+
+
+def as_exhibit(doc):
+    doc["exhibit"] = "router-black-box"
+
+
+class HeaderResponse(Response):
+    def __init__(self, body: bytes, headers: dict):
+        super().__init__(body)
+        self.headers = headers
+
+
+class HeaderHTTP(FakeHTTP):
+    """FakeHTTP whose responses also carry headers (Arena's trace id)."""
+
+    def __init__(self, respond, headers):
+        super().__init__(respond)
+        self.headers = headers
+
+    def open(self, request, timeout):
+        body = json.loads(request.data)
+        self.requests.append({"url": request.full_url, "headers": {k.lower(): v for k, v in request.header_items()},
+                              "body": body, "timeout": timeout})
+        item = self.respond(body)
+        if isinstance(item, Exception):
+            raise item
+        return HeaderResponse(json.dumps(item).encode("utf-8"), self.headers)
+
+
+class RouterManifest(Temp):
+    """guard_router stays the default refusal; only a kind: router profile in a router exhibit is exempt."""
+
+    def build(self, profiles, edit=as_exhibit):
+        return Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=profiles, edit=edit)
+
+    def test_the_shipped_exhibit_is_frozen_and_reuses_v2s_plan(self):
+        router, checked = cm.load_manifest(ROUTER_PATH)
+        v2, _ = cm.load_manifest(V2_PATH)
+        self.assertEqual((router["manifest_id"], router["status"], router["exhibit"]),
+                         ("holdshort-router-exhibit-1", "frozen", "router-black-box"))
+        for name in ("task_set", "answer_key", "policy_sources", "order_conditions", "repeats", "schedule_seed",
+                     "protocol"):
+            self.assertEqual(router[name], v2[name], name)
+        self.assertEqual(len(checked["schedule"]), 10)
+        (profile,) = router["profiles"]
+        self.assertEqual({k: profile[k] for k in ("profile_id", "provider", "model", "kind", "expected_observed_model",
+                                                  "settings", "price")},
+                         {"profile_id": "arena-router", "provider": "arena", "model": "coding-router-preview",
+                          "kind": "router", "expected_observed_model": "arena-router",
+                          "settings": {"max_output_tokens": 16000, "reasoning_effort": "medium"},
+                          "price": ROUTER_PRICE})
+        self.assertEqual(router["price_sheets"], {})
+        self.assertEqual((router["run_limits"]["max_usd"], router["run_limits"]["max_calls"]), (5, 11))
+        self.assertEqual(cm.main(["check", "--manifest", str(ROUTER_PATH)]), 0)
+
+    def test_v2_and_v3_are_untouched_and_hold_no_router(self):
+        self.assertEqual(hashlib.sha256(V2_PATH.read_bytes()).hexdigest(), V2_FILE_SHA256)
+        for path in (V2_PATH, V3_PATH):
+            doc, _ = cm.load_manifest(path)
+            self.assertNotIn("exhibit", doc)
+            self.assertFalse(any(cm.is_router(p) for p in doc["profiles"]), path.name)
+
+    def test_the_default_refusal_stands_without_a_router_exhibit(self):
+        with self.assertRaisesRegex(cm.ManifestError, "router exhibit"):
+            self.build([router_profile()], edit=None)  # no exhibit declared
+        with self.assertRaisesRegex(cm.ManifestError, "router model"):
+            self.build([arena_profile(model="coding-router-preview")], edit=as_exhibit)  # kind model: refused
+        with self.assertRaisesRegex(cm.ManifestError, "router model"):
+            self.build([arena_profile(model="coding-router-preview")], edit=None)
+        with self.assertRaisesRegex(cm.ManifestError, "only router profiles"):
+            self.build([router_profile(), arena_profile()])  # a model profile beside the router
+        with self.assertRaisesRegex(cm.ManifestError, "exhibit must be"):
+            self.build([router_profile()], edit=lambda d: d.update(exhibit="model-comparison"))
+
+    def test_a_router_profile_is_narrow(self):
+        cases = {
+            "runs through arena": router_profile(provider="openai"),
+            "requests a router model id": router_profile(model="gpt-6.1-sol"),
+            "must be a router id": router_profile(expected_observed_model="gpt-6.1-sol"),
+            "no price-sheet row": router_profile(price={"sheet": "tools/comparison/prices-arena.json",
+                                                        "row": "arena-test"}),
+            "positive ceiling": router_profile(price={**ROUTER_PRICE, "per_call_ceiling_usd": 0}),
+            "verifiable: false": router_profile(price={**ROUTER_PRICE, "verifiable": True}),
+            "kind must be one of": router_profile(kind="black-box"),
+        }
+        for message, profile in cases.items():
+            with self.subTest(message), self.assertRaisesRegex(cm.ManifestError, message):
+                self.build([profile])
+        model = arena_profile()
+        model["expected_observed_model"] = "arena-router"
+        with self.assertRaisesRegex(cm.ManifestError, "profile fields must be exactly"):
+            self.build([model], edit=None)  # a model profile carries no expected_observed_model
+
+    def test_the_arena_model_transport_still_refuses_router_ids(self):
+        for model in ("coding-router-preview", "arena-router"):
+            with self.assertRaisesRegex(ct.TransportFailure, "router"):
+                ct.arena_transport(model, {"max_output_tokens": 10}, key="k", timeout_s=1, opener=NoNetwork())
+        with self.assertRaisesRegex(ct.TransportFailure, "router ids"):
+            ct.arena_router_transport("gpt-6.1-sol", "arena-router", {"max_output_tokens": 10}, key="k",
+                                      timeout_s=1, opener=NoNetwork())
+        with self.assertRaisesRegex(ct.TransportFailure, "router ids"):
+            ct.arena_router_transport("coding-router-preview", "gpt-6.1-sol", {"max_output_tokens": 10}, key="k",
+                                      timeout_s=1, opener=NoNetwork())
+
+    def test_the_regression_gate_checks_the_exhibit(self):
+        import run_regression
+        self.assertIn([sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
+                       "tools/comparison/manifest-router-1.json"], [cmd for _, cmd in run_regression.CHECKS])
+
+
+class RouterRun(Temp):
+    """Identity, price and stops for a router exhibit, with the real probe document as the answer."""
+
+    def router_fx(self, respond=None, headers=None) -> Fixture:
+        fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[router_profile()], edit=as_exhibit)
+        fx.http["arena"] = HeaderHTTP(respond or (lambda b: probe()), headers or {})
+        return fx
+
+    def test_a_router_answer_is_scored_and_settled_to_the_reported_cost(self):
+        fx = self.router_fx(headers={"x-arena-trace-id": "trace-0001"})
+        summary = fx.runner().run()
+        self.assertEqual(summary["status_counts"]["completed"], 10)
+        for request in fx.http["arena"].requests:
+            self.assertEqual(request["body"]["model"], "coding-router-preview")
+            self.assertEqual(set(request["body"]), {"model", "input", "max_output_tokens", "store", "reasoning"})
+            self.assertEqual(request["url"], "https://api.arena.ai/v1/responses")
+        for cell in fx.cells():
+            self.assertEqual((cell["identity_check"], cell["observed_model"], cell["identity_source"]),
+                             ("exact", "arena-router", "gateway"))
+            self.assertIsNotNone(cell["score"])
+            self.assertEqual(cell["spend"], {"input_tokens": 13140, "output_tokens": 2507, "usd": 0.0579185,
+                                             "basis": "provider-reported"})
+            self.assertEqual(cell["response_fingerprint"], {
+                "response_id": "resp_0726065918cf4464016b0c69a719fc87d1a30737f4ddad0848", "service_tier": "default",
+                "trace_id": "trace-0001"})
+        journal = rn.Journal(fx.private / "mc-test-run" / "journal.jsonl").events
+        self.assertTrue(all(e["reservation"]["usd"] == 0.25 for e in journal if e["event"] == "start"))
+        ledger = [json.loads(line) for line in
+                  next((fx.private / rn.LEDGER_DIR).glob("arena-*.jsonl")).read_text().splitlines()]
+        self.assertEqual({e["usd"] for e in ledger if e["event"] == "reserve"}, {0.25})
+        self.assertEqual({e["usd"] for e in ledger if e["event"] == "settle"}, {0.0579185})
+        run = json.loads((fx.evidence / "run.json").read_text())
+        self.assertEqual(run["exhibit"], "router-black-box")
+        self.assertEqual(run["prices"]["arena-router"], {"price_revision": None, "sheet": None, "row": None,
+                                                         **ROUTER_PRICE})
+        self.assertEqual(run["profiles"][0]["kind"], "router")
+
+    def test_a_real_model_id_is_an_identity_mismatch_that_stops_the_router(self):
+        for observed in ("gpt-6.1-sol", "arena-router-2026-11-29", "coding-router-preview", None):
+            with self.subTest(observed=observed):
+                fx = self.router_fx(lambda b, observed=observed: {**probe(), "model": observed})
+                fx.runner().run()
+                cells = fx.cells()
+                self.assertEqual(len(fx.http["arena"].requests), 1)
+                first = cells[0]
+                self.assertEqual((first["status"], first["reason_code"], first["identity_check"], first["score"]),
+                                 ("completed", "identity-mismatch", "mismatch", None))
+                self.assertEqual(first["spend"]["basis"], "provider-reported")
+                self.assertEqual([c["reason_code"] for c in cells[1:]], ["profile-stopped"] * 9)
+
+    def test_arena_router_never_satisfies_a_model_profile(self):
+        fx = arena_fx(self, profiles=[sol_profile()])
+        fx.http["arena"].respond = lambda b: probe()  # the router's real answer, model arena-router
+        fx.runner().run()
+        cells = fx.cells()
+        self.assertEqual((cells[0]["reason_code"], cells[0]["identity_check"], cells[0]["score"]),
+                         ("identity-mismatch", "mismatch", None))
+        self.assertEqual(len(fx.http["arena"].requests), 1)
+        self.assertEqual(ct.router_identity_check("arena-router", "gpt-6.1-sol"), "mismatch")
+        self.assertEqual(ct.identity_check("gpt-6.1-sol", "arena-router"), "mismatch")
+
+    def test_a_missing_or_malformed_reported_cost_stops_the_router(self):
+        for cost in ("absent", None, -1, "0.05", float("nan")):
+            def respond(b, cost=cost):
+                doc = probe()
+                if cost == "absent":
+                    del doc["usage"]["cost"]
+                else:
+                    doc["usage"]["cost"] = cost
+                return doc
+            with self.subTest(cost=cost):
+                fx = self.router_fx(respond)
+                fx.runner().run()
+                cells = fx.cells()
+                self.assertEqual(len(fx.http["arena"].requests), 1)
+                self.assertEqual((cells[0]["status"], cells[0]["reason_code"], cells[0]["score"]),
+                                 ("completed", "provider-cost-unknown", None))
+                self.assertEqual((cells[0]["spend"]["usd"], cells[0]["spend"]["basis"]),
+                                 (0.25, "reservation-kept-usage-unknown"))
+                self.assertEqual([c["reason_code"] for c in cells[1:]], ["profile-stopped"] * 9)
+                self.assertTrue(all("provider-cost-unknown" in c["reason"] for c in cells[1:]))
+
+    def test_the_ceiling_is_the_reservation_against_the_run_limit(self):
+        fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[router_profile()], edit=as_exhibit,
+                     limits={"max_usd": 1})
+        fx.http["arena"] = HeaderHTTP(lambda b: probe(), {})
+        fx.runner().run()
+        # each call reserves the 0.25 ceiling and settles to the reported 0.0579185, so all 10 fit under $1;
+        # had the ceiling stayed charged, the fifth call would have been stopped
+        self.assertEqual(len(fx.http["arena"].requests), 10)
+        fx2 = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[router_profile()], edit=as_exhibit,
+                      limits={"max_usd": 0.2})
+        fx2.http["arena"] = HeaderHTTP(lambda b: probe(), {})
+        fx2.runner().run()
+        self.assertEqual(fx2.http["arena"].requests, [])
+        self.assertTrue(all(c["reason_code"] == "limit-max_usd" for c in fx2.cells()))
+
+    def test_preflight_needs_no_price_row(self):
+        fx = self.router_fx()
+        (row,) = fx.runner().preflight()
+        self.assertEqual(row["live_blockers"], [])
+
+    def test_fingerprints_never_export_response_text(self):
+        fx = self.router_fx(lambda b: {**probe(), "id": CANARY + " text", "service_tier": ["x"]},
+                            headers={"x-arena-trace-id": "has space " + CANARY})
+        fx.runner().run()
+        exported = "".join(p.read_text() for p in fx.evidence.iterdir())
+        self.assertNotIn(CANARY, exported)
+        self.assertEqual(fx.cells()[0]["response_fingerprint"], {
+            "response_id": "<unrecognized>", "service_tier": "<unrecognized>", "trace_id": "<unrecognized>"})
+
+    def test_the_shipped_exhibit_dry_runs(self):
+        runner = rn.Runner(manifest_path=ROUTER_PATH, live=False, env={}, private_dir=self.tmp / "p",
+                           evidence_dir=self.tmp / "e", run_id="mc-router-dry")
+        rows = runner.preflight()
+        self.assertIn("ARENA_API_KEY is not set in the environment", rows[0]["live_blockers"])
+        self.assertFalse(any("unpriced" in b for b in rows[0]["live_blockers"]))
+        summary = runner.run()
+        self.assertEqual(summary["status_counts"]["completed"], 10)
+        self.assertIn("## Black-box router (not a model)", (self.tmp / "e" / "report.md").read_text())
+
+
+class RouterReport(Temp):
+    """The exhibit is reported in its own section, never in model tables or paired differences."""
+
+    def report(self, respond=None):
+        fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[router_profile()], edit=as_exhibit)
+        fx.http["arena"] = HeaderHTTP(respond or (lambda b: probe()), {"x-arena-trace-id": "trace-0001"})
+        fx.runner().run()
+        return fx, (fx.evidence / "report.md").read_text()
+
+    def test_the_section_and_what_it_states(self):
+        fx, report = self.report()
+        section = report.split("## Black-box router (not a model)", 1)[1]
+        for needle in ("not a model", "Run date: 2026-11-28", "preview",
+                       "already exposed to Arena by the 2026-11-29 format probe", "30-minute",
+                       "provider-reported", "unverifiable", "$0.25", "trace-0001",
+                       "resp_0726065918cf4464016b0c69a719fc87d1a30737f4ddad0848", "`default`",
+                       "1-2 weeks"):
+            self.assertIn(needle, section, needle)
+        self.assertIn(f"${10 * 0.0579185:.4f}", section)
+
+    def test_it_is_excluded_from_model_tables_and_paired_differences(self):
+        _, report = self.report()
+        models = report.split("## Per-profile results", 1)[1].split("## Black-box router (not a model)", 1)[0]
+        self.assertNotIn("arena-router", models)
+        self.assertEqual(report.count("### `arena-router`"), 1)  # once, in the router section only
+        paired = report.split("## Paired per-case differences", 1)[1].split("##", 1)[0]
+        self.assertNotIn("arena-router", paired)
+        dollars = report.split("## Dollars", 1)[1]
+        self.assertNotIn("`arena-router`: dollar cost", dollars)
+
+    def test_per_cell_dispersion_and_the_order_split_are_shown(self):
+        _, report = self.report()
+        section = report.split("## Black-box router (not a model)", 1)[1]
+        self.assertIn("### Per-cell results", section)
+        self.assertEqual(sum(1 for line in section.splitlines() if line.startswith("| ") and "`resp_" in line), 10)
+        self.assertIn("### Dispersion across cells", section)
+        self.assertIn("### Order-condition split", section)
+        for order in ("canonical", "shuffled"):
+            self.assertIn(f"| `{order}` | 5 of 5 |", section)
+
+    def test_a_mixed_run_json_keeps_models_and_routers_apart(self):
+        # a report over evidence that holds a router beside a model (never produced by a valid manifest) still
+        # keeps the router out of the model tables and the paired differences
+        fx = arena_fx(self, profiles=[sol_profile(), arena_profile()])
+        fx.runner().run()
+        run = json.loads((fx.evidence / "run.json").read_text())
+        run["profiles"][1].update(kind="router", expected_observed_model="arena-router")
+        (fx.evidence / "run.json").write_text(json.dumps(run))
+        report = cr.build_report(fx.evidence)
+        paired = report.split("## Paired per-case differences", 1)[1].split("##", 1)[0]
+        self.assertNotIn("arena-test", paired)
+        self.assertIn("## Black-box router (not a model)", report)
+
+    def test_the_runbook_section(self):
+        text = (REPO / "docs" / "MODEL_COMPARISON_RUNBOOK.md").read_text(encoding="utf-8")
+        section = text.split("## Router black-box exhibit", 1)[1].split("\n## ", 1)[0]
+        for needle in ('ARENA_API_KEY="$Arena_AI_API"', "manifest-router-1.json", "router-only", "1-2 weeks",
+                       "--smoke"):
+            self.assertIn(needle, section)
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):
@@ -3639,6 +3949,22 @@ class GuardRemoval(unittest.TestCase):
     def test_cache_write_reservation_guard(self):
         self.assert_needed(ArenaCacheWriteCost, "test_the_reservation_uses_the_higher_of_input_and_write_rates",
                            mock.patch.object(rn, "_reservation_usd", lambda row, i, o: rn._usd(row, i, o)))
+
+    def test_router_identity_guard(self):
+        self.assert_needed(RouterRun, "test_a_real_model_id_is_an_identity_mismatch_that_stops_the_router",
+                           mock.patch.object(ct, "router_identity_check", lambda expected, observed: "exact"))
+
+    def test_router_profile_guard(self):
+        self.assert_needed(RouterManifest, "test_a_router_profile_is_narrow",
+                           mock.patch.object(cm, "guard_router_profile", lambda profile, exhibit: None))
+
+    def test_router_cost_stop_guard(self):
+        real = rn.Runner._profile_stops
+
+        def without_cost_stops(runner):
+            return {pid: end for pid, end in real(runner).items() if end.get("reason_code") != "provider-cost-unknown"}
+        self.assert_needed(RouterRun, "test_a_missing_or_malformed_reported_cost_stops_the_router",
+                           mock.patch.object(rn.Runner, "_profile_stops", without_cost_stops))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",
