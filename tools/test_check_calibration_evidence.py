@@ -480,6 +480,37 @@ class KitRuns(unittest.TestCase):
         fails = self.assert_fails_only(folder, "pin-category-mapping")
         self.assertIn("category_mapping.review is 7, not a category name", "\n".join(fails))
 
+    # sr-policy-7 fix 2 (Codex review on 351ba8e, P2): the review's category is resolved as route.mjs rate resolves it,
+    # review-grade's first and the candidate's review object's when review-grade carries none
+    def test_the_review_category_is_resolved_with_the_routers_precedence(self):
+        def on_review(category, grade_too):
+            def obs(o):
+                for v in o.values():
+                    if isinstance(v.get("review-grade"), dict):
+                        if not grade_too:
+                            v["review-grade"].pop("category", None)
+                        v["review"] = {**(v["review"] if isinstance(v.get("review"), dict) else {}), "category": category}
+            return obs
+        # review-grade carries none, so rate counts the review object's build-core: the fixed mapping is not it
+        folder = self.copy_pass("review-fallback")
+        edit_json(folder, "observations.json", on_review("build-core", grade_too=False))
+        fails = self.assert_fails_only(folder, "pin-category-mapping")
+        self.assertIn("category_mapping.review is 'review', but the review task object of beta-max in observations.json carries 'build-core'", "\n".join(fails))
+        # the mapping that names it passes, as rate counts it
+        folder = self.copy_pass("review-fallback-mapped")
+        edit_json(folder, "observations.json", on_review("build-core", grade_too=False))
+        edit_json(folder, "scores.json", lambda s: s["category_mapping"].update(review="build-core"))
+        self.assert_passes(folder)
+        # review-grade's category wins when both carry one, as in rate
+        folder = self.copy_pass("review-both")
+        edit_json(folder, "observations.json", on_review("build-core", grade_too=True))
+        self.assert_passes(folder)
+        folder = self.copy_pass("review-both-mapped")
+        edit_json(folder, "observations.json", on_review("build-core", grade_too=True))
+        edit_json(folder, "scores.json", lambda s: s["category_mapping"].update(review="build-core"))
+        fails = self.assert_fails_only(folder, "pin-category-mapping")
+        self.assertIn("category_mapping.review is 'build-core', but the review task object of beta-max in observations.json carries 'review'", "\n".join(fails))
+
     # ---- FU-2: rule f accepts judging_profile: null for a run with no review case ----
     def test_fu2_a_null_judging_profile_passes_when_the_run_has_no_review_case(self):
         folder = self.copy_pass("noreview")

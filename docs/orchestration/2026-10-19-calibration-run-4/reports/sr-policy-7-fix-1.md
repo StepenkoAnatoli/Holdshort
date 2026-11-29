@@ -109,3 +109,25 @@ Each guard was removed in turn, and the named tests went red. The files were the
     labels it"), to keep `--check` byte-identical. Changing it needs the committed table regenerated, which is a lead
     decision.
   - `kit_fewer_prong` still does not check a would-fail flag on kit pin, fix or gate cells. That is outside this scope.
+
+## Fix 2: Codex review on 351ba8e, two P2 findings
+
+- **Table rows pooled categories** (`tools/qualification_table.py`, `host_section`). A row is now one case under one
+  category, for every case. A run whose case counts under another category holds `-` in that row. A gate that is
+  docs-mechanical in run 4 and build-core in run 5 now gives two rows of `1 of 1`, not one `build-core / docs-mechanical`
+  row of `2 of 2`. Pin and fix had the same issue and get the same fix. The committed table is byte-identical
+  (`--check` passes).
+- **Rule e read the review's category from `review-grade` only** (`tools/check_calibration_evidence.py`, `case_mapping`).
+  The new `task_category` resolves it with `rate`'s precedence: `review-grade` first, then the candidate's `review`
+  object. With mapping `review`, no category on `review-grade` and `review.category` set to `build-core`, the check now
+  fails. `rate` counts the same observations under build-core, and I confirmed that. When both objects carry a
+  category, `review-grade`'s wins in both tools.
+- **Tests, red first.** Table: `test_a_case_whose_category_varies_between_runs_gets_one_row_per_category` (gate and
+  pin subtests, both red before the fix). Evidence: `test_the_review_category_is_resolved_with_the_routers_precedence`
+  (red: the fallback folder passed).
+- **Guard-removal proofs.** Each guard was removed, the named test went red, and `cmp` confirmed the restore:
+  - the table's per-category cell filter;
+  - the `review` fallback;
+  - the precedence (swapped so the `review` object is read first: red through the both-carry case).
+- **Checks.** route 154/154, evidence 66 OK, table 24 OK, `qualification_table.py --check` passes, evidence check 3
+  folders with 0 failures. `docs/evidence/README.md` now describes the row rule and the review precedence.

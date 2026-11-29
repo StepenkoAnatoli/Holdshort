@@ -132,6 +132,11 @@ class Run:
         return (grade + (f" ({', '.join(caveats)})" if caveats else "")), grade, caveats
 
 
+def categories_of(runs: list[Run], profile: str, case: str) -> list[str]:
+    """The categories the profile's case cells count under, in run order: one row each."""
+    return list(dict.fromkeys(run.category[case] for run in runs if run.cell(profile, case)))
+
+
 def host_section(host: str, runs: list[Run]) -> list[str]:
     out = [f"## Host: {host}", "", "| run | folder | run id | supplementary run | kind | review grades rest on |", "|---|---|---|---|---|---|"]
     for run in runs:
@@ -153,11 +158,10 @@ def host_section(host: str, runs: list[Run]) -> list[str]:
     out += ["", "| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for p in order:
         names = lambda k: " / ".join(dict.fromkeys(str(e.get(k)) for e in seen[p] if e.get(k) is not None)) or "not named"  # noqa: E731
-        for case in CASES:
-            cells = [(run, run.cell(p, case)) for run in runs]
-            if not any(c for _, c in cells):
-                continue
-            categories = sorted({run.category[case] for run, c in cells if c})
+        for case, category in ((case, cat) for case in CASES for cat in categories_of(runs, p, case)):
+            # one row per case and category: a run whose case counts under another category holds no cell in this row,
+            # so two categories' grades are never pooled (sr-policy-7 fix 2)
+            cells = [(run, run.cell(p, case) if run.category.get(case) == category else None) for run in runs]
             tiers = sorted({str(((run.scores.get("profiles") or {}).get(p) or {}).get(case, {}).get("tier")) for run, c in cells
                             if c and isinstance(((run.scores.get("profiles") or {}).get(p) or {}).get(case), dict)
                             and ((run.scores.get("profiles") or {}).get(p) or {}).get(case, {}).get("tier")})
@@ -165,7 +169,7 @@ def host_section(host: str, runs: list[Run]) -> list[str]:
             counted = sum(1 for _, c in graded if c[1] == "PASS" and not c[2])
             caveats = "; ".join(f"run {run.n}: {', '.join(c[2])}" for run, c in cells if c and c[2]) or "-"
             adjudication = "mechanical" if case != "review" else "; ".join(run.adjudication() for run, c in cells if c)
-            row = [p, names("model"), names("effort"), names("config"), " / ".join(categories), ", ".join(tiers) or "not recorded"]
+            row = [p, names("model"), names("effort"), names("config"), category, ", ".join(tiers) or "not recorded"]
             row += [c[0] if c else "-" for _, c in cells]
             row += [f"{counted} of {len(graded)}", adjudication, caveats]
             out.append("| " + " | ".join(esc(v) for v in row) + " |")

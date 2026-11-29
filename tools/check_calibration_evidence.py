@@ -421,6 +421,17 @@ def policy_categories() -> set:
     return set(cats)
 
 
+def task_category(case: str, o: dict) -> dict:
+    """The category a graded task counts under in route.mjs rate, as {"category": value}, or {} when none is carried (the
+    fixed mapping applies). The review's is review-grade's, else, when review-grade carries none, the candidate's review
+    object's: the router's precedence exactly (sr-policy-7 fix 2)."""
+    task = o.get(TASK_OBJECT.get(case, case))
+    if "category" in task:
+        return {"category": task["category"]}
+    legacy = o.get("review") if case == "review" else None
+    return {"category": legacy["category"]} if isinstance(legacy, dict) and "category" in legacy else {}
+
+
 def case_mapping(r: Report, case: str, mapped, obs) -> None:
     """A kit run's category_mapping.<case>: the fixed mapping, or a host-policy category that every task object of the
     case carries. A task object that carries a category other than the mapping fails either way. Null, which the kit
@@ -430,8 +441,8 @@ def case_mapping(r: Report, case: str, mapped, obs) -> None:
     if not isinstance(mapped, str) and not (mapped is None and case in FIXED_CATEGORY):
         r.fail(rule, f"category_mapping.{case} is {mapped!r}, not a category name")
         return
-    key = TASK_OBJECT.get(case, case)
-    tasks = {p: o[key] for p, o in (obs if isinstance(obs, dict) else {}).items() if isinstance(o, dict) and isinstance(o.get(key), dict)}
+    tasks = {p: task_category(case, o) for p, o in (obs if isinstance(obs, dict) else {}).items()
+             if isinstance(o, dict) and isinstance(o.get(TASK_OBJECT.get(case, case)), dict)}
     differ = [(p, t["category"]) for p, t in tasks.items() if "category" in t and t["category"] != mapped]
     if differ:
         p, c = differ[0]
@@ -467,7 +478,7 @@ def pin_mapping(r: Report, legacy: bool, obs=None) -> None:
     if legacy:
         return
     # a kit run (host-policy-7, FU-1): pin, fix, review and gate each by the mapping and its task objects (the review's
-    # on review-grade, where the kit writes its category)
+    # on review-grade, where the kit writes its category, else on the candidate's review object, as rate reads it)
     mapping = mapping if isinstance(mapping, dict) else {}
     for case in ("pin", "fix", "review", "gate"):
         if case in mapping:

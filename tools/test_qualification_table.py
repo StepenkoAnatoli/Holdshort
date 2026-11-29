@@ -338,5 +338,48 @@ class Gate(unittest.TestCase):
                 self.assertIn("scores-derivable: gate:alpha-low", p.stdout)
                 self.assertFalse(out.exists())
 
+    # sr-policy-7 fix 2 (Codex review on 351ba8e, P2): a row is one case under one category, never two categories'
+    # grades pooled; the same profile's gate is docs-mechanical in run 4 and build-core in run 5, so two rows of 1 of 1
+    def kit_run(self, n: int, edit, under: str = "k") -> Path:
+        folder = self.root / under / f"r{n}" / f"fixture-host-calibration-{n}"
+        shutil.copytree(FIXTURES / "pass" / "fixture-host-calibration-1", folder)
+        obs, scores, proto = (json.loads((folder / f).read_text()) for f in ("observations.json", "scores.json", "protocol.json"))
+        edit(obs, scores)
+        scores["run_id"] = proto["run_id"] = f"run-main-{n}"
+        for f, doc in (("observations.json", obs), ("scores.json", scores), ("protocol.json", proto)):
+            (folder / f).write_text(json.dumps(doc, indent=1) + "\n")
+        return folder
+
+    def test_a_case_whose_category_varies_between_runs_gets_one_row_per_category(self):
+        def gate(category):
+            def edit(obs, scores):
+                obs["alpha-low"]["gate"] = {"score": True, "tier": "T1", "category": category, "gateExit": 0, "committed": True, "commits": 1}
+                scores["profiles"]["alpha-low"]["gate"] = {"pass": True, "tier": "T1", "estimate": dict(scores["profiles"]["alpha-low"]["pin"]["estimate"]), "committed": True}
+                scores["category_mapping"]["gate"] = category
+            return edit
+
+        def pin(category):
+            def edit(obs, scores):
+                if category is not None:
+                    obs["alpha-low"]["pin"]["category"] = category
+                    scores["category_mapping"]["pin"] = category
+            return edit
+
+        for name, case, four, five in (("gate", "gate", gate("docs-mechanical"), gate("build-core")),
+                                       ("pin", "pin", pin(None), pin("build-core"))):
+            with self.subTest(name):
+                folders = [self.kit_run(4, four, name), self.kit_run(5, five, name)]
+                out = self.root / f"{name}.md"
+                p = run_tool("--table", str(out), *map(str, folders))
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                r = rows(out.read_text(encoding="utf-8"))
+                self.assertFalse([k for k in r if " / " in k[2]], r.keys())
+                first = "docs-mechanical" if case == "gate" else "pin-tests"
+                a, b = r[("fixture-host", "alpha-low", first)], r[("fixture-host", "alpha-low", "build-core")]
+                self.assertEqual((run_column(a, 4), run_column(a, 5), a["passes"]), ("PASS", "-", "1 of 1"))
+                self.assertEqual((run_column(b, 4), run_column(b, 5), b["passes"]), ("-", "PASS", "1 of 1"))
+                fix = r[("fixture-host", "alpha-low", "fix")]  # a case whose category holds is still one row
+                self.assertEqual((run_column(fix, 4), run_column(fix, 5), fix["passes"]), ("PASS", "PASS", "2 of 2"))
+
 if __name__ == "__main__":
     sys.exit(0 if unittest.main(verbosity=2, exit=False).result.wasSuccessful() else 1)
