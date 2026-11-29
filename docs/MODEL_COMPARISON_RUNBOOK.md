@@ -254,7 +254,9 @@ one cell per profile, not a provider's whole schedule (see "Limits of these
 guards"). A smoke run id is never resumed as a full run (the runner refuses).
 
 Only after every smoke cell comes back `completed` with the model you expected
-(`identity_check` `exact` or `dated`, section 6) and, where `settings_echo`
+(for OpenAI and Arena cells `identity_check` `exact` or `dated`, section 6; for
+Claude cells `identity_check` is null and `observed_model` equals the requested
+id, which dispatch_adapter enforces) and, where `settings_echo`
 shows one, the reasoning effort you asked for, replace each provider's record with the full one, with its new
 `approved_at`, and run the full schedule in a new invocation, without `--smoke`.
 The smoke run's evidence is reported beside the full run's.
@@ -403,7 +405,8 @@ evidence, report or intervals.
   `completed` with reason `identity-mismatch`: the answer is kept privately and
   not scored, its spend is kept, and the profile stops (`profile-stopped`) for
   the rest of the run id. Arena's `model` is reported by the gateway, not by the
-  serving provider (`identity_source: gateway`). An echoed `reasoning.effort` is
+  serving provider (`identity_source: gateway`; a dry run's mock answers are
+  `dry-run-mock`). An echoed `reasoning.effort` is
   recorded in `settings_echo`; one that differs from the requested setting is
   flagged in the report, and the cell is still scored.
 - **Stop and review** when a provider returns a model identity you did not

@@ -108,6 +108,13 @@ STOP_HTTP_STATUSES = (401, 402, 403)
 PROFILE_STOP_HTTP_STATUSES = (400, 404, 422)
 
 
+def answered_cell(end: dict) -> bool:
+    """A journaled end the requested model answered: completed or truncated, and not from another model (an
+    identity-mismatch says nothing about this profile's key, id or request shape)."""
+    return (end["status"] in ("completed", "truncated") and end.get("reason_code") != "identity-mismatch"
+            and end.get("identity_check") != "mismatch")
+
+
 class RunRefused(RuntimeError):
     """The run as a whole cannot start or continue."""
 
@@ -733,7 +740,8 @@ class Runner:
                       observed_model=None if observed_status == "unobserved" else observed_id,
                       observed_model_status=observed_status, latency_ms=(record or {}).get("latency_ms"),
                       http_status=None if failure is None else failure.http_status, identity_check=identity,
-                      identity_source=IDENTITY_SOURCE[profile["provider"]] if sent and observed is not None else None,
+                      identity_source=None if not sent or observed is None else (
+                          IDENTITY_SOURCE[profile["provider"]] if self.live else "dry-run-mock"),
                       settings_echo=echo)
         if result:
             scored, error = self._score(result.text)
@@ -811,7 +819,7 @@ class Runner:
             if event["event"] != "end":
                 continue
             provider = event["provider"]
-            if event["status"] in ("completed", "truncated"):
+            if answered_cell(event):
                 answered.add(provider)
             elif (event.get("http_status") in STOP_HTTP_STATUSES and provider not in answered
                   and provider not in stops):
@@ -829,7 +837,7 @@ class Runner:
             pid = event["profile_id"]
             if event.get("identity_check") == "mismatch":
                 stops[pid] = event
-            elif event["status"] in ("completed", "truncated"):
+            elif answered_cell(event):
                 answered.add(pid)
             elif event.get("http_status") in PROFILE_STOP_HTTP_STATUSES and pid not in answered:
                 stops[pid] = event

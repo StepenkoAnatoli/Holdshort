@@ -2797,6 +2797,44 @@ class KeyCharacters(Temp):
         self.assertTrue(all(r["headers"]["authorization"] == "Bearer test-arena" for r in fx.http["arena"].requests))
 
 
+class MismatchIsNotAnAnswer(Temp):
+    """S3-3: an identity-mismatch cell is not an answered cell for the provider or profile stop. S4: a dry run
+    never labels a mock identity as gateway-reported."""
+
+    def test_a_router_answer_then_a_rejected_key_stops_the_provider(self):
+        fx = arena_fx(self, profiles=two_arena_profiles())
+        calls = []
+
+        def respond(body):
+            calls.append(body["model"])
+            return openai_doc(model="arena-router") if len(calls) == 1 else http_error(402)
+        fx.http["arena"].respond = respond
+        fx.runner().run()
+        self.assertEqual(len(fx.http["arena"].requests), 2)  # the router answer, then the first 402
+        tally = sorted((c["status"], c["reason_code"]) for c in fx.cells())
+        self.assertEqual(tally.count(("completed", "identity-mismatch")), 1)
+        self.assertEqual(tally.count(("failed", "http-error")), 1)
+        self.assertEqual(tally.count(("refused", "provider-stopped")) + tally.count(("refused", "profile-stopped")), 18)
+
+    def test_a_mismatched_answer_does_not_shield_a_profile_from_its_own_stop(self):
+        fx = arena_fx(self)
+        events = [{"event": "end", "profile_id": "arena-test", "provider": "arena", "cell_id": "a", "status":
+                   "truncated", "reason_code": "truncated", "identity_check": "mismatch", "http_status": None}]
+        runner = fx.runner()
+        runner.journal.events = events
+        self.assertEqual(runner._profile_stops()["arena-test"]["cell_id"], "a")
+        self.assertEqual(runner._provider_stops(), {})
+        events.append({"event": "end", "profile_id": "arena-other", "provider": "arena", "cell_id": "b",
+                       "status": "failed", "reason_code": "http-error", "identity_check": None, "http_status": 401})
+        self.assertEqual(runner._provider_stops()["arena"]["cell_id"], "b")
+
+    def test_a_dry_run_is_not_labelled_gateway_reported(self):
+        fx = arena_fx(self)
+        fx.runner(live=False).run()
+        self.assertTrue(all(c["identity_source"] == "dry-run-mock" for c in fx.cells()))
+        self.assertNotIn("gateway", (fx.evidence / "cells.jsonl").read_text())
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):
