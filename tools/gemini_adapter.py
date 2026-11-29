@@ -83,8 +83,9 @@ class GeminiRefused(RuntimeError):
     A refusal before anything is sent carries a known zero for both.
     """
 
-    def __init__(self, message, *, input_tokens=None, output_tokens=None):
+    def __init__(self, message, *, input_tokens=None, output_tokens=None, http_status=None):
         super().__init__(message)
+        self.http_status = http_status  # an HTTP error's status, when the refusal is one (never its body)
         self.input_tokens = input_tokens
         self.output_tokens = output_tokens
 
@@ -485,7 +486,8 @@ def live_transport(api_key: str, *, authorization_path: Path = AUTHORIZATION_PAT
         except urllib.error.HTTPError as error:
             code = error.code
             error.close()
-            raise GeminiRefused(f"Gemini HTTP request failed with status {code}; usage is unknown") from None
+            raise GeminiRefused(f"Gemini HTTP request failed with status {code}; usage is unknown",
+                                http_status=code) from None
         except urllib.error.URLError:
             raise GeminiRefused("Gemini connection failed; usage is unknown") from None
         except (ValueError, UnicodeError):

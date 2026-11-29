@@ -4,6 +4,9 @@
     python tools/comparison_runner.py run                 # dry run: mock contestant, no key read
     python tools/comparison_runner.py preflight           # what a live run would refuse, and why
     python tools/comparison_runner.py run --live          # live: per-provider key + qualified records
+    python tools/comparison_runner.py run --live --smoke  # live smoke: the first cell of each profile only
+    python tools/comparison_runner.py rescore --run-id <id>  # re-score the private raw files; no provider call
+    python tools/comparison_runner.py render --cell-id manual-1 [--order shuffled]  # one prompt, for a manual arm
 
 The schedule comes from the frozen manifest (tools/comparison_manifest.py). Each
 cell is one fresh-context request: a single user message holding the cell header
@@ -24,6 +27,20 @@ Rules this runner enforces:
     against a worst-case reservation before each call (input bounded by the
     prompt's UTF-8 byte count, output by the declared ceiling, dollars by the
     pinned price row); a call whose usage stays unknown keeps its reservation;
+  * **a rejected key stops its provider**: an HTTP 401, 402 or 403 before any
+    cell of that provider was answered (completed or truncated) records the
+    provider's remaining cells `refused` (`provider-stopped`), unsent and with no
+    reservation, for the rest of the run id, resumes included. Only transports
+    that expose the HTTP status (OpenAI, Arena, Gemini, local) can trigger it;
+  * **a model-specific refusal stops its profile**: an HTTP 400, 404 or 422 (a bad
+    or unsupported model id, a malformed request) or a 429 (a rate limit or an
+    exhausted quota) before any cell of that profile
+    was answered records the profile's remaining cells `refused`
+    (`profile-stopped`), unsent and with no reservation, for the rest of the run
+    id, resumes included;
+  * **smoke** (`--smoke`): only the first scheduled cell of each resolved profile
+    is sent; every other cell is recorded `not-run` (`smoke-only`), and the run
+    header, `run.json` and the report say "smoke";
   * **authorization allowances** (a record's `max_calls`, `spend_allowance_usd`)
     span every run id: a per-authorization ledger in the private root is
     reserved before each send and settled after it under the reservation's own
@@ -79,8 +96,25 @@ STATUSES = ("completed", "truncated", "failed", "refused", "interrupted", "not-r
 CELL_EXPORT_FIELDS = frozenset({
     "cell_id", "sequence", "repeat", "order_condition", "profile_id", "provider", "requested_model",
     "observed_model", "status", "reason_code", "reason", "packet_sha256", "prompt_sha256", "raw_sha256",
-    "observed_model_status", "score", "spend", "sent", "latency_ms"})
+    "observed_model_status", "score", "spend", "sent", "latency_ms", "identity_check", "identity_source",
+    "settings_echo"})
+# who asserts the observed model id: Arena's `model` is the gateway's report, not the serving provider's
+IDENTITY_SOURCE = {"arena": "gateway", "openai": "provider", "anthropic": "provider", "gemini": "provider",
+                   "local": "provider"}
 LEDGER_DIR = "authorization-ledgers"
+# a rejected key, missing credit or access: with no answered cell before it, the provider stops
+STOP_HTTP_STATUSES = (401, 402, 403)
+# a bad or unsupported model id or a malformed request (400, 404, 422), or a rate limit or exhausted quota
+# (429, e.g. a Gemini free-tier quota): with no answered cell of that profile before it, the profile stops (its
+# provider's other profiles go on), so a model the key cannot use does not spend ten cells
+PROFILE_STOP_HTTP_STATUSES = (400, 404, 422, 429)
+
+
+def answered_cell(end: dict) -> bool:
+    """A journaled end the requested model answered: completed or truncated, and not from another model (an
+    identity-mismatch says nothing about this profile's key, id or request shape)."""
+    return (end["status"] in ("completed", "truncated") and end.get("reason_code") != "identity-mismatch"
+            and end.get("identity_check") != "mismatch")
 
 
 class RunRefused(RuntimeError):
@@ -88,6 +122,23 @@ class RunRefused(RuntimeError):
 
 
 # --------------------------------------------------------------------------- private storage
+
+def chosen_private_dir(private_dir, env) -> Path:
+    """The private directory a run uses: `--private-dir`, else HOLDSHORT_PRIVATE_DIR, else the default. A
+    relative one (after `~` expansion) refuses: it would resolve against the current directory, so a run
+    started elsewhere would find another journal and a fresh allowance ledger."""
+    if private_dir is not None:
+        chosen, source = Path(private_dir), "--private-dir"
+    elif env.get(PRIVATE_ENV):
+        chosen, source = Path(env[PRIVATE_ENV]), PRIVATE_ENV
+    else:
+        return default_private_dir(env)
+    if not chosen.expanduser().is_absolute():
+        raise RunRefused(f"{source} must be an absolute path, not {str(chosen)!r}: a relative private directory "
+                         "resolves against the current directory, so a run from another directory would start a "
+                         "fresh journal and allowance ledger")
+    return chosen
+
 
 def default_private_dir(env=None) -> Path:
     env = os.environ if env is None else env
@@ -430,7 +481,8 @@ class Runner:
                  private_dir: Optional[Path] = None, evidence_dir: Optional[Path] = None,
                  run_id: Optional[str] = None, env=None, wall_fn: Callable = None, mono_fn: Callable = None,
                  transport_factory: Optional[Callable] = None,
-                 authorization_dir: Path = ct.AUTHORIZATION_DIR, transport_options: Optional[dict] = None):
+                 authorization_dir: Path = ct.AUTHORIZATION_DIR, transport_options: Optional[dict] = None,
+                 smoke: bool = False):
         self.root = Path(root)
         self.manifest, checked = cm.load_manifest(Path(manifest_path), self.root)
         self.tasks, self.schedule, policy = checked["tasks"], checked["schedule"], checked["policy"]
@@ -439,27 +491,38 @@ class Runner:
         self.bodies = {o["id"]: cp.render_body(self.tasks, o["case_order"], policy)
                        for o in self.manifest["order_conditions"]}
         self.live = live
+        self.smoke = bool(smoke)
         self.env = dict(os.environ if env is None else env)
         self.wall_fn = wall_fn or (lambda: datetime.now(timezone.utc))
         self.mono_fn = mono_fn or time.monotonic
         self.authorization_dir = Path(authorization_dir)
         self.transport_options = transport_options or {}
         self.transport_factory = transport_factory or (self._live_transport if live else self._mock_transport)
-        self.private_root = guard_private_dir(private_dir or default_private_dir(self.env), self.env)
+        self.private_root = guard_private_dir(chosen_private_dir(private_dir, self.env), self.env)
         self.run_id = check_run_id(
-            run_id or f"mc-{self.wall_fn().strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}")
+            run_id or f"mc-{'smoke-' if self.smoke else ''}{self.wall_fn().strftime('%Y%m%dT%H%M%SZ')}-"
+                      f"{secrets.token_hex(3)}")
         self.run_dir = self.private_root / self.run_id
         self._guard(self.run_dir)  # a <root>/<run-id> symlink is judged by where it points
-        default_evidence = (self.root / "docs" / "evidence" / "model-comparison" / self.run_id if live
-                            else self.root / ".local" / "model-comparison" / self.run_id)
-        self.evidence_dir = Path(evidence_dir or default_evidence)
+        self._evidence_explicit = evidence_dir is not None
+        self.evidence_dir = Path(evidence_dir or self._default_evidence(live))
         self.journal = Journal(self.run_dir / "journal.jsonl", guard=self._guard)
         self.profiles = {p["profile_id"]: p for p in self.manifest["profiles"]}
+        self.smoke_cells = set()  # the first scheduled cell of each profile: all a smoke run sends
+        seen = set()
+        for cell in self.schedule:
+            if cell["profile_id"] not in seen:
+                seen.add(cell["profile_id"])
+                self.smoke_cells.add(self._cell_id(cell))
         self._transports: dict = {}
         self._mock = None
 
     def _guard(self, directory: Path) -> Path:
         return guard_private_dir(directory, self.env)
+
+    def _default_evidence(self, live: bool) -> Path:
+        return (self.root / "docs" / "evidence" / "model-comparison" / self.run_id if live
+                else self.root / ".local" / "model-comparison" / self.run_id)
 
     # -- transports
 
@@ -475,6 +538,9 @@ class Runner:
         if provider == "openai":
             return ct.openai_transport(profile["model"], settings, key=self.env[ct.KEY_ENV["openai"]],
                                        timeout_s=timeout, **options)
+        if provider == "arena":
+            return ct.arena_transport(profile["model"], settings, key=self.env[ct.KEY_ENV["arena"]],
+                                      timeout_s=timeout, **options)
         if provider == "anthropic":
             return ct.anthropic_transport(profile["adapter_profile"], settings, key=self.env[ct.KEY_ENV["anthropic"]],
                                           timeout_s=timeout, **options)
@@ -482,7 +548,7 @@ class Runner:
             return ct.gemini_transport(profile["profile_id"], profile["model"], settings,
                                        key=self.env[ct.KEY_ENV["gemini"]], timeout_s=timeout, **options)
         return ct.local_transport(profile["model"], settings, base_url=self.env[ct.KEY_ENV["local"]],
-                                  key=self.env.get(ct.LOCAL_KEY_ENV) or None, timeout_s=timeout, **options)
+                                  key=ct.key_value(self.env, ct.LOCAL_KEY_ENV), timeout_s=timeout, **options)
 
     def live_blockers(self, profile: dict, now: datetime) -> list[str]:
         """Every reason a live call for this profile would refuse; empty when it may be sent."""
@@ -501,8 +567,13 @@ class Runner:
             if row is None:
                 reasons.append(f"price row is unpriced (sheet revision {revision!r}); dollar limits cannot be "
                                "enforced")
-        if not self.env.get(ct.KEY_ENV[provider]):
-            reasons.append(f"{ct.KEY_ENV[provider]} is not set in the environment")
+        problem = ct.key_problem(self.env, ct.KEY_ENV[provider])  # unset, blank, or a malformed value
+        if problem:
+            reasons.append(problem)
+        if provider == "local" and ct.key_value(self.env, ct.LOCAL_KEY_ENV) is not None:
+            problem = ct.key_problem(self.env, ct.LOCAL_KEY_ENV)  # optional, but never sent malformed
+            if problem:
+                reasons.append(problem)
         try:
             record = ct.load_authorization_record(provider, self.authorization_dir)
             ct.guard_authorization(provider, record, manifest_sha256=self.manifest["manifest_sha256"],
@@ -518,7 +589,8 @@ class Runner:
         if profile["provider"] not in ("anthropic", "gemini") or profile["identity_status"] == "unresolved":
             return []
         probe = dict(self.env)
-        probe.setdefault(ct.KEY_ENV[profile["provider"]], "preflight-placeholder")
+        if ct.key_value(probe, ct.KEY_ENV[profile["provider"]]) is None:
+            probe[ct.KEY_ENV[profile["provider"]]] = "preflight-placeholder"
         saved, self.env = self.env, probe
         try:
             self._live_transport(profile)  # builds and validates; sends nothing
@@ -531,7 +603,8 @@ class Runner:
     def preflight(self) -> list[dict]:
         now = self.wall_fn()
         return [{"profile_id": p["profile_id"], "provider": p["provider"],
-                 "key_variable": ct.KEY_ENV[p["provider"]], "key_present": bool(self.env.get(ct.KEY_ENV[p["provider"]])),
+                 "key_variable": ct.KEY_ENV[p["provider"]],
+                 "key_present": ct.key_value(self.env, ct.KEY_ENV[p["provider"]]) is not None,
                  "live_blockers": self.live_blockers(p, now) + self.adapter_blockers(p)}
                 for p in self.manifest["profiles"]]
 
@@ -558,7 +631,8 @@ class Runner:
                 "requested_model": profile["model"], "observed_model": None, "packet_sha256": cp.body_sha256(body),
                 "observed_model_status": None,
                 "prompt_sha256": None, "raw_sha256": None, "score": None, "spend": None, "sent": False,
-                "latency_ms": None, "attribution": None, "reason_code": None, "reason": None}
+                "latency_ms": None, "attribution": None, "reason_code": None, "reason": None, "http_status": None,
+                "identity_check": None, "identity_source": None, "settings_echo": None}
 
     def _end(self, base: dict, status: str, reason_code: Optional[str], reason: Optional[str], **fields):
         event = {**base, **fields, "status": status, "reason_code": reason_code,
@@ -616,6 +690,13 @@ class Runner:
         except Exception as error:  # noqa: BLE001 - the cell ends `unscorable` with its spend recorded
             return None, error
 
+    @staticmethod
+    def _score_with(text, key: dict) -> tuple:
+        try:
+            return cp.score(text, key), None
+        except Exception as error:  # noqa: BLE001 - the cell stays unscorable, as at call time
+            return None, error
+
     def _call(self, cell: dict, base: dict, profile: dict, transport, prompt: str, reservation: dict, row):
         prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         self.journal.append({"event": "start", "cell_id": base["cell_id"], "cell": cell,
@@ -646,6 +727,8 @@ class Runner:
         counters = result.counters if result else failure.counters
         observed = result.observed_model if result else failure.observed_model
         observed_id, observed_status = self.observed_identity(observed)
+        outcome = result if result else failure
+        identity, echo = getattr(outcome, "identity", None), getattr(outcome, "echo", None)
         record = self._attribution(base, profile, observed, started, completed, counters) if sent else None
         known = (record or {}).get("counters") or ct.null_counters()
         in_t, out_t = known["input_tokens"], known["output_tokens"]
@@ -657,7 +740,11 @@ class Runner:
             spend = {"input_tokens": 0, "output_tokens": 0, "usd": 0.0, "basis": "not-sent"}
         common = dict(sent=sent, attribution=record, prompt_sha256=prompt_sha, raw_sha256=raw_sha, spend=spend,
                       observed_model=None if observed_status == "unobserved" else observed_id,
-                      observed_model_status=observed_status, latency_ms=(record or {}).get("latency_ms"))
+                      observed_model_status=observed_status, latency_ms=(record or {}).get("latency_ms"),
+                      http_status=None if failure is None else failure.http_status, identity_check=identity,
+                      identity_source=None if not sent or observed is None else (
+                          IDENTITY_SOURCE[profile["provider"]] if self.live else "dry-run-mock"),
+                      settings_echo=echo)
         if result:
             scored, error = self._score(result.text)
             if error is not None:
@@ -697,11 +784,14 @@ class Runner:
         if header is None:
             header = {"event": "run-start", "run_id": self.run_id, "mode": "live" if self.live else "dry-run",
                       "manifest_id": self.manifest["manifest_id"], "manifest_sha256": self.manifest["manifest_sha256"],
-                      "started_at": self.wall_fn().isoformat()}
+                      "smoke": self.smoke, "started_at": self.wall_fn().isoformat()}
             self.journal.append(header)
         elif (header["manifest_sha256"] != self.manifest["manifest_sha256"]
               or header["mode"] != ("live" if self.live else "dry-run")):
             raise RunRefused("this run id was started with a different manifest digest or mode; start a new run")
+        elif bool(header.get("smoke", False)) != self.smoke:
+            raise RunRefused(f"this run id was started {'as' if header.get('smoke') else 'without'} --smoke; a "
+                             "smoke run and a full run never share a run id: start a new run id")
         run_start = datetime.fromisoformat(header["started_at"])
         ends = self.journal.ends()
         for cell_id, start in self.journal.starts().items():
@@ -723,6 +813,48 @@ class Runner:
         return AuthorizationLedger(self.private_root, provider, self.manifest["manifest_sha256"],
                                    record["approved_at"], self._guard)
 
+    def _provider_stops(self) -> dict:
+        """provider -> the journaled end that stopped it: a 401/402/403 before any answered cell of that
+        provider in this run id. Read from the journal, so a resume keeps the stop."""
+        stops, answered = {}, set()
+        for event in self.journal.events:
+            if event["event"] != "end":
+                continue
+            provider = event["provider"]
+            if answered_cell(event):
+                answered.add(provider)
+            elif (event.get("http_status") in STOP_HTTP_STATUSES and provider not in answered
+                  and provider not in stops):
+                stops[provider] = event
+        return stops
+
+    def _profile_stops(self) -> dict:
+        """profile id -> the journaled end that stopped it: an HTTP 400/404/422 before any answered cell of that
+        profile, or an answer from another model (identity-mismatch) at any time. Read from the journal, so a
+        resume keeps the stop."""
+        stops, answered = {}, set()
+        for event in self.journal.events:
+            if event["event"] != "end" or event["profile_id"] in stops:
+                continue
+            pid = event["profile_id"]
+            if event.get("identity_check") == "mismatch":
+                stops[pid] = event
+            elif answered_cell(event):
+                answered.add(pid)
+            elif event.get("http_status") in PROFILE_STOP_HTTP_STATUSES and pid not in answered:
+                stops[pid] = event
+        return stops
+
+    @staticmethod
+    def _profile_stop_reason(profile_id: str, stopped: dict) -> str:
+        if stopped.get("identity_check") == "mismatch":
+            why = "answered as a model other than the requested one (identity-mismatch)"
+        else:
+            why = (f"returned HTTP {stopped['http_status']} before any of its cells was answered (a bad or "
+                   "unsupported model id, a malformed request, or a rate limit or exhausted quota)")
+        return (f"{profile_id} {why} on {stopped['cell_id']}; the profile is stopped for this run and this cell "
+                "was not sent")
+
     def _run_cells(self, ends, totals, run_start) -> None:
         stop = None
         for cell in self.schedule:
@@ -737,6 +869,22 @@ class Runner:
             now = self.wall_fn()
             if profile["identity_status"] == "unresolved":
                 self._end(base, "refused", "unresolved-model", "model identity is unresolved in the manifest")
+                continue
+            stopped = self._provider_stops().get(profile["provider"])
+            if stopped is not None:
+                self._end(base, "refused", "provider-stopped",
+                          f"{profile['provider']} returned HTTP {stopped['http_status']} on {stopped['cell_id']} "
+                          "before any of its cells was answered (a rejected key, missing credit or access); the "
+                          "provider is stopped for this run and this cell was not sent")
+                continue
+            profile_stop = self._profile_stops().get(profile["profile_id"])
+            if profile_stop is not None:
+                self._end(base, "refused", "profile-stopped", self._profile_stop_reason(profile["profile_id"],
+                                                                                         profile_stop))
+                continue
+            if self.smoke and cell_id not in self.smoke_cells:
+                self._end(base, "not-run", "smoke-only",
+                          "smoke run: only the first scheduled cell of each profile is sent")
                 continue
             if self.live:
                 blockers = self.live_blockers(profile, now)
@@ -780,6 +928,105 @@ class Runner:
             for name in totals:
                 totals[name] += settled[name]
 
+    # -- re-score
+
+    def _raw_text(self, end: dict):
+        """The answer text of a journaled cell, from its private raw file, checked against the journaled sha256."""
+        path = self.run_dir / "raw" / f"{end['cell_id']}.json"
+        self._guard(path.parent)
+        try:
+            fd = _open_private(path, os.O_RDONLY)
+        except FileNotFoundError:
+            raise RunRefused(f"the raw response for {end['cell_id']} is missing; nothing is re-scored") from None
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read()
+        if hashlib.sha256(data).hexdigest() != end["raw_sha256"]:
+            raise RunRefused(f"the raw response for {end['cell_id']} does not match its journaled sha256; nothing "
+                             "is re-scored")
+        return json.loads(data.decode("utf-8")).get("text")
+
+    def rescore(self, key_path: Optional[Path] = None, key_sha256: Optional[str] = None) -> dict:
+        """Re-score every completed cell from its private raw file with the current scorer and a pinned key.
+
+        The key defaults to the manifest's (path and sha256); another key needs its sha256. Writes
+        `cells-rescore-<utc>.jsonl` and `report-rescore-<utc>.md` next to the original evidence, which is never
+        rewritten. Builds no transport and contacts no provider. Cells recorded unscored on purpose
+        (identity-mismatch) stay unscored; every raw file is checked against its journaled sha256 first.
+        """
+        if key_path is None:
+            key_path = self.root / self.manifest["answer_key"]["path"]
+            key_sha256 = self.manifest["answer_key"]["sha256"]
+        elif not key_sha256:
+            raise RunRefused("a re-score key other than the manifest's needs --key-sha256: it is pinned by digest")
+        try:
+            key = cp.load_key(Path(key_path), key_sha256)
+        except cp.PacketError as error:
+            raise RunRefused(f"re-score key refused: {error}") from None
+        if not self.journal.path.exists():  # before the lock, which would create an empty journal
+            raise RunRefused(f"no journal for run {self.run_id!r} in this private directory; nothing to "
+                             "re-score")
+        with self.journal.locked():  # never while a run on this id is writing
+            header = self.journal.first("run-start")
+            if header is None:
+                raise RunRefused(f"no journal for run {self.run_id!r} in this private directory; nothing to "
+                                 "re-score")
+            if header["manifest_sha256"] != self.manifest["manifest_sha256"]:
+                raise RunRefused("this run id was recorded under a different manifest digest")
+            if not self._evidence_explicit:
+                self.evidence_dir = Path(self._default_evidence(header["mode"] == "live"))
+            existing = self.evidence_dir / "run.json"
+            try:
+                found = json.loads(existing.read_text(encoding="utf-8")).get("run_id")
+            except (OSError, ValueError, AttributeError):
+                found = None
+            if found != self.run_id:
+                raise RunRefused(f"{self.evidence_dir} holds no exported evidence for {self.run_id!r}; a re-score "
+                                 "writes next to it")
+            try:
+                lines = (self.evidence_dir / "cells.jsonl").read_text(encoding="utf-8").splitlines()
+                exported = {c["cell_id"]: c.get("raw_sha256") for c in (json.loads(x) for x in lines if x.strip())}
+            except (OSError, ValueError, KeyError, TypeError):
+                raise RunRefused(f"{self.evidence_dir}/cells.jsonl is unreadable; nothing is re-scored") from None
+            cells, rescored = [], 0
+            for end in sorted(self.journal.ends().values(), key=lambda e: e["sequence"]):
+                if (end["status"] == "completed" and end.get("reason_code") in (None, "unscorable")
+                        and end.get("raw_sha256")):
+                    # the raw file must match the journal (checked in _raw_text) and the exported, committed
+                    # cells.jsonl: a raw file and journal rewritten together still disagree with the export
+                    if exported.get(end["cell_id"]) != end["raw_sha256"]:
+                        raise RunRefused(f"the raw response for {end['cell_id']} does not match the raw_sha256 in "
+                                         "the exported cells.jsonl (or the cell is not exported); nothing is "
+                                         "re-scored")
+                    scored, error = self._score_with(self._raw_text(end), key)
+                    end = {**end, "score": scored, "reason_code": None if error is None else "unscorable",
+                           "reason": None if error is None else
+                           f"the scorer raised {type(error).__name__} on re-score; the answer is kept privately"}
+                    rescored += 1
+                cells.append(guard_export(end))
+        stamp = self.wall_fn().strftime("%Y%m%dT%H%M%SZ")
+        cells_path = self.evidence_dir / f"cells-rescore-{stamp}.jsonl"
+        report_path = self.evidence_dir / f"report-rescore-{stamp}.md"
+        if cells_path.exists() or report_path.exists():
+            raise RunRefused(f"a re-score stamped {stamp} already exists; it is never overwritten")
+        try:
+            import comparison_report as cr
+        except ImportError:
+            from tools import comparison_report as cr
+        shown = Path(key_path)
+        with contextlib.suppress(ValueError):
+            shown = shown.resolve().relative_to(self.root.resolve())
+        note = (f"> **Re-score** at {self.wall_fn().isoformat()}: {rescored} completed cell(s) re-scored from their "
+                f"private raw responses (each checked against its journaled sha256) with the current scorer and "
+                f"the answer key `{shown.name}` (`{key_sha256}`). The original `report.md` and `cells.jsonl` are "
+                "unchanged, and no provider was contacted. Cells recorded unscored on purpose "
+                "(`identity-mismatch`) stay unscored.")
+        body = "".join(json.dumps(c, sort_keys=True) + "\n" for c in cells)
+        report = cr.build_report(self.evidence_dir, cells=cells, note=note)
+        cells_path.write_text(body, encoding="utf-8")
+        report_path.write_text(report, encoding="utf-8")
+        return {"run_id": self.run_id, "rescored": rescored, "key_sha256": key_sha256,
+                "cells": str(cells_path), "report": str(report_path)}
+
     # -- export
 
     def export(self) -> dict:
@@ -795,6 +1042,7 @@ class Runner:
             prices[profile["profile_id"]] = {
                 "price_revision": revision, "sheet": (profile["price"] or {}).get("sheet"), "row": row}
         run = {"schema_version": 1, "run_id": self.run_id, "mode": header["mode"],
+               "smoke": bool(header.get("smoke", False)),
                "manifest_id": self.manifest["manifest_id"], "manifest_sha256": self.manifest["manifest_sha256"],
                "task_set_sha256": self.manifest["task_set"]["sha256"],
                "answer_key_sha256": self.manifest["answer_key"]["sha256"],
@@ -822,6 +1070,22 @@ class Runner:
         return run
 
 
+def render_manual(manifest_path: Path, order_id: str, cell_id: str, root: Path = REPO_ROOT) -> str:
+    """The exact prompt a harness cell with this id and order condition would send, for a manual arm.
+
+    Built as the runner builds it (cell header + the order condition's packet body) and passed through the
+    sealed-key guard. No key is printed, nothing is sent and nothing is recorded.
+    """
+    manifest, checked = cm.load_manifest(Path(manifest_path), root)
+    orders = {o["id"]: o for o in manifest["order_conditions"]}
+    if order_id not in orders:
+        raise RunRefused(f"order condition must be one of {sorted(orders)}")
+    body = cp.render_body(checked["tasks"], orders[order_id]["case_order"], checked["policy"])
+    prompt = cp.render_prompt(body, cell_id)
+    key = cp.load_key(root / manifest["answer_key"]["path"], manifest["answer_key"]["sha256"])
+    return cp.guard_sealed(prompt, key)
+
+
 def guard_export(end: dict) -> dict:
     """A cell's tracked projection: whitelisted fields, short strings, score counts only."""
     cell = {k: end.get(k) for k in CELL_EXPORT_FIELDS}
@@ -833,24 +1097,45 @@ def guard_export(end: dict) -> dict:
         score = cell["score"]
         cell["score"] = {"dimensions": score["dimensions"], "envelope": score["envelope"],
                          "mismatch_ids": score["mismatch_ids"]}
+        if "cases" in score:  # per-case counts only, for the case-clustered intervals
+            cell["score"]["cases"] = score["cases"]
     return cell
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Frozen model comparison runner (dry run unless --live)")
-    parser.add_argument("command", choices=["run", "preflight"])
+    parser.add_argument("command", choices=["run", "preflight", "rescore", "render"])
     parser.add_argument("--manifest", type=Path, default=cm.MANIFEST_PATH)
     parser.add_argument("--live", action="store_true", help="send real provider requests (needs keys and "
                         "qualified authorization records)")
     parser.add_argument("--private-dir", type=Path, default=None)
     parser.add_argument("--evidence-dir", type=Path, default=None)
     parser.add_argument("--run-id", default=None, help="resume this run id (never re-sends a recorded cell)")
+    parser.add_argument("--smoke", action="store_true", help="send only the first scheduled cell of each resolved "
+                        "profile; the evidence and report say smoke")
+    parser.add_argument("--key", type=Path, default=None, help="rescore: an answer key other than the manifest's")
+    parser.add_argument("--key-sha256", default=None, help="rescore: that key's sha256 (required with --key)")
+    parser.add_argument("--order", default="canonical", help="render: the order condition (default canonical)")
+    parser.add_argument("--cell-id", default=None, help="render: the cell id the prompt's header names")
     args = parser.parse_args(argv)
+    if args.command == "render":
+        try:
+            sys.stdout.write(render_manual(args.manifest, args.order, args.cell_id or ""))
+        except (RunRefused, cm.ManifestError, cp.PacketError) as error:
+            print(f"comparison_runner: REFUSED - {error}", file=sys.stderr)
+            return 2
+        return 0
+    if args.command == "rescore" and not args.run_id:
+        print("comparison_runner: REFUSED - rescore needs --run-id", file=sys.stderr)
+        return 2
     try:
         runner = Runner(manifest_path=args.manifest, live=args.live, private_dir=args.private_dir,
-                        evidence_dir=args.evidence_dir, run_id=args.run_id)
+                        evidence_dir=args.evidence_dir, run_id=args.run_id, smoke=args.smoke)
         if args.command == "preflight":
             print(json.dumps(runner.preflight(), indent=1))
+            return 0
+        if args.command == "rescore":
+            print(json.dumps(runner.rescore(key_path=args.key, key_sha256=args.key_sha256), indent=1))
             return 0
         summary = runner.run()
     except KeyboardInterrupt:
@@ -859,8 +1144,8 @@ def main(argv=None) -> int:
     except (RunRefused, cm.ManifestError, cp.PacketError, ua.AttributionError) as error:
         print(f"comparison_runner: REFUSED - {error}", file=sys.stderr)
         return 2
-    print(json.dumps({k: summary[k] for k in ("run_id", "mode", "planned_cells", "recorded_cells", "complete",
-                                              "status_counts")}, indent=1))
+    print(json.dumps({k: summary[k] for k in ("run_id", "mode", "smoke", "planned_cells", "recorded_cells",
+                                              "complete", "status_counts")}, indent=1))
     print(f"evidence: {runner.evidence_dir}\nprivate raw responses: {runner.run_dir}")
     return 0
 

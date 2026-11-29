@@ -1,0 +1,15 @@
+{
+ "_comment": "Gemini Developer API list rates, USD per million tokens, for the row manifest-v2 uses. The owner's key is on the free tier (\"Free of charge\"), so the actual cost is expected to be $0; this row is the worst-case guard the runner reserves against. The paid-tier rates double on 2027-01-01: re-check this row after that date, and a changed rate is a new revision and a new manifest.",
+ "revision": "gemini-api-pricing-2026-11-29",
+ "currency": "USD",
+ "source": "https://ai.google.dev/gemini-api/docs/pricing, fetched 2026-11-29 (by the lead, not re-fetched here)",
+ "profiles": {
+  "gemini-3.6-flash": {
+   "model": "gemini-3.6-flash",
+   "input_rate_per_mtok": 0.75,
+   "output_rate_per_mtok": 3.75,
+   "bounds_source": "https://ai.google.dev/gemini-api/docs/pricing, fetched 2026-11-29: paid tier input \"$0.75 through December 31, 2026. $1.50 starting January 1, 2027.\"; output, including thinking tokens, \"$3.75 through December 31, 2026. $7.50 starting January 1, 2027.\"; free tier \"Free of charge\". Thinking tokens count as output at the output rate.",
+   "tier_note": "the owner's key is on the free tier: expected cost $0; these paid-tier rates are the worst-case guard until 2026-12-31 and must be re-checked after 2027-01-01, when they double"
+  }
+ }
+}

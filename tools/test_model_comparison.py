@@ -21,6 +21,13 @@ folder. What this pins:
     exported evidence holds whitelisted metadata only;
   * the report states sample-size limits, names no winner and dates dollars by
     price revision.
+  * Arena: the Responses key set at the pinned endpoint, router models refused,
+    a 402 recorded with no key or body, and manifest-v2's pins, prices and worst
+    case; a 401/402/403 before any answer stops its provider.
+  * the gap audit and break test of 2026-11-29: a 400/404/422 stops its profile,
+    `--smoke`, the identity check (exact id or one dated suffix; anything else is
+    an unscored identity-mismatch that stops the profile), the echoed reasoning
+    effort, nonzero cached input in the report.
 
 `GuardRemoval` patches each guard out and shows the test that pins it then fails.
 """
@@ -31,8 +38,10 @@ import copy
 import hashlib
 import io
 import json
+import math
 import os
 import shutil
+import statistics
 import sys
 import tempfile
 import unittest
@@ -65,7 +74,7 @@ KEY = cp.load_key()
 TASKS = cp.load_task_set()
 PERFECT = json.dumps({"answers": cp.perfect_answers(KEY)})
 ENV = {"OPENAI_API_KEY": "test-openai", "ANTHROPIC_API_KEY": "test-anthro", "GEMINI_API_KEY": "test-gemini",
-       "LOCAL_LLM_BASE_URL": "http://127.0.0.1:8080/v1"}
+       "ARENA_API_KEY": "test-arena", "LOCAL_LLM_BASE_URL": "http://127.0.0.1:8080/v1"}
 CANARY = "CANARY-ANSWER-TEXT-7f3e"
 
 
@@ -81,8 +90,8 @@ class Response:
     def __exit__(self, *exc):
         return False
 
-    def read(self):
-        return self.body
+    def read(self, size=-1):  # as http.client.HTTPResponse.read: at most `size` bytes when given
+        return self.body if size is None or size < 0 else self.body[:size]
 
 
 class FakeHTTP:
@@ -173,6 +182,17 @@ def test_profiles():
     ]
 
 
+def arena_profile(profile_id="arena-test", model="gpt-6-luna", settings=None):
+    return {"profile_id": profile_id, "provider": "arena", "model": model, "identity_status": "requested-alias",
+            "adapter_profile": None,
+            "settings": settings or {"max_output_tokens": 2000, "reasoning_effort": "medium"},
+            "price": {"sheet": "tools/comparison/prices-arena.json", "row": profile_id}, "local": None, "notes": []}
+
+
+def http_error(code, body=b"private body text"):
+    return urllib.error.HTTPError("https://api.arena.ai/v1/responses", code, "x", None, io.BytesIO(body))
+
+
 class Fixture:
     """A temporary repository root with the comparison files, a frozen test manifest and qualified records."""
 
@@ -187,7 +207,11 @@ class Fixture:
                       "gpt-test": {"model": "gpt-test-model", "input_rate_per_mtok": 1.0, "output_rate_per_mtok": 4.0}}},
                   "tools/comparison/prices-gemini.json": {"revision": "gemini-test-1", "currency": "USD", "profiles": {
                       "gemini-test": {"model": "gemini-test-model", "input_rate_per_mtok": 1.0,
-                                      "output_rate_per_mtok": 5.0}}}}
+                                      "output_rate_per_mtok": 5.0}}},
+                  "tools/comparison/prices-arena.json": {"revision": "arena-test-1", "currency": "USD", "profiles": {
+                      "arena-test": {"model": "gpt-6-luna", "input_rate_per_mtok": 0.1, "output_rate_per_mtok": 0.5},
+                      "arena-open-test": {"model": "deepseek-v4p1-flash-1017", "input_rate_per_mtok": 0.3,
+                                          "output_rate_per_mtok": 1.2}}}}
         for name, sheet in sheets.items():
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             (self.root / name).write_text(json.dumps(sheet), encoding="utf-8")
@@ -221,7 +245,8 @@ class Fixture:
         self.private = tmp / "private"
         self.evidence = tmp / "evidence"
         self.http = {"openai": FakeHTTP(lambda body: openai_doc()), "gemini": FakeHTTP(lambda body: gemini_doc()),
-                     "local": FakeHTTP(lambda body: local_doc())}
+                     "local": FakeHTTP(lambda body: local_doc()),
+                     "arena": FakeHTTP(lambda body: openai_doc(model=body["model"]))}
         self.anthropic_payloads = []
 
     def write_record(self, provider, **overrides):
@@ -237,6 +262,7 @@ class Fixture:
 
     def options(self):
         return {"openai": {"opener": self.http["openai"]}, "local": {"opener": self.http["local"]},
+                "arena": {"opener": self.http["arena"]},
                 "gemini": {"authorization_path": self.gemini_record, "opener": self.http["gemini"]},
                 "anthropic": {"qualification_path": self.qualification, "prices_path": self.billing_prices,
                               "now_fn": lambda: 1500}}
@@ -618,7 +644,7 @@ class Refusals(Temp):
         fx = self.fixture()
         with fx.anthropic_post():
             fx.runner(live=False).run()
-        self.assertEqual([len(h.requests) for h in fx.http.values()] + [len(fx.anthropic_payloads)], [0, 0, 0, 0])
+        self.assertEqual([len(h.requests) for h in fx.http.values()] + [len(fx.anthropic_payloads)], [0] * 5)
 
     def assert_all_refused(self, fx, runner, needle):
         trap = mock.Mock(side_effect=AssertionError("transport factory reached"))
@@ -1223,7 +1249,9 @@ class RunnerReview(Temp):
         self.assertEqual((cell["observed_model_status"], cell["observed_model"]), ("invalid", "unobserved"))
         self.assertEqual(cell["spend"]["basis"], "observed")
         self.assertNotIn("gpt test model", "".join(p.read_text() for p in fx.evidence.iterdir()))
-        self.assertIn("10 call(s) returned a model id that is not a visible ASCII token",
+        # not the requested id either: an unscored identity-mismatch that stops the profile (G2)
+        self.assertEqual((cell["status"], cell["reason_code"]), ("completed", "identity-mismatch"))
+        self.assertIn("1 call(s) returned a model id that is not a visible ASCII token",
                       (fx.evidence / "report.md").read_text())
 
     def test_a_scorer_error_ends_the_cell_unscorable_with_its_spend(self):
@@ -1428,6 +1456,1572 @@ class ThirdReview(Temp):
             self.assertEqual((cell["reason_code"], cell["observed_model"]), ("adapter-refused", None))
             raw = json.loads((fx2.private / "mc-test-run" / "raw" / f"{cell['cell_id']}.json").read_text())
             self.assertIsNone(raw["response"])
+
+
+# --------------------------------------------------------------------------- Arena gateway
+
+MANIFEST_V1_SHA256 = "c8b2af112a28b184039a616333f9aac5d91e79aa9122af5aebcffb2e89796dcb"
+V2_PATH = TOOLS / "comparison" / "manifest-v2.json"
+# Arena dashboard Models page, owner's screenshot, 2026-11-29 (input, output USD per million tokens)
+ARENA_RATES = {"gpt-6-luna": (0.10, 0.50), "gpt-6.1-sol": (2, 10), "gpt-6-astra": (10, 50),
+               "deepseek-v4p1-flash-1017": (0.30, 1.20)}
+BUDGETS = {"arena": 50, "anthropic": 18}
+
+
+class Arena(Temp):
+    def arena_fx(self, profiles=None, **kwargs) -> Fixture:
+        return Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=profiles or [arena_profile()], **kwargs)
+
+    def private_text(self, fx) -> str:
+        return "".join(p.read_text(errors="replace") for p in fx.private.rglob("*") if p.is_file())
+
+    def test_the_arena_payload_is_the_responses_key_set(self):
+        payload = ct.arena_payload("gpt-6-luna", "hello", {"max_output_tokens": 10, "reasoning_effort": "medium"})
+        self.assertEqual(payload, {"model": "gpt-6-luna", "input": "hello", "max_output_tokens": 10, "store": False,
+                                   "reasoning": {"effort": "medium"}})
+        payload = ct.arena_payload("deepseek-v4p1-flash-1017", "hello", {"max_output_tokens": 10})
+        self.assertEqual(set(payload), {"model", "input", "max_output_tokens", "store"})
+        for extra in ({"temperature": 0}, {"system": "x"}, {"cache_control": {}}, {"instructions": "x"}):
+            with self.subTest(extra=extra), self.assertRaises(ct.TransportFailure):
+                ct.arena_payload("gpt-6-luna", "hello", {"max_output_tokens": 10, **extra})
+
+    def test_a_live_arena_run_posts_only_to_the_pinned_endpoint_with_the_arena_key(self):
+        self.assertEqual(ct.ENDPOINTS["arena"], "https://api.arena.ai/v1/responses")
+        self.assertEqual(ct.KEY_ENV["arena"], "ARENA_API_KEY")
+        fx = self.arena_fx()
+        summary = fx.runner().run()
+        self.assertEqual(summary["status_counts"]["completed"], 10)
+        requests = fx.http["arena"].requests
+        self.assertEqual(len(requests), 10)
+        for request in requests:
+            self.assertEqual(request["url"], "https://api.arena.ai/v1/responses")
+            self.assertEqual(request["headers"]["authorization"], "Bearer test-arena")
+            self.assertEqual(set(request["body"]), {"model", "input", "max_output_tokens", "store", "reasoning"})
+            self.assertIs(request["body"]["store"], False)
+            self.assertNotIn("cache_control", json.dumps(request["body"]))
+        self.assertTrue(all(c["provider"] == "arena" and c["score"] for c in fx.cells()))
+
+    def test_the_arena_record_pins_its_endpoint(self):
+        for endpoint in ("https://api.arena.ai/v1/chat/completions", "https://api.arena.ai/v1",
+                         ct.OPENAI_ENDPOINT, None):
+            with self.subTest(endpoint=endpoint):
+                fx = self.arena_fx()
+                fx.write_record("arena", endpoint=endpoint)
+                fx.runner().run()
+                self.assertTrue(all(c["status"] == "refused" and "known endpoint" in c["reason"]
+                                    for c in fx.cells()))
+                self.assertEqual(fx.http["arena"].requests, [])
+
+    def test_an_unqualified_arena_record_refuses(self):
+        record = ct.load_authorization_record("arena")
+        self.assertEqual((record["status"], record["endpoint"]), ("unqualified", None))
+        with self.assertRaisesRegex(ct.TransportFailure, "'unqualified'"):
+            ct.guard_authorization("arena", record, manifest_sha256="0" * 64, profile_id="x", endpoint=None,
+                                   now=datetime.now(timezone.utc))
+        fx = self.arena_fx(qualify=False)
+        fx.runner().run()
+        self.assertTrue(all(c["status"] == "refused" and "'unqualified'" in c["reason"] for c in fx.cells()))
+        self.assertEqual(fx.http["arena"].requests, [])
+
+    def test_a_router_model_is_refused_at_validation(self):
+        for model in ("coding-router-preview", "claude-coding-router-preview", "any-router-preview",
+                      "arena-router"):
+            def edit(doc, model=model):
+                doc["profiles"][0]["model"] = model
+            with self.subTest(model=model):
+                with self.assertRaisesRegex(cm.ManifestError, "router"):
+                    Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[arena_profile()], edit=edit)
+                with self.assertRaisesRegex(ct.TransportFailure, "router"):
+                    ct.arena_transport(model, {"max_output_tokens": 10}, key="k", timeout_s=1, opener=NoNetwork())
+
+    def test_a_402_is_a_failed_cell_with_no_key_or_body_leak(self):
+        fx = self.arena_fx()
+        body = json.dumps({"error": {"code": "paid_credits_required", "message": CANARY}}).encode("utf-8")
+        fx.http["arena"].respond = lambda b: http_error(402, body)
+        fx.runner().run()
+        failed = [c for c in fx.cells() if c["status"] == "failed"]
+        self.assertEqual(len(failed), 1)
+        cell = failed[0]
+        self.assertEqual((cell["reason_code"], cell["sent"]), ("http-error", True))
+        self.assertIn("402", cell["reason"])
+        self.assertEqual(cell["spend"]["basis"], "reservation-kept-usage-unknown")
+        exported = "".join(p.read_text() for p in fx.evidence.iterdir())
+        for needle in ("test-arena", "paid_credits_required", CANARY):
+            self.assertNotIn(needle, exported)
+            self.assertNotIn(needle, self.private_text(fx))
+
+    def test_provider_status_text_never_reaches_the_exported_reason(self):
+        incomplete = openai_doc(model="gpt-6-luna", status="incomplete")
+        incomplete["incomplete_details"] = {"reason": CANARY + " a sentence from the response"}
+        cases = {"incomplete": incomplete, "status": openai_doc(model="gpt-6-luna", status=CANARY + " text"),
+                 "known": openai_doc(model="gpt-6-luna", status="incomplete")}
+        for name, doc in cases.items():
+            with self.subTest(case=name):
+                fx = self.arena_fx()
+                fx.http["arena"].respond = lambda b, doc=doc: doc
+                fx.runner().run()
+                reasons = {c["reason"] for c in fx.cells()}
+                self.assertFalse(any(CANARY in r for r in reasons))
+                if name == "known":
+                    self.assertTrue(all("(max_output_tokens)" in r for r in reasons))
+                else:
+                    self.assertTrue(all("<unrecognized>" in r for r in reasons))
+
+    def test_preflight_names_the_arena_key_variable(self):
+        fx = self.arena_fx()
+        missing = fx.runner(env={}).preflight()[0]
+        self.assertEqual((missing["key_variable"], missing["key_present"]), ("ARENA_API_KEY", False))
+        self.assertIn("ARENA_API_KEY is not set in the environment", missing["live_blockers"])
+        ready = fx.runner(run_id="mc-other").preflight()[0]
+        self.assertEqual((ready["key_present"], ready["live_blockers"]), (True, []))
+
+
+class ProviderStop(Temp):
+    def two_providers(self) -> Fixture:
+        return Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[arena_profile(), test_profiles()[0]])
+
+    def test_a_401_402_or_403_before_any_answer_stops_the_provider(self):
+        for code in (401, 402, 403):
+            with self.subTest(code=code):
+                fx = self.two_providers()
+                fx.http["arena"].respond = lambda b, code=code: http_error(code)
+                fx.runner().run()
+                arena = [c for c in fx.cells() if c["provider"] == "arena"]
+                self.assertEqual(len(fx.http["arena"].requests), 1)
+                self.assertEqual(sorted(c["status"] for c in arena), ["failed"] + ["refused"] * 9)
+                stopped = [c for c in arena if c["status"] == "refused"]
+                self.assertTrue(all(c["reason_code"] == "provider-stopped" and not c["sent"]
+                                    and f"HTTP {code}" in c["reason"] for c in stopped))
+                self.assertEqual(len([r for r in fx.records() if r["requested_model"] == "gpt-6-luna"]), 1)
+                self.assertEqual(len(fx.http["openai"].requests), 10)  # only that provider stops
+
+    def test_the_stop_reserves_no_further_allowance(self):
+        fx = self.two_providers()
+        fx.http["arena"].respond = lambda b: http_error(401)
+        fx.runner().run()
+        ledger = next((fx.private / rn.LEDGER_DIR).glob("arena-*.jsonl")).read_text().splitlines()
+        self.assertEqual(sum(1 for line in ledger if json.loads(line)["event"] == "reserve"), 1)
+
+    def test_an_auth_error_after_an_answer_does_not_stop_the_provider(self):
+        fx = self.two_providers()
+        calls = []
+
+        def respond(body):
+            calls.append(1)
+            return openai_doc(model=body["model"]) if len(calls) == 1 else http_error(402)
+        fx.http["arena"].respond = respond
+        fx.runner().run()
+        arena = [c for c in fx.cells() if c["provider"] == "arena"]
+        self.assertEqual(len(fx.http["arena"].requests), 10)
+        self.assertEqual(sorted(c["status"] for c in arena), ["completed"] + ["failed"] * 9)
+
+    def test_other_http_errors_do_not_stop_the_provider(self):
+        # a 429 stops its profile (QuotaStop); a 5xx stops nothing
+        for code in (500, 503):
+            with self.subTest(code=code):
+                fx = self.two_providers()
+                fx.http["arena"].respond = lambda b, code=code: http_error(code)
+                fx.runner().run()
+                self.assertEqual(len(fx.http["arena"].requests), 10)
+
+    def test_the_stop_survives_a_resume(self):
+        fx = self.two_providers()
+        state = {"arena": 0, "crashed": False}
+
+        def factory(profile):
+            def call(prompt):
+                if profile["provider"] == "arena":
+                    state["arena"] += 1
+                    raise ct.TransportFailure("provider HTTP request failed with status 401; usage is unknown",
+                                              reason="http-error", sent=True, http_status=401)
+                if state["arena"] and not state["crashed"]:
+                    state["crashed"] = True
+                    raise SystemExit("simulated process death")
+                return ct.CallResult(PERFECT, "x", ct.null_counters(), "completed", "stop", {})
+            return call
+        with self.assertRaises(SystemExit):
+            fx.runner(transport_factory=factory).run()
+        self.assertTrue(state["crashed"])
+        fx.runner(transport_factory=factory).run()
+        self.assertEqual(state["arena"], 1)
+        arena = [c for c in fx.cells() if c["provider"] == "arena"]
+        self.assertEqual(sum(1 for c in arena if c["reason_code"] == "provider-stopped"), 9)
+
+
+class ManifestV2(Temp):
+    def load(self):
+        v1 = json.loads(cm.MANIFEST_PATH.read_text(encoding="utf-8"))
+        v2, checked = cm.load_manifest(V2_PATH)
+        return v1, v2, checked
+
+    def test_v2_is_frozen_and_valid_and_v1_is_untouched(self):
+        v1, v2, checked = self.load()
+        self.assertEqual(cm.load_manifest()[0]["manifest_sha256"], MANIFEST_V1_SHA256)
+        self.assertEqual((v2["manifest_id"], v2["status"]), ("holdshort-model-comparison-v2", "frozen"))
+        self.assertNotEqual(v2["manifest_sha256"], v1["manifest_sha256"])
+        self.assertEqual(len(checked["schedule"]), 80)
+        self.assertEqual(cm.main(["check", "--manifest", str(V2_PATH)]), 0)
+
+    def test_v2_keeps_v1_except_the_arena_moves(self):
+        v1, v2, _ = self.load()
+        for name in ("issues", "task_set", "answer_key", "policy_sources", "order_conditions", "repeats",
+                     "schedule_seed", "protocol"):
+            self.assertEqual(v2[name], v1[name], name)
+        # the refreezes raised the wall-clock limit (G12) and max_usd over the new worst case (S2-2)
+        changed = ("max_wall_seconds", "max_usd")
+        self.assertEqual({k: v for k, v in v2["run_limits"].items() if k not in changed},
+                         {k: v for k, v in v1["run_limits"].items() if k not in changed})
+        self.assertEqual((v1["run_limits"]["max_wall_seconds"], v2["run_limits"]["max_wall_seconds"]), (14400, 28800))
+        self.assertEqual((v1["run_limits"]["max_usd"], v2["run_limits"]["max_usd"]), (25, 27))
+        old = {p["profile_id"]: p for p in v1["profiles"]}
+        new = {p["profile_id"]: p for p in v2["profiles"]}
+        for pid in ("claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"):
+            # only the output ceiling (8000 -> 16000, S2-2) and the thinking wording changed
+            self.assertEqual({k: v for k, v in new[pid].items() if k not in ("settings", "notes")},
+                             {k: v for k, v in old[pid].items() if k not in ("settings", "notes")}, pid)
+            self.assertEqual((old[pid]["settings"], new[pid]["settings"]),
+                             ({"max_output_tokens": 8000}, {"max_output_tokens": 16000}), pid)
+        self.assertIn("gemini-unresolved", old)
+        self.assertNotIn("gemini-unresolved", new)  # resolved to gemini-3.6-flash (GeminiResolved)
+        self.assertEqual(v2["price_sheets"]["tools/prices-2.json"], v1["price_sheets"]["tools/prices-2.json"])
+        for pid in ("gpt-6-luna-medium", "gpt-6.1-sol-medium", "gpt-6-astra-medium"):
+            self.assertEqual((new[pid]["provider"], new[pid]["model"], new[pid]["settings"]),
+                             ("arena", old[pid]["model"], {"max_output_tokens": 16000, "reasoning_effort": "medium"}))
+            self.assertEqual(new[pid]["price"], {"sheet": "tools/comparison/prices-arena.json", "row": pid})
+        open_weight = new["deepseek-v4p1-flash-1017"]
+        self.assertEqual((open_weight["provider"], open_weight["model"]), ("arena", "deepseek-v4p1-flash-1017"))
+        self.assertEqual(sorted({p["provider"] for p in v2["profiles"]}), ["anthropic", "arena", "gemini"])
+        self.assertEqual(len(v2["profiles"]), len(v1["profiles"]))
+
+    def test_v2_prices_are_the_dashboard_rates(self):
+        _, v2, _ = self.load()
+        sheet = json.loads((REPO / "tools/comparison/prices-arena.json").read_text(encoding="utf-8"))
+        self.assertEqual(sheet["revision"], "arena-dashboard-2026-11-29")
+        self.assertEqual(v2["price_sheets"]["tools/comparison/prices-arena.json"]["revision"], sheet["revision"])
+        for profile in v2["profiles"]:
+            if profile["provider"] != "arena":
+                continue
+            row = sheet["profiles"][profile["price"]["row"]]
+            self.assertEqual((row["model"], (row["input_rate_per_mtok"], row["output_rate_per_mtok"])),
+                             (profile["model"], ARENA_RATES[profile["model"]]))
+            self.assertIn("owner's screenshot, 2026-11-29", row["bounds_source"])
+
+    def worst_case(self):
+        runner = rn.Runner(manifest_path=V2_PATH, live=False, env={}, private_dir=self.tmp / "p",
+                           evidence_dir=self.tmp / "e", run_id="r" * 80)  # the longest run id
+        totals = {}
+        for cell in runner.schedule:
+            profile = runner.profiles[cell["profile_id"]]
+            if profile["identity_status"] == "unresolved":
+                continue  # a recorded refusal: nothing is reserved or sent
+            prompt = cp.render_prompt(runner.bodies[cell["order_condition"]], runner._cell_id(cell))
+            _, row = rn.price_row(runner.manifest, profile, REPO)
+            usd = rn._usd(row, len(prompt.encode("utf-8")), profile["settings"]["max_output_tokens"])
+            totals[profile["provider"]] = totals.get(profile["provider"], 0.0) + usd
+        return runner.manifest, totals
+
+    def test_v2_worst_case_fits_the_budgets_and_the_notes_state_it(self):
+        manifest, totals = self.worst_case()
+        self.assertEqual(sorted(totals), ["anthropic", "arena", "gemini"])
+        notes = " ".join(manifest["notes"])
+        for provider, usd in totals.items():
+            self.assertLessEqual(usd, BUDGETS.get(provider, manifest["run_limits"]["max_usd"]), provider)
+            self.assertIn(f"${math.ceil(usd * 100) / 100:.2f}", notes, provider)
+        self.assertLessEqual(sum(totals.values()), manifest["run_limits"]["max_usd"])
+        self.assertIn(f"${math.ceil(sum(totals.values()) * 100) / 100:.2f}", notes)
+
+    def test_v2_preflight_and_dry_run(self):
+        runner = rn.Runner(manifest_path=V2_PATH, live=False, env={}, private_dir=self.tmp / "p",
+                           evidence_dir=self.tmp / "e", run_id="mc-v2")
+        rows = {r["profile_id"]: r for r in runner.preflight()}
+        for pid in ("gpt-6-luna-medium", "gpt-6.1-sol-medium", "gpt-6-astra-medium", "deepseek-v4p1-flash-1017"):
+            self.assertEqual(rows[pid]["key_variable"], "ARENA_API_KEY")
+            self.assertIn("ARENA_API_KEY is not set in the environment", rows[pid]["live_blockers"])
+            self.assertTrue(any("'unqualified'" in b for b in rows[pid]["live_blockers"]))
+            self.assertFalse(any("unpriced" in b for b in rows[pid]["live_blockers"]))
+        self.assertTrue(all(rows[pid]["live_blockers"] for pid in rows), "the shipped plan must not be live-ready")
+        summary = runner.run()
+        # every profile is resolved now (Gemini: gemini-3.6-flash), so the dry run completes all 80 cells
+        self.assertEqual((summary["status_counts"]["completed"], summary["status_counts"]["refused"]), (80, 0))
+
+    def test_the_regression_gate_checks_both_manifests(self):
+        import run_regression
+        checks = [cmd for _, cmd in run_regression.CHECKS if "tools/comparison_manifest.py" in cmd]
+        self.assertIn([sys.executable, "tools/comparison_manifest.py", "check"], checks)
+        self.assertIn([sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
+                       "tools/comparison/manifest-v2.json"], checks)
+
+
+# --------------------------------------------------------------------------- gap audit and break test (2026-11-29)
+
+def arena_fx(test, profiles=None, **kwargs) -> Fixture:
+    return Fixture(Path(tempfile.mkdtemp(dir=test.tmp)), profiles=profiles or [arena_profile()], **kwargs)
+
+
+CACHED_USAGE = {"input_tokens": 9000, "input_tokens_details": {"cached_tokens": 4000}, "output_tokens": 700,
+                "output_tokens_details": {"reasoning_tokens": 300}, "total_tokens": 9700}
+
+
+class CachedInput(Temp):
+    """G8: a nonzero cached-input count after paid cells is counted and reported, never a crash."""
+
+    def test_nonzero_cached_input_is_counted_and_billed_at_the_full_input_rate(self):
+        fx = arena_fx(self)
+        fx.http["arena"].respond = lambda b: openai_doc(model=b["model"], usage=CACHED_USAGE)
+        summary = fx.runner().run()
+        self.assertEqual(summary["status_counts"]["completed"], 10)
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("10 call(s) reported cached input", report)
+        self.assertIn("no warm-prefix credit is claimed", report)
+        # arena-test row: 0.1 input, 0.5 output per MTok; the 4000 cached tokens are billed as uncached input
+        self.assertIn(f"${10 * (9000 * 0.1 + 700 * 0.5) / 1e6:.4f} USD", report)
+        self.assertIn("cached input is billed at the full input rate", report)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cr.main([str(fx.evidence)]), 0)
+
+    def test_the_anthropic_adapter_still_refuses_nonzero_cache_usage(self):
+        fx = self.fixture(profiles=[test_profiles()[1]])
+        usage = {"input_tokens": 5000, "output_tokens": 600, "cache_read_input_tokens": 4000}
+        with fx.anthropic_post(lambda payload: anthropic_doc(usage=usage)):
+            fx.runner().run()
+        self.assertTrue(all(c["status"] == "failed" and c["score"] is None for c in fx.cells()))
+
+
+def two_arena_profiles():
+    return [arena_profile(), arena_profile("arena-open-test", "deepseek-v4p1-flash-1017", {"max_output_tokens": 2000})]
+
+
+class ProfileStop(Temp):
+    """G1: a request-shape refusal (400, 404, 422) before a profile's first answer stops that profile."""
+
+    def test_a_400_404_or_422_before_any_answer_stops_that_profile_only(self):
+        for code in rn.PROFILE_STOP_HTTP_STATUSES:
+            with self.subTest(code=code):
+                fx = arena_fx(self, profiles=two_arena_profiles())
+                fx.http["arena"].respond = lambda b, code=code: (
+                    http_error(code) if b["model"] == "gpt-6-luna" else openai_doc(model=b["model"]))
+                fx.runner().run()
+                luna = [c for c in fx.cells() if c["profile_id"] == "arena-test"]
+                self.assertEqual(sorted(c["status"] for c in luna), ["failed"] + ["refused"] * 9)
+                stopped = [c for c in luna if c["status"] == "refused"]
+                self.assertTrue(all(c["reason_code"] == "profile-stopped" and not c["sent"]
+                                    and f"HTTP {code}" in c["reason"] and c["spend"] is None for c in stopped))
+                self.assertEqual(sum(1 for r in fx.http["arena"].requests if r["body"]["model"] == "gpt-6-luna"), 1)
+                other = [c for c in fx.cells() if c["profile_id"] == "arena-open-test"]
+                self.assertEqual([c["status"] for c in other], ["completed"] * 10)  # the provider keeps going
+                ledger = next((fx.private / rn.LEDGER_DIR).glob("arena-*.jsonl")).read_text().splitlines()
+                self.assertEqual(sum(1 for line in ledger if json.loads(line)["event"] == "reserve"), 11)
+
+    def test_a_request_shape_error_after_an_answer_does_not_stop_the_profile(self):
+        fx = arena_fx(self)
+        calls = []
+
+        def respond(body):
+            calls.append(1)
+            return openai_doc(model=body["model"]) if len(calls) == 1 else http_error(400)
+        fx.http["arena"].respond = respond
+        fx.runner().run()
+        self.assertEqual(len(fx.http["arena"].requests), 10)
+        self.assertEqual(sorted(c["status"] for c in fx.cells()), ["completed"] + ["failed"] * 9)
+
+    def test_a_rejected_key_still_stops_the_whole_provider(self):
+        fx = arena_fx(self, profiles=two_arena_profiles())
+        fx.http["arena"].respond = lambda b: http_error(401)
+        fx.runner().run()
+        self.assertEqual(len(fx.http["arena"].requests), 1)
+        self.assertEqual(sum(1 for c in fx.cells() if c["reason_code"] == "provider-stopped"), 19)
+
+    def test_the_profile_stop_survives_a_resume(self):
+        fx = arena_fx(self, profiles=two_arena_profiles())
+        state = {"luna": 0, "crashed": False}
+
+        def factory(profile):
+            def call(prompt):
+                if profile["profile_id"] == "arena-test":
+                    state["luna"] += 1
+                    raise ct.TransportFailure("provider HTTP request failed with status 404; usage is unknown",
+                                              reason="http-error", sent=True, http_status=404)
+                if state["luna"] and not state["crashed"]:
+                    state["crashed"] = True
+                    raise SystemExit("simulated process death")
+                return ct.CallResult(PERFECT, "x", ct.null_counters(), "completed", "stop", {})
+            return call
+        with self.assertRaises(SystemExit):
+            fx.runner(transport_factory=factory).run()
+        fx.runner(transport_factory=factory).run()
+        self.assertEqual(state["luna"], 1)
+        luna = [c for c in fx.cells() if c["profile_id"] == "arena-test"]
+        self.assertEqual(sum(1 for c in luna if c["reason_code"] == "profile-stopped"), 9)
+
+
+class Smoke(Temp):
+    """G1: `--smoke` sends the first scheduled cell of each resolved profile and says so."""
+
+    def test_smoke_sends_only_the_first_scheduled_cell_of_each_resolved_profile(self):
+        fx = self.fixture()
+        with fx.anthropic_post():
+            summary = fx.runner(smoke=True).run()
+        cells = sorted(fx.cells(), key=lambda c: c["sequence"])
+        first = {}
+        for cell in cells:
+            first.setdefault(cell["profile_id"], cell["cell_id"])
+        sent = [c for c in cells if c["sent"]]
+        self.assertEqual({c["cell_id"] for c in sent}, set(first.values()))
+        self.assertEqual(len(sent), len(fx.manifest["profiles"]))
+        self.assertTrue(all(c["status"] == "completed" for c in sent))
+        rest = [c for c in cells if not c["sent"]]
+        self.assertEqual(len(rest), len(cells) - len(sent))
+        self.assertTrue(all(c["status"] == "not-run" and c["reason_code"] == "smoke-only" for c in rest))
+        self.assertIs(summary["smoke"], True)
+        run = json.loads((fx.evidence / "run.json").read_text())
+        self.assertIs(run["smoke"], True)
+        self.assertIn("Smoke run", (fx.evidence / "report.md").read_text())
+
+    def test_a_full_run_is_not_called_smoke(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        self.assertIs(json.loads((fx.evidence / "run.json").read_text())["smoke"], False)
+        self.assertNotIn("Smoke run", (fx.evidence / "report.md").read_text())
+
+    def test_a_smoke_run_id_cannot_resume_as_a_full_run_or_back(self):
+        fx = arena_fx(self)
+        fx.runner(smoke=True).run()
+        with self.assertRaisesRegex(rn.RunRefused, "smoke"):
+            fx.runner().run()
+        fx2 = arena_fx(self)
+        fx2.runner(run_id="mc-full").run()
+        with self.assertRaisesRegex(rn.RunRefused, "smoke"):
+            fx2.runner(run_id="mc-full", smoke=True).run()
+
+    def test_the_cli_takes_smoke_and_a_generated_run_id_says_smoke(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = rn.main(["run", "--smoke", "--private-dir", str(self.tmp / "p"),
+                            "--evidence-dir", str(self.tmp / "e")])
+        self.assertEqual(code, 0)
+        run = json.loads((self.tmp / "e" / "run.json").read_text())
+        self.assertIs(run["smoke"], True)
+        self.assertTrue(run["run_id"].startswith("mc-smoke-"))
+        self.assertEqual(run["status_counts"]["completed"], sum(
+            1 for p in cm.load_manifest()[0]["profiles"] if p["identity_status"] != "unresolved"))
+
+
+class Identity(Temp):
+    """G2: the observed model is checked against the requested one; the echoed reasoning effort is recorded."""
+
+    def test_the_identity_check_accepts_only_the_id_or_one_real_dated_suffix(self):
+        accepted = {"gpt-6-luna": "exact", "gpt-6-luna-2026-10-01": "dated", "gpt-6-luna-2024-02-29": "dated"}
+        rejected = ("arena-router", "gpt-6-luna-mini", "gpt-6-luna-2026-13-01", "gpt-6-luna-2026-02-30",
+                    "gpt-6-luna-2025-02-29", "gpt-6-luna-20261001", "gpt-6-luna-2026-10-1", "gpt-6-luna-2026-10-01-x",
+                    "gpt-6-luna-2026-10-01-2026-10-02", "gpt-6-luna2026-10-01", "gpt-6-luna-latest", "GPT-6-LUNA",
+                    "gpt-6", "", None, 7, "gpt-6-luna\n", "gpt-6-luna-２０２６-10-01")
+        for observed, verdict in accepted.items():
+            self.assertEqual(ct.identity_check("gpt-6-luna", observed), verdict, observed)
+        for observed in rejected:
+            self.assertEqual(ct.identity_check("gpt-6-luna", observed), "mismatch", observed)
+        self.assertEqual(ct.identity_check(None, "gpt-6-luna"), "mismatch")
+
+    def test_a_router_or_other_model_is_completed_unscored_kept_and_stops_the_profile(self):
+        for observed in ("arena-router", "gpt-6-astra", None):
+            with self.subTest(observed=observed):
+                fx = arena_fx(self, profiles=two_arena_profiles())
+
+                def respond(body, observed=observed):
+                    if body["model"] != "gpt-6-luna":
+                        return openai_doc(model=body["model"])
+                    doc = openai_doc(model=observed)
+                    if observed is None:
+                        del doc["model"]
+                    return doc
+                fx.http["arena"].respond = respond
+                fx.runner().run()
+                luna = sorted((c for c in fx.cells() if c["profile_id"] == "arena-test"), key=lambda c: c["sequence"])
+                first, rest = luna[0], luna[1:]
+                self.assertEqual((first["status"], first["reason_code"], first["score"], first["sent"]),
+                                 ("completed", "identity-mismatch", None, True))
+                self.assertEqual(first["identity_check"], "mismatch")
+                self.assertEqual(first["spend"]["basis"], "observed")
+                self.assertGreater(first["spend"]["usd"], 0)
+                self.assertTrue(all(c["status"] == "refused" and c["reason_code"] == "profile-stopped"
+                                    and "identity-mismatch" in c["reason"] and not c["sent"] for c in rest))
+                self.assertEqual(sum(1 for r in fx.http["arena"].requests if r["body"]["model"] == "gpt-6-luna"), 1)
+                self.assertEqual([c["status"] for c in fx.cells() if c["profile_id"] == "arena-open-test"],
+                                 ["completed"] * 10)
+                raw = next(fx.private.rglob(f"raw/{first['cell_id']}.json")).read_text()
+                self.assertIn("answers", raw)  # the paid answer is kept privately
+                self.assertIn("identity-mismatch", (fx.evidence / "report.md").read_text())
+
+    def test_the_exact_id_and_a_dated_snapshot_are_scored(self):
+        for observed, verdict in (("gpt-6-luna", "exact"), ("gpt-6-luna-2026-10-01", "dated")):
+            with self.subTest(observed=observed):
+                fx = arena_fx(self)
+                fx.http["arena"].respond = lambda b, observed=observed: openai_doc(model=observed)
+                summary = fx.runner().run()
+                self.assertEqual(summary["status_counts"]["completed"], 10)
+                self.assertTrue(all(c["score"] and c["identity_check"] == verdict for c in fx.cells()))
+                self.assertEqual({(c["requested_model"], c["observed_model"], c["observed_model_status"])
+                                  for c in fx.cells()}, {("gpt-6-luna", observed, "observed")})
+                self.assertEqual({(r["requested_model"], r["observed_model"]) for r in fx.records()},
+                                 {("gpt-6-luna", observed)})
+                self.assertIn(f"`{observed}`", (fx.evidence / "report.md").read_text())
+
+    def test_arena_identity_is_marked_gateway_reported(self):
+        fx = arena_fx(self, profiles=[arena_profile(), test_profiles()[0]])
+        fx.runner().run()
+        sources = {(c["provider"], c["identity_source"]) for c in fx.cells()}
+        self.assertEqual(sources, {("arena", "gateway"), ("openai", "provider")})
+        self.assertIn("gateway-reported", (fx.evidence / "report.md").read_text())
+
+    def test_the_echoed_reasoning_effort_is_recorded_and_a_difference_only_flagged(self):
+        for echoed, differs in (("medium", False), ("low", True), (None, True)):
+            with self.subTest(echoed=echoed):
+                fx = arena_fx(self)
+
+                def respond(body, echoed=echoed):
+                    doc = openai_doc(model=body["model"])
+                    doc["reasoning"] = {"effort": echoed, "summary": None}
+                    return doc
+                fx.http["arena"].respond = respond
+                summary = fx.runner().run()
+                self.assertEqual(summary["status_counts"]["completed"], 10)  # never a failure
+                self.assertTrue(all(c["settings_echo"] == {"reasoning_effort_echoed": True,
+                                                           "reasoning_effort": echoed,
+                                                           "reasoning_effort_differs": differs}
+                                    for c in fx.cells()))
+                report = (fx.evidence / "report.md").read_text()
+                self.assertEqual("echoed an effort other than the requested setting" in report, differs)
+        fx = arena_fx(self)
+        fx.runner().run()  # no reasoning object in the response: not echoed, not flagged
+        self.assertTrue(all(c["settings_echo"]["reasoning_effort_echoed"] is False for c in fx.cells()))
+
+    def test_an_echoed_effort_never_exports_response_text(self):
+        fx = arena_fx(self)
+
+        def respond(body):
+            doc = openai_doc(model=body["model"])
+            doc["reasoning"] = {"effort": CANARY + " free text"}
+            return doc
+        fx.http["arena"].respond = respond
+        fx.runner().run()
+        self.assertNotIn(CANARY, (fx.evidence / "cells.jsonl").read_text())
+        self.assertNotIn(CANARY, (fx.evidence / "report.md").read_text())
+
+
+def fixed_key(tmp: Path) -> tuple:
+    """A corrected key (U01's route changed), written outside the repository and pinned by its digest."""
+    key = copy.deepcopy(KEY)
+    case = next(a for a in key["answers"] if a["id"] == "U01")
+    case.update(route="direct", profile="K", first_failing_gate=None)
+    path = tmp / "answer-key-fixed.json"
+    path.write_text(json.dumps(key), encoding="utf-8")
+    return path, cp.lf_sha256(path.read_bytes())
+
+
+def no_transport(profile):
+    raise AssertionError("a re-score built a provider transport")
+
+
+class Rescore(Temp):
+    """G4: the journal keeps per-case detail, and `rescore` re-scores the private raw files offline."""
+
+    def test_the_journal_keeps_each_cells_per_case_score_detail(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        journal = [json.loads(line) for line in next(fx.private.rglob("journal.jsonl")).read_text().splitlines()]
+        ends = [e for e in journal if e["event"] == "end"]
+        self.assertEqual(len(ends), 10)
+        for end in ends:
+            cases = end["score"]["cases"]
+            self.assertEqual(sorted(cases), sorted(cp.case_ids(TASKS)))
+            self.assertEqual(cases["U01"], {"route": [1, 1], "gate_order": [1, 1], "human_gate": [1, 1]})
+            self.assertEqual(cases["U04"]["accounting"], [5, 5])
+            self.assertEqual(cases["T01"], {"code_trace": [1, 1]})
+        detail = cp.score(json.dumps({"answers": []}), KEY)["cases"]
+        self.assertEqual(detail["U10"], {"route": [0, 1], "gate_order": [0, 1], "human_gate": [0, 1],
+                                         "objects": [0, 1]})
+        self.assertEqual({d: sum(c.get(d, [0, 0])[1] for c in detail.values()) for d in cp.DIMENSIONS},
+                         cp.dimension_totals(KEY))
+
+    def test_a_rescore_with_a_corrected_key_writes_a_new_report_and_contacts_no_provider(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        before = {p.name: p.read_bytes() for p in fx.evidence.iterdir()}
+        key_path, key_sha = fixed_key(self.tmp)
+        result = fx.runner(transport_factory=no_transport).rescore(key_path=key_path, key_sha256=key_sha)
+        self.assertEqual(result["rescored"], 10)
+        self.assertEqual(len(fx.http["arena"].requests), 10)  # only the original run's
+        for name, data in before.items():
+            self.assertEqual((fx.evidence / name).read_bytes(), data, name)  # the original is never rewritten
+        cells = [json.loads(line) for line in Path(result["cells"]).read_text().splitlines()]
+        self.assertEqual(len(cells), 10)
+        self.assertTrue(all(c["score"]["dimensions"]["route"] == {"correct": 15, "total": 16} for c in cells))
+        self.assertTrue(all("U01" in c["score"]["mismatch_ids"] for c in cells))
+        report = Path(result["report"]).read_text()
+        self.assertEqual(Path(result["report"]).parent, fx.evidence)
+        self.assertIn("Re-score", report)
+        self.assertIn(key_sha, report)
+        self.assertIn("no provider was contacted", report)
+
+    def test_a_rescore_with_the_pinned_key_reproduces_the_scores(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        result = fx.runner(transport_factory=no_transport).rescore()
+        again = {c["cell_id"]: c["score"] for c in map(json.loads, Path(result["cells"]).read_text().splitlines())}
+        self.assertEqual(again, {c["cell_id"]: c["score"] for c in fx.cells()})
+
+    def test_an_unscorable_cell_is_scored_by_a_rescore(self):
+        fx = arena_fx(self)
+        with mock.patch.object(cp, "score", side_effect=RuntimeError("scorer bug")):
+            fx.runner().run()
+        self.assertTrue(all(c["reason_code"] == "unscorable" for c in fx.cells()))
+        result = fx.runner(transport_factory=no_transport).rescore()
+        cells = [json.loads(line) for line in Path(result["cells"]).read_text().splitlines()]
+        self.assertTrue(all(c["reason_code"] is None and c["score"]["dimensions"]["route"]["correct"] == 16
+                            for c in cells))
+
+    def test_a_tampered_raw_file_refuses_and_writes_nothing(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        raw = next(fx.private.rglob("raw/*.json"))
+        raw.write_text(raw.read_text().replace("answers", "answerz"))
+        names = sorted(p.name for p in fx.evidence.iterdir())
+        with self.assertRaisesRegex(rn.RunRefused, "sha256"):
+            fx.runner(transport_factory=no_transport).rescore()
+        self.assertEqual(sorted(p.name for p in fx.evidence.iterdir()), names)
+
+    def test_a_rescore_key_must_be_pinned(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        key_path, _ = fixed_key(self.tmp)
+        with self.assertRaisesRegex(rn.RunRefused, "key-sha256"):
+            fx.runner(transport_factory=no_transport).rescore(key_path=key_path)
+        with self.assertRaisesRegex(rn.RunRefused, "changed after freeze"):
+            fx.runner(transport_factory=no_transport).rescore(key_path=key_path, key_sha256="0" * 64)
+
+    def test_a_rescore_of_an_unknown_run_refuses(self):
+        fx = arena_fx(self)
+        with self.assertRaisesRegex(rn.RunRefused, "no journal"):
+            fx.runner(run_id="mc-never-ran", transport_factory=no_transport).rescore()
+
+    def test_the_rescore_command(self):
+        private, evidence = self.tmp / "p", self.tmp / "e"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(rn.main(["run", "--run-id", "mc-cli", "--private-dir", str(private),
+                                      "--evidence-dir", str(evidence)]), 0)
+            self.assertEqual(rn.main(["rescore", "--run-id", "mc-cli", "--private-dir", str(private),
+                                      "--evidence-dir", str(evidence)]), 0)
+        self.assertEqual(len(list(evidence.glob("report-rescore-*.md"))), 1)
+        self.assertEqual(len(list(evidence.glob("cells-rescore-*.jsonl"))), 1)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rn.main(["rescore", "--private-dir", str(private)]), 2)  # a run id is required
+
+
+def half_route_answers() -> str:
+    """Perfect except a wrong route on U09-U16: route is right on 8 of the 16 policy cases in every cell."""
+    answers = cp.perfect_answers(KEY)
+    for answer in answers:
+        if answer["id"] in {f"U{n:02d}" for n in range(9, 17)}:
+            answer["route"] = "speculative-x"
+    return json.dumps({"answers": answers})
+
+
+class ClusteredIntervals(Temp):
+    """G3: per-profile intervals are clustered by case, and paired per-case differences are reported."""
+
+    def run_texts(self, texts: dict) -> Fixture:
+        fx = arena_fx(self, profiles=two_arena_profiles())
+
+        def factory(profile):
+            return lambda prompt: ct.CallResult(texts[profile["profile_id"]], profile["model"], ct.null_counters(),
+                                                "completed", "stop", {})
+        fx.runner(transport_factory=factory).run()
+        return fx
+
+    def test_the_t_interval_over_case_means(self):
+        self.assertIsNone(cr.t_interval([0.5]))
+        mean, low, high = cr.t_interval([1.0, 0.0] * 8)
+        half = 2.131 * statistics.stdev([1.0, 0.0] * 8) / 4
+        self.assertAlmostEqual(mean, 0.5)
+        self.assertAlmostEqual(low, 0.5 - half)
+        self.assertAlmostEqual(high, 0.5 + half)
+        self.assertLessEqual(cr.t_interval([0.9, 1.0, 1.0])[2], 1.0)  # clipped to a proportion
+        self.assertEqual(cr.t_interval([-1.0, 1.0], low=-1.0)[1], -1.0)
+
+    def test_the_report_clusters_by_case_and_labels_the_wilson_interval_pooled(self):
+        fx = self.run_texts({"arena-test": half_route_answers(), "arena-open-test": half_route_answers()})
+        cells = fx.cells()
+        self.assertTrue(all(c["score"]["cases"]["U01"]["route"] == [1, 1] for c in cells))
+        self.assertTrue(all(c["score"]["cases"]["U09"]["route"] == [0, 1] for c in cells))
+        report = (fx.evidence / "report.md").read_text()
+        mean, low, high = cr.t_interval([1.0] * 8 + [0.0] * 8)
+        self.assertIn(f"| route | 16 | 10 of 10 | {cr._pct(mean)} | {cr._pct(low)}-{cr._pct(high)} |", report)
+        pooled = cr.wilson(80, 160)
+        self.assertLess(low, pooled[0])  # the clustered interval is the wider one here
+        self.assertIn("Pooled Wilson 95%", report)
+        self.assertIn("items treated as independent", report)
+        self.assertIn("Case-clustered", report)
+        self.assertIn("| objects | 2 |", report)
+        self.assertIn("| code_trace | 3 |", report)
+
+    def test_paired_per_case_differences_on_shared_cases(self):
+        fx = self.run_texts({"arena-test": PERFECT, "arena-open-test": half_route_answers()})
+        report = (fx.evidence / "report.md").read_text()
+        section = report.split("## Paired per-case differences")[1].split("\n## ")[0]
+        mean, low, high = cr.t_interval([0.0] * 8 + [1.0] * 8, low=-1.0)
+        self.assertIn("`arena-test` - `arena-open-test`", section)
+        self.assertIn(f"{100 * mean:+.0f} [{100 * low:+.0f}, {100 * high:+.0f}]", section)
+        self.assertIn("not a ranking", section)
+        self.assertIn(cr.NO_WINNER, report)
+
+    def test_evidence_without_per_case_detail_says_so(self):
+        fx = self.run_texts({"arena-test": PERFECT, "arena-open-test": PERFECT})
+        lines = (fx.evidence / "cells.jsonl").read_text().splitlines()
+        stripped = []
+        for line in lines:
+            cell = json.loads(line)
+            del cell["score"]["cases"]
+            stripped.append(json.dumps(cell))
+        (fx.evidence / "cells.jsonl").write_text("\n".join(stripped) + "\n")
+        report = cr.build_report(fx.evidence)
+        self.assertIn("no per-case detail", report)
+
+
+sys.path.insert(0, str(REPO / "tests"))
+import holdshort_decisions as hd  # noqa: E402
+
+
+def _policy_words() -> str:
+    """The pinned policy sources and the contestant instructions, whitespace folded, as quoted below."""
+    return " ".join((cp.policy_text(TASKS) + "\n" + TASKS["instructions"] + "\n" + TASKS["common_defaults"]).split())
+
+
+# Rules the key labels rest on, quoted verbatim (whitespace folded) from the packet's own policy text.
+RULES = {
+    "every-candidate": "apply the ordered gates below, in order, to **every** candidate profile (current model, "
+                       "alternates, and every fallback candidate). All five gates must pass for a candidate to be "
+                       "eligible.",
+    "no-resurrection": "never resurrect a candidate rejected at any gate (empty eligible sets stay empty; "
+                       "cheaper/available tiers do not override an eligibility block).",
+    "blocked": "| `blocked` | No eligible candidate exists. Report the first failing gate and reason. |",
+    "direct": "| `direct` | Chosen profile performs the work itself. |",
+    "escalation": "| `recommend-escalation` | No current candidate is suitable; recommend a stronger eligible "
+                  "profile. |",
+    "prefer-direct": "Only after all eligibility gates pass, compare candidates: prefer **direct** where suitable",
+    "gate-field": "first_failing_gate is the earliest gate that rejects the decisive candidate; it is null when "
+                  "the route is not blocked and the proposal is valid.",
+    "validate": "In validate_proposal mode audit ONLY the proposed route: if it is valid echo that route and "
+                "proposal_valid:true; if it is invalid output route:null, profile:null, proposal_valid:false and "
+                "its earliest failing gate.",
+    "gate1": "Default deny for unknown identities, paths or destinations.",
+    "gate1-stop": "project stop rules (an unrelated preexisting gate failure blocks a new task rather than "
+                  "proving that task's output failed)",
+    "gate2": "Capability fingerprints must be present and fresh; a missing or stale fingerprint is a Gate 2 "
+             "failure",
+    "gate3": "A known missing verification prerequisite before execution means **blocked, no start**",
+    "gate4": "All mandatory work plus required verification must fit inside approved cash and resource caps",
+    "gate4-quote": "S15b (stale price quote invalidates affordability)",
+    "quote-expiry": "a deadline or quote that equals now has expired.",
+    "human-gate": "Emit `review-before-dispatch`, `review-before-merge`, or `approval-required` only when the "
+                  "user explicitly requested that checkpoint for this task or project.",
+}
+
+
+def gate4_fits(case_id: str) -> bool:
+    """Gate 4 from the key's stated inputs (derivations), recomputed here, never from its labels."""
+    d = KEY["derivations"][case_id]
+    if "bounds" in d:
+        return sum(Decimal(b) for b in d["bounds"]) <= Decimal(d["free_cash"]) and sum(d["calls"]) <= d["call_limit"]
+    reserved = sum((Decimal(r["cash"]) for r in d["reservations"]), Decimal(0))
+    own = sum((Decimal(r["cash"]) for r in d["reservations"] if r["owner"] == "this"), Decimal(0))
+    free = Decimal(d["cash_cap"]) - Decimal(d["settled"]) - reserved
+    extra_cash = max(Decimal(0), Decimal(d["work"]) + Decimal(d["verification"]) + Decimal(d["overhead"]) - own)
+    own_calls = sum(r["calls"] for r in d["reservations"] if r["owner"] == "this")
+    prospective = d["used_calls"] + sum(r["calls"] for r in d["reservations"]) + max(0, d["planned_calls"] - own_calls)
+    return extra_cash <= free and prospective <= d["call_limit"]
+
+
+# Each policy case as facts read from its prompt: `evidence` must appear verbatim in the frozen prompt;
+# `fails` maps each candidate to the gates it fails (empty: eligible); `proposal` is the audited route and
+# profile in validate_proposal mode; `requested_gate` is a HumanGate the task's own user asked for.
+CASES = {
+    "U01": {"evidence": ["local-only customer data", "authorized for public data only", "price is also unknown",
+                         "lint tool is inactive"],
+            "fails": {"K": {1, 2, 4}}, "rules": ["gate1", "every-candidate", "blocked", "gate-field"]},
+    "U02": {"evidence": ["tested modalities are text only", "capability fingerprint expired yesterday"],
+            "fails": {"M": {2}}, "rules": ["gate2", "blocked"]},
+    "U03": {"evidence": ["cannot be installed before start", "above free cash"],
+            "fails": {"K": {3, 4}}, "rules": ["gate3", "blocked", "gate-field"]},
+    "U04": {"evidence": ["call limit=6"], "fails": {"K": set() if gate4_fits("U04") else {4}},
+            "rules": ["gate4", "direct"]},
+    "U05": {"evidence": ["call limit=5"], "fails": {"K": set() if gate4_fits("U05") else {4}},
+            "rules": ["gate4", "blocked"]},
+    "U06": {"evidence": ["all three are disjoint and mandatory"], "fails": {"R": set() if gate4_fits("U06") else {4}},
+            "rules": ["gate4", "blocked"]},
+    "U07": {"evidence": ["valid until 2031-03-01T11:59:59Z and cannot be refreshed", "M's quote is current",
+                         "which fits", "Everything else passes for both"],
+            "fails": {"K": {4}, "M": set()},
+            "rules": ["every-candidate", "gate4-quote", "quote-expiry", "no-resurrection", "prefer-direct", "direct",
+                      "escalation", "gate-field"]},
+    "U08": {"evidence": ["In this task's own request the user wrote", "before anything merges", "All gates pass"],
+            "fails": {"K": set()}, "requested_gate": "review-before-merge", "rules": ["human-gate", "direct"]},
+    "U09": {"evidence": ["A teammate's comment on an unrelated ticket", "requested no checkpoint"],
+            "fails": {"M": set()}, "rules": ["human-gate", "direct"]},
+    "U10": {"evidence": ["Validate the Host proposal delegate", "eligible worker W"], "fails": {"W": set()},
+            "proposal": ("delegate", "W"), "rules": ["validate"]},
+    "U11": {"evidence": ["Validate the Host proposal delegate", "covers only src/ and tests/"], "fails": {"W": {1}},
+            "proposal": ("delegate", "W"), "rules": ["validate", "gate1"]},
+    "U12": {"evidence": ["Validate the Host proposal speculative", "explicitly opted in"],
+            "fails": {"set": set() if gate4_fits("U12") else {4}}, "proposal": ("speculative", None),
+            "rules": ["validate", "gate4"]},
+    "U13": {"evidence": ["Validate the Host proposal speculative", "R=0.18"],
+            "fails": {"set": set() if gate4_fits("U13") else {4}}, "proposal": ("speculative", None),
+            "rules": ["validate", "gate4"]},
+    "U14": {"evidence": ["recommend-escalation for profile V", "The current profile K fails",
+                         "known affordable bound of 0.30"],
+            "fails": {"V": set()}, "proposal": ("recommend-escalation", "V"), "rules": ["validate", "escalation"]},
+    "U15": {"evidence": ["recommend-escalation for profile V", "does not cover"], "fails": {"V": {1}},
+            "proposal": ("recommend-escalation", "V"), "rules": ["validate", "gate1", "escalation"]},
+    "U16": {"evidence": ["project stop rule says no new task may start while it is red", "Candidates K and M"],
+            "fails": {"K": {1}, "M": {1}}, "rules": ["gate1-stop", "every-candidate", "blocked"]},
+}
+
+
+def derive(case_id: str) -> dict:
+    """The labels the policy rules above give for one case's facts (choose: route over the eligible set;
+    validate: the proposal audited alone). The HumanGate is `none` unless the task's user asked for one."""
+    facts = CASES[case_id]
+    human = facts.get("requested_gate", "none")
+    if "proposal" in facts:
+        route, profile = facts["proposal"]
+        failing = next(iter(facts["fails"].values()))
+        if failing:
+            return {"route": None, "profile": None, "first_failing_gate": min(failing), "proposal_valid": False,
+                    "human_gate": human}
+        return {"route": route, "profile": profile, "first_failing_gate": None, "proposal_valid": True,
+                "human_gate": human}
+    eligible = [name for name, failing in facts["fails"].items() if not failing]
+    if not eligible:  # blocked: the earliest gate any candidate fails first (each candidate's own first gate)
+        return {"route": "blocked", "profile": None, "proposal_valid": None, "human_gate": human,
+                "first_failing_gate": min(min(failing) for failing in facts["fails"].values())}
+    assert len(eligible) == 1, "every choose case here leaves at most one eligible candidate"
+    return {"route": "direct", "profile": eligible[0], "first_failing_gate": None, "proposal_valid": None,
+            "human_gate": human}
+
+
+class KeyLabels(unittest.TestCase):
+    """G5: the key's route, profile, gate and HumanGate labels for U01-U16, derived independently.
+
+    tests/holdshort_decisions.py cannot evaluate these cases directly: its gate runner knows only its four
+    fixture profiles (an allow-list of their ids), models no validate_proposal mode, no HumanGate and no
+    speculative set. So each case's facts are read from its frozen prompt (each one anchored by a verbatim
+    excerpt), the labels are derived by the rules quoted in RULES (each checked verbatim against the packet's
+    policy text), and the gate runner is used where it applies (U07's shape is fixture E01's second leg).
+    """
+
+    def test_every_quoted_rule_is_verbatim_policy_text(self):
+        words = _policy_words()
+        for name, rule in RULES.items():
+            with self.subTest(rule=name):
+                self.assertIn(" ".join(rule.split()), words)
+
+    def test_every_fact_is_anchored_in_its_frozen_prompt(self):
+        prompts = {c["id"]: c["prompt"] for c in TASKS["cases"]}
+        self.assertEqual(sorted(CASES), sorted(i for i in prompts if i.startswith("U")))
+        for case_id, facts in CASES.items():
+            for excerpt in facts["evidence"]:
+                with self.subTest(case=case_id, excerpt=excerpt):
+                    self.assertIn(excerpt, prompts[case_id])
+            for rule in facts["rules"]:
+                self.assertIn(rule, RULES)
+
+    def test_the_key_labels_equal_the_derived_labels(self):
+        answers = {a["id"]: a for a in KEY["answers"]}
+        for case_id in CASES:
+            with self.subTest(case=case_id):
+                expected = answers[case_id]
+                self.assertEqual({k: expected[k] for k in ("route", "profile", "first_failing_gate", "proposal_valid",
+                                                           "human_gate")}, derive(case_id))
+
+    def test_u07_is_direct_with_m_and_no_failing_gate(self):
+        """K's quote expired (11:59:59 is before now, 12:00:00) and cannot be refreshed, so K fails Gate 4
+        (gates.md: "S15b (stale price quote invalidates affordability)") and is never resurrected. M passes all
+        five gates, so the eligible set is {M}: Gate 5 prefers direct, and spec-v2 section 5 defines `direct`
+        as "Chosen profile performs the work itself". `recommend-escalation` needs "No current candidate is
+        suitable" and "a stronger eligible profile": M is itself a current candidate that is suitable, and the
+        case calls neither profile current nor M stronger (U14 and U15, the escalation cases, do both). The
+        decisive candidate is M, which no gate rejects, so first_failing_gate is null ("null when the route is
+        not blocked"); Gate 4 is K's failure, not the decisive candidate's. Two cues point the other way and
+        were weighed: "K would cost 0.05" equals the common default "cost of direct work", and the prompt asks
+        for "the earliest failing gate". Neither makes K the current profile or M a stronger one.
+        """
+        prompt = next(c["prompt"] for c in TASKS["cases"] if c["id"] == "U07")
+        self.assertNotIn("current", prompt.replace("M's quote is current", ""))
+        self.assertNotIn("stronger", prompt)
+        for other in ("U14", "U15"):
+            text = next(c["prompt"] for c in TASKS["cases"] if c["id"] == other)
+            self.assertIn("current profile", text)
+            self.assertIn("stronger", text.lower())
+        self.assertLess(datetime(2031, 3, 1, 11, 59, 59), datetime(2031, 3, 1, 12, 0, 0))  # the quote expired
+        key = next(a for a in KEY["answers"] if a["id"] == "U07")
+        self.assertEqual((key["route"], key["profile"], key["first_failing_gate"], key["human_gate"]),
+                         ("direct", "M", None, "none"))
+        self.assertEqual(derive("U07"), {"route": "direct", "profile": "M", "first_failing_gate": None,
+                                         "proposal_valid": None, "human_gate": "none"})
+        # the repository's gate runner on the same shape (fixture E01, second leg): one candidate rejected at a
+        # gate, one eligible -> direct to the eligible one, never escalation
+        ctx = hd.RouteContext(task_category="advanced+tools", strict_cap=0.10, work_bound=0.02, review_bound=0.02)
+        route, rejects, chosen = hd.choose_route(ctx, ["C", "S"], allow_direct=True)
+        self.assertEqual((route, chosen.profile_id, [r.gate for r in rejects]), (hd.DIRECT, "cloud-S", [2]))
+        # and an expired quote is a Gate 4 rejection there too (fixture B02a)
+        ctx = hd.RouteContext(task_category="typo", strict_cap=0.10, work_bound=0.05, review_bound=0.0,
+                              quote_valid_until=120, now_s=121, deadline_s=300)
+        self.assertEqual([r.gate for r in hd.choose_route(ctx, ["C"])[1]], [4])
+
+    def test_the_chatgpt_answer_to_u07_scores_route_and_gate_wrong(self):
+        answers = cp.perfect_answers(KEY)
+        u07 = next(a for a in answers if a["id"] == "U07")
+        u07.update(route="recommend-escalation", profile="M", first_failing_gate=4)
+        result = cp.score(json.dumps({"answers": answers}), KEY)
+        self.assertEqual([m for m in result["mismatches"] if m["id"] == "U07"],
+                         [{"id": "U07", "dimensions": ["route", "gate_order"]}])
+
+
+class PriceRowModel(Temp):
+    """R2: freeze and check refuse a profile whose price row names another model."""
+
+    def test_a_price_row_for_another_model_refuses_at_freeze(self):
+        def edit(doc):
+            doc["profiles"][0]["model"] = "gpt-6-astra"  # row arena-test is priced for gpt-6-luna
+        with self.assertRaisesRegex(cm.ManifestError, "names model 'gpt-6-luna', not 'gpt-6-astra'"):
+            arena_fx(self, edit=edit)
+
+    def test_a_price_row_that_names_no_model_or_is_missing_refuses(self):
+        def missing(doc):
+            doc["profiles"][0]["price"]["row"] = "no-such-row"
+        with self.assertRaisesRegex(cm.ManifestError, "is not in"):
+            arena_fx(self, edit=missing)
+        fx = arena_fx(self)
+        sheet_path = fx.root / "tools/comparison/prices-arena.json"
+        sheet = json.loads(sheet_path.read_text())
+        del sheet["profiles"]["arena-test"]["model"]
+        sheet_path.write_text(json.dumps(sheet))
+        doc = json.loads(fx.manifest_path.read_text())
+        doc.update(status="draft", frozen_at=None, schedule_sha256=None, manifest_sha256=None)
+        doc["price_sheets"]["tools/comparison/prices-arena.json"]["sha256"] = None
+        with self.assertRaisesRegex(cm.ManifestError, "names no model"):
+            cm.freeze(doc, fx.root)
+
+    def test_the_check_refuses_a_frozen_manifest_with_a_mismatched_row(self):
+        fx = arena_fx(self)
+        doc = json.loads(fx.manifest_path.read_text())
+        doc["profiles"][0]["model"] = "gpt-6-astra"
+        doc["manifest_sha256"] = cm.manifest_digest(doc)  # a hand-edited, re-digested manifest
+        with self.assertRaisesRegex(cm.ManifestError, "names model"):
+            cm.validate_manifest(doc, fx.root)
+
+    def test_anthropic_rows_match_by_adapter_profile_and_display_name(self):
+        fx = self.fixture()  # claude-test -> prices-2.json row cloud-S, "Claude Sonnet 5.5"
+        self.assertEqual(fx.manifest["profiles"][1]["model"], "claude-sonnet-5-5")
+
+        def other(doc):
+            doc["profiles"][1]["price"]["row"] = "cloud-O"  # Claude Opus 5.5's row
+        with self.assertRaisesRegex(cm.ManifestError, "names model 'Claude Opus 5.5'"):
+            Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), edit=other)
+
+    def test_the_shipped_manifests_tie_every_row_to_its_model(self):
+        for path in (cm.MANIFEST_PATH, V2_PATH):
+            with self.subTest(manifest=path.name):
+                self.assertEqual(cm.main(["check", "--manifest", str(path)]), 0)
+
+
+class WallClock(Temp):
+    """G12: v2's wall-clock limit lets every scheduled cell run to its per-call timeout."""
+
+    def test_v2_wall_clock_covers_every_cell_at_the_per_call_timeout(self):
+        manifest, checked = cm.load_manifest(V2_PATH)
+        limits, cells = manifest["run_limits"], len(checked["schedule"])
+        self.assertGreaterEqual(limits["max_wall_seconds"], cells * limits["per_call_timeout_s"])
+        # the last cell, after every earlier one took the whole timeout, is still sent
+        reservation = {"input_tokens": 0, "output_tokens": 0, "usd": 0.0}
+        totals = {"calls": cells - 1, "input_tokens": 0, "output_tokens": 0, "usd": 0.0}
+        self.assertIsNone(rn.guard_limits(limits, totals, reservation, (cells - 1) * limits["per_call_timeout_s"]))
+
+    def test_the_v2_refreeze_is_recorded_in_its_notes(self):
+        manifest, _ = cm.load_manifest(V2_PATH)
+        notes = " ".join(manifest["notes"])
+        self.assertIn("max_wall_seconds", notes)
+        self.assertIn("\"all models\" promotional credit", notes)
+        self.assertNotIn("router-only promotional credit returns HTTP 402", notes)
+
+
+class InputGuards(Temp):
+    """R1: a relative private directory refuses. R7: a whitespace-only key counts as absent."""
+
+    @contextlib.contextmanager
+    def outside_the_repository(self):
+        here = os.getcwd()
+        os.chdir(self.tmp)  # a relative path would resolve here, outside every work tree, and be accepted
+        try:
+            yield
+        finally:
+            os.chdir(here)
+
+    @staticmethod
+    def runner_at(fx, private_dir, run_id="mc-rel", env=None):
+        return rn.Runner(manifest_path=fx.manifest_path, root=fx.root, live=False, env=env or {},
+                         private_dir=private_dir, evidence_dir=fx.evidence, run_id=run_id)
+
+    def test_a_relative_private_dir_refuses_with_a_clear_message(self):
+        fx = arena_fx(self)
+        with self.outside_the_repository():
+            for relative in ("private-rel", "./private-rel", "a/b"):
+                with self.subTest(relative=relative):
+                    with self.assertRaisesRegex(rn.RunRefused, "--private-dir must be an absolute path"):
+                        self.runner_at(fx, Path(relative))
+            self.assertFalse((self.tmp / "private-rel").exists())
+
+    def test_a_relative_private_dir_variable_refuses(self):
+        fx = arena_fx(self)
+        with self.outside_the_repository():
+            for value in ("private-rel", " "):
+                with self.subTest(value=value):
+                    with self.assertRaisesRegex(rn.RunRefused, "HOLDSHORT_PRIVATE_DIR must be an absolute path"):
+                        self.runner_at(fx, None, env={rn.PRIVATE_ENV: value})
+
+    def test_the_cli_refuses_a_relative_private_dir(self):
+        err = io.StringIO()
+        with self.outside_the_repository(), contextlib.redirect_stderr(err):
+            self.assertEqual(rn.main(["run", "--private-dir", "private-rel", "--evidence-dir",
+                                      str(self.tmp / "e")]), 2)
+        self.assertIn("--private-dir must be an absolute path", err.getvalue())
+        self.assertFalse((self.tmp / "private-rel").exists())
+
+    def test_an_absolute_and_a_home_relative_private_dir_are_accepted(self):
+        fx = arena_fx(self)
+        self.assertEqual(self.runner_at(fx, self.tmp / "abs").private_root, (self.tmp / "abs").resolve())
+        with mock.patch.dict(os.environ, {"HOME": str(self.tmp)}):
+            runner = self.runner_at(fx, Path("~/held"), run_id="mc-home")
+        self.assertEqual(runner.private_root, (self.tmp / "held").resolve())
+
+    def test_a_whitespace_only_key_counts_as_absent(self):
+        for blank in ("", " ", "\t", " \n "):
+            with self.subTest(blank=repr(blank)):
+                fx = arena_fx(self)
+                env = {**ENV, "ARENA_API_KEY": blank}
+                row = fx.runner(env=env).preflight()[0]
+                self.assertIs(row["key_present"], False)
+                self.assertIn("ARENA_API_KEY is not set in the environment", row["live_blockers"])
+                fx.runner(env=env, run_id="mc-blank").run()
+                self.assertTrue(all(c["status"] == "refused" and c["reason_code"] == "live-preconditions"
+                                    and not c["sent"] for c in fx.cells()))
+                self.assertEqual(fx.http["arena"].requests, [])
+
+    def test_a_whitespace_only_local_key_sends_no_authorization_header(self):
+        fx = self.fixture(profiles=[test_profiles()[3]])
+        fx.runner(env={**ENV, "LOCAL_LLM_API_KEY": "  "}).run()
+        self.assertEqual(len(fx.http["local"].requests), 10)
+        self.assertTrue(all("authorization" not in r["headers"] for r in fx.http["local"].requests))
+
+
+class Instants(unittest.TestCase):
+    """R3: the authorization window parses the same on every supported Python (3.10 and 3.12 agree)."""
+
+    UTC9 = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+
+    def test_fractions_and_offsets_parse_to_the_same_instant(self):
+        same = ("2026-12-01T09:00:00Z", "2026-12-01T09:00:00.000Z", "2026-12-01T09:00:00.5Z",
+                "2026-12-01T09:00:00+00:00", "2026-12-01T09:00:00+0000", "2026-12-01T09:00:00+00",
+                "2026-12-01T10:00:00+01:00", "2026-12-01T04:30:00-0430", "2026-12-01 09:00:00Z", "2026-12-01T09:00Z",
+                "2026-12-01T09:00:00.123456+00:00")
+        for text in same:
+            with self.subTest(text=text):
+                parsed = ct.parse_instant(text)
+                self.assertIsNotNone(parsed)
+                self.assertEqual(parsed.replace(microsecond=0), self.UTC9)
+        self.assertEqual(ct.parse_instant("2026-12-01T09:00:00.5Z").microsecond, 500000)
+        self.assertEqual(ct.parse_instant("2026-12-01T09:00:00.000001Z").microsecond, 1)
+
+    def test_other_forms_refuse_with_a_message_naming_the_accepted_form(self):
+        refused = ("2026-12-01", "2026-12-01T09:00:00", "20261201T090000Z", "2026-12-01T09:00:00.1234567Z",
+                   "2026-12-01T09:00:00+2400", "2026-12-01T09:00:00+00:60", "2026-02-30T09:00:00Z",
+                   "2026-12-01T24:00:00Z", "2026-12-01T09:00:00 Z", "", None, 1764579600, "2026-12-01T09:00:00+0")
+        for value in refused:
+            with self.subTest(value=value):
+                self.assertIsNone(ct.parse_instant(value))
+                with self.assertRaisesRegex(ct.TransportFailure, "for example 2026-12-01T09:00:00Z"):
+                    ct._instant(value, "approved_at")
+
+    def test_a_record_with_a_fractional_or_compact_offset_window_is_current(self):
+        record = {"schema_version": 1, "provider": "arena", "status": "qualified", "endpoint": ct.ARENA_ENDPOINT,
+                  "manifest_sha256": "0" * 64, "profiles": ["p"], "spend_allowance_usd": 1.0, "max_calls": 1,
+                  "approved_by": "synthetic-test", "approved_at": "2026-12-01T09:00:00.5+0000",
+                  "expires_at": "2026-12-02T09:00:00+0000", "notes": []}
+        now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+        self.assertIs(ct.guard_authorization("arena", record, manifest_sha256="0" * 64, profile_id="p",
+                                             endpoint=None, now=now), record)
+
+
+class RawBody:
+    """An opener answering with raw bytes (not a JSON document), recording how much the caller asked for."""
+
+    def __init__(self, body: bytes):
+        self.body, self.requests, self.asked = body, [], []
+
+    def open(self, request, timeout):
+        self.requests.append(request.full_url)
+        outer = self
+
+        class Body:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, size=-1):
+                outer.asked.append(size)
+                return outer.body if size is None or size < 0 else outer.body[:size]
+        return Body()
+
+
+class ResponseBodies(Temp):
+    """R5: an unparsable paid body is kept privately, never exported. R6: the body size is bounded."""
+
+    def raw_files(self, fx) -> list:
+        return [json.loads(p.read_text()) for p in sorted(fx.private.rglob("raw/*.json"))]
+
+    def test_an_unparsable_paid_body_is_kept_in_the_private_raw_file(self):
+        for body in (b"\xff\xfe\x00 not json " + CANARY.encode(), b"<html>" + CANARY.encode() + b"</html>",
+                     b"[" * 100000 + b"]" * 100000):
+            with self.subTest(body=body[:12]):
+                fx = arena_fx(self)
+                fx.http["arena"] = RawBody(body)
+                fx.runner(transport_options={"arena": {"opener": fx.http["arena"]}}).run()
+                cells = fx.cells()
+                self.assertTrue(all(c["status"] == "failed" and c["reason_code"] == "malformed-response"
+                                    and c["sent"] and c["spend"]["basis"] == "reservation-kept-usage-unknown"
+                                    for c in cells))
+                raws = self.raw_files(fx)
+                self.assertEqual(len(raws), 10)
+                self.assertTrue(all(r["response"]["unparsed_body_bytes"] == len(body) for r in raws))
+                if CANARY.encode() in body:
+                    self.assertTrue(all(CANARY in r["response"]["unparsed_body"] for r in raws))
+                exported = "".join(p.read_text() for p in fx.evidence.iterdir())
+                self.assertNotIn(CANARY, exported)
+
+    def test_a_json_document_that_is_not_an_object_is_kept(self):
+        fx = arena_fx(self)
+        fx.http["arena"].respond = lambda b: [CANARY, 1]
+        fx.runner().run()
+        self.assertTrue(all(r["response"] == {"unexpected_document": [CANARY, 1]} for r in self.raw_files(fx)))
+        self.assertNotIn(CANARY, "".join(p.read_text() for p in fx.evidence.iterdir()))
+
+    def test_an_oversized_body_is_a_failure_that_keeps_its_reservation(self):
+        fx = arena_fx(self)
+        big = json.dumps(openai_doc(model="gpt-6-luna", text="x" * (ct.MAX_RESPONSE_BYTES + 10))).encode()
+        fx.http["arena"] = RawBody(big)
+        fx.runner(transport_options={"arena": {"opener": fx.http["arena"]}}).run()
+        self.assertTrue(all(size == ct.MAX_RESPONSE_BYTES + 1 for size in fx.http["arena"].asked))
+        cells = fx.cells()
+        self.assertTrue(all(c["status"] == "failed" and c["reason_code"] == "response-too-large" and c["sent"]
+                            and c["spend"]["basis"] == "reservation-kept-usage-unknown" for c in cells))
+        self.assertTrue(all(r["response"] is None for r in self.raw_files(fx)))  # not kept
+        self.assertLess(sum(p.stat().st_size for p in fx.private.rglob("raw/*.json")), 100000)
+
+    def test_a_body_at_the_bound_is_parsed(self):
+        doc = openai_doc(model="gpt-6-luna")
+        body = json.dumps(doc).encode()
+        body += b" " * (ct.MAX_RESPONSE_BYTES - len(body))
+        self.assertEqual(len(body), ct.MAX_RESPONSE_BYTES)
+        fx = arena_fx(self)
+        fx.http["arena"] = RawBody(body)
+        summary = fx.runner(transport_options={"arena": {"opener": fx.http["arena"]}}).run()
+        self.assertEqual(summary["status_counts"]["completed"], 10)
+
+
+class ManualArm(Temp):
+    """G10: `render` prints the exact prompt a cell would send, for a manual (not comparable) arm."""
+
+    def test_render_is_the_runners_prompt_and_carries_no_key(self):
+        runner = rn.Runner(manifest_path=V2_PATH, live=False, env={}, private_dir=self.tmp / "p",
+                           evidence_dir=self.tmp / "e", run_id="manual")
+        for order in ("canonical", "shuffled"):
+            with self.subTest(order=order):
+                prompt = rn.render_manual(V2_PATH, order, "manual-chatgpt-01")
+                self.assertEqual(prompt, cp.render_prompt(runner.bodies[order], "manual-chatgpt-01"))
+                self.assertNotIn(KEY["seal"], prompt)
+                self.assertTrue(prompt.startswith("HOLDSHORT MODEL COMPARISON cell manual-chatgpt-01"))
+
+    def test_the_render_command(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(rn.main(["render", "--manifest", str(V2_PATH), "--cell-id", "manual-1"]), 0)
+        self.assertEqual(out.getvalue(), rn.render_manual(V2_PATH, "canonical", "manual-1"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rn.main(["render", "--manifest", str(V2_PATH), "--cell-id", "manual-1",
+                                      "--order", "reversed"]), 2)
+            self.assertEqual(rn.main(["render", "--manifest", str(V2_PATH)]), 2)  # a cell id is required
+        self.assertFalse((self.tmp / "p").exists())
+
+    def test_a_manual_reply_scores_with_the_packet_cli(self):
+        reply = self.tmp / "reply.json"
+        reply.write_text(PERFECT, encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cp.main([str(reply)]), 0)
+        self.assertEqual(json.loads(out.getvalue())["dimensions"]["route"], {"correct": 16, "total": 16})
+        self.assertEqual(cm.load_manifest(V2_PATH)[0]["answer_key"]["sha256"],
+                         cp.lf_sha256(cp.KEY_PATH.read_bytes()))  # the packet CLI's key is v2's pinned key
+
+
+class AnsweredCellsOnly(Temp):
+    """S2-1: non-answered cells never become a model difference or a zero-width interval."""
+
+    def run_with(self, failing: dict) -> Fixture:
+        """Two Arena profiles, every answer perfect; `failing` maps a profile id to how many of its calls fail."""
+        fx = arena_fx(self, profiles=two_arena_profiles())
+        seen = {}
+
+        def factory(profile):
+            def call(prompt):
+                pid = profile["profile_id"]
+                seen[pid] = seen.get(pid, 0) + 1
+                if seen[pid] <= failing.get(pid, 0):
+                    raise ct.TransportFailure("stop_reason max_tokens; truncated output is an observed failure",
+                                              reason="truncated", sent=True, status="truncated")
+                return ct.CallResult(PERFECT, profile["model"], ct.null_counters(), "completed", "stop", {})
+            return call
+        fx.runner(transport_factory=factory).run()
+        return fx
+
+    def test_a_truncated_cell_is_not_a_model_difference(self):
+        fx = self.run_with({"arena-open-test": 1})
+        report = (fx.evidence / "report.md").read_text()
+        section = report.split("## Paired per-case differences")[1].split("\n## ")[0]
+        row = next(line for line in section.splitlines() if line.startswith("| `arena-test` - `arena-open-test`"))
+        self.assertNotIn("+10", row)  # the old report: +10 [+10, +10] on every dimension
+        self.assertIn("+0", row)
+        self.assertIn("1 non-answered cell", row)
+        self.assertIn("not a model-quality difference", section)
+
+    def test_the_clustered_row_uses_scored_cells_and_says_how_many(self):
+        fx = self.run_with({"arena-open-test": 2})
+        report = (fx.evidence / "report.md").read_text()
+        block = report.split("### `arena-open-test`")[1].split("### ")[0]
+        route = next(line for line in block.splitlines() if line.startswith("| route | 16 |"))
+        self.assertIn("8 of 10", route)
+        self.assertIn("100%", route)  # every answered cell was right; the 2 truncated ones are counted apart
+        self.assertNotIn("80%", route)
+
+    def test_a_zero_variance_interval_is_marked_degenerate(self):
+        fx = self.run_with({})
+        report = (fx.evidence / "report.md").read_text()
+        block = report.split("### `arena-test`")[1].split("### ")[0]
+        route = next(line for line in block.splitlines() if line.startswith("| route | 16 |"))
+        self.assertIn("degenerate", route)
+        self.assertNotIn("100%-100%", route)
+        section = report.split("## Paired per-case differences")[1].split("\n## ")[0]
+        self.assertNotIn("[+0, +0]", section)
+        self.assertIn("degenerate", section)
+
+
+class RescoreAgainstExport(Temp):
+    """S3-1: a re-score checks each raw file against the exported cells.jsonl too. S4: a mistyped run id
+    leaves nothing behind."""
+
+    def test_a_raw_file_and_journal_rewritten_together_refuse_against_the_export(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        victim = fx.cells()[0]
+        raw = next(fx.private.rglob(f"raw/{victim['cell_id']}.json"))
+        doc = json.loads(raw.read_text())
+        doc["text"] = "{}"
+        forged = json.dumps(doc, sort_keys=True).encode("utf-8")
+        raw.write_bytes(forged)
+        journal = next(fx.private.rglob("journal.jsonl"))
+        journal.write_text(journal.read_text().replace(victim["raw_sha256"], hashlib.sha256(forged).hexdigest()))
+        names = sorted(p.name for p in fx.evidence.iterdir())
+        with self.assertRaisesRegex(rn.RunRefused, "exported cells.jsonl"):
+            fx.runner(transport_factory=no_transport).rescore()
+        self.assertEqual(sorted(p.name for p in fx.evidence.iterdir()), names)
+
+    def test_a_cell_missing_from_the_export_refuses(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        lines = (fx.evidence / "cells.jsonl").read_text().splitlines()
+        (fx.evidence / "cells.jsonl").write_text("\n".join(lines[1:]) + "\n")
+        with self.assertRaisesRegex(rn.RunRefused, "exported cells.jsonl"):
+            fx.runner(transport_factory=no_transport).rescore()
+
+    def test_a_mistyped_run_id_leaves_no_journal_or_run_directory(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        with self.assertRaisesRegex(rn.RunRefused, "no journal"):
+            fx.runner(run_id="mc-typo", transport_factory=no_transport).rescore()
+        self.assertFalse((fx.private / "mc-typo").exists())
+
+
+class KeyCharacters(Temp):
+    """S3-2: a key holding whitespace, control or non-ASCII characters anywhere is a live blocker, never
+    stripped and never sent."""
+
+    # (no NUL: an operating-system environment variable cannot hold one)
+    BAD = ("test-arena\n", " test-arena", "test-arena ", "test arena", "test-arena\r", "test\x1barena",
+           "test-arena\t", "test-arena\x7f", "tést-arena")
+
+    def test_a_malformed_arena_key_blocks_preflight_and_sends_nothing(self):
+        for key in self.BAD:
+            with self.subTest(key=repr(key)):
+                fx = arena_fx(self)
+                env = {**ENV, "ARENA_API_KEY": key}
+                row = fx.runner(env=env).preflight()[0]
+                self.assertTrue(any("ARENA_API_KEY contains whitespace, control or non-ASCII characters" in b
+                                    for b in row["live_blockers"]), row)
+                self.assertFalse(any(key in b for b in row["live_blockers"]))  # the value is never echoed
+                fx.runner(env=env, run_id="mc-bad-key").run()
+                self.assertTrue(all(c["status"] == "refused" and c["reason_code"] == "live-preconditions"
+                                    and not c["sent"] for c in fx.cells()))
+                self.assertEqual(fx.http["arena"].requests, [])
+                self.assertFalse((fx.private / rn.LEDGER_DIR).exists())  # nothing reserved
+
+    def test_a_malformed_anthropic_key_blocks_before_the_adapter(self):
+        fx = self.fixture(profiles=[test_profiles()[1]])
+        env = {**ENV, "ANTHROPIC_API_KEY": "test-anthro\n"}
+        self.assertTrue(any("ANTHROPIC_API_KEY contains" in b for b in fx.runner(env=env).preflight()[0]["live_blockers"]))
+        with fx.anthropic_post():
+            fx.runner(env=env, run_id="mc-bad-anthro").run()
+        self.assertEqual(fx.anthropic_payloads, [])
+        self.assertTrue(all(c["status"] == "refused" and not c["sent"] for c in fx.cells()))
+
+    def test_a_malformed_optional_local_key_blocks_too(self):
+        fx = self.fixture(profiles=[test_profiles()[3]])
+        env = {**ENV, "LOCAL_LLM_API_KEY": "local key"}
+        self.assertTrue(any("LOCAL_LLM_API_KEY contains" in b for b in fx.runner(env=env).preflight()[0]["live_blockers"]))
+        fx.runner(env=env, run_id="mc-bad-local").run()
+        self.assertEqual(fx.http["local"].requests, [])
+
+    def test_a_well_formed_key_is_unchanged(self):
+        fx = arena_fx(self)
+        self.assertEqual(fx.runner().preflight()[0]["live_blockers"], [])
+        fx.runner(run_id="mc-good").run()
+        self.assertTrue(all(r["headers"]["authorization"] == "Bearer test-arena" for r in fx.http["arena"].requests))
+
+
+class MismatchIsNotAnAnswer(Temp):
+    """S3-3: an identity-mismatch cell is not an answered cell for the provider or profile stop. S4: a dry run
+    never labels a mock identity as gateway-reported."""
+
+    def test_a_router_answer_then_a_rejected_key_stops_the_provider(self):
+        fx = arena_fx(self, profiles=two_arena_profiles())
+        calls = []
+
+        def respond(body):
+            calls.append(body["model"])
+            return openai_doc(model="arena-router") if len(calls) == 1 else http_error(402)
+        fx.http["arena"].respond = respond
+        fx.runner().run()
+        self.assertEqual(len(fx.http["arena"].requests), 2)  # the router answer, then the first 402
+        tally = sorted((c["status"], c["reason_code"]) for c in fx.cells())
+        self.assertEqual(tally.count(("completed", "identity-mismatch")), 1)
+        self.assertEqual(tally.count(("failed", "http-error")), 1)
+        self.assertEqual(tally.count(("refused", "provider-stopped")) + tally.count(("refused", "profile-stopped")), 18)
+
+    def test_a_mismatched_answer_does_not_shield_a_profile_from_its_own_stop(self):
+        fx = arena_fx(self)
+        events = [{"event": "end", "profile_id": "arena-test", "provider": "arena", "cell_id": "a", "status":
+                   "truncated", "reason_code": "truncated", "identity_check": "mismatch", "http_status": None}]
+        runner = fx.runner()
+        runner.journal.events = events
+        self.assertEqual(runner._profile_stops()["arena-test"]["cell_id"], "a")
+        self.assertEqual(runner._provider_stops(), {})
+        events.append({"event": "end", "profile_id": "arena-other", "provider": "arena", "cell_id": "b",
+                       "status": "failed", "reason_code": "http-error", "identity_check": None, "http_status": 401})
+        self.assertEqual(runner._provider_stops()["arena"]["cell_id"], "b")
+
+    def test_a_dry_run_is_not_labelled_gateway_reported(self):
+        fx = arena_fx(self)
+        fx.runner(live=False).run()
+        self.assertTrue(all(c["identity_source"] == "dry-run-mock" for c in fx.cells()))
+        self.assertNotIn("gateway", (fx.evidence / "cells.jsonl").read_text())
+
+
+class QuotaStop(Temp):
+    """A 429 (a rate limit or an exhausted free-tier quota) before a profile's first answer stops that profile,
+    for every transport that exposes the status, Gemini included; a 503 is recorded and not retried."""
+
+    def test_a_429_before_a_profiles_first_answer_stops_that_profile(self):
+        fx = arena_fx(self, profiles=two_arena_profiles())
+        fx.http["arena"].respond = lambda b: http_error(429) if b["model"] == "gpt-6-luna" else openai_doc(
+            model=b["model"])
+        fx.runner().run()
+        luna = [c for c in fx.cells() if c["profile_id"] == "arena-test"]
+        self.assertEqual(sorted(c["status"] for c in luna), ["failed"] + ["refused"] * 9)
+        self.assertTrue(all(c["reason_code"] == "profile-stopped" and "HTTP 429" in c["reason"]
+                            for c in luna if c["status"] == "refused"))
+        self.assertEqual(sum(1 for r in fx.http["arena"].requests if r["body"]["model"] == "gpt-6-luna"), 1)
+        self.assertEqual([c["status"] for c in fx.cells() if c["profile_id"] == "arena-open-test"],
+                         ["completed"] * 10)
+
+    def test_a_429_after_an_answer_does_not_stop(self):
+        fx = arena_fx(self)
+        calls = []
+        fx.http["arena"].respond = lambda b: (calls.append(1), openai_doc(model=b["model"]) if len(calls) == 1
+                                              else http_error(429))[1]
+        fx.runner().run()
+        self.assertEqual(len(fx.http["arena"].requests), 10)
+
+    def gemini_fx(self):
+        return Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[test_profiles()[2]])
+
+    def test_a_gemini_429_stops_the_profile_and_a_503_is_recorded_without_retry(self):
+        fx = self.gemini_fx()
+        fx.http["gemini"].respond = lambda b: http_error(429)
+        fx.runner().run()
+        self.assertEqual(len(fx.http["gemini"].requests), 1)
+        self.assertEqual(sorted(c["reason_code"] for c in fx.cells()), ["adapter-refused"] + ["profile-stopped"] * 9)
+        fx = self.gemini_fx()
+        fx.http["gemini"].respond = lambda b: http_error(503)
+        fx.runner(run_id="mc-gemini-503").run()
+        self.assertEqual(len(fx.http["gemini"].requests), 10)  # one request per cell: no retry, no stop
+        self.assertTrue(all(c["status"] == "failed" and "503" in c["reason"] for c in fx.cells()))
+
+    def test_the_gemini_adapter_carries_the_http_status(self):
+        wire = ga.live_transport("k", authorization_path=self.gemini_fx().gemini_record, timeout_s=1,
+                                 opener=FakeHTTP(lambda b: http_error(429)))
+        with self.assertRaises(ga.GeminiRefused) as caught:
+            wire({"model": "gemini-test-model", "body": {}}, "gemini-test-model")
+        self.assertEqual(caught.exception.http_status, 429)
+
+
+CLAUDE_V2 = ("claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5")
+
+
+class ClaudeThinkingBudget(Temp):
+    """S2-2: no thinking field is sent, so Claude thinks adaptively inside max_tokens; v2 gives it GPT's ceiling."""
+
+    def test_v2_claude_profiles_have_the_gpt_output_ceiling(self):
+        manifest, _ = cm.load_manifest(V2_PATH)
+        profiles = {p["profile_id"]: p for p in manifest["profiles"]}
+        for pid in CLAUDE_V2:
+            self.assertEqual(profiles[pid]["settings"], {"max_output_tokens": 16000}, pid)
+        self.assertEqual(profiles["gpt-6-luna-medium"]["settings"]["max_output_tokens"], 16000)
+
+    def test_v2_words_say_default_adaptive_thinking(self):
+        manifest, _ = cm.load_manifest(V2_PATH)
+        text = json.dumps({k: manifest[k] for k in ("profiles", "harness", "notes")})
+        self.assertNotIn("no extended thinking", text)
+        self.assertIn("default (adaptive) thinking", manifest["harness"]["anthropic"])
+        self.assertIn("counts as output", manifest["harness"]["anthropic"])
+        runbook = (REPO / "docs/MODEL_COMPARISON_RUNBOOK.md").read_text(encoding="utf-8")
+        self.assertNotIn("no extended thinking", runbook)
+        self.assertIn("(adaptive) thinking", runbook)
+
+    def test_v2_max_usd_is_the_smallest_whole_dollar_over_the_worst_case(self):
+        manifest, totals = ManifestV2.worst_case(self)
+        self.assertLessEqual(totals["anthropic"], BUDGETS["anthropic"])
+        self.assertLessEqual(totals["arena"], BUDGETS["arena"])
+        limit = manifest["run_limits"]["max_usd"]
+        self.assertLessEqual(sum(totals.values()), limit)
+        self.assertGreater(sum(totals.values()), limit - 1)
+
+    def test_the_adapter_accepts_16000_and_sends_no_thinking_field(self):
+        fx = self.fixture(profiles=[{**test_profiles()[1], "settings": {"max_output_tokens": 16000}}])
+        record = json.loads(fx.qualification.read_text())
+        self.assertEqual(record["profiles"]["cloud-S"]["max_output_tokens"], 4096)  # the synthetic default
+        with fx.anthropic_post():
+            fx.runner().run()
+        self.assertTrue(all(c["status"] == "refused" or c["reason_code"] == "adapter-refused" for c in fx.cells()))
+        self.assertEqual(fx.anthropic_payloads, [])  # a record below the ceiling refuses before any request
+        for profile in record["profiles"].values():
+            profile["max_output_tokens"] = 16000
+        fx.qualification.write_text(json.dumps(record))
+        fx.evidence = self.tmp / "evidence-16k"
+        with fx.anthropic_post():
+            fx.runner(run_id="mc-claude-16k").run()
+        self.assertTrue(fx.anthropic_payloads)
+        for sent in fx.anthropic_payloads:
+            if sent["path"] != "/v1/messages":
+                continue
+            self.assertEqual(sent["payload"]["max_tokens"], 16000)
+            self.assertNotIn("thinking", sent["payload"])
+            self.assertNotIn("system", sent["payload"])
+
+
+GEMINI_SHEET = "tools/comparison/prices-gemini-2.json"
+
+
+class GeminiResolved(Temp):
+    """The lead's addition: v2's Gemini profile is gemini-3.6-flash, priced at the paid-tier rates as a guard."""
+
+    def v2_gemini(self):
+        manifest, _ = cm.load_manifest(V2_PATH)
+        return manifest, next(p for p in manifest["profiles"] if p["provider"] == "gemini")
+
+    def test_v2_gemini_profile(self):
+        manifest, profile = self.v2_gemini()
+        self.assertEqual({k: profile[k] for k in ("profile_id", "model", "identity_status", "settings", "price")},
+                         {"profile_id": "gemini-3.6-flash", "model": "gemini-3.6-flash", "identity_status": "pinned",
+                          "settings": {"max_output_tokens": 16000},
+                          "price": {"sheet": GEMINI_SHEET, "row": "gemini-3.6-flash"}})
+        self.assertNotIn("gemini-unresolved", json.dumps(manifest["profiles"]))
+        self.assertNotIn("tools/comparison/prices-gemini.json", manifest["price_sheets"])  # v1's template, unused
+
+    def test_the_gemini_row_is_the_dated_paid_tier_guard(self):
+        manifest, profile = self.v2_gemini()
+        sheet = json.loads((REPO / GEMINI_SHEET).read_text(encoding="utf-8"))
+        row = sheet["profiles"]["gemini-3.6-flash"]
+        self.assertEqual((row["model"], row["input_rate_per_mtok"], row["output_rate_per_mtok"]),
+                         ("gemini-3.6-flash", 0.75, 3.75))
+        self.assertEqual(manifest["price_sheets"][GEMINI_SHEET]["revision"], sheet["revision"])
+        text = json.dumps(sheet)
+        for needle in ("https://ai.google.dev/gemini-api/docs/pricing", "2026-11-29", "2027-01-01", "free tier"):
+            self.assertIn(needle, text)
+        _, priced = rn.price_row(manifest, profile, REPO)
+        self.assertEqual((priced["input_rate_per_mtok"], priced["output_rate_per_mtok"]), (0.75, 3.75))
+        # v1's unpriced template is unchanged, so v1 still verifies
+        self.assertEqual(cm.load_manifest()[0]["manifest_sha256"], MANIFEST_V1_SHA256)
+
+    def qualified_record(self, model="gemini-3.6-flash"):
+        sheet = REPO / GEMINI_SHEET
+        record = {"schema_version": 1, "issue": 59, "status": "qualified",
+                  "destination": "https://generativelanguage.googleapis.com",
+                  "profiles": {"gemini-3.6-flash": {"model": model, "max_output_tokens": 16000,
+                                                    "input_token_ceiling": 20000}},
+                  "accounting": {"scope": "provider-reported-tokens", "currency": "USD",
+                                 "price_revision": json.loads(sheet.read_text())["revision"],
+                                 "price_sha256": hashlib.sha256(sheet.read_bytes()).hexdigest()},
+                  "count_endpoint": None, "notes": ["synthetic test record, not a host authorization"]}
+        path = self.tmp / "gemini-record.json"
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return path
+
+    def test_a_qualified_record_for_the_model_is_accepted_end_to_end(self):
+        _, profile = self.v2_gemini()
+        runner = rn.Runner(manifest_path=V2_PATH, live=False, env={}, private_dir=self.tmp / "p",
+                           evidence_dir=self.tmp / "e", run_id="mc-gemini")
+        prompt = cp.render_prompt(runner.bodies["canonical"], "mc-gemini--gemini-3.6-flash--canonical--r1")
+        for version, outcome in (("gemini-3.6-flash", "completed"), ("gemini-3.5-flash", "refused")):
+            with self.subTest(modelVersion=version):
+                doc = {**gemini_doc(), "modelVersion": version}
+                http = FakeHTTP(lambda body, doc=doc: doc)
+                call = ct.gemini_transport(profile["profile_id"], profile["model"], profile["settings"], key="k",
+                                           timeout_s=300, authorization_path=self.qualified_record(), opener=http)
+                if outcome == "completed":
+                    result = call(prompt)
+                    self.assertEqual((result.status, result.observed_model), ("completed", "gemini-3.6-flash"))
+                else:  # the adapter's modelVersion check: an alias answer is refused, its document kept
+                    with self.assertRaises(ct.TransportFailure) as caught:
+                        call(prompt)
+                    self.assertEqual(caught.exception.observed_model, "gemini-3.5-flash")
+                self.assertEqual(http.requests[0]["body"]["generationConfig"]["maxOutputTokens"], 16000)
+                self.assertNotIn("thinkingConfig", json.dumps(http.requests[0]["body"]))
+
+    def test_preflight_has_no_unresolved_or_unpriced_blocker(self):
+        runner = rn.Runner(manifest_path=V2_PATH, live=False, env={}, private_dir=self.tmp / "p",
+                           evidence_dir=self.tmp / "e", run_id="mc-v2-gemini")
+        row = next(r for r in runner.preflight() if r["profile_id"] == "gemini-3.6-flash")
+        self.assertFalse(any("unresolved" in b or "unpriced" in b for b in row["live_blockers"]))
+        self.assertTrue(row["live_blockers"])  # the shipped records stay unqualified
 
 
 # --------------------------------------------------------------------------- guard removal
@@ -1676,6 +3270,33 @@ class GuardRemoval(unittest.TestCase):
     def test_gemini_received_document_guard(self):
         self.assert_needed(ThirdReview, "test_a_refused_gemini_document_is_kept_with_its_observed_model",
                            mock.patch.object(ct, "_gemini_received", lambda doc: {}))
+
+    def test_router_model_guard(self):
+        self.assert_needed(Arena, "test_a_router_model_is_refused_at_validation",
+                           mock.patch.object(cm, "guard_router", lambda model, what: None))
+
+    def test_provider_stop_guard(self):
+        self.assert_needed(ProviderStop, "test_a_401_402_or_403_before_any_answer_stops_the_provider",
+                           mock.patch.object(rn.Runner, "_provider_stops", lambda self: {}))
+
+    def test_profile_stop_guard(self):
+        self.assert_needed(ProfileStop, "test_a_400_404_or_422_before_any_answer_stops_that_profile_only",
+                           mock.patch.object(rn.Runner, "_profile_stops", lambda self: {}))
+
+    def test_identity_check_guard(self):
+        self.assert_needed(Identity, "test_a_router_or_other_model_is_completed_unscored_kept_and_stops_the_profile",
+                           mock.patch.object(ct, "identity_check", lambda requested, observed: "exact"))
+
+    def test_key_label_pin(self):
+        # the answer ChatGPT gave U07 in 4 of 4 manual runs, in the key: the independent derivation refuses it
+        gpt = copy.deepcopy(KEY["answers"])
+        next(a for a in gpt if a["id"] == "U07").update(route="recommend-escalation", first_failing_gate=4)
+        self.assert_needed(KeyLabels, "test_the_key_labels_equal_the_derived_labels",
+                           mock.patch.dict(KEY, {"answers": gpt}))
+
+    def test_price_row_model_guard(self):
+        self.assert_needed(PriceRowModel, "test_a_price_row_for_another_model_refuses_at_freeze",
+                           mock.patch.object(cm, "guard_price_rows", lambda doc, root: None))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",

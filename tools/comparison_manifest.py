@@ -12,11 +12,19 @@ refuses, naming the field, when:
     sheet) changed;
   * a profile declares a setting its provider transport does not model (an
     undeclared setting is never dropped or passed through);
+  * a profile names a router model (`arena-router`, or an id ending in
+    `router-preview`): a router hides which model served the request, so its
+    identity is unobservable;
   * fewer than five fresh-context repeats are declared, an order condition is
     not a permutation of the task set, or the schedule differs from the one the
     seed derives;
   * the call limit cannot cover the schedule (there are no retries, so the plan
-    needs exactly one call per cell).
+    needs exactly one call per cell);
+  * a resolved, priced profile's price row is missing, names no model, or names
+    another model than the profile (a row priced for another model would reserve
+    the wrong worst case). An Anthropic row is the profile's `adapter_profile`
+    row of `prices-2.json`, whose `model` is a display name ("Claude Sonnet
+    5.5"), compared folded to the id form (`claude-sonnet-5-5`).
 
 `freeze` fills `frozen_at`, `schedule_sha256` and `manifest_sha256` on a draft
 whose digest is still null; a frozen manifest is never refrozen in place: a
@@ -44,13 +52,15 @@ except ImportError:
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = REPO_ROOT / "tools" / "comparison" / "manifest-v1.json"
 MIN_REPEATS = 5
-PROVIDERS = ("openai", "anthropic", "gemini", "local")
+PROVIDERS = ("openai", "anthropic", "gemini", "local", "arena")
 # The settings each transport maps onto its request. Anything else refuses here and
 # again in the transport, so a setting cannot ride along undeclared.
 ALLOWED_SETTINGS = {
     "openai": {"max_output_tokens", "reasoning_effort"},
-    "anthropic": {"max_output_tokens"},       # dispatch_adapter's qualified plain-text scope: no thinking,
-                                              # no system prompt, no cache_control (CLAUDE.md)
+    "arena": {"max_output_tokens", "reasoning_effort"},  # the OpenAI Responses payload at api.arena.ai
+    "anthropic": {"max_output_tokens"},       # dispatch_adapter's qualified plain-text scope: no thinking
+                                              # field (the model's default adaptive thinking counts as
+                                              # output), no system prompt, no cache_control (CLAUDE.md)
     "gemini": {"max_output_tokens", "temperature"},
     "local": {"max_output_tokens", "temperature"},
 }
@@ -64,6 +74,8 @@ TOP_FIELDS = {"schema_version", "manifest_id", "issues", "status", "frozen_at", 
               "policy_sources", "order_conditions", "repeats", "schedule_seed", "schedule_sha256",
               "run_limits", "price_sheets", "profiles", "protocol", "harness", "notes", "manifest_sha256"}
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}")
+# Router models answer as `arena-router` and hide which model served the request.
+ROUTER_MODEL = re.compile(r"arena-router|.*router-preview")
 
 
 class ManifestError(ValueError):
@@ -105,6 +117,13 @@ def guard_digest(doc: dict) -> None:
                 "manifest with a new id")
 
 
+def guard_router(model, what: str) -> None:
+    """Refuse a router model id: the model that answers is not observable, so it is no comparison profile."""
+    if type(model) is str and ROUTER_MODEL.fullmatch(model):
+        _refuse(f"{what}: {model} is a router model; it hides which model served the request, so its "
+                "identity is unobservable and it cannot be a comparison profile")
+
+
 def guard_settings(profile: dict) -> None:
     """Refuse any setting the provider's transport does not model."""
     provider = profile["provider"]
@@ -126,6 +145,36 @@ def guard_settings(profile: dict) -> None:
             _refuse(f"profile {profile['profile_id']}: temperature must be a number from 0 to 2")
 
 
+def _folded_name(name: str) -> str:
+    """A display name as an id: lower case, runs of spaces and dots as one hyphen ("Claude Sonnet 5.5")."""
+    return re.sub(r"[\s.]+", "-", name.strip().lower())
+
+
+def guard_price_rows(doc: dict, root: Path) -> None:
+    """Refuse a resolved, priced profile whose price row is missing, names no model or another model."""
+    for profile in doc["profiles"]:
+        ref, pid = profile["price"], profile["profile_id"]
+        if ref is None or profile["identity_status"] == "unresolved":
+            continue
+        try:
+            sheet = cp.read_json(root / ref["sheet"], doc["price_sheets"][ref["sheet"]]["sha256"])
+        except cp.PacketError as error:
+            _refuse(str(error))
+        row = (sheet.get("profiles") or {}).get(ref["row"]) if isinstance(sheet, dict) else None
+        if not isinstance(row, dict):
+            _refuse(f"profile {pid}: price row {ref['row']!r} is not in {ref['sheet']}")
+        named = row.get("model")
+        if type(named) is not str or not named.strip():
+            _refuse(f"profile {pid}: price row {ref['row']!r} names no model, so it cannot be tied to the profile")
+        if named == profile["model"]:
+            continue
+        if (profile["provider"] == "anthropic" and ref["row"] == profile["adapter_profile"] and " " in named
+                and _folded_name(named) == profile["model"]):
+            continue
+        _refuse(f"profile {pid}: price row {ref['row']!r} names model {named!r}, not {profile['model']!r}; a row "
+                "priced for another model would reserve the wrong worst case")
+
+
 def _profile(profile, sheets: dict) -> None:
     if not isinstance(profile, dict):
         _refuse("each profile must be an object")
@@ -145,6 +194,7 @@ def _profile(profile, sheets: dict) -> None:
             _refuse(f"profile {pid}: an unresolved profile names no model")
     elif type(profile["model"]) is not str or not TOKEN.fullmatch(profile["model"]):
         _refuse(f"profile {pid}: model must be a short visible token")
+    guard_router(profile["model"], f"profile {pid}")
     if profile["provider"] == "anthropic":
         if type(profile["adapter_profile"]) is not str:
             _refuse(f"profile {pid}: an anthropic profile names its dispatch_adapter profile")
@@ -235,6 +285,7 @@ def validate_manifest(doc, root: Path = REPO_ROOT, *, require_frozen: bool = Tru
     ids = [p["profile_id"] for p in profiles]
     if len(set(ids)) != len(ids):
         _refuse("profile ids must be distinct")
+    guard_price_rows(doc, root)
     limits = doc["run_limits"]
     if not isinstance(limits, dict) or set(limits) != set(LIMIT_FIELDS):
         _refuse(f"run_limits must hold exactly {list(LIMIT_FIELDS)}")

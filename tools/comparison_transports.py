@@ -16,12 +16,26 @@ reuse the repository's adapters instead of re-implementing them:
     qualified;
   * **local** - an OpenAI-compatible `/chat/completions` endpoint for an
     open-weight model (issue #60), with usage parsed by the DeepSeek adapter's
-    chat-completions usage parser.
+    chat-completions usage parser;
+  * **arena** - Arena's OpenAI-compatible gateway
+    (`POST https://api.arena.ai/v1/responses`): the OpenAI Responses payload and
+    parser unchanged (`store: false`, no `system`, no caching fields). The
+    response's `model` is the observed identity; a router model id refuses.
+
+Identity (openai and arena): `parse_openai` compares the response's `model` with
+the requested id (`identity_check`). The exact id, or the requested id followed
+by one dated snapshot suffix `-YYYY-MM-DD` naming a real calendar date, is
+accepted. Anything else (`arena-router`, another model, no model) is an
+`identity-mismatch`: the answer is kept privately, not scored, its spend is
+kept, and the runner stops that profile. Arena's `model` is reported by the
+gateway, not by the serving provider. An echoed `reasoning.effort` is recorded;
+one that differs from the requested setting is flagged, not failed.
 
 Live egress needs, per provider, the runner's `--live` flag, a key from the
 named environment variable and a qualified comparison authorization record bound
 to the frozen manifest digest (`guard_authorization`). Every record ships
-`unqualified`. Errors never echo a response body or a key.
+`unqualified`. Errors never echo a response body or a key; an HTTP error keeps
+only its status (`TransportFailure.http_status`).
 
 Counters are the four `tools/usage_attribution.py` counters; a counter the
 provider does not expose is None, never 0, and subsets are never added twice.
@@ -34,28 +48,34 @@ import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
 try:
+    import comparison_manifest as cm
     import dispatch_adapter as da
     import dispatch_core as dc
     import gemini_adapter as ga
     import offline_deepseek_adapter as ods
     import usage_attribution as ua
 except ImportError:
-    from tools import dispatch_adapter as da, dispatch_core as dc, gemini_adapter as ga
+    from tools import comparison_manifest as cm, dispatch_adapter as da, dispatch_core as dc, gemini_adapter as ga
     from tools import offline_deepseek_adapter as ods, usage_attribution as ua
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AUTHORIZATION_DIR = REPO_ROOT / "tools" / "comparison" / "authorizations"
 OPENAI_ENDPOINT = "https://api.openai.com/v1/responses"
-ENDPOINTS = {"openai": OPENAI_ENDPOINT, "anthropic": da.APPROVED_ENDPOINT, "gemini": ga.KNOWN_ENDPOINTS[0]}
+ARENA_ENDPOINT = "https://api.arena.ai/v1/responses"
+ENDPOINTS = {"openai": OPENAI_ENDPOINT, "anthropic": da.APPROVED_ENDPOINT, "gemini": ga.KNOWN_ENDPOINTS[0],
+             "arena": ARENA_ENDPOINT}
 # Key environment variables; LOCAL_LLM_BASE_URL is the local endpoint, LOCAL_LLM_API_KEY optional.
 KEY_ENV = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY",
-           "local": "LOCAL_LLM_BASE_URL"}
+           "local": "LOCAL_LLM_BASE_URL", "arena": "ARENA_API_KEY"}
 LOCAL_KEY_ENV = "LOCAL_LLM_API_KEY"
+# A response body larger than this is a recorded failure (`response-too-large`), never parsed or kept; its
+# usage is unknown, so the cell keeps its reservation. The packet's answers are a few kilobytes.
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 AUTH_FIELDS = {"schema_version", "provider", "status", "endpoint", "manifest_sha256", "profiles",
                "spend_allowance_usd", "max_calls", "approved_by", "approved_at", "expires_at", "notes"}
 COUNTERS = ua.COUNTER_FIELDS
@@ -65,8 +85,13 @@ class TransportFailure(RuntimeError):
     """A failed or refused call, with what is known about it. `sent` says whether a request left."""
 
     def __init__(self, message: str, *, reason: str, sent: bool, counters: Optional[dict] = None,
-                 observed_model: Optional[str] = None, raw=None, status: str = "failed"):
+                 observed_model: Optional[str] = None, raw=None, status: str = "failed",
+                 http_status: Optional[int] = None, identity: Optional[str] = None,
+                 echo: Optional[dict] = None):
         super().__init__(message)
+        self.http_status = http_status
+        self.identity = identity
+        self.echo = echo
         self.reason = reason
         self.sent = sent
         self.counters = counters
@@ -83,6 +108,26 @@ class CallResult:
     status: str                # completed | truncated
     finish: str
     raw: dict = field(repr=False)
+    identity: Optional[str] = None   # exact | dated | mismatch, where the transport checks it
+    echo: Optional[dict] = None      # settings the provider echoed (reasoning effort)
+
+
+def key_value(env, name: str):
+    """A key from the environment, or None when it is unset, empty or only whitespace (absent, never sent)."""
+    value = env.get(name)
+    return value if type(value) is str and value.strip() else None
+
+
+def key_problem(env, name: str) -> Optional[str]:
+    """Why a key (or endpoint) variable cannot be used, or None. Unset, empty or whitespace-only is absent; a
+    value holding whitespace, a control character or a non-ASCII character anywhere (a pasted trailing newline)
+    is refused, never trimmed: a key is sent exactly as given or not at all. The value is never echoed."""
+    if key_value(env, name) is None:
+        return f"{name} is not set in the environment"
+    if any(not 0x21 <= ord(ch) <= 0x7E for ch in env[name]):
+        return (f"{name} contains whitespace, control or non-ASCII characters; a key is sent exactly as given and "
+                "never trimmed, so correct the variable")
+    return None
 
 
 def null_counters() -> dict:
@@ -99,16 +144,40 @@ def checked_counters(values: dict) -> dict:
 
 # --------------------------------------------------------------------------- authorization
 
-def _instant(value, what):
-    if type(value) is not str:
-        raise TransportFailure(f"comparison authorization {what} must be an ISO-8601 instant",
-                               reason="authorization", sent=False, status="refused")
+# YYYY-MM-DD, T or space, HH:MM[:SS[.fraction]], then Z or a +HH:MM / +HHMM / +HH offset. Parsed here, not by
+# datetime.fromisoformat, whose accepted forms differ between Python 3.10 and 3.11+ (".5", "+0000").
+INSTANT = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})[T ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:[.,]([0-9]{1,6}))?)?"
+                     r"(Z|z|[+-][0-9]{2}(?::?[0-9]{2})?)")
+INSTANT_FORM = ("an ISO-8601 instant with a timezone, for example 2026-12-01T09:00:00Z (seconds optional; a fraction "
+                "of 1-6 digits; Z or an offset +HH:MM, +HHMM or +HH)")
+
+
+def parse_instant(value) -> Optional[datetime]:
+    """The aware datetime an authorization window names, or None when it is not INSTANT_FORM."""
+    match = INSTANT.fullmatch(value) if type(value) is str else None
+    if match is None:
+        return None
+    year, month, day, hour, minute, second, fraction, zone = match.groups()
+    if zone in ("Z", "z"):
+        offset = timezone.utc
+    else:
+        digits = zone[1:].replace(":", "")
+        hours, minutes = int(digits[:2]), int(digits[2:] or 0)
+        if hours > 23 or minutes > 59:
+            return None
+        delta = timedelta(hours=hours, minutes=minutes)
+        offset = timezone(-delta if zone[0] == "-" else delta)
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return datetime(int(year), int(month), int(day), int(hour), int(minute), int(second or 0),
+                        int((fraction or "0").ljust(6, "0")), tzinfo=offset)
     except ValueError:
-        parsed = None
-    if parsed is None or parsed.tzinfo is None:
-        raise TransportFailure(f"comparison authorization {what} must be a timezone-aware instant",
+        return None
+
+
+def _instant(value, what):
+    parsed = parse_instant(value)
+    if parsed is None:
+        raise TransportFailure(f"comparison authorization {what} must be {INSTANT_FORM}",
                                reason="authorization", sent=False, status="refused")
     return parsed
 
@@ -162,24 +231,36 @@ def load_authorization_record(provider: str, directory: Path = AUTHORIZATION_DIR
 
 # --------------------------------------------------------------------------- HTTP
 
+def unparsed_body(body: bytes) -> dict:
+    """A paid body that is not a JSON document, as kept in the private raw file (never exported)."""
+    return {"unparsed_body": body.decode("utf-8", errors="replace"), "unparsed_body_bytes": len(body)}
+
+
 def _post_json(url: str, payload: dict, headers: dict, *, timeout_s: float, opener) -> dict:
     request = urllib.request.Request(method="POST", url=url, data=json.dumps(payload).encode("utf-8"),
                                      headers={**headers, "content-type": "application/json"})
+    body = None
     try:
         with opener.open(request, timeout=timeout_s) as response:
-            return json.loads(response.read().decode("utf-8"))
+            body = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(body) > MAX_RESPONSE_BYTES:
+            raise TransportFailure(f"provider response exceeds {MAX_RESPONSE_BYTES} bytes; it is not parsed or "
+                                   "kept, and usage is unknown", reason="response-too-large", sent=True)
+        return json.loads(body.decode("utf-8"))
     except urllib.error.HTTPError as error:
         code = error.code
         error.close()
         # the body may hold request material; only the status is kept
         raise TransportFailure(f"provider HTTP request failed with status {code}; usage is unknown",
-                               reason="http-error", sent=True) from None
+                               reason="http-error", sent=True, http_status=code) from None
     except urllib.error.URLError:
         raise TransportFailure("provider connection failed; usage is unknown", reason="connection",
                                sent=True) from None
-    except (ValueError, UnicodeError):
+    except (ValueError, UnicodeError, RecursionError):
+        # the body was paid for: it is kept in the private raw file, as a completed cell's is
         raise TransportFailure("provider response is not valid JSON; usage is unknown",
-                               reason="malformed-response", sent=True) from None
+                               reason="malformed-response", sent=True,
+                               raw=None if body is None else unparsed_body(body)) from None
     except dc.DispatchRefused as error:
         raise TransportFailure(str(error), reason="redirect-refused", sent=True) from None
 
@@ -191,6 +272,15 @@ def _timeout(value) -> float:
     return float(value)
 
 
+def _provider_token(value) -> str:
+    """A provider-supplied status or reason as recorded in a failure message (exported in cells.jsonl): a
+    short identifier is kept, anything else (free text, another type) becomes `<unrecognized>`, so no
+    response text reaches the tracked evidence."""
+    if type(value) is str and re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", value):
+        return value
+    return "<unrecognized>" if value is not None else "None"
+
+
 def _settings_guard(provider: str, settings: dict, allowed: set) -> None:
     undeclared = sorted(set(settings) - allowed)
     if undeclared:
@@ -198,10 +288,45 @@ def _settings_guard(provider: str, settings: dict, allowed: set) -> None:
                                reason="undeclared-setting", sent=False, status="refused")
 
 
+# --------------------------------------------------------------------------- identity and echoed settings
+
+DATED_SUFFIX = re.compile(r"-([0-9]{4})-([0-9]{2})-([0-9]{2})")
+
+
+def identity_check(requested, observed) -> str:
+    """`exact`, `dated` (the requested id plus one `-YYYY-MM-DD` snapshot suffix that is a real calendar date)
+    or `mismatch` (anything else: another model, a router, a longer or malformed suffix, no model)."""
+    if type(requested) is not str or type(observed) is not str or not requested:
+        return "mismatch"
+    if observed == requested:
+        return "exact"
+    if observed.startswith(requested):
+        match = DATED_SUFFIX.fullmatch(observed[len(requested):])
+        if match:
+            try:
+                date(*(int(part) for part in match.groups()))
+            except ValueError:
+                return "mismatch"
+            return "dated"
+    return "mismatch"
+
+
+def reasoning_echo(doc: dict, requested_effort) -> dict:
+    """The reasoning effort the response echoes (a short token, or None when it carries none) and whether it
+    differs from the requested setting. A difference is flagged, never a failure."""
+    reasoning = doc.get("reasoning")
+    if not isinstance(reasoning, dict) or "effort" not in reasoning:
+        return {"reasoning_effort_echoed": False, "reasoning_effort": None, "reasoning_effort_differs": False}
+    value = reasoning["effort"]
+    return {"reasoning_effort_echoed": True,
+            "reasoning_effort": None if value is None else _provider_token(value),
+            "reasoning_effort_differs": requested_effort is not None and value != requested_effort}
+
+
 # --------------------------------------------------------------------------- OpenAI Responses
 
-def openai_payload(model: str, prompt: str, settings: dict) -> dict:
-    _settings_guard("openai", settings, {"max_output_tokens", "reasoning_effort"})
+def openai_payload(model: str, prompt: str, settings: dict, *, provider: str = "openai") -> dict:
+    _settings_guard(provider, settings, {"max_output_tokens", "reasoning_effort"})
     payload = {"model": model, "input": prompt, "max_output_tokens": settings["max_output_tokens"],
                "store": False}
     if "reasoning_effort" in settings:
@@ -209,10 +334,16 @@ def openai_payload(model: str, prompt: str, settings: dict) -> dict:
     return payload
 
 
-def parse_openai(doc) -> CallResult:
+def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optional[str] = None) -> CallResult:
+    """A Responses document. With `requested`, the observed model is checked (identity_check): a usable answer
+    from another model raises `identity-mismatch` with status completed, so it is recorded, kept and unscored."""
     if not isinstance(doc, dict):
-        raise TransportFailure("provider response is not an object", reason="malformed-response", sent=True)
+        raise TransportFailure("provider response is not an object", reason="malformed-response", sent=True,
+                               raw={"unexpected_document": doc})
     observed = doc.get("model") if type(doc.get("model")) is str else None
+    identity = None if requested is None else identity_check(requested, observed)
+    echo = reasoning_echo(doc, requested_effort)
+    seen = {"identity": identity, "echo": echo}
     usage = doc.get("usage")
     counters = null_counters()
     if usage is not None:
@@ -234,7 +365,7 @@ def parse_openai(doc) -> CallResult:
                 raise ValueError("total_tokens is not input_tokens + output_tokens")
         except ValueError as error:
             raise TransportFailure(f"malformed usage counters: {error}", reason="malformed-usage", sent=True,
-                                   observed_model=observed, raw=doc) from None
+                                   observed_model=observed, raw=doc, **seen) from None
     status = doc.get("status")
     texts = []
     refused = False
@@ -248,26 +379,54 @@ def parse_openai(doc) -> CallResult:
     text = "".join(texts)
     if status == "incomplete":
         reason = (doc.get("incomplete_details") or {}).get("reason")
-        raise TransportFailure(f"response incomplete ({reason}); truncated output is an observed failure",
+        raise TransportFailure(f"response incomplete ({_provider_token(reason)}); truncated output is an observed failure",
                                reason="truncated", sent=True, counters=counters, observed_model=observed,
-                               raw=doc, status="truncated")
+                               raw=doc, status="truncated", **seen)
     if status != "completed" or refused or not text.strip():
-        raise TransportFailure(f"response status {status!r} without a usable answer", reason="no-answer",
-                               sent=True, counters=counters, observed_model=observed, raw=doc)
-    return CallResult(text, observed, counters, "completed", "completed", doc)
+        raise TransportFailure(f"response status {_provider_token(status)} without a usable answer", reason="no-answer",
+                               sent=True, counters=counters, observed_model=observed, raw=doc, **seen)
+    if identity == "mismatch":
+        raise TransportFailure(
+            f"observed model {_provider_token(observed)} is neither the requested {requested} nor it with a dated "
+            "snapshot suffix; the answer is kept privately, not scored, and the profile stops",
+            reason="identity-mismatch", status="completed", sent=True, counters=counters, observed_model=observed,
+            raw=doc, **seen)
+    return CallResult(text, observed, counters, "completed", "completed", doc, **seen)
 
 
-def openai_transport(model: str, settings: dict, *, key: str, timeout_s: float, opener=None) -> Callable:
+def _responses_transport(provider: str, endpoint: str, model: str, settings: dict, *, key: str, timeout_s: float,
+                         opener) -> Callable:
     timeout_s = _timeout(timeout_s)
     http = opener or dc.build_opener()
 
     def call(prompt: str) -> CallResult:
-        payload = openai_payload(model, prompt, settings)
-        doc = _post_json(OPENAI_ENDPOINT, payload, {"authorization": f"Bearer {key}"},
-                         timeout_s=timeout_s, opener=http)
-        return parse_openai(doc)
-    call.payload = lambda prompt: openai_payload(model, prompt, settings)
+        payload = openai_payload(model, prompt, settings, provider=provider)
+        doc = _post_json(endpoint, payload, {"authorization": f"Bearer {key}"}, timeout_s=timeout_s, opener=http)
+        return parse_openai(doc, requested=model, requested_effort=settings.get("reasoning_effort"))
+    call.payload = lambda prompt: openai_payload(model, prompt, settings, provider=provider)
     return call
+
+
+def openai_transport(model: str, settings: dict, *, key: str, timeout_s: float, opener=None) -> Callable:
+    return _responses_transport("openai", OPENAI_ENDPOINT, model, settings, key=key, timeout_s=timeout_s,
+                                opener=opener)
+
+
+# --------------------------------------------------------------------------- Arena (OpenAI-compatible gateway)
+
+def arena_payload(model: str, prompt: str, settings: dict) -> dict:
+    """The OpenAI Responses payload, key set unchanged: no system, no caching fields, store false."""
+    return openai_payload(model, prompt, settings, provider="arena")
+
+
+def arena_transport(model: str, settings: dict, *, key: str, timeout_s: float, opener=None) -> Callable:
+    """Arena's Responses endpoint, pinned. Arena does no fallback; its `model` field is recorded as observed."""
+    try:
+        cm.guard_router(model, "arena transport")
+    except cm.ManifestError as error:
+        raise TransportFailure(str(error), reason="router-model", sent=False, status="refused") from None
+    return _responses_transport("arena", ARENA_ENDPOINT, model, settings, key=key, timeout_s=timeout_s,
+                                opener=opener)
 
 
 # --------------------------------------------------------------------------- Anthropic via dispatch_adapter
@@ -296,7 +455,7 @@ def parse_anthropic(doc) -> CallResult:
                                raw=doc, status="truncated")
     text = "".join(texts)
     if stop != "end_turn" or not text.strip():
-        raise TransportFailure(f"stop_reason {stop!r} without a usable answer", reason="no-answer", sent=True,
+        raise TransportFailure(f"stop_reason {_provider_token(stop)} without a usable answer", reason="no-answer", sent=True,
                                counters=counters, observed_model=doc["model"], raw=doc)
     return CallResult(text, doc["model"], counters, "completed", stop, doc)
 
@@ -362,7 +521,7 @@ def gemini_transport(profile_id: str, model: str, settings: dict, *, key: str, t
             known = {"input_tokens": error.input_tokens, "output_tokens": error.output_tokens}
             counters = None if known["input_tokens"] is None else {**null_counters(), **known}
             return TransportFailure(f"gemini_adapter refused: {error}", reason="adapter-refused", sent=True,
-                                    counters=counters, **received)
+                                    counters=counters, http_status=getattr(error, "http_status", None), **received)
         try:
             doc = wire(mapped, model)
         except ga.GeminiRefused as error:  # wire failure: no document was received
@@ -379,7 +538,7 @@ def gemini_transport(profile_id: str, model: str, settings: dict, *, key: str, t
             "reasoning_output_tokens": usage.get("thoughtsTokenCount")})
         if result.finish_reason != "STOP":
             status = "truncated" if result.finish_reason == "MAX_TOKENS" else "failed"
-            raise TransportFailure(f"finishReason {result.finish_reason}; the cell is void", reason=status
+            raise TransportFailure(f"finishReason {_provider_token(result.finish_reason)}; the cell is void", reason=status
                                    if status == "truncated" else "no-answer", sent=True, counters=counters,
                                    observed_model=doc.get("modelVersion"), raw=doc, status=status)
         return CallResult(result.text, doc.get("modelVersion"), counters, "completed", "STOP", doc)
@@ -399,7 +558,8 @@ def local_payload(model: str, prompt: str, settings: dict) -> dict:
 
 def parse_local(doc) -> CallResult:
     if not isinstance(doc, dict):
-        raise TransportFailure("local response is not an object", reason="malformed-response", sent=True)
+        raise TransportFailure("local response is not an object", reason="malformed-response", sent=True,
+                               raw={"unexpected_document": doc})
     observed = doc.get("model") if type(doc.get("model")) is str else None
     counters = null_counters()
     if doc.get("usage") is not None:
@@ -424,7 +584,7 @@ def parse_local(doc) -> CallResult:
                                reason="truncated", sent=True, counters=counters, observed_model=observed,
                                raw=doc, status="truncated")
     if finish != "stop" or type(text) is not str or not text.strip():
-        raise TransportFailure(f"finish_reason {finish!r} without a usable answer", reason="no-answer",
+        raise TransportFailure(f"finish_reason {_provider_token(finish)} without a usable answer", reason="no-answer",
                                sent=True, counters=counters, observed_model=observed, raw=doc)
     return CallResult(text, observed, counters, "completed", finish, doc)
 

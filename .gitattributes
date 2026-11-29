@@ -4,3 +4,19 @@
 /docs/evidence/qualification-table.md text eol=lf
 /tests/fixtures/model-comparison/** text eol=lf
 /tools/comparison/** text eol=lf
+# Hashed as raw bytes by the Anthropic adapter's billing qualification (price_sha256), and
+# pinned by the comparison manifests: the same bytes on every checkout.
+/tools/prices-2.json text eol=lf
+# Shell scripts run under bash, which reads a CR as part of the command: LF on every platform (a
+# core.autocrlf=true checkout otherwise fails test_calibration_kit's grade.sh and make-repo.sh runs).
+*.sh text eol=lf
+# Hashed as raw bytes by the run-4 launch protocols (docs/orchestration/2026-10-19-calibration-run-4/launch,
+# test_calibration_kit's LaunchPacket): the same bytes on every checkout.
+/tools/calibration/classification.md text eol=lf
+/tools/calibration/cluster.prompt.md text eol=lf
+/tools/calibration/grader.prompt.md text eol=lf
+/tools/calibration/lens.prompt.md text eol=lf
+/tools/calibration/observations.py text eol=lf
+/tools/calibration/run.template.js text eol=lf
+# The pre-commit hook is a bash script without the .sh suffix: LF like every .sh file.
+/.githooks/pre-commit text eol=lf

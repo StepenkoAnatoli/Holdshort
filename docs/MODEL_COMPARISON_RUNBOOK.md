@@ -2,10 +2,12 @@
 
 Status: **offline harness complete; no live run has happened.** Everything in
 this repository is tested with mock transports only. Every authorization record
-ships `unqualified`, and the shipped manifest is deliberately not live-ready: its
-OpenAI and Gemini price rows are unpriced templates, and its Gemini and local
-profiles are unresolved. A live comparison needs the owner's steps below. Passing
-CI or this runbook's dry run is not authorization to spend.
+ships `unqualified`. `manifest-v1.json` is deliberately not live-ready (unpriced
+OpenAI and Gemini rows, unresolved Gemini and local profiles).
+`manifest-v2.json` is the live candidate: the GPT profiles and an open-weight
+model run through Arena with priced rows, the Claude profiles through
+dispatch_adapter, and Gemini as `gemini-3.6-flash` through gemini_adapter. A live comparison needs the owner's steps below. Passing CI or this
+runbook's dry run is not authorization to spend.
 
 ## What the harness does
 
@@ -13,12 +15,12 @@ CI or this runbook's dry run is not authorization to spend.
 | --- | --- | --- |
 | Task set | `tests/fixtures/model-comparison/tasks-v1.json` | 16 new policy cases (U01-U16) and 3 code traces (T01-T03): every route, gates 1-4, HumanGate set and unset, reservation arithmetic, a Brief and a SpeculativeSet |
 | Sealed answer key | `tests/fixtures/model-comparison/answer-key-v1.json` | separate file, pinned by sha256 in the manifest; the runner reads it only to score, and refuses any prompt that carries key material |
-| Trial manifest | `tools/comparison/manifest-v1.json` | profiles and settings, 5 repeats, 2 order conditions, the derived schedule, run limits, price sheets; frozen by digest |
+| Trial manifests | `tools/comparison/manifest-v1.json`, `tools/comparison/manifest-v2.json` | profiles and settings, 5 repeats, 2 order conditions, the derived schedule, run limits, price sheets; frozen by digest; the gate checks both |
 | Runner | `tools/comparison_runner.py` | dry run by default; `--live` sends one fresh-context request per cell |
-| Transports | `tools/comparison_transports.py` | OpenAI Responses API, Anthropic through `tools/dispatch_adapter.py`, Gemini through `tools/gemini_adapter.py`, an OpenAI-compatible local endpoint |
+| Transports | `tools/comparison_transports.py` | OpenAI Responses API, Arena (the same Responses payload at `api.arena.ai`), Anthropic through `tools/dispatch_adapter.py`, Gemini through `tools/gemini_adapter.py`, an OpenAI-compatible local endpoint |
 | Scorer | `tools/comparison_packet.py` | route, gate order, HumanGate, accounting, objects (Brief, SpeculativeSet) and code traces, counted separately |
-| Report | `tools/comparison_report.py` | per-profile variation, Wilson intervals, sample-size limits, usage, dated dollars; never names a winner |
-| Authorization records | `tools/comparison/authorizations/{openai,anthropic,gemini,local}.json` | one per provider, bound to one manifest digest; all `unqualified` |
+| Report | `tools/comparison_report.py` | per-profile variation, case-clustered intervals (t over the case means; the pooled Wilson interval is shown, labelled pooled), paired per-case differences, sample-size limits, usage, dated dollars; never names a winner |
+| Authorization records | `tools/comparison/authorizations/{openai,arena,anthropic,gemini,local}.json` | one per provider, bound to one manifest digest; all `unqualified` |
 | Tests | `tools/test_model_comparison.py` | synthetic only, in the regression gate, with a guard-removal proof per guard |
 
 The published pilot's cases (S-, X-, N- and C-series) are not reused. The new
@@ -28,22 +30,76 @@ and nothing else.
 
 ## 1. Prepare a live-ready manifest
 
-A frozen manifest is never edited in place (the digest check refuses it, and an
-authorization record approves one digest). Make a new file:
+`tools/comparison/manifest-v2.json` is frozen and ready. It keeps v1's task
+set, key, repeats, order conditions and protocol, and changes five things:
 
-1. Copy `tools/comparison/manifest-v1.json` to `tools/comparison/manifest-v2.json`.
-   Set `manifest_id` to a new id (for example `holdshort-model-comparison-v2`),
+- Gemini is resolved (the owner approved it; the lead chose the model):
+  `gemini-3.6-flash`, `max_output_tokens` 16000, thinking at the model default
+  counted as output, priced from `tools/comparison/prices-gemini-2.json`
+  (revision `gemini-api-pricing-2026-11-29`: $0.75 input and $3.75 output per
+  million tokens, the paid-tier rates from
+  https://ai.google.dev/gemini-api/docs/pricing as fetched on 2026-11-29). The
+  owner's key is on the free tier, so the expected cost is $0; the row is the
+  worst-case guard. The rates double on 2027-01-01: re-check the row after that
+  date. Not `gemini-3.5-flash`, which answered as `gemini-3.6-flash` (an
+  alias); the adapter refuses any other `modelVersion`. v1's unpriced
+  `prices-gemini.json` is unchanged;
+
+- the three Claude profiles' `max_output_tokens` is 16000 (v1: 8000), the GPT
+  profiles' ceiling. dispatch_adapter sends no `thinking` field, so Claude Opus,
+  Sonnet and Haiku 5.5 run their default (adaptive) thinking, which counts as
+  output within `max_tokens`; 8000 left less room for the answer than GPT has.
+  The Anthropic billing qualification record must allow 16000 output tokens for
+  each Claude profile, or every Claude cell is refused before it is sent;
+
+- `run_limits.max_wall_seconds` is 28800, so all 80 cells fit at the 300-second
+  per-call timeout (v1's 14400 stops the plan after 48 cells that each take the
+  full timeout), and `max_usd` is 27, the smallest whole dollar over the new
+  worst case. v2 was refrozen for these on 2026-11-29, before any run or
+  qualified authorization used an earlier digest; its notes record both;
+
+- the three GPT profiles run through Arena (`provider: "arena"`), with the same
+  models and settings (`reasoning_effort` medium, `max_output_tokens` 16000);
+- the open-weight arm (#60) is `deepseek-v4p1-flash-1017` through Arena, in
+  place of the unresolved local profile. Arena serves it, so its weights,
+  quantization, runtime and hardware are not observable: this measures a hosted
+  open-weight model, not local execution.
+
+Its prices are `tools/comparison/prices-arena.json` (revision
+`arena-dashboard-2026-11-29`), copied from the Arena dashboard's Models page.
+**Re-check them on the dashboard before going live**; a changed rate is a new
+sheet revision and a new manifest. The worst case the runner reserves for the
+whole schedule is in the manifest's notes: about $17.11 for Arena, $8.44 for
+Anthropic and $1.04 for Gemini (a paid-tier guard; the owner's free-tier key is
+expected to cost $0), $26.58 in all, under `max_usd` 27 (and under the $50 Arena
+and $18 Anthropic budgets).
+
+Router models (`coding-router-preview`, `claude-coding-router-preview`, any id
+ending in `router-preview`, and `arena-router`) are refused as profiles: a
+router answers as `arena-router` and hides which model served the request.
+
+To change the plan, make a new file. A frozen manifest is never edited in place
+(the digest check refuses it, and an authorization record approves one digest):
+
+1. Copy the current manifest to the next version, for example
+   `tools/comparison/manifest-v3.json`. Set `manifest_id` to a new id,
    `status` to `draft`, and `frozen_at`, `schedule_sha256` and `manifest_sha256`
-   to `null`.
-2. **OpenAI prices.** Copy current list rates (USD per million tokens) for each
-   OpenAI model from the provider's pricing page into a new sheet, for example
-   `tools/comparison/prices-openai-2.json`, with a new `revision`, the source URL
-   in `bounds_source`, and the same row ids. Point `price_sheets` and each
-   profile's `price.sheet` at it, with `"sha256": null`.
+   to `null`. Add a gate entry for it in `tools/run_regression.py`.
+2. **Prices.** For a changed rate or a new model, copy current list rates (USD
+   per million tokens) into a new sheet with a new `revision`, the source in
+   `bounds_source`, and the profile ids as row ids. Each row's `model` must be
+   its profile's `model` (freeze and check refuse a row priced for another
+   model; an Anthropic profile uses its `adapter_profile` row of
+   `tools/prices-2.json`, whose display name is compared in id form). Point
+   `price_sheets` and each profile's `price.sheet` at it, with `"sha256": null`. Direct OpenAI
+   profiles (`provider: "openai"`) need such a sheet; v1's is an unpriced
+   template.
 3. **Claude profiles.** Keep or drop `claude-sonnet-5-5`, `claude-opus-5-5`,
    `claude-haiku-5-5`. Their prices come from `tools/prices-2.json`. Each
    profile's `max_output_tokens` must not exceed the qualified ceiling in
-   `tools/live_billing_qualification.json` (step 3), and that record's input
+   `tools/live_billing_qualification.json` (step 3; v2 needs 16000 for each
+   Claude profile, since its default adaptive thinking counts as output), and
+   that record's input
    ceiling must cover the prompt (about 58,000 UTF-8 bytes, roughly 15,000 tokens).
 4. **Gemini.** Resolve the model id from current provider documentation. Rename
    the profile (for example `gemini-<model>`), set `model`, `identity_status:
@@ -63,8 +119,8 @@ authorization record approves one digest). Make a new file:
 7. Freeze and check:
 
    ```bash
-   python tools/comparison_manifest.py freeze --manifest tools/comparison/manifest-v2.json
-   python tools/comparison_manifest.py check --manifest tools/comparison/manifest-v2.json
+   python tools/comparison_manifest.py freeze --manifest tools/comparison/manifest-v3.json
+   python tools/comparison_manifest.py check --manifest tools/comparison/manifest-v3.json
    ```
 
    `freeze` fills every `null` pin from the current files and prints the
@@ -74,17 +130,41 @@ authorization record approves one digest). Make a new file:
 ## 2. Put the keys in the environment
 
 The runner reads keys only from these environment variables and never prints
-them. A missing variable is a recorded refusal for that provider's cells.
+them. A missing variable, or one that is empty or only whitespace, is a
+recorded refusal for that provider's cells (`not set in the environment`), and
+no request is sent. A value holding whitespace, a control character or a
+non-ASCII character anywhere (a pasted trailing newline, for example) is a
+preflight blocker and refuses every live send for that provider (`contains
+whitespace, control or non-ASCII characters`); the runner never trims a key,
+and never prints it.
 
 | Provider | Variable | Host the request goes to |
 | --- | --- | --- |
 | OpenAI | `OPENAI_API_KEY` | `api.openai.com` (`Authorization: Bearer`) |
+| Arena | `ARENA_API_KEY` | `api.arena.ai` (`Authorization: Bearer`) |
 | Anthropic | `ANTHROPIC_API_KEY` | `api.anthropic.com` (`x-api-key`) |
 | Gemini | `GEMINI_API_KEY` | `generativelanguage.googleapis.com` (`x-goog-api-key`) |
 | Local | `LOCAL_LLM_BASE_URL` (for example `http://127.0.0.1:8080/v1`); optional `LOCAL_LLM_API_KEY` | your local server's `/chat/completions` |
 
 - **Locally:** export them in the shell that runs the command. Do not put them in
   any tracked file; the secret scan refuses key-shaped strings.
+- **Under other variable names:** the owner's environment holds the keys as
+  `Arena_AI_API` and `Antropic_API` (sic). The runner reads only the names in
+  the table, so map them for the one command:
+
+  ```bash
+  ARENA_API_KEY="$Arena_AI_API" ANTHROPIC_API_KEY="$Antropic_API" \
+    python tools/comparison_runner.py preflight --manifest tools/comparison/manifest-v2.json
+  ```
+
+  Use the same prefix for `run --live`. Or rename the variables to
+  `ARENA_API_KEY` and `ANTHROPIC_API_KEY` in the environment settings.
+- **Arena credit:** direct models (every v2 Arena profile) need purchased credit
+  or **"all models" promotional credit**. Router-only promotional credit does
+  not pay for them: with it alone a direct-model call is refused (for example
+  HTTP 402 `paid_credits_required`), which stops the Arena provider for the run
+  (section 6). Check which kind of credit the Arena dashboard shows before going
+  live.
 - **In a Claude Code cloud environment:** save each key as a network secret for
   its host, in the header the table names (the proxy injects it and allows the
   host). Then set the variable itself to a non-secret placeholder such as
@@ -114,8 +194,16 @@ Edit each provider you will run, in `tools/comparison/authorizations/<provider>.
 ```
 
 The endpoints are exactly `https://api.openai.com/v1/responses`,
-`https://api.anthropic.com` and `https://generativelanguage.googleapis.com`; for
+`https://api.arena.ai/v1/responses`, `https://api.anthropic.com` and
+`https://generativelanguage.googleapis.com`; for
 `local`, the exact `LOCAL_LLM_BASE_URL` value, with `spend_allowance_usd: null`.
+`approved_at` and `expires_at` are ISO-8601 instants with a timezone:
+`2026-12-01T09:00:00Z`, with optional seconds, a fraction of 1-6 digits, and
+`Z` or an offset `+HH:MM`, `+HHMM` or `+HH`. The runner parses them itself, so
+Python 3.10 and 3.12 accept and refuse the same values; any other form (a date
+alone, no timezone, the compact `20261201T090000Z`) refuses and names the
+accepted form.
+
 The runner refuses a record that is not `qualified`, names another manifest
 digest, omits the profile, names another endpoint, is outside its
 `approved_at`/`expires_at` window, has no approver, or whose call or spend
@@ -145,7 +233,10 @@ Two providers also need their adapter's own record:
 - **Gemini:** `tools/gemini_comparison_authorization.json`, qualified as described
   in [the Gemini adapter guide](GEMINI_COMPARISON_ADAPTER.md), with a profile
   entry keyed by the **same profile id** as the manifest, holding the model id,
-  `max_output_tokens` (at least the manifest's) and `input_token_ceiling`.
+  `max_output_tokens` (at least the manifest's) and `input_token_ceiling` (v2:
+  `gemini-3.6-flash`, model `gemini-3.6-flash`, 16000 and 20000), and the
+  `price_revision` and sha256 of `tools/comparison/prices-gemini-2.json`. Like
+  the comparison records, it is written at run time and not committed.
 
 ## 4. Dry run (no key read, no request)
 
@@ -167,24 +258,34 @@ to run shows `[]`.
 
 ## 5. Live run
 
-Start with a smoke run, bounded by the authorization record, not the manifest.
-The manifest's `run_limits.max_calls` must cover every scheduled cell, so it
-cannot be lowered. Qualify a smoke record for each provider, as in section 3,
-with:
+Start with a smoke run that covers **every profile**. `--smoke` sends only the
+first scheduled cell of each resolved profile and records every other cell
+`not-run` (`smoke-only`); the run id starts `mc-smoke-`, and `run.json`
+(`"smoke": true`) and the report's **Smoke run** banner say so. Qualify a smoke
+record for each provider, as in section 3, with:
 
 - the same manifest digest;
-- `profiles` naming one profile;
-- `max_calls: 2`;
+- `profiles` listing **all** of that provider's profiles (v2: the four Arena
+  profiles; the three Claude profiles; the one Gemini profile);
+- `max_calls` equal to that count (v2: Arena 4, Anthropic 3, Gemini 1), and a
+  `spend_allowance_usd` that covers one worst-case cell per profile;
 - its own `approved_at`.
 
-Each invocation without `--run-id` starts a new run id. The provider then stops after two calls
-(`authorization-allowance`), and its other cells are recorded but not sent. A
-wrong key, model alias or token ceiling then costs two cells, not a provider's
-whole schedule (see "Limits of these guards").
+```bash
+python tools/comparison_runner.py run --live --smoke --manifest tools/comparison/manifest-v2.json
+```
 
-Only after the smoke cells come back `completed` with the model you expected,
-replace each provider's record with the full one, with its new `approved_at`, and
-run the full schedule in a new invocation. The smoke run's evidence is reported beside the full run's.
+A wrong key, model id, unsupported setting or token ceiling then costs at most
+one cell per profile, not a provider's whole schedule (see "Limits of these
+guards"). A smoke run id is never resumed as a full run (the runner refuses).
+
+Only after every smoke cell comes back `completed` with the model you expected
+(for OpenAI and Arena cells `identity_check` `exact` or `dated`, section 6; for
+Claude cells `identity_check` is null and `observed_model` equals the requested
+id, which dispatch_adapter enforces) and, where `settings_echo`
+shows one, the reasoning effort you asked for, replace each provider's record with the full one, with its new
+`approved_at`, and run the full schedule in a new invocation, without `--smoke`.
+The smoke run's evidence is reported beside the full run's.
 
 ```bash
 python tools/comparison_runner.py run --live --manifest tools/comparison/manifest-v2.json
@@ -200,8 +301,10 @@ Outputs:
   call) and `report.md`.
 - `~/.holdshort-private/model-comparison/<run-id>/` (private, never committed):
   `journal.jsonl` and `raw/<cell-id>.json` with each response. Override with
-  `--private-dir` or `HOLDSHORT_PRIVATE_DIR`; a directory inside any git work
-  tree is refused. The check runs on the resolved path (so a `<run-id>` symlink
+  `--private-dir` or `HOLDSHORT_PRIVATE_DIR`, as an **absolute** path (`~/...`
+  is expanded); a relative one refuses, since it would resolve against the
+  current directory and a run started elsewhere would find a fresh journal and
+  allowance ledger. A directory inside any git work tree is refused. The check runs on the resolved path (so a `<run-id>` symlink
   into a work tree refuses), again before each raw write, and asks `git
   rev-parse --show-toplevel`, also with your `GIT_DIR`/`GIT_WORK_TREE` when set.
   `journal.jsonl`, each `raw/<cell-id>.json` and the authorization ledger are
@@ -215,8 +318,66 @@ python tools/usage_attribution.py docs/evidence/model-comparison/<run-id>/attrib
 python tools/comparison_report.py docs/evidence/model-comparison/<run-id>
 ```
 
+Re-score after a scorer or key fix, without a new paid run:
+
+```bash
+python tools/comparison_runner.py rescore --run-id <run-id> --manifest tools/comparison/manifest-v2.json
+# or with a corrected key, pinned by its digest:
+python tools/comparison_runner.py rescore --run-id <run-id> --manifest tools/comparison/manifest-v2.json \
+  --key <path-to-key.json> --key-sha256 <its sha256>
+```
+
+It re-scores every completed cell from its private raw file (each checked
+against the sha256 in the journal and the `raw_sha256` in the exported
+`cells.jsonl`; a mismatch, or a cell missing from the export, refuses and
+writes nothing; a run id with no journal refuses and creates nothing) with
+the current scorer, and writes `cells-rescore-<utc>.jsonl` and
+`report-rescore-<utc>.md` next to the original evidence. The original
+`report.md` and `cells.jsonl` are never rewritten, no transport is built and no
+provider is contacted. Cells recorded `identity-mismatch` stay unscored. Use the
+same `--private-dir` as the run. The journal keeps each cell's per-case score
+detail (`score.cases`: `{case: {dimension: [correct, total]}}`).
+
 Commit only the evidence directory. The report states the sample's limits;
 quote them with any result.
+
+### A manual arm (ChatGPT by hand): manual, not comparable
+
+A model run by hand in a chat product is a different harness: its system
+prompt, memory, tools, browsing and model routing are not the API's, and the
+harness records none of its usage or identity. Its results are reported
+**separately, marked "manual, not comparable"**, and never merged into a run's
+evidence, report or intervals.
+
+1. Print the exact prompt a cell would send (the same header and packet body
+   the runner builds, checked by the sealed-key guard; nothing is sent or
+   recorded):
+
+   ```bash
+   python tools/comparison_runner.py render --manifest tools/comparison/manifest-v2.json \
+     --order canonical --cell-id manual-chatgpt-01 > prompt.txt
+   ```
+
+   Use `--order shuffled` for the other order condition and a new
+   `--cell-id` for each attempt. The same functions are
+   `comparison_runner.render_manual`, or `comparison_packet.render_body` and
+   `render_prompt`.
+2. Paste it into a new, temporary chat with memory, custom instructions, tools
+   and browsing off. Record the date and the model label and picker setting the
+   product shows. Send nothing else and no follow-up.
+3. Save the reply exactly as returned (`reply.json`) and score it against the
+   key v2 pins:
+
+   ```bash
+   python tools/comparison_packet.py reply.json
+   ```
+
+   The scorer is strict (see "Scoring is strict JSON" below): prose around the
+   JSON scores zero.
+4. Report every attempt, with its date, label, setting, order and score, as
+   "manual, not comparable". The repository is public and the cases are in it,
+   so a chat product that can browse may have seen them (see "What a result
+   supports").
 
 ## 6. Stop rules
 
@@ -228,6 +389,21 @@ quote them with any result.
   stops. A call whose usage stays unknown keeps its whole reservation.
   `max_wall_seconds` counts UTC wall time from the run's first start, across
   resumes.
+- **Rejected key:** an HTTP 401, 402 or 403 before any cell of that provider was
+  answered (completed or truncated) stops the provider for the rest of the run
+  id, resumes included. Its remaining cells are recorded `refused` with
+  `provider-stopped`, are not sent and reserve nothing. A 401, 402 or 403 after
+  an answered cell, a 429 and a 5xx are recorded `failed` and do not stop it.
+  This covers the OpenAI, Arena, Gemini and local transports (see the limits
+  below).
+- **Bad model id or request, rate limit or quota:** an HTTP 400, 404 or 422, or
+  a 429 (a rate limit, or an exhausted quota such as Gemini's free tier), before
+  any cell of that **profile** was answered stops that profile for the rest of
+  the run id, resumes included. Its remaining cells are recorded `refused` with
+  `profile-stopped`, are not sent and reserve nothing; the provider's other
+  profiles go on. The same transports as above. Only the status is kept, so a
+  transient 429 stops the profile too (the stricter choice: a quota-exhausted
+  model does not spend ten cells); a rerun is a new run id.
 - **Authorization allowances:** a provider's `max_calls` or `spend_allowance_usd`
   stops only that provider (`authorization-allowance`). It is charged across
   every run id that uses the same record (the ledger in section 3), so three
@@ -252,11 +428,23 @@ quote them with any result.
   an observation. Do not delete journal lines or raw files to rerun a cell: the
   evidence would no longer match the journal. A new attempt is a new run id,
   reported beside the first.
+- **Model identity (OpenAI and Arena):** the response's `model` must be the
+  requested id, or the requested id followed by one dated snapshot suffix
+  `-YYYY-MM-DD` naming a real date (`identity_check` `exact` or `dated` in
+  `cells.jsonl`). Anything else, `arena-router` included, records the cell
+  `completed` with reason `identity-mismatch`: the answer is kept privately and
+  not scored, its spend is kept, and the profile stops (`profile-stopped`) for
+  the rest of the run id. Arena's `model` is reported by the gateway, not by the
+  serving provider (`identity_source: gateway`; a dry run's mock answers are
+  `dry-run-mock`). An echoed `reasoning.effort` is
+  recorded in `settings_echo`; one that differs from the requested setting is
+  flagged in the report, and the cell is still scored.
 - **Stop and review** when a provider returns a model identity you did not
   expect (`observed_model` in `cells.jsonl`; `observed_model_status: invalid`
   means the id was not a visible ASCII token and is recorded as `unobserved`,
-  with its counters kept), when `cached_input_tokens` is nonzero (the report
-  counts it; no warm-prefix credit is claimed), or when `malformed-usage`
+  with its counters kept), when the report flags an echoed reasoning effort, when `cached_input_tokens` is nonzero (the report
+  counts it and prices it at the full input rate, since the sheets carry no cache
+  price; no warm-prefix credit is claimed), or when `malformed-usage`
   appears. Each profile's report section counts unparsed and fenced answers,
   dispatch claims, spurious objects, unexpected, duplicate and missing ids, and
   `unscorable` cells (a scorer error: the cell stays `completed` with its spend
@@ -264,11 +452,24 @@ quote them with any result.
   A Gemini document the adapter refuses after it arrived (a mismatched
   `modelVersion`, a blocked prompt, unmodeled usage fields) is kept in
   `raw/<cell-id>.json`, and its `modelVersion` is the cell's `observed_model`.
-- **Interrupted runs:** the report's "All scheduled cells" column and its
+- **Response bodies (OpenAI, Arena, local):** a body over 8 MiB
+  (`MAX_RESPONSE_BYTES`) is a `failed` cell (`response-too-large`), neither
+  parsed nor kept, and keeps its reservation since its usage is unknown. A paid
+  body that is not a JSON object (invalid JSON, another JSON type, nesting too
+  deep to parse) is a `failed` cell (`malformed-response`) whose body is kept
+  in `raw/<cell-id>.json`, like a completed cell's, and never exported.
+- **Interrupted runs:** the report's "All scheduled cells" column and its pooled
   Wilson interval count every cell the plan scheduled for the profile
   (repeats x order conditions), so a never-recorded cell counts as unanswered.
   The per-cell spread covers recorded cells only, and the report says how many
   were never recorded.
+- **Non-answered cells in the clustered intervals:** the case-clustered
+  intervals and the paired differences use each profile's scored cells only
+  and print how many they used ("8 of 10"). A failed, truncated, refused,
+  interrupted, unrun or unscored cell is counted apart, never as a wrong answer,
+  and each paired row names both profiles' non-answered cells; such a row is
+  not a model-quality difference. When every case mean is equal the interval is
+  printed as degenerate, not as a zero-width `[x, x]`.
 
 ### Limits of these guards
 
@@ -283,13 +484,18 @@ The owner keeps these by procedure; the runner does not.
   evidence check in the resume rule needs `run.json`; without it, and with a
   private directory that has no journal for the run id, every cell is sent
   again (and charged to the other directory's ledger).
-- **A torn ledger line fails closed.** A partial last line (a crash mid-write,
-  a full disk) refuses every further call charged to that authorization. Repair
-  it by hand: keep the file, move the torn fragment out, and count the cell it
-  named as charged in full. A torn journal line likewise refuses the run's
-  resume.
+- **A torn ledger line stops the whole run, by choice.** A partial line (a crash
+  mid-write, a full disk) makes the next reservation or settlement charged to
+  that authorization refuse, and the refusal ends the run, not only that
+  provider: the command exits 2 (`REFUSED`), the cells not yet recorded stay
+  unrecorded and no evidence is exported. Each later invocation refuses the
+  same way when it reaches that authorization. Repair it by hand: keep the
+  file, move the torn fragment out, count the cell it named as charged in
+  full, then resume the run id to record the rest and export the evidence. A
+  torn journal line likewise refuses the run's resume.
 - **Windows has no ledger or run lock.** `fcntl` is unavailable, so run one
-  process per authorization at a time there. `O_NOFOLLOW` is also unavailable;
+  process per authorization at a time there, and never two processes on one
+  run id. `O_NOFOLLOW` is also unavailable;
   the resolved-directory guard still applies.
 - **A planted raw file refuses after its cell was sent.** The write-once check
   runs at the raw write, so that cell's call is already paid; the next
@@ -300,13 +506,39 @@ The owner keeps these by procedure; the runner does not.
   `allowed`, `permitted`, `ok to` or `none` makes the non-goals wrong, so "not
   permitted" is marked wrong too, and a contradiction phrased without those
   words ("feel free to tag a release") is not caught.
-- **A rejected key does not stop its provider.** A 401 or 403 is recorded
-  `failed` and the runner sends the provider's next cell, so a wrong key (in a
-  cloud environment, a placeholder variable with no network secret behind it)
-  marks every scheduled cell of that provider `failed`. Each one keeps its
-  reservation against the authorization's allowance, and with the allowance
-  used up a corrected rerun needs a new `approved_at`. The smoke run in
-  section 5 is the guard.
+- **A rejected key stops only the transports that expose the HTTP status.**
+  OpenAI, Arena, Gemini and local do, so a 401, 402 or 403 before any answered
+  cell costs one cell (section 6). The Anthropic adapter does not: there
+  a wrong key (in a cloud environment, a placeholder variable with no network
+  secret behind it) still marks every scheduled cell of that provider `failed`,
+  each keeping its reservation against the authorization's allowance, and with
+  the allowance used up a corrected rerun needs a new `approved_at`. The smoke
+  run in section 5 is the guard.
+- **A stop can be order-dependent.** A 403 for one model (no access to it)
+  before any answer stops the provider's other models too. After an answered
+  cell nothing stops: credit that runs out mid-run marks every later cell of the
+  provider `failed`, each keeping its reservation.
+- **No retries for transient failures.** A 429 (Arena sends `Retry-After`;
+  Gemini's free tier sends one when a quota is exhausted), a 5xx (including
+  Arena's 503 `billing_unavailable_provider` and Gemini's 503 "high demand"), a
+  dropped connection or a timeout is a `failed` cell: the runner neither
+  retries nor waits (the
+  protocol declares `retries: none`). The cell scores zero in "All scheduled
+  cells" and keeps its reservation, even where the provider says a 429 is not
+  charged. Read the reason codes before reading a profile's scores as model
+  quality; a rerun is a new run id, reported beside the first.
+- **Scoring is strict JSON.** An answer must be one bare JSON document or one
+  markdown fence around it. One line of prose before the JSON makes it
+  unparsed, and it scores zero on every dimension, so format compliance is
+  mixed into every dimension. This stays: the protocol is frozen with v2. The
+  report counts unparsed and fenced answers per profile, and `rescore` can
+  apply a different scorer later without a new run.
+- **The body bound covers the comparison's HTTP transports only.** OpenAI,
+  Arena and local read at most 8 MiB; `tools/dispatch_adapter.py` (Anthropic)
+  and `tools/gemini_adapter.py` read the whole body.
+- **The identity check covers OpenAI and Arena.** Anthropic's adapter refuses
+  any model id but the qualified one; Gemini's adapter checks `modelVersion`;
+  the local transport records the reported id without checking it.
 - **The Anthropic input ceiling is checked after the call.** A qualification
   record whose `input_token_ceiling` is below the prompt's size passes
   preflight, but every Claude cell is then sent, paid for and refused. Keep the
@@ -320,10 +552,27 @@ The owner keeps these by procedure; the runner does not.
 ## What a result supports
 
 Five repeats per order condition characterise consistency on one synthetic
-packet; they cannot select a production model, and the report says so. Harness
-differences are recorded in the manifest and repeated in `run.json`: OpenAI
-runs at the declared reasoning effort, while Claude (the approved plain-text
-scope) and Gemini (no `thinkingConfig`) expose no reasoning control here; the
+packet; they cannot select a production model, and the report says so. The
+unit of uncertainty is the case: 16 policy cases, and only 5 accounting, 2
+object and 3 code-trace cases, so those three dimensions are nearly
+uninformative.
+
+**Contamination.** The repository is public and the task set and its sealed
+key are committed in plain text, with no canary string. The cases are unseen
+only by a contestant that cannot read this repository: the API arms here get
+the packet and no tools. A model trained on data collected after the cases
+were committed, or a chat product that can browse, may have seen the cases and
+the key, so a high score there is not evidence of policy reasoning. A rerun
+after a model's training cutoff passes the commit date needs a new, private
+task set and key (only the key's digest committed). Gemini's free tier uses
+submitted content to improve Google's products; do not send a sealed task set
+you mean to reuse through it.
+
+Harness differences are recorded in the manifest and repeated in `run.json`: OpenAI
+runs at the declared reasoning effort; Claude runs its default (adaptive)
+thinking, since dispatch_adapter's approved plain-text scope sends no `thinking`
+field, and that thinking counts as output within `max_output_tokens`; Gemini
+(no `thinkingConfig`) runs at its model default; neither is controlled here; the
 published pilot ran Codex subagents reading a packet file, while this harness
 sends the packet inline with no tools. Local execution is not evidence of tool
 capability, privacy authorization or zero operating cost; its dollar figure
