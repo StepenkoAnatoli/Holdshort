@@ -118,6 +118,18 @@ def key_value(env, name: str):
     return value if type(value) is str and value.strip() else None
 
 
+def key_problem(env, name: str) -> Optional[str]:
+    """Why a key (or endpoint) variable cannot be used, or None. Unset, empty or whitespace-only is absent; a
+    value holding whitespace, a control character or a non-ASCII character anywhere (a pasted trailing newline)
+    is refused, never trimmed: a key is sent exactly as given or not at all. The value is never echoed."""
+    if key_value(env, name) is None:
+        return f"{name} is not set in the environment"
+    if any(not 0x21 <= ord(ch) <= 0x7E for ch in env[name]):
+        return (f"{name} contains whitespace, control or non-ASCII characters; a key is sent exactly as given and "
+                "never trimmed, so correct the variable")
+    return None
+
+
 def null_counters() -> dict:
     return {name: None for name in COUNTERS}
 

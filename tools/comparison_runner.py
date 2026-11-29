@@ -558,8 +558,13 @@ class Runner:
             if row is None:
                 reasons.append(f"price row is unpriced (sheet revision {revision!r}); dollar limits cannot be "
                                "enforced")
-        if ct.key_value(self.env, ct.KEY_ENV[provider]) is None:  # unset, empty or whitespace only
-            reasons.append(f"{ct.KEY_ENV[provider]} is not set in the environment")
+        problem = ct.key_problem(self.env, ct.KEY_ENV[provider])  # unset, blank, or a malformed value
+        if problem:
+            reasons.append(problem)
+        if provider == "local" and ct.key_value(self.env, ct.LOCAL_KEY_ENV) is not None:
+            problem = ct.key_problem(self.env, ct.LOCAL_KEY_ENV)  # optional, but never sent malformed
+            if problem:
+                reasons.append(problem)
         try:
             record = ct.load_authorization_record(provider, self.authorization_dir)
             ct.guard_authorization(provider, record, manifest_sha256=self.manifest["manifest_sha256"],

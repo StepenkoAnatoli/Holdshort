@@ -109,7 +109,11 @@ To change the plan, make a new file. A frozen manifest is never edited in place
 The runner reads keys only from these environment variables and never prints
 them. A missing variable, or one that is empty or only whitespace, is a
 recorded refusal for that provider's cells (`not set in the environment`), and
-no request is sent.
+no request is sent. A value holding whitespace, a control character or a
+non-ASCII character anywhere (a pasted trailing newline, for example) is a
+preflight blocker and refuses every live send for that provider (`contains
+whitespace, control or non-ASCII characters`); the runner never trims a key,
+and never prints it.
 
 | Provider | Variable | Host the request goes to |
 | --- | --- | --- |

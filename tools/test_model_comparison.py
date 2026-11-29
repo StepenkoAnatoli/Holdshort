@@ -2751,6 +2751,52 @@ class RescoreAgainstExport(Temp):
         self.assertFalse((fx.private / "mc-typo").exists())
 
 
+class KeyCharacters(Temp):
+    """S3-2: a key holding whitespace, control or non-ASCII characters anywhere is a live blocker, never
+    stripped and never sent."""
+
+    # (no NUL: an operating-system environment variable cannot hold one)
+    BAD = ("test-arena\n", " test-arena", "test-arena ", "test arena", "test-arena\r", "test\x1barena",
+           "test-arena\t", "test-arena\x7f", "tést-arena")
+
+    def test_a_malformed_arena_key_blocks_preflight_and_sends_nothing(self):
+        for key in self.BAD:
+            with self.subTest(key=repr(key)):
+                fx = arena_fx(self)
+                env = {**ENV, "ARENA_API_KEY": key}
+                row = fx.runner(env=env).preflight()[0]
+                self.assertTrue(any("ARENA_API_KEY contains whitespace, control or non-ASCII characters" in b
+                                    for b in row["live_blockers"]), row)
+                self.assertFalse(any(key in b for b in row["live_blockers"]))  # the value is never echoed
+                fx.runner(env=env, run_id="mc-bad-key").run()
+                self.assertTrue(all(c["status"] == "refused" and c["reason_code"] == "live-preconditions"
+                                    and not c["sent"] for c in fx.cells()))
+                self.assertEqual(fx.http["arena"].requests, [])
+                self.assertFalse((fx.private / rn.LEDGER_DIR).exists())  # nothing reserved
+
+    def test_a_malformed_anthropic_key_blocks_before_the_adapter(self):
+        fx = self.fixture(profiles=[test_profiles()[1]])
+        env = {**ENV, "ANTHROPIC_API_KEY": "test-anthro\n"}
+        self.assertTrue(any("ANTHROPIC_API_KEY contains" in b for b in fx.runner(env=env).preflight()[0]["live_blockers"]))
+        with fx.anthropic_post():
+            fx.runner(env=env, run_id="mc-bad-anthro").run()
+        self.assertEqual(fx.anthropic_payloads, [])
+        self.assertTrue(all(c["status"] == "refused" and not c["sent"] for c in fx.cells()))
+
+    def test_a_malformed_optional_local_key_blocks_too(self):
+        fx = self.fixture(profiles=[test_profiles()[3]])
+        env = {**ENV, "LOCAL_LLM_API_KEY": "local key"}
+        self.assertTrue(any("LOCAL_LLM_API_KEY contains" in b for b in fx.runner(env=env).preflight()[0]["live_blockers"]))
+        fx.runner(env=env, run_id="mc-bad-local").run()
+        self.assertEqual(fx.http["local"].requests, [])
+
+    def test_a_well_formed_key_is_unchanged(self):
+        fx = arena_fx(self)
+        self.assertEqual(fx.runner().preflight()[0]["live_blockers"], [])
+        fx.runner(run_id="mc-good").run()
+        self.assertTrue(all(r["headers"]["authorization"] == "Bearer test-arena" for r in fx.http["arena"].requests))
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):
