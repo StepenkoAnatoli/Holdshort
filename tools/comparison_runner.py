@@ -113,6 +113,27 @@ CELL_EXPORT_FIELDS = frozenset({
     "observed_model_status", "score", "spend", "sent", "latency_ms", "identity_check", "identity_source",
     "settings_echo", "cache_write_input_tokens", "provider_reported_cost_usd", "response_fingerprint",
     "provider_cost_check"})
+# A private (held-out) task set's exported strings are scanned before any evidence file is written (external review
+# F6): one of REDACT_MIN or more characters that is in the rendered private packet bodies or the sealed key's JSON
+# text, and in no public text (the policy sources, the manifest, its price sheets, the harness source), is replaced.
+REDACTED = "<redacted: matches private task text>"
+REDACT_MIN = 6
+# public text a provider string may repeat without revealing the private cases: the harness's own vocabulary
+# (statuses, reason codes, reason sentences) and every module whose words reach the evidence
+HARNESS_SOURCES = ("comparison_runner.py", "comparison_transports.py", "comparison_manifest.py",
+                   "comparison_packet.py", "comparison_report.py", "usage_attribution.py", "pricing.py",
+                   "dispatch_adapter.py", "dispatch_core.py", "gemini_adapter.py", "offline_deepseek_adapter.py",
+                   "conform_spec.py")
+_WORD_RUN = re.compile(r"[A-Za-z0-9_]+")
+_ALNUM_RUN = re.compile(r"[a-z0-9]+")
+# Provider text reaches the evidence only as short tokens (an observed model id, a fingerprint, an echoed setting, a
+# status or reason token inside a harness reason), so these fields get the stricter scan (breaker review 4): a
+# private-only token of STRICT_MIN or more characters, a STRICT_MIN-character run of a private-only identifier, or a
+# private-only pair of adjacent words. A reason is checked word by word: its other words are the harness's.
+STRICT_MIN = 3
+PROVIDER_FIELDS = {"observed_model": "whole", "reason": "per-word", "response_fingerprint": "whole",
+                   "settings_echo": "whole"}
+_TOKEN_RUN = re.compile(r"[A-Za-z0-9_.:/+@-]+")
 # a router cell's provider-cost check: `ok`, or one of these, which stop the profile (Fable review S2-1, S3-1)
 ROUTER_COST_STOPS = {"unknown": "provider-cost-unknown", "over-ceiling": "provider-cost-over-ceiling"}
 # who asserts the observed model id: Arena's `model` is the gateway's report, not the serving provider's
@@ -136,6 +157,123 @@ def answered_cell(end: dict) -> bool:
 
 class RunRefused(RuntimeError):
     """The run as a whole cannot start or continue."""
+
+
+class PrivateText:
+    """The private-text scan of a held-out set's exported evidence (external review F6).
+
+    A string is offending when it, one of its whitespace-separated words, one of its runs of letters, digits and
+    `_`, or one of its runs of token characters (`.:/+@-` too) has REDACT_MIN or more characters, occurs in the
+    private text and does not occur in the public text. The parts are checked because a harness sentence may carry
+    a provider token ("observed model X is ..."); the public exemption keeps the harness's own words (`completed`,
+    a profile id, a reason code) that a case may also happen to contain. `count` counts replaced strings."""
+
+    def __init__(self, private: str, public: str, index: tuple = None, known=()):
+        self.private, self.public = private, public
+        # the run's own harness-built ids (its run id and cell ids, already checked against the private text):
+        # inside a reason they are the harness's words, never provider text
+        self.known = {k.casefold() for k in known}
+        self.count = 0
+        self._memo: dict = {}
+        self.private_tokens, self.private_pairs, self.fragments = index or self.build_index(private, public)
+        self._fragment_lengths = sorted({len(f) for f in self.fragments})
+
+    @staticmethod
+    def build_index(private: str, public: str) -> tuple:
+        """(private-only tokens, private-only adjacent word pairs, minimal private-only identifier runs), all
+        casefolded and split on non-alphanumerics. An identifier is a private-only token holding a letter and a
+        digit; a run is its shortest substring of STRICT_MIN or more characters, from each start, in no public
+        text (any longer run from that start then is in no public text either)."""
+        private_cf, public_cf = private.casefold(), public.casefold()
+        private_words, public_words = _ALNUM_RUN.findall(private_cf), _ALNUM_RUN.findall(public_cf)
+        public_tokens, public_pairs = set(public_words), set(zip(public_words, public_words[1:]))
+        tokens = {w for w in private_words if len(w) >= STRICT_MIN and w not in public_tokens}
+        pairs = {pair for pair in zip(private_words, private_words[1:])
+                 if pair not in public_pairs and len(pair[0]) + len(pair[1]) + 1 >= REDACT_MIN}
+        fragments = set()
+        for word in tokens:
+            if not (any(c.isdigit() for c in word) and any(c.isalpha() for c in word)):
+                continue
+            for start in range(len(word) - STRICT_MIN + 1):
+                for end in range(start + STRICT_MIN, len(word) + 1):
+                    if word[start:end] not in public_cf:
+                        fragments.add(word[start:end])
+                        break
+        return tokens, pairs, fragments
+
+    def strict_offending(self, text: str, per_word: bool = False) -> bool:
+        """The provider-field test: a private-only token or adjacent pair (within each whitespace-separated word of a
+        reason, else in the whole field), or a run of a private-only identifier anywhere in the field."""
+        folded = text.casefold()
+        if per_word:
+            folded = " ".join(w for w in folded.split() if w.strip(";,.:()[]'\"`") not in self.known)
+        for chunk in (folded.split() if per_word else [folded]):
+            words = _ALNUM_RUN.findall(chunk)
+            if any(w in self.private_tokens for w in words) or any(p in self.private_pairs
+                                                                     for p in zip(words, words[1:])):
+                return True
+        return any(folded[i:i + n] in self.fragments
+                   for n in self._fragment_lengths for i in range(len(folded) - n + 1))
+
+    def _hit(self, candidate: str) -> bool:
+        if len(candidate) < REDACT_MIN:
+            return False
+        if candidate not in self._memo:
+            self._memo[candidate] = candidate in self.private and candidate not in self.public
+        return self._memo[candidate]
+
+    def offending(self, text: str) -> list:
+        parts = {text, *text.split(), *_WORD_RUN.findall(text),
+                 *(run.strip(".:/+@-_") for run in _TOKEN_RUN.findall(text))}
+        return sorted((part for part in parts if self._hit(part)), key=len, reverse=True)
+
+    def scrub(self, value, _mode=None):
+        """`value` with every offending string replaced by REDACTED (dict keys are the harness's own); a
+        PROVIDER_FIELDS value gets the strict test too."""
+        if isinstance(value, str):
+            if self.offending(value) or (_mode is not None and self.strict_offending(value, _mode == "per-word")):
+                self.count += 1
+                return REDACTED
+            return value
+        if isinstance(value, dict):
+            return {k: self.scrub(v, _mode or PROVIDER_FIELDS.get(k)) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self.scrub(v, _mode) for v in value]
+        return value
+
+    def scrub_record(self, record: dict) -> dict:
+        """An attribution record: an offending observed_model becomes `unobserved` (REDACTED is no identifier, and
+        the record must stay valid); any other offending field refuses the export (they are harness-built)."""
+        record = dict(record)
+        observed = record.get("observed_model")
+        if type(observed) is str and (self.offending(observed) or self.strict_offending(observed)):
+            record["observed_model"] = "unobserved"
+            self.count += 1
+        before = self.count
+        if self.scrub({k: v for k, v in record.items() if k != "observed_model"}) != {
+                k: v for k, v in record.items() if k != "observed_model"} or self.count != before:
+            raise RunRefused("an attribution record field other than observed_model matches private task text; "
+                             "no evidence is exported")
+        return record
+
+    def scrub_text(self, text: str) -> str:
+        """Free text (a report): each offending part of a line is replaced in place."""
+        lines = []
+        for line in text.split("\n"):
+            for part in self.offending(line):
+                if part in line:
+                    self.count += line.count(part)
+                    line = line.replace(part, REDACTED)
+            lines.append(line)
+        return "\n".join(lines)
+
+
+def strip_case_detail(cell: dict) -> dict:
+    """A private set's exported cell: no per-case scores or denominators (`score.cases`) and no case ids tied to
+    a score (`score.mismatch_ids`); that detail stays in the private journal (external review F9)."""
+    if not cell.get("score"):
+        return cell
+    return {**cell, "score": {k: v for k, v in cell["score"].items() if k not in ("cases", "mismatch_ids")}}
 
 
 # --------------------------------------------------------------------------- private storage
@@ -541,9 +679,25 @@ class Runner:
         self.manifest, checked = cm.load_manifest(Path(manifest_path), self.root, env=self._pin_env)
         self.tasks, self.schedule, policy = checked["tasks"], checked["schedule"], checked["policy"]
         self.key = cp.load_key(cm.pinned_path(self.manifest["answer_key"], self.root, self._pin_env),
-                               self.manifest["answer_key"]["sha256"])
+                               self.manifest["answer_key"]["sha256"],
+                               private="private_path" in self.manifest["answer_key"])
         self.bodies = {o["id"]: cp.render_body(self.tasks, o["case_order"], policy)
                        for o in self.manifest["order_conditions"]}
+        # a held-out set kept outside the repository (private_path pins): egress needs the owner's approval per
+        # provider, and the exported evidence carries no per-case detail and no string that echoes the cases
+        self.private_set = "private_path" in self.manifest["task_set"]
+        self._private_corpus = self._public_corpus = self._private_index = None
+        if self.private_set:
+            key_text = cm.pinned_path(self.manifest["answer_key"], self.root, self._pin_env).read_text(
+                encoding="utf-8")
+            self._private_corpus = "\n".join([*self.bodies.values(), key_text,
+                                              json.dumps(self.key, ensure_ascii=False),
+                                              json.dumps(self.key, ensure_ascii=False, sort_keys=True)])
+            tools = Path(__file__).resolve().parent
+            self._public_corpus = "\n".join(
+                [policy, Path(manifest_path).read_text(encoding="utf-8"),
+                 *((self.root / sheet).read_text(encoding="utf-8") for sheet in self.manifest["price_sheets"]),
+                 *((tools / name).read_text(encoding="utf-8") for name in HARNESS_SOURCES)])
         self.live = live
         self.smoke = bool(smoke)
         self.env = dict(os.environ if env is None else env)
@@ -553,9 +707,18 @@ class Runner:
         self.transport_options = transport_options or {}
         self.transport_factory = transport_factory or (self._live_transport if live else self._mock_transport)
         self.private_root = guard_private_dir(chosen_private_dir(private_dir, self.env), self.env)
-        self.run_id = check_run_id(
-            run_id or f"mc-{'smoke-' if self.smoke else ''}{self.wall_fn().strftime('%Y%m%dT%H%M%SZ')}-"
-                      f"{secrets.token_hex(3)}")
+        for attempt in range(1 if run_id else 10):
+            self.run_id = check_run_id(
+                run_id or f"mc-{'smoke-' if self.smoke else ''}{self.wall_fn().strftime('%Y%m%dT%H%M%SZ')}-"
+                          f"{secrets.token_hex(3)}")
+            if not self.private_set:
+                break
+            try:
+                self._check_private_run_id(explicit=bool(run_id))
+                break
+            except RunRefused:
+                if run_id or attempt == 9:  # a generated id that collides is drawn again
+                    raise
         self.run_dir = self.private_root / self.run_id
         self._guard(self.run_dir)  # a <root>/<run-id> symlink is judged by where it points
         self._evidence_explicit = evidence_dir is not None
@@ -573,6 +736,32 @@ class Runner:
 
     def _guard(self, directory: Path) -> Path:
         return guard_private_dir(directory, self.env)
+
+    def private_text(self) -> PrivateText:
+        """A fresh private-text scan (its own count) for one export; a private set only."""
+        if self._private_index is None:
+            self._private_index = PrivateText.build_index(self._private_corpus, self._public_corpus)
+        known = ({self.run_id, *(self._cell_id(c) for c in self.schedule)}
+                 if getattr(self, "run_id", None) else ())
+        return PrivateText(self._private_corpus, self._public_corpus, self._private_index, known)
+
+    def _check_private_run_id(self, explicit: bool = True) -> None:
+        """Refuse a run id that shares a private-only word with a private set: it is exported in every cell id, cell
+        reason and attribution record, so the export would refuse after every cell was sent. Checked before any
+        cell is sent; the word is never printed. An explicit run id gets the strict token test too (an operator's
+        word from the cases is refused); a generated one (a timestamp and random hex) only the export's test."""
+        scan = self.private_text()
+        if explicit and scan.strict_offending(self.run_id):
+            raise RunRefused("this run id shares a word with the private task set, and it would be exported in every "
+                             "cell id; choose another run id (no cell was sent)")
+        for cell in self.schedule:
+            if scan.offending(self._cell_id(cell)):
+                raise RunRefused("this run id shares a word with the private task set, and it would be exported in "
+                                 "every cell id; choose another run id (no cell was sent)")
+
+    def _case_detail(self, ends: list):
+        """{cell id: score.cases} from journal ends: a private report's per-case input, passed in memory."""
+        return {e["cell_id"]: e["score"]["cases"] for e in ends if (e.get("score") or {}).get("cases")}
 
     def _default_evidence(self, live: bool) -> Path:
         return (self.root / "docs" / "evidence" / "model-comparison" / self.run_id if live
@@ -636,10 +825,26 @@ class Runner:
             ct.guard_authorization(provider, record, manifest_sha256=self.manifest["manifest_sha256"],
                                    profile_id=profile["profile_id"],
                                    endpoint=self.env.get(ct.KEY_ENV["local"]) if provider == "local" else None,
-                                   now=now)
+                                   now=now, private_task_set=self.private_set)
         except ct.TransportFailure as error:
             reasons.append(str(error))
+        # independently of the record's first failure (guard_authorization stops there), so an unqualified record
+        # and the missing private-set approval are both listed, once each
+        egress = self.private_egress_problem(profile)
+        if egress and egress not in reasons:
+            reasons.append(egress)
         return reasons
+
+    def private_egress_problem(self, profile: dict) -> Optional[str]:
+        """Why a private task set may not go to this profile's provider, or None: the provider's comparison
+        authorization record must carry `private_task_sets: "approved"`. A public set needs no approval."""
+        if not self.private_set:
+            return None
+        try:
+            record = ct.load_authorization_record(profile["provider"], self.authorization_dir)
+        except ct.TransportFailure:
+            record = None
+        return None if ct.private_sets_approved(record) else ct.private_egress_message(profile["provider"])
 
     def adapter_blockers(self, profile: dict) -> list[str]:
         """The Anthropic and Gemini adapters' own qualification records, checked without a request."""
@@ -991,6 +1196,10 @@ class Runner:
                           "smoke run: only the first scheduled cell of each profile is sent")
                 continue
             if self.live:
+                egress = self.private_egress_problem(profile)
+                if egress:  # before every other live check: a held-out set never leaves without the approval
+                    self._end(base, "refused", "private-egress", egress)
+                    continue
                 blockers = self.live_blockers(profile, now)
                 if blockers:
                     self._end(base, "refused", "live-preconditions", "; ".join(blockers))
@@ -1059,13 +1268,15 @@ class Runner:
         rewritten. Builds no transport and contacts no provider. Cells recorded unscored on purpose
         (identity-mismatch) stay unscored; every raw file is checked against its journaled sha256 first.
         """
+        private_key = False
         if key_path is None:
             key_path = cm.pinned_path(self.manifest["answer_key"], self.root, self._pin_env)
             key_sha256 = self.manifest["answer_key"]["sha256"]
+            private_key = "private_path" in self.manifest["answer_key"]
         elif not key_sha256:
             raise RunRefused("a re-score key other than the manifest's needs --key-sha256: it is pinned by digest")
         try:
-            key = cp.load_key(Path(key_path), key_sha256)
+            key = cp.load_key(Path(key_path), key_sha256, private=private_key or self.private_set)
         except cp.PacketError as error:
             raise RunRefused(f"re-score key refused: {error}") from None
         if not self.journal.path.exists():  # before the lock, which would create an empty journal
@@ -1108,7 +1319,13 @@ class Runner:
                            "reason": None if error is None else
                            f"the scorer raised {type(error).__name__} on re-score; the answer is kept privately"}
                     rescored += 1
-                cells.append(guard_export(end))
+                cells.append(end)
+        detail = self._case_detail(cells) if self.private_set else None
+        cells = [guard_export(end) for end in cells]
+        scan = None
+        if self.private_set:
+            scan = self.private_text()
+            cells = scan.scrub([strip_case_detail(c) for c in cells])
         stamp = self.wall_fn().strftime("%Y%m%dT%H%M%SZ")
         cells_path = self.evidence_dir / f"cells-rescore-{stamp}.jsonl"
         report_path = self.evidence_dir / f"report-rescore-{stamp}.md"
@@ -1125,9 +1342,16 @@ class Runner:
                 f"private raw responses (each checked against its journaled sha256) with the current scorer and "
                 f"the answer key `{shown.name}` (`{key_sha256}`). The original `report.md` and `cells.jsonl` are "
                 "unchanged, and no provider was contacted. Cells recorded unscored on purpose "
-                "(`identity-mismatch`) stay unscored.")
+                "(`identity-mismatch`) stay unscored."
+                + (f" Private task set: {scan.count} exported string(s) that matched private task text were "
+                   f"redacted (`{REDACTED}`)." if scan is not None else ""))
         body = "".join(json.dumps(c, sort_keys=True) + "\n" for c in cells)
-        report = cr.build_report(self.evidence_dir, cells=cells, note=note)
+        report = cr.build_report(self.evidence_dir, cells=cells, note=note, case_detail=detail)
+        if scan is not None:
+            backstop = self.private_text()
+            report = backstop.scrub_text(report)
+            if backstop.count:
+                report += f"\n> {backstop.count} further string(s) in this report were redacted.\n"
         cells_path.write_text(body, encoding="utf-8")
         report_path.write_text(report, encoding="utf-8")
         return {"run_id": self.run_id, "rescored": rescored, "key_sha256": key_sha256,
@@ -1141,6 +1365,12 @@ class Runner:
         header = self.journal.first("run-start")
         cells = [guard_export(e) for e in ends]
         records = [e["attribution"] for e in ends if e["attribution"] is not None]
+        scan = detail = None
+        if self.private_set:  # before any file is written: no per-case detail, no string echoing the cases
+            scan = self.private_text()
+            detail = self._case_detail(ends)
+            cells = scan.scrub([strip_case_detail(c) for c in cells])
+            records = [scan.scrub_record(r) for r in records]
         counts = {s: sum(1 for e in ends if e["status"] == s) for s in STATUSES}
         prices = {}
         for profile in self.manifest["profiles"]:
@@ -1159,6 +1389,10 @@ class Runner:
                "planned_cells": len(self.schedule), "recorded_cells": len(ends),
                "complete": len(ends) == len(self.schedule), "status_counts": counts,
                "repeats": self.manifest["repeats"],
+               # the key's aggregate shape, from the key the run started with: the report's denominators and case
+               # counts when no cell was scored (a private key is never readable from the evidence)
+               "key_dimension_totals": cp.dimension_totals(self.key),
+               "key_dimension_cases": cp.dimension_case_counts(self.key),
                "order_conditions": [o["id"] for o in self.manifest["order_conditions"]],
                "profiles": [{**{k: p[k] for k in ("profile_id", "provider", "model", "identity_status", "settings",
                                                    "local")},
@@ -1168,7 +1402,11 @@ class Runner:
                "prices": prices, "run_limits": self.manifest["run_limits"],
                "harness": self.manifest["harness"], "protocol": self.manifest["protocol"],
                "clock": "utc+monotonic", "boundary": "transport",
-               "private_raw_responses": "kept outside the repository; only their sha256 is exported"}
+               "private_raw_responses": "kept outside the repository; only their sha256 is exported",
+               "private_task_set": self.private_set}
+        if scan is not None:
+            run = scan.scrub(run)
+            run["private_text_redactions"] = scan.count
         self.evidence_dir.mkdir(parents=True, exist_ok=True)
         (self.evidence_dir / "run.json").write_text(json.dumps(run, indent=1, sort_keys=True) + "\n", encoding="utf-8")
         (self.evidence_dir / "cells.jsonl").write_text(
@@ -1178,7 +1416,16 @@ class Runner:
             import comparison_report as cr
         except ImportError:
             from tools import comparison_report as cr
-        (self.evidence_dir / "report.md").write_text(cr.build_report(self.evidence_dir), encoding="utf-8")
+        report = cr.build_report(self.evidence_dir, case_detail=detail)
+        if scan is not None:  # a backstop: the report is built from scanned evidence and the harness's own text
+            backstop = self.private_text()
+            report = backstop.scrub_text(report)
+            if backstop.count:
+                run["private_text_redactions"] += backstop.count
+                (self.evidence_dir / "run.json").write_text(json.dumps(run, indent=1, sort_keys=True) + "\n",
+                                                            encoding="utf-8")
+                report = self.private_text().scrub_text(cr.build_report(self.evidence_dir, case_detail=detail))
+        (self.evidence_dir / "report.md").write_text(report, encoding="utf-8")
         return run
 
 
@@ -1194,7 +1441,8 @@ def render_manual(manifest_path: Path, order_id: str, cell_id: str, root: Path =
         raise RunRefused(f"order condition must be one of {sorted(orders)}")
     body = cp.render_body(checked["tasks"], orders[order_id]["case_order"], checked["policy"])
     prompt = cp.render_prompt(body, cell_id)
-    key = cp.load_key(cm.pinned_path(manifest["answer_key"], root), manifest["answer_key"]["sha256"])
+    key = cp.load_key(cm.pinned_path(manifest["answer_key"], root), manifest["answer_key"]["sha256"],
+                      private="private_path" in manifest["answer_key"])
     return cp.guard_sealed(prompt, key)
 
 

@@ -9,8 +9,9 @@ truncated, refused, interrupted or unrun cell scores zero there), the spread
 across repeats (minimum, maximum, standard deviation) and per order condition.
 Its uncertainty is clustered by case: each case's mean correctness over the
 profile's scored cells (non-answered cells are counted apart), then a t interval
-over those case means (16 policy cases; fewer for accounting, objects and code
-traces). The pooled Wilson
+over those case means (the case counts come from the run), and beside it a
+response-level interval: a t interval over each scored cell's proportion correct,
+which keeps the correlation inside one response. The pooled Wilson
 interval, which treats every item of every cell as independent, is kept and
 labelled pooled; it is too narrow. Paired per-case differences between profiles
 use the same case means. It never names a winner: the
@@ -160,20 +161,52 @@ def _interval_text(values: list, low: float, high: float, fmt) -> str:
     return f"{fmt(interval[0])} [{fmt(interval[1])}, {fmt(interval[2])}]"
 
 
+def cell_interval(cells: list, dim: str) -> tuple:
+    """(n scored cells with items on `dim`, the 95% t interval over their per-cell proportions or None below 2).
+
+    The response-level interval: each cell (one response) is the unit, so the correlation between the items and
+    cases inside one response is kept, which the case-clustered interval ignores; repeats are taken as independent."""
+    values = cell_values(cells, dim)
+    return len(values), t_interval(values)
+
+
+def cell_values(cells: list, dim: str) -> list:
+    out = []
+    for cell in scored(cells):
+        counts = cell["score"]["dimensions"].get(dim)
+        if counts and counts["total"]:
+            out.append(counts["correct"] / counts["total"])
+    return out
+
+
+def _cell_interval_text(cells: list, dim: str) -> str:
+    n, interval = cell_interval(cells, dim)
+    if interval is None:
+        return f"n/a (n={n} cells)"
+    if statistics.pstdev(cell_values(cells, dim)) == 0:
+        return f"degenerate (n={n} cells; no spread across cells)"
+    return f"{_pct(interval[1])}-{_pct(interval[2])} (n={n} cells)"
+
+
+CLUSTERED_HEADER = ["| Dimension | Cases | Scored cells used | Mean over cases | Case-clustered 95% "
+                    "| Response-level 95% (t over scored cells) |", "| --- | --- | --- | --- | --- | --- |"]
+
+
 def _clustered_rows(cells: list, cases, scheduled: int) -> list:
     rows = []
     n_cells = max(scheduled, len(cells))
     used = len(scored(cells))
     for dim in cp.DIMENSIONS:
+        response = _cell_interval_text(cells, dim)
         if cases is None:
-            rows.append(f"| {dim} | n/a | n/a | n/a | n/a (the evidence has no per-case detail) |")
+            rows.append(f"| {dim} | n/a | n/a | n/a | n/a (the evidence has no per-case detail) | {response} |")
             continue
         if not any(dims.get(dim) for dims in cases.values()):
             continue
         means = case_means(cells, dim, cases)
         if means is None:
             why = "no scored cell" if not used else "the evidence has no per-case detail"
-            rows.append(f"| {dim} | n/a | {used} of {n_cells} | n/a | n/a ({why}) |")
+            rows.append(f"| {dim} | n/a | {used} of {n_cells} | n/a | n/a ({why}) | {response} |")
             continue
         mean = math.fsum(means.values()) / len(means)
         interval = t_interval(list(means.values()))
@@ -183,8 +216,28 @@ def _clustered_rows(cells: list, cases, scheduled: int) -> list:
             shown = "degenerate (no spread across cases; not a zero-width interval)"
         else:
             shown = f"{_pct(interval[1])}-{_pct(interval[2])}"
-        rows.append(f"| {dim} | {len(means)} | {used} of {n_cells} | {_pct(mean)} | {shown} |")
+        rows.append(f"| {dim} | {len(means)} | {used} of {n_cells} | {_pct(mean)} | {shown} | {response} |")
     return rows
+
+
+def case_counts(cases, run: dict):
+    """{dimension: number of cases scored on it}: from the per-case map, else run.json's key_dimension_cases (a
+    private run's evidence has no per-case detail); None when the evidence holds neither."""
+    if cases is not None:
+        return {d: sum(1 for dims in cases.values() if dims.get(d)) for d in cp.DIMENSIONS}
+    counts = run.get("key_dimension_cases")
+    return counts if isinstance(counts, dict) else None
+
+
+def _case_count_text(counts) -> str:
+    if counts is None:
+        return "The evidence does not record how many cases each dimension has."
+    parts = []
+    for dim, noun in (("accounting", "accounting"), ("objects", "objects"), ("code_trace", "code traces")):
+        n = counts.get(dim) or 0
+        parts.append(f"{n} for {noun}" if n else ("no code traces" if dim == "code_trace" else f"none for {noun}"))
+    return (f"There are {counts.get('route') or 0} policy cases; {parts[0]}, {parts[1]} and {parts[2]}, so a "
+            "dimension resting on a handful of cases is nearly uninformative.")
 
 
 def _paired_lines(run: dict, cells: list, cases, per_profile: int) -> list:
@@ -457,9 +510,9 @@ def _router_lines(run: dict, profile: dict, mine: list, records: list, cases, pe
         out.append(f"| {dim} | {len(fractions)} | {_pct(statistics.fmean(fractions))} | "
                    f"{_pct(min(fractions))}-{_pct(max(fractions))} | {statistics.pstdev(fractions) * 100:.1f} |")
     out += ["", f"{non_answered(mine, per_profile)} of {max(per_profile, len(mine))} scheduled cell(s) have no "
-            "scored answer.", "", "Case-clustered 95% intervals (scored cells only, t over case means):", "",
-            "| Dimension | Cases | Scored cells used | Mean over cases | Case-clustered 95% |",
-            "| --- | --- | --- | --- | --- |"] + _clustered_rows(mine, cases, per_profile)
+            "scored answer.", "", "Case-clustered 95% intervals (scored cells only, t over case means) and the "
+            "response-level interval (t over each scored cell's proportion):", ""] + CLUSTERED_HEADER \
+        + _clustered_rows(mine, cases, per_profile)
     out += ["", "### Order-condition split", "",
             "Pooled correct / total items over each order condition's scored cells. A difference between the rows "
             "is an order effect only as far as five repeats allow.", "",
@@ -515,16 +568,25 @@ def _cache_write_lines(run: dict, cells: list[dict]) -> list[str]:
              "a cost, not a warm-prefix credit.", ""] + out + [""])
 
 
-def build_report(directory: Path, cells: list = None, note: str = None) -> str:
-    """The report for an evidence directory; `cells` replaces its cells.jsonl (a re-score), `note` heads it."""
+def build_report(directory: Path, cells: list = None, note: str = None, case_detail: dict = None) -> str:
+    """The report for an evidence directory; `cells` replaces its cells.jsonl (a re-score), `note` heads it.
+
+    `case_detail` ({cell id: score.cases}) is a private run's per-case detail, read from its private journal and
+    passed in memory: the case-clustered intervals and paired differences use it, and the report prints only
+    aggregates, so no per-case row and no case id tied to a score reaches it."""
     run, exported, records = load_evidence(directory)
     cells = exported if cells is None else cells
+    if case_detail:
+        cells = [{**c, "score": {**c["score"], "cases": case_detail[c["cell_id"]]}}
+                 if c.get("score") and c["cell_id"] in case_detail else c for c in cells]
     key_totals = None
     for cell in cells:
         if cell.get("score"):
             key_totals = {d: v["total"] for d, v in cell["score"]["dimensions"].items()}
             break
-    if key_totals is None:  # no scored cell: the shipped key's totals, only when it is this run's key
+    if key_totals is None and isinstance(run.get("key_dimension_totals"), dict):
+        key_totals = run["key_dimension_totals"]  # no scored cell: the run's own key, recorded at export
+    if key_totals is None:  # older evidence: the shipped key's totals, only when it is this run's key
         key_totals = {}
         try:
             if cp.lf_sha256(cp.KEY_PATH.read_bytes()) == run.get("answer_key_sha256"):
@@ -538,10 +600,20 @@ def build_report(directory: Path, cells: list = None, note: str = None) -> str:
         out += ["> **Smoke run.** Only the first scheduled cell of each resolved profile was sent; every other "
                 "cell is recorded `not-run` (`smoke-only`). It checks keys, model ids, settings and identity "
                 "before the full run; its figures are not a comparison.", ""]
+    if run.get("private_task_set"):
+        out += ["> **Private task set.** Per-case scores and per-case denominators stay in the private journal: "
+                "`cells.jsonl` and this report hold aggregates only, and no case id is tied to a score. The "
+                "case-clustered intervals and paired differences are computed at export from the private journal"
+                + ("." if case_detail else "; this rendering has no per-case detail, so they are not shown (the "
+                   "runner's export and re-score compute them).")
+                + f" {run.get('private_text_redactions', 0)} exported string(s) that matched private task text "
+                f"were replaced with `<redacted: matches private task text>`.", ""]
     if run["mode"] != "live":
         out += ["> **Dry run.** Every answer below came from the offline mock contestant, not from a model. "
                 "It exercises recording, scoring and reporting only.", ""]
     per_profile = run["repeats"] * len(run["order_conditions"])
+    cases = case_map(cells, run)
+    counts = case_counts(cases, run)
     out += [f"Manifest `{run['manifest_id']}` (`{run['manifest_sha256']}`), task set `{run['task_set_sha256']}`, "
             f"sealed answer key `{run['answer_key_sha256']}`. Started {run['started_at']}.", "",
             f"Recorded {run['recorded_cells']} of {run['planned_cells']} scheduled cells"
@@ -553,14 +625,14 @@ def build_report(directory: Path, cells: list = None, note: str = None) -> str:
             "percentage points. The unit of uncertainty is the case: the case-clustered intervals take each "
             "case's mean correctness over the profile's scored cells (a cell with no scored answer is counted "
             "apart, never as a wrong answer) and a 95% t interval over those case means; when every case mean is "
-            "equal the interval is marked degenerate, which is not certainty. There are 16 policy cases; 5 for "
-            "accounting, 2 for objects and 3 for code traces, so those three "
-            "dimensions are nearly uninformative. The pooled Wilson intervals treat every item of every cell "
+            "equal the interval is marked degenerate, which is not certainty. " + _case_count_text(counts) + " The "
+            "case-clustered interval ignores the correlation between cases inside one response, so beside it a "
+            "response-level interval takes each scored cell's proportion correct and a 95% t interval over the "
+            "scored cells (labelled with their n). The pooled Wilson intervals treat every item of every cell "
             "as independent; items inside one response and repeats of one case are correlated, so they are too "
-            "narrow and are shown only for comparison. Both are conditional on this one frozen task set. Order "
+            "narrow and are shown only for comparison. All are conditional on this one frozen task set. Order "
             "conditions and ordinary run-to-run variation are separated only as far as the declared conditions "
             "allow. The task set is one synthetic packet; it is not a workload sample.", ""]
-    cases = case_map(cells, run)
     routers = [p for p in run["profiles"] if is_router(p)]
     router_ids = {p["profile_id"] for p in routers}
     model_run = {**run, "profiles": [p for p in run["profiles"] if not is_router(p)]}
@@ -618,9 +690,9 @@ def build_report(directory: Path, cells: list = None, note: str = None) -> str:
                 "| --- | --- | --- | --- | --- |"] + _dimension_rows(mine, key_totals, per_profile) + [""]
         out += [f"Case-clustered 95% intervals (scored cells only, t over case means; "
                 f"{non_answered(mine, per_profile)} of {max(per_profile, len(mine))} scheduled cell(s) have no "
-                "scored answer and are counted apart, not as wrong answers):", "",
-                "| Dimension | Cases | Scored cells used | Mean over cases | Case-clustered 95% |",
-                "| --- | --- | --- | --- | --- |"] + _clustered_rows(mine, cases, per_profile) + [""]
+                "scored answer and are counted apart, not as wrong answers), and beside them the response-level "
+                "interval (t over each scored cell's proportion correct, n = scored cells):", ""] \
+            + CLUSTERED_HEADER + _clustered_rows(mine, cases, per_profile) + [""]
         if len(mine) < per_profile:
             out += [f"{per_profile - len(mine)} of {per_profile} scheduled cell(s) were never recorded; they "
                     "count as unanswered in the all-scheduled column and its interval, and are not in the "

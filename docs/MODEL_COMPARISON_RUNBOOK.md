@@ -23,7 +23,7 @@ runbook's dry run is not authorization to spend.
 | Runner | `tools/comparison_runner.py` | dry run by default; `--live` sends one fresh-context request per cell |
 | Transports | `tools/comparison_transports.py` | OpenAI Responses API, Arena (the same Responses payload at `api.arena.ai`), Anthropic through `tools/dispatch_adapter.py`, Gemini through `tools/gemini_adapter.py`, an OpenAI-compatible local endpoint |
 | Scorer | `tools/comparison_packet.py` | route, gate order, HumanGate, accounting, objects (Brief, SpeculativeSet) and code traces, counted separately |
-| Report | `tools/comparison_report.py` | per-profile variation, case-clustered intervals (t over the case means; the pooled Wilson interval is shown, labelled pooled), paired per-case differences, sample-size limits, usage, dated dollars; never names a winner |
+| Report | `tools/comparison_report.py` | per-profile variation, case-clustered intervals (t over the case means) beside a response-level interval (t over each scored cell's proportion, labelled with its n; it keeps the correlation inside one response that the case-clustered interval ignores), the pooled Wilson interval (labelled pooled), paired per-case differences, sample-size limits with the run's own case counts, usage, dated dollars; never names a winner |
 | Authorization records | `tools/comparison/authorizations/{openai,arena,anthropic,gemini,local}.json` | one per provider, bound to one manifest digest; all `unqualified` |
 | Tests | `tools/test_model_comparison.py` | synthetic only, in the regression gate, with a guard-removal proof per guard |
 
@@ -86,7 +86,7 @@ automatically, although the harness sends no caching field: of the packet's
 (30-minute TTL), and Arena's `usage.cost` billed them at the cache-write rate,
 1.25x input for the GPT models. v2's sheet lists no write rate, so it under-prices
 those tokens and under-reserves. `tools/comparison/manifest-v3.json`
-(`a4467f0a8c5b45a31e359e4115ac8269b754d79bef10aca1dc29e385fe89f21f`) is v2 except:
+(`df9f4962a60688abd5e83272bc59fe71f4b974841a43757acd31ed850454ea0b`) is v2 except:
 
 - the four Arena profiles price from `tools/comparison/prices-arena-2.json`
   (revision `arena-dashboard-2026-11-29b`), which adds `cache_write_rate_per_mtok`:
@@ -96,7 +96,16 @@ those tokens and under-reserves. `tools/comparison/manifest-v3.json`
 - `run_limits.max_usd` is 29 (v2: 27): each call now reserves its input bound at
   max(input rate, cache-write rate), so the worst case is Arena $18.87, Anthropic
   $8.44 and Gemini $1.04, $28.35 in all, and 27 would stop the plan before its
-  last cells.
+  last cells;
+- `run_limits.max_output_tokens` is 1280000 (v2: 1000000), the schedule's 80 cells
+  x 16000. `freeze` and `check` now refuse a limit below the sum of every scheduled
+  cell's `max_output_tokens`, for every manifest but v1, v2 and router-1, which
+  are exempt by their digests (`OUTPUT_LIMIT_EXEMPT`) and unchanged. v3 was refrozen in place for this before any run or qualified
+  authorization used it (previous digest
+  `a4467f0a8c5b45a31e359e4115ac8269b754d79bef10aca1dc29e385fe89f21f`; its notes
+  record it), and so was the held-out manifest (1120000 for 70 cells; previous
+  digest `d669a079fbf40526bd4f5d34f5d2e15f8f2ed7401e6f107f32d5ab9dc0f40b51`, now
+  `0f2be68f622e1b715f386f61c68e383677fb8eb5127abd414aac989649a65e53`).
 
 What the harness records: each cell's `cache_write_input_tokens` (a subset of
 input, in the journal, `cells.jsonl` and the report), priced at the row's
@@ -151,8 +160,9 @@ To change the plan, make a new file. A frozen manifest is never edited in place
    `tool_output_config`. Keep weights and machine logs out of the repository.
    Or remove the profile.
 6. Adjust `run_limits` if needed: `max_calls` must cover the schedule (profiles x
-   order conditions x repeats), `max_usd` caps the whole run, and
-   `per_call_timeout_s` bounds each request.
+   order conditions x repeats), `max_output_tokens` the sum of every scheduled
+   cell's `max_output_tokens` (freeze refuses less), `max_usd` caps the whole run,
+   and `per_call_timeout_s` bounds each request.
 7. Freeze and check:
 
    ```bash
@@ -180,14 +190,50 @@ result supports"). A held-out set lives outside the repository, and its manifest
 - `freeze`, `run`, `rescore`, `render` and `preflight` read the files from there, check them against the pinned
   digests, and refuse naming the variable when it is unset. The evidence holds digests and case ids, never case
   text.
+- **Aggregates only in the evidence.** A private run's exported cells carry no per-case scores or denominators
+  (`score.cases`) and no case ids tied to a score (`score.mismatch_ids`); that detail stays in the private journal.
+  The report still shows the aggregates, the case-clustered intervals and the paired differences: the runner
+  computes them at export (and at `rescore`) from the journal and passes them to the report builder in memory, so
+  `report.md` holds no per-case row. Re-rendering with `comparison_report.py <dir>` from the evidence alone shows
+  the aggregates and says the per-case intervals are not available. `run.json` says `"private_task_set": true`.
+- **Provider strings are scanned.** Before any evidence file is written (`cells.jsonl`, `attribution.jsonl`,
+  `run.json`, `report.md`, and a re-score's `cells-rescore-*` and `report-rescore-*`), every exported string, its
+  words and its token runs of 6 or more characters are checked: one that occurs in the rendered private packet
+  bodies or the sealed key's JSON text, and in no public text (the policy sources, the manifest, its price sheets,
+  the harness source), is replaced with `<redacted: matches private task text>` (in an attribution record, an
+  observed model becomes `unobserved`, and any other matching field refuses the export). `run.json` counts the
+  replacements (`private_text_redactions`). The public exemption keeps the harness's own words (a status, a profile
+  id, a reason code) that a case may also contain; a provider repeating public policy text is not redacted. The
+  provider-controlled fields (the observed model, the reason, the response fingerprint, echoed settings) get a
+  stricter test, since provider text reaches them only as short tokens: split on non-alphanumerics and
+  casefolded, any private-only token of 3 or more characters, any private-only pair of adjacent words, or any
+  3-character run of a private-only identifier (a token holding a letter and a digit) redacts the field. A reason is
+  checked word by word, skipping the run's own cell ids. This also redacts some random response ids (about 4% of
+  32-hex ids on the held-out set); the fingerprint is then lost, never the cell. The private raw responses keep
+  what the provider sent.
+- **The run id is checked first.** A `--run-id` that shares a private-only word with the set (it would be in
+  every exported cell id) refuses at start, before any cell is sent; the word is not printed. A generated run id
+  that collides is drawn again.
 - CI has no private files, so a private manifest's gate entry in `tools/run_regression.py` runs
   `comparison_manifest.py check --structure-only`. That checks the fields, the digest, the profiles, prices, limits,
   the schedule, the public policy sources and the shape of each order condition. It does not check the cases, the
   case ids or the key's coverage, and its output says so.
 - A private file must resolve, links followed, inside `HOLDSHORT_PRIVATE_TASKS_DIR` and outside the repository.
-  Errors name a missing file by its name only.
-- Send a held-out set only to providers that do not train on API inputs: not Gemini's free tier. This is procedure;
-  the harness cannot see a key's tier.
+  An error reading a private task set or key names only the file's basename and the kind of fault (unreadable,
+  changed after freeze, not UTF-8, malformed JSON at a line and column, a duplicate key, a case at a position with
+  an unknown mode or no prompt): never a key name, a case id or any other text of the file
+  (`comparison_packet.read_json`, `load_task_set` and `load_key` with `private=True`).
+- **Trusted filesystem.** The private directory is assumed to be under the owner's control. Hard links, and a file
+  replaced concurrently between its path's resolution and its read, are not defended against: the containment
+  check runs on the resolved path, then the file is opened by path. What bounds the content accepted is the digest
+  check: whatever is read must match the pinned `sha256`, or the run refuses.
+- **Egress needs the owner's approval per provider.** A live cell of a private set is refused before it is sent,
+  recorded `refused` with reason code `private-egress`, unless that provider's comparison authorization record
+  (section 3) also carries `"private_task_sets": "approved"`. Add it only for a provider that does not train on API
+  inputs (not Gemini's free tier): the harness cannot see a key's tier or a provider's data terms, so the field is
+  the owner's statement that they checked. Like the rest of the record it is written at run time, from the owner's
+  approval, and never committed (the shipped records do not carry it). Its only accepted value is `"approved"`;
+  `preflight` lists the missing approval as a blocker. A dry run needs none.
 
 ## 2. Put the keys in the environment
 
@@ -262,6 +308,9 @@ Edit each provider you will run, in `tools/comparison/authorizations/<provider>.
  "notes": ["..."]
 }
 ```
+
+For a private (held-out) task set, the record also needs `"private_task_sets": "approved"` (section 1, "A
+private, held-out task set"); a public set needs no such field.
 
 The endpoints are exactly `https://api.openai.com/v1/responses`,
 `https://api.arena.ai/v1/responses`, `https://api.anthropic.com` and
@@ -541,7 +590,13 @@ evidence, report or intervals.
   interrupted, unrun or unscored cell is counted apart, never as a wrong answer,
   and each paired row names both profiles' non-answered cells; such a row is
   not a model-quality difference. When every case mean is equal the interval is
-  printed as degenerate, not as a zero-width `[x, x]`.
+  printed as degenerate, not as a zero-width `[x, x]`. The response-level
+  interval beside it uses the same scored cells, one proportion per cell.
+- **Denominators with no scored cell:** `run.json` records the key's per-cell
+  item totals (`key_dimension_totals`) and its cases per dimension
+  (`key_dimension_cases`), aggregate numbers only, so a run where every cell
+  failed still reports `0/N`. Evidence from before these fields falls back to
+  the shipped key's totals when its digest is the run's.
 
 ### Limits of these guards
 

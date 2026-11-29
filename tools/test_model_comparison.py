@@ -1885,6 +1885,8 @@ class PrivateTaskSetReview(Temp):
         scheduled = f"0/{public['route'] * 10} "  # route items in a profile's 10 scheduled cells, none answered
         self.assertIn(scheduled, report)
         run["answer_key_sha256"] = "f" * 64  # a held-out key
+        for name in ("key_dimension_totals", "key_dimension_cases"):  # evidence from before run.json recorded
+            del run[name]                                                # the run's own key totals (F14)
         (fx.evidence / "run.json").write_text(json.dumps(run))
         report = cr.build_report(fx.evidence, cells=cells)
         self.assertNotIn(scheduled, report)
@@ -3638,9 +3640,13 @@ class ManifestV3(Temp):
                 "schedule_seed", "schedule_sha256", "protocol", "harness")
         for name in same:
             self.assertEqual(v3[name], v2[name], name)
-        # max_usd is the smallest whole dollar over the higher worst case (the notes say why)
-        self.assertEqual({k: v for k, v in v3["run_limits"].items() if k != "max_usd"},
-                         {k: v for k, v in v2["run_limits"].items() if k != "max_usd"})
+        # max_usd is the smallest whole dollar over the higher worst case (the notes say why), and
+        # max_output_tokens covers the schedule's 80 x 16000 (the F12 refreeze; v2 is exempt and unchanged)
+        changed = ("max_usd", "max_output_tokens")
+        self.assertEqual({k: v for k, v in v3["run_limits"].items() if k not in changed},
+                         {k: v for k, v in v2["run_limits"].items() if k not in changed})
+        self.assertEqual((v2["run_limits"]["max_output_tokens"], v3["run_limits"]["max_output_tokens"]),
+                         (1_000_000, 1_280_000))
         old_sheets = dict(v2["price_sheets"])
         del old_sheets["tools/comparison/prices-arena.json"]
         new_sheets = dict(v3["price_sheets"])
@@ -4249,6 +4255,651 @@ class RouterCostCodexReview(Temp):
 
 # --------------------------------------------------------------------------- guard removal
 
+# --------------------------------------------------------------------------- external review (2026-11-29)
+
+def output_worst_case(doc: dict) -> int:
+    """The output tokens the whole schedule may reserve: each scheduled cell's profile ceiling."""
+    ceilings = {p["profile_id"]: p["settings"]["max_output_tokens"] for p in doc["profiles"]}
+    return sum(ceilings[c["profile_id"]] for c in cm.derive_schedule(doc))
+
+
+HELDOUT_PATH = TOOLS / "comparison" / "manifest-heldout-v1.json"
+
+
+class OutputLimitCover(Temp):
+    """F12: run_limits.max_output_tokens covers every scheduled cell's output ceiling, for new freezes."""
+
+    def test_a_new_freeze_refuses_an_output_limit_below_the_schedule(self):
+        def edit(doc):
+            doc["run_limits"]["max_output_tokens"] = output_worst_case(doc) - 1
+        with self.assertRaisesRegex(cm.ManifestError, "max_output_tokens"):
+            self.fixture(edit=edit)
+
+        def exact(doc):
+            doc["run_limits"]["max_output_tokens"] = output_worst_case(doc)
+        self.fixture(edit=exact)  # the exact worst case fits
+
+    def test_a_manifest_frozen_after_the_rule_with_a_short_limit_refuses_at_check(self):
+        fx = self.fixture()
+        doc = json.loads(fx.manifest_path.read_text())
+        doc["run_limits"]["max_output_tokens"] = output_worst_case(doc) - 1
+        doc["frozen_at"] = "2026-12-01T00:00:00+00:00"
+        doc["manifest_sha256"] = cm.manifest_digest(doc)
+        with self.assertRaisesRegex(cm.ManifestError, "max_output_tokens"):
+            cm.validate_manifest(doc, fx.root)
+        for backdated in ("2026-11-28T00:00:00+00:00", "2026-01-01T00:00:00+00:00"):
+            with self.subTest(frozen_at=backdated):  # a backdated copy is not exempt: only the named digests are
+                doc["frozen_at"] = backdated
+                doc["manifest_sha256"] = cm.manifest_digest(doc)
+                with self.assertRaisesRegex(cm.ManifestError, "max_output_tokens"):
+                    cm.validate_manifest(doc, fx.root)
+
+    def test_the_exemption_names_v1_v2_and_router_1_by_digest(self):
+        shipped = {json.loads(path.read_text())["manifest_sha256"] for path in (cm.MANIFEST_PATH, V2_PATH, ROUTER_PATH)}
+        self.assertEqual(set(cm.OUTPUT_LIMIT_EXEMPT), shipped)
+        v2 = json.loads(V2_PATH.read_text())
+        v2["notes"] = v2["notes"] + ["a hand-edited copy"]
+        v2["manifest_sha256"] = cm.manifest_digest(v2)
+        with self.assertRaisesRegex(cm.ManifestError, "max_output_tokens"):
+            cm.validate_manifest(v2)
+
+    def test_the_older_manifests_still_check_unchanged(self):
+        for path in (cm.MANIFEST_PATH, V2_PATH, ROUTER_PATH):
+            with self.subTest(path=path.name), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cm.main(["check", "--manifest", str(path)]), 0)
+        v2 = json.loads(V2_PATH.read_text())  # exempt: frozen before the rule, with 80 x 16000 over 1,000,000
+        self.assertLess(v2["run_limits"]["max_output_tokens"], output_worst_case(v2))
+
+    def test_v3_and_heldout_cover_their_schedules(self):
+        for path in (V3_PATH, HELDOUT_PATH):
+            with self.subTest(path=path.name):
+                doc = json.loads(path.read_text())
+                self.assertGreaterEqual(doc["run_limits"]["max_output_tokens"], output_worst_case(doc))
+                self.assertNotIn(doc["manifest_sha256"], cm.OUTPUT_LIMIT_EXEMPT)
+        self.assertEqual(output_worst_case(json.loads(V3_PATH.read_text())), 1_280_000)
+        self.assertEqual(output_worst_case(json.loads(HELDOUT_PATH.read_text())), 1_120_000)
+
+    def test_the_refreezes_are_recorded_in_the_notes(self):
+        for path, old in ((V3_PATH, "a4467f0a8c5b45a31e359e4115ac8269b754d79bef10aca1dc29e385fe89f21f"),
+                          (HELDOUT_PATH, "d669a079fbf40526bd4f5d34f5d2e15f8f2ed7401e6f107f32d5ab9dc0f40b51")):
+            with self.subTest(path=path.name):
+                doc = json.loads(path.read_text())
+                notes = " ".join(doc["notes"])
+                self.assertIn(old, notes)
+                self.assertIn("max_output_tokens", notes)
+        heldout = " ".join(json.loads(HELDOUT_PATH.read_text())["notes"])
+        self.assertIn(json.loads(V3_PATH.read_text())["manifest_sha256"], heldout)  # names v3's current digest
+
+
+@unittest.skipUnless(os.environ.get(cm.PRIVATE_TASKS_ENV), "needs the private held-out files")
+class HeldoutWorstCase(unittest.TestCase):
+    """F11: the held-out worst case in the notes is the runner's reservation, rounded up to the cent."""
+
+    def test_the_notes_state_the_reservation_rounded_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = rn.Runner(manifest_path=HELDOUT_PATH, live=False, private_dir=Path(tmp) / "p",
+                               evidence_dir=Path(tmp) / "e", run_id="r" * 80)  # the longest run id
+        totals, sizes = {}, set()
+        for cell in runner.schedule:
+            profile = runner.profiles[cell["profile_id"]]
+            size = len(cp.render_prompt(runner.bodies[cell["order_condition"]], runner._cell_id(cell)).encode("utf-8"))
+            sizes.add(size)
+            _, row = rn.price_row(runner.manifest, profile, REPO)
+            totals[profile["provider"]] = totals.get(profile["provider"], 0.0) + rn._reservation_usd(
+                row, size, profile["settings"]["max_output_tokens"])
+        notes = " ".join(runner.manifest["notes"])
+        for provider, usd in totals.items():
+            self.assertIn(f"${math.ceil(usd * 100) / 100:.2f}", notes, provider)
+        total = sum(totals.values())
+        self.assertIn(f"${math.ceil(total * 100) / 100:.2f} in all", notes)
+        self.assertIn(f"{min(sizes):,}-{max(sizes):,} bytes", notes)
+        self.assertLess(total, runner.manifest["run_limits"]["max_usd"])
+
+
+class PrivateEgress(Temp):
+    """F10: a private task set goes live only to a provider whose comparison authorization record carries
+    `private_task_sets: "approved"` (the owner's run-time statement that the provider does not train on inputs)."""
+
+    TASKS_NAME, KEY_NAME = PrivateTaskSet.TASKS_NAME, PrivateTaskSet.KEY_NAME
+    private_fx = PrivateTaskSet.private_fx
+
+    def sent(self, fx) -> int:
+        return sum(len(fx.http[name].requests) for name in fx.http) + len(fx.anthropic_payloads)
+
+    def test_without_the_approval_every_live_cell_is_refused_before_sending(self):
+        fx, env = self.private_fx()
+        with fx.anthropic_post():
+            fx.runner(env=env).run()
+        cells = fx.cells()
+        self.assertEqual(self.sent(fx), 0)
+        self.assertTrue(cells and all(c["status"] == "refused" and c["reason_code"] == "private-egress"
+                                      and not c["sent"] for c in cells))
+        self.assertIn("private_task_sets", cells[0]["reason"])
+        self.assertFalse(list(fx.private.glob(f"{rn.LEDGER_DIR}/*")))  # nothing reserved
+
+    def test_the_approval_is_per_provider(self):
+        fx, env = self.private_fx()
+        fx.write_record("openai", private_task_sets="approved")
+        with fx.anthropic_post():
+            fx.runner(env=env).run()
+        by_provider = {}
+        for cell in fx.cells():
+            by_provider.setdefault(cell["provider"], set()).add(cell["reason_code"])
+        self.assertEqual(by_provider["openai"], {None})
+        self.assertEqual(len(fx.http["openai"].requests), 10)
+        for provider in ("anthropic", "gemini", "local"):
+            self.assertEqual(by_provider[provider], {"private-egress"}, provider)
+        self.assertEqual(self.sent(fx), 10)
+
+    def test_preflight_names_the_missing_approval(self):
+        fx, env = self.private_fx()
+        rows = fx.runner(env=env).preflight()
+        self.assertTrue(all(any("private_task_sets" in b for b in r["live_blockers"]) for r in rows))
+        for provider in ("openai", "anthropic", "gemini", "local"):
+            fx.write_record(provider, private_task_sets="approved")
+        rows = fx.runner(env=env).preflight()
+        self.assertFalse(any("private_task_sets" in b for r in rows for b in r["live_blockers"]))
+
+    def test_preflight_lists_the_approval_beside_an_unqualified_record(self):
+        fx, env = self.private_fx()
+        fx.write_record("openai", status="unqualified")
+        fx.write_record("anthropic", manifest_sha256="0" * 64)
+        rows = {r["provider"]: r["live_blockers"] for r in fx.runner(env=env).preflight()}
+        for provider, why in (("openai", "'unqualified'"), ("anthropic", "different manifest digest")):
+            with self.subTest(provider=provider):
+                self.assertTrue(any(why in b for b in rows[provider]), rows[provider])
+                self.assertEqual(sum("private_task_sets" in b for b in rows[provider]), 1, rows[provider])
+        self.assertEqual(sum("private_task_sets" in b for b in rows["gemini"]), 1)  # once, not twice
+
+    def test_a_public_set_needs_no_approval_and_a_malformed_value_refuses(self):
+        fx = self.fixture(profiles=[test_profiles()[0]])
+        fx.runner().run()
+        self.assertTrue(all(c["status"] == "completed" for c in fx.cells()))
+        for bad in ("yes", True, None, "APPROVED"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ct.TransportFailure, "private_task_sets"):
+                record = json.loads((fx.auth_dir / "openai.json").read_text())
+                ct.guard_authorization("openai", {**record, "private_task_sets": bad},
+                                       manifest_sha256=fx.manifest["manifest_sha256"], profile_id="gpt-test",
+                                       endpoint=None, now=datetime(2026, 11, 28, 12, tzinfo=timezone.utc))
+        record = json.loads((fx.auth_dir / "openai.json").read_text())
+        ct.guard_authorization("openai", {**record, "private_task_sets": "approved"},
+                               manifest_sha256=fx.manifest["manifest_sha256"], profile_id="gpt-test",
+                               endpoint=None, now=datetime(2026, 11, 28, 12, tzinfo=timezone.utc))
+
+    def test_the_guard_refuses_a_private_set_without_the_approval(self):
+        fx = self.fixture(profiles=[test_profiles()[0]])
+        record = json.loads((fx.auth_dir / "openai.json").read_text())
+        kwargs = dict(manifest_sha256=fx.manifest["manifest_sha256"], profile_id="gpt-test", endpoint=None,
+                      now=datetime(2026, 11, 28, 12, tzinfo=timezone.utc))
+        with self.assertRaises(ct.TransportFailure) as caught:
+            ct.guard_authorization("openai", record, private_task_set=True, **kwargs)
+        self.assertEqual(caught.exception.reason, "private-egress")
+        ct.guard_authorization("openai", {**record, "private_task_sets": "approved"}, private_task_set=True,
+                               **kwargs)
+
+    def test_a_dry_run_of_a_private_set_needs_no_approval(self):
+        fx, env = self.private_fx()
+        fx.runner(live=False, env=env).run()
+        self.assertTrue(all(c["status"] == "completed" for c in fx.cells()))
+
+    def test_the_shipped_records_do_not_carry_it(self):
+        for path in sorted(ct.AUTHORIZATION_DIR.glob("*.json")):
+            with self.subTest(path=path.name):
+                self.assertNotIn("private_task_sets", json.loads(path.read_text()))
+
+
+class PrivateFileErrors(Temp):
+    """F7: an error reading a private task set or key names the file's basename and the kind of fault, never a
+    key name, a case id or any other content of the file."""
+
+    MARKER = "PRIVATECASETEXT4417"
+
+    def write(self, name: str, text: str) -> Path:
+        path = self.tmp / "secret-dir" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def assert_clean(self, error, name):
+        message = str(error)
+        self.assertIn(name, message)
+        self.assertNotIn(self.MARKER, message)
+        self.assertNotIn("secret-dir", message)
+
+    def test_read_json_names_the_fault_not_the_content(self):
+        for text, kind in (('{"%s": 1, "%s": 2}' % (self.MARKER, self.MARKER), "duplicate key"),
+                           ('{"a": "%s" "b"}' % self.MARKER, "malformed JSON"),
+                           ('{"a": "%s"' % self.MARKER, "malformed JSON")):
+            with self.subTest(kind=kind):
+                path = self.write("tasks.json", text)
+                with self.assertRaises(cp.PacketError) as caught:
+                    cp.read_json(path, private=True)
+                self.assert_clean(caught.exception, "tasks.json")
+                self.assertIn(kind, str(caught.exception))
+        path = self.tmp / "secret-dir" / "bytes.json"
+        path.write_bytes(b'{"a": "\xff%s"}' % self.MARKER.encode())
+        with self.assertRaises(cp.PacketError) as caught:
+            cp.read_json(path, private=True)
+        self.assert_clean(caught.exception, "bytes.json")
+
+    def test_the_task_set_and_key_checks_name_no_case_id(self):
+        base = {"schema_version": 1, "instructions": "x", "common_defaults": "y", "policy_sources": ["p"]}
+        bad_tasks = (
+            {**base, "cases": [{"id": self.MARKER, "mode": "unknown", "prompt": "p"}]},
+            {**base, "cases": [{"id": self.MARKER, "mode": "choose", "prompt": " "}]},
+            {**base, "cases": [{"id": self.MARKER, "mode": "choose", "prompt": "p"}] * 2},
+        )
+        for doc in bad_tasks:
+            with self.subTest(doc=doc["cases"][0]["mode"]), self.assertRaises(cp.PacketError) as caught:
+                cp.load_task_set(self.write("tasks-heldout.json", json.dumps(doc)), private=True)
+            self.assert_clean(caught.exception, "tasks-heldout.json")
+        with self.assertRaises(cp.PacketError) as caught:
+            cp.load_key(self.write("key-heldout.json", json.dumps({"schema_version": 1, "seal": self.MARKER})),
+                        private=True)
+        self.assert_clean(caught.exception, "key-heldout.json")
+        with self.assertRaisesRegex(cp.PacketError, self.MARKER):  # a public file keeps its detailed message
+            cp.load_task_set(self.write("public.json", json.dumps(bad_tasks[0])))
+
+    def test_freeze_of_a_private_draft_with_a_faulty_file_names_no_content(self):
+        base = self.tmp / "secret-dir"
+        self.write("tasks.json", '{"%s": 1, "%s": 2}' % (self.MARKER, self.MARKER))
+        self.write("key.json", json.dumps({"schema_version": 1, "seal": "s", "answers": [{"id": self.MARKER}]}))
+        doc = json.loads(cm.MANIFEST_PATH.read_text())
+        doc.update(status="draft", frozen_at=None, schedule_sha256=None, manifest_sha256=None,
+                   task_set={"private_path": "tasks.json", "sha256": None},
+                   answer_key={"private_path": "key.json", "sha256": None})
+        with self.assertRaises(cm.ManifestError) as caught:
+            cm.freeze(doc, REPO, env={cm.PRIVATE_TASKS_ENV: str(base)})
+        self.assert_clean(caught.exception, "tasks.json")
+        task = {"schema_version": 1, "instructions": "x", "common_defaults": "y", "policy_sources": ["p"],
+                "cases": [{"id": self.MARKER, "mode": "nope", "prompt": "p"}]}
+        self.write("tasks.json", json.dumps(task))
+        with self.assertRaises(cm.ManifestError) as caught:
+            cm.freeze(doc, REPO, env={cm.PRIVATE_TASKS_ENV: str(base)})
+        self.assert_clean(caught.exception, "tasks.json")
+
+
+def no_trace_fx(test, profiles=None) -> Fixture:
+    """A public fixture whose task set and key drop the code traces (T01-T03), like the held-out set."""
+    tmp = Path(tempfile.mkdtemp(dir=test.tmp))
+    root = tmp / "root"
+
+    def edit(doc):
+        for name, field, keep in (("tasks-v1.json", "cases", lambda c: c["mode"] != "code_trace"),
+                                  ("answer-key-v1.json", "answers", lambda a: "answer" not in a)):
+            path = root / "tests/fixtures/model-comparison" / name
+            data = json.loads(path.read_text())
+            data[field] = [item for item in data[field] if keep(item)]
+            path.write_text(json.dumps(data), encoding="utf-8")
+        doc["task_set"]["sha256"] = doc["answer_key"]["sha256"] = None
+        for order in doc["order_conditions"]:
+            order["case_order"] = [i for i in order["case_order"] if not i.startswith("T")]
+    return Fixture(tmp, edit=edit, profiles=profiles or [arena_profile()])
+
+
+def alternating_factory(texts):
+    def factory(profile):
+        return lambda prompt: ct.CallResult(next(texts), profile["model"] or "x", ct.null_counters(), "completed",
+                                            "stop", {})
+    return factory
+
+
+class ReportCounts(Temp):
+    """F13: the case counts come from the run, not a sentence written for the public set."""
+
+    def test_the_public_set_reports_its_counts(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("There are 16 policy cases; 5 for accounting, 2 for objects and 3 for code traces", report)
+
+    def test_a_set_without_code_traces_says_so(self):
+        fx = no_trace_fx(self)
+        fx.runner().run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("There are 16 policy cases; 5 for accounting, 2 for objects and no code traces", report)
+        self.assertNotIn("3 for code traces", report)
+        run = json.loads((fx.evidence / "run.json").read_text())
+        self.assertEqual(run["key_dimension_cases"], {"route": 16, "gate_order": 16, "human_gate": 16,
+                                                      "accounting": 5, "objects": 2, "code_trace": 0})
+
+
+class UnscoredDenominators(Temp):
+    """F14: run.json carries the key's per-cell item totals, so a run with no scored cell keeps its denominators."""
+
+    def unscored(self) -> Fixture:
+        fx = no_trace_fx(self)  # its key's digest is not the shipped key's, so the public fallback cannot apply
+        with mock.patch.object(cp, "score", side_effect=RuntimeError("scorer bug")):
+            fx.runner().run()
+        self.assertTrue(all(c["score"] is None for c in fx.cells()))
+        return fx
+
+    def test_total_failure_shows_zero_of_n(self):
+        fx = self.unscored()
+        run = json.loads((fx.evidence / "run.json").read_text())
+        key = cp.load_key(fx.root / "tests/fixtures/model-comparison/answer-key-v1.json")
+        self.assertEqual(run["key_dimension_totals"], cp.dimension_totals(key))
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("| route | 0/0 (n/a) | 0/160 (0%) |", report)
+        self.assertIn("| accounting | 0/0 (n/a) | 0/190 (0%) |", report)
+        self.assertNotIn("| code_trace | 0/0", report)
+
+    def test_old_evidence_without_the_field_keeps_the_public_key_fallback(self):
+        fx = self.unscored()
+        run = json.loads((fx.evidence / "run.json").read_text())
+        for name in ("key_dimension_totals", "key_dimension_cases"):
+            del run[name]
+        (fx.evidence / "run.json").write_text(json.dumps(run))
+        self.assertNotIn("| route | 0/0 (n/a) |", cr.build_report(fx.evidence))  # another key: no borrowing
+        run["answer_key_sha256"] = cp.lf_sha256(cp.KEY_PATH.read_bytes())  # the shipped key: its totals apply
+        (fx.evidence / "run.json").write_text(json.dumps(run))
+        self.assertIn("| route | 0/0 (n/a) | 0/160 (0%) |", cr.build_report(fx.evidence))
+
+
+class ResponseLevelInterval(Temp):
+    """F15: beside the case-clustered intervals, a t interval over each scored cell's proportion (n = cells)."""
+
+    def test_the_row_shows_a_labelled_cell_level_interval(self):
+        fx = arena_fx(self)
+        fx.runner(transport_factory=alternating_factory(iter([PERFECT, json.dumps({"answers": []})] * 5))).run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("Response-level 95% (t over scored cells)", report)
+        mean, low, high = cr.t_interval([1.0, 0.0] * 5)
+        self.assertIn(f"| {cr._pct(low)}-{cr._pct(high)} (n=10 cells) |", report)
+        self.assertIn("Case-clustered 95%", report)  # the case-clustered intervals stay
+
+    def test_equal_cells_are_degenerate_and_one_cell_is_not_an_interval(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("degenerate (n=10 cells; no spread across cells)", report)
+        self.assertEqual(cr.cell_interval([], "route"), (0, None))
+        one = [{"status": "completed", "score": {"dimensions": {"route": {"correct": 1, "total": 2}}}}]
+        self.assertEqual(cr.cell_interval(one, "route"), (1, None))
+
+
+ECHO = "CONFIDENTIALTOKEN731"      # a token only the synthetic private case text holds
+KEY_ONLY = "KEYONLYMARK5521"        # a token only the synthetic private key holds (its seal)
+CASE_IDS = [case["id"] for case in TASKS["cases"]]
+SHORT_ID = "Q7Z3K"                  # a short identifier-like token only the private case holds
+SHORT_WORD = "zqxv"                 # a short private-only word
+PUBLIC_WORDS_SENTENCE = "stops cost answer every model"  # public words in an order only the private case has
+
+
+def synthetic_private_fx(test, profiles=None) -> tuple:
+    """A private set: the public cases with ECHO (and harness words that must survive) in U01's prompt, and a
+    key sealed with KEY_ONLY, kept outside the fixture repository and pinned by digest."""
+    tasks_dir = Path(tempfile.mkdtemp(dir=test.tmp)) / "private-tasks"
+    (tasks_dir / "heldout").mkdir(parents=True)
+    tasks, key = copy.deepcopy(TASKS), copy.deepcopy(KEY)
+    tasks["cases"][0]["prompt"] += (f" Ticket {ECHO} completed for arena-test via the requested profile. Ref "
+                                    f"{SHORT_ID} for {SHORT_WORD}. {PUBLIC_WORDS_SENTENCE}.")
+    key["seal"] = KEY_ONLY
+    (tasks_dir / PrivateTaskSet.TASKS_NAME).write_text(json.dumps(tasks, indent=1), encoding="utf-8")
+    (tasks_dir / PrivateTaskSet.KEY_NAME).write_text(json.dumps(key, indent=1), encoding="utf-8")
+    env = {**ENV, cm.PRIVATE_TASKS_ENV: str(tasks_dir)}
+
+    def edit(doc):
+        doc["task_set"] = {"private_path": PrivateTaskSet.TASKS_NAME, "sha256": None}
+        doc["answer_key"] = {"private_path": PrivateTaskSet.KEY_NAME, "sha256": None}
+    with mock.patch.dict(os.environ, {cm.PRIVATE_TASKS_ENV: str(tasks_dir)}):
+        fx = Fixture(Path(tempfile.mkdtemp(dir=test.tmp)), edit=edit, profiles=profiles or [arena_profile()])
+    for provider in {p["provider"] for p in fx.manifest["profiles"]}:
+        fx.write_record(provider, private_task_sets="approved")
+    return fx, env
+
+
+def exported_text(directory: Path) -> str:
+    return "".join(f.read_text(errors="replace") for f in sorted(Path(directory).rglob("*")) if f.is_file())
+
+
+class PrivateAggregates(Temp):
+    """F9: a private set's exported cells carry no per-case scores or denominators; the report still shows the
+    aggregates and case-clustered intervals, computed at export from the private journal."""
+
+    def test_cells_carry_no_per_case_detail_and_the_report_keeps_its_intervals(self):
+        fx, env = synthetic_private_fx(self, profiles=two_arena_profiles())
+        fx.runner(live=False, env=env).run()
+        for cell in fx.cells():
+            self.assertNotIn("cases", cell["score"])
+            self.assertNotIn("mismatch_ids", cell["score"])
+            self.assertEqual(cell["score"]["dimensions"]["route"]["total"], 16)
+        journal = [json.loads(x) for x in next(fx.private.rglob("journal.jsonl")).read_text().splitlines()]
+        self.assertTrue(all("cases" in e["score"] for e in journal if e["event"] == "end"))  # kept privately
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("| route | 16 | 10 of 10 |", report)
+        self.assertIn("`arena-test` - `arena-open-test`", report)
+        self.assertNotIn("Not computed: the evidence has no per-case detail", report)
+        self.assertIn("Private task set", report)
+        for case_id in CASE_IDS:
+            self.assertNotIn(case_id, report)
+            self.assertNotIn(case_id, (fx.evidence / "cells.jsonl").read_text())
+        run = json.loads((fx.evidence / "run.json").read_text())
+        self.assertIs(run["private_task_set"], True)
+
+    def test_a_public_run_keeps_its_per_case_detail(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        run = json.loads((fx.evidence / "run.json").read_text())
+        self.assertIs(run["private_task_set"], False)
+        for cell in fx.cells():
+            self.assertIn("cases", cell["score"])
+            self.assertIn("mismatch_ids", cell["score"])
+
+    def test_a_rerender_from_the_evidence_alone_says_the_detail_is_private(self):
+        fx, env = synthetic_private_fx(self)
+        fx.runner(live=False, env=env).run()
+        report = cr.build_report(fx.evidence)
+        self.assertIn("no per-case detail", report)
+        self.assertIn("There are 16 policy cases; 5 for accounting, 2 for objects and 3 for code traces", report)
+        route = sum(c["score"]["dimensions"]["route"]["correct"] for c in fx.cells())
+        self.assertIn(f"| route | {route}/160 (", report)  # the aggregates need no per-case detail
+
+    def test_a_rescore_keeps_the_detail_private(self):
+        fx, env = synthetic_private_fx(self)
+        fx.runner(live=False, env=env, run_id="mc-private-agg").run()
+        result = fx.runner(live=False, env=env, run_id="mc-private-agg",
+                           transport_factory=no_transport).rescore()
+        for cell in map(json.loads, Path(result["cells"]).read_text().splitlines()):
+            self.assertNotIn("cases", cell["score"])
+            self.assertNotIn("mismatch_ids", cell["score"])
+        report = Path(result["report"]).read_text()
+        self.assertIn("| route | 16 | 10 of 10 |", report)
+        for case_id in CASE_IDS:
+            self.assertNotIn(case_id, report)
+
+
+class PrivateRedaction(Temp):
+    """F6: for a private set, every exported string of 6 or more characters that is in the private packet bodies or
+    the sealed key (and not in public text: the policy, the manifest, the price sheets, the harness source) is
+    replaced before any exported file is written, and the replacements are counted in run.json."""
+
+    def echoing(self, fx):
+        def respond(body):
+            doc = openai_doc(model=ECHO)
+            doc.update(id=f"resp-{ECHO}", service_tier=KEY_ONLY)
+            return doc
+        fx.http["arena"].respond = respond
+
+    def test_a_provider_echo_never_reaches_the_evidence(self):
+        fx, env = synthetic_private_fx(self)
+        self.echoing(fx)
+        fx.runner(env=env).run()
+        self.assertEqual(len(fx.http["arena"].requests), 1)  # identity-mismatch: the profile stops
+        exported = exported_text(fx.evidence)
+        self.assertNotIn(ECHO, exported)
+        self.assertNotIn(KEY_ONLY, exported)
+        first = min(fx.cells(), key=lambda c: c["sequence"])
+        self.assertEqual((first["status"], first["reason_code"]), ("completed", "identity-mismatch"))
+        self.assertEqual(first["observed_model"], rn.REDACTED)
+        self.assertEqual(first["reason"], rn.REDACTED)
+        self.assertEqual(first["response_fingerprint"], {"response_id": rn.REDACTED, "service_tier": rn.REDACTED,
+                                                         "trace_id": None})
+        self.assertEqual(first["profile_id"], "arena-test")  # harness and manifest strings are public
+        self.assertEqual([r["observed_model"] for r in fx.records()], ["unobserved"])
+        run = json.loads((fx.evidence / "run.json").read_text())
+        self.assertEqual(run["private_text_redactions"], 5)
+        self.assertIn(rn.REDACTED, (fx.evidence / "report.md").read_text())
+        raw = next(fx.private.rglob("raw/*.json")).read_text()
+        self.assertIn(ECHO, raw)  # the private raw response keeps what the provider sent
+
+    def test_a_scored_echo_is_redacted_in_cells_attribution_and_report(self):
+        fx, env = synthetic_private_fx(self)
+
+        def factory(profile):
+            return lambda prompt: ct.CallResult(PERFECT, ECHO, ct.null_counters(), "completed", "stop", {})
+        fx.runner(live=False, env=env, transport_factory=factory).run()
+        exported = exported_text(fx.evidence)
+        self.assertNotIn(ECHO, exported)
+        self.assertTrue(all(c["observed_model"] == rn.REDACTED and c["status"] == "completed" for c in fx.cells()))
+        self.assertEqual(json.loads((fx.evidence / "run.json").read_text())["private_text_redactions"], 20)
+
+    def test_the_rescore_outputs_are_scanned_too(self):
+        fx, env = synthetic_private_fx(self)
+
+        def factory(profile):
+            return lambda prompt: ct.CallResult(PERFECT, ECHO, ct.null_counters(), "completed", "stop", {})
+        fx.runner(live=False, env=env, transport_factory=factory, run_id="mc-redact").run()
+        result = fx.runner(live=False, env=env, run_id="mc-redact", transport_factory=no_transport).rescore()
+        for name in ("cells", "report"):
+            self.assertNotIn(ECHO, Path(result[name]).read_text())
+        self.assertIn("redacted", Path(result["report"]).read_text())
+
+    def test_a_public_set_is_not_scanned(self):
+        fx = arena_fx(self)
+
+        def factory(profile):
+            return lambda prompt: ct.CallResult(PERFECT, ECHO, ct.null_counters(), "completed", "stop", {})
+        fx.runner(live=False, transport_factory=factory).run()
+        self.assertTrue(all(c["observed_model"] == ECHO for c in fx.cells()))
+        self.assertNotIn("private_text_redactions", json.loads((fx.evidence / "run.json").read_text()))
+
+    def test_the_scanner_rules(self):
+        text = rn.PrivateText(private=f"case body {ECHO} short ab12 and policy words completed", public="completed")
+        self.assertTrue(text.offending(ECHO))
+        self.assertTrue(text.offending(f"observed model {ECHO} is not the requested id"))
+        self.assertTrue(text.offending(f"resp-{ECHO}"))
+        self.assertFalse(text.offending("ab12"))         # under 6 characters
+        self.assertFalse(text.offending("completed"))    # also public
+        self.assertFalse(text.offending("unrelated text"))
+        self.assertEqual(text.scrub({"a": [ECHO, 3, None, "fine"]}), {"a": [rn.REDACTED, 3, None, "fine"]})
+        self.assertEqual(text.count, 1)
+
+
+class PrivateRedactionStrict(Temp):
+    """Breaker review 4: provider-controlled export fields (observed model, reason tokens, response fingerprint,
+    echoed settings) are redacted on any private-only token of 3+ characters, any 3+ character run of a private-only
+    identifier, or a private-only pair of adjacent words; the public-text exemption stays."""
+
+    def echo_run(self, observed):
+        fx, env = synthetic_private_fx(self)
+
+        def factory(profile):
+            return lambda prompt: ct.CallResult(PERFECT, observed, ct.null_counters(), "completed", "stop", {})
+        fx.runner(live=False, env=env, transport_factory=factory).run()
+        return fx
+
+    def assert_redacted(self, fx, *needles):
+        exported = exported_text(fx.evidence).casefold()
+        for needle in needles:
+            self.assertNotIn(needle.casefold(), exported)
+        self.assertTrue(all(c["observed_model"] == rn.REDACTED for c in fx.cells()))
+
+    def test_a_short_identifier_is_redacted(self):
+        self.assert_redacted(self.echo_run(SHORT_ID), SHORT_ID)
+
+    def test_a_run_of_an_identifier_is_redacted(self):
+        self.assert_redacted(self.echo_run(f"resp_{SHORT_ID[1:4]}"), SHORT_ID[1:4])
+
+    def test_a_short_private_word_is_redacted(self):
+        self.assert_redacted(self.echo_run(f"model-{SHORT_WORD}"), SHORT_WORD)
+
+    def test_an_embedded_sentence_of_public_words_is_redacted(self):
+        fx = self.echo_run("x-" + "-".join(PUBLIC_WORDS_SENTENCE.split()))
+        self.assert_redacted(fx, "-".join(PUBLIC_WORDS_SENTENCE.split()))
+
+    def test_the_fingerprint_and_reason_tokens_are_scanned(self):
+        fx, env = synthetic_private_fx(self)
+
+        def respond(body):
+            doc = openai_doc(model=f"m-{SHORT_ID}")
+            doc.update(id="resp_ok", service_tier=SHORT_WORD)
+            return doc
+        fx.http["arena"].respond = respond
+        fx.runner(env=env).run()
+        first = min(fx.cells(), key=lambda c: c["sequence"])
+        self.assertEqual((first["observed_model"], first["reason"]), (rn.REDACTED, rn.REDACTED))
+        self.assertEqual(first["response_fingerprint"]["service_tier"], rn.REDACTED)
+        self.assertEqual(first["response_fingerprint"]["response_id"], "resp_ok")  # public tokens are kept
+        exported = exported_text(fx.evidence).casefold()
+        self.assertNotIn(SHORT_ID.casefold(), exported)
+        self.assertNotIn(SHORT_WORD, exported)
+
+    def test_the_scanner_rules(self):
+        fx, env = synthetic_private_fx(self)
+        text = fx.runner(live=False, env=env).private_text()
+        words = PUBLIC_WORDS_SENTENCE.split()
+        self.assertFalse(any(w in text.private_tokens for w in words))  # every word alone is public
+        self.assertTrue(text.strict_offending("prefix " + PUBLIC_WORDS_SENTENCE))
+        self.assertTrue(text.strict_offending(SHORT_ID.lower()))
+        self.assertFalse(text.strict_offending("gpt-6-luna"))
+        for harness in ("the run stopped while this request was in flight; it is never re-sent",
+                        "smoke run: only the first scheduled cell of each profile is sent"):
+            self.assertFalse(text.strict_offending(harness, per_word=True), harness)
+        self.assertFalse(text.strict_offending("ab"))
+        known = rn.PrivateText(text.private, text.public, (text.private_tokens, text.private_pairs, text.fragments),
+                               known={f"mc-{SHORT_WORD}--arena-test--canonical--r1"})
+        reason = f"arena-test returned HTTP 404 on mc-{SHORT_WORD}--arena-test--canonical--r1; the profile is stopped"
+        self.assertTrue(text.strict_offending(reason, per_word=True))
+        self.assertFalse(known.strict_offending(reason, per_word=True))  # the run's own cell id is harness text
+
+
+class PrivateRunId(Temp):
+    """Breaker review 1: a run id (and so every cell id) sharing a private-only word with the private set refuses at
+    init, before any cell is sent: otherwise the export would refuse after every cell was paid."""
+
+    def test_a_run_id_with_a_private_word_refuses_before_any_call(self):
+        fx, env = synthetic_private_fx(self)
+        calls = []
+
+        def factory(profile):
+            calls.append(profile["profile_id"])
+            return lambda prompt: ct.CallResult(PERFECT, "x", ct.null_counters(), "completed", "stop", {})
+        for run_id in (f"mc-{ECHO}", f"mc-{SHORT_WORD}-1", f"mc-run-{SHORT_ID}"):
+            with self.subTest(run_id=run_id):
+                with self.assertRaisesRegex(rn.RunRefused, "run id") as caught:
+                    fx.runner(env=env, run_id=run_id, transport_factory=factory)
+                for word in (ECHO, SHORT_WORD, SHORT_ID):
+                    self.assertNotIn(word.casefold(), str(caught.exception).casefold())
+        self.assertEqual(calls, [])
+        self.assertEqual(len(fx.http["arena"].requests), 0)
+        self.assertFalse(list(fx.private.rglob("journal.jsonl")))
+
+    def test_a_plain_run_id_and_a_default_one_work(self):
+        fx, env = synthetic_private_fx(self)
+        fx.runner(env=env, run_id="mc-plain-1").run()
+        self.assertTrue(all(c["status"] == "completed" for c in fx.cells()))
+        for _ in range(20):  # a generated run id is never refused for a timestamp the cases happen to share
+            rn.Runner(manifest_path=fx.manifest_path, root=fx.root, live=False, env=env, private_dir=fx.private,
+                      evidence_dir=self.tmp / "e2")
+        real, seen = rn.Runner._check_private_run_id, []
+
+        def first_collides(runner, explicit=True):
+            seen.append(runner.run_id)
+            if len(seen) == 1:
+                raise rn.RunRefused("collides")
+            return real(runner, explicit)
+        with mock.patch.object(rn.Runner, "_check_private_run_id", first_collides):
+            runner = rn.Runner(manifest_path=fx.manifest_path, root=fx.root, live=False, env=env,
+                               private_dir=fx.private, evidence_dir=self.tmp / "e3")
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(runner.run_id, seen[1])  # a colliding generated id is drawn again
+
+    def test_a_public_set_does_not_check_the_run_id(self):
+        fx = arena_fx(self)
+        fx.runner(run_id=f"mc-{SHORT_WORD}-1").run()
+
+
 def run_case(cls, name):
     case = cls(name)
     case.setUp()
@@ -4575,6 +5226,59 @@ class GuardRemoval(unittest.TestCase):
     def test_cost_before_counters_guard(self):
         self.assert_needed(RouterCostCodexReview, "test_a_valid_cost_survives_malformed_counters",
                            mock.patch.object(ct, "reported_cost", lambda value: None))
+
+    def test_output_limit_guard(self):
+        self.assert_needed(OutputLimitCover, "test_a_new_freeze_refuses_an_output_limit_below_the_schedule",
+                           mock.patch.object(cm, "guard_output_limit", lambda doc, schedule, **k: None))
+
+    def test_private_egress_guard(self):
+        for patch in (mock.patch.object(rn.Runner, "private_egress_problem", lambda self, profile: None),
+                      mock.patch.object(ct, "private_sets_approved", lambda record: True)):
+            with self.subTest(patch=patch.attribute):
+                self.assert_needed(PrivateEgress, "test_without_the_approval_every_live_cell_is_refused_before_sending",
+                                   patch)
+
+    def test_private_file_error_guard(self):
+        real = cp.read_json
+        self.assert_needed(PrivateFileErrors, "test_read_json_names_the_fault_not_the_content",
+                           mock.patch.object(cp, "read_json", lambda path, sha=None, private=False: real(path, sha)))
+
+    def test_run_key_totals_guard(self):
+        real = cr.build_report
+
+        def without(directory, *args, **kwargs):  # the report ignores run.json's key totals
+            run_path = Path(directory) / "run.json"
+            run = json.loads(run_path.read_text())
+            stripped = {k: v for k, v in run.items() if not k.startswith("key_dimension_")}
+            run_path.write_text(json.dumps(stripped))
+            try:
+                return real(directory, *args, **kwargs)
+            finally:
+                run_path.write_text(json.dumps(run))
+        self.assert_needed(UnscoredDenominators, "test_total_failure_shows_zero_of_n",
+                           mock.patch.object(cr, "build_report", without))
+
+    def test_private_redaction_guard(self):
+        self.assert_needed(PrivateRedaction, "test_a_provider_echo_never_reaches_the_evidence",
+                           mock.patch.object(rn.PrivateText, "offending", lambda self, text: []),
+                           mock.patch.object(rn.PrivateText, "strict_offending", lambda self, text, per_word=False:
+                                             False))
+        self.assert_needed(PrivateRedaction, "test_the_scanner_rules",
+                           mock.patch.object(rn.PrivateText, "offending", lambda self, text: []))
+
+    def test_private_case_detail_guard(self):
+        self.assert_needed(PrivateAggregates,
+                           "test_cells_carry_no_per_case_detail_and_the_report_keeps_its_intervals",
+                           mock.patch.object(rn, "strip_case_detail", lambda cell: cell))
+
+    def test_strict_provider_field_guard(self):
+        self.assert_needed(PrivateRedactionStrict, "test_a_short_identifier_is_redacted",
+                           mock.patch.object(rn.PrivateText, "strict_offending", lambda self, text, per_word=False:
+                                             False))
+
+    def test_private_run_id_guard(self):
+        self.assert_needed(PrivateRunId, "test_a_run_id_with_a_private_word_refuses_before_any_call",
+                           mock.patch.object(rn.Runner, "_check_private_run_id", lambda self, explicit=True: None))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",

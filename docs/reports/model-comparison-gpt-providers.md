@@ -39,6 +39,9 @@ comparable"). None are planned.
 
 ## What GPT waits for
 
-- **Arena** with direct-model credit: run manifest-v2's GPT and DeepSeek profiles unchanged.
+- **Arena** with direct-model credit: run manifest-v3's GPT and DeepSeek profiles (`tools/comparison/manifest-v3.json`),
+  which price Arena's automatic cache writes from `prices-arena-2.json`. manifest-v2 is historical: it backs the
+  committed Claude and Gemini evidence and stays byte-identical, but its Arena sheet has no cache-write rate, so
+  it under-reserves a GPT run.
 - **OpenAI direct:** a manifest revision with the GPT profiles on provider `openai`, prices from OpenAI's pricing
   page on the day of the run, and a qualified `openai` record.

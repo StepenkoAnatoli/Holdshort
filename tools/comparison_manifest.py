@@ -25,7 +25,11 @@ refuses, naming the field, when:
     not a permutation of the task set, or the schedule differs from the one the
     seed derives;
   * the call limit cannot cover the schedule (there are no retries, so the plan
-    needs exactly one call per cell);
+    needs exactly one call per cell), or `run_limits.max_output_tokens` is below
+    the sum of every scheduled cell's `max_output_tokens` (the plan would stop on
+    `limit-max_output_tokens` before its last cells). The output rule applies to
+    every manifest except v1, v2 and router-1, which back committed evidence and
+    are exempt by their digests (`OUTPUT_LIMIT_EXEMPT`);
   * a resolved, priced profile's price row is missing, names no model, or names
     another model than the profile (a row priced for another model would reserve
     the wrong worst case). An Anthropic row is the profile's `adapter_profile`
@@ -89,6 +93,17 @@ ROUTER_MODEL = re.compile(r"arena-router|.*router-preview")
 ROUTER_EXHIBIT = "router-black-box"
 PROFILE_KINDS = ("model", "router")
 ROUTER_PRICE_FIELDS = {"basis", "verifiable", "per_call_ceiling_usd"}
+
+
+# run_limits.max_output_tokens must cover the schedule's output ceilings (external review F12, 2026-11-29). The
+# manifests frozen before the rule, which back committed evidence and are never refrozen, are exempt by their
+# manifest_sha256, by name: v2 (80 x 16000 against 1,000,000) needs it; v1 and router-1 are listed with it. A
+# changed copy has another digest, so it is checked; a draft (freeze) has none.
+OUTPUT_LIMIT_EXEMPT = {
+    "c8b2af112a28b184039a616333f9aac5d91e79aa9122af5aebcffb2e89796dcb": "manifest-v1.json",
+    "1195105b3148510d93d4bdfa37eea816aafd6f027b8f0422971cddb71487790e": "manifest-v2.json",
+    "64bcc71737e7849a52b8954703144dd8344f63e70a0c56a01f7bb4a0368fd5ea": "manifest-router-1.json",
+}
 
 
 class ManifestError(ValueError):
@@ -162,6 +177,20 @@ def guard_router_profile(profile: dict, exhibit) -> None:
             or price["verifiable"] is not False or type(ceiling) not in (int, float) or not 0 < ceiling <= 100):
         _refuse(f"profile {pid}: a router profile's price is exactly {{basis: provider-reported, verifiable: false, "
                 "per_call_ceiling_usd: a positive ceiling}}, with no price-sheet row (the serving model is unknown)")
+
+
+def guard_output_limit(doc: dict, schedule: list, *, require_frozen: bool) -> None:
+    """Refuse run_limits.max_output_tokens below the sum of every scheduled cell's output ceiling (each cell
+    reserves its profile's max_output_tokens), for every manifest but the exempt digests (checked by guard_digest
+    first, so the digest is the manifest's own)."""
+    if require_frozen and doc.get("manifest_sha256") in OUTPUT_LIMIT_EXEMPT:
+        return
+    ceilings = {p["profile_id"]: p["settings"]["max_output_tokens"] for p in doc["profiles"]}
+    worst = sum(ceilings[cell["profile_id"]] for cell in schedule)
+    if doc["run_limits"]["max_output_tokens"] < worst:
+        _refuse(f"run_limits.max_output_tokens {doc['run_limits']['max_output_tokens']} cannot cover the schedule's "
+                f"output ceilings ({worst} tokens: each cell reserves its profile's max_output_tokens), so the plan "
+                "would stop on limit-max_output_tokens before its last cells")
 
 
 def guard_settings(profile: dict) -> None:
@@ -378,8 +407,11 @@ def validate_manifest(doc, root: Path = REPO_ROOT, *, require_frozen: bool = Tru
         _structure_only_pins(doc, root)
     if content:
         try:
-            tasks = cp.load_task_set(pinned_path(doc["task_set"], root, env), doc["task_set"]["sha256"])
-            key = cp.load_key(pinned_path(doc["answer_key"], root, env), doc["answer_key"]["sha256"])
+            private = location == "private_path"  # its errors name the file and the fault, never its content
+            tasks = cp.load_task_set(pinned_path(doc["task_set"], root, env), doc["task_set"]["sha256"],
+                                     private=private)
+            key = cp.load_key(pinned_path(doc["answer_key"], root, env), doc["answer_key"]["sha256"],
+                              private=private)
             if sorted(doc["policy_sources"]) != sorted(tasks["policy_sources"]):
                 _refuse("policy_sources must pin exactly the task set's policy sources")
             policy = cp.policy_text(tasks, doc["policy_sources"], root)
@@ -438,6 +470,7 @@ def validate_manifest(doc, root: Path = REPO_ROOT, *, require_frozen: bool = Tru
     if limits["max_calls"] < len(schedule):
         _refuse(f"run_limits.max_calls {limits['max_calls']} cannot cover the {len(schedule)} scheduled cells "
                 "(one call per cell; there are no retries)")
+    guard_output_limit(doc, schedule, require_frozen=require_frozen)
     if require_frozen and cp.canonical_sha256(schedule) != doc["schedule_sha256"]:
         _refuse("the derived schedule differs from schedule_sha256")
     protocol = doc["protocol"]
