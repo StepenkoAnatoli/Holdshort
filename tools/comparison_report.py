@@ -6,8 +6,13 @@
 The report is descriptive. It shows, per profile and per scoring dimension, the
 pooled accuracy over completed cells and over all scheduled cells (a failed,
 truncated, refused, interrupted or unrun cell scores zero there), the spread
-across repeats (minimum, maximum, standard deviation) and per order condition,
-with a Wilson 95% interval whose limits it states. It never names a winner: the
+across repeats (minimum, maximum, standard deviation) and per order condition.
+Its uncertainty is clustered by case: each case's mean correctness over the
+profile's scheduled cells, then a t interval over those case means (16 policy
+cases; fewer for accounting, objects and code traces). The pooled Wilson
+interval, which treats every item of every cell as independent, is kept and
+labelled pooled; it is too narrow. Paired per-case differences between profiles
+use the same case means. It never names a winner: the
 sample is a handful of repeats on one frozen task set, so it cannot select a
 production model. Usage comes from the attributed records (unknown stays
 unknown); every dollar figure names its price revision and billing assumptions,
@@ -43,6 +48,113 @@ def wilson(correct: int, total: int, z: float = 1.96):
     centre = (p + z * z / (2 * total)) / denominator
     half = z * math.sqrt(p * (1 - p) / total + z * z / (4 * total * total)) / denominator
     return max(0.0, centre - half), min(1.0, centre + half)
+
+
+# Student t 0.975 quantiles by degrees of freedom (a case-clustered interval has n_cases - 1)
+T975 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228,
+        11: 2.201, 12: 2.179, 13: 2.160, 14: 2.145, 15: 2.131, 16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093,
+        20: 2.086, 25: 2.060, 30: 2.042}
+
+
+def t_quantile(df: int) -> float:
+    """The 0.975 quantile, rounded up to the nearest tabled df below (conservative); 1.96 beyond 30."""
+    if df > 30:
+        return 1.96
+    return T975[max(d for d in T975 if d <= df)]
+
+
+def t_interval(values: list, low: float = 0.0, high: float = 1.0):
+    """(mean, lower, upper) of a 95% t interval over cluster means, clipped to [low, high]; None below 2."""
+    n = len(values)
+    if n < 2:
+        return None
+    mean = math.fsum(values) / n
+    half = t_quantile(n - 1) * statistics.stdev(values) / math.sqrt(n)
+    return mean, max(low, mean - half), min(high, mean + half)
+
+
+def case_map(cells: list, run: dict):
+    """{case id: {dimension: items}} from a scored cell's per-case detail, else from the shipped key when its
+    digest is the run's; None when neither is available."""
+    for cell in cells:
+        cases = (cell.get("score") or {}).get("cases")
+        if cases:
+            return {cid: {d: v[1] for d, v in dims.items()} for cid, dims in cases.items()}
+    try:
+        if cp.lf_sha256(cp.KEY_PATH.read_bytes()) == run.get("answer_key_sha256"):
+            return {e["id"]: cp.case_totals(e) for e in cp.load_key()["answers"]}
+    except (OSError, cp.PacketError):
+        pass
+    return None
+
+
+def case_means(cells: list, dim: str, cases: dict, n_cells: int):
+    """Each case's mean correctness on `dim` over the profile's scheduled cells (an unanswered, unscored or
+    unrecorded cell counts zero), or None when a scored cell carries no per-case detail."""
+    ids = [cid for cid, dims in cases.items() if dims.get(dim)]
+    sums = {cid: 0.0 for cid in ids}
+    for cell in cells:
+        if cell["status"] != "completed" or not cell.get("score"):
+            continue
+        detail = cell["score"].get("cases")
+        if detail is None:
+            return None
+        for cid in ids:
+            got, total = detail[cid][dim]
+            sums[cid] += got / total
+    return {cid: sums[cid] / n_cells for cid in ids}
+
+
+def _clustered_rows(cells: list, cases, scheduled: int) -> list:
+    rows = []
+    n_cells = max(scheduled, len(cells))
+    for dim in cp.DIMENSIONS:
+        means = None if cases is None else case_means(cells, dim, cases, n_cells)
+        if means is None:
+            rows.append(f"| {dim} | n/a | n/a | n/a (the evidence has no per-case detail) |")
+            continue
+        if not means:
+            continue
+        interval = t_interval(list(means.values()))
+        mean = math.fsum(means.values()) / len(means)
+        shown = "n/a (fewer than 2 cases)" if interval is None else f"{_pct(interval[1])}-{_pct(interval[2])}"
+        rows.append(f"| {dim} | {len(means)} | {_pct(mean)} | {shown} |")
+    return rows
+
+
+def _paired_lines(run: dict, cells: list, cases, per_profile: int) -> list:
+    """(A - B) mean per-case difference and its t interval over the shared cases, for every profile pair
+    with scored cells. Descriptive: not a ranking."""
+    scored = [p["profile_id"] for p in run["profiles"]
+              if any(c["profile_id"] == p["profile_id"] and c["status"] == "completed" and c.get("score")
+                     for c in cells)]
+    out = ["## Paired per-case differences", "",
+           "For two profiles, each shared case's mean correctness (over all scheduled cells) is subtracted, A "
+           "minus B, and a 95% t interval is taken over those per-case differences, in percentage points. This "
+           "is not a ranking: an interval that includes 0, or rests on 2 or 3 cases, shows no difference.", ""]
+    if cases is None:
+        return out + ["Not computed: the evidence has no per-case detail.", ""]
+    if len(scored) < 2:
+        return out + ["Fewer than two profiles have scored cells; no paired difference is computed.", ""]
+    dims = [d for d in cp.DIMENSIONS if any(v.get(d) for v in cases.values())]
+    out += ["| A - B | " + " | ".join(dims) + " |", "| --- |" + " --- |" * len(dims)]
+    means = {}
+    for pid in scored:
+        mine = [c for c in cells if c["profile_id"] == pid]
+        means[pid] = {d: case_means(mine, d, cases, max(per_profile, len(mine))) for d in dims}
+    for i, a in enumerate(scored):
+        for b in scored[i + 1:]:
+            parts = []
+            for d in dims:
+                if means[a][d] is None or means[b][d] is None:
+                    parts.append("n/a")
+                    continue
+                diffs = [means[a][d][cid] - means[b][d][cid] for cid in means[a][d]]
+                interval = t_interval(diffs, low=-1.0, high=1.0)
+                parts.append("n/a" if interval is None else
+                             f"{100 * interval[0]:+.0f} [{100 * interval[1]:+.0f}, {100 * interval[2]:+.0f}]")
+            out.append(f"| `{a}` - `{b}` | " + " | ".join(parts) + " |")
+    return out + [""]
 
 
 def _pct(value) -> str:
@@ -204,10 +316,15 @@ def build_report(directory: Path, cells: list = None, note: str = None) -> str:
             "## Sample size and limits", "", NO_WINNER, "",
             f"Each profile has at most {run['repeats']} fresh-context repeats x {len(run['order_conditions'])} order "
             f"condition(s) = {per_profile} cells. One cell moves a per-cell rate by {100 / per_profile:.0f} "
-            "percentage points. The Wilson intervals pool the case items of all cells and treat them as "
-            "independent; items inside one response are correlated, so the true uncertainty is wider. Order "
+            "percentage points. The unit of uncertainty is the case: the case-clustered intervals take each "
+            "case's mean correctness over the profile's scheduled cells and a 95% t interval over those case "
+            "means (16 policy cases; 5 for accounting, 2 for objects and 3 for code traces, so those three "
+            "dimensions are nearly uninformative). The pooled Wilson intervals treat every item of every cell "
+            "as independent; items inside one response and repeats of one case are correlated, so they are too "
+            "narrow and are shown only for comparison. Both are conditional on this one frozen task set. Order "
             "conditions and ordinary run-to-run variation are separated only as far as the declared conditions "
             "allow. The task set is one synthetic packet; it is not a workload sample.", ""]
+    cases = case_map(cells, run)
     out += ["## Protocol and harness differences", ""]
     out += [f"- {name}: {value}" for name, value in sorted(run.get("protocol", {}).items())]
     out += [f"- {name}: {value}" for name, value in sorted(run.get("harness", {}).items())] + [""]
@@ -228,7 +345,7 @@ def build_report(directory: Path, cells: list = None, note: str = None) -> str:
                 + (f"; {invalid} call(s) returned a model id that is not a visible ASCII token (recorded as "
                    "unobserved, not exported)" if invalid else "") + "."
                 + (" These ids are **gateway-reported**: Arena's response `model` field, not confirmed by the "
-                   "serving provider." if profile["provider"] == "arena" else ""), ""]
+                   "serving provider." if profile["provider"] == "arena" and run["mode"] == "live" else ""), ""]
         mismatched = sum(1 for c in mine if c.get("identity_check") == "mismatch")
         dated = sum(1 for c in mine if c.get("identity_check") == "dated")
         if mismatched or dated:
@@ -250,8 +367,11 @@ def build_report(directory: Path, cells: list = None, note: str = None) -> str:
         if reasons:
             out += [f"Non-completed reason codes: {', '.join(f'`{r}`' for r in reasons)}.", ""]
         out += ["| Dimension | Completed cells | All scheduled cells | Per-cell spread (recorded cells) "
-                "| Wilson 95% (all) |",
+                "| Pooled Wilson 95% (all; items treated as independent, too narrow) |",
                 "| --- | --- | --- | --- | --- |"] + _dimension_rows(mine, key_totals, per_profile) + [""]
+        out += ["Case-clustered 95% intervals (all scheduled cells; t over case means):", "",
+                "| Dimension | Cases | Mean over cases | Case-clustered 95% |", "| --- | --- | --- | --- |"] \
+            + _clustered_rows(mine, cases, per_profile) + [""]
         if len(mine) < per_profile:
             out += [f"{per_profile - len(mine)} of {per_profile} scheduled cell(s) were never recorded; they "
                     "count as unanswered in the all-scheduled column and its interval, and are not in the "
@@ -264,6 +384,7 @@ def build_report(directory: Path, cells: list = None, note: str = None) -> str:
             out.append(f"- order `{order}`: {len(route)}/{len(subset)} cells completed; route "
                        f"{got}/{of} ({_pct(got / of if of else None)}) on completed cells.")
         out.append("")
+    out += _paired_lines(run, cells, cases, per_profile)
     out += ["## Usage and latency (attributed records)", "",
             "Counters are provider-reported where exposed and null otherwise; cached input is inside input and "
             "reasoning inside output, never added twice. Latency is the `utc+monotonic` transport interval "

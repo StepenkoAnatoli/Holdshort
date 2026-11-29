@@ -19,7 +19,7 @@ runbook's dry run is not authorization to spend.
 | Runner | `tools/comparison_runner.py` | dry run by default; `--live` sends one fresh-context request per cell |
 | Transports | `tools/comparison_transports.py` | OpenAI Responses API, Arena (the same Responses payload at `api.arena.ai`), Anthropic through `tools/dispatch_adapter.py`, Gemini through `tools/gemini_adapter.py`, an OpenAI-compatible local endpoint |
 | Scorer | `tools/comparison_packet.py` | route, gate order, HumanGate, accounting, objects (Brief, SpeculativeSet) and code traces, counted separately |
-| Report | `tools/comparison_report.py` | per-profile variation, Wilson intervals, sample-size limits, usage, dated dollars; never names a winner |
+| Report | `tools/comparison_report.py` | per-profile variation, case-clustered intervals (t over the case means; the pooled Wilson interval is shown, labelled pooled), paired per-case differences, sample-size limits, usage, dated dollars; never names a winner |
 | Authorization records | `tools/comparison/authorizations/{openai,arena,anthropic,gemini,local}.json` | one per provider, bound to one manifest digest; all `unqualified` |
 | Tests | `tools/test_model_comparison.py` | synthetic only, in the regression gate, with a guard-removal proof per guard |
 
@@ -356,8 +356,9 @@ quote them with any result.
   A Gemini document the adapter refuses after it arrived (a mismatched
   `modelVersion`, a blocked prompt, unmodeled usage fields) is kept in
   `raw/<cell-id>.json`, and its `modelVersion` is the cell's `observed_model`.
-- **Interrupted runs:** the report's "All scheduled cells" column and its
-  Wilson interval count every cell the plan scheduled for the profile
+- **Interrupted runs:** the report's "All scheduled cells" column, its pooled
+  Wilson interval and the case-clustered intervals count every cell the plan
+  scheduled for the profile
   (repeats x order conditions), so a never-recorded cell counts as unanswered.
   The per-cell spread covers recorded cells only, and the report says how many
   were never recorded.

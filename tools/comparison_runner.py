@@ -1032,6 +1032,8 @@ def guard_export(end: dict) -> dict:
         score = cell["score"]
         cell["score"] = {"dimensions": score["dimensions"], "envelope": score["envelope"],
                          "mismatch_ids": score["mismatch_ids"]}
+        if "cases" in score:  # per-case counts only, for the case-clustered intervals
+            cell["score"]["cases"] = score["cases"]
     return cell
 
 

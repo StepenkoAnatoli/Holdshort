@@ -41,6 +41,7 @@ import json
 import math
 import os
 import shutil
+import statistics
 import sys
 import tempfile
 import unittest
@@ -2099,6 +2100,76 @@ class Rescore(Temp):
         self.assertEqual(len(list(evidence.glob("cells-rescore-*.jsonl"))), 1)
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(rn.main(["rescore", "--private-dir", str(private)]), 2)  # a run id is required
+
+
+def half_route_answers() -> str:
+    """Perfect except a wrong route on U09-U16: route is right on 8 of the 16 policy cases in every cell."""
+    answers = cp.perfect_answers(KEY)
+    for answer in answers:
+        if answer["id"] in {f"U{n:02d}" for n in range(9, 17)}:
+            answer["route"] = "speculative-x"
+    return json.dumps({"answers": answers})
+
+
+class ClusteredIntervals(Temp):
+    """G3: per-profile intervals are clustered by case, and paired per-case differences are reported."""
+
+    def run_texts(self, texts: dict) -> Fixture:
+        fx = arena_fx(self, profiles=two_arena_profiles())
+
+        def factory(profile):
+            return lambda prompt: ct.CallResult(texts[profile["profile_id"]], profile["model"], ct.null_counters(),
+                                                "completed", "stop", {})
+        fx.runner(transport_factory=factory).run()
+        return fx
+
+    def test_the_t_interval_over_case_means(self):
+        self.assertIsNone(cr.t_interval([0.5]))
+        mean, low, high = cr.t_interval([1.0, 0.0] * 8)
+        half = 2.131 * statistics.stdev([1.0, 0.0] * 8) / 4
+        self.assertAlmostEqual(mean, 0.5)
+        self.assertAlmostEqual(low, 0.5 - half)
+        self.assertAlmostEqual(high, 0.5 + half)
+        self.assertLessEqual(cr.t_interval([0.9, 1.0, 1.0])[2], 1.0)  # clipped to a proportion
+        self.assertEqual(cr.t_interval([-1.0, 1.0], low=-1.0)[1], -1.0)
+
+    def test_the_report_clusters_by_case_and_labels_the_wilson_interval_pooled(self):
+        fx = self.run_texts({"arena-test": half_route_answers(), "arena-open-test": half_route_answers()})
+        cells = fx.cells()
+        self.assertTrue(all(c["score"]["cases"]["U01"]["route"] == [1, 1] for c in cells))
+        self.assertTrue(all(c["score"]["cases"]["U09"]["route"] == [0, 1] for c in cells))
+        report = (fx.evidence / "report.md").read_text()
+        mean, low, high = cr.t_interval([1.0] * 8 + [0.0] * 8)
+        self.assertIn(f"| route | 16 | {cr._pct(mean)} | {cr._pct(low)}-{cr._pct(high)} |", report)
+        pooled = cr.wilson(80, 160)
+        self.assertLess(low, pooled[0])  # the clustered interval is the wider one here
+        self.assertIn("Pooled Wilson 95%", report)
+        self.assertIn("items treated as independent", report)
+        self.assertIn("Case-clustered", report)
+        self.assertIn("| objects | 2 |", report)
+        self.assertIn("| code_trace | 3 |", report)
+
+    def test_paired_per_case_differences_on_shared_cases(self):
+        fx = self.run_texts({"arena-test": PERFECT, "arena-open-test": half_route_answers()})
+        report = (fx.evidence / "report.md").read_text()
+        section = report.split("## Paired per-case differences")[1].split("\n## ")[0]
+        mean, low, high = cr.t_interval([0.0] * 8 + [1.0] * 8, low=-1.0)
+        self.assertIn("`arena-test` - `arena-open-test`", section)
+        self.assertIn(f"{100 * mean:+.0f} [{100 * low:+.0f}, {100 * high:+.0f}]", section)
+        self.assertIn("not a ranking", section)
+        self.assertIn(cr.NO_WINNER, report)
+
+    def test_evidence_without_per_case_detail_says_so(self):
+        fx = self.run_texts({"arena-test": PERFECT, "arena-open-test": PERFECT})
+        lines = (fx.evidence / "cells.jsonl").read_text().splitlines()
+        stripped = []
+        for line in lines:
+            cell = json.loads(line)
+            del cell["score"]["cases"]
+            stripped.append(json.dumps(cell))
+        (fx.evidence / "cells.jsonl").write_text("\n".join(stripped) + "\n")
+        report = cr.build_report(fx.evidence)
+        self.assertIn("no per-case detail", report)
 
 
 # --------------------------------------------------------------------------- guard removal
