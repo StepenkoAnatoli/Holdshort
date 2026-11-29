@@ -4,3 +4,6 @@
 /docs/evidence/qualification-table.md text eol=lf
 /tests/fixtures/model-comparison/** text eol=lf
 /tools/comparison/** text eol=lf
+# Hashed as raw bytes by the Anthropic adapter's billing qualification (price_sha256), and
+# pinned by the comparison manifests: the same bytes on every checkout.
+/tools/prices-2.json text eol=lf
