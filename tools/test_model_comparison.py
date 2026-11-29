@@ -2074,6 +2074,33 @@ class ManifestV2(Temp):
                        "tools/comparison/manifest-v2.json"], checks)
 
 
+class HeldoutManifest(unittest.TestCase):
+    """The shipped held-out manifest: frozen, private pins only, no free-tier Gemini profile, and checked by the
+    gate with --structure-only (CI has no private files)."""
+    PATH = TOOLS / "comparison" / "manifest-heldout-v1.json"
+
+    def test_the_gate_checks_it_structure_only(self):
+        import run_regression
+        checks = [cmd for _, cmd in run_regression.CHECKS if "tools/comparison_manifest.py" in cmd]
+        self.assertIn([sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
+                       "tools/comparison/manifest-heldout-v1.json", "--structure-only"], checks)
+
+    def test_it_is_frozen_and_passes_structure_only_without_the_private_files(self):
+        with mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stdout(io.StringIO()):
+            os.environ.pop(cm.PRIVATE_TASKS_ENV, None)
+            self.assertEqual(cm.main(["check", "--manifest", str(self.PATH), "--structure-only"]), 0)
+        doc = json.loads(self.PATH.read_text())
+        self.assertEqual(doc["status"], "frozen")
+
+    def test_it_pins_only_private_files_and_sends_nothing_to_gemini(self):
+        doc = json.loads(self.PATH.read_text())
+        for name in ("task_set", "answer_key"):
+            self.assertEqual(set(doc[name]), {"private_path", "sha256"})
+            self.assertFalse((REPO / doc[name]["private_path"]).exists())
+        self.assertNotIn("gemini", {p["provider"] for p in doc["profiles"]})
+        self.assertEqual(doc["run_limits"]["max_calls"], len(doc["profiles"]) * 2 * doc["repeats"])
+
+
 # --------------------------------------------------------------------------- gap audit and break test (2026-11-29)
 
 def arena_fx(test, profiles=None, **kwargs) -> Fixture:
