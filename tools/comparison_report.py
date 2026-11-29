@@ -184,6 +184,10 @@ def build_report(directory: Path) -> str:
         key = cp.load_key()
         key_totals = cp.dimension_totals(key) if key else {}
     out = [f"# Model comparison report: `{run['run_id']}`", ""]
+    if run.get("smoke"):
+        out += ["> **Smoke run.** Only the first scheduled cell of each resolved profile was sent; every other "
+                "cell is recorded `not-run` (`smoke-only`). It checks keys, model ids, settings and identity "
+                "before the full run; its figures are not a comparison.", ""]
     if run["mode"] != "live":
         out += ["> **Dry run.** Every answer below came from the offline mock contestant, not from a model. "
                 "It exercises recording, scoring and reporting only.", ""]

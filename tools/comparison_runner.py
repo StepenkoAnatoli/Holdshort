@@ -4,6 +4,7 @@
     python tools/comparison_runner.py run                 # dry run: mock contestant, no key read
     python tools/comparison_runner.py preflight           # what a live run would refuse, and why
     python tools/comparison_runner.py run --live          # live: per-provider key + qualified records
+    python tools/comparison_runner.py run --live --smoke  # live smoke: the first cell of each profile only
 
 The schedule comes from the frozen manifest (tools/comparison_manifest.py). Each
 cell is one fresh-context request: a single user message holding the cell header
@@ -29,6 +30,14 @@ Rules this runner enforces:
     provider's remaining cells `refused` (`provider-stopped`), unsent and with no
     reservation, for the rest of the run id, resumes included. Only transports
     that expose the HTTP status (OpenAI, Arena, local) can trigger it;
+  * **a model-specific refusal stops its profile**: an HTTP 400, 404 or 422 (a bad
+    or unsupported model id, a malformed request) before any cell of that profile
+    was answered records the profile's remaining cells `refused`
+    (`profile-stopped`), unsent and with no reservation, for the rest of the run
+    id, resumes included;
+  * **smoke** (`--smoke`): only the first scheduled cell of each resolved profile
+    is sent; every other cell is recorded `not-run` (`smoke-only`), and the run
+    header, `run.json` and the report say "smoke";
   * **authorization allowances** (a record's `max_calls`, `spend_allowance_usd`)
     span every run id: a per-authorization ledger in the private root is
     reserved before each send and settled after it under the reservation's own
@@ -88,6 +97,9 @@ CELL_EXPORT_FIELDS = frozenset({
 LEDGER_DIR = "authorization-ledgers"
 # a rejected key, missing credit or access: with no answered cell before it, the provider stops
 STOP_HTTP_STATUSES = (401, 402, 403)
+# a bad or unsupported model id or a malformed request: with no answered cell of that profile before it, the
+# profile stops (its provider's other profiles go on)
+PROFILE_STOP_HTTP_STATUSES = (400, 404, 422)
 
 
 class RunRefused(RuntimeError):
@@ -437,7 +449,8 @@ class Runner:
                  private_dir: Optional[Path] = None, evidence_dir: Optional[Path] = None,
                  run_id: Optional[str] = None, env=None, wall_fn: Callable = None, mono_fn: Callable = None,
                  transport_factory: Optional[Callable] = None,
-                 authorization_dir: Path = ct.AUTHORIZATION_DIR, transport_options: Optional[dict] = None):
+                 authorization_dir: Path = ct.AUTHORIZATION_DIR, transport_options: Optional[dict] = None,
+                 smoke: bool = False):
         self.root = Path(root)
         self.manifest, checked = cm.load_manifest(Path(manifest_path), self.root)
         self.tasks, self.schedule, policy = checked["tasks"], checked["schedule"], checked["policy"]
@@ -446,6 +459,7 @@ class Runner:
         self.bodies = {o["id"]: cp.render_body(self.tasks, o["case_order"], policy)
                        for o in self.manifest["order_conditions"]}
         self.live = live
+        self.smoke = bool(smoke)
         self.env = dict(os.environ if env is None else env)
         self.wall_fn = wall_fn or (lambda: datetime.now(timezone.utc))
         self.mono_fn = mono_fn or time.monotonic
@@ -454,7 +468,8 @@ class Runner:
         self.transport_factory = transport_factory or (self._live_transport if live else self._mock_transport)
         self.private_root = guard_private_dir(private_dir or default_private_dir(self.env), self.env)
         self.run_id = check_run_id(
-            run_id or f"mc-{self.wall_fn().strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}")
+            run_id or f"mc-{'smoke-' if self.smoke else ''}{self.wall_fn().strftime('%Y%m%dT%H%M%SZ')}-"
+                      f"{secrets.token_hex(3)}")
         self.run_dir = self.private_root / self.run_id
         self._guard(self.run_dir)  # a <root>/<run-id> symlink is judged by where it points
         default_evidence = (self.root / "docs" / "evidence" / "model-comparison" / self.run_id if live
@@ -462,6 +477,12 @@ class Runner:
         self.evidence_dir = Path(evidence_dir or default_evidence)
         self.journal = Journal(self.run_dir / "journal.jsonl", guard=self._guard)
         self.profiles = {p["profile_id"]: p for p in self.manifest["profiles"]}
+        self.smoke_cells = set()  # the first scheduled cell of each profile: all a smoke run sends
+        seen = set()
+        for cell in self.schedule:
+            if cell["profile_id"] not in seen:
+                seen.add(cell["profile_id"])
+                self.smoke_cells.add(self._cell_id(cell))
         self._transports: dict = {}
         self._mock = None
 
@@ -708,11 +729,14 @@ class Runner:
         if header is None:
             header = {"event": "run-start", "run_id": self.run_id, "mode": "live" if self.live else "dry-run",
                       "manifest_id": self.manifest["manifest_id"], "manifest_sha256": self.manifest["manifest_sha256"],
-                      "started_at": self.wall_fn().isoformat()}
+                      "smoke": self.smoke, "started_at": self.wall_fn().isoformat()}
             self.journal.append(header)
         elif (header["manifest_sha256"] != self.manifest["manifest_sha256"]
               or header["mode"] != ("live" if self.live else "dry-run")):
             raise RunRefused("this run id was started with a different manifest digest or mode; start a new run")
+        elif bool(header.get("smoke", False)) != self.smoke:
+            raise RunRefused(f"this run id was started {'as' if header.get('smoke') else 'without'} --smoke; a "
+                             "smoke run and a full run never share a run id: start a new run id")
         run_start = datetime.fromisoformat(header["started_at"])
         ends = self.journal.ends()
         for cell_id, start in self.journal.starts().items():
@@ -749,6 +773,33 @@ class Runner:
                 stops[provider] = event
         return stops
 
+    def _profile_stops(self) -> dict:
+        """profile id -> the journaled end that stopped it: an HTTP 400/404/422 before any answered cell of that
+        profile, or an answer from another model (identity-mismatch) at any time. Read from the journal, so a
+        resume keeps the stop."""
+        stops, answered = {}, set()
+        for event in self.journal.events:
+            if event["event"] != "end" or event["profile_id"] in stops:
+                continue
+            pid = event["profile_id"]
+            if event.get("identity_check") == "mismatch":
+                stops[pid] = event
+            elif event["status"] in ("completed", "truncated"):
+                answered.add(pid)
+            elif event.get("http_status") in PROFILE_STOP_HTTP_STATUSES and pid not in answered:
+                stops[pid] = event
+        return stops
+
+    @staticmethod
+    def _profile_stop_reason(profile_id: str, stopped: dict) -> str:
+        if stopped.get("identity_check") == "mismatch":
+            why = "answered as a model other than the requested one (identity-mismatch)"
+        else:
+            why = (f"returned HTTP {stopped['http_status']} before any of its cells was answered (a bad or "
+                   "unsupported model id or a malformed request)")
+        return (f"{profile_id} {why} on {stopped['cell_id']}; the profile is stopped for this run and this cell "
+                "was not sent")
+
     def _run_cells(self, ends, totals, run_start) -> None:
         stop = None
         for cell in self.schedule:
@@ -770,6 +821,15 @@ class Runner:
                           f"{profile['provider']} returned HTTP {stopped['http_status']} on {stopped['cell_id']} "
                           "before any of its cells was answered (a rejected key, missing credit or access); the "
                           "provider is stopped for this run and this cell was not sent")
+                continue
+            profile_stop = self._profile_stops().get(profile["profile_id"])
+            if profile_stop is not None:
+                self._end(base, "refused", "profile-stopped", self._profile_stop_reason(profile["profile_id"],
+                                                                                         profile_stop))
+                continue
+            if self.smoke and cell_id not in self.smoke_cells:
+                self._end(base, "not-run", "smoke-only",
+                          "smoke run: only the first scheduled cell of each profile is sent")
                 continue
             if self.live:
                 blockers = self.live_blockers(profile, now)
@@ -828,6 +888,7 @@ class Runner:
             prices[profile["profile_id"]] = {
                 "price_revision": revision, "sheet": (profile["price"] or {}).get("sheet"), "row": row}
         run = {"schema_version": 1, "run_id": self.run_id, "mode": header["mode"],
+               "smoke": bool(header.get("smoke", False)),
                "manifest_id": self.manifest["manifest_id"], "manifest_sha256": self.manifest["manifest_sha256"],
                "task_set_sha256": self.manifest["task_set"]["sha256"],
                "answer_key_sha256": self.manifest["answer_key"]["sha256"],
@@ -878,10 +939,12 @@ def main(argv=None) -> int:
     parser.add_argument("--private-dir", type=Path, default=None)
     parser.add_argument("--evidence-dir", type=Path, default=None)
     parser.add_argument("--run-id", default=None, help="resume this run id (never re-sends a recorded cell)")
+    parser.add_argument("--smoke", action="store_true", help="send only the first scheduled cell of each resolved "
+                        "profile; the evidence and report say smoke")
     args = parser.parse_args(argv)
     try:
         runner = Runner(manifest_path=args.manifest, live=args.live, private_dir=args.private_dir,
-                        evidence_dir=args.evidence_dir, run_id=args.run_id)
+                        evidence_dir=args.evidence_dir, run_id=args.run_id, smoke=args.smoke)
         if args.command == "preflight":
             print(json.dumps(runner.preflight(), indent=1))
             return 0
@@ -892,8 +955,8 @@ def main(argv=None) -> int:
     except (RunRefused, cm.ManifestError, cp.PacketError, ua.AttributionError) as error:
         print(f"comparison_runner: REFUSED - {error}", file=sys.stderr)
         return 2
-    print(json.dumps({k: summary[k] for k in ("run_id", "mode", "planned_cells", "recorded_cells", "complete",
-                                              "status_counts")}, indent=1))
+    print(json.dumps({k: summary[k] for k in ("run_id", "mode", "smoke", "planned_cells", "recorded_cells",
+                                              "complete", "status_counts")}, indent=1))
     print(f"evidence: {runner.evidence_dir}\nprivate raw responses: {runner.run_dir}")
     return 0
 

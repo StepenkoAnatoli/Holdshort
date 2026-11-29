@@ -1780,6 +1780,125 @@ class CachedInput(Temp):
         self.assertTrue(all(c["status"] == "failed" and c["score"] is None for c in fx.cells()))
 
 
+def two_arena_profiles():
+    return [arena_profile(), arena_profile("arena-open-test", "deepseek-v4p1-flash-1017", {"max_output_tokens": 2000})]
+
+
+class ProfileStop(Temp):
+    """G1: a request-shape refusal (400, 404, 422) before a profile's first answer stops that profile."""
+
+    def test_a_400_404_or_422_before_any_answer_stops_that_profile_only(self):
+        for code in rn.PROFILE_STOP_HTTP_STATUSES:
+            with self.subTest(code=code):
+                fx = arena_fx(self, profiles=two_arena_profiles())
+                fx.http["arena"].respond = lambda b, code=code: (
+                    http_error(code) if b["model"] == "gpt-6-luna" else openai_doc(model=b["model"]))
+                fx.runner().run()
+                luna = [c for c in fx.cells() if c["profile_id"] == "arena-test"]
+                self.assertEqual(sorted(c["status"] for c in luna), ["failed"] + ["refused"] * 9)
+                stopped = [c for c in luna if c["status"] == "refused"]
+                self.assertTrue(all(c["reason_code"] == "profile-stopped" and not c["sent"]
+                                    and f"HTTP {code}" in c["reason"] and c["spend"] is None for c in stopped))
+                self.assertEqual(sum(1 for r in fx.http["arena"].requests if r["body"]["model"] == "gpt-6-luna"), 1)
+                other = [c for c in fx.cells() if c["profile_id"] == "arena-open-test"]
+                self.assertEqual([c["status"] for c in other], ["completed"] * 10)  # the provider keeps going
+                ledger = next((fx.private / rn.LEDGER_DIR).glob("arena-*.jsonl")).read_text().splitlines()
+                self.assertEqual(sum(1 for line in ledger if json.loads(line)["event"] == "reserve"), 11)
+
+    def test_a_request_shape_error_after_an_answer_does_not_stop_the_profile(self):
+        fx = arena_fx(self)
+        calls = []
+
+        def respond(body):
+            calls.append(1)
+            return openai_doc(model=body["model"]) if len(calls) == 1 else http_error(400)
+        fx.http["arena"].respond = respond
+        fx.runner().run()
+        self.assertEqual(len(fx.http["arena"].requests), 10)
+        self.assertEqual(sorted(c["status"] for c in fx.cells()), ["completed"] + ["failed"] * 9)
+
+    def test_a_rejected_key_still_stops_the_whole_provider(self):
+        fx = arena_fx(self, profiles=two_arena_profiles())
+        fx.http["arena"].respond = lambda b: http_error(401)
+        fx.runner().run()
+        self.assertEqual(len(fx.http["arena"].requests), 1)
+        self.assertEqual(sum(1 for c in fx.cells() if c["reason_code"] == "provider-stopped"), 19)
+
+    def test_the_profile_stop_survives_a_resume(self):
+        fx = arena_fx(self, profiles=two_arena_profiles())
+        state = {"luna": 0, "crashed": False}
+
+        def factory(profile):
+            def call(prompt):
+                if profile["profile_id"] == "arena-test":
+                    state["luna"] += 1
+                    raise ct.TransportFailure("provider HTTP request failed with status 404; usage is unknown",
+                                              reason="http-error", sent=True, http_status=404)
+                if state["luna"] and not state["crashed"]:
+                    state["crashed"] = True
+                    raise SystemExit("simulated process death")
+                return ct.CallResult(PERFECT, "x", ct.null_counters(), "completed", "stop", {})
+            return call
+        with self.assertRaises(SystemExit):
+            fx.runner(transport_factory=factory).run()
+        fx.runner(transport_factory=factory).run()
+        self.assertEqual(state["luna"], 1)
+        luna = [c for c in fx.cells() if c["profile_id"] == "arena-test"]
+        self.assertEqual(sum(1 for c in luna if c["reason_code"] == "profile-stopped"), 9)
+
+
+class Smoke(Temp):
+    """G1: `--smoke` sends the first scheduled cell of each resolved profile and says so."""
+
+    def test_smoke_sends_only_the_first_scheduled_cell_of_each_resolved_profile(self):
+        fx = self.fixture()
+        with fx.anthropic_post():
+            summary = fx.runner(smoke=True).run()
+        cells = sorted(fx.cells(), key=lambda c: c["sequence"])
+        first = {}
+        for cell in cells:
+            first.setdefault(cell["profile_id"], cell["cell_id"])
+        sent = [c for c in cells if c["sent"]]
+        self.assertEqual({c["cell_id"] for c in sent}, set(first.values()))
+        self.assertEqual(len(sent), len(fx.manifest["profiles"]))
+        self.assertTrue(all(c["status"] == "completed" for c in sent))
+        rest = [c for c in cells if not c["sent"]]
+        self.assertEqual(len(rest), len(cells) - len(sent))
+        self.assertTrue(all(c["status"] == "not-run" and c["reason_code"] == "smoke-only" for c in rest))
+        self.assertIs(summary["smoke"], True)
+        run = json.loads((fx.evidence / "run.json").read_text())
+        self.assertIs(run["smoke"], True)
+        self.assertIn("Smoke run", (fx.evidence / "report.md").read_text())
+
+    def test_a_full_run_is_not_called_smoke(self):
+        fx = arena_fx(self)
+        fx.runner().run()
+        self.assertIs(json.loads((fx.evidence / "run.json").read_text())["smoke"], False)
+        self.assertNotIn("Smoke run", (fx.evidence / "report.md").read_text())
+
+    def test_a_smoke_run_id_cannot_resume_as_a_full_run_or_back(self):
+        fx = arena_fx(self)
+        fx.runner(smoke=True).run()
+        with self.assertRaisesRegex(rn.RunRefused, "smoke"):
+            fx.runner().run()
+        fx2 = arena_fx(self)
+        fx2.runner(run_id="mc-full").run()
+        with self.assertRaisesRegex(rn.RunRefused, "smoke"):
+            fx2.runner(run_id="mc-full", smoke=True).run()
+
+    def test_the_cli_takes_smoke_and_a_generated_run_id_says_smoke(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = rn.main(["run", "--smoke", "--private-dir", str(self.tmp / "p"),
+                            "--evidence-dir", str(self.tmp / "e")])
+        self.assertEqual(code, 0)
+        run = json.loads((self.tmp / "e" / "run.json").read_text())
+        self.assertIs(run["smoke"], True)
+        self.assertTrue(run["run_id"].startswith("mc-smoke-"))
+        self.assertEqual(run["status_counts"]["completed"], sum(
+            1 for p in cm.load_manifest()[0]["profiles"] if p["identity_status"] != "unresolved"))
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):
@@ -2034,6 +2153,10 @@ class GuardRemoval(unittest.TestCase):
     def test_provider_stop_guard(self):
         self.assert_needed(ProviderStop, "test_a_401_402_or_403_before_any_answer_stops_the_provider",
                            mock.patch.object(rn.Runner, "_provider_stops", lambda self: {}))
+
+    def test_profile_stop_guard(self):
+        self.assert_needed(ProfileStop, "test_a_400_404_or_422_before_any_answer_stops_that_profile_only",
+                           mock.patch.object(rn.Runner, "_profile_stops", lambda self: {}))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",

@@ -122,10 +122,12 @@ them. A missing variable is a recorded refusal for that provider's cells.
 
   Use the same prefix for `run --live`. Or rename the variables to
   `ARENA_API_KEY` and `ANTHROPIC_API_KEY` in the environment settings.
-- **Arena credit:** direct models need purchased credit. Promotional credit
-  covers only the router models; with it alone a direct-model call returns HTTP
-  402 (`paid_credits_required`), which stops the Arena provider for the run
-  (section 6).
+- **Arena credit:** direct models (every v2 Arena profile) need purchased credit
+  or **"all models" promotional credit**. Router-only promotional credit does
+  not pay for them: with it alone a direct-model call is refused (for example
+  HTTP 402 `paid_credits_required`), which stops the Arena provider for the run
+  (section 6). Check which kind of credit the Arena dashboard shows before going
+  live.
 - **In a Claude Code cloud environment:** save each key as a network secret for
   its host, in the header the table names (the proxy injects it and allows the
   host). Then set the variable itself to a non-secret placeholder such as
@@ -209,24 +211,31 @@ to run shows `[]`.
 
 ## 5. Live run
 
-Start with a smoke run, bounded by the authorization record, not the manifest.
-The manifest's `run_limits.max_calls` must cover every scheduled cell, so it
-cannot be lowered. Qualify a smoke record for each provider, as in section 3,
-with:
+Start with a smoke run that covers **every profile**. `--smoke` sends only the
+first scheduled cell of each resolved profile and records every other cell
+`not-run` (`smoke-only`); the run id starts `mc-smoke-`, and `run.json`
+(`"smoke": true`) and the report's **Smoke run** banner say so. Qualify a smoke
+record for each provider, as in section 3, with:
 
 - the same manifest digest;
-- `profiles` naming one profile;
-- `max_calls: 2`;
+- `profiles` listing **all** of that provider's profiles (v2: the four Arena
+  profiles; the three Claude profiles);
+- `max_calls` equal to that count (v2: Arena 4, Anthropic 3), and a
+  `spend_allowance_usd` that covers one worst-case cell per profile;
 - its own `approved_at`.
 
-Each invocation without `--run-id` starts a new run id. The provider then stops after two calls
-(`authorization-allowance`), and its other cells are recorded but not sent. A
-wrong key, model alias or token ceiling then costs two cells, not a provider's
-whole schedule (see "Limits of these guards").
+```bash
+python tools/comparison_runner.py run --live --smoke --manifest tools/comparison/manifest-v2.json
+```
 
-Only after the smoke cells come back `completed` with the model you expected,
-replace each provider's record with the full one, with its new `approved_at`, and
-run the full schedule in a new invocation. The smoke run's evidence is reported beside the full run's.
+A wrong key, model id, unsupported setting or token ceiling then costs at most
+one cell per profile, not a provider's whole schedule (see "Limits of these
+guards"). A smoke run id is never resumed as a full run (the runner refuses).
+
+Only after every smoke cell comes back `completed` with the model you expected
+and the reasoning effort you asked for, replace each provider's record with the full one, with its new
+`approved_at`, and run the full schedule in a new invocation, without `--smoke`.
+The smoke run's evidence is reported beside the full run's.
 
 ```bash
 python tools/comparison_runner.py run --live --manifest tools/comparison/manifest-v2.json
@@ -276,6 +285,11 @@ quote them with any result.
   `provider-stopped`, are not sent and reserve nothing. A 401, 402 or 403 after
   an answered cell, a 429 and a 5xx are recorded `failed` and do not stop it.
   This covers the OpenAI, Arena and local transports (see the limits below).
+- **Bad model id or request:** an HTTP 400, 404 or 422 before any cell of that
+  **profile** was answered stops that profile for the rest of the run id,
+  resumes included. Its remaining cells are recorded `refused` with
+  `profile-stopped`, are not sent and reserve nothing; the provider's other
+  profiles go on. The same transports as above.
 - **Authorization allowances:** a provider's `max_calls` or `spend_allowance_usd`
   stops only that provider (`authorization-allowance`). It is charged across
   every run id that uses the same record (the ledger in section 3), so three
