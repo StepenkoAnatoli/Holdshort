@@ -107,7 +107,9 @@ To change the plan, make a new file. A frozen manifest is never edited in place
 ## 2. Put the keys in the environment
 
 The runner reads keys only from these environment variables and never prints
-them. A missing variable is a recorded refusal for that provider's cells.
+them. A missing variable, or one that is empty or only whitespace, is a
+recorded refusal for that provider's cells (`not set in the environment`), and
+no request is sent.
 
 | Provider | Variable | Host the request goes to |
 | --- | --- | --- |
@@ -168,6 +170,13 @@ The endpoints are exactly `https://api.openai.com/v1/responses`,
 `https://api.arena.ai/v1/responses`, `https://api.anthropic.com` and
 `https://generativelanguage.googleapis.com`; for
 `local`, the exact `LOCAL_LLM_BASE_URL` value, with `spend_allowance_usd: null`.
+`approved_at` and `expires_at` are ISO-8601 instants with a timezone:
+`2026-12-01T09:00:00Z`, with optional seconds, a fraction of 1-6 digits, and
+`Z` or an offset `+HH:MM`, `+HHMM` or `+HH`. The runner parses them itself, so
+Python 3.10 and 3.12 accept and refuse the same values; any other form (a date
+alone, no timezone, the compact `20261201T090000Z`) refuses and names the
+accepted form.
+
 The runner refuses a record that is not `qualified`, names another manifest
 digest, omits the profile, names another endpoint, is outside its
 `approved_at`/`expires_at` window, has no approver, or whose call or spend
@@ -260,8 +269,10 @@ Outputs:
   call) and `report.md`.
 - `~/.holdshort-private/model-comparison/<run-id>/` (private, never committed):
   `journal.jsonl` and `raw/<cell-id>.json` with each response. Override with
-  `--private-dir` or `HOLDSHORT_PRIVATE_DIR`; a directory inside any git work
-  tree is refused. The check runs on the resolved path (so a `<run-id>` symlink
+  `--private-dir` or `HOLDSHORT_PRIVATE_DIR`, as an **absolute** path (`~/...`
+  is expanded); a relative one refuses, since it would resolve against the
+  current directory and a run started elsewhere would find a fresh journal and
+  allowance ledger. A directory inside any git work tree is refused. The check runs on the resolved path (so a `<run-id>` symlink
   into a work tree refuses), again before each raw write, and asks `git
   rev-parse --show-toplevel`, also with your `GIT_DIR`/`GIT_WORK_TREE` when set.
   `journal.jsonl`, each `raw/<cell-id>.json` and the authorization ledger are

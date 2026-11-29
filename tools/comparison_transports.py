@@ -48,7 +48,7 @@ import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -109,6 +109,12 @@ class CallResult:
     echo: Optional[dict] = None      # settings the provider echoed (reasoning effort)
 
 
+def key_value(env, name: str):
+    """A key from the environment, or None when it is unset, empty or only whitespace (absent, never sent)."""
+    value = env.get(name)
+    return value if type(value) is str and value.strip() else None
+
+
 def null_counters() -> dict:
     return {name: None for name in COUNTERS}
 
@@ -123,16 +129,40 @@ def checked_counters(values: dict) -> dict:
 
 # --------------------------------------------------------------------------- authorization
 
-def _instant(value, what):
-    if type(value) is not str:
-        raise TransportFailure(f"comparison authorization {what} must be an ISO-8601 instant",
-                               reason="authorization", sent=False, status="refused")
+# YYYY-MM-DD, T or space, HH:MM[:SS[.fraction]], then Z or a +HH:MM / +HHMM / +HH offset. Parsed here, not by
+# datetime.fromisoformat, whose accepted forms differ between Python 3.10 and 3.11+ (".5", "+0000").
+INSTANT = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})[T ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:[.,]([0-9]{1,6}))?)?"
+                     r"(Z|z|[+-][0-9]{2}(?::?[0-9]{2})?)")
+INSTANT_FORM = ("an ISO-8601 instant with a timezone, for example 2026-12-01T09:00:00Z (seconds optional; a fraction "
+                "of 1-6 digits; Z or an offset +HH:MM, +HHMM or +HH)")
+
+
+def parse_instant(value) -> Optional[datetime]:
+    """The aware datetime an authorization window names, or None when it is not INSTANT_FORM."""
+    match = INSTANT.fullmatch(value) if type(value) is str else None
+    if match is None:
+        return None
+    year, month, day, hour, minute, second, fraction, zone = match.groups()
+    if zone in ("Z", "z"):
+        offset = timezone.utc
+    else:
+        digits = zone[1:].replace(":", "")
+        hours, minutes = int(digits[:2]), int(digits[2:] or 0)
+        if hours > 23 or minutes > 59:
+            return None
+        delta = timedelta(hours=hours, minutes=minutes)
+        offset = timezone(-delta if zone[0] == "-" else delta)
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return datetime(int(year), int(month), int(day), int(hour), int(minute), int(second or 0),
+                        int((fraction or "0").ljust(6, "0")), tzinfo=offset)
     except ValueError:
-        parsed = None
-    if parsed is None or parsed.tzinfo is None:
-        raise TransportFailure(f"comparison authorization {what} must be a timezone-aware instant",
+        return None
+
+
+def _instant(value, what):
+    parsed = parse_instant(value)
+    if parsed is None:
+        raise TransportFailure(f"comparison authorization {what} must be {INSTANT_FORM}",
                                reason="authorization", sent=False, status="refused")
     return parsed
 

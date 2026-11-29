@@ -2444,6 +2444,113 @@ class WallClock(Temp):
         self.assertNotIn("router-only promotional credit returns HTTP 402", notes)
 
 
+class InputGuards(Temp):
+    """R1: a relative private directory refuses. R7: a whitespace-only key counts as absent."""
+
+    @contextlib.contextmanager
+    def outside_the_repository(self):
+        here = os.getcwd()
+        os.chdir(self.tmp)  # a relative path would resolve here, outside every work tree, and be accepted
+        try:
+            yield
+        finally:
+            os.chdir(here)
+
+    @staticmethod
+    def runner_at(fx, private_dir, run_id="mc-rel", env=None):
+        return rn.Runner(manifest_path=fx.manifest_path, root=fx.root, live=False, env=env or {},
+                         private_dir=private_dir, evidence_dir=fx.evidence, run_id=run_id)
+
+    def test_a_relative_private_dir_refuses_with_a_clear_message(self):
+        fx = arena_fx(self)
+        with self.outside_the_repository():
+            for relative in ("private-rel", "./private-rel", "a/b"):
+                with self.subTest(relative=relative):
+                    with self.assertRaisesRegex(rn.RunRefused, "--private-dir must be an absolute path"):
+                        self.runner_at(fx, Path(relative))
+            self.assertFalse((self.tmp / "private-rel").exists())
+
+    def test_a_relative_private_dir_variable_refuses(self):
+        fx = arena_fx(self)
+        with self.outside_the_repository():
+            for value in ("private-rel", " "):
+                with self.subTest(value=value):
+                    with self.assertRaisesRegex(rn.RunRefused, "HOLDSHORT_PRIVATE_DIR must be an absolute path"):
+                        self.runner_at(fx, None, env={rn.PRIVATE_ENV: value})
+
+    def test_the_cli_refuses_a_relative_private_dir(self):
+        err = io.StringIO()
+        with self.outside_the_repository(), contextlib.redirect_stderr(err):
+            self.assertEqual(rn.main(["run", "--private-dir", "private-rel", "--evidence-dir",
+                                      str(self.tmp / "e")]), 2)
+        self.assertIn("--private-dir must be an absolute path", err.getvalue())
+        self.assertFalse((self.tmp / "private-rel").exists())
+
+    def test_an_absolute_and_a_home_relative_private_dir_are_accepted(self):
+        fx = arena_fx(self)
+        self.assertEqual(self.runner_at(fx, self.tmp / "abs").private_root, (self.tmp / "abs").resolve())
+        with mock.patch.dict(os.environ, {"HOME": str(self.tmp)}):
+            runner = self.runner_at(fx, Path("~/held"), run_id="mc-home")
+        self.assertEqual(runner.private_root, (self.tmp / "held").resolve())
+
+    def test_a_whitespace_only_key_counts_as_absent(self):
+        for blank in ("", " ", "\t", " \n "):
+            with self.subTest(blank=repr(blank)):
+                fx = arena_fx(self)
+                env = {**ENV, "ARENA_API_KEY": blank}
+                row = fx.runner(env=env).preflight()[0]
+                self.assertIs(row["key_present"], False)
+                self.assertIn("ARENA_API_KEY is not set in the environment", row["live_blockers"])
+                fx.runner(env=env, run_id="mc-blank").run()
+                self.assertTrue(all(c["status"] == "refused" and c["reason_code"] == "live-preconditions"
+                                    and not c["sent"] for c in fx.cells()))
+                self.assertEqual(fx.http["arena"].requests, [])
+
+    def test_a_whitespace_only_local_key_sends_no_authorization_header(self):
+        fx = self.fixture(profiles=[test_profiles()[3]])
+        fx.runner(env={**ENV, "LOCAL_LLM_API_KEY": "  "}).run()
+        self.assertEqual(len(fx.http["local"].requests), 10)
+        self.assertTrue(all("authorization" not in r["headers"] for r in fx.http["local"].requests))
+
+
+class Instants(unittest.TestCase):
+    """R3: the authorization window parses the same on every supported Python (3.10 and 3.12 agree)."""
+
+    UTC9 = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+
+    def test_fractions_and_offsets_parse_to_the_same_instant(self):
+        same = ("2026-12-01T09:00:00Z", "2026-12-01T09:00:00.000Z", "2026-12-01T09:00:00.5Z",
+                "2026-12-01T09:00:00+00:00", "2026-12-01T09:00:00+0000", "2026-12-01T09:00:00+00",
+                "2026-12-01T10:00:00+01:00", "2026-12-01T04:30:00-0430", "2026-12-01 09:00:00Z", "2026-12-01T09:00Z",
+                "2026-12-01T09:00:00.123456+00:00")
+        for text in same:
+            with self.subTest(text=text):
+                parsed = ct.parse_instant(text)
+                self.assertIsNotNone(parsed)
+                self.assertEqual(parsed.replace(microsecond=0), self.UTC9)
+        self.assertEqual(ct.parse_instant("2026-12-01T09:00:00.5Z").microsecond, 500000)
+        self.assertEqual(ct.parse_instant("2026-12-01T09:00:00.000001Z").microsecond, 1)
+
+    def test_other_forms_refuse_with_a_message_naming_the_accepted_form(self):
+        refused = ("2026-12-01", "2026-12-01T09:00:00", "20261201T090000Z", "2026-12-01T09:00:00.1234567Z",
+                   "2026-12-01T09:00:00+2400", "2026-12-01T09:00:00+00:60", "2026-02-30T09:00:00Z",
+                   "2026-12-01T24:00:00Z", "2026-12-01T09:00:00 Z", "", None, 1764579600, "2026-12-01T09:00:00+0")
+        for value in refused:
+            with self.subTest(value=value):
+                self.assertIsNone(ct.parse_instant(value))
+                with self.assertRaisesRegex(ct.TransportFailure, "for example 2026-12-01T09:00:00Z"):
+                    ct._instant(value, "approved_at")
+
+    def test_a_record_with_a_fractional_or_compact_offset_window_is_current(self):
+        record = {"schema_version": 1, "provider": "arena", "status": "qualified", "endpoint": ct.ARENA_ENDPOINT,
+                  "manifest_sha256": "0" * 64, "profiles": ["p"], "spend_allowance_usd": 1.0, "max_calls": 1,
+                  "approved_by": "synthetic-test", "approved_at": "2026-12-01T09:00:00.5+0000",
+                  "expires_at": "2026-12-02T09:00:00+0000", "notes": []}
+        now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+        self.assertIs(ct.guard_authorization("arena", record, manifest_sha256="0" * 64, profile_id="p",
+                                             endpoint=None, now=now), record)
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):

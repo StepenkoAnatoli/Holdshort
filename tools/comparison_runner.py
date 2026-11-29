@@ -113,6 +113,23 @@ class RunRefused(RuntimeError):
 
 # --------------------------------------------------------------------------- private storage
 
+def chosen_private_dir(private_dir, env) -> Path:
+    """The private directory a run uses: `--private-dir`, else HOLDSHORT_PRIVATE_DIR, else the default. A
+    relative one (after `~` expansion) refuses: it would resolve against the current directory, so a run
+    started elsewhere would find another journal and a fresh allowance ledger."""
+    if private_dir is not None:
+        chosen, source = Path(private_dir), "--private-dir"
+    elif env.get(PRIVATE_ENV):
+        chosen, source = Path(env[PRIVATE_ENV]), PRIVATE_ENV
+    else:
+        return default_private_dir(env)
+    if not chosen.expanduser().is_absolute():
+        raise RunRefused(f"{source} must be an absolute path, not {str(chosen)!r}: a relative private directory "
+                         "resolves against the current directory, so a run from another directory would start a "
+                         "fresh journal and allowance ledger")
+    return chosen
+
+
 def default_private_dir(env=None) -> Path:
     env = os.environ if env is None else env
     if env.get(PRIVATE_ENV):
@@ -471,7 +488,7 @@ class Runner:
         self.authorization_dir = Path(authorization_dir)
         self.transport_options = transport_options or {}
         self.transport_factory = transport_factory or (self._live_transport if live else self._mock_transport)
-        self.private_root = guard_private_dir(private_dir or default_private_dir(self.env), self.env)
+        self.private_root = guard_private_dir(chosen_private_dir(private_dir, self.env), self.env)
         self.run_id = check_run_id(
             run_id or f"mc-{'smoke-' if self.smoke else ''}{self.wall_fn().strftime('%Y%m%dT%H%M%SZ')}-"
                       f"{secrets.token_hex(3)}")
@@ -521,7 +538,7 @@ class Runner:
             return ct.gemini_transport(profile["profile_id"], profile["model"], settings,
                                        key=self.env[ct.KEY_ENV["gemini"]], timeout_s=timeout, **options)
         return ct.local_transport(profile["model"], settings, base_url=self.env[ct.KEY_ENV["local"]],
-                                  key=self.env.get(ct.LOCAL_KEY_ENV) or None, timeout_s=timeout, **options)
+                                  key=ct.key_value(self.env, ct.LOCAL_KEY_ENV), timeout_s=timeout, **options)
 
     def live_blockers(self, profile: dict, now: datetime) -> list[str]:
         """Every reason a live call for this profile would refuse; empty when it may be sent."""
@@ -540,7 +557,7 @@ class Runner:
             if row is None:
                 reasons.append(f"price row is unpriced (sheet revision {revision!r}); dollar limits cannot be "
                                "enforced")
-        if not self.env.get(ct.KEY_ENV[provider]):
+        if ct.key_value(self.env, ct.KEY_ENV[provider]) is None:  # unset, empty or whitespace only
             reasons.append(f"{ct.KEY_ENV[provider]} is not set in the environment")
         try:
             record = ct.load_authorization_record(provider, self.authorization_dir)
@@ -557,7 +574,8 @@ class Runner:
         if profile["provider"] not in ("anthropic", "gemini") or profile["identity_status"] == "unresolved":
             return []
         probe = dict(self.env)
-        probe.setdefault(ct.KEY_ENV[profile["provider"]], "preflight-placeholder")
+        if ct.key_value(probe, ct.KEY_ENV[profile["provider"]]) is None:
+            probe[ct.KEY_ENV[profile["provider"]]] = "preflight-placeholder"
         saved, self.env = self.env, probe
         try:
             self._live_transport(profile)  # builds and validates; sends nothing
@@ -570,7 +588,8 @@ class Runner:
     def preflight(self) -> list[dict]:
         now = self.wall_fn()
         return [{"profile_id": p["profile_id"], "provider": p["provider"],
-                 "key_variable": ct.KEY_ENV[p["provider"]], "key_present": bool(self.env.get(ct.KEY_ENV[p["provider"]])),
+                 "key_variable": ct.KEY_ENV[p["provider"]],
+                 "key_present": ct.key_value(self.env, ct.KEY_ENV[p["provider"]]) is not None,
                  "live_blockers": self.live_blockers(p, now) + self.adapter_blockers(p)}
                 for p in self.manifest["profiles"]]
 
