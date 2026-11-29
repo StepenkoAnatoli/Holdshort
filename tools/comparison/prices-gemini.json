@@ -1,0 +1,13 @@
+{
+ "_comment": "Unpriced template. The Gemini model id is unresolved; the owner resolves it from current provider documentation, fills the rates (USD per million tokens) under a new revision and freezes a new manifest. Null is unknown, never zero.",
+ "revision": "gemini-unpriced-template-1",
+ "currency": "USD",
+ "profiles": {
+  "gemini-unresolved": {
+   "model": null,
+   "input_rate_per_mtok": null,
+   "output_rate_per_mtok": null,
+   "bounds_source": null
+  }
+ }
+}

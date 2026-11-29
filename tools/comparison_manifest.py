@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Trial manifest for the frozen model comparison (issues #57-#61).
+
+A manifest is declared and frozen **before any run**. It names the task set and
+the sealed answer key by sha256, pins every policy source and price sheet, and
+declares the profiles with their requested settings, the repeat count, the order
+conditions, the derived schedule and the run limits. `validate_manifest()`
+refuses, naming the field, when:
+
+  * the manifest changed after freeze (`manifest_sha256` is the canonical hash of
+    everything else), or a pinned file (task set, key, policy source, price
+    sheet) changed;
+  * a profile declares a setting its provider transport does not model (an
+    undeclared setting is never dropped or passed through);
+  * fewer than five fresh-context repeats are declared, an order condition is
+    not a permutation of the task set, or the schedule differs from the one the
+    seed derives;
+  * the call limit cannot cover the schedule (there are no retries, so the plan
+    needs exactly one call per cell).
+
+`freeze` fills `frozen_at`, `schedule_sha256` and `manifest_sha256` on a draft
+whose digest is still null; a frozen manifest is never refrozen in place: a
+changed plan is a new manifest file with a new id, and the per-provider
+authorization records bind the digest they approve.
+
+No network, no provider call.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import random
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+try:
+    import comparison_packet as cp
+except ImportError:
+    from tools import comparison_packet as cp
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MANIFEST_PATH = REPO_ROOT / "tools" / "comparison" / "manifest-v1.json"
+MIN_REPEATS = 5
+PROVIDERS = ("openai", "anthropic", "gemini", "local")
+# The settings each transport maps onto its request. Anything else refuses here and
+# again in the transport, so a setting cannot ride along undeclared.
+ALLOWED_SETTINGS = {
+    "openai": {"max_output_tokens", "reasoning_effort"},
+    "anthropic": {"max_output_tokens"},       # dispatch_adapter's qualified plain-text scope: no thinking,
+                                              # no system prompt, no cache_control (CLAUDE.md)
+    "gemini": {"max_output_tokens", "temperature"},
+    "local": {"max_output_tokens", "temperature"},
+}
+REASONING_EFFORTS = ("low", "medium", "high")
+IDENTITY_STATUSES = ("requested-alias", "pinned", "unresolved")
+LOCAL_FIELDS = ("artifact", "artifact_sha256", "quantization", "runtime", "runtime_version",
+                "context_limit", "hardware", "tool_output_config")
+LIMIT_FIELDS = ("max_calls", "max_input_tokens", "max_output_tokens", "max_usd", "max_wall_seconds",
+                "per_call_timeout_s")
+TOP_FIELDS = {"schema_version", "manifest_id", "issues", "status", "frozen_at", "task_set", "answer_key",
+              "policy_sources", "order_conditions", "repeats", "schedule_seed", "schedule_sha256",
+              "run_limits", "price_sheets", "profiles", "protocol", "harness", "notes", "manifest_sha256"}
+TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}")
+
+
+class ManifestError(ValueError):
+    """The manifest is malformed, unfrozen or changed after freeze."""
+
+
+def _refuse(message: str):
+    raise ManifestError(message)
+
+
+def manifest_digest(doc: dict) -> str:
+    return cp.canonical_sha256({k: v for k, v in doc.items() if k != "manifest_sha256"})
+
+
+def derive_schedule(doc: dict) -> list[dict]:
+    """One cell per (repeat, order condition, profile); each repeat block in a seeded order.
+
+    Every repeat is a fresh-context, single-request cell; the seed fixes the
+    interleaving so order effects are declared, not chosen after the fact.
+    """
+    cells = []
+    sequence = 0
+    for repeat in range(1, doc["repeats"] + 1):
+        block = [(o["id"], p["profile_id"]) for o in doc["order_conditions"] for p in doc["profiles"]]
+        random.Random(f"{doc['schedule_seed']}:{repeat}").shuffle(block)
+        for order_id, profile_id in block:
+            sequence += 1
+            cells.append({"sequence": sequence, "repeat": repeat, "order_condition": order_id,
+                          "profile_id": profile_id})
+    return cells
+
+
+def guard_digest(doc: dict) -> None:
+    """Refuse a manifest edited after freeze."""
+    if doc.get("manifest_sha256") is None:
+        _refuse("manifest is not frozen: run `python tools/comparison_manifest.py freeze` first")
+    if manifest_digest(doc) != doc["manifest_sha256"]:
+        _refuse("manifest changed after freeze (manifest_sha256 mismatch); a changed plan is a new "
+                "manifest with a new id")
+
+
+def guard_settings(profile: dict) -> None:
+    """Refuse any setting the provider's transport does not model."""
+    provider = profile["provider"]
+    settings = profile.get("settings")
+    if not isinstance(settings, dict):
+        _refuse(f"profile {profile['profile_id']}: settings must be an object")
+    undeclared = sorted(set(settings) - ALLOWED_SETTINGS[provider])
+    if undeclared:
+        _refuse(f"profile {profile['profile_id']}: settings {undeclared} are not modeled by the "
+                f"{provider} transport; an undeclared setting is never sent or dropped silently")
+    ceiling = settings.get("max_output_tokens")
+    if type(ceiling) is not int or ceiling <= 0:
+        _refuse(f"profile {profile['profile_id']}: max_output_tokens must be a positive integer")
+    if "reasoning_effort" in settings and settings["reasoning_effort"] not in REASONING_EFFORTS:
+        _refuse(f"profile {profile['profile_id']}: reasoning_effort must be one of {list(REASONING_EFFORTS)}")
+    if "temperature" in settings:
+        t = settings["temperature"]
+        if type(t) not in (int, float) or not 0 <= t <= 2:
+            _refuse(f"profile {profile['profile_id']}: temperature must be a number from 0 to 2")
+
+
+def _profile(profile, sheets: dict) -> None:
+    if not isinstance(profile, dict):
+        _refuse("each profile must be an object")
+    expected = {"profile_id", "provider", "model", "identity_status", "adapter_profile", "settings", "price",
+                "local", "notes"}
+    if set(profile) != expected:
+        _refuse(f"profile fields must be exactly {sorted(expected)}")
+    pid = profile["profile_id"]
+    if type(pid) is not str or not TOKEN.fullmatch(pid):
+        _refuse("profile_id must be a short visible token")
+    if profile["provider"] not in PROVIDERS:
+        _refuse(f"profile {pid}: provider must be one of {list(PROVIDERS)}")
+    if profile["identity_status"] not in IDENTITY_STATUSES:
+        _refuse(f"profile {pid}: identity_status must be one of {list(IDENTITY_STATUSES)}")
+    if profile["identity_status"] == "unresolved":
+        if profile["model"] is not None:
+            _refuse(f"profile {pid}: an unresolved profile names no model")
+    elif type(profile["model"]) is not str or not TOKEN.fullmatch(profile["model"]):
+        _refuse(f"profile {pid}: model must be a short visible token")
+    if profile["provider"] == "anthropic":
+        if type(profile["adapter_profile"]) is not str:
+            _refuse(f"profile {pid}: an anthropic profile names its dispatch_adapter profile")
+    elif profile["adapter_profile"] is not None:
+        _refuse(f"profile {pid}: only anthropic profiles name an adapter_profile")
+    guard_settings(profile)
+    price = profile["price"]
+    if profile["provider"] == "local":
+        if price is not None:
+            _refuse(f"profile {pid}: a local profile has no price row; local execution is not zero cost, "
+                    "its dollar figure stays unknown")
+        local = profile["local"]
+        if not isinstance(local, dict) or set(local) != set(LOCAL_FIELDS):
+            _refuse(f"profile {pid}: local must hold exactly {list(LOCAL_FIELDS)}")
+        if profile["identity_status"] != "unresolved" and any(local[f] is None for f in LOCAL_FIELDS):
+            _refuse(f"profile {pid}: a resolved local profile records every artifact/runtime/hardware field")
+    else:
+        if profile["local"] is not None:
+            _refuse(f"profile {pid}: only local profiles carry a local block")
+        if not isinstance(price, dict) or set(price) != {"sheet", "row"} or price["sheet"] not in sheets:
+            _refuse(f"profile {pid}: price must name a pinned sheet and its row")
+    if not isinstance(profile["notes"], list) or any(type(n) is not str for n in profile["notes"]):
+        _refuse(f"profile {pid}: notes must be a list of strings")
+
+
+def validate_manifest(doc, root: Path = REPO_ROOT, *, require_frozen: bool = True) -> dict:
+    """Validate a manifest; returns {"tasks", "schedule"} for the runner. Refuses on any drift."""
+    if not isinstance(doc, dict) or set(doc) != TOP_FIELDS:
+        _refuse(f"manifest fields must be exactly {sorted(TOP_FIELDS)}")
+    if doc["schema_version"] != 1 or type(doc["schema_version"]) is not int:
+        _refuse("schema_version must be 1")
+    if type(doc["manifest_id"]) is not str or not TOKEN.fullmatch(doc["manifest_id"]):
+        _refuse("manifest_id must be a short visible token")
+    if require_frozen:
+        guard_digest(doc)
+        if doc["status"] != "frozen" or not isinstance(doc["frozen_at"], str):
+            _refuse("manifest status must be frozen with a frozen_at instant")
+    for name in ("task_set", "answer_key"):
+        ref = doc[name]
+        if not isinstance(ref, dict) or set(ref) != {"path", "sha256"}:
+            _refuse(f"{name} must hold exactly path and sha256")
+    if doc["task_set"]["path"] == doc["answer_key"]["path"]:
+        _refuse("the answer key must be a separate file from the task set")
+    try:
+        tasks = cp.load_task_set(root / doc["task_set"]["path"], doc["task_set"]["sha256"])
+        key = cp.load_key(root / doc["answer_key"]["path"], doc["answer_key"]["sha256"])
+        if sorted(doc["policy_sources"]) != sorted(tasks["policy_sources"]):
+            _refuse("policy_sources must pin exactly the task set's policy sources")
+        policy = cp.policy_text(tasks, doc["policy_sources"], root)
+    except cp.PacketError as error:
+        _refuse(str(error))
+    if sorted(a["id"] for a in key["answers"]) != sorted(cp.case_ids(tasks)):
+        _refuse("the answer key and the task set cover different case ids")
+    if type(doc["repeats"]) is not int or doc["repeats"] < MIN_REPEATS:
+        _refuse(f"repeats must be an integer of at least {MIN_REPEATS} fresh-context repeats per model")
+    orders = doc["order_conditions"]
+    if not isinstance(orders, list) or not orders:
+        _refuse("declare at least one order condition")
+    seen = set()
+    for order in orders:
+        if not isinstance(order, dict) or set(order) != {"id", "case_order", "description"}:
+            _refuse("each order condition holds exactly id, case_order and description")
+        if type(order["id"]) is not str or not TOKEN.fullmatch(order["id"]) or order["id"] in seen:
+            _refuse("order condition ids must be distinct short tokens")
+        seen.add(order["id"])
+        try:
+            cp.render_body(tasks, order["case_order"], policy)
+        except cp.PacketError as error:
+            _refuse(f"order condition {order['id']}: {error}")
+    if type(doc["schedule_seed"]) is not str or not doc["schedule_seed"]:
+        _refuse("schedule_seed must be a non-empty string")
+    if not isinstance(doc["price_sheets"], dict):
+        _refuse("price_sheets must be an object")
+    for path, ref in doc["price_sheets"].items():
+        if not isinstance(ref, dict) or set(ref) != {"revision", "sha256"}:
+            _refuse(f"price sheet {path} must hold exactly revision and sha256")
+        try:
+            sheet = cp.read_json(root / path, ref["sha256"])
+        except cp.PacketError as error:
+            _refuse(str(error))
+        if sheet.get("revision") != ref["revision"]:
+            _refuse(f"price sheet {path} revision differs from the manifest")
+    profiles = doc["profiles"]
+    if not isinstance(profiles, list) or not profiles:
+        _refuse("declare at least one profile")
+    for profile in profiles:
+        _profile(profile, doc["price_sheets"])
+    ids = [p["profile_id"] for p in profiles]
+    if len(set(ids)) != len(ids):
+        _refuse("profile ids must be distinct")
+    limits = doc["run_limits"]
+    if not isinstance(limits, dict) or set(limits) != set(LIMIT_FIELDS):
+        _refuse(f"run_limits must hold exactly {list(LIMIT_FIELDS)}")
+    for name in LIMIT_FIELDS:
+        value = limits[name]
+        if type(value) not in (int, float) or isinstance(value, bool) or not value > 0:
+            _refuse(f"run_limits.{name} must be a positive number")
+    schedule = derive_schedule(doc)
+    if limits["max_calls"] < len(schedule):
+        _refuse(f"run_limits.max_calls {limits['max_calls']} cannot cover the {len(schedule)} scheduled cells "
+                "(one call per cell; there are no retries)")
+    if require_frozen and cp.canonical_sha256(schedule) != doc["schedule_sha256"]:
+        _refuse("the derived schedule differs from schedule_sha256")
+    protocol = doc["protocol"]
+    if (not isinstance(protocol, dict) or protocol.get("feedback") != "none"
+            or protocol.get("retries") != "none" or protocol.get("fresh_context") is not True):
+        _refuse("protocol must declare feedback none, retries none and fresh_context true")
+    return {"tasks": tasks, "schedule": schedule, "policy": policy}
+
+
+def load_manifest(path: Path = MANIFEST_PATH, root: Path = REPO_ROOT) -> tuple[dict, dict]:
+    try:
+        doc = cp.read_json(path)
+    except cp.PacketError as error:
+        raise ManifestError(str(error)) from None
+    return doc, validate_manifest(doc, root)
+
+
+def _fill_pins(doc: dict, root: Path) -> dict:
+    """A draft's null pins take the current files' digests; a pin already set is checked, never replaced."""
+    doc = copy.deepcopy(doc)
+    try:
+        for name in ("task_set", "answer_key"):
+            if isinstance(doc.get(name), dict) and doc[name].get("sha256") is None:
+                doc[name]["sha256"] = cp.lf_sha256((root / doc[name]["path"]).read_bytes())
+        if isinstance(doc.get("policy_sources"), dict):
+            for source, digest in list(doc["policy_sources"].items()):
+                if digest is None:
+                    doc["policy_sources"][source] = cp.lf_sha256((root / source).read_bytes())
+        if isinstance(doc.get("price_sheets"), dict):
+            for sheet, ref in doc["price_sheets"].items():
+                if isinstance(ref, dict) and ref.get("sha256") is None:
+                    ref["sha256"] = cp.lf_sha256((root / sheet).read_bytes())
+    except OSError as error:
+        _refuse(f"a pinned file is unreadable: {error.filename}")
+    return doc
+
+
+def freeze(doc: dict, root: Path = REPO_ROOT, now=None) -> dict:
+    """Freeze a draft: refuses a manifest that already carries a digest.
+
+    Null pins (task set, key, policy sources, price sheets) are filled from the
+    current files first, so preparing a new manifest needs no hand-computed digest.
+    """
+    if doc.get("manifest_sha256") is not None:
+        _refuse("manifest is already frozen; a changed plan is a new manifest file with a new id")
+    doc = _fill_pins(doc, root)
+    validate_manifest(doc, root, require_frozen=False)
+    frozen = copy.deepcopy(doc)
+    frozen["status"] = "frozen"
+    frozen["frozen_at"] = (now or datetime.now(timezone.utc)).isoformat()
+    frozen["schedule_sha256"] = cp.canonical_sha256(derive_schedule(frozen))
+    frozen["manifest_sha256"] = manifest_digest(frozen)
+    validate_manifest(frozen, root)
+    return frozen
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Validate, freeze or print a comparison trial manifest")
+    parser.add_argument("command", choices=["check", "freeze", "schedule"])
+    parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "freeze":
+            doc = cp.read_json(args.manifest)
+            frozen = freeze(doc)
+            args.manifest.write_text(json.dumps(frozen, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+            print(f"frozen {frozen['manifest_id']}: manifest_sha256 {frozen['manifest_sha256']}")
+            return 0
+        doc, checked = load_manifest(args.manifest)
+        if args.command == "schedule":
+            print(json.dumps(checked["schedule"], indent=1))
+            return 0
+        print(f"manifest {doc['manifest_id']} OK: {len(doc['profiles'])} profiles, {doc['repeats']} repeats, "
+              f"{len(doc['order_conditions'])} order conditions, {len(checked['schedule'])} cells, "
+              f"manifest_sha256 {doc['manifest_sha256']}")
+        return 0
+    except (ManifestError, cp.PacketError) as error:
+        print(f"comparison_manifest: REFUSED - {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

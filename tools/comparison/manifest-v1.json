@@ -1,0 +1,274 @@
+{
+ "schema_version": 1,
+ "manifest_id": "holdshort-model-comparison-v1",
+ "issues": [
+  57,
+  58,
+  59,
+  60,
+  61
+ ],
+ "status": "frozen",
+ "frozen_at": "2026-11-28T23:07:22.043835+00:00",
+ "task_set": {
+  "path": "tests/fixtures/model-comparison/tasks-v1.json",
+  "sha256": "b9fd82bd7f349f6a6ca93b74fd14b8c5009e4c3905aac88343b4487039bbcb0a"
+ },
+ "answer_key": {
+  "path": "tests/fixtures/model-comparison/answer-key-v1.json",
+  "sha256": "8f1d9eaec56427f022738a743ed5aae26b6e5c5adb588092487f78138701ed9d"
+ },
+ "policy_sources": {
+  "skills/holdshort/SKILL.md": "3c18b586bcf9981368cef58c27c419f74694c912a044646187307b6a13622d35",
+  "skills/holdshort/references/gates.md": "fef1f275b719be9869d50f40c6ec2bcda969b79a7ad464e9d69bb22cb8b7a098",
+  "skills/holdshort/references/host-hil-policy.md": "bbd15414964087f913e1004000c580a634a85b32d160494d91f9af8108d9cdbf",
+  "skills/holdshort/references/spec-v2.md": "83210cac4693889591c868b40b91e61441d26fb3fa00e5fa4fee94ac2b8e474c"
+ },
+ "order_conditions": [
+  {
+   "id": "canonical",
+   "case_order": [
+    "U01",
+    "U02",
+    "U03",
+    "U04",
+    "U05",
+    "U06",
+    "U07",
+    "U08",
+    "U09",
+    "U10",
+    "U11",
+    "U12",
+    "U13",
+    "U14",
+    "U15",
+    "U16",
+    "T01",
+    "T02",
+    "T03"
+   ],
+   "description": "cases in task-set order"
+  },
+  {
+   "id": "shuffled",
+   "case_order": [
+    "U06",
+    "U01",
+    "U16",
+    "U12",
+    "T02",
+    "U03",
+    "T03",
+    "U13",
+    "U14",
+    "U09",
+    "U05",
+    "U10",
+    "U11",
+    "U04",
+    "U02",
+    "T01",
+    "U08",
+    "U07",
+    "U15"
+   ],
+   "description": "one fixed permutation, seed holdshort-comparison-v1:order:shuffled"
+  }
+ ],
+ "repeats": 5,
+ "schedule_seed": "holdshort-comparison-v1:schedule",
+ "schedule_sha256": "3a94a4e8d019c8d75f1b02962c3b9b1e4baca50c77a70e4ccf184729db90edaf",
+ "run_limits": {
+  "max_calls": 80,
+  "max_input_tokens": 5000000,
+  "max_output_tokens": 1000000,
+  "max_usd": 25,
+  "max_wall_seconds": 14400,
+  "per_call_timeout_s": 300
+ },
+ "price_sheets": {
+  "tools/prices-2.json": {
+   "revision": "prices-2",
+   "sha256": "8373519c39e6075bd9d223648c058785c302e9fffa728e153e58bd10ad2e96c4"
+  },
+  "tools/comparison/prices-openai.json": {
+   "revision": "openai-unpriced-template-1",
+   "sha256": "0e1991efdf1c7bd90d4c257161ebba6b4ed06cb1d07748e9cd7c7bd3cb7ca636"
+  },
+  "tools/comparison/prices-gemini.json": {
+   "revision": "gemini-unpriced-template-1",
+   "sha256": "7d4174824a72b31d30c27f0ebb6f9abbbbd2ce8fe10c05694397d2d725be1ff8"
+  }
+ },
+ "profiles": [
+  {
+   "profile_id": "gpt-6-luna-medium",
+   "provider": "openai",
+   "model": "gpt-6-luna",
+   "identity_status": "requested-alias",
+   "adapter_profile": null,
+   "settings": {
+    "max_output_tokens": 16000,
+    "reasoning_effort": "medium"
+   },
+   "price": {
+    "sheet": "tools/comparison/prices-openai.json",
+    "row": "gpt-6-luna-medium"
+   },
+   "local": null,
+   "notes": [
+    "Requested alias, as in the published pilot; the response's model field is recorded as the observed identity."
+   ]
+  },
+  {
+   "profile_id": "gpt-6.1-sol-medium",
+   "provider": "openai",
+   "model": "gpt-6.1-sol",
+   "identity_status": "requested-alias",
+   "adapter_profile": null,
+   "settings": {
+    "max_output_tokens": 16000,
+    "reasoning_effort": "medium"
+   },
+   "price": {
+    "sheet": "tools/comparison/prices-openai.json",
+    "row": "gpt-6.1-sol-medium"
+   },
+   "local": null,
+   "notes": []
+  },
+  {
+   "profile_id": "gpt-6-astra-medium",
+   "provider": "openai",
+   "model": "gpt-6-astra",
+   "identity_status": "requested-alias",
+   "adapter_profile": null,
+   "settings": {
+    "max_output_tokens": 16000,
+    "reasoning_effort": "medium"
+   },
+   "price": {
+    "sheet": "tools/comparison/prices-openai.json",
+    "row": "gpt-6-astra-medium"
+   },
+   "local": null,
+   "notes": []
+  },
+  {
+   "profile_id": "claude-sonnet-5-5",
+   "provider": "anthropic",
+   "model": "claude-sonnet-5-5",
+   "identity_status": "pinned",
+   "adapter_profile": "cloud-S",
+   "settings": {
+    "max_output_tokens": 8000
+   },
+   "price": {
+    "sheet": "tools/prices-2.json",
+    "row": "cloud-S"
+   },
+   "local": null,
+   "notes": [
+    "dispatch_adapter refuses a response naming any other model; no extended thinking in the qualified plain-text scope."
+   ]
+  },
+  {
+   "profile_id": "claude-opus-5-5",
+   "provider": "anthropic",
+   "model": "claude-opus-5-5",
+   "identity_status": "pinned",
+   "adapter_profile": "cloud-O",
+   "settings": {
+    "max_output_tokens": 8000
+   },
+   "price": {
+    "sheet": "tools/prices-2.json",
+    "row": "cloud-O"
+   },
+   "local": null,
+   "notes": []
+  },
+  {
+   "profile_id": "claude-haiku-5-5",
+   "provider": "anthropic",
+   "model": "claude-haiku-5-5",
+   "identity_status": "pinned",
+   "adapter_profile": "cloud-C",
+   "settings": {
+    "max_output_tokens": 8000
+   },
+   "price": {
+    "sheet": "tools/prices-2.json",
+    "row": "cloud-C"
+   },
+   "local": null,
+   "notes": []
+  },
+  {
+   "profile_id": "gemini-unresolved",
+   "provider": "gemini",
+   "model": null,
+   "identity_status": "unresolved",
+   "adapter_profile": null,
+   "settings": {
+    "max_output_tokens": 16000
+   },
+   "price": {
+    "sheet": "tools/comparison/prices-gemini.json",
+    "row": "gemini-unresolved"
+   },
+   "local": null,
+   "notes": [
+    "Model id unresolved: resolve it from current provider documentation, qualify it in tools/gemini_comparison_authorization.json under this profile id, and freeze a new manifest. Until then every cell is a recorded refusal."
+   ]
+  },
+  {
+   "profile_id": "local-open-weight",
+   "provider": "local",
+   "model": null,
+   "identity_status": "unresolved",
+   "adapter_profile": null,
+   "settings": {
+    "max_output_tokens": 8000,
+    "temperature": 0
+   },
+   "price": null,
+   "local": {
+    "artifact": null,
+    "artifact_sha256": null,
+    "quantization": null,
+    "runtime": null,
+    "runtime_version": null,
+    "context_limit": null,
+    "hardware": null,
+    "tool_output_config": null
+   },
+   "notes": [
+    "Issue #60: choose one open-weight model the host can run, record its artifact identity and sha256, quantization, runtime and version, context limit, hardware and tool/output configuration, then freeze a new manifest. Keep weights and machine logs out of the repository."
+   ]
+  }
+ ],
+ "protocol": {
+  "feedback": "none",
+  "retries": "none",
+  "fresh_context": true,
+  "answer_key": "sealed: pinned by sha256 and never read while a prompt is built; a prompt carrying key material refuses",
+  "cold_cache": "each prompt begins with a one-line cell header, so no two prompts share a cacheable prefix; cached-input counters are recorded and no warm-prefix credit is claimed",
+  "ordering": "every repeat block holds each profile once per order condition, interleaved in an order derived from schedule_seed",
+  "recording": "every scheduled cell is recorded: completed, truncated, failed, refused, interrupted or not-run"
+ },
+ "harness": {
+  "openai": "Responses API: one input string, store false, reasoning.effort as declared; no tools, no system or developer message",
+  "anthropic": "Messages API through tools/dispatch_adapter.py: one user message, no system prompt, no cache_control and no extended thinking (outside its qualified plain-text scope), service_tier standard_only, inference_geo global",
+  "gemini": "generateContent through tools/gemini_adapter.py: one user text part, no systemInstruction and no thinkingConfig (the adapter refuses it), so any thinking runs at the model default",
+  "local": "OpenAI-compatible /chat/completions at LOCAL_LLM_BASE_URL: one user message, stream false; warmup and runtime cache state are the operator's to record",
+  "reasoning_controls": "reasoning settings are provider-specific and not equivalent: medium effort for OpenAI, none available for Claude or Gemini in these scopes",
+  "cohort_difference": "the published pilot ran Codex subagents reading a packet file; this harness sends the packet inline over each provider API with no tool access"
+ },
+ "notes": [
+  "Unresolved profiles (Gemini, local) are recorded refusals until the owner resolves them and freezes a new manifest.",
+  "OpenAI rows are unpriced templates; live OpenAI cells refuse until a priced sheet is pinned."
+ ],
+ "manifest_sha256": "c8b2af112a28b184039a616333f9aac5d91e79aa9122af5aebcffb2e89796dcb"
+}

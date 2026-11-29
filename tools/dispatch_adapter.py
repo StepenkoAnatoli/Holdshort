@@ -154,6 +154,7 @@ def build_dispatch_fn(
     timeout_s: float = REQUEST_TIMEOUT_S,
     transport: Optional[Callable[[dict, str, str], Tuple[int, int]]] = None,
     count_transport: Optional[Callable[[dict, str, str], int]] = None,
+    complete_transport: Optional[Callable[[dict, str, str], dict]] = None,
     qualification_path: Path = QUALIFICATION_PATH,
     prices_path: Path = PRICES_PATH,
     now_fn: Callable[[], float] = time.time,
@@ -166,6 +167,12 @@ def build_dispatch_fn(
 
     Custom send transports own their qualification and accounting contract.
     They retain the three-argument interface and never get a real count fallback.
+
+    `dispatch_fn.complete(profile_id, request)` sends the same payload and returns
+    the provider document after the same payload and usage checks, for callers
+    that grade the answer text (tools/comparison_transports.py). A custom send
+    transport gets no real completion fallback either: `complete` then needs its
+    own `complete_transport`.
     """
     if type(timeout_s) not in (int, float):
         raise DispatchRefused("timeout_s must be a finite positive number")
@@ -184,6 +191,8 @@ def build_dispatch_fn(
             raise DispatchRefused("real dispatch requires a positive integer output ceiling")
         billing = _BillingContext(qualification_path, prices_path, now_fn)
         transport = partial(_http_transport, timeout_s=timeout_s, _qualification=billing)
+        if complete_transport is None:
+            complete_transport = partial(_http_complete, timeout_s=timeout_s, _qualification=billing)
         if count_transport is None:
             count_transport = partial(_http_count_transport, timeout_s=timeout_s, _qualification=billing)
     else:
@@ -202,7 +211,10 @@ def build_dispatch_fn(
             billing.profile(profile_id, max_tokens)
         return model
 
-    def dispatch_fn(profile_id: str, request: str) -> Tuple[int, int]:
+    def send_payload(profile_id: str, request: str) -> Tuple[dict, str]:
+        # The one request shape this adapter sends: a single user message, no system
+        # prompt and no cache_control (CLAUDE.md). _BillingContext.payload() refuses
+        # any other key set before a real request.
         model = model_for(profile_id)
         payload = {
             "model": model,
@@ -211,7 +223,18 @@ def build_dispatch_fn(
         }
         if billing is not None:
             payload.update(service_tier="standard_only", inference_geo="global", stream=False)
+        return payload, model
+
+    def dispatch_fn(profile_id: str, request: str) -> Tuple[int, int]:
+        payload, model = send_payload(profile_id, request)
         return transport(payload, model, key)
+
+    def complete(profile_id: str, request: str) -> dict:
+        if complete_transport is None:
+            # a mocked send transport must never fall through to a real completion request
+            raise DispatchRefused("no completion transport wired — refusing to send")
+        payload, model = send_payload(profile_id, request)
+        return complete_transport(payload, model, key)
 
     def count_tokens(profile_id: str, request: str) -> int:
         model = model_for(profile_id)
@@ -230,6 +253,7 @@ def build_dispatch_fn(
     # the output ceiling and input count the dispatcher prices into its pre-send reservation
     dispatch_fn.max_tokens = max_tokens
     dispatch_fn.count_tokens = count_tokens
+    dispatch_fn.complete = complete
     if billing is not None:
         dispatch_fn.input_token_ceiling = lambda profile_id: billing.profile(profile_id, max_tokens)["input_token_ceiling"]
         dispatch_fn.qualification_scope = bq.QUALIFICATION_SCOPE
@@ -284,6 +308,13 @@ def _http_count_transport(payload: dict, model: str, key: str,
 
 def _http_transport(payload: dict, model: str, key: str,
                     *, timeout_s: float = REQUEST_TIMEOUT_S, _qualification=None) -> Tuple[int, int]:
+    doc = _http_complete(payload, model, key, timeout_s=timeout_s, _qualification=_qualification)
+    return doc["usage"]["input_tokens"], doc["usage"]["output_tokens"]
+
+
+def _http_complete(payload: dict, model: str, key: str,
+                   *, timeout_s: float = REQUEST_TIMEOUT_S, _qualification=None) -> dict:
+    """Send one qualified request; return the document only once its usage passed every check."""
     qualification = _qualification or _BillingContext()
     limit = qualification.payload(payload, model)
     doc = _post("/v1/messages", payload, key, timeout_s=timeout_s)
@@ -314,9 +345,7 @@ def _http_transport(payload: dict, model: str, key: str,
             or ("thinking_tokens" in details and (type(details["thinking_tokens"]) is not int
                 or not 0 <= details["thinking_tokens"] <= usage["output_tokens"]))):
         raise DispatchRefused("provider output usage details are invalid; usage is unknown")
-    in_toks = usage["input_tokens"]
-    out_toks = usage["output_tokens"]
-    return in_toks, out_toks
+    return doc
 
 
 def main(argv=None) -> int:
