@@ -1547,7 +1547,8 @@ function usageLearning(cfg, readings, records) {
 // calibration evidence (host-policy-2): graded calibration runs in <trace>/calibration-<n>/observations.json, counted per
 // (profile, category) apart from the outcomes. They never enter the ledger and never make a proposal: proposals stay
 // outcome-based, and qualification from calibration is the lead's, under the qualification rules (README).
-// The tasks and the categories they represent: the pin task is pin-tests (rule 4), the fix task fix, the review task review.
+// The tasks and the categories they represent: the pin task is pin-tests (rule 4), the fix task fix, the review task review
+// (the fixed mapping; since host-policy-7 a task object's own category takes its place, G2 below).
 // Each reads a grade: 'pass' | 'partial' | 'fail' | 'ungraded', or null when the observation does not carry the task (not
 // run: calibration-2's review-only profiles have pin and fix null). Pin and fix carry a boolean score in both runs; the
 // review grade is calibration-1's boolean review-grade.score or calibration-2's three-valued review-grade.result
@@ -1561,9 +1562,39 @@ function reviewGrade(o) {
   return scoreGrade(g);
 }
 // D8: a task object (pin, fix, review) may carry "tier": "T2" | "T3" (run 4 will); absent or T1 counts as today, a tier
-// counts apart under '<category>@T<k>'
-const CALIBRATION_TASKS = [['pin-tests', (o) => scoreGrade(o?.pin), (o) => o?.pin?.tier], ['fix', (o) => scoreGrade(o?.fix), (o) => o?.fix?.tier], ['review', reviewGrade, (o) => o?.review?.tier]];
+// counts apart under '<category>@T<k>'.
+// host-policy-7 (G2, FU-4): each task object may also carry "category", which counts its grade under that category in
+// place of the fixed mapping. The calibration kit (tools/calibration/observations.py, K1) writes the pin's, fix's and
+// gate's on their task objects and the review's on review-grade, beside its tier; so the review's tier is read there too
+// (on the candidate's review object, D8's first place, when review-grade carries none), and so is the review's category
+// (sr-policy-7 fix 1, RP7-3: a category on the review object is validated, never ignored). Absent, the fixed mapping
+// applies (runs 1-3 print unchanged); a category the policy does not define, or a non-string one, refuses the run, never a
+// silent fallback. The gate task (run 4, K3) has no fixed mapping: a gate task object without a category refuses the run.
+// A pin, fix or gate that is neither a task object nor null (true, a string, an array) refuses the run too (RP7-4).
+// Each entry: the task's name in messages, the object that carries its grade, whether that must be a task object or null
+// (scored), the fixed mapping (null: none), its grade, its tier, and its category with the key it was read from
+const taskTier = (g, legacy) => (isObject(g) && g.tier !== undefined ? g.tier : legacy?.tier);
+const taskCat = (key) => (o) => ({ key, value: o?.[key]?.category });
+const reviewCat = (o) => (isObject(o?.['review-grade']) && o['review-grade'].category !== undefined ? { key: 'review-grade', value: o['review-grade'].category } : { key: 'review', value: o?.review?.category });
+const CALIBRATION_TASKS = [
+  { name: 'pin-tests', key: 'pin', scored: true, fixed: 'pin-tests', grade: (o) => scoreGrade(o?.pin), tier: (o) => o?.pin?.tier, category: taskCat('pin') },
+  { name: 'fix', key: 'fix', scored: true, fixed: 'fix', grade: (o) => scoreGrade(o?.fix), tier: (o) => o?.fix?.tier, category: taskCat('fix') },
+  { name: 'review', key: 'review-grade', scored: false, fixed: 'review', grade: reviewGrade, tier: (o) => taskTier(o?.['review-grade'], o?.review), category: reviewCat },
+  { name: 'gate', key: 'gate', scored: true, fixed: null, grade: (o) => scoreGrade(o?.gate), tier: (o) => o?.gate?.tier, category: taskCat('gate') }
+];
 const CALIBRATION_SUFFIXES = ['', '@T2', '@T3'];
+// the category a graded task counts under: its task object's, else the fixed mapping; a refusal names the observation
+// and the key
+function taskCategory(policy, task, o, where) {
+  const { key, value: c } = task.category(o);
+  if (c === undefined) {
+    if (task.fixed === null) throw new RouterError(4, `${where.run}/observations.json: observation ${JSON.stringify(where.key)} ${task.key}.category is absent: a gate task object names its category (no positional mapping); refusing to rate (${where.path})`);
+    return task.fixed;
+  }
+  if (typeof c !== 'string') throw new RouterError(4, `${where.run}/observations.json: observation ${JSON.stringify(where.key)} ${key}.category ${JSON.stringify(c)} is not a string; refusing to rate (${where.path})`);
+  if (!Object.hasOwn(policy.categories, c)) throw new RouterError(4, `${where.run}/observations.json: observation ${JSON.stringify(where.key)} ${key}.category ${JSON.stringify(c)} is not a category of the policy; refusing to rate (${where.path})`);
+  return c;
+}
 
 function calibrationEvidence(policy, traceDir) {
   if (!existsSync(traceDir)) return null;
@@ -1591,11 +1622,14 @@ function calibrationEvidence(policy, traceDir) {
       const name = isStr(o?.profile) ? o.profile : key;
       const pr = policy.profiles.find((p) => p.model === model && p.effort === name.split('-').pop());
       const label = pr ? pr.id : `${name} (no policy profile)`;
-      for (const [cat, grade, tierOf] of CALIBRATION_TASKS) {
-        const g = grade(o);
+      for (const task of CALIBRATION_TASKS) {
+        const v = o[task.key];
+        if (task.scored && v !== undefined && v !== null && !isObject(v)) throw new RouterError(4, `${run}/observations.json: observation ${JSON.stringify(key)} ${task.key} ${JSON.stringify(v)} is not a task object (an object, or null when the task was not run); refusing to rate (${path})`);
+        const g = task.grade(o);
         if (g === null) continue; // the task was not run for this profile: nothing to count
-        const t = tierOf(o);
-        if (t !== undefined && !TIERS.includes(t)) throw new RouterError(4, `${run}/observations.json: observation ${JSON.stringify(key)} ${cat} tier ${JSON.stringify(t)} is not T1, T2 or T3; refusing to rate (${path})`);
+        const t = task.tier(o);
+        if (t !== undefined && !TIERS.includes(t)) throw new RouterError(4, `${run}/observations.json: observation ${JSON.stringify(key)} ${task.name} tier ${JSON.stringify(t)} is not T1, T2 or T3; refusing to rate (${path})`);
+        const cat = taskCategory(policy, task, o, { run, key, path });
         const k = t === undefined || t === 'T1' ? cat : `${cat}@${t}`;
         const c = ((profiles[label] ??= {})[k] ??= { pass: 0, partial: 0, fail: 0, ungraded: 0 });
         c[g] += 1;
@@ -1604,9 +1638,12 @@ function calibrationEvidence(policy, traceDir) {
       }
     }
   }
+  // the fixed three first, in their order (runs 1-3 print as before), then the policy's other categories in policy order
+  const fixed = CALIBRATION_TASKS.map((t) => t.fixed).filter(Boolean);
+  const order = [...fixed, ...Object.keys(policy.categories).filter((c) => !fixed.includes(c))];
   const lines = [];
   for (const label of Object.keys(profiles).sort()) {
-    for (const [cat] of CALIBRATION_TASKS) {
+    for (const cat of order) {
       for (const suffix of CALIBRATION_SUFFIXES) {
         const k = `${cat}${suffix}`;
         const c = profiles[label][k];

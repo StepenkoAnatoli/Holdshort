@@ -11,11 +11,16 @@ Each folder is checked under eight named rules:
   (a) protocol-frozen           the protocol is frozen with its run id recorded
   (b) prongs-declared           the protocol's classification prongs equal the prongs the adjudication's lens schema carried
   (c) scores-derivable          scores.json is what observations.json gives under the declared prongs (or the folder's
-                                own stated pass rules, for a legacy run)
+                                own stated pass rules, for a legacy run); a kit run's gate cells too
   (d) fewer-prong-pass-flagged  a review PASS that holds only because a prong is missing carries
                                 would_fail_under_three_prong: true and is excluded from every pass count the folder states
-  (e) pin-category-mapping      scores.json category_mapping.pin is pin-tests (the host's rule 4, not the protocol's label)
-  (f) judging-profile-named     the judging profile is named with its qualification, or with the bootstrap limitation line
+  (e) pin-category-mapping      scores.json category_mapping.pin is pin-tests (the host's rule 4, not the protocol's label);
+                                in a kit run, a pin, fix, review or gate mapping may instead be a category the host policy
+                                defines that every task object of the case in observations.json carries (host-policy-7), a
+                                null pin, fix or review mapping is the fixed one, and a gate case, which has no fixed
+                                mapping, names one
+  (f) judging-profile-named     the judging profile is named with its qualification, or with the bootstrap limitation line;
+                                null in a kit run with no review case (it judges nothing)
   (g) relayed-chat-statement    the relayed operator text is recorded verbatim, or null with the harness statement
   (h) no-secrets-or-bodies      no file matches tools/check_secrets.py's patterns; no prompt body, journal or transcript
 
@@ -47,6 +52,11 @@ FORBIDDEN_NAMES = (re.compile(r".*\.prompt.*", re.I), re.compile(r"journal\.json
 BINARY = {".png", ".jpg", ".jpeg", ".gif", ".zip", ".pdf", ".woff", ".woff2", ".ico"}
 FOLDER_NAME = re.compile(r"^(?P<host>.+?)-calibration(?:-(?P<n>[1-9]\d*))?$")
 CASES = ("pin", "fix", "review")
+# rule e under host-policy-7: the categories a kit run's task object may carry are the host policy's, the ones
+# hosts/claude-code/route.mjs `rate` counts under; the fixed mapping of the pin, fix and review cases (a gate case has none)
+POLICY = ROOT / "hosts" / "claude-code" / "host-policy.json"
+FIXED_CATEGORY = {"pin": "pin-tests", "fix": "fix", "review": "review"}
+TASK_OBJECT = {"review": "review-grade"}  # the observation key that carries a case's category, where it is not the case
 
 
 def _load(path: Path, name: str):
@@ -334,7 +344,9 @@ def kit_scores(r: Report, obs: dict, lenses: dict, declared) -> dict:
         if not isinstance(s, dict):
             r.fail(rule, f"profile {p} in scores.json is not an object")
             continue
-        for case in ("pin", "fix"):
+        # a gate cell (calibration run 4) is graded mechanically like pin and fix, so it is derived the same way: the table
+        # counts it (sr-policy-7 fix 1, RP7-1)
+        for case in ("pin", "fix", "gate"):
             t = o.get(case)
             if t is None and s.get(case) is None:
                 continue
@@ -398,27 +410,95 @@ def kit_fewer_prong(r: Report, three: dict, declared) -> None:
     check_stated_count(r, len(passes), flagged)
 
 
-def pin_mapping(r: Report, legacy: bool) -> None:
+def policy_categories() -> set:
+    """The categories the host policy defines; a policy that cannot be read fails the rule that needs it."""
+    try:
+        cats = json.loads(POLICY.read_text(encoding="utf-8")).get("categories")
+    except (OSError, ValueError, AttributeError) as e:
+        raise Malformed(f"the host policy ({label(POLICY)}) cannot be read ({e.__class__.__name__}), so a task object's category cannot be checked")
+    if not isinstance(cats, dict):
+        raise Malformed(f"the host policy ({label(POLICY)}) has no categories object, so a task object's category cannot be checked")
+    return set(cats)
+
+
+def task_category(case: str, o: dict) -> dict:
+    """The category a graded task counts under in route.mjs rate, as {"category": value}, or {} when none is carried (the
+    fixed mapping applies). The review's is review-grade's, else, when review-grade carries none, the candidate's review
+    object's: the router's precedence exactly (sr-policy-7 fix 2)."""
+    task = o.get(TASK_OBJECT.get(case, case))
+    if "category" in task:
+        return {"category": task["category"]}
+    legacy = o.get("review") if case == "review" else None
+    return {"category": legacy["category"]} if isinstance(legacy, dict) and "category" in legacy else {}
+
+
+def case_mapping(r: Report, case: str, mapped, obs) -> None:
+    """A kit run's category_mapping.<case>: the fixed mapping, or a host-policy category that every task object of the
+    case carries. A task object that carries a category other than the mapping fails either way. Null, which the kit
+    writes when its manifest names no category for the case, is the fixed mapping for pin, fix and review, the one rate
+    and the table apply to a task object with no category; a gate has none (sr-policy-7 fix 1, RP7-2)."""
+    rule = "pin-category-mapping"
+    if not isinstance(mapped, str) and not (mapped is None and case in FIXED_CATEGORY):
+        r.fail(rule, f"category_mapping.{case} is {mapped!r}, not a category name")
+        return
+    tasks = {p: task_category(case, o) for p, o in (obs if isinstance(obs, dict) else {}).items()
+             if isinstance(o, dict) and isinstance(o.get(TASK_OBJECT.get(case, case)), dict)}
+    differ = [(p, t["category"]) for p, t in tasks.items() if "category" in t and t["category"] != mapped]
+    if differ:
+        p, c = differ[0]
+        r.fail(rule, f"category_mapping.{case} is {mapped!r}, but the {case} task object of {p} in observations.json carries {c!r}: "
+                     "the mapping is the task object's category (host-policy-7), not the protocol's label")
+        return
+    if mapped is None or mapped == FIXED_CATEGORY.get(case):
+        return
+    if mapped not in policy_categories():
+        r.fail(rule, f"category_mapping.{case} is {mapped!r}, which the host policy ({label(POLICY)}) does not define"
+                     + (" (the host's rule 4: the pin case is pin-tests unless its task objects carry a category the policy defines)" if case == "pin" else ""))
+        return
+    bare = [p for p, t in tasks.items() if "category" not in t]
+    if bare:
+        r.fail(rule, f"category_mapping.{case} is {mapped!r}, but the {case} task object of {bare[0]} in observations.json carries no category: "
+                     f"a mapping other than the fixed one stands on the task objects, never on the label alone")
+
+
+def pin_mapping(r: Report, legacy: bool, obs=None) -> None:
     rule = "pin-category-mapping"
     mapping = r.scores.get("category_mapping")
-    has_pin = any(isinstance(s, dict) and s.get("pin") is not None for s in profiles_of(r).values())
+    has = lambda case: any(isinstance(s, dict) and s.get(case) is not None for s in profiles_of(r).values())  # noqa: E731
     if not isinstance(mapping, dict) or "pin" not in mapping:
-        if not has_pin:
-            return
-        if legacy:
-            label_ = next((c.get("category") for c in cases_of(r) if isinstance(c, dict) and c.get("id") == "pin"), None)
-            r.limit(rule, f"legacy run: scores.json records no category_mapping; the protocol labels the pin case {label_}; "
-                          "the table reads it as pin-tests under the host's rule 4 (run 3 amendment A-2)")
-        else:
-            r.fail(rule, "scores.json records no category_mapping.pin")
-        return
-    if mapping.get("pin") != "pin-tests":
+        if has("pin"):
+            if legacy:
+                label_ = next((c.get("category") for c in cases_of(r) if isinstance(c, dict) and c.get("id") == "pin"), None)
+                r.limit(rule, f"legacy run: scores.json records no category_mapping; the protocol labels the pin case {label_}; "
+                              "the table reads it as pin-tests under the host's rule 4 (run 3 amendment A-2)")
+            else:
+                r.fail(rule, "scores.json records no category_mapping.pin")
+    elif legacy and mapping.get("pin") != "pin-tests":
         r.fail(rule, f"category_mapping.pin is {mapping.get('pin')!r}, not pin-tests (the host's rule 4; the protocol's label is not the mapping)")
+    if legacy:
+        return
+    # a kit run (host-policy-7, FU-1): pin, fix, review and gate each by the mapping and its task objects (the review's
+    # on review-grade, where the kit writes its category, else on the candidate's review object, as rate reads it)
+    mapping = mapping if isinstance(mapping, dict) else {}
+    for case in ("pin", "fix", "review", "gate"):
+        if case in mapping:
+            case_mapping(r, case, mapping[case], obs)
+        elif case == "gate" and has("gate"):
+            r.fail(rule, "scores.json records no category_mapping.gate: a gate case has no fixed mapping, so it names its category (host-policy-7)")
 
 
 def kit_judging(r: Report) -> None:
     rule = "judging-profile-named"
     j = r.protocol.get("judging_profile")
+    if j is None and "judging_profile" in r.protocol:
+        # FU-2: a run with no review case judges nothing (pin, fix and gate are graded mechanically), so it may record
+        # null, as the kit's launch step allows; with a review case, in the protocol or graded in scores.json, it may not
+        graded = [p for p, sc in profiles_of(r).items() if isinstance(sc, dict) and sc.get("review") is not None]
+        if any(isinstance(c, dict) and c.get("id") == "review" for c in cases_of(r)):
+            r.fail(rule, "judging_profile is null, but the protocol has a review case: its grader, clustering and lenses need one (Item 3.3)")
+        elif graded:
+            r.fail(rule, f"judging_profile is null, but scores.json grades a review cell ({', '.join(graded)}): its grader, clustering and lenses need one (Item 3.3)")
+        return
     if not isinstance(j, dict):
         r.fail(rule, "the protocol names no judging_profile")
         return
@@ -478,7 +558,7 @@ def check_kit(r: Report, obs, adjudication) -> None:
     r.review_prongs = declared
     if r.scores:
         guarded(r, "fewer-prong-pass-flagged", kit_fewer_prong, r, three, declared)
-        guarded(r, "pin-category-mapping", pin_mapping, r, False)
+        guarded(r, "pin-category-mapping", pin_mapping, r, False, obs)
     guarded(r, "judging-profile-named", kit_judging, r)
     guarded(r, "relayed-chat-statement", kit_relayed, r)
 

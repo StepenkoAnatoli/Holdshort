@@ -6,7 +6,9 @@ every write goes to a temporary directory. Nothing here calls a provider, reads 
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import re
 import shutil
@@ -258,6 +260,126 @@ class Gate(unittest.TestCase):
         review = rows(out.read_text(encoding="utf-8"))[("fixture-host", "beta-max", "review")]
         self.assertEqual((run_column(review, 1), review["passes"]), ("PASS (judge not qualified)", "0 of 1"))
 
+
+    # FU-3: a gate cell (calibration run 4, K3) counts in the table under the category its task object names; the
+    # check's rule e holds the mapping to the task objects, and a gate with no category is refused (host-policy-7 G2)
+    def gate_folder(self, name: str, mapping=True) -> Path:
+        folder = self.root / name / "fixture-host-calibration-1"
+        shutil.copytree(FIXTURES / "pass" / "fixture-host-calibration-1", folder)
+        obs = json.loads((folder / "observations.json").read_text())
+        obs["alpha-low"]["gate"] = {"score": False, "tier": "T2", "category": "docs-mechanical", "gateExit": 1, "committed": True, "commits": 1}
+        (folder / "observations.json").write_text(json.dumps(obs, indent=1) + "\n")
+        scores = json.loads((folder / "scores.json").read_text())
+        scores["profiles"]["alpha-low"]["gate"] = {"pass": False, "tier": "T2", "estimate": dict(scores["profiles"]["alpha-low"]["pin"]["estimate"]), "committed": True}
+        if mapping:
+            scores["category_mapping"]["gate"] = "docs-mechanical"
+        (folder / "scores.json").write_text(json.dumps(scores, indent=1) + "\n")
+        return folder
+
+    def test_a_gate_cell_counts_under_its_category(self):
+        folder = self.gate_folder("g")
+        out = self.root / "out.md"
+        p = run_tool("--table", str(out), str(folder))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        r = rows(out.read_text(encoding="utf-8"))
+        self.assertEqual(set(r), {("fixture-host", "alpha-low", "pin-tests"), ("fixture-host", "alpha-low", "fix"),
+                                  ("fixture-host", "alpha-low", "docs-mechanical"), ("fixture-host", "beta-max", "review")})
+        gate = r[("fixture-host", "alpha-low", "docs-mechanical")]
+        self.assertEqual((run_column(gate, 1), gate["passes"], gate["tier"], gate["adjudication"], gate["caveats"]), ("FAIL", "0 of 1", "T2", "mechanical", "-"))
+        # the gate row follows the fixed three, and the pass fixture's rows are unchanged
+        text = out.read_text(encoding="utf-8")
+        self.assertLess(text.index("| alpha-low | alpha | low | not named | fix |"), text.index("| alpha-low | alpha | low | not named | docs-mechanical |"))
+        base = rows(load_tool().generate([FIXTURES / "pass" / "fixture-host-calibration-1"]))
+        self.assertEqual({k: v for k, v in r.items() if k[2] != "docs-mechanical"}, base)
+
+    def test_a_gate_cell_with_no_category_is_refused(self):
+        folder = self.gate_folder("n", mapping=False)
+        # the check refuses it first (rule e), so the CLI writes nothing
+        out = self.root / "out.md"
+        p = run_tool("--table", str(out), str(folder))
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("pin-category-mapping: scores.json records no category_mapping.gate", p.stdout)
+        self.assertFalse(out.exists())
+        # and the table refuses it on its own, whatever reports it is handed
+        tool = load_tool()
+        with self.assertRaises(tool.Refused) as e:
+            tool.generate(reports=[tool.CHECK.check_folder(folder)])
+        self.assertIn("gate cell of alpha-low, but scores.json names no category_mapping.gate", str(e.exception))
+        # the CLI says so and writes nothing, should a report reach it without the check's failure
+        def accepted(folders):
+            reports = [tool.CHECK.check_folder(f) for f in folders]
+            for r in reports:
+                r.failures.clear()
+            return reports
+        tool.CHECK.check_folders = accepted
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = tool.main(["--table", str(out), str(folder)])
+        self.assertEqual(code, 1)
+        self.assertIn("qualification_table: refused: ", buf.getvalue())
+        self.assertIn("nothing written", buf.getvalue())
+        self.assertFalse(out.exists())
+
+
+    # sr-policy-7 fix 1 (RP7-1): a gate PASS its observation does not give is refused by the check, so no PASS row
+    def test_a_gate_pass_its_observation_does_not_give_is_refused(self):
+        for name, gate in (("fail", {"score": False}), ("null-score", {"score": None}), ("null-gate", None)):
+            with self.subTest(name):
+                folder = self.gate_folder(name)
+                obs = json.loads((folder / "observations.json").read_text())
+                obs["alpha-low"]["gate"] = None if gate is None else {**obs["alpha-low"]["gate"], **gate}
+                (folder / "observations.json").write_text(json.dumps(obs, indent=1) + "\n")
+                scores = json.loads((folder / "scores.json").read_text())
+                scores["profiles"]["alpha-low"]["gate"]["pass"] = True
+                (folder / "scores.json").write_text(json.dumps(scores, indent=1) + "\n")
+                out = self.root / f"{name}.md"
+                p = run_tool("--table", str(out), str(folder))
+                self.assertEqual(p.returncode, 1, p.stdout)
+                self.assertIn("scores-derivable: gate:alpha-low", p.stdout)
+                self.assertFalse(out.exists())
+
+    # sr-policy-7 fix 2 (Codex review on 351ba8e, P2): a row is one case under one category, never two categories'
+    # grades pooled; the same profile's gate is docs-mechanical in run 4 and build-core in run 5, so two rows of 1 of 1
+    def kit_run(self, n: int, edit, under: str = "k") -> Path:
+        folder = self.root / under / f"r{n}" / f"fixture-host-calibration-{n}"
+        shutil.copytree(FIXTURES / "pass" / "fixture-host-calibration-1", folder)
+        obs, scores, proto = (json.loads((folder / f).read_text()) for f in ("observations.json", "scores.json", "protocol.json"))
+        edit(obs, scores)
+        scores["run_id"] = proto["run_id"] = f"run-main-{n}"
+        for f, doc in (("observations.json", obs), ("scores.json", scores), ("protocol.json", proto)):
+            (folder / f).write_text(json.dumps(doc, indent=1) + "\n")
+        return folder
+
+    def test_a_case_whose_category_varies_between_runs_gets_one_row_per_category(self):
+        def gate(category):
+            def edit(obs, scores):
+                obs["alpha-low"]["gate"] = {"score": True, "tier": "T1", "category": category, "gateExit": 0, "committed": True, "commits": 1}
+                scores["profiles"]["alpha-low"]["gate"] = {"pass": True, "tier": "T1", "estimate": dict(scores["profiles"]["alpha-low"]["pin"]["estimate"]), "committed": True}
+                scores["category_mapping"]["gate"] = category
+            return edit
+
+        def pin(category):
+            def edit(obs, scores):
+                if category is not None:
+                    obs["alpha-low"]["pin"]["category"] = category
+                    scores["category_mapping"]["pin"] = category
+            return edit
+
+        for name, case, four, five in (("gate", "gate", gate("docs-mechanical"), gate("build-core")),
+                                       ("pin", "pin", pin(None), pin("build-core"))):
+            with self.subTest(name):
+                folders = [self.kit_run(4, four, name), self.kit_run(5, five, name)]
+                out = self.root / f"{name}.md"
+                p = run_tool("--table", str(out), *map(str, folders))
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                r = rows(out.read_text(encoding="utf-8"))
+                self.assertFalse([k for k in r if " / " in k[2]], r.keys())
+                first = "docs-mechanical" if case == "gate" else "pin-tests"
+                a, b = r[("fixture-host", "alpha-low", first)], r[("fixture-host", "alpha-low", "build-core")]
+                self.assertEqual((run_column(a, 4), run_column(a, 5), a["passes"]), ("PASS", "-", "1 of 1"))
+                self.assertEqual((run_column(b, 4), run_column(b, 5), b["passes"]), ("-", "PASS", "1 of 1"))
+                fix = r[("fixture-host", "alpha-low", "fix")]  # a case whose category holds is still one row
+                self.assertEqual((run_column(fix, 4), run_column(fix, 5), fix["passes"]), ("PASS", "PASS", "2 of 2"))
 
 if __name__ == "__main__":
     sys.exit(0 if unittest.main(verbosity=2, exit=False).result.wasSuccessful() else 1)
