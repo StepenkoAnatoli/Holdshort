@@ -1616,7 +1616,8 @@ class ProviderStop(Temp):
         self.assertEqual(sorted(c["status"] for c in arena), ["completed"] + ["failed"] * 9)
 
     def test_other_http_errors_do_not_stop_the_provider(self):
-        for code in (429, 500):
+        # a 429 stops its profile (QuotaStop); a 5xx stops nothing
+        for code in (500, 503):
             with self.subTest(code=code):
                 fx = self.two_providers()
                 fx.http["arena"].respond = lambda b, code=code: http_error(code)
@@ -2833,6 +2834,54 @@ class MismatchIsNotAnAnswer(Temp):
         fx.runner(live=False).run()
         self.assertTrue(all(c["identity_source"] == "dry-run-mock" for c in fx.cells()))
         self.assertNotIn("gateway", (fx.evidence / "cells.jsonl").read_text())
+
+
+class QuotaStop(Temp):
+    """A 429 (a rate limit or an exhausted free-tier quota) before a profile's first answer stops that profile,
+    for every transport that exposes the status, Gemini included; a 503 is recorded and not retried."""
+
+    def test_a_429_before_a_profiles_first_answer_stops_that_profile(self):
+        fx = arena_fx(self, profiles=two_arena_profiles())
+        fx.http["arena"].respond = lambda b: http_error(429) if b["model"] == "gpt-6-luna" else openai_doc(
+            model=b["model"])
+        fx.runner().run()
+        luna = [c for c in fx.cells() if c["profile_id"] == "arena-test"]
+        self.assertEqual(sorted(c["status"] for c in luna), ["failed"] + ["refused"] * 9)
+        self.assertTrue(all(c["reason_code"] == "profile-stopped" and "HTTP 429" in c["reason"]
+                            for c in luna if c["status"] == "refused"))
+        self.assertEqual(sum(1 for r in fx.http["arena"].requests if r["body"]["model"] == "gpt-6-luna"), 1)
+        self.assertEqual([c["status"] for c in fx.cells() if c["profile_id"] == "arena-open-test"],
+                         ["completed"] * 10)
+
+    def test_a_429_after_an_answer_does_not_stop(self):
+        fx = arena_fx(self)
+        calls = []
+        fx.http["arena"].respond = lambda b: (calls.append(1), openai_doc(model=b["model"]) if len(calls) == 1
+                                              else http_error(429))[1]
+        fx.runner().run()
+        self.assertEqual(len(fx.http["arena"].requests), 10)
+
+    def gemini_fx(self):
+        return Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[test_profiles()[2]])
+
+    def test_a_gemini_429_stops_the_profile_and_a_503_is_recorded_without_retry(self):
+        fx = self.gemini_fx()
+        fx.http["gemini"].respond = lambda b: http_error(429)
+        fx.runner().run()
+        self.assertEqual(len(fx.http["gemini"].requests), 1)
+        self.assertEqual(sorted(c["reason_code"] for c in fx.cells()), ["adapter-refused"] + ["profile-stopped"] * 9)
+        fx = self.gemini_fx()
+        fx.http["gemini"].respond = lambda b: http_error(503)
+        fx.runner(run_id="mc-gemini-503").run()
+        self.assertEqual(len(fx.http["gemini"].requests), 10)  # one request per cell: no retry, no stop
+        self.assertTrue(all(c["status"] == "failed" and "503" in c["reason"] for c in fx.cells()))
+
+    def test_the_gemini_adapter_carries_the_http_status(self):
+        wire = ga.live_transport("k", authorization_path=self.gemini_fx().gemini_record, timeout_s=1,
+                                 opener=FakeHTTP(lambda b: http_error(429)))
+        with self.assertRaises(ga.GeminiRefused) as caught:
+            wire({"model": "gemini-test-model", "body": {}}, "gemini-test-model")
+        self.assertEqual(caught.exception.http_status, 429)
 
 
 # --------------------------------------------------------------------------- guard removal

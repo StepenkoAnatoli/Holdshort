@@ -521,7 +521,7 @@ def gemini_transport(profile_id: str, model: str, settings: dict, *, key: str, t
             known = {"input_tokens": error.input_tokens, "output_tokens": error.output_tokens}
             counters = None if known["input_tokens"] is None else {**null_counters(), **known}
             return TransportFailure(f"gemini_adapter refused: {error}", reason="adapter-refused", sent=True,
-                                    counters=counters, **received)
+                                    counters=counters, http_status=getattr(error, "http_status", None), **received)
         try:
             doc = wire(mapped, model)
         except ga.GeminiRefused as error:  # wire failure: no document was received

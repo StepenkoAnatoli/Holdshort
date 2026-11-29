@@ -31,9 +31,10 @@ Rules this runner enforces:
     cell of that provider was answered (completed or truncated) records the
     provider's remaining cells `refused` (`provider-stopped`), unsent and with no
     reservation, for the rest of the run id, resumes included. Only transports
-    that expose the HTTP status (OpenAI, Arena, local) can trigger it;
+    that expose the HTTP status (OpenAI, Arena, Gemini, local) can trigger it;
   * **a model-specific refusal stops its profile**: an HTTP 400, 404 or 422 (a bad
-    or unsupported model id, a malformed request) before any cell of that profile
+    or unsupported model id, a malformed request) or a 429 (a rate limit or an
+    exhausted quota) before any cell of that profile
     was answered records the profile's remaining cells `refused`
     (`profile-stopped`), unsent and with no reservation, for the rest of the run
     id, resumes included;
@@ -103,9 +104,10 @@ IDENTITY_SOURCE = {"arena": "gateway", "openai": "provider", "anthropic": "provi
 LEDGER_DIR = "authorization-ledgers"
 # a rejected key, missing credit or access: with no answered cell before it, the provider stops
 STOP_HTTP_STATUSES = (401, 402, 403)
-# a bad or unsupported model id or a malformed request: with no answered cell of that profile before it, the
-# profile stops (its provider's other profiles go on)
-PROFILE_STOP_HTTP_STATUSES = (400, 404, 422)
+# a bad or unsupported model id or a malformed request (400, 404, 422), or a rate limit or exhausted quota
+# (429, e.g. a Gemini free-tier quota): with no answered cell of that profile before it, the profile stops (its
+# provider's other profiles go on), so a model the key cannot use does not spend ten cells
+PROFILE_STOP_HTTP_STATUSES = (400, 404, 422, 429)
 
 
 def answered_cell(end: dict) -> bool:
@@ -849,7 +851,7 @@ class Runner:
             why = "answered as a model other than the requested one (identity-mismatch)"
         else:
             why = (f"returned HTTP {stopped['http_status']} before any of its cells was answered (a bad or "
-                   "unsupported model id or a malformed request)")
+                   "unsupported model id, a malformed request, or a rate limit or exhausted quota)")
         return (f"{profile_id} {why} on {stopped['cell_id']}; the profile is stopped for this run and this cell "
                 "was not sent")
 

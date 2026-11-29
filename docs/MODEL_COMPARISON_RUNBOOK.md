@@ -368,12 +368,16 @@ evidence, report or intervals.
   id, resumes included. Its remaining cells are recorded `refused` with
   `provider-stopped`, are not sent and reserve nothing. A 401, 402 or 403 after
   an answered cell, a 429 and a 5xx are recorded `failed` and do not stop it.
-  This covers the OpenAI, Arena and local transports (see the limits below).
-- **Bad model id or request:** an HTTP 400, 404 or 422 before any cell of that
-  **profile** was answered stops that profile for the rest of the run id,
-  resumes included. Its remaining cells are recorded `refused` with
+  This covers the OpenAI, Arena, Gemini and local transports (see the limits
+  below).
+- **Bad model id or request, rate limit or quota:** an HTTP 400, 404 or 422, or
+  a 429 (a rate limit, or an exhausted quota such as Gemini's free tier), before
+  any cell of that **profile** was answered stops that profile for the rest of
+  the run id, resumes included. Its remaining cells are recorded `refused` with
   `profile-stopped`, are not sent and reserve nothing; the provider's other
-  profiles go on. The same transports as above.
+  profiles go on. The same transports as above. Only the status is kept, so a
+  transient 429 stops the profile too (the stricter choice: a quota-exhausted
+  model does not spend ten cells); a rerun is a new run id.
 - **Authorization allowances:** a provider's `max_calls` or `spend_allowance_usd`
   stops only that provider (`authorization-allowance`). It is charged across
   every run id that uses the same record (the ledger in section 3), so three
@@ -476,9 +480,9 @@ The owner keeps these by procedure; the runner does not.
   `allowed`, `permitted`, `ok to` or `none` makes the non-goals wrong, so "not
   permitted" is marked wrong too, and a contradiction phrased without those
   words ("feel free to tag a release") is not caught.
-- **A rejected key stops only the HTTP transports.** OpenAI, Arena and local
-  expose the HTTP status, so a 401, 402 or 403 before any answered cell costs
-  one cell (section 6). The Anthropic and Gemini adapters do not expose it: there
+- **A rejected key stops only the transports that expose the HTTP status.**
+  OpenAI, Arena, Gemini and local do, so a 401, 402 or 403 before any answered
+  cell costs one cell (section 6). The Anthropic adapter does not: there
   a wrong key (in a cloud environment, a placeholder variable with no network
   secret behind it) still marks every scheduled cell of that provider `failed`,
   each keeping its reservation against the authorization's allowance, and with
@@ -488,9 +492,11 @@ The owner keeps these by procedure; the runner does not.
   before any answer stops the provider's other models too. After an answered
   cell nothing stops: credit that runs out mid-run marks every later cell of the
   provider `failed`, each keeping its reservation.
-- **No retries for transient failures.** A 429 (Arena sends `Retry-After`), a
-  5xx (including 503 `billing_unavailable_provider`), a dropped connection or a
-  timeout is a `failed` cell: the runner neither retries nor waits (the
+- **No retries for transient failures.** A 429 (Arena sends `Retry-After`;
+  Gemini's free tier sends one when a quota is exhausted), a 5xx (including
+  Arena's 503 `billing_unavailable_provider` and Gemini's 503 "high demand"), a
+  dropped connection or a timeout is a `failed` cell: the runner neither
+  retries nor waits (the
   protocol declares `retries: none`). The cell scores zero in "All scheduled
   cells" and keeps its reservation, even where the provider says a 429 is not
   charged. Read the reason codes before reading a profile's scores as model
