@@ -88,13 +88,12 @@ LOCAL_KEY_ENV = "LOCAL_LLM_API_KEY"
 # A response body larger than this is a recorded failure (`response-too-large`), never parsed or kept; its
 # usage is unknown, so the cell keeps its reservation. The packet's answers are a few kilobytes.
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+# Sent on every request `_post_json` makes (OpenAI, Arena, local). Arena's edge refuses urllib's default
+# `Python-urllib/3.x` agent with HTTP 403 (Cloudflare error 1010), which would stop the provider at its first cell.
+USER_AGENT = "holdshort-model-comparison/1"
 AUTH_FIELDS = {"schema_version", "provider", "status", "endpoint", "manifest_sha256", "profiles",
                "spend_allowance_usd", "max_calls", "approved_by", "approved_at", "expires_at", "notes"}
 COUNTERS = ua.COUNTER_FIELDS
-# Every comparison HTTP request (openai, arena, local) names the harness. Arena sits behind Cloudflare, which
-# answers urllib's default `Python-urllib/3.x` with HTTP 403 (`error code: 1010`); the same request with this
-# User-Agent is answered (live probe, 2026-11-29). The Anthropic and Gemini adapters build their own requests.
-USER_AGENT = "holdshort-comparison/1.0"
 
 
 class TransportFailure(RuntimeError):

@@ -67,4 +67,5 @@ The U07 answer key was rechecked against the policy text (spec-v2.md §5; gates.
 - Costs are list price × provider-reported tokens, not provider bills. The first Claude smoke's output tokens are
   unknown, because the responses were refused before accounting. Its input at list price was about $0.13.
 - Still to run: GPT and DeepSeek through Arena once it holds direct-model credit, or GPT direct from OpenAI. The latter
-  needs a manifest revision and OpenAI prices.
+  needs a manifest revision and OpenAI prices. A hosted reseller route (Cheaper Inference) was checked and not
+  added, because it hides which source serves each request: see `model-comparison-gpt-providers.md`.

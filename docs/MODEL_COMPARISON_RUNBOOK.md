@@ -183,7 +183,7 @@ and never prints it.
 | Gemini | `GEMINI_API_KEY` | `generativelanguage.googleapis.com` (`x-goog-api-key`) |
 | Local | `LOCAL_LLM_BASE_URL` (for example `http://127.0.0.1:8080/v1`); optional `LOCAL_LLM_API_KEY` | your local server's `/chat/completions` |
 
-Every request of the OpenAI, Arena and local transports sends `User-Agent: holdshort-comparison/1.0`
+Every request of the OpenAI, Arena and local transports sends `User-Agent: holdshort-model-comparison/1`
 (`USER_AGENT` in `tools/comparison_transports.py`). Arena sits behind Cloudflare, which answered urllib's default
 `Python-urllib/3.x` with HTTP 403 and the body `error code: 1010` in the live probe of 2026-11-29; before this fix
 every Arena cell would have failed, and the 403 would have stopped the provider. The Anthropic and Gemini adapters
@@ -208,6 +208,8 @@ build their own requests and are unchanged.
   HTTP 402 `paid_credits_required`), which stops the Arena provider for the run
   (section 6). Check which kind of credit the Arena dashboard shows before going
   live.
+- **User-Agent:** the OpenAI, Arena and local transports send `holdshort-model-comparison/1`. Arena's edge
+  refuses urllib's default agent with HTTP 403 (error code 1010), which a run records as a rejected key.
 - **In a Claude Code cloud environment:** save each key as a network secret for
   its host, in the header the table names (the proxy injects it and allows the
   host). Then set the variable itself to a non-secret placeholder such as

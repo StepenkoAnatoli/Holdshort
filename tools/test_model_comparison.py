@@ -28,7 +28,7 @@ folder. What this pins:
     `--smoke`, the identity check (exact id or one dated suffix; anything else is
     an unscored identity-mismatch that stops the profile), the echoed reasoning
     effort, nonzero cached input in the report.
-  * the live probe of 2026-11-29: every comparison HTTP request sends the fixed `holdshort-comparison/1.0`
+  * the live probe of 2026-11-29: every comparison HTTP request sends the fixed `ct.USER_AGENT` (`holdshort-model-comparison/1`)
     User-Agent (Arena's Cloudflare front refuses urllib's default with a 403); the real Arena Responses
     document parses; Arena's automatic cache writes are a cell counter priced at the row's cache-write rate and
     reserved at max(input, write), its `usage.cost` is recorded and reconciled; manifest-v3 is v2 with
@@ -56,6 +56,7 @@ import tempfile
 import unittest
 import urllib.error
 import urllib.request
+import urllib.response
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -75,6 +76,7 @@ import comparison_packet as cp  # noqa: E402
 import comparison_report as cr  # noqa: E402
 import comparison_runner as rn  # noqa: E402
 import comparison_transports as ct  # noqa: E402
+import dispatch_core as dc  # noqa: E402
 import dispatch_adapter as da  # noqa: E402
 import gemini_adapter as ga  # noqa: E402
 import usage_attribution as ua  # noqa: E402
@@ -1588,6 +1590,103 @@ class Arena(Temp):
         self.assertEqual((ready["key_present"], ready["live_blockers"]), (True, []))
 
 
+class UserAgent(unittest.TestCase):
+    """The HTTP transports name themselves. Arena's edge refuses urllib's default `Python-urllib/3.x` agent with
+    HTTP 403 (Cloudflare error 1010; observed 2026-11-29 on GET /v1/models and POST /v1/responses), which would stop
+    the provider at its first cell. Every request the Responses and local transports build carries USER_AGENT."""
+
+    def test_the_agent_is_a_fixed_product_token(self):
+        self.assertRegex(ct.USER_AGENT, r"^holdshort-model-comparison/[0-9]+$")
+
+    def test_arena_openai_and_local_requests_carry_it(self):
+        for name, build in (
+                ("arena", lambda http: ct.arena_transport("gpt-6-luna", {"max_output_tokens": 10}, key="k",
+                                                          timeout_s=1, opener=http)),
+                ("openai", lambda http: ct.openai_transport("gpt-6-luna", {"max_output_tokens": 10}, key="k",
+                                                            timeout_s=1, opener=http)),
+                ("local", lambda http: ct.local_transport("local-model", {"max_output_tokens": 10},
+                                                          base_url="http://127.0.0.1:8080/v1", key=None,
+                                                          timeout_s=1, opener=http))):
+            with self.subTest(provider=name):
+                http = FakeHTTP(lambda body: openai_doc(model=body["model"]))
+                try:
+                    build(http)("hello")
+                except ct.TransportFailure:
+                    pass  # the local fake answers in the Responses shape; only the request matters here
+                self.assertEqual(http.requests[0]["headers"].get("user-agent"), ct.USER_AGENT)
+
+    def test_urllib_keeps_it_instead_of_its_default(self):
+        """Through the real opener (dc.build_opener), the request reaches the socket layer with USER_AGENT,
+        not `Python-urllib/3.x`."""
+        seen = []
+
+        class Capture(urllib.request.BaseHandler):
+            handler_order = 100  # before the real HTTPS handler; nothing leaves the process
+
+            def https_open(self, request):
+                seen.append(dict(request.header_items()))
+                response = urllib.response.addinfourl(
+                    io.BytesIO(json.dumps(openai_doc(model="gpt-6-luna")).encode()), {}, request.full_url, 200)
+                response.msg = "OK"
+                return response
+
+        opener = dc.build_opener()
+        opener.add_handler(Capture())
+        ct.arena_transport("gpt-6-luna", {"max_output_tokens": 10}, key="k", timeout_s=1, opener=opener)("hello")
+        self.assertEqual({k.lower(): v for k, v in seen[0].items()}.get("user-agent"), ct.USER_AGENT)
+
+
+class ArenaResponseShape(unittest.TestCase):
+    """The envelope Arena actually returned on 2026-11-29 (two owner-approved `coding-router-preview` probes; keys
+    and value types copied, content synthetic): extra usage keys (`cost`, `cost_details`, `cache_write_tokens`
+    within `input_tokens_details`), `tool_usage`, several reasoning items before the message, and a `reasoning` echo
+    with `context` and `mode`. parse_openai reads it unchanged; the router's `arena-router` stays a mismatch."""
+
+    @staticmethod
+    def arena_doc(model):
+        doc = openai_doc(model=model, usage={
+            "cost": 0.1148, "cost_details": {"upstream_inference_cost": 0.1148,
+                                             "upstream_inference_prompt_cost": 0.0328,
+                                             "upstream_inference_completions_cost": 0.0819},
+            "input_tokens": 13140, "input_tokens_details": {
+                "cache_write_tokens": 13137, "cache_write_tokens_details": {"ttl_12h_tokens": 0,
+                                                                            "ttl_30m_tokens": 13137},
+                "cached_tokens": 0},
+            "output_tokens": 8194, "output_tokens_details": {"reasoning_tokens": 5866}, "total_tokens": 21334})
+        doc["output"] = [{"type": "reasoning", "summary": []}] * 12 + doc["output"][-1:]
+        doc.update(object="response", reasoning={"context": "all_turns", "effort": "max", "mode": "standard",
+                                                 "summary": None},
+                   prompt_cache_retention="24h", service_tier="default", store=False, input_transformations=[],
+                   tool_usage={"web_search": {"num_requests": 0}}, incomplete_details=None)
+        return doc
+
+    def test_a_direct_model_answer_in_arenas_shape_parses(self):
+        result = ct.parse_openai(self.arena_doc("gpt-6-luna"), requested="gpt-6-luna", requested_effort="medium")
+        self.assertEqual(result.text, PERFECT)
+        self.assertEqual(result.counters, {"input_tokens": 13140, "cached_input_tokens": 0, "output_tokens": 8194,
+                                           "reasoning_output_tokens": 5866})
+        self.assertEqual(result.identity, "exact")
+        self.assertEqual(result.echo, {"reasoning_effort_echoed": True, "reasoning_effort": "max",
+                                       "reasoning_effort_differs": True})
+
+    def test_the_router_shape_is_an_unscored_mismatch_with_its_counters(self):
+        with self.assertRaises(ct.TransportFailure) as caught:
+            ct.parse_openai(self.arena_doc("arena-router"), requested="coding-router-preview",
+                            requested_effort="medium")
+        failure = caught.exception
+        self.assertEqual((failure.reason, failure.status, failure.observed_model),
+                         ("identity-mismatch", "completed", "arena-router"))
+        self.assertEqual(failure.counters["output_tokens"], 8194)
+
+    def test_the_cell_header_leads_the_prompt_so_no_two_cells_share_a_cached_prefix(self):
+        """Arena retains a prompt cache for 24 h (`prompt_cache_retention`); a prefix cache matches from the first
+        token, and each cell's prompt differs within its first line, so no cell is served warm from another."""
+        one, two = cp.render_prompt("packet body", "mc-a--p--1"), cp.render_prompt("packet body", "mc-a--p--2")
+        first_difference = next(i for i, (a, b) in enumerate(zip(one, two)) if a != b)
+        self.assertLess(first_difference, 100)
+        self.assertLess(first_difference, one.index("\n"))
+
+
 class ProviderStop(Temp):
     def two_providers(self) -> Fixture:
         return Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[arena_profile(), test_profiles()[0]])
@@ -3058,12 +3157,14 @@ class CaptureHandler(urllib.request.BaseHandler):
     http_open = https_open = _answer
 
 
-class UserAgent(Temp):
+class UserAgentRun(Temp):
     """Arena's Cloudflare front answers HTTP 403 (`error code: 1010`) to urllib's default `Python-urllib/3.x`
     User-Agent: every comparison HTTP request names the harness instead (live probe, 2026-11-29)."""
 
     def test_the_user_agent_is_one_fixed_constant(self):
-        self.assertEqual(ct.USER_AGENT, "holdshort-comparison/1.0")
+        self.assertNotIn("Python-urllib", ct.USER_AGENT)
+        self.assertEqual(sum(1 for line in Path(ct.__file__).read_text().splitlines()
+                             if line.startswith("USER_AGENT = ")), 1)
 
     def test_arena_openai_and_local_requests_send_it(self):
         fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[arena_profile(), test_profiles()[0],
@@ -3073,7 +3174,7 @@ class UserAgent(Temp):
             requests = fx.http[provider].requests
             self.assertEqual(len(requests), 10, provider)
             for request in requests:
-                self.assertEqual(request["headers"]["user-agent"], "holdshort-comparison/1.0", provider)
+                self.assertEqual(request["headers"]["user-agent"], ct.USER_AGENT, provider)
                 self.assertEqual(request["headers"]["content-type"], "application/json", provider)
         self.assertEqual(fx.http["arena"].requests[0]["headers"]["authorization"], "Bearer test-arena")
 
@@ -3084,14 +3185,14 @@ class UserAgent(Temp):
         call = ct.arena_transport("gpt-6-luna", {"max_output_tokens": 10}, key="k", timeout_s=1, opener=opener)
         self.assertEqual(call("hello").status, "completed")
         (request,) = handler.requests
-        self.assertEqual(request.get_header("User-agent"), "holdshort-comparison/1.0")
+        self.assertEqual(request.get_header("User-agent"), ct.USER_AGENT)
         self.assertNotIn("Python-urllib", json.dumps(request.header_items()))
 
     def test_a_caller_header_cannot_replace_it(self):
         handler = CaptureHandler({"ok": True})
         ct._post_json("https://api.arena.ai/v1/responses", {}, {"User-Agent": "Python-urllib/3.12"}, timeout_s=1,
                       opener=urllib.request.build_opener(handler))
-        self.assertEqual(handler.requests[0].get_header("User-agent"), "holdshort-comparison/1.0")
+        self.assertEqual(handler.requests[0].get_header("User-agent"), ct.USER_AGENT)
 
 
 # --------------------------------------------------------------------------- live probe of 2026-11-29: Arena cost
@@ -3947,6 +4048,15 @@ class GuardRemoval(unittest.TestCase):
         self.assert_needed(Leak, "test_leak_is_refused",
                            mock.patch.object(cp, "guard_sealed", lambda prompt, key: prompt))
 
+    def test_user_agent_guard(self):
+        real = urllib.request.Request
+
+        def without_agent(*args, headers=None, **kwargs):
+            headers = {k: v for k, v in (headers or {}).items() if k.lower() != "user-agent"}
+            return real(*args, headers=headers, **kwargs)
+        self.assert_needed(UserAgent, "test_urllib_keeps_it_instead_of_its_default",
+                           mock.patch.object(ct.urllib.request, "Request", without_agent))
+
     def test_manifest_digest_guard(self):
         self.assert_needed(Manifest, "test_an_edit_after_freeze_refuses",
                            mock.patch.object(cm, "guard_digest", lambda doc: None))
@@ -4182,8 +4292,8 @@ class GuardRemoval(unittest.TestCase):
         self.assert_needed(PriceRowModel, "test_a_price_row_for_another_model_refuses_at_freeze",
                            mock.patch.object(cm, "guard_price_rows", lambda doc, root: None))
 
-    def test_user_agent_guard(self):
-        self.assert_needed(UserAgent, "test_a_real_opener_does_not_add_the_python_default",
+    def test_user_agent_run_guard(self):
+        self.assert_needed(UserAgentRun, "test_a_real_opener_does_not_add_the_python_default",
                            mock.patch.object(ct, "USER_AGENT", "Python-urllib/3.12"))
 
     def test_cache_write_rate_guard(self):
