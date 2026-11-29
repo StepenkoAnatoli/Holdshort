@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Comparison transports send a User-Agent.** Arena's edge refuses urllib's default `Python-urllib/3.x` agent with HTTP 403 (Cloudflare error 1010), found on 2026-11-29 by the first real Arena requests: two owner-approved router probes refused before any answer, nothing charged. A paid Arena run would have stopped the provider at its first cell (`provider-stopped`). The OpenAI, Arena and local transports now send `holdshort-model-comparison/1`.
+
 - **Gemini `serviceTier` usage field.** The live API now reports `"serviceTier": "standard"` in `usageMetadata`; `tools/gemini_adapter.py` refused it as unmodeled, so the 2026-11-29 smoke cell was paid but unaccounted. A standard tier is now billed at the qualified price row; any other tier or malformed value still refuses with unknown usage.
 
 - **Comparison harness: gap-audit and break-test fixes before the first live run (2026-11-29).**
