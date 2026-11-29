@@ -1,0 +1,239 @@
+{
+ "answer_key_sha256": "8f1d9eaec56427f022738a743ed5aae26b6e5c5adb588092487f78138701ed9d",
+ "boundary": "transport",
+ "clock": "utc+monotonic",
+ "complete": true,
+ "exported_at": "2026-11-29T15:39:46.482152+00:00",
+ "harness": {
+  "anthropic": "Messages API through tools/dispatch_adapter.py: one user message, no system prompt, no cache_control and no thinking field (outside its qualified plain-text scope), so the model runs its default (adaptive) thinking, which counts as output within max_output_tokens 16000; service_tier standard_only, inference_geo global",
+  "arena": "OpenAI Responses API at https://api.arena.ai/v1/responses: one input string, store false, reasoning.effort as declared; no tools, no system or developer message, no caching fields; Arena does no fallback to another model",
+  "cohort_difference": "the published pilot ran Codex subagents reading a packet file; this harness sends the packet inline over each provider API with no tool access",
+  "gemini": "generateContent through tools/gemini_adapter.py: one user text part, no systemInstruction and no thinkingConfig (the adapter refuses it), so thinking runs at the model default and counts as output within max_output_tokens 16000; the response's modelVersion must equal the qualified model",
+  "reasoning_controls": "reasoning settings are provider-specific and not equivalent: medium effort for the GPT profiles, the model default for DeepSeek, default (adaptive) thinking with no control sent for Claude, and none for Gemini in these scopes (the adapter refuses thinkingConfig)"
+ },
+ "manifest_id": "holdshort-model-comparison-v2",
+ "manifest_sha256": "1195105b3148510d93d4bdfa37eea816aafd6f027b8f0422971cddb71487790e",
+ "mode": "live",
+ "order_conditions": [
+  "canonical",
+  "shuffled"
+ ],
+ "planned_cells": 80,
+ "prices": {
+  "claude-haiku-5-5": {
+   "price_revision": "prices-2",
+   "row": {
+    "bounds_source": "https://docs.claude.com/en/docs/about-claude/pricing",
+    "input_rate_condition": "prompts up to 100,000 tokens",
+    "input_rate_per_mtok": 0.1,
+    "long_context": {
+     "condition": "prompts over 100,000 tokens; higher rates apply to the whole request, input and output",
+     "input_rate_per_mtok": 0.5,
+     "output_rate_per_mtok": 2.5,
+     "threshold_input_tokens": 100000
+    },
+    "model": "Claude Haiku 5.5",
+    "output_rate_per_mtok": 0.5,
+    "role": "arm B/C economical",
+    "rows_confirmed_verbatim": true,
+    "uncertainty_class": "known"
+   },
+   "sheet": "tools/prices-2.json"
+  },
+  "claude-opus-5-5": {
+   "price_revision": "prices-2",
+   "row": {
+    "bounds_source": "https://platform.claude.com/docs/en/about-claude/pricing",
+    "input_rate_per_mtok": 4.0,
+    "model": "Claude Opus 5.5",
+    "output_rate_per_mtok": 20.0,
+    "role": "escalation tier: long-running agentic coding",
+    "rows_confirmed_verbatim": true,
+    "uncertainty_class": "known"
+   },
+   "sheet": "tools/prices-2.json"
+  },
+  "claude-sonnet-5-5": {
+   "price_revision": "prices-2",
+   "row": {
+    "bounds_source": "https://docs.claude.com/en/docs/about-claude/pricing",
+    "input_rate_per_mtok": 2.0,
+    "model": "Claude Sonnet 5.5",
+    "output_rate_per_mtok": 10.0,
+    "role": "arm A/B/D strong",
+    "rows_confirmed_verbatim": true,
+    "uncertainty_class": "known"
+   },
+   "sheet": "tools/prices-2.json"
+  },
+  "deepseek-v4p1-flash-1017": {
+   "price_revision": "arena-dashboard-2026-11-29",
+   "row": {
+    "bounds_source": "Arena dashboard Models page, owner's screenshot, 2026-11-29; cache prices omitted (no cache credit claimed)",
+    "input_rate_per_mtok": 0.3,
+    "model": "deepseek-v4p1-flash-1017",
+    "output_rate_per_mtok": 1.2
+   },
+   "sheet": "tools/comparison/prices-arena.json"
+  },
+  "gemini-3.6-flash": {
+   "price_revision": "gemini-api-pricing-2026-11-29",
+   "row": {
+    "bounds_source": "https://ai.google.dev/gemini-api/docs/pricing, fetched 2026-11-29: paid tier input \"$0.75 through December 31, 2026. $1.50 starting January 1, 2027.\"; output, including thinking tokens, \"$3.75 through December 31, 2026. $7.50 starting January 1, 2027.\"; free tier \"Free of charge\". Thinking tokens count as output at the output rate.",
+    "input_rate_per_mtok": 0.75,
+    "model": "gemini-3.6-flash",
+    "output_rate_per_mtok": 3.75,
+    "tier_note": "the owner's key is on the free tier: expected cost $0; these paid-tier rates are the worst-case guard until 2026-12-31 and must be re-checked after 2027-01-01, when they double"
+   },
+   "sheet": "tools/comparison/prices-gemini-2.json"
+  },
+  "gpt-6-astra-medium": {
+   "price_revision": "arena-dashboard-2026-11-29",
+   "row": {
+    "bounds_source": "Arena dashboard Models page, owner's screenshot, 2026-11-29; cache prices omitted (no cache credit claimed)",
+    "input_rate_per_mtok": 10,
+    "model": "gpt-6-astra",
+    "output_rate_per_mtok": 50
+   },
+   "sheet": "tools/comparison/prices-arena.json"
+  },
+  "gpt-6-luna-medium": {
+   "price_revision": "arena-dashboard-2026-11-29",
+   "row": {
+    "bounds_source": "Arena dashboard Models page, owner's screenshot, 2026-11-29; cache prices omitted (no cache credit claimed)",
+    "input_rate_per_mtok": 0.1,
+    "model": "gpt-6-luna",
+    "output_rate_per_mtok": 0.5
+   },
+   "sheet": "tools/comparison/prices-arena.json"
+  },
+  "gpt-6.1-sol-medium": {
+   "price_revision": "arena-dashboard-2026-11-29",
+   "row": {
+    "bounds_source": "Arena dashboard Models page, owner's screenshot, 2026-11-29; cache prices omitted (no cache credit claimed)",
+    "input_rate_per_mtok": 2,
+    "model": "gpt-6.1-sol",
+    "output_rate_per_mtok": 10
+   },
+   "sheet": "tools/comparison/prices-arena.json"
+  }
+ },
+ "private_raw_responses": "kept outside the repository; only their sha256 is exported",
+ "profiles": [
+  {
+   "identity_status": "requested-alias",
+   "local": null,
+   "model": "gpt-6-luna",
+   "profile_id": "gpt-6-luna-medium",
+   "provider": "arena",
+   "settings": {
+    "max_output_tokens": 16000,
+    "reasoning_effort": "medium"
+   }
+  },
+  {
+   "identity_status": "requested-alias",
+   "local": null,
+   "model": "gpt-6.1-sol",
+   "profile_id": "gpt-6.1-sol-medium",
+   "provider": "arena",
+   "settings": {
+    "max_output_tokens": 16000,
+    "reasoning_effort": "medium"
+   }
+  },
+  {
+   "identity_status": "requested-alias",
+   "local": null,
+   "model": "gpt-6-astra",
+   "profile_id": "gpt-6-astra-medium",
+   "provider": "arena",
+   "settings": {
+    "max_output_tokens": 16000,
+    "reasoning_effort": "medium"
+   }
+  },
+  {
+   "identity_status": "pinned",
+   "local": null,
+   "model": "claude-sonnet-5-5",
+   "profile_id": "claude-sonnet-5-5",
+   "provider": "anthropic",
+   "settings": {
+    "max_output_tokens": 16000
+   }
+  },
+  {
+   "identity_status": "pinned",
+   "local": null,
+   "model": "claude-opus-5-5",
+   "profile_id": "claude-opus-5-5",
+   "provider": "anthropic",
+   "settings": {
+    "max_output_tokens": 16000
+   }
+  },
+  {
+   "identity_status": "pinned",
+   "local": null,
+   "model": "claude-haiku-5-5",
+   "profile_id": "claude-haiku-5-5",
+   "provider": "anthropic",
+   "settings": {
+    "max_output_tokens": 16000
+   }
+  },
+  {
+   "identity_status": "pinned",
+   "local": null,
+   "model": "gemini-3.6-flash",
+   "profile_id": "gemini-3.6-flash",
+   "provider": "gemini",
+   "settings": {
+    "max_output_tokens": 16000
+   }
+  },
+  {
+   "identity_status": "requested-alias",
+   "local": null,
+   "model": "deepseek-v4p1-flash-1017",
+   "profile_id": "deepseek-v4p1-flash-1017",
+   "provider": "arena",
+   "settings": {
+    "max_output_tokens": 16000
+   }
+  }
+ ],
+ "protocol": {
+  "answer_key": "sealed: pinned by sha256 and never read while a prompt is built; a prompt carrying key material refuses",
+  "cold_cache": "each prompt begins with a one-line cell header, so no two prompts share a cacheable prefix; cached-input counters are recorded and no warm-prefix credit is claimed",
+  "feedback": "none",
+  "fresh_context": true,
+  "ordering": "every repeat block holds each profile once per order condition, interleaved in an order derived from schedule_seed",
+  "recording": "every scheduled cell is recorded: completed, truncated, failed, refused, interrupted or not-run",
+  "retries": "none"
+ },
+ "recorded_cells": 80,
+ "repeats": 5,
+ "run_id": "mc-smoke-20261129T153726Z-a5dd7d",
+ "run_limits": {
+  "max_calls": 80,
+  "max_input_tokens": 5000000,
+  "max_output_tokens": 1000000,
+  "max_usd": 27,
+  "max_wall_seconds": 28800,
+  "per_call_timeout_s": 300
+ },
+ "schema_version": 1,
+ "smoke": true,
+ "started_at": "2026-11-29T15:37:26.477445+00:00",
+ "status_counts": {
+  "completed": 0,
+  "failed": 4,
+  "interrupted": 0,
+  "not-run": 72,
+  "refused": 4,
+  "truncated": 0
+ },
+ "task_set_sha256": "b9fd82bd7f349f6a6ca93b74fd14b8c5009e4c3905aac88343b4487039bbcb0a"
+}
