@@ -110,7 +110,9 @@ class Table(unittest.TestCase):
     def test_supplementary_cells_are_caveated_and_do_not_count(self):
         row = self.rows[("claude-code", "haiku-high", "fix")]
         self.assertEqual(run_column(row, 3), "PASS (supplementary)")
-        self.assertEqual(row["passes"], "2 of 3")
+        # run 4's stage 4a re-run (calibration-4) adds a counted PASS: the supplementary cell still does not count
+        self.assertEqual(run_column(row, 4), "PASS")
+        self.assertEqual(row["passes"], "3 of 4")
         row = self.rows[("claude-code", "haiku-low", "review")]
         self.assertEqual(run_column(row, 3), "PASS (supplementary)")
         self.assertEqual(row["passes"], "0 of 3")

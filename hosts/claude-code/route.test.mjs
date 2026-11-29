@@ -2777,7 +2777,12 @@ test('rate (host-policy-4 fixture): the CALIBRATION lines count calibration-1, -
   for (const id of ['cc-haiku-high', 'cc-sonnet-high', 'cc-opus-high']) {
     for (const [cat, run] of t1) (withT1[id] ??= {})[cat] = { pass: 1, partial: 0, fail: 0, runs: [`calibration-${run}`] };
   }
-  const cats = ['pin-tests', 'fix', 'review', ...t1.map(([cat]) => cat)];
+  // and run 4's stage 4a re-run (calibration-4, wf_6ce5465a-ba1): 12 fix@T3 PASS; the three fable profiles have no
+  // host-policy profile and print under their protocol key
+  for (const id of ['cc-haiku-low', 'cc-haiku-medium', 'cc-haiku-high', 'cc-sonnet-low', 'cc-sonnet-medium', 'cc-sonnet-high',
+    'cc-opus-medium', 'cc-opus-high', 'cc-opus-xhigh', 'fable-medium (no policy profile)', 'fable-high (no policy profile)',
+    'fable-xhigh (no policy profile)']) (withT1[id] ??= {})['fix@T3'] = { pass: 1, partial: 0, fail: 0, runs: ['calibration-4'] };
+  const cats = ['pin-tests', 'fix', 'fix@T3', 'review', ...t1.map(([cat]) => cat)];
   const expectedCommitted = Object.keys(withT1).sort().flatMap((id) => cats.filter((cat) => withT1[id][cat])
     .map((cat) => { const c = withT1[id][cat]; return `CALIBRATION ${id} ${cat}: ${c.pass} pass, ${c.partial} partial, ${c.fail} fail (${c.runs.join(', ')})`; }));
   const committed = rate({ traceDir: frozenTrace(FREEZE_HP3), policyPath: HP4_OFF_PATH, now: NOW });
@@ -3454,7 +3459,10 @@ test('host-policy-5 (fixture): a decision made under revision 5 dispatches - the
 test('rate (host-policy-5 fixture): CALIBRATION lines for runs 1-3 carry no tier; a fix observation with tier T3 prints fix@T3; two consecutive verification-failed fixes at T2 propose demote cc-opus-high from fix@T2', () => {
   const lines = (r) => r.text.split('\n').filter((l) => l.startsWith('CALIBRATION '));
   const committed = rate({ traceDir: frozenTrace(FREEZE_HP4), policyPath: HP5_OFF_PATH, now: NOW });
-  assert.ok(lines(committed).length > 0 && lines(committed).every((l) => !/@T/.test(l)), lines(committed).join('\n'));
+  // runs 1-3 carry no tier; run 4's stage 4a re-run (calibration-4) is tiered fix@T3 by its protocol
+  const untiered = lines(committed).filter((l) => !l.endsWith('(calibration-4)'));
+  assert.ok(untiered.length > 0 && untiered.every((l) => !/@T/.test(l)), untiered.join('\n'));
+  assert.ok(lines(committed).filter((l) => l.endsWith('(calibration-4)')).every((l) => / fix@T3: /.test(l)));
   assert.deepEqual(lines(committed), lines(rate({ traceDir: frozenTrace(FREEZE_HP4), policyPath: HP4_OFF_PATH, now: NOW })), 'the same lines as under host-policy-4');
   const o = CAL3['opus-high'];
   const run4 = { 'opus-high': { profile: 'opus-high', fix: { ...o.fix, tier: 'T3' }, usage: o.usage } };

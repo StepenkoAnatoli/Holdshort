@@ -735,12 +735,12 @@ class LegacyRuns(unittest.TestCase):
         return lines(p.stdout, "FAIL")
 
     def test_the_real_folders_pass_with_exactly_these_limitations(self):
-        """The three legacy runs carry exactly LEGACY_LIMITS; the four run-4 T1 kit runs pass with none."""
+        """The three legacy runs carry exactly LEGACY_LIMITS; run 4's five kit runs (4a re-run, T1) pass with none."""
         p = run_check()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(lines(p.stdout, "FAIL"), [])
         self.assertEqual(lines(p.stdout, "LIMIT"), LEGACY_LIMITS)
-        self.assertEqual(p.stdout.splitlines()[-1], f"check_calibration_evidence: 7 folder(s), 0 failure(s), {len(LEGACY_LIMITS)} limitation(s)")
+        self.assertEqual(p.stdout.splitlines()[-1], f"check_calibration_evidence: 8 folder(s), 0 failure(s), {len(LEGACY_LIMITS)} limitation(s)")
 
     def test_the_report_classifies_each_real_folder(self):
         check = load_check()
@@ -1229,7 +1229,9 @@ class Discovery(unittest.TestCase):
         self.assertEqual(found, ["docs/evidence/2026-10-17/claude-code-calibration",
                                  "docs/evidence/2026-10-17/claude-code-calibration-2",
                                  "docs/evidence/2026-10-18/claude-code-calibration-3",
-                                 # run 4's T1 runs (kit runs); 4a is invalid for qualification and is not in docs/evidence
+                                 # run 4 (kit runs): stage 4a's re-run (its first run is invalid for qualification, D-1,
+                                 # and is not in docs/evidence) and the four T1 runs
+                                 "docs/evidence/2026-11-29/claude-code-calibration-4",
                                  "docs/evidence/2026-11-29/claude-code-calibration-5",
                                  "docs/evidence/2026-11-29/claude-code-calibration-6",
                                  "docs/evidence/2026-11-29/claude-code-calibration-7",
