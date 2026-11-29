@@ -3664,6 +3664,151 @@ class RouterReport(Temp):
             self.assertIn(needle, section)
 
 
+# --------------------------------------------------------------------------- Fable review of the router exhibit
+
+class RouterCostReview(Temp):
+    """S2-1, S2-2, S3-1 and the S4s of the Fable review of build/arena-router: every sent router cell without a
+    valid reported cost, or with one over the per-call ceiling, stops the profile, and what was spent is kept."""
+
+    def router_fx(self, respond, **kwargs) -> Fixture:
+        fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[router_profile()], edit=as_exhibit, **kwargs)
+        fx.http["arena"] = HeaderHTTP(respond, {})
+        return fx
+
+    @staticmethod
+    def with_usage(**changes):
+        def respond(body):
+            doc = probe()
+            doc["usage"].update(changes)
+            return doc
+        return respond
+
+    def ledger(self, fx):
+        return [json.loads(line) for line in
+                next((fx.private / rn.LEDGER_DIR).glob("arena-*.jsonl")).read_text().splitlines()]
+
+    def test_s2_1_a_cost_over_the_ceiling_stops_the_profile_and_is_kept_as_spend(self):
+        fx = self.router_fx(self.with_usage(cost=0.9), limits={"max_usd": 5})
+        fx.runner().run()
+        cells = fx.cells()
+        self.assertEqual(len(fx.http["arena"].requests), 1)
+        first = cells[0]
+        self.assertEqual((first["status"], first["reason_code"], first["score"], first["provider_cost_check"]),
+                         ("completed", "provider-cost-over-ceiling", None, "over-ceiling"))
+        self.assertEqual((first["spend"]["usd"], first["spend"]["basis"]), (0.9, "provider-reported"))
+        self.assertEqual([c["reason_code"] for c in cells[1:]], ["profile-stopped"] * 9)
+        self.assertTrue(all("over its per-call ceiling" in c["reason"] for c in cells[1:]))
+        self.assertEqual([e["usd"] for e in self.ledger(fx) if e["event"] == "settle"], [0.9])
+        report = (fx.evidence / "report.md").read_text()
+        self.assertIn("1 call(s) reported a cost over the $0.25 per-call ceiling", report)
+        self.assertIn("$0.9000", report)
+
+    def test_s2_2_an_overflowing_cost_is_unknown_on_every_responses_path(self):
+        self.assertIsNone(ct.reported_cost(10 ** 400))
+        self.assertIsNone(ct.reported_cost(-(10 ** 400)))
+        doc = probe_as("gpt-6.1-sol")
+        doc["usage"]["cost"] = 10 ** 400
+        self.assertIsNone(ct.parse_openai(doc, requested="gpt-6.1-sol").usage_extra["provider_reported_cost_usd"])
+        for profile, provider in ((sol_profile(), "arena"), (test_profiles()[0], "openai")):
+            with self.subTest(provider=provider):
+                fx = arena_fx(self, profiles=[profile])
+
+                def respond(body):
+                    model_doc = probe_as(body["model"])
+                    model_doc["usage"]["cost"] = 10 ** 400
+                    return model_doc
+                fx.http[provider].respond = respond
+                fx.runner().run()
+                cells = fx.cells()
+                self.assertTrue(all(c["status"] == "completed" and c["score"] and c["raw_sha256"] for c in cells))
+                self.assertTrue(all(c["provider_reported_cost_usd"] is None for c in cells))
+        fx = self.router_fx(self.with_usage(cost=10 ** 400))
+        fx.runner().run()
+        cells = fx.cells()
+        self.assertEqual((cells[0]["reason_code"], len(fx.http["arena"].requests)), ("provider-cost-unknown", 1))
+        self.assertIsNotNone(cells[0]["raw_sha256"])
+
+    def test_s3_1_a_truncated_or_answerless_router_cell_without_a_cost_stops_the_profile(self):
+        def truncated(body):
+            doc = probe()
+            doc.update(status="incomplete", incomplete_details={"reason": "max_output_tokens"})
+            del doc["usage"]["cost"]
+            return doc
+
+        def answerless(body):
+            doc = probe()
+            doc["output"] = doc["output"][:1]  # the reasoning item only
+            del doc["usage"]["cost"]
+            return doc
+        for name, respond, status, reason in (("truncated", truncated, "truncated", "truncated"),
+                                              ("no answer", answerless, "failed", "no-answer"),
+                                              ("http 500", lambda b: http_error(500), "failed", "http-error")):
+            with self.subTest(case=name):
+                fx = self.router_fx(respond)
+                fx.runner().run()
+                cells = fx.cells()
+                self.assertEqual(len(fx.http["arena"].requests), 1)
+                self.assertEqual((cells[0]["status"], cells[0]["reason_code"], cells[0]["provider_cost_check"]),
+                                 (status, reason, "unknown"))
+                self.assertEqual((cells[0]["spend"]["usd"], cells[0]["spend"]["basis"]),
+                                 (0.25, "reservation-kept-usage-unknown"))
+                self.assertEqual([c["reason_code"] for c in cells[1:]], ["profile-stopped"] * 9)
+
+    def test_s3_1_a_truncated_router_cell_with_a_cost_does_not_stop(self):
+        def truncated(body):
+            doc = probe()
+            doc.update(status="incomplete", incomplete_details={"reason": "max_output_tokens"})
+            return doc
+        fx = self.router_fx(truncated)
+        fx.runner().run()
+        self.assertEqual(len(fx.http["arena"].requests), 10)
+        self.assertTrue(all(c["provider_cost_check"] == "ok" and c["spend"]["usd"] == 0.0579185
+                            for c in fx.cells()))
+
+    def test_s4_a_zero_cost_with_nonzero_tokens_is_unknown(self):
+        fx = self.router_fx(self.with_usage(cost=0))
+        fx.runner().run()
+        cells = fx.cells()
+        self.assertEqual((cells[0]["reason_code"], cells[0]["provider_cost_check"]),
+                         ("provider-cost-unknown", "unknown"))
+        self.assertEqual(len(fx.http["arena"].requests), 1)
+
+    def test_s4_a_cost_without_token_counters_counts_the_reserved_token_bounds(self):
+        def respond(body):
+            doc = probe()
+            for name in ("input_tokens", "output_tokens", "total_tokens"):
+                del doc["usage"][name]
+            return doc
+        fx = self.router_fx(respond)
+        fx.runner().run()
+        starts = {e["cell_id"]: e for e in rn.Journal(fx.private / "mc-test-run" / "journal.jsonl").events
+                  if e["event"] == "start"}
+        for cell in fx.cells():
+            reserved = starts[cell["cell_id"]]["reservation"]
+            self.assertEqual(cell["spend"], {"input_tokens": reserved["input_tokens"],
+                                             "output_tokens": reserved["output_tokens"], "usd": 0.0579185,
+                                             "basis": "provider-reported"})
+        # the run limit sees those bounds: a max_input_tokens that fits one reserved prompt stops the second call
+        one = starts[fx.cells()[0]["cell_id"]]["reservation"]["input_tokens"]
+        fx2 = self.router_fx(respond, limits={"max_input_tokens": one + 100})
+        fx2.runner().run()
+        self.assertEqual(len(fx2.http["arena"].requests), 1)
+        self.assertEqual(fx2.cells()[1]["reason_code"], "limit-max_input_tokens")
+
+    def test_s4_the_runbook_runs_the_gpt_arm_on_v3(self):
+        text = (REPO / "docs" / "MODEL_COMPARISON_RUNBOOK.md").read_text(encoding="utf-8")
+        lines = text.splitlines()
+        for command in ("run --live --smoke --manifest", "run --live --manifest"):
+            found = [line for line in lines if command in line]
+            self.assertTrue(found, command)
+            self.assertTrue(all("manifest-v3.json" in line for line in found), found)
+        # the key-mapping example (ARENA_API_KEY="$Arena_AI_API" ... preflight) names v3 too
+        mapped = [lines[i + 1] for i, line in enumerate(lines)
+                  if 'ARENA_API_KEY="$Arena_AI_API" ANTHROPIC_API_KEY' in line]
+        self.assertTrue(mapped)
+        self.assertTrue(all("manifest-v3.json" in line for line in mapped), mapped)
+
+
 # --------------------------------------------------------------------------- guard removal
 
 def run_case(cls, name):
@@ -3965,6 +4110,16 @@ class GuardRemoval(unittest.TestCase):
             return {pid: end for pid, end in real(runner).items() if end.get("reason_code") != "provider-cost-unknown"}
         self.assert_needed(RouterRun, "test_a_missing_or_malformed_reported_cost_stops_the_router",
                            mock.patch.object(rn.Runner, "_profile_stops", without_cost_stops))
+
+    def test_router_ceiling_guard(self):
+        real = rn.router_cost
+        self.assert_needed(RouterCostReview, "test_s2_1_a_cost_over_the_ceiling_stops_the_profile_and_is_kept_as_spend",
+                           mock.patch.object(rn, "router_cost", lambda r, c, i, o: real(r, float("inf"), i, o)))
+
+    def test_router_cost_any_status_guard(self):
+        self.assert_needed(RouterCostReview,
+                           "test_s3_1_a_truncated_or_answerless_router_cell_without_a_cost_stops_the_profile",
+                           mock.patch.object(rn, "ROUTER_COST_STOPS", {}))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",

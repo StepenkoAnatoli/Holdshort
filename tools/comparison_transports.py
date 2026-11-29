@@ -24,8 +24,8 @@ reuse the repository's adapters instead of re-implementing them:
   * **arena router** (`arena_router_transport`) - only for a `kind: "router"`
     profile of a router exhibit manifest: the same payload with a router id;
     the observed model must equal the profile's `expected_observed_model`
-    (`arena-router`) exactly, and the response must report `usage.cost`
-    (its price basis), else the cell is kept unscored and the profile stops.
+    (`arena-router`) exactly. Its `usage.cost` (the price basis) is checked by
+    the runner: none, or one over the per-call ceiling, stops the profile.
 
 Identity (openai and arena): `parse_openai` compares the response's `model` with
 the requested id (`identity_check`). The exact id, or the requested id followed
@@ -167,9 +167,14 @@ def null_usage_extra() -> dict:
 def reported_cost(value) -> Optional[float]:
     """A provider-reported dollar figure (Arena's `usage.cost`): a finite number from 0 to MAX_REPORTED_COST_USD,
     else None (absent or malformed; never guessed, never 0)."""
-    if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= MAX_REPORTED_COST_USD:
+    if type(value) not in (int, float):
         return None
-    return float(value)
+    try:
+        # the range first: math.isfinite(10**400) raises OverflowError, and float() of it would too
+        valid = 0 <= value <= MAX_REPORTED_COST_USD and math.isfinite(value)
+    except OverflowError:
+        return None
+    return float(value) if valid else None
 
 
 def checked_counters(values: dict) -> dict:
@@ -453,7 +458,7 @@ def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optiona
                 raise ValueError("cache_write_tokens and cached_tokens exceed input_tokens")
             seen["usage_extra"] = {"cache_write_input_tokens": written,
                                    "provider_reported_cost_usd": reported_cost(usage.get("cost"))}
-        except ValueError as error:
+        except (ValueError, OverflowError) as error:
             raise TransportFailure(f"malformed usage counters: {error}", reason="malformed-usage", sent=True,
                                    observed_model=observed, raw=doc, **seen) from None
     status = doc.get("status")
@@ -496,17 +501,9 @@ def _responses_transport(provider: str, endpoint: str, model: str, settings: dic
         received: dict = {}
         doc = _post_json(endpoint, payload, {"authorization": f"Bearer {key}"}, timeout_s=timeout_s, opener=http,
                          received=received)
-        result = parse_openai(doc, requested=model, requested_effort=settings.get("reasoning_effort"),
-                              expected_observed=expected_observed, trace_id=received.get("x-arena-trace-id"))
-        if expected_observed is not None and result.usage_extra["provider_reported_cost_usd"] is None:
-            # the router's only price basis is its own report: without it the call cannot be settled
-            raise TransportFailure(
-                "the router response reports no valid usage.cost, its only price basis; the answer is kept "
-                "privately, not scored, its reservation is kept, and the profile stops",
-                reason="provider-cost-unknown", status="completed", sent=True, counters=result.counters,
-                observed_model=result.observed_model, raw=result.raw, identity=result.identity, echo=result.echo,
-                usage_extra=result.usage_extra, fingerprint=result.fingerprint)
-        return result
+        # a router's cost (its only price basis) is checked by the runner for every sent cell, whatever its status
+        return parse_openai(doc, requested=model, requested_effort=settings.get("reasoning_effort"),
+                            expected_observed=expected_observed, trace_id=received.get("x-arena-trace-id"))
     call.payload = lambda prompt: openai_payload(model, prompt, settings, provider=provider)
     return call
 
@@ -536,7 +533,7 @@ def arena_transport(model: str, settings: dict, *, key: str, timeout_s: float, o
 def arena_router_transport(model: str, expected_observed: str, settings: dict, *, key: str, timeout_s: float,
                            opener=None) -> Callable:
     """A router exhibit's transport: the Arena payload with a router id. The observed model must equal
-    `expected_observed` exactly; a missing or malformed `usage.cost` keeps the cell unscored and stops the profile.
+    `expected_observed` exactly. The runner checks `usage.cost` on every sent cell (comparison_runner.router_cost).
     Only for a `kind: "router"` profile of a router exhibit manifest; arena_transport still refuses router ids."""
     if (type(model) is not str or not cm.ROUTER_MODEL.fullmatch(model) or type(expected_observed) is not str
             or not cm.ROUTER_MODEL.fullmatch(expected_observed)):

@@ -197,7 +197,7 @@ build their own requests and are unchanged.
 
   ```bash
   ARENA_API_KEY="$Arena_AI_API" ANTHROPIC_API_KEY="$Antropic_API" \
-    python tools/comparison_runner.py preflight --manifest tools/comparison/manifest-v2.json
+    python tools/comparison_runner.py preflight --manifest tools/comparison/manifest-v3.json
   ```
 
   Use the same prefix for `run --live`. Or rename the variables to
@@ -284,7 +284,7 @@ Two providers also need their adapter's own record:
 ## 4. Dry run (no key read, no request)
 
 ```bash
-python tools/comparison_runner.py run --manifest tools/comparison/manifest-v2.json
+python tools/comparison_runner.py run --manifest tools/comparison/manifest-v3.json
 ```
 
 Expected: every resolved profile's cells `completed` by the offline mock
@@ -293,7 +293,7 @@ contestant (observed model `dry-run-mock`), unresolved profiles `refused`, and
 **Dry run** banner and computes no dollars. Then check readiness:
 
 ```bash
-python tools/comparison_runner.py preflight --manifest tools/comparison/manifest-v2.json
+python tools/comparison_runner.py preflight --manifest tools/comparison/manifest-v3.json
 ```
 
 Each profile lists its `live_blockers`. Go live only when every profile you mean
@@ -308,14 +308,14 @@ first scheduled cell of each resolved profile and records every other cell
 record for each provider, as in section 3, with:
 
 - the same manifest digest;
-- `profiles` listing **all** of that provider's profiles (v2: the four Arena
+- `profiles` listing **all** of that provider's profiles (v3, as v2: the four Arena
   profiles; the three Claude profiles; the one Gemini profile);
-- `max_calls` equal to that count (v2: Arena 4, Anthropic 3, Gemini 1), and a
+- `max_calls` equal to that count (v3: Arena 4, Anthropic 3, Gemini 1), and a
   `spend_allowance_usd` that covers one worst-case cell per profile;
 - its own `approved_at`.
 
 ```bash
-python tools/comparison_runner.py run --live --smoke --manifest tools/comparison/manifest-v2.json
+python tools/comparison_runner.py run --live --smoke --manifest tools/comparison/manifest-v3.json
 ```
 
 A wrong key, model id, unsupported setting or token ceiling then costs at most
@@ -331,7 +331,7 @@ shows one, the reasoning effort you asked for, replace each provider's record wi
 The smoke run's evidence is reported beside the full run's.
 
 ```bash
-python tools/comparison_runner.py run --live --manifest tools/comparison/manifest-v2.json
+python tools/comparison_runner.py run --live --manifest tools/comparison/manifest-v3.json
 ```
 
 Outputs:
@@ -613,9 +613,14 @@ that declares `exhibit: "router-black-box"` is exempt.
   profile stops. `arena-router` never satisfies a model profile either.
 - **Price:** basis `provider-reported` (Arena's `usage.cost`), unverifiable, with
   no price-sheet row. Each call reserves the declared ceiling of $0.25 and is
-  settled to the reported cost; a missing or malformed `usage.cost` keeps the
-  ceiling, leaves the cell unscored (`provider-cost-unknown`) and stops the
-  profile. `run_limits`: `max_usd` 5, `max_calls` 11 (10 cells and a smoke cell).
+  settled to the reported cost. Every sent router cell is checked, whatever its
+  status (completed, truncated, no answer, an HTTP error): a missing or malformed
+  `usage.cost`, or 0 for nonzero tokens, keeps the ceiling (`provider-cost-unknown`);
+  a cost over the ceiling is kept as spend and charged to the authorization
+  (`provider-cost-over-ceiling`, flagged in the report). Either stops the profile,
+  and an answered cell with either is left unscored. A missing token counter
+  counts its reserved bound toward the run limits. `run_limits`: `max_usd` 5,
+  `max_calls` 11 (10 cells and a smoke cell).
 - **Report:** a "Black-box router (not a model)" section, left out of the model
   tables and every paired difference, with per-cell results and dispersion, the
   order-condition split, the run date, the preview status, the exposure note

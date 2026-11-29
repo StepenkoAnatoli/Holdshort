@@ -47,8 +47,11 @@ Rules this runner enforces:
   * **a router exhibit** (a manifest with `exhibit: "router-black-box"`): its
     `kind: "router"` profile goes through `arena_router_transport`; each call
     reserves the declared `per_call_ceiling_usd` and settles to the
-    provider-reported `usage.cost` (basis `provider-reported`, unverifiable); a
-    missing or malformed cost (`provider-cost-unknown`) stops the profile;
+    provider-reported `usage.cost` (basis `provider-reported`, unverifiable).
+    Every sent router cell, whatever its status, is checked: a missing,
+    malformed or zero-for-nonzero-tokens cost (`provider-cost-unknown`) keeps
+    the ceiling, and a cost over the ceiling (`provider-cost-over-ceiling`) is
+    kept as spend; either stops the profile;
   * **smoke** (`--smoke`): only the first scheduled cell of each resolved profile
     is sent; every other cell is recorded `not-run` (`smoke-only`), and the run
     header, `run.json` and the report say "smoke";
@@ -108,7 +111,10 @@ CELL_EXPORT_FIELDS = frozenset({
     "cell_id", "sequence", "repeat", "order_condition", "profile_id", "provider", "requested_model",
     "observed_model", "status", "reason_code", "reason", "packet_sha256", "prompt_sha256", "raw_sha256",
     "observed_model_status", "score", "spend", "sent", "latency_ms", "identity_check", "identity_source",
-    "settings_echo", "cache_write_input_tokens", "provider_reported_cost_usd", "response_fingerprint"})
+    "settings_echo", "cache_write_input_tokens", "provider_reported_cost_usd", "response_fingerprint",
+    "provider_cost_check"})
+# a router cell's provider-cost check: `ok`, or one of these, which stop the profile (Fable review S2-1, S3-1)
+ROUTER_COST_STOPS = {"unknown": "provider-cost-unknown", "over-ceiling": "provider-cost-over-ceiling"}
 # who asserts the observed model id: Arena's `model` is the gateway's report, not the serving provider's
 IDENTITY_SOURCE = {"arena": "gateway", "openai": "provider", "anthropic": "provider", "gemini": "provider",
                    "local": "provider"}
@@ -488,6 +494,17 @@ def _reservation_usd(row, input_bound, output_bound):
     return _usd(row, input_bound, output_bound, written)
 
 
+def router_cost(reported, ceiling, in_t, out_t) -> tuple:
+    """(usable cost or None, check) for a sent router cell: `unknown` when the report is absent or malformed, or is
+    0 while the tokens are nonzero or unknown; `over-ceiling` when it exceeds the declared per-call ceiling; else
+    `ok`."""
+    if reported == 0 and (in_t is None or out_t is None or in_t + out_t > 0):
+        reported = None
+    if reported is None:
+        return None, "unknown"
+    return reported, "over-ceiling" if reported > ceiling else "ok"
+
+
 def guard_limits(limits: dict, totals: dict, reservation: dict, elapsed_s: float) -> Optional[str]:
     """The name of the first run limit the next call's worst case would exceed, else None."""
     if totals["calls"] + 1 > limits["max_calls"]:
@@ -671,7 +688,8 @@ class Runner:
                 "prompt_sha256": None, "raw_sha256": None, "score": None, "spend": None, "sent": False,
                 "latency_ms": None, "attribution": None, "reason_code": None, "reason": None, "http_status": None,
                 "identity_check": None, "identity_source": None, "settings_echo": None,
-                "cache_write_input_tokens": None, "provider_reported_cost_usd": None, "response_fingerprint": None}
+                "cache_write_input_tokens": None, "provider_reported_cost_usd": None, "response_fingerprint": None,
+                "provider_cost_check": None}
 
     def _end(self, base: dict, status: str, reason_code: Optional[str], reason: Optional[str], **fields):
         event = {**base, **fields, "status": status, "reason_code": reason_code,
@@ -779,10 +797,15 @@ class Runner:
         spend = ({"input_tokens": in_t, "output_tokens": out_t, "usd": usd, "basis": "observed"}
                  if in_t is not None and out_t is not None and (usd is not None or row is None)
                  else {**reservation, "basis": "reservation-kept-usage-unknown"})
-        if self.live and cm.is_router(profile):
-            # the router's price basis is the provider's own report, settled against the declared ceiling
-            reported = extra["provider_reported_cost_usd"]
-            spend = ({"input_tokens": in_t, "output_tokens": out_t, "usd": reported, "basis": "provider-reported"}
+        cost_check = None
+        if self.live and cm.is_router(profile) and sent:
+            # the router's price basis is the provider's own report: a figure over the ceiling is kept as spend
+            # (and charged to the ledger); none keeps the ceiling. A missing token counter counts its reserved bound.
+            reported, cost_check = router_cost(extra["provider_reported_cost_usd"],
+                                               profile["price"]["per_call_ceiling_usd"], in_t, out_t)
+            spend = ({"input_tokens": reservation["input_tokens"] if in_t is None else in_t,
+                      "output_tokens": reservation["output_tokens"] if out_t is None else out_t,
+                      "usd": reported, "basis": "provider-reported"}
                      if reported is not None else {**reservation, "basis": "reservation-kept-usage-unknown"})
         if not sent:
             spend = {"input_tokens": 0, "output_tokens": 0, "usd": 0.0, "basis": "not-sent"}
@@ -794,7 +817,15 @@ class Runner:
                           IDENTITY_SOURCE[profile["provider"]] if self.live else "dry-run-mock"),
                       settings_echo=echo, cache_write_input_tokens=written,
                       provider_reported_cost_usd=extra["provider_reported_cost_usd"],
-                      response_fingerprint=getattr(outcome, "fingerprint", None) if sent else None)
+                      response_fingerprint=getattr(outcome, "fingerprint", None) if sent else None,
+                      provider_cost_check=cost_check)
+        if result and cost_check in ROUTER_COST_STOPS:
+            return self._end(base, "completed", ROUTER_COST_STOPS[cost_check],
+                             "the router's provider-reported cost is "
+                             + ("missing, malformed, or 0 for nonzero tokens" if cost_check == "unknown" else
+                                f"over its per-call ceiling of ${profile['price']['per_call_ceiling_usd']:.2f}")
+                             + "; the answer is kept privately, not scored, and the profile stops",
+                             score=None, **common)
         if result:
             scored, error = self._score(result.text)
             if error is not None:
@@ -887,7 +918,8 @@ class Runner:
             if event["event"] != "end" or event["profile_id"] in stops:
                 continue
             pid = event["profile_id"]
-            if event.get("identity_check") == "mismatch" or event.get("reason_code") == "provider-cost-unknown":
+            if (event.get("identity_check") == "mismatch" or event.get("provider_cost_check") in ROUTER_COST_STOPS
+                    or event.get("reason_code") in ROUTER_COST_STOPS.values()):
                 stops[pid] = event
             elif answered_cell(event):
                 answered.add(pid)
@@ -899,7 +931,10 @@ class Runner:
     def _profile_stop_reason(profile_id: str, stopped: dict) -> str:
         if stopped.get("identity_check") == "mismatch":
             why = "answered as a model other than the requested one (identity-mismatch)"
-        elif stopped.get("reason_code") == "provider-cost-unknown":
+        elif stopped.get("provider_cost_check") == "over-ceiling" or stopped.get("reason_code") == \
+                "provider-cost-over-ceiling":
+            why = "reported a cost over its per-call ceiling (provider-cost-over-ceiling)"
+        elif stopped.get("provider_cost_check") == "unknown" or stopped.get("reason_code") == "provider-cost-unknown":
             why = "returned no valid provider-reported cost, a router's only price basis (provider-cost-unknown)"
         else:
             why = (f"returned HTTP {stopped['http_status']} before any of its cells was answered (a bad or "

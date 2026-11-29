@@ -477,7 +477,15 @@ def _router_lines(run: dict, profile: dict, mine: list, records: list, cases, pe
         out.append(f"| `{order}` | {len(hit)} of {len(subset)} | " + " | ".join(parts)
                    + f" | {_money(math.fsum(costs))} over {len(costs)} call(s) |")
     sent = [c for c in mine if c.get("sent")]
-    reported = [c["provider_reported_cost_usd"] for c in sent if c.get("provider_reported_cost_usd") is not None]
+    over = sum(1 for c in sent if c.get("provider_cost_check") == "over-ceiling")
+    unknown_cost = sum(1 for c in sent if c.get("provider_cost_check") == "unknown")
+    if over or unknown_cost:
+        out += ["", (f"**{over} call(s) reported a cost over the ${ceiling:.2f} per-call ceiling** (kept as spend and "
+                     "charged to the authorization; the profile stopped). " if over and ceiling is not None else "")
+                + (f"**{unknown_cost} sent call(s) had no valid reported cost** (the ceiling is kept; the profile "
+                   "stopped)." if unknown_cost else "")]
+    reported = [c["provider_reported_cost_usd"] for c in sent if c.get("provider_reported_cost_usd") is not None
+                and c.get("provider_cost_check") != "unknown"]  # a 0 for nonzero tokens is not a cost
     kept = math.fsum((c.get("spend") or {}).get("usd") or 0.0 for c in sent
                      if (c.get("spend") or {}).get("basis") == "reservation-kept-usage-unknown")
     out += ["", f"Cost: provider-reported {_money(math.fsum(reported))} over {len(reported)} of {len(sent)} sent "
