@@ -4423,6 +4423,77 @@ class PrivateEgress(Temp):
                 self.assertNotIn("private_task_sets", json.loads(path.read_text()))
 
 
+class PrivateFileErrors(Temp):
+    """F7: an error reading a private task set or key names the file's basename and the kind of fault, never a
+    key name, a case id or any other content of the file."""
+
+    MARKER = "PRIVATECASETEXT4417"
+
+    def write(self, name: str, text: str) -> Path:
+        path = self.tmp / "secret-dir" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def assert_clean(self, error, name):
+        message = str(error)
+        self.assertIn(name, message)
+        self.assertNotIn(self.MARKER, message)
+        self.assertNotIn("secret-dir", message)
+
+    def test_read_json_names_the_fault_not_the_content(self):
+        for text, kind in (('{"%s": 1, "%s": 2}' % (self.MARKER, self.MARKER), "duplicate key"),
+                           ('{"a": "%s" "b"}' % self.MARKER, "malformed JSON"),
+                           ('{"a": "%s"' % self.MARKER, "malformed JSON")):
+            with self.subTest(kind=kind):
+                path = self.write("tasks.json", text)
+                with self.assertRaises(cp.PacketError) as caught:
+                    cp.read_json(path, private=True)
+                self.assert_clean(caught.exception, "tasks.json")
+                self.assertIn(kind, str(caught.exception))
+        path = self.tmp / "secret-dir" / "bytes.json"
+        path.write_bytes(b'{"a": "\xff%s"}' % self.MARKER.encode())
+        with self.assertRaises(cp.PacketError) as caught:
+            cp.read_json(path, private=True)
+        self.assert_clean(caught.exception, "bytes.json")
+
+    def test_the_task_set_and_key_checks_name_no_case_id(self):
+        base = {"schema_version": 1, "instructions": "x", "common_defaults": "y", "policy_sources": ["p"]}
+        bad_tasks = (
+            {**base, "cases": [{"id": self.MARKER, "mode": "unknown", "prompt": "p"}]},
+            {**base, "cases": [{"id": self.MARKER, "mode": "choose", "prompt": " "}]},
+            {**base, "cases": [{"id": self.MARKER, "mode": "choose", "prompt": "p"}] * 2},
+        )
+        for doc in bad_tasks:
+            with self.subTest(doc=doc["cases"][0]["mode"]), self.assertRaises(cp.PacketError) as caught:
+                cp.load_task_set(self.write("tasks-heldout.json", json.dumps(doc)), private=True)
+            self.assert_clean(caught.exception, "tasks-heldout.json")
+        with self.assertRaises(cp.PacketError) as caught:
+            cp.load_key(self.write("key-heldout.json", json.dumps({"schema_version": 1, "seal": self.MARKER})),
+                        private=True)
+        self.assert_clean(caught.exception, "key-heldout.json")
+        with self.assertRaisesRegex(cp.PacketError, self.MARKER):  # a public file keeps its detailed message
+            cp.load_task_set(self.write("public.json", json.dumps(bad_tasks[0])))
+
+    def test_freeze_of_a_private_draft_with_a_faulty_file_names_no_content(self):
+        base = self.tmp / "secret-dir"
+        self.write("tasks.json", '{"%s": 1, "%s": 2}' % (self.MARKER, self.MARKER))
+        self.write("key.json", json.dumps({"schema_version": 1, "seal": "s", "answers": [{"id": self.MARKER}]}))
+        doc = json.loads(cm.MANIFEST_PATH.read_text())
+        doc.update(status="draft", frozen_at=None, schedule_sha256=None, manifest_sha256=None,
+                   task_set={"private_path": "tasks.json", "sha256": None},
+                   answer_key={"private_path": "key.json", "sha256": None})
+        with self.assertRaises(cm.ManifestError) as caught:
+            cm.freeze(doc, REPO, env={cm.PRIVATE_TASKS_ENV: str(base)})
+        self.assert_clean(caught.exception, "tasks.json")
+        task = {"schema_version": 1, "instructions": "x", "common_defaults": "y", "policy_sources": ["p"],
+                "cases": [{"id": self.MARKER, "mode": "nope", "prompt": "p"}]}
+        self.write("tasks.json", json.dumps(task))
+        with self.assertRaises(cm.ManifestError) as caught:
+            cm.freeze(doc, REPO, env={cm.PRIVATE_TASKS_ENV: str(base)})
+        self.assert_clean(caught.exception, "tasks.json")
+
+
 def run_case(cls, name):
     case = cls(name)
     case.setUp()
@@ -4760,6 +4831,11 @@ class GuardRemoval(unittest.TestCase):
             with self.subTest(patch=patch.attribute):
                 self.assert_needed(PrivateEgress, "test_without_the_approval_every_live_cell_is_refused_before_sending",
                                    patch)
+
+    def test_private_file_error_guard(self):
+        real = cp.read_json
+        self.assert_needed(PrivateFileErrors, "test_read_json_names_the_fault_not_the_content",
+                           mock.patch.object(cp, "read_json", lambda path, sha=None, private=False: real(path, sha)))
 
     def test_git_environment_guard(self):
         self.assert_needed(RunnerReview, "test_a_work_tree_defined_only_by_git_environment_variables_refuses",

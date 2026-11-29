@@ -541,7 +541,8 @@ class Runner:
         self.manifest, checked = cm.load_manifest(Path(manifest_path), self.root, env=self._pin_env)
         self.tasks, self.schedule, policy = checked["tasks"], checked["schedule"], checked["policy"]
         self.key = cp.load_key(cm.pinned_path(self.manifest["answer_key"], self.root, self._pin_env),
-                               self.manifest["answer_key"]["sha256"])
+                               self.manifest["answer_key"]["sha256"],
+                               private="private_path" in self.manifest["answer_key"])
         self.bodies = {o["id"]: cp.render_body(self.tasks, o["case_order"], policy)
                        for o in self.manifest["order_conditions"]}
         # a held-out set kept outside the repository (private_path pins): egress needs the owner's approval per
@@ -1077,13 +1078,15 @@ class Runner:
         rewritten. Builds no transport and contacts no provider. Cells recorded unscored on purpose
         (identity-mismatch) stay unscored; every raw file is checked against its journaled sha256 first.
         """
+        private_key = False
         if key_path is None:
             key_path = cm.pinned_path(self.manifest["answer_key"], self.root, self._pin_env)
             key_sha256 = self.manifest["answer_key"]["sha256"]
+            private_key = "private_path" in self.manifest["answer_key"]
         elif not key_sha256:
             raise RunRefused("a re-score key other than the manifest's needs --key-sha256: it is pinned by digest")
         try:
-            key = cp.load_key(Path(key_path), key_sha256)
+            key = cp.load_key(Path(key_path), key_sha256, private=private_key or self.private_set)
         except cp.PacketError as error:
             raise RunRefused(f"re-score key refused: {error}") from None
         if not self.journal.path.exists():  # before the lock, which would create an empty journal
@@ -1212,7 +1215,8 @@ def render_manual(manifest_path: Path, order_id: str, cell_id: str, root: Path =
         raise RunRefused(f"order condition must be one of {sorted(orders)}")
     body = cp.render_body(checked["tasks"], orders[order_id]["case_order"], checked["policy"])
     prompt = cp.render_prompt(body, cell_id)
-    key = cp.load_key(cm.pinned_path(manifest["answer_key"], root), manifest["answer_key"]["sha256"])
+    key = cp.load_key(cm.pinned_path(manifest["answer_key"], root), manifest["answer_key"]["sha256"],
+                      private="private_path" in manifest["answer_key"])
     return cp.guard_sealed(prompt, key)
 
 

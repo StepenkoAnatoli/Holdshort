@@ -196,7 +196,14 @@ result supports"). A held-out set lives outside the repository, and its manifest
   the schedule, the public policy sources and the shape of each order condition. It does not check the cases, the
   case ids or the key's coverage, and its output says so.
 - A private file must resolve, links followed, inside `HOLDSHORT_PRIVATE_TASKS_DIR` and outside the repository.
-  Errors name a missing file by its name only.
+  An error reading a private task set or key names only the file's basename and the kind of fault (unreadable,
+  changed after freeze, not UTF-8, malformed JSON at a line and column, a duplicate key, a case at a position with
+  an unknown mode or no prompt): never a key name, a case id or any other text of the file
+  (`comparison_packet.read_json`, `load_task_set` and `load_key` with `private=True`).
+- **Trusted filesystem.** The private directory is assumed to be under the owner's control. Hard links, and a file
+  replaced concurrently between its path's resolution and its read, are not defended against: the containment
+  check runs on the resolved path, then the file is opened by path. What bounds the content accepted is the digest
+  check: whatever is read must match the pinned `sha256`, or the run refuses.
 - **Egress needs the owner's approval per provider.** A live cell of a private set is refused before it is sent,
   recorded `refused` with reason code `private-egress`, unless that provider's comparison authorization record
   (section 3) also carries `"private_task_sets": "approved"`. Add it only for a provider that does not train on API

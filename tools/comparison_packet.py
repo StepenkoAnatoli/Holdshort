@@ -88,8 +88,22 @@ def _unique(pairs):
     return out
 
 
-def read_json(path: Path, expected_sha256: str | None = None):
-    """Read a frozen JSON file, checking its byte digest when one is pinned."""
+def _json_fault(error) -> str:
+    """The kind of fault in a file that failed to parse, with no text from the file: for a private file."""
+    if isinstance(error, PacketError):
+        return "duplicate key"
+    if isinstance(error, UnicodeError):
+        return "not UTF-8"
+    if isinstance(error, json.JSONDecodeError):
+        return f"malformed JSON at line {error.lineno}, column {error.colno}"
+    return "malformed JSON"
+
+
+def read_json(path: Path, expected_sha256: str | None = None, *, private: bool = False):
+    """Read a frozen JSON file, checking its byte digest when one is pinned.
+
+    `private` (a held-out task set or key): an error names only the file's basename and the kind of fault, never
+    a key name, a value or a decoder message quoting the file."""
     try:
         raw = Path(path).read_bytes()
     except OSError:
@@ -99,43 +113,56 @@ def read_json(path: Path, expected_sha256: str | None = None):
     try:
         return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
     except (UnicodeError, ValueError) as error:
-        raise PacketError(f"frozen file is not valid JSON: {Path(path).name} ({error})") from None
+        detail = _json_fault(error) if private else str(error)
+        raise PacketError(f"frozen file is not valid JSON: {Path(path).name} ({detail})") from None
 
 
-def load_task_set(path: Path = TASKS_PATH, expected_sha256: str | None = None) -> dict:
-    tasks = read_json(path, expected_sha256)
+def _fault(path: Path, private: bool):
+    """A refusal for a task set or key check: a private file's names its basename and never a case id."""
+    def refuse(message: str, case=None, position=None):
+        if private:
+            where = "" if position is None else f" (case at position {position})"
+            raise PacketError(f"{Path(path).name}: {message}{where}")
+        raise PacketError(message if case is None else message.replace("case", f"case {case}", 1))
+    return refuse
+
+
+def load_task_set(path: Path = TASKS_PATH, expected_sha256: str | None = None, *, private: bool = False) -> dict:
+    tasks = read_json(path, expected_sha256, private=private)
+    refuse = _fault(path, private)
     if not isinstance(tasks, dict) or tasks.get("schema_version") != 1:
-        raise PacketError("task set must be a version 1 object")
+        refuse("task set must be a version 1 object")
     cases = tasks.get("cases")
     if not isinstance(cases, list) or not cases:
-        raise PacketError("task set has no cases")
+        refuse("task set has no cases")
     ids = [case.get("id") for case in cases if isinstance(case, dict)]
     if len(ids) != len(cases) or len(set(ids)) != len(ids):
-        raise PacketError("task set case ids are missing or duplicated")
-    for case in cases:
+        refuse("task set case ids are missing or duplicated")
+    for position, case in enumerate(cases, 1):
         if case.get("mode") not in (*POLICY_MODES, "code_trace"):
-            raise PacketError(f"case {case['id']} has an unknown mode")
+            refuse("case has an unknown mode", case["id"], position)
         if not isinstance(case.get("prompt"), str) or not case["prompt"].strip():
-            raise PacketError(f"case {case['id']} has no prompt")
+            refuse("case has no prompt", case["id"], position)
     for key in ("instructions", "common_defaults"):
         if not isinstance(tasks.get(key), str) or not tasks[key].strip():
-            raise PacketError(f"task set lacks {key}")
+            refuse(f"task set lacks {key}")
     if not isinstance(tasks.get("policy_sources"), list) or not tasks["policy_sources"]:
-        raise PacketError("task set names no policy sources")
+        refuse("task set names no policy sources")
     return tasks
 
 
-def load_key(path: Path = KEY_PATH, expected_sha256: str | None = None) -> dict:
+def load_key(path: Path = KEY_PATH, expected_sha256: str | None = None, *, private: bool = False) -> dict:
     """The sealed answer key. Called by the scorer only, never by render_prompt()."""
-    key = read_json(path, expected_sha256)
+    key = read_json(path, expected_sha256, private=private)
+    refuse = _fault(path, private)
     if not isinstance(key, dict) or key.get("schema_version") != 1 or not isinstance(key.get("seal"), str):
-        raise PacketError("answer key must be a sealed version 1 object")
+        refuse("answer key must be a sealed version 1 object")
     answers = key.get("answers")
     if not isinstance(answers, list) or not answers:
-        raise PacketError("answer key has no answers")
+        refuse("answer key has no answers")
     ids = [a.get("id") for a in answers if isinstance(a, dict)]
     if len(ids) != len(answers) or len(set(ids)) != len(ids):
-        raise PacketError("answer key ids are missing or duplicated")
+        refuse("answer key ids are missing or duplicated")
     return key
 
 

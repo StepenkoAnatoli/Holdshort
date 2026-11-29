@@ -410,8 +410,11 @@ def validate_manifest(doc, root: Path = REPO_ROOT, *, require_frozen: bool = Tru
         _structure_only_pins(doc, root)
     if content:
         try:
-            tasks = cp.load_task_set(pinned_path(doc["task_set"], root, env), doc["task_set"]["sha256"])
-            key = cp.load_key(pinned_path(doc["answer_key"], root, env), doc["answer_key"]["sha256"])
+            private = location == "private_path"  # its errors name the file and the fault, never its content
+            tasks = cp.load_task_set(pinned_path(doc["task_set"], root, env), doc["task_set"]["sha256"],
+                                     private=private)
+            key = cp.load_key(pinned_path(doc["answer_key"], root, env), doc["answer_key"]["sha256"],
+                              private=private)
             if sorted(doc["policy_sources"]) != sorted(tasks["policy_sources"]):
                 _refuse("policy_sources must pin exactly the task set's policy sources")
             policy = cp.policy_text(tasks, doc["policy_sources"], root)
