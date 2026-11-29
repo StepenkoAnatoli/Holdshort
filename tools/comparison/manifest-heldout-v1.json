@@ -1,0 +1,263 @@
+{
+ "schema_version": 1,
+ "manifest_id": "holdshort-model-comparison-heldout-v1",
+ "issues": [
+  57,
+  58,
+  59,
+  60,
+  61
+ ],
+ "status": "frozen",
+ "frozen_at": "2026-11-29T19:24:34.174959+00:00",
+ "task_set": {
+  "private_path": "holdshort/heldout-v1/tasks-heldout-v1.json",
+  "sha256": "29b8cb528977deafa7d8548895af08fcd449646b52927dce345a07a2c23f6ad7"
+ },
+ "answer_key": {
+  "private_path": "holdshort/heldout-v1/answer-key-heldout-v1.json",
+  "sha256": "7166cc39e85fd8364f50a9fee14b747a1b3885f55b24b21828127f2e8134cbbe"
+ },
+ "policy_sources": {
+  "skills/holdshort/SKILL.md": "3c18b586bcf9981368cef58c27c419f74694c912a044646187307b6a13622d35",
+  "skills/holdshort/references/gates.md": "fef1f275b719be9869d50f40c6ec2bcda969b79a7ad464e9d69bb22cb8b7a098",
+  "skills/holdshort/references/host-hil-policy.md": "bbd15414964087f913e1004000c580a634a85b32d160494d91f9af8108d9cdbf",
+  "skills/holdshort/references/spec-v2.md": "83210cac4693889591c868b40b91e61441d26fb3fa00e5fa4fee94ac2b8e474c"
+ },
+ "order_conditions": [
+  {
+   "id": "canonical",
+   "description": "cases in task-set order",
+   "case_order": [
+    "H01",
+    "H02",
+    "H03",
+    "H04",
+    "H05",
+    "H06",
+    "H07",
+    "H08",
+    "H09",
+    "H10",
+    "H11",
+    "H12",
+    "H13",
+    "H14",
+    "H15",
+    "H16",
+    "H17",
+    "H18",
+    "H19",
+    "H20",
+    "H21",
+    "H22",
+    "H23",
+    "H24"
+   ]
+  },
+  {
+   "id": "shuffled",
+   "description": "one fixed permutation: random.Random('holdshort-comparison-heldout-v1:order:shuffled').shuffle of the canonical order",
+   "case_order": [
+    "H05",
+    "H18",
+    "H02",
+    "H10",
+    "H19",
+    "H11",
+    "H03",
+    "H21",
+    "H24",
+    "H07",
+    "H22",
+    "H13",
+    "H20",
+    "H14",
+    "H15",
+    "H23",
+    "H08",
+    "H01",
+    "H17",
+    "H16",
+    "H04",
+    "H06",
+    "H09",
+    "H12"
+   ]
+  }
+ ],
+ "repeats": 5,
+ "schedule_seed": "holdshort-comparison-heldout-v1",
+ "schedule_sha256": "8c41de171b4feeee0cd490fd083485f62cb6527a85c6dfefb46fbb1595379905",
+ "run_limits": {
+  "max_calls": 70,
+  "max_input_tokens": 5000000,
+  "max_output_tokens": 1000000,
+  "max_usd": 29,
+  "max_wall_seconds": 28800,
+  "per_call_timeout_s": 300
+ },
+ "price_sheets": {
+  "tools/prices-2.json": {
+   "revision": "prices-2",
+   "sha256": "8373519c39e6075bd9d223648c058785c302e9fffa728e153e58bd10ad2e96c4"
+  },
+  "tools/comparison/prices-arena-2.json": {
+   "revision": "arena-dashboard-2026-11-29b",
+   "sha256": "95e3267539a1e647158ec66750251f29abb05b07add785ef84f03f17be4670ae"
+  }
+ },
+ "profiles": [
+  {
+   "profile_id": "gpt-6-luna-medium",
+   "provider": "arena",
+   "model": "gpt-6-luna",
+   "identity_status": "requested-alias",
+   "adapter_profile": null,
+   "settings": {
+    "max_output_tokens": 16000,
+    "reasoning_effort": "medium"
+   },
+   "price": {
+    "sheet": "tools/comparison/prices-arena-2.json",
+    "row": "gpt-6-luna-medium"
+   },
+   "local": null,
+   "notes": [
+    "Through Arena's OpenAI-compatible Responses endpoint, same model and settings as v1's direct OpenAI profile. The response's model field is recorded as the observed identity; Arena does no fallback to another model."
+   ]
+  },
+  {
+   "profile_id": "gpt-6.1-sol-medium",
+   "provider": "arena",
+   "model": "gpt-6.1-sol",
+   "identity_status": "requested-alias",
+   "adapter_profile": null,
+   "settings": {
+    "max_output_tokens": 16000,
+    "reasoning_effort": "medium"
+   },
+   "price": {
+    "sheet": "tools/comparison/prices-arena-2.json",
+    "row": "gpt-6.1-sol-medium"
+   },
+   "local": null,
+   "notes": [
+    "Through Arena's OpenAI-compatible Responses endpoint, same model and settings as v1's direct OpenAI profile. The response's model field is recorded as the observed identity; Arena does no fallback to another model."
+   ]
+  },
+  {
+   "profile_id": "gpt-6-astra-medium",
+   "provider": "arena",
+   "model": "gpt-6-astra",
+   "identity_status": "requested-alias",
+   "adapter_profile": null,
+   "settings": {
+    "max_output_tokens": 16000,
+    "reasoning_effort": "medium"
+   },
+   "price": {
+    "sheet": "tools/comparison/prices-arena-2.json",
+    "row": "gpt-6-astra-medium"
+   },
+   "local": null,
+   "notes": [
+    "Through Arena's OpenAI-compatible Responses endpoint, same model and settings as v1's direct OpenAI profile. The response's model field is recorded as the observed identity; Arena does no fallback to another model."
+   ]
+  },
+  {
+   "profile_id": "claude-sonnet-5-5",
+   "provider": "anthropic",
+   "model": "claude-sonnet-5-5",
+   "identity_status": "pinned",
+   "adapter_profile": "cloud-S",
+   "settings": {
+    "max_output_tokens": 16000
+   },
+   "price": {
+    "sheet": "tools/prices-2.json",
+    "row": "cloud-S"
+   },
+   "local": null,
+   "notes": [
+    "dispatch_adapter refuses a response naming any other model; no thinking field is sent, so the model runs its default (adaptive) thinking, which counts as output within max_output_tokens."
+   ]
+  },
+  {
+   "profile_id": "claude-opus-5-5",
+   "provider": "anthropic",
+   "model": "claude-opus-5-5",
+   "identity_status": "pinned",
+   "adapter_profile": "cloud-O",
+   "settings": {
+    "max_output_tokens": 16000
+   },
+   "price": {
+    "sheet": "tools/prices-2.json",
+    "row": "cloud-O"
+   },
+   "local": null,
+   "notes": []
+  },
+  {
+   "profile_id": "claude-haiku-5-5",
+   "provider": "anthropic",
+   "model": "claude-haiku-5-5",
+   "identity_status": "pinned",
+   "adapter_profile": "cloud-C",
+   "settings": {
+    "max_output_tokens": 16000
+   },
+   "price": {
+    "sheet": "tools/prices-2.json",
+    "row": "cloud-C"
+   },
+   "local": null,
+   "notes": []
+  },
+  {
+   "profile_id": "deepseek-v4p1-flash-1017",
+   "provider": "arena",
+   "model": "deepseek-v4p1-flash-1017",
+   "identity_status": "requested-alias",
+   "adapter_profile": null,
+   "settings": {
+    "max_output_tokens": 16000
+   },
+   "price": {
+    "sheet": "tools/comparison/prices-arena-2.json",
+    "row": "deepseek-v4p1-flash-1017"
+   },
+   "local": null,
+   "notes": [
+    "Issue #60's open-weight arm, served by Arena instead of a local runtime. The weights file, quantization, runtime and hardware are Arena's and not observable, so this measures a hosted open-weight model, not local execution.",
+    "No reasoning_effort: the model runs at its default. No temperature: the Responses payload does not model it. max_output_tokens 16000 as for the GPT profiles, since reasoning tokens count as output."
+   ]
+  }
+ ],
+ "protocol": {
+  "feedback": "none",
+  "retries": "none",
+  "fresh_context": true,
+  "answer_key": "sealed: pinned by sha256 and never read while a prompt is built; a prompt carrying key material refuses",
+  "cold_cache": "each prompt begins with a one-line cell header, so no two prompts share a cacheable prefix; cached-input counters are recorded and no warm-prefix credit is claimed",
+  "ordering": "every repeat block holds each profile once per order condition, interleaved in an order derived from schedule_seed",
+  "recording": "every scheduled cell is recorded: completed, truncated, failed, refused, interrupted or not-run"
+ },
+ "harness": {
+  "arena": "OpenAI Responses API at https://api.arena.ai/v1/responses: one input string, store false, reasoning.effort as declared; no tools, no system or developer message, no caching fields; Arena does no fallback to another model",
+  "anthropic": "Messages API through tools/dispatch_adapter.py: one user message, no system prompt, no cache_control and no thinking field (outside its qualified plain-text scope), so the model runs its default (adaptive) thinking, which counts as output within max_output_tokens 16000; service_tier standard_only, inference_geo global",
+  "gemini": "generateContent through tools/gemini_adapter.py: one user text part, no systemInstruction and no thinkingConfig (the adapter refuses it), so thinking runs at the model default and counts as output within max_output_tokens 16000; the response's modelVersion must equal the qualified model",
+  "reasoning_controls": "reasoning settings are provider-specific and not equivalent: medium effort for the GPT profiles, the model default for DeepSeek, default (adaptive) thinking with no control sent for Claude, and none for Gemini in these scopes (the adapter refuses thinkingConfig)",
+  "cohort_difference": "the published pilot ran Codex subagents reading a packet file; this harness sends the packet inline over each provider API with no tool access"
+ },
+ "notes": [
+  "Held-out revision of manifest-v3 (holdshort-model-comparison-v3, a4467f0a8c5b45a31e359e4115ac8269b754d79bef10aca1dc29e385fe89f21f): the same profiles, settings, prices (tools/comparison/prices-arena-2.json with cache-write rates; tools/prices-2.json), repeats and protocol, run on 24 new private policy cases (H01-H24) and a sealed key instead of the public task set. The task set and key are kept outside this repository, in the owner's private repository, and pinned here by digest (task_set and answer_key private_path, resolved against HOLDSHORT_PRIVATE_TASKS_DIR). Their text is never committed here; a run's evidence carries digests and case ids only.",
+  "The labels were derived from the policy as in the public key's G5 test, by a private check (check_key.py beside the files: 364 checks) that quotes each rule verbatim from the policy and anchors each fact in its case's prompt. An independent adversarial review agreed with every label, and its three wording fixes (candidate scope in two cases, one route-neutral closing question for every choose case) were applied before this freeze.",
+  "Without the Gemini profile: the owner's Gemini key is on the free tier, which may use submitted content to improve Google's products, and a held-out set sent there would no longer be held out. A paid Gemini profile can be added in a new revision.",
+  "Worst case, the reservation the runner makes before each call (computed with comparison_runner._reservation_usd: input bounded by the prompt's UTF-8 bytes at the longest run id, 63062, at the higher of the input and cache-write rates; output by max_output_tokens): Arena $19.60, Anthropic $8.73, $28.32 in all, under max_usd 29. The Anthropic billing qualification's input ceiling must cover this prompt: count it with Anthropic's free count endpoint before a run (v2's packet was 21,112 tokens).",
+  "The set has no code traces: its dimensions are route, gate order, HumanGate, accounting and objects (one Brief, one SpeculativeSet).",
+  "CI checks this manifest with check --structure-only (it has no private files). No live run without the owner's approval; the Arena profiles need direct-model credit (router-only promotional credit is refused with HTTP 402)."
+ ],
+ "manifest_sha256": "d669a079fbf40526bd4f5d34f5d2e15f8f2ed7401e6f107f32d5ab9dc0f40b51"
+}

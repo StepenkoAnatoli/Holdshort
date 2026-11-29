@@ -536,9 +536,11 @@ class Runner:
                  authorization_dir: Path = ct.AUTHORIZATION_DIR, transport_options: Optional[dict] = None,
                  smoke: bool = False):
         self.root = Path(root)
-        self.manifest, checked = cm.load_manifest(Path(manifest_path), self.root)
+        # a private task set resolves against HOLDSHORT_PRIVATE_TASKS_DIR in the same environment as the keys
+        self._pin_env = dict(os.environ if env is None else env)
+        self.manifest, checked = cm.load_manifest(Path(manifest_path), self.root, env=self._pin_env)
         self.tasks, self.schedule, policy = checked["tasks"], checked["schedule"], checked["policy"]
-        self.key = cp.load_key(self.root / self.manifest["answer_key"]["path"],
+        self.key = cp.load_key(cm.pinned_path(self.manifest["answer_key"], self.root, self._pin_env),
                                self.manifest["answer_key"]["sha256"])
         self.bodies = {o["id"]: cp.render_body(self.tasks, o["case_order"], policy)
                        for o in self.manifest["order_conditions"]}
@@ -1058,7 +1060,7 @@ class Runner:
         (identity-mismatch) stay unscored; every raw file is checked against its journaled sha256 first.
         """
         if key_path is None:
-            key_path = self.root / self.manifest["answer_key"]["path"]
+            key_path = cm.pinned_path(self.manifest["answer_key"], self.root, self._pin_env)
             key_sha256 = self.manifest["answer_key"]["sha256"]
         elif not key_sha256:
             raise RunRefused("a re-score key other than the manifest's needs --key-sha256: it is pinned by digest")
@@ -1192,7 +1194,7 @@ def render_manual(manifest_path: Path, order_id: str, cell_id: str, root: Path =
         raise RunRefused(f"order condition must be one of {sorted(orders)}")
     body = cp.render_body(checked["tasks"], orders[order_id]["case_order"], checked["policy"])
     prompt = cp.render_prompt(body, cell_id)
-    key = cp.load_key(root / manifest["answer_key"]["path"], manifest["answer_key"]["sha256"])
+    key = cp.load_key(cm.pinned_path(manifest["answer_key"], root), manifest["answer_key"]["sha256"])
     return cp.guard_sealed(prompt, key)
 
 
