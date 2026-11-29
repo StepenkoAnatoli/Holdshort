@@ -231,6 +231,23 @@ class ResponseMapping(unittest.TestCase):
                                               "audioTokenCount": 7}),
                               model=MODEL, max_output_tokens=64)
 
+    def test_standard_service_tier_is_billed_and_other_tiers_refuse(self):
+        # The usage block gemini-3.6-flash returned in the 2026-11-29 live smoke run
+        # (run mc-smoke-20261129T153726Z-a5dd7d), which the adapter refused as unmodeled.
+        live = {"candidatesTokenCount": 1683, "promptTokenCount": 14343,
+                "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 14343}],
+                "serviceTier": "standard", "thoughtsTokenCount": 9483, "totalTokenCount": 25509}
+        result = ga.parse_response(response(usage=live), model=MODEL, max_output_tokens=16000)
+        self.assertEqual((result.input_tokens, result.output_tokens), (14343, 1683 + 9483))
+        # another tier may bill at another rate than the qualified (standard) price row
+        for tier in ("priority", "flex", "", None, 1, "STANDARD"):
+            with self.subTest(tier=tier):
+                with self.assertRaises(ga.GeminiRefused) as caught:
+                    ga.parse_response(response(usage={**live, "serviceTier": tier}),
+                                      model=MODEL, max_output_tokens=16000)
+                self.assertEqual((caught.exception.input_tokens, caught.exception.output_tokens),
+                                 (None, None))
+
     def test_output_over_the_declared_ceiling_refuses(self):
         with self.assertRaises(ga.GeminiRefused) as caught:
             ga.parse_response(response(usage={"promptTokenCount": 1,
