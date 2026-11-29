@@ -4400,6 +4400,17 @@ class PrivateEgress(Temp):
         rows = fx.runner(env=env).preflight()
         self.assertFalse(any("private_task_sets" in b for r in rows for b in r["live_blockers"]))
 
+    def test_preflight_lists_the_approval_beside_an_unqualified_record(self):
+        fx, env = self.private_fx()
+        fx.write_record("openai", status="unqualified")
+        fx.write_record("anthropic", manifest_sha256="0" * 64)
+        rows = {r["provider"]: r["live_blockers"] for r in fx.runner(env=env).preflight()}
+        for provider, why in (("openai", "'unqualified'"), ("anthropic", "different manifest digest")):
+            with self.subTest(provider=provider):
+                self.assertTrue(any(why in b for b in rows[provider]), rows[provider])
+                self.assertEqual(sum("private_task_sets" in b for b in rows[provider]), 1, rows[provider])
+        self.assertEqual(sum("private_task_sets" in b for b in rows["gemini"]), 1)  # once, not twice
+
     def test_a_public_set_needs_no_approval_and_a_malformed_value_refuses(self):
         fx = self.fixture(profiles=[test_profiles()[0]])
         fx.runner().run()

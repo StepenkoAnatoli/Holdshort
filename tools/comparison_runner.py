@@ -748,6 +748,11 @@ class Runner:
                                    now=now, private_task_set=self.private_set)
         except ct.TransportFailure as error:
             reasons.append(str(error))
+        # independently of the record's first failure (guard_authorization stops there), so an unqualified record
+        # and the missing private-set approval are both listed, once each
+        egress = self.private_egress_problem(profile)
+        if egress and egress not in reasons:
+            reasons.append(egress)
         return reasons
 
     def private_egress_problem(self, profile: dict) -> Optional[str]:
