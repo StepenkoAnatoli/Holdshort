@@ -170,8 +170,8 @@ the checkouts, the grades and the harness files stay outside it and outside ever
 `docs/evidence/qualification-table.md` with the folder. The regression gate runs the check over every calibration
 evidence folder and the table as `--check` on every commit, so the pull request merges only when the folder passes the
 eight rules of proposal Item 4.3 and a ninth: protocol-frozen, prongs-declared, scores-derivable, fewer-prong-pass-flagged,
-pin-category-mapping, judging-profile-named, relayed-chat-statement, no-secrets-or-bodies and provenance-recorded (a run
-frozen on or after 2026-11-30 carries `provenance.json`: run `python3 tools/calibration/provenance.py <run file> <journal>
+pin-category-mapping, judging-profile-named, relayed-chat-statement, no-secrets-or-bodies and provenance-recorded (every
+kit run but run 4's five carries `provenance.json`: run `python3 tools/calibration/provenance.py <run file> <journal>
 <grades dir> <evidence folder> [--run-id <id>] [--seal <seal>]` after the build step). A folder this kit builds
 is a kit run, so every rule applies in full; `docs/evidence/README.md` says what each rule asks for and what the table
 supports.

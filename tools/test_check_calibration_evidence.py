@@ -84,6 +84,11 @@ def build_kit_folder(out: Path, protocol: Path | None = None, run: Path | None =
     if p.returncode != 0:
         raise AssertionError(f"observations.py exit {p.returncode}: {p.stderr}")
     shutil.copy(protocol, out / "protocol.json")
+    # rule i: the provenance record of the same run (every kit run but run 4's five carries one)
+    p = subprocess.run([sys.executable, str(KIT / "provenance.py"), str(run or KIT_FIX / "run.json"), str(KIT_FIX / "journal.jsonl"),
+                        str(KIT_FIX / "grades"), str(out), "--run-id", read(protocol)["run_id"]], capture_output=True, text=True, timeout=60)
+    if p.returncode != 0:
+        raise AssertionError(f"provenance.py exit {p.returncode}: {p.stderr}")
     return out
 
 
@@ -91,6 +96,52 @@ def edit_json(folder: Path, name: str, fn) -> None:
     doc = read(folder / name)
     fn(doc)
     write(folder / name, doc)
+    if name in ("observations.json", "protocol.json", "adjudication.json"):
+        sync_provenance(folder)
+
+
+def sync_provenance(folder: Path) -> None:
+    """Keep a fixture folder's provenance record in step with an edit made to test another rule (the run it records is
+    the edited one): the protocol's run id, one agent per observed cell and grader usage, three lenses per adjudicated
+    cluster, a grade per pin, fix or gate cell. Provenance tests edit provenance.json itself and are not synced."""
+    path = folder / "provenance.json"
+    if not path.exists():
+        return
+    doc = read(path)
+    try:
+        protocol, obs = read(folder / "protocol.json"), read(folder / "observations.json")
+    except (OSError, ValueError):
+        return
+    if isinstance(protocol, dict) and isinstance(protocol.get("run_id"), str):
+        doc["run_id"] = protocol["run_id"]
+    if not isinstance(obs, dict):
+        return
+    try:
+        adjudication = read(folder / "adjudication.json")
+    except (OSError, ValueError):
+        adjudication = {}
+    judge = next((a["model"] for a in doc["agents"] if a["label"].split(":")[0] in ("grade", "cluster", "lens")), "judge")
+    agents = [a for a in doc["agents"] if a["label"].startswith("cluster:")]
+    clusters = [c.get("id") for c in (adjudication.get("clusters") or []) if isinstance(c, dict)] if isinstance(adjudication, dict) else []
+    agents += [{"label": f"lens:{c}:{lens}", "model": judge, "state": "done", "tokens": None, "durationMs": None, "attempt": 1}
+               for c in clusters for lens in ("reproduce", "reachability", "refute")]
+    grades = {}
+    for profile, o in obs.items():
+        if not isinstance(o, dict):
+            continue
+        for kind, u in (o.get("usage") or {}).items() if isinstance(o.get("usage"), dict) else ():
+            if isinstance(u, dict) and isinstance(u.get("label"), str) and u.get("run") in (None, doc["run_id"]):
+                agents.append({"label": u["label"], "model": u.get("model"), "state": u.get("state") or "done",
+                               "tokens": u.get("tokens"), "durationMs": u.get("ms"), "attempt": 1})
+        for case in ("pin", "fix", "gate"):
+            t = o.get(case)
+            if isinstance(t, dict):
+                old = doc["grades"].get(f"{case}-{profile}") or {}
+                grades[f"{case}-{profile}"] = {"sha256": old.get("sha256", "0" * 64), "PASS": t.get("score"),
+                                               "linksIntact": old.get("linksIntact")}
+    doc["agents"] = sorted(agents, key=lambda a: a["label"])
+    doc["grades"] = grades
+    write(path, doc)
 
 
 # host-policy-7 (calibration run 4, the lead's FU-1 and FU-2): a task object's category, a gate cell, and a run with no
@@ -180,8 +231,8 @@ def build_fixtures(dest: Path) -> None:
         edit_json(f("f-judging-profile-named"), "protocol.json", lambda p: p["judging_profile"].update(qualification=None, limitation=None))
         edit_json(f("g-relayed-chat-statement"), "protocol.json", lambda p: p["relayed_operator_text"].update(statement=""))
         (f("h-no-secrets-or-bodies") / "journal.jsonl").write_text('{"type": "launched"}\n', encoding="utf-8", newline="\n")
-        # i: frozen on the day provenance.json became required, without one
-        edit_json(f("i-provenance-recorded"), "protocol.json", lambda p: p.update(frozen_at="2026-11-30T00:00:00Z"))
+        # i: a kit run that is not one of run 4's five, without its provenance record
+        (f("i-provenance-recorded") / "provenance.json").unlink()
 
 
 def tree(root: Path) -> dict:
@@ -741,16 +792,24 @@ class Provenance(unittest.TestCase):
         return subprocess.run([sys.executable, str(PROVENANCE), str(KIT_FIX / "run.json"), str(KIT_FIX / "journal.jsonl"),
                                str(KIT_FIX / "grades"), str(out), "--run-id", run_id, *extra], capture_output=True, text=True, timeout=60)
 
-    def test_the_kit_fixture_run_builds_a_record_the_check_accepts_after_the_cutoff(self):
+    def test_the_fixture_record_is_the_builders_and_no_freeze_date_exempts_a_run_without_one(self):
         p = self.built()
         self.assertEqual(p.returncode, 0, p.stderr)
         out = self.root / "fixture" / FOLDER
-        doc = read(out / "provenance.json")
-        self.assertEqual(doc["run_id_source"], "run file")  # the kit fixture's run file carries its runId
-        self.assertEqual(len(doc["agents"]), len({a["label"] for a in doc["agents"]}))
-        edit_json(out, "protocol.json", lambda pr: pr.update(frozen_at="2026-12-01T00:00:00Z"))
-        c = run_check(out)
-        self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
+        self.assertEqual(read(out / "provenance.json"), read(FIXTURES / "pass" / FOLDER / "provenance.json"))
+        self.assertEqual(read(out / "provenance.json")["run_id_source"], "run file")  # the kit fixture's run file carries its runId
+        (out / "provenance.json").unlink()
+        for frozen in ("2026-01-01T00:00:00Z", "2020-01-01T00:00:00Z"):  # an early or backdated freeze exempts nothing
+            edit_json(out, "protocol.json", lambda pr: pr.update(frozen_at=frozen))
+            c = run_check(out)
+            self.assertIn("provenance.json is missing", c.stdout, frozen)
+        edit_json(out, "protocol.json", lambda pr: pr.update(frozen_at="30 Nov 2026"))
+        self.assertIn("is not an ISO-8601 UTC time", run_check(out).stdout)
+
+    def test_run_4s_five_runs_are_exempt_by_run_id(self):
+        check = load_check()
+        self.assertEqual(sorted(check.PRE_PROVENANCE_RUN_IDS), sorted(read(f / "protocol.json")["run_id"] for f in
+                         sorted((ROOT / "docs" / "evidence" / "2026-11-29").glob("claude-code-calibration-*"))))
 
     def test_the_builder_refuses_a_run_id_the_run_file_contradicts_and_a_run_file_without_one(self):
         doc = read(KIT_FIX / "run.json")
@@ -780,6 +839,9 @@ class Provenance(unittest.TestCase):
             "no seal": lambda d: d.update(seal=None),
             "another run": lambda d: d.update(run_id="wf_other"),
             "a grade result changed": lambda d: d["grades"]["pin-fable-medium"].update(PASS=False),
+            "a link check removed": lambda d: d["grades"]["fix-fable-high"].update(linksIntact=None),
+            "a link check dropped": lambda d: d["grades"]["pin-fable-xhigh"].pop("linksIntact"),
+            "the seal and every link check removed": lambda d: [d.update(seal=None)] + [g.update(linksIntact=None) for g in d["grades"].values()],
         }
         for name, edit in tamper.items():
             with self.subTest(name):

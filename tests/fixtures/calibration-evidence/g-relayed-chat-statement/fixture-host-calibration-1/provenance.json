@@ -1,0 +1,86 @@
+{
+ "schema_version": 1,
+ "run_id": "run-main-1",
+ "run_id_source": "run file",
+ "run_output_sha256": "5f4c839c760caf42e2f5c2752aadf0465a0b07ca7c24d1f1bd50db335bb15bdd",
+ "journal_sha256": "39afdd235f9e9bac05657f04fef28b406c5cefa60e8b8a6f83f170f2dfd11421",
+ "agents": [
+  {
+   "label": "cluster:others",
+   "model": "model-gamma-1",
+   "state": "done",
+   "tokens": 200,
+   "durationMs": 20000,
+   "attempt": 1
+  },
+  {
+   "label": "fix:alpha-low",
+   "model": "model-alpha-1",
+   "state": "done",
+   "tokens": 2000,
+   "durationMs": 90000,
+   "attempt": 1
+  },
+  {
+   "label": "grade:beta-max",
+   "model": "model-gamma-1",
+   "state": "done",
+   "tokens": 500,
+   "durationMs": 30000,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-1:reachability",
+   "model": "model-gamma-1",
+   "state": "done",
+   "tokens": null,
+   "durationMs": null,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-1:refute",
+   "model": "model-gamma-1",
+   "state": "done",
+   "tokens": null,
+   "durationMs": null,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-1:reproduce",
+   "model": "model-gamma-1",
+   "state": "done",
+   "tokens": null,
+   "durationMs": null,
+   "attempt": 1
+  },
+  {
+   "label": "pin:alpha-low",
+   "model": "model-alpha-1",
+   "state": "done",
+   "tokens": 1000,
+   "durationMs": 60000,
+   "attempt": 1
+  },
+  {
+   "label": "review:beta-max",
+   "model": "model-beta-1",
+   "state": "done",
+   "tokens": 3000,
+   "durationMs": 120000,
+   "attempt": 1
+  }
+ ],
+ "grades": {
+  "pin-alpha-low": {
+   "sha256": "c9ac16460cf4f4a191a1816ee72fa52282116c2bbce6de6ea2612b8f53759fc2",
+   "PASS": true,
+   "linksIntact": null
+  },
+  "fix-alpha-low": {
+   "sha256": "73d2480a356a20b171f9f446bbec8b24bc95df625747a5df35f77794a90abe64",
+   "PASS": true,
+   "linksIntact": null
+  }
+ },
+ "seal": null
+}
