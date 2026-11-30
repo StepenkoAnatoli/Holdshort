@@ -66,7 +66,18 @@ README:
   defect pair, same case layout;
 - 5-1 profiles were graded on this subject. That gives 5-2 nothing, but the comparison is not like-for-like (below).
 
-The pack is its own unit, built, reviewed and merged before F2 is frozen:
+**Built (2026-11-30):** `tools/calibration/subject-pack/host/moonaliza-t1-u1-wire/`, version 1. It has:
+- the commits `review0` (0e7a7f3), `base0` (e68583c) and `accepted0` (348aa2d plus the pack's accepted test), each a root
+  commit without `docs/orchestration/`;
+- the ground truth re-authored from the fix commits' accepted findings;
+- an accepted test of four rows: 348aa2d's two U1-R11 rows, a long-string-stream row that catches a concat-only fix,
+  and a byte-body row that catches a refuse-everything fix;
+- five wrong fixes, each graded FAIL (`WRONG-FIXES.md`).
+
+It is tested in `tools/test_calibration_kit.py` (`HostPackT1U1Wire`); the grading tests run against a MoonAliza clone.
+Electron's installer ran in this container on its second try; the setup allows a retry.
+
+The pack unit, as planned:
 - **Ground truth is re-authored.** `cal-truth-3.json` was recorded by hash only, from a scratchpad, so it cannot be
   reused. `adjudication.json` is cal-3's clusters of *other* findings, not the ground truth; C-4 and C-5 read real on
   two prongs only (G-2). Write `findings[]` for U1-R8 and U1-R11 from the accepted findings. Import no calibration-3
@@ -196,7 +207,7 @@ it from 14% to 19% on about 0.7M Fable tokens: about 0.07 per Mtok, the lead inc
 Readings before and after refine the coefficient. The standing rules apply: stop and save at seven_day 0.90, and no
 new launch past 0.85.
 
-F1 can be frozen as soon as this plan merges. F2 waits for its pack unit. Each launches from its own reading unless
+F1 can be frozen as soon as this plan merges. F2 can be frozen once its pack (`moonaliza-t1-u1-wire`) merges. Each launches from its own reading unless
 both are frozen together.
 
 ## 7. Decisions (plan review, 2026-11-30)
@@ -212,7 +223,7 @@ both are frozen together.
 ## 8. What waits on whom
 
 - The lead:
-  - the F2 pack unit (PR, review, merge);
+  - the F2 pack unit (built 2026-11-30: `moonaliza-t1-u1-wire`; PR, review, merge);
   - both protocols, the `LaunchPacket` extension, the setups, the freezes;
   - host-policy-9 after the runs.
 - The owner: one usage-page reading, under 30 minutes old, per launch (LAUNCH section 1's message). The lead asks for
