@@ -30,7 +30,9 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
 4. **Gemini 4**, only if the owner enables Google billing.
 5. **Fable re-calibration on claude-fable-5-2: planned** (`docs/orchestration/2026-11-30-fable-recalibration/PLAN.md`, Fable-reviewed). Two kit runs:
    - calibration-9 on the shared pack, frozen-ready once the plan merges;
-   - calibration-10 on a host pack rebuilt from calibration-3's subject. Next unit: build that pack, with re-authored ground truth and leak controls.
+   - calibration-10 on `tools/calibration/subject-pack/host/moonaliza-t1-u1-wire/`, calibration-3's subject rebuilt as a pack (built 2026-11-30; pin, fix and review at T1; ground truth re-authored; thirteen wrong fixes graded FAIL, three pin mutants). The kit tests need `MOONALIZA_CLONE` (a MoonAliza worktree of `build/github-sign-in` with `node_modules`) to grade it.
+
+   Next unit: the two protocols (`launch/protocol-cal9.json` and `-cal10.json` from the kit template), the `LaunchPacket` extension and the setups, then a freeze each.
 
    Then host-policy-9: the price row `claude-fable-5-2` ($8/$40), the 5-1 lines turned to history, and the re-bind. Each launch needs the owner's reading, with weekly Fable under 0.65. Until then the hold stands: do not dispatch cc-fable-max, cc-fable-high or cc-fable-medium; lead-direct cc-fable-xhigh's Brief tuple and price also name 5-1.
 

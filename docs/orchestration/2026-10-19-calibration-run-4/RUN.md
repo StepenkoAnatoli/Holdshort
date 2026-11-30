@@ -1459,7 +1459,8 @@ read only, for the subject trees the packs export.
   **Planned 2026-11-30:** `docs/orchestration/2026-11-30-fable-recalibration/PLAN.md` (Fable plan review: FIX, applied;
   its five decisions in section 7). It has two launches:
   - calibration-9 on the shared pack, frozen-ready once the plan merges;
-  - calibration-10 on a host pack rebuilt from calibration-3's subject, which is its own unit and still open.
+  - calibration-10 on the host pack `moonaliza-t1-u1-wire` (calibration-3's subject, built 2026-11-30). Next: the two
+    protocols, the `LaunchPacket` extension and the setups.
 
   The price row `claude-fable-5-2` ($8/$40) and the re-bind land in host-policy-9 after both runs. Each launch needs
   the owner's reading.

@@ -1,0 +1,12 @@
+Lineage: mutant M-decode of the host pack moonaliza-t1-u1-wire: a string chunk read as its UTF-8 bytes, against src/main/github-oauth.ts at MoonAliza 348aa2d; make-repo.sh applies it (git apply skips this line).
+--- a/src/main/github-oauth.ts
++++ b/src/main/github-oauth.ts
+@@ -117,7 +117,7 @@
+       const part = await reader.read(); if (part.done) break;
+       // A chunk that is not bytes (an injected stream of strings) has no byteLength: the bound would read NaN and the concat would
+       // throw with the body's text in its message, so it is a failed read (U1-R11).
+-      if (!(part.value instanceof Uint8Array)) return null;
++      if (typeof part.value === 'string') part.value = new TextEncoder().encode(part.value); else if (!(part.value instanceof Uint8Array)) return null;
+       length += part.value.byteLength; if (length > maxBytes) return null;
+       chunks.push(part.value);
+     }
