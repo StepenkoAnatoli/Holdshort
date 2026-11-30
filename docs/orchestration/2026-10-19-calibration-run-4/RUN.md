@@ -1430,18 +1430,39 @@ read only, for the subject trees the packs export.
 - [x] **host-policy-8 ratification** (LAUNCH section 5, step 8), after the valid 4a re-run. Done 2026-11-29 in
   `4373b6e` on branch `host-policy-8` (entry below), review fixes in `b946040`. build-core still needs a second pass
   (R4-6); it is the open part.
-- [ ] **Owner decision: cc-opus-high headroom from sr-pack-4a.** `rate` proposes `headroom-tested` 1492000 -> 2651000
-  (accepted outcome sr-pack-4a, 2650686 tokens). Host-policy-8 leaves it unapplied: it is not run-4 evidence. Applied,
-  it would send requests of 1492000-2650999 tokens, blocked today, to cc-opus-high: build-ui at every tier, review@T1,
-  fix@T1 and fix@T2, at all-in bounds of $30.84-56.11. The owner approves or declines it on its own.
+- [x] **Owner decision: cc-opus-high headroom from sr-pack-4a.** Approved by the owner 2026-11-30 and applied in
+  `41e6c50` as amendment A1 to host-policy-8 (adapter README, 'Amendment A1'): `headroom-tested` 1492000 -> 2651000,
+  with an evidence line citing sr-pack-4a (2650686 tokens) and the approval. `rate` prints no PROPOSAL. Requests of
+  1492000-2650999 tokens, blocked before, now go to cc-opus-high: build-ui at every tier, fix@T1 and fix@T2, and
+  review, build-tests, research-collect, docs-mechanical and pin-tests at T1. The earlier list (the approval's basis)
+  named build-ui, review@T1, fix@T1 and fix@T2 only; build-tests, research-collect, docs-mechanical and pin-tests at
+  T1 were missed (adapter README, policy finding 5). Bounds $30.84-56.11 are list-price estimates; on the
+  subscription a 2.65M-token unit is about 4% of the weekly limit (seven_day 0.015 per Mtok).
+- [x] **F5 decided (owner, 2026-11-30).** A reply whose echoed reasoning effort differs from the request stays scored
+  and flagged, as today (`docs/reports/arena-router-probe-2026-11-29.md`). No code change.
 - [ ] **Hold: do not dispatch cc-fable-max, cc-fable-high or cc-fable-medium.** Calibrations 1-3 ran claude-fable-5-1
   and run 4's fable cells ran claude-fable-5-2, so the `fable` alias now launches 5-2. The policy names 5-1 and prices only
   5-1. Host-policy-8 holds the three with `qualified-at: null` (Gate 2 refuses them, deviation included). No default
   route reaches them. The lead-direct cc-fable-xhigh is held in words only: its Brief tuple and price name 5-1. The hold
-  lifts when the lead re-binds the profiles to 5-2 with evidence and a price row, or pins 5-1.
+  lifts when the lead re-binds the profiles to 5-2 with evidence and a price row, or pins 5-1. The owner chose the
+  re-bind (next item).
+- [ ] **Fable re-calibration on claude-fable-5-2: approved 2026-11-30, to plan.** Re-bind the held cc-fable-* profiles
+  by a calibration run on claude-fable-5-2. It runs on the Claude subscription through the workflow tool, like run 4.
+  It needs:
+  - a run plan: which categories and cells, mirroring the evidence the 5-1 profiles had (calibration-1..3 pin, fix and
+    review cells for cc-fable-medium, cc-fable-high and cc-fable-xhigh; review cells for cc-fable-max), so that each
+    re-bound profile's `qualified-for` rests on graded 5-2 evidence under the qualification rules;
+    the three calibration-4 fable cells (fix@T3 on 5-2, attributed to no profile) are already graded;
+  - a `claude-fable-5-2` price row in the policy's prices block;
+  - the owner's usage reading at launch (under 30 minutes old).
+  The hold above stays until a policy revision ratifies the run.
 - [ ] Not run-4 items, tracked in the model-comparison reports:
-  - the router drift rerun (mid-December 2026);
-  - the GPT run on manifest-v3 and the held-out run, when Arena direct-model credit or an OpenAI key arrives;
+  - **Router drift rerun: approved 2026-11-30**, for mid-December 2026. `tools/comparison/manifest-router-1.json`,
+    about $1 of Arena router credit, smoke first, a new run id and fresh authorization records
+    (`docs/reports/arena-router-exhibit-1.md`, 'Next').
+  - **GPT and DeepSeek:** the owner expects Arena direct-model credit on 2026-12-01. Then run manifest-v3, smoke then
+    full, with the owner's go at launch.
+  - the held-out run (manifest-heldout-v1), when Arena direct-model credit or an OpenAI key arrives;
   - Gemini 4, when Google billing is enabled.
 
 ## 2026-11-29T21:33:06Z: 4a re-run freeze (D-1)
@@ -1493,3 +1514,15 @@ read only, for the subject trees the packs export.
     to 1491999). Rule 4a, the lead's amendment per R4-4 and R4-6, is added. cc-haiku-high fix@T3 is now withheld on
     independence (R4-1). cc-opus-high fix@T2 and its note are unchanged.
 - Adapter suite 163 of 163 pass. The regression gate passed through the hook.
+
+## 2026-11-30: owner decisions applied
+
+- cc-opus-high headroom: approved; `41e6c50` applies it as amendment A1 to host-policy-8 (not host-policy-9: earlier
+  single headroom raises from accepted outcomes were ratified in place, e.g. `1a26f46` under revision 6). The sweep
+  against the ratified revision 8 moves 1492000-2650999-token requests, blocked before, to cc-opus-high: build-ui at every
+  tier, fix@T1 and fix@T2, and review, build-tests, research-collect, docs-mechanical and pin-tests at T1. Nothing else
+  moves. `rate` prints no PROPOSAL. Adapter suite 164 of 164 pass; the regression gate passed through the hook.
+- F5: decided, no change (closed above).
+- Fable re-calibration on claude-fable-5-2: approved, to plan (open items).
+- Router drift rerun: approved for mid-December 2026 (open items).
+- GPT and DeepSeek: Arena direct credit expected 2026-12-01; manifest-v3, smoke then full, the owner's go at launch.

@@ -11,7 +11,7 @@ itself. Every output it prints carries `Advisory: recommendation only — no dis
 
 | File | What it is |
 |---|---|
-| `host-policy.json` | The host's declared inputs: harness, authorization, accounting mode, prices, categories, profiles with qualification evidence, economics constants, opt-ins. Edited only by the lead. Current revision: `host-policy-8` (calibration run 4's grade entries and the qualifications the rules allow on them, section 'Calibration run 4 (host-policy-8)'; since `host-policy-7` `rate` reads a calibration task object's category and the gate task, section 'Calibration task categories'; calibration-first evidence since `host-policy-6`: every qualification backed by a typed evidence entry, section 'Calibration-first evidence'; difficulty tiers enforced since `host-policy-5`, section 'Difficulty tiers'). |
+| `host-policy.json` | The host's declared inputs: harness, authorization, accounting mode, prices, categories, profiles with qualification evidence, economics constants, opt-ins. Edited only by the lead. Current revision: `host-policy-8` (calibration run 4's grade entries and the qualifications the rules allow on them, section 'Calibration run 4 (host-policy-8)'; amended in place on 2026-11-30 by the owner's A1, `cc-opus-high` `headroom-tested` 1492000 -> 2651000 from the accepted sr-pack-4a outcome, section 'Amendment A1'; since `host-policy-7` `rate` reads a calibration task object's category and the gate task, section 'Calibration task categories'; calibration-first evidence since `host-policy-6`: every qualification backed by a typed evidence entry, section 'Calibration-first evidence'; difficulty tiers enforced since `host-policy-5`, section 'Difficulty tiers'). |
 | `route.mjs` | The adapter: CLI plus named exports. Node built-ins only. |
 | `route.test.mjs` | `node --test` suite, one test per Holdshort fixture it mirrors, plus the three golden hand-walked decisions. The base tests and the goldens run on `host-policy-1`, the usage-window and host-policy-2 tests on `host-policy-2`, the host-policy-3 tests on `host-policy-3`, the host-policy-4 tests on `host-policy-4`, the host-policy-5 tests on `host-policy-5`, the host-policy-6 tests on `host-policy-6`, the host-policy-7 tests on `host-policy-7` (the fixtures below), the live policy on its own tests. Since host-policy-6 the tests write the live policy's derivatives beside a copy of the committed store, because its typed references resolve against the policy file's directory. |
 | `trace/ledger.jsonl` | The Outcome Ledger: spec-v2 §10.5 records, append-only, never rewritten. |
@@ -609,7 +609,7 @@ the never-lowered rule asks for on its cells, and a hold on three fable profiles
 7 is frozen as `trace/policies/host-policy-7.json` (sha256 `9ed52225...`). Nothing else changes: categories, prices,
 economics, usage windows, harness, authorization, isolation, accounting and `holdshort.revision` are revision 7's
 (tested). `rate`'s one open headroom proposal, for `cc-opus-high` from the sr-pack-4a outcome, is not run-4 evidence and
-stays unapplied (below).
+was left unapplied at ratification; the owner approved it on 2026-11-30, and amendment A1 applies it (below).
 
 **The evidence** (`rate` on the committed trace; every cell n=1, one grade entry per cell):
 
@@ -703,8 +703,9 @@ cells used 120143-168814 tokens. It qualifies `build-tests` anyway, at T1 only, 
 size. The tier does that, and only as far as the lead's declaration goes. A `build-tests` request declared `T1` now
 routes on these 120k-169k cells at any size the holders' headroom admits:
 - 15001-725999 tokens to `cc-haiku-high`, whose cell used 168814;
-- 726000-1491999 tokens to `cc-opus-high`, whose cell used 133847;
-- 1492000 or more: blocked.
+- 726000-2650999 tokens to `cc-opus-high`, whose cell used 133847 (to 1491999 as ratified; amendment A1 raised its
+  headroom);
+- 2651000 or more: blocked.
 
 So a 250000-token request declared `T1` delegates (below). What keeps an engine journey off this route is the T1
 rubric: at most two files in one module, the rule named, an existing harness. A journey with new harnesses is T3 by the
@@ -717,15 +718,16 @@ calibration run or an accepted production outcome"). Three calibration-4 cells e
 `cc-haiku-medium` 186534 (183000 -> 187000), `cc-sonnet-low` 127649 (114000 -> 128000), `cc-sonnet-medium` 136786
 (128000 -> 137000), each recorded on the profile's run-id entry. `cc-opus-medium`'s 153646 rounds to its 154000.
 
-`rate` still prints one PROPOSAL on the committed trace, as it did under revision 7:
+At ratification `rate` still printed one PROPOSAL on the committed trace, as it did under revision 7:
 `profiles.cc-opus-high.headroom-tested: 1492000 -> 2651000 (accepted outcome sr-pack-4a completed 2650686 tokens)`.
-It stays unapplied, for two reasons:
+Host-policy-8 as ratified left it unapplied, for two reasons:
 - It is not run-4 evidence: sr-pack-4a is the 4a pack's build unit, accepted 2026-11-01.
-- It would widen routing. Requests of 1492000-2650999 tokens, blocked today, would go to `cc-opus-high`: `build-ui` at
-  every tier, `review@T1`, and `fix@T1` and `fix@T2`, at all-in bounds of $30.84-56.11.
+- It would widen routing. Requests of 1492000-2650999 tokens, blocked until then, would go to `cc-opus-high`: `build-ui` at
+  every tier, `review@T1`, and `fix@T1` and `fix@T2`, at all-in bounds of $30.84-56.11 (the list was incomplete:
+  amendment A1 gives the full sweep).
 
-That widening is the owner's to approve on its own (RUN.md, open items). Under host-policy-8 `rate` prints exactly this
-one PROPOSAL (tested).
+That widening was the owner's to approve on its own (RUN.md, open items). The owner approved it on 2026-11-30, and amendment A1 applies it (below). Under host-policy-8 as amended `rate` prints no PROPOSAL (tested); the
+revision-7 fixture still prints this one.
 
 **The routing consequence.** `decide` on the live policy (feature-off derivative, as the tests use; the model id
 elided). A `build-tests` request of 250000 tokens declared `T1` delegates to the cheapest holder whose headroom admits
@@ -795,11 +797,66 @@ revision 7, at every size and tier. That includes the fable hold, which no route
   and `cc-fable-medium` are held with `qualified-at: null` (the fable hold); the lead-direct `cc-fable-xhigh` is held in
   words only.
 - **H5.** `headroom-tested` is raised for `cc-haiku-medium`, `cc-sonnet-low` and `cc-sonnet-medium` from their
-  calibration-4 cells. `rate`'s sr-pack-4a proposal for `cc-opus-high` stays unapplied (the owner's decision).
+  calibration-4 cells. `rate`'s sr-pack-4a proposal for `cc-opus-high` stays unapplied (the owner's decision; applied
+  on 2026-11-30 as amendment A1, below).
 - **H6.** `qualified-at` 2026-11-29 on the three requalified profiles; `expires` and every other field unchanged.
 - **H7.** The tests pin these: the diff from revision 7, field by field; every new grade entry, against the trace; the
   table below, against the policy; the routing consequence above, swept across request sizes; the hold, red first;
-  and `rate`'s one PROPOSAL on the committed trace.
+  and `rate`'s one PROPOSAL on the committed trace (none since amendment A1).
+
+### Amendment A1: the sr-pack-4a headroom (host-policy-8, 2026-11-30)
+
+**The decision.** On 2026-11-30 the owner approved `rate`'s open proposal for `cc-opus-high`, `headroom-tested`
+1492000 -> 2651000, from the accepted production outcome sr-pack-4a (2650686 tokens, `trace/outcomes/sr-pack-4a-3.json`,
+ledger seq 3 at 2026-11-01T05:51:39.114Z). The rule allows it: "`headroom-tested` is the largest completed run, rounded
+up to the next thousand, never lowered: a calibration run or an accepted production outcome". 2650686 rounds up to
+2651000. The outcome's notes call the count a lower bound (some rounds were not counted), so the true run was larger
+and the figure errs low.
+
+**An amendment, not host-policy-9.** Every earlier single headroom raise from an accepted production outcome was ratified
+in place, in the revision it was found under, with one evidence line on the profile and no new revision or fixture:
+sr-policy-2's 514000 -> 771000 under revision 2 (`490b7ed`), sr-policy-3's 771000 -> 848000 under revision 3 (`9698427`), sr-policy-5's 848000 -> 1030000 under revision 5, and the
+sr-kit and sr-evidence raises 1030000 -> 1263000 -> 1492000 under revision 6 (`1a26f46`). A new revision, with the
+previous one frozen under `trace/policies/`, has been kept for a ratified calibration run or an upstream proposal. So A1
+amends host-policy-8: `policy-revision` stays `host-policy-8`, and no fixture is added. The ratified bytes stay pinned
+anyway: the tests undo A1's two edits on the live file and check the digest of host-policy-8 as ratified at `b946040`
+(sha256 `5ebf7a86...`).
+
+**The edits.** Two, both on `cc-opus-high`: `headroom-tested` 1492000 -> 2651000, and one line closing its evidence:
+
+> sr-pack-4a outcome accepted 2026-11-01T05:51:39.114Z: 2650686 tokens completed (trace/outcomes/sr-pack-4a-3.json; the outcome notes call the count a lower bound); rate proposed headroom-tested 1492000 -> 2651000, approved by the owner 2026-11-30 and applied as amendment A1 to host-policy-8 (largest completed run, rounded up, never lowered); requests of 1492000-2650999 tokens, blocked before, now route to this profile
+
+**What moves**, from a sweep of the ratified revision 8 against the amended one (every category, every tier and
+undeclared, every headroom and median breakpoint of revisions 7 and 8 and A1, one token either side, and a point
+between each pair). Requests of 1492000-2650999 tokens, all blocked before, now delegate to `cc-opus-high` wherever it
+holds the (category, tier):
+
+| request | reviewer | all-in bound (list price) |
+|---|---|---|
+| `build-ui` at every tier, undeclared included (it reads `T2`) | `cc-sonnet-xhigh` | $32.93-56.11 |
+| `fix` declared `T1` or `T2` | `cc-sonnet-xhigh` | $32.93-56.11 |
+| `build-tests` declared `T1` | `cc-sonnet-xhigh` | $32.93-56.11 |
+| `review`, `research-collect`, `docs-mechanical` and `pin-tests` declared `T1` | none | $30.84-54.02 |
+
+In words: `build-ui` at every tier, undeclared included; `fix` declared `T1` or `T2`; and `review`, `build-tests`,
+`research-collect`, `docs-mechanical` and `pin-tests` declared `T1`. Nothing else moves: every request below 1492000 or
+from 2651000 tokens, and every (category, tier) `cc-opus-high` does not hold (`build-core` at every tier, `fix` at `T3` or
+undeclared, `review` above `T1`, the other categories above `T1`), routes as host-policy-8 as ratified routed it
+(tested). From 2651000 tokens every request is blocked as before.
+
+The owner's approval named `build-ui` at every tier, `review@T1`, and `fix@T1` and `fix@T2`, the list the ratification
+text gave; the list omitted `build-tests`, `research-collect`, `docs-mechanical` and `pin-tests` at `T1`, which move
+too (policy finding 5).
+
+**The cost.** The dollar bounds are list-price estimates only. This host runs on the Claude subscription
+(`accounting.reason`: "no per-call USD accounting exists, so cash caps are advisory"), so the real cost is weekly usage:
+at the policy's `seven_day` `utilization-per-mtok` of 0.015, a 2650999-token unit uses about 4 % of the weekly limit.
+Gate 4 still projects every dispatch against the windows.
+
+**Tests.** The lead's revision-8 table carries A1 (the live policy is revision 7 plus that table); a test undoes A1 and
+checks the ratified digest, the ratification line against the ledger and the stored outcome, and that `rate` prints the
+proposal on the ratified bytes and none on the amended ones; the routing sweep checks the moves above against both
+revision 7 and the ratified revision 8, with the bounds.
 
 ## Qualification table
 
@@ -1140,7 +1197,7 @@ each profile are those of the host-policy-6 table below, unchanged. A `-` is a c
 | `cc-fable-medium` | medium | review, fix | 172k | - | - / - / - / - | **held** 2026-11-29 (`qualified-at: null`, the fable hold); the run-4 `fable-medium` cell ran claude-fable-5-2, not this profile's model |
 | `cc-opus-max` | max | review | 307k | - | - / - / - / - | unchanged |
 | `cc-opus-xhigh` | xhigh | review, fix, pin-tests | 246k | PASS | - / - / - / - | fix@T3: one pass at T3, not a qualification (rule 5.3) |
-| `cc-opus-high` | high | build-ui@T3, build-tests, review@T1, fix@T2, research-collect, docs-mechanical, pin-tests | 1492k | PASS | PASS / PASS / PASS / PASS | host-policy-8: `build-tests`, `research-collect`, `docs-mechanical` added (one T1 pass each, normal and low risk); `build-core` withheld (one pass, rule 2, R4-6); fix@T3 one pass; headroom unchanged: the sr-pack-4a proposal (2650686 tokens) stays unapplied, the owner's decision |
+| `cc-opus-high` | high | build-ui@T3, build-tests, review@T1, fix@T2, research-collect, docs-mechanical, pin-tests | 2651k | PASS | PASS / PASS / PASS / PASS | host-policy-8: `build-tests`, `research-collect`, `docs-mechanical` added (one T1 pass each, normal and low risk); `build-core` withheld (one pass, rule 2, R4-6); fix@T3 one pass; headroom from the accepted sr-pack-4a outcome (2650686 tokens), amendment A1, approved by the owner 2026-11-30 |
 | `cc-opus-medium` | medium | fix, pin-tests | 154k | PASS | - / - / - / - | fix@T3: one pass at T3, not a qualification |
 | `cc-sonnet-xhigh` | xhigh | review | 328k | - | - / - / - / - | unchanged |
 | `cc-sonnet-high` | high | build-tests, review, fix, research-collect, docs-mechanical, pin-tests | 183k | PASS | PASS / PASS / PASS / PASS | host-policy-8: `build-tests`, `research-collect`, `docs-mechanical` added; `build-core` withheld (one pass, rule 2, R4-6); fix@T3 one pass |
@@ -1152,7 +1209,8 @@ each profile are those of the host-policy-6 table below, unchanged. A `-` is a c
 
 With the current prices and host-policy-8 the adapter routes, at the request's declared tier, `build-tests`,
 `research-collect` and `docs-mechanical` declared T1 to `cc-haiku-high` up to 725999 tokens and to `cc-opus-high` from
-726000 to 1491999 (blocked from 1492000). The headroom raises send a `review` declared T1 of 114000-127999 tokens to
+726000 to 2650999 (blocked from 2651000). Amendment A1 sends every request of 1492000-2650999 tokens that `cc-opus-high`
+holds at its tier to `cc-opus-high`, where revision 7 blocked it. The calibration headroom raises send a `review` declared T1 of 114000-127999 tokens to
 `cc-sonnet-low`, and a `fix` or `pin-tests` declared T1 of 183000-186999 tokens to `cc-haiku-medium`, at the bounds
 revision 7 gave them. Every other request, at every size and tier, routes as revision 7 did (swept in the tests):
 `build-ui` (any tier) to `cc-opus-high`, `review` at T1 to `cc-sonnet-xhigh` at its median, `fix` at T1 to
@@ -1551,11 +1609,18 @@ Found while ratifying calibration run 4. The lead decides.
 3. **Rule 4 and the `build-tests` case.** The calibration-6 case is pin-shaped. Rule 4 says the pin task does not
    represent `build-tests`. The lead's amendment (rule 4a) resolves the conflict with R4-4 and R4-6: a pin-shaped cell
    against mutants, declared by the run plan, represents `build-tests` at T1. Size is not held back. A T1-declared
-   request routes on the 120k-169k cells up to `cc-opus-high`'s 1491999 tokens, so the T1 rubric is the only guard.
+   request routes on the 120k-169k cells up to `cc-opus-high`'s 2650999 tokens (1491999 before amendment A1), so the
+   T1 rubric is the only guard.
 4. **The docs-mechanical grade needs a human read.** LAUNCH section 5 step 2 says the checker passes a report that
    gives the counts to the wrong run or hides the whole report in an HTML comment. The results commit (`03de14e`)
    records that each report was read. That is not in RUN.md or the evidence folder. The calibration-8 entries rely on
    that commit message.
+5. **The sr-pack-4a consequence list was incomplete** (found applying amendment A1). The ratification text, RUN.md and
+   HANDOFF.md said the raise would open 1492000-2650999-token requests for `build-ui` at every tier, `review@T1`, and
+   `fix@T1` and `fix@T2`. The sweep finds four more: `build-tests`, `research-collect`, `docs-mechanical` and
+   `pin-tests`, each declared `T1`, which `cc-opus-high` holds as well (the first three since host-policy-8). They are
+   inside the same bounds ($30.84-56.11) and on the same profile. The owner approved the raise on the shorter list; A1
+   states the full one, and the owner may want to confirm it.
 
 ## Policy findings (host-policy-7)
 
