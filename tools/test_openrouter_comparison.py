@@ -384,6 +384,21 @@ class OpenRouterRun(Temp):
         self.assertEqual(len(fx.http["openrouter"].requests), 20)
         self.assertTrue(all(r["url"] == ct.OPENROUTER_ENDPOINT for r in fx.http["openrouter"].requests))
 
+    def test_the_report_and_the_runner_price_long_context_writes_alike(self):
+        sheet = copy.deepcopy(SHEET)
+        sheet["profiles"]["or-luna"]["long_context"] = {"threshold_input_tokens": 271999, "input_rate_per_mtok": 0.2,
+                                                       "output_rate_per_mtok": 0.75, "cache_write_rate_per_mtok": 0.25}
+        usage = {"input_tokens": 300000, "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 300000},
+                 "output_tokens": 700, "output_tokens_details": {"reasoning_tokens": 300}, "total_tokens": 300700}
+        fx = build(self, sheet=sheet, limits={"max_input_tokens": 10_000_000, "max_usd": 1000},
+                   respond=lambda body: or_doc(model=body["model"], usage=usage))
+        fx.runner().run()
+        cells = fx.cells()
+        per_cell = (300000 * 0.25 + 700 * 0.75) / 1e6
+        self.assertTrue(all(abs(c["spend"]["usd"] - per_cell) < 1e-12 for c in cells), cells[0]["spend"])
+        report = (fx.evidence / "report.md").read_text(encoding="utf-8")
+        self.assertIn(f"- `or-luna`: ${len(cells) * per_cell:.4f} USD", report)
+
     def test_the_key_is_required(self):
         fx = build(self)
         fx.runner(env=ENV).run()
@@ -509,6 +524,13 @@ class PriceSheet(unittest.TestCase):
         doc["data"]["endpoints"][2]["pricing"]["overrides"] = "x"
         with self.assertRaisesRegex(op.PriceSheetError, "overrides"):
             op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")
+
+    def test_the_report_prices_long_context_writes_as_the_runner_does(self):
+        row = json.loads(SHEET_PATH.read_text(encoding="utf-8"))["profiles"]["gpt-6.1-sol-medium"]
+        self.assertEqual(rn._usd(row, 300000, 0, 300000), 1.5)
+        self.assertEqual(rn._usd(row, 1000, 0, 1000), 1000 * 2.5 / 1e6)
+        self.assertEqual(rn.pricing.cache_write_rate(row, 300000), 5.0)
+        self.assertEqual(rn.pricing.cache_write_rate(row, 1000), 2.5)
 
     def test_a_quantized_endpoint_or_a_bool_discount_refuses(self):
         for quantization in ("fp4", "fp8", "int8", "mxfp4"):

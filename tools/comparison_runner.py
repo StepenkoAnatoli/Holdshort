@@ -608,11 +608,8 @@ def price_row(manifest: dict, profile: dict, root: Path):
 def cache_write_rate(row: dict, input_rate: float, input_tokens: Optional[int] = None) -> float:
     """The row's cache-write rate per MTok; the input rate when the row lists none (v1/v2 sheets). Above a
     long-context threshold, the long-context write rate where the row lists one (OpenRouter sheets)."""
-    lc = row.get("long_context")
-    if (input_tokens is not None and isinstance(lc, dict) and input_tokens > lc["threshold_input_tokens"]
-            and "cache_write_rate_per_mtok" in lc):
-        return lc["cache_write_rate_per_mtok"]
-    return row.get("cache_write_rate_per_mtok", input_rate)
+    rate = pricing.cache_write_rate(row, 0 if input_tokens is None else input_tokens)
+    return input_rate if rate is None else rate
 
 
 def _usd(row, input_tokens, output_tokens, cache_write_tokens=None):

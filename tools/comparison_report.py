@@ -422,7 +422,9 @@ def _cost_lines(run: dict, cells: list[dict], records: list[dict]) -> list[str]:
             written = written_of.get(record["task_id"])
             if cost is not None and written:
                 # Arena's automatic prompt-cache writes: the written part of input at the cache-write rate
-                write_rate = price["row"].get("cache_write_rate_per_mtok")
+                # the same context-dependent rate the runner settles with (a long-context write rate above its
+                # threshold)
+                write_rate = pricing.cache_write_rate(price["row"], counters["input_tokens"])
                 if write_rate is None:
                     estimate["billing_assumptions"].append(WRITE_AT_INPUT_RATE)
                 else:
