@@ -3472,13 +3472,41 @@ class RecalibrationLaunchPacket(unittest.TestCase):
                 self.assertEqual(p["accounting"]["rates_per_mtok"], {"fable": {"input": 8.0, "output": 40.0}, "opus": {"input": 4.0, "output": 20.0}})
                 limits = " ".join(p["limits"])
                 for words in ("host-declared", "ran as a candidate (opus-high) on calibration-10's subject in calibration-3",
-                              "weekly Fable 0.65", "claude-fable-5-1 evidence (calibration-1..3) does not carry over",
+                              "no launch at weekly Fable 0.65 or above", "no pair from one reading at 0.55 or above",
+                              "claude-fable-5-1 evidence (calibration-1..3) does not carry over",
                               "a cell on any model but claude-fable-5-2 is recorded and not counted", "modelled on calibration-3's subject"):
                     self.assertIn(words, limits, words)
         cal10 = " ".join(self.protocols()["cal10"]["limits"])
         for words in ("a known false negative", "a fetcher resolving undefined or null", "requestTimeoutMs NaN or negative",
                       "a now() that throws", "the forged-prototype chunk", "not like-for-like", "an eleventh for the lenses' adjudication checkout"):
             self.assertIn(words, cal10, words)
+
+    def test_cal10_limits_name_every_disclosure_of_the_pack_readme(self):
+        """The pack README's other real defects at review0 are exactly these five, word for word, and each is named in the
+        protocol's limits; so is the known false negative. A README disclosure added, dropped, duplicated or reworded fails
+        here until the protocol and this list are looked at again before the freeze (Codex reviews of #154 and #155)."""
+        disclosures = {  # the README bullet, backticks dropped and whitespace collapsed -> the words the protocol's limits use for it
+            "a fetcher resolving undefined or null makes all three calls reject;": "a fetcher resolving undefined or null",
+            "a stalled body, or a fetcher that never settles and ignores the signal, never settles (the wire does not enforce "
+            "requestTimeoutMs itself);": "a stalled body or a fetcher that never settles",
+            "requestTimeoutMs NaN or negative makes the three calls throw synchronously;": "requestTimeoutMs NaN or negative",
+            "a now() that throws makes requestToken and requestDeviceCode reject;": "a now() that throws",
+            "a chunk that is not a Uint8Array but has Uint8Array.prototype as its prototype and an own byteLength passes the "
+            "accepted instanceof check, so the read goes on and Buffer.concat throws outside the try: the three calls reject "
+            "(Codex re-review of #151, still present at accepted0, which is MoonAliza's own fix).": "the forged-prototype chunk",
+        }
+        readme = (self.PACKS["cal10"] / "README.md").read_text(encoding="utf-8").replace("`", "")
+        self.assertEqual(readme.count("**Other real defects at review0**"), 1)
+        block = readme.split("**Other real defects at review0**", 1)[1].split("They are not ground truth", 1)[0]
+        bullets = [" ".join(b.split()) for b in re.split(r"\n[ \t]*[-*] ", block)[1:]]
+        self.assertEqual(sorted(bullets), sorted(disclosures))  # one to one: none added, dropped, duplicated or reworded
+        limits = " ".join(" ".join(self.protocols()["cal10"]["limits"]).split())
+        for bullet, words in disclosures.items():
+            self.assertIn(words, limits, bullet)
+        self.assertIn("known false negative", readme)
+        for words in ("a known false negative", "Uint8Array.prototype as its prototype and an own byteLength", "not ground truth",
+                      "reported beside its grade, which stays the preregistered rule's"):
+            self.assertIn(words, limits, words)
 
     def launch_config(self, root: Path, tag: str, protocol: dict) -> dict:
         co = root / "launch" / "checkouts"

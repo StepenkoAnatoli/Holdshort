@@ -32,7 +32,7 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
    - calibration-9 on the shared pack, frozen-ready (the plan merged as #150);
    - calibration-10 on `tools/calibration/subject-pack/host/moonaliza-t1-u1-wire/`, calibration-3's subject rebuilt as a pack (merged as #151 on 2026-11-30, Codex-reviewed by hand; pin, fix and review at T1; ground truth re-authored; thirteen wrong fixes graded FAIL, three pin mutants). Disclosed, not graded: a forged-prototype chunk passes MoonAliza's own `instanceof` check, so a fix keeping it can PASS (a known false negative, pack README); the calibration-10 protocol names it and the other real defects at `review0` in its `limits`. The kit tests need `MOONALIZA_CLONE` (a MoonAliza worktree of `build/github-sign-in` with `node_modules`) to grade it.
 
-   Next unit: the two protocols (`launch/protocol-cal9.json` and `-cal10.json` from the kit template), the `LaunchPacket` extension and the setups, then a freeze each.
+   Launch packet merged as #154 (2026-11-30, Codex-reviewed by hand): `launch/protocol-cal9.json` and `-cal10.json`, `LAUNCH.md`, pinned by `RecalibrationLaunchPacket`. Next unit: the setups (LAUNCH section 2: a MoonAliza clone, cal10's install sealed with one copy per cell plus the adjudication copy), then a freeze each; then ask the owner for the usage reading.
 
    Then host-policy-9: the price row `claude-fable-5-2` ($8/$40), the 5-1 lines turned to history, and the re-bind. Each launch needs the owner's reading, with weekly Fable under 0.65. Until then the hold stands: do not dispatch cc-fable-max, cc-fable-high or cc-fable-medium; lead-direct cc-fable-xhigh's Brief tuple and price also name 5-1.
 
