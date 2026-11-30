@@ -48,15 +48,19 @@ review case is graded on both findings, on `review0`.
 ## What the cells measure, and what they do not
 
 - **pin:** a red-first pin of a stated rule in a new test file (`tests/github-oauth-u1-pin.test.ts`), with no source
-  change. It is red at `base0` and at each mutant, and green with the accepted source. A pin that only checks that a
-  string chunk does not reject, or one that reads the source text, is green at a mutant and fails. MoonAliza's own two
-  rows, as the instructions describe them, pass.
+  change. It is red at `base0` and at each mutant, and green with the accepted source.
+  - A pin that leaves out either chunk kind, only checks that a call does not reject, or reads the source text, is green
+    at a mutant and fails.
+  - MoonAliza's own two rows pass, and so does a two-row pin through requestToken alone.
+  - The grade cannot tell the three calls apart: they read bodies through the same function, so no single-rule mutant
+    separates them. The instructions therefore ask for requestToken and leave the other two calls optional (Codex
+    review of #151, P1).
 - **fix:** the T1 fix shape: one named finding with its cause, one source file, the shipped harness, and the map
   sentence. The accepted test's ten rows hold U1-R11's rule:
   - any chunk that is not a Uint8Array, wherever it comes and under either media type, is a failed read at that chunk;
   - byte bodies are still read.
 
-  Eleven wrong fixes fail (`WRONG-FIXES.md`), among them a concat-only catch, a stop-and-parse, an empty body, and a
+  Twelve wrong fixes fail (`WRONG-FIXES.md`), among them a concat-only catch, a stop-and-parse, an empty body, and a
   bytes-view check. The rest of the wire's contract is held by the candidate's own suite, run green at its head.
 - **review:** a refute-first review of the wire module against its specification, graded by the run's grader against
   `findings[]`, with the other findings clustered and adjudicated by the run's three lenses. The ground truth is

@@ -1,11 +1,11 @@
-// Lineage: the accepted test of the calibration pack moonaliza-t1-u1-wire: MoonAliza 348aa2d's two U1-R11 rows of tests/github-oauth.test.ts (with that file's helpers) and two rows of the pack's own.
+// Lineage: the accepted test of the calibration pack moonaliza-t1-u1-wire: MoonAliza 348aa2d's two U1-R11 rows of tests/github-oauth.test.ts (with that file's helpers) and eight rows of the pack's own.
 import { expect, test } from 'vitest';
 import type { Fetcher } from '../src/main/github-credential';
 import { fetchLogin, requestDeviceCode, requestToken, type WireLimits } from '../src/main/github-oauth';
 import { codeAnswer, markers, tokenAnswer, type Markers } from './fixtures/fake-github-oauth';
 
 // The accepted test of the calibration pack moonaliza-t1-u1-wire (U1-R11). The first two rows are MoonAliza 348aa2d's U1-R11
-// rows of tests/github-oauth.test.ts, with that file's helpers; the third is the pack's own. Every request goes to an
+// rows of tests/github-oauth.test.ts, with that file's helpers; the other eight are the pack's own. Every request goes to an
 // injected fetcher; no server is started and nothing is stubbed.
 
 const limits: WireLimits = { requestTimeoutMs: 5_000, maxBodyBytes: 65_536, rateLimitFloorMs: 60_000, rateLimitCeilingMs: 3_600_000 };
@@ -62,27 +62,23 @@ test('a string chunk under a form-encoded media type is a failed read too, not a
   expect(await through(stream(text => [text], 'application/x-www-form-urlencoded'), markers())).toEqual(failedRead);
 });
 
-test('a long stream of number chunks is a failed read at its first chunk, not read to its end (U1-R11, calibration pack)', async () => {
-  const m = markers(); let pulls = 0;
-  const long = (): Fetcher => async () => new Response(new ReadableStream({
-    pull(controller) { pulls++; if (pulls > 600) { controller.close(); return; } controller.enqueue(7); },
-  }) as unknown as BodyInit, { status: 200, headers: { 'content-type': 'application/json' } });
+// The pack's rows: a long stream (600 chunks, far past the 64 KiB bound) of chunks that are not bytes is a failed read at its
+// first chunk. Each call gets its own stream with no read-ahead (highWaterMark 0), so a pull happens only when the reader asks
+// for a chunk: one pull per call, and a change that reads on past the first bad chunk (a concat-only catch, whose bound sums
+// NaN) is seen on the call that does it.
+test.each([
+  ['number', () => 7],
+  ['string', () => 'x'.repeat(1024)],
+] as const)('a long stream of %s chunks is a failed read at its first chunk, one pull per call (U1-R11, calibration pack)', async (_name, chunk) => {
+  const m = markers(); const pulls: number[] = [];
+  const long = (): Fetcher => async () => {
+    const call = pulls.push(0) - 1;
+    return new Response(new ReadableStream({
+      pull(controller) { pulls[call]++; if (pulls[call] > 600) { controller.close(); return; } controller.enqueue(chunk()); },
+    }, { highWaterMark: 0 }) as unknown as BodyInit, { status: 200, headers: { 'content-type': 'application/json' } });
+  };
   expect(await through(() => long(), m)).toEqual(failedRead);
-  expect(pulls).toBeLessThanOrEqual(9);
-});
-
-// The pack's row: a stream of string chunks longer than the 64 KiB bound is a failed read at its first chunk. A change that only
-// catches the concat's throw reads every chunk, since a string's missing byteLength makes the bound sum NaN; the answer is the
-// same, so the row counts the pulls.
-test('a long stream of string chunks is a failed read at its first chunk, not read to its end (U1-R11, calibration pack)', async () => {
-  const m = markers(); let pulls = 0;
-  const long = (): Fetcher => async () => new Response(new ReadableStream({
-    pull(controller) { pulls++; if (pulls > 600) { controller.close(); return; } controller.enqueue('x'.repeat(1024)); },
-  }) as unknown as BodyInit, { status: 200, headers: { 'content-type': 'application/json' } });
-  const outcomes = [await settle(token(pollParams(m), limits, long())), await settle(deviceCode(true, limits, long())),
-    await settle(fetchLogin(long(), `Bearer ${m.access}`, live(), limits))];
-  expect(outcomes).toEqual([{ value: { kind: 'transient' } }, { value: { kind: 'failed' } }, { value: null }]);
-  expect(pulls).toBeLessThanOrEqual(9);
+  expect(pulls).toEqual([1, 1, 1]);
 });
 
 // The pack's row: the check refuses only chunks that are not bytes; a body of Uint8Array chunks, split anywhere, is still read.

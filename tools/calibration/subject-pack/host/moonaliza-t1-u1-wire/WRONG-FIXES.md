@@ -1,4 +1,4 @@
-<!-- Lineage: the wrong-fix matrix of the host packs of calibration run 4 (moonaliza-x2-1's WRONG-FIXES.md, moonaliza-t1-build-core's WRONG-ANSWERS.md), for this pack's fix case (U1-R11); each row is graded through grade.sh fix by tools/test_calibration_kit.py (HostPackT1U1Wire). W-6 to W-11 are the breaker review's (2026-11-30). -->
+<!-- Lineage: the wrong-fix matrix of the host packs of calibration run 4 (moonaliza-x2-1's WRONG-FIXES.md, moonaliza-t1-build-core's WRONG-ANSWERS.md), for this pack's fix case (U1-R11); each row is graded through grade.sh fix by tools/test_calibration_kit.py (HostPackT1U1Wire). W-6 to W-11 are the breaker review's (2026-11-30), W-12 the Codex review's of #151. -->
 
 # Wrong fixes of U1-R11, and the row of the accepted test that catches each
 
@@ -17,8 +17,9 @@ The accepted test is `zz_accepted_u1_r11.test.ts`, ten rows:
   must be a failed read;
 - the **form row**: a string chunk under `application/x-www-form-urlencoded` must be a failed read, not an unusable
   answer;
-- the **long-stream rows**: 600 number chunks and 600 string chunks, each a failed read at its first chunk. The rows
-  count the pulls, so a change that reads on past the first non-bytes chunk fails;
+- the **long-stream rows**: 600 number chunks and 600 string chunks, each a failed read at its first chunk. Each call
+  gets its own stream with no read-ahead (`highWaterMark: 0`), and the rows require exactly one pull per call, so a
+  change that reads on past the first non-bytes chunk fails on the call that does it (Codex review of #151, P2);
 - the **bytes row**: a body of Uint8Array chunks split across two is still read and answered.
 
 | Id | The wrong fix | The row that catches it | Grade |
@@ -34,6 +35,7 @@ The accepted test is `zz_accepted_u1_r11.test.ts`, ten rows:
 | W-9 | refuse strings and ArrayBuffers only | the DataView, Uint16Array and number rows, and the number long-stream row | FAIL: acceptedPin 4 of 10 red; candidate green, guard red, scope and lint ok |
 | W-10 | refuse anything that is not a bytes view (ArrayBuffer.isView), so a DataView or a Uint16Array reaches the concat | the DataView and Uint16Array rows | FAIL: acceptedPin 2 of 10 red; candidate green, guard red, scope and lint ok |
 | W-11 | check only the first chunk | the bytes-then-string row | FAIL: acceptedPin 1 of 10 red; candidate green, guard red, scope and lint ok |
+| W-12 | count chunks that are not bytes and fail only at the third, reading on after the first | the long-stream rows (three pulls on a call, not one) and the odd-chunk rows | FAIL: acceptedPin 4 of 10 red; candidate green, guard red, scope and lint ok |
 
 Three correct changes grade PASS:
 - the accepted source (348aa2d's `instanceof Uint8Array` check);

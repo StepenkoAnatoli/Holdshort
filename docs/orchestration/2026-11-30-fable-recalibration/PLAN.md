@@ -72,7 +72,7 @@ README:
 - the ground truth re-authored from the fix commits' accepted findings;
 - an accepted test of ten rows: 348aa2d's two U1-R11 rows and eight of the pack's (other non-bytes chunks, a bad chunk
   after a whole answer, a form media type, two long streams that must stop at the first chunk, a byte body still read);
-- eleven wrong fixes, each graded FAIL, and three correct changes graded PASS (`WRONG-FIXES.md`);
+- twelve wrong fixes, each graded FAIL, and three correct changes graded PASS (`WRONG-FIXES.md`);
 - two single-rule pin mutants, so a pin must be red at each;
 - a review prompt whose promise quotes review0's own header comment, and a README list of the other real defects at
   review0, disclosed as a limit for the protocol (breaker review, 2026-11-30).

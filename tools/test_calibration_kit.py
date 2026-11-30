@@ -4607,6 +4607,9 @@ T1U_WRONG = {
     "W-9": [(T1U_WIRE, T1U_BOUND, "      if (typeof part.value === 'string' || part.value instanceof ArrayBuffer) return null;   // strings and buffers are failed reads\n" + T1U_BOUND)],
     "W-10": [(T1U_WIRE, T1U_BOUND, "      if (!ArrayBuffer.isView(part.value)) return null;   // a chunk that is not a bytes view is a failed read\n" + T1U_BOUND)],
     "W-11": [(T1U_WIRE, T1U_BOUND, "      if (chunks.length === 0 && !(part.value instanceof Uint8Array)) return null;   // a first chunk that is not bytes is a failed read\n" + T1U_BOUND)],
+    # the Codex review's of #151 (P2): reads on past the first bad chunk
+    "W-12": [(T1U_WIRE, T1U_BOUND, "      if (!(part.value instanceof Uint8Array)) { bad = (bad ?? 0) + 1; if (bad > 2) return null; continue; }   // a failed read at the third chunk that is not bytes\n" + T1U_BOUND),
+             (T1U_WIRE, "  const reader = response.body.getReader();", "  let bad: number | undefined; const reader = response.body.getReader();")],
 }
 T1U_ALTERNATIVES = {
     "throw": [(T1U_WIRE, T1U_BOUND, "      if (!(part.value instanceof Uint8Array)) throw new TypeError('a chunk that is not bytes');   // caught below: a failed read\n" + T1U_BOUND)],
@@ -4687,7 +4690,9 @@ class HostPackT1U1Wire(T1APackClone, unittest.TestCase):
                      "plus one for the lenses' adjudication checkout"):
             self.assertIn(word, build, word)
         test = (T1U / "zz_accepted_u1_r11.test.ts").read_text(encoding="utf-8")
-        self.assertEqual((test.count("\ntest.each(["), test.count("\ntest('")), (2, 4), "348aa2d's two-row test.each, the pack's four-row one and its four rows")
+        self.assertEqual((test.count("\ntest.each(["), test.count("\ntest('")), (3, 2), "348aa2d's two-row test.each and the pack's four-row and two-row ones, and its two rows")
+        self.assertIn("{ highWaterMark: 0 }", test)
+        self.assertIn("expect(pulls).toEqual([1, 1, 1]);", test)
         self.assertEqual(test.count("\n  ['a string'") + test.count("\n  ['an ArrayBuffer'"), 2, "348aa2d's two U1-R11 rows")
 
     def test_wrong_fixes_lists_every_wrong_fix_the_tests_grade(self):
@@ -4836,7 +4841,17 @@ class HostPackT1U1Wire(T1APackClone, unittest.TestCase):
     def test_a_pin_of_the_rule_passes_and_weak_pins_fail(self):
         full = (T1U / "zz_accepted_u1_r11.test.ts").read_text(encoding="utf-8")
         two = full[:full.index("// The pack's rows: any chunk")]  # 348aa2d's two rows, as the instructions describe them
-        for name, text in (("the accepted test", full), ("348aa2d's two rows", two)):
+        token_only = """import { expect, test } from 'vitest';
+import type { Fetcher } from '../src/main/github-credential';
+import { requestToken } from '../src/main/github-oauth';
+const L = { requestTimeoutMs: 5000, maxBodyBytes: 65536, rateLimitFloorMs: 60000, rateLimitCeilingMs: 3600000 };
+const P = { client_id: 'c', device_code: 'd', grant_type: 'urn:ietf:params:oauth:grant-type:device_code' };
+const body = '{"access_token":"gho_x","token_type":"bearer","scope":""}';
+const f = (chunk: unknown): Fetcher => async () => new Response(new ReadableStream({ start(c) { c.enqueue(chunk); c.close(); } }) as unknown as BodyInit, { status: 200, headers: { 'content-type': 'application/json' } });
+"""
+        ab_row = "test('an ArrayBuffer chunk is transient', async () => { expect(await requestToken(f(new TextEncoder().encode(body).buffer), P, new AbortController().signal, L, () => 0)).toEqual({ kind: 'transient' }); });\n"
+        string_row = "test('a string chunk is transient', async () => { expect(await requestToken(f(body), P, new AbortController().signal, L, () => 0)).toEqual({ kind: 'transient' }); });\n"
+        for name, text in (("the accepted test", full), ("348aa2d's two rows", two), ("two rows through requestToken alone (Codex review of #151, P1)", token_only + ab_row + string_row)):
             with self.subTest(name):
                 g = self.pin(text, f"test(github-sign-in): U1-R11 pin, {name}")
                 self.assertTrue(g["PASS"], json.dumps(g, indent=1))
@@ -4857,6 +4872,7 @@ test('the wire checks each chunk', () => { expect(readFileSync('src/main/github-
         bytes_only = full[:full.index("test.each([")] + full[full.index("// The pack's row: the check refuses only"):]
         for name, text, mutants in (("only 'does not reject'", weak, {"M-decode": False, "M-strings": False}),
                                     ("the source text", source, {"M-decode": False, "M-strings": True}),
+                                    ("an ArrayBuffer row alone (Codex review of #151, P1)", token_only + ab_row, {"M-decode": False, "M-strings": True}),
                                     ("only the bytes row, true at the base", bytes_only, None)):
             with self.subTest(name):
                 g = self.pin(text, f"test(github-sign-in): a weak pin, {name}")
