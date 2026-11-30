@@ -62,6 +62,16 @@ def select_rates(profile: dict, in_toks: int) -> Tuple[float, float]:
     return profile["input_rate_per_mtok"], profile["output_rate_per_mtok"]
 
 
+def cache_write_rate(profile: dict, in_toks: int):
+    """The row's cache-write rate per MTok for a request with this prompt size, or None when the row lists none:
+    above a long-context threshold the long-context block's `cache_write_rate_per_mtok` where it lists one (OpenRouter
+    sheets), else the row's own."""
+    lc = profile.get("long_context")
+    if isinstance(lc, dict) and in_toks > lc["threshold_input_tokens"] and "cache_write_rate_per_mtok" in lc:
+        return lc["cache_write_rate_per_mtok"]
+    return profile.get("cache_write_rate_per_mtok")
+
+
 def token_cost(profile: dict, in_toks: int, out_toks: int) -> float:
     in_rate, out_rate = select_rates(profile, in_toks)
     return (in_rate * in_toks + out_rate * out_toks) / 1_000_000.0

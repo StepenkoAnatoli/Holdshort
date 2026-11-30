@@ -138,7 +138,7 @@ _TOKEN_RUN = re.compile(r"[A-Za-z0-9_.:/+@-]+")
 ROUTER_COST_STOPS = {"unknown": "provider-cost-unknown", "over-ceiling": "provider-cost-over-ceiling"}
 # who asserts the observed model id: Arena's `model` is the gateway's report, not the serving provider's
 IDENTITY_SOURCE = {"arena": "gateway", "openai": "provider", "anthropic": "provider", "gemini": "provider",
-                   "local": "provider"}
+                   "local": "provider", "openrouter": "gateway"}
 LEDGER_DIR = "authorization-ledgers"
 # a rejected key, missing credit or access: with no answered cell before it, the provider stops
 STOP_HTTP_STATUSES = (401, 402, 403)
@@ -605,9 +605,11 @@ def price_row(manifest: dict, profile: dict, root: Path):
     return sheet.get("revision"), row
 
 
-def cache_write_rate(row: dict, input_rate: float) -> float:
-    """The row's cache-write rate per MTok; the input rate when the row lists none (v1/v2 sheets)."""
-    return row.get("cache_write_rate_per_mtok", input_rate)
+def cache_write_rate(row: dict, input_rate: float, input_tokens: Optional[int] = None) -> float:
+    """The row's cache-write rate per MTok; the input rate when the row lists none (v1/v2 sheets). Above a
+    long-context threshold, the long-context write rate where the row lists one (OpenRouter sheets)."""
+    rate = pricing.cache_write_rate(row, 0 if input_tokens is None else input_tokens)
+    return input_rate if rate is None else rate
 
 
 def _usd(row, input_tokens, output_tokens, cache_write_tokens=None):
@@ -618,7 +620,7 @@ def _usd(row, input_tokens, output_tokens, cache_write_tokens=None):
     cost = pricing.token_cost(row, input_tokens, output_tokens)
     if cache_write_tokens:
         input_rate, _ = pricing.select_rates(row, input_tokens)
-        cost += cache_write_tokens * (cache_write_rate(row, input_rate) - input_rate) / 1_000_000.0
+        cost += cache_write_tokens * (cache_write_rate(row, input_rate, input_tokens) - input_rate) / 1_000_000.0
     return cost
 
 
@@ -628,7 +630,7 @@ def _reservation_usd(row, input_bound, output_bound):
     if row is None:
         return None
     input_rate, _ = pricing.select_rates(row, input_bound)
-    written = input_bound if cache_write_rate(row, input_rate) > input_rate else None
+    written = input_bound if cache_write_rate(row, input_rate, input_bound) > input_rate else None
     return _usd(row, input_bound, output_bound, written)
 
 
@@ -787,6 +789,10 @@ class Runner:
         if provider == "arena":
             return ct.arena_transport(profile["model"], settings, key=self.env[ct.KEY_ENV["arena"]],
                                       timeout_s=timeout, **options)
+        if provider == "openrouter":
+            return ct.openrouter_transport(profile["model"], settings, profile["route"],
+                                           key=self.env[ct.KEY_ENV["openrouter"]], timeout_s=timeout,
+                                           private_task_set=self.private_set, **options)
         if provider == "anthropic":
             return ct.anthropic_transport(profile["adapter_profile"], settings, key=self.env[ct.KEY_ENV["anthropic"]],
                                           timeout_s=timeout, **options)
@@ -1151,7 +1157,7 @@ class Runner:
     @staticmethod
     def _profile_stop_reason(profile_id: str, stopped: dict) -> str:
         if stopped.get("identity_check") == "mismatch":
-            why = "answered as a model other than the requested one (identity-mismatch)"
+            why = "answered as a model, or from an endpoint, other than the requested one (identity-mismatch)"
         elif stopped.get("provider_cost_check") == "over-ceiling" or stopped.get("reason_code") == \
                 "provider-cost-over-ceiling":
             why = "reported a cost over its per-call ceiling (provider-cost-over-ceiling)"

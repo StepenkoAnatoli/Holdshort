@@ -9,8 +9,10 @@ model run through Arena with priced rows, the Claude profiles through
 dispatch_adapter, and Gemini as `gemini-3.6-flash` through gemini_adapter. It ran
 the Claude and Gemini arms on 2026-11-29 and stays byte-identical, since that
 evidence pins it. `manifest-v3.json` is v2 with the Arena profiles priced from
-`prices-arena-2.json`, which adds Arena's cache-write rates; **the paid GPT run
-uses v3** (section 1). A live comparison needs the owner's steps below. Passing CI or this
+`prices-arena-2.json`, which adds Arena's cache-write rates. Arena direct-model
+credit did not arrive, so **the paid GPT and DeepSeek run uses
+`manifest-v4.json`**: the same four profiles through OpenRouter, each pinned to
+its model's maker (section 1, "manifest-v4"). A live comparison needs the owner's steps below. Passing CI or this
 runbook's dry run is not authorization to spend.
 
 ## What the harness does
@@ -19,13 +21,14 @@ runbook's dry run is not authorization to spend.
 | --- | --- | --- |
 | Task set | `tests/fixtures/model-comparison/tasks-v1.json` | 16 new policy cases (U01-U16) and 3 code traces (T01-T03): every route, gates 1-4, HumanGate set and unset, reservation arithmetic, a Brief and a SpeculativeSet |
 | Sealed answer key | `tests/fixtures/model-comparison/answer-key-v1.json` | separate file, pinned by sha256 in the manifest; the runner reads it only to score, and refuses any prompt that carries key material |
-| Trial manifests | `tools/comparison/manifest-v1.json`, `tools/comparison/manifest-v2.json`, `tools/comparison/manifest-v3.json`; the router exhibit `tools/comparison/manifest-router-1.json` | profiles and settings, 5 repeats, 2 order conditions, the derived schedule, run limits, price sheets; frozen by digest; the gate checks each |
+| Trial manifests | `tools/comparison/manifest-v1.json`, `tools/comparison/manifest-v2.json`, `tools/comparison/manifest-v3.json`, `tools/comparison/manifest-v4.json`; the router exhibit `tools/comparison/manifest-router-1.json` | profiles and settings, 5 repeats, 2 order conditions, the derived schedule, run limits, price sheets; frozen by digest; the gate checks each |
 | Runner | `tools/comparison_runner.py` | dry run by default; `--live` sends one fresh-context request per cell |
-| Transports | `tools/comparison_transports.py` | OpenAI Responses API, Arena (the same Responses payload at `api.arena.ai`), Anthropic through `tools/dispatch_adapter.py`, Gemini through `tools/gemini_adapter.py`, an OpenAI-compatible local endpoint |
+| Transports | `tools/comparison_transports.py` | OpenAI Responses API, Arena (the same Responses payload at `api.arena.ai`), OpenRouter (the same payload at `openrouter.ai`, one first-party provider pinned), Anthropic through `tools/dispatch_adapter.py`, Gemini through `tools/gemini_adapter.py`, an OpenAI-compatible local endpoint |
 | Scorer | `tools/comparison_packet.py` | route, gate order, HumanGate, accounting, objects (Brief, SpeculativeSet) and code traces, counted separately |
 | Report | `tools/comparison_report.py` | per-profile variation, case-clustered intervals (t over the case means) beside a response-level interval (t over each scored cell's proportion, labelled with its n; it keeps the correlation inside one response that the case-clustered interval ignores), the pooled Wilson interval (labelled pooled), paired per-case differences, sample-size limits with the run's own case counts, usage, dated dollars; never names a winner |
-| Authorization records | `tools/comparison/authorizations/{openai,arena,anthropic,gemini,local}.json` | one per provider, bound to one manifest digest; all `unqualified` |
-| Tests | `tools/test_model_comparison.py` | synthetic only, in the regression gate, with a guard-removal proof per guard |
+| Authorization records | `tools/comparison/authorizations/{openai,arena,openrouter,anthropic,gemini,local}.json` | one per provider, bound to one manifest digest; all `unqualified` |
+| OpenRouter price sheet | `tools/openrouter_prices.py` | reads `GET /api/v1/models/<id>/endpoints` (public, no key) into a price sheet: the pinned provider's standard endpoint only |
+| Tests | `tools/test_model_comparison.py`, `tools/test_openrouter_comparison.py` | synthetic only, in the regression gate, with a guard-removal proof per guard |
 
 The published pilot's cases (S-, X-, N- and C-series) are not reused. The new
 cases are public once committed, so they are unseen only by a contestant that
@@ -174,6 +177,96 @@ To change the plan, make a new file. A frozen manifest is never edited in place
    `manifest_sha256`. Commit the manifest and sheets. Any later edit refuses with
    "manifest changed after freeze".
 
+### manifest-v4: GPT and DeepSeek on OpenRouter
+
+The owner chose OpenRouter on 2026-11-30 for the GPT and DeepSeek arms.
+`tools/comparison/manifest-v4.json`
+(`8ab184c63134935278c08e95b9369fbae06f0ba8d33a94dba4b410f4af36bd29`) keeps v3's
+task set, key, repeats, order conditions, schedule seed and protocol, and
+schedules only the four `openrouter` profiles (40 cells; Claude and Gemini ran on
+v2):
+
+| Profile | Model | Pinned provider (`route.only`) | Rates per Mtok (in / out / cache write) |
+| --- | --- | --- | --- |
+| `gpt-6-luna-medium` | `openai/gpt-6-luna` | `openai` | 0.10 / 0.50 / 0.125 |
+| `gpt-6.1-sol-medium` | `openai/gpt-6.1-sol` | `openai` | 2 / 10 / 2.50 |
+| `gpt-6-astra-medium` | `openai/gpt-6-astra` | `openai` | 10 / 50 / 12.50 |
+| `deepseek-v4.1-flash-1017` | `deepseek/deepseek-v4.1-flash-1017` | `deepseek` | 0.30 / 1.20 / 0.30 |
+
+The rates are `tools/comparison/prices-openrouter.json` (revision
+`openrouter-endpoints-2026-11-30`). DeepSeek's own endpoint lists $0.30/$1.20,
+as its base rate; it also lists time-of-day overrides at $0.15/$0.60 (weekends
+and some weekday UTC windows), the figure first noted. The base rate is the
+worst case and is what the runner reserves and prices; no credit is claimed for a
+cheaper window (the row's `price_overrides_note`). Every cheaper third-party host
+of this model is quantized (fp4, fp8, mxfp4). The GPT rows carry OpenAI's
+long-context rates as `long_context` (2x input, 1.5x output, from 272,000 prompt
+tokens); this prompt is far below that. `tools/openrouter_prices.py` refuses an
+override above the base rate, a quantized endpoint and a discount. Worst case
+(`comparison_runner._reservation_usd` at the longest run id): luna $0.16,
+6.1-sol $3.06, astra $15.30, DeepSeek $0.37, **$18.87 in all**;
+`run_limits.max_usd` is 19.
+
+What pins the route (`comparison_manifest.guard_openrouter_route`, and again in
+the transport):
+
+- the model is a namespaced id with no `:` variant (`:floor`, `:nitro` and
+  `:free` change which endpoints may serve), and not an `openrouter/...` router;
+- `route.only` is a **base** provider slug equal to the model's namespace: the
+  maker serves it, never a cloud reseller or quantized host. A base slug never
+  matches the maker's tier endpoints (`openai/flex`, `openai/fast`,
+  `.../ultrafast`), and a slug with a `/` segment refuses;
+- `route.observed_models` is the requested id and the endpoint's dated id
+  (`openai/gpt-6-luna-20260922`), which must be the price row's
+  `endpoint_model`; the row must name the same slug and provider name at the
+  standard tier.
+
+Each request is v3's Responses payload plus `service_tier: "default"` (without
+it a workspace default tier fills it in, and an open-weight model's priority
+endpoints match its base slug) and `provider: {only: [<slug>],
+allow_fallbacks: false, require_parameters: true, data_collection: "deny"}`, with
+the headers `X-OpenRouter-Metadata: enabled` and `X-OpenRouter-Cache: false`
+(OpenRouter's response cache, opt-in or preset-enabled, would replay one stored
+answer for identical prompts at zero usage). No `HTTP-Referer` or title header
+is sent. A cell is `identity-mismatch` (unscored, spend kept, the profile stops)
+unless:
+- the observed model is in `observed_models`;
+- the router metadata is present and names the route's `provider_name` as its
+  one selected endpoint (`selected: true`) and on every attempt;
+- the metadata shows attempt 1, no BYOK and no `pipeline` stage (a plugin such
+  as context compression or a redacting guardrail that altered the request or
+  response);
+- the top-level `provider`, where present, also names the route's provider;
+- the `service_tier` is absent, `default` or `standard`;
+- the response is not a cache replay (`X-OpenRouter-Cache-Status: HIT`, in any
+  case or spacing).
+
+A cache replay carries no metadata, so it fails the metadata check as well. This is
+gateway attestation, as with Arena: OpenRouter reports the serving provider, the
+maker does not confirm it. `usage.cost` is recorded as
+`provider_reported_cost_usd`.
+
+Re-read the prices before going live (a changed rate is a new revision and a
+new manifest):
+
+```bash
+python tools/openrouter_prices.py --revision openrouter-endpoints-YYYY-MM-DD \
+  --row gpt-6-luna-medium=openai/gpt-6-luna@openai --row gpt-6.1-sol-medium=openai/gpt-6.1-sol@openai \
+  --row gpt-6-astra-medium=openai/gpt-6-astra@openai \
+  --row deepseek-v4.1-flash-1017=deepseek/deepseek-v4.1-flash-1017@deepseek --out /tmp/prices-openrouter.json
+diff <(python -m json.tool tools/comparison/prices-openrouter.json) <(python -m json.tool /tmp/prices-openrouter.json)
+```
+
+Only `source`, `bounds_source` and the `source_sha256` values should differ;
+any rate, `endpoint_model` or `provider_name` change needs a new sheet revision
+and manifest.
+
+The held-out set (manifest-heldout-v1) may later run on OpenRouter only with
+`private_task_sets: "approved"` in its authorization record; the transport then
+adds `zdr: true`, so only zero-data-retention endpoints may serve it. Whether
+OpenAI's and DeepSeek's endpoints qualify on OpenRouter is checked on the day;
+if none does, the first cell is refused with HTTP 404 and the profile stops.
+
 ### A private, held-out task set
 
 The public task set is in this repository, so a model trained on it may have seen the cases and the key (see "What a
@@ -250,6 +343,7 @@ and never prints it.
 | --- | --- | --- |
 | OpenAI | `OPENAI_API_KEY` | `api.openai.com` (`Authorization: Bearer`) |
 | Arena | `ARENA_API_KEY` | `api.arena.ai` (`Authorization: Bearer`) |
+| OpenRouter | `OPENROUTER_API_KEY` | `openrouter.ai` (`Authorization: Bearer`) |
 | Anthropic | `ANTHROPIC_API_KEY` | `api.anthropic.com` (`x-api-key`) |
 | Gemini | `GEMINI_API_KEY` | `generativelanguage.googleapis.com` (`x-goog-api-key`) |
 | Local | `LOCAL_LLM_BASE_URL` (for example `http://127.0.0.1:8080/v1`); optional `LOCAL_LLM_API_KEY` | your local server's `/chat/completions` |
@@ -272,7 +366,13 @@ build their own requests and are unchanged.
   ```
 
   Use the same prefix for `run --live`. Or rename the variables to
-  `ARENA_API_KEY` and `ANTHROPIC_API_KEY` in the environment settings.
+  `ARENA_API_KEY` and `ANTHROPIC_API_KEY` in the environment settings. The
+  OpenRouter key is `OpenRouter_API` in the owner's environment:
+
+  ```bash
+  OPENROUTER_API_KEY="$OpenRouter_API" \
+    python tools/comparison_runner.py preflight --manifest tools/comparison/manifest-v4.json
+  ```
 - **Arena credit:** direct models (every v2 Arena profile) need purchased credit
   or **"all models" promotional credit**. Router-only promotional credit does
   not pay for them: with it alone a direct-model call is refused (for example
@@ -313,7 +413,7 @@ For a private (held-out) task set, the record also needs `"private_task_sets": "
 private, held-out task set"); a public set needs no such field.
 
 The endpoints are exactly `https://api.openai.com/v1/responses`,
-`https://api.arena.ai/v1/responses`, `https://api.anthropic.com` and
+`https://api.arena.ai/v1/responses`, `https://openrouter.ai/api/v1/responses`, `https://api.anthropic.com` and
 `https://generativelanguage.googleapis.com`; for
 `local`, the exact `LOCAL_LLM_BASE_URL` value, with `spend_allowance_usd: null`.
 `approved_at` and `expires_at` are ISO-8601 instants with a timezone:
@@ -386,7 +486,7 @@ record for each provider, as in section 3, with:
 - the same manifest digest;
 - `profiles` listing **all** of that provider's profiles (v3, as v2: the four Arena
   profiles; the three Claude profiles; the one Gemini profile);
-- `max_calls` equal to that count (v3: Arena 4, Anthropic 3, Gemini 1), and a
+- `max_calls` equal to that count (v3: Arena 4, Anthropic 3, Gemini 1; v4: OpenRouter 4), and a
   `spend_allowance_usd` that covers one worst-case cell per profile;
 - its own `approved_at`.
 
