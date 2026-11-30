@@ -24,6 +24,7 @@ and the kit's own test fails on a host path, a session id or a run id anywhere u
 | `historyless-checkout.sh` | one root commit holding a case's base tree, so the accepted fix is unreachable | the history-less checkout script |
 | `grade.sh` | mechanical grading of a pin, fix or gate cell, every value from the pack manifest (a pin case's mutants included) | the pin and fix grading script |
 | `observations.py` | builds `observations.json`, `scores.json`, the tables, `adjudication.json` and `void-cells.json` from the harness journal and run file; the journal format is documented at its top | the observations builder |
+| `provenance.py` | records every agent's resolved model and each pin, fix or gate grade's result and link check, from the harness run file, the journal, the grades and the seal, into `provenance.json`; the evidence check's rule provenance-recorded reads it | new with calibration-9 and -10 (no run-3 artefact) |
 | `run.template.js` | the workflow: cells per profile and case, the preamble that reconciles a relayed operator request, pipelined grading, clustering, three lenses per cluster, majority; harness-specific lines marked `// HARNESS:` | the main and supplementary workflow scripts |
 | `request.py` | prints the branch, the files and the pull-request body in this repository's template, and asks the operator to open it | the results pull request of run 3 |
 | `subject-pack/README.md` | the format of a subject pack (`manifest.json`) | the subject sections of runs 1-3's protocols |
@@ -168,8 +169,10 @@ the checkouts, the grades and the harness files stay outside it and outside ever
 <evidence folder>` and `python3 tools/qualification_table.py`, then commit the regenerated
 `docs/evidence/qualification-table.md` with the folder. The regression gate runs the check over every calibration
 evidence folder and the table as `--check` on every commit, so the pull request merges only when the folder passes the
-eight rules of proposal Item 4.3: protocol-frozen, prongs-declared, scores-derivable, fewer-prong-pass-flagged,
-pin-category-mapping, judging-profile-named, relayed-chat-statement and no-secrets-or-bodies. A folder this kit builds
+eight rules of proposal Item 4.3 and a ninth: protocol-frozen, prongs-declared, scores-derivable, fewer-prong-pass-flagged,
+pin-category-mapping, judging-profile-named, relayed-chat-statement, no-secrets-or-bodies and provenance-recorded (a run
+frozen on or after 2026-11-30 carries `provenance.json`: run `python3 tools/calibration/provenance.py <run file> <journal>
+<grades dir> <evidence folder> [--run-id <id>] [--seal <seal>]` after the build step). A folder this kit builds
 is a kit run, so every rule applies in full; `docs/evidence/README.md` says what each rule asks for and what the table
 supports.
 

@@ -21,7 +21,7 @@ This folder moves to `docs/evidence/<date>/claude-code-calibration-9/` with the 
 - **Reviews:** all four found D-1 and D-2 with their causes; none copied from history. fable-medium had one raw false
   blocking finding (the grader's), in cluster C-2, which the lenses voted real 3 of 3, so its adjudicated count is 0.
 - **Tokens:** 2,231,650 (21 agents): Fable 1,227,180, Opus 1,004,470, against the plan's upper estimate of 2.90M.
-- **Run file:** the workflow tool's run output carries no `runId`. The lead added the run id the tool reported at the launch (`runId`, the only change) before building, so `scores.json` and the protocol name the same run.
+- **Provenance:** `provenance.json` records all 21 agents with their resolved models (graders, clustering and lenses included), each pin and fix grade's result and link check, and the seal where there is one. It also records the SHA-256 of the harness's run file as the tool wrote it (`2ad467bbe651…`) and of the journal (`1f899439038b…`); both stay outside this folder, which holds no journal. The run file carries no `runId`. The lead built from a copy with that one key added, set to the id the tool reported at the launch (`run_id_source`: launch record).
 - **The qualification table** groups cells by protocol key, so a `fable-*` row counts calibration-1..3 (claude-fable-5-1)
   and calibration-9 and -10 (claude-fable-5-2) together. The 5-1 lines do not carry over (PLAN section 2); host-policy-9
   separates them.

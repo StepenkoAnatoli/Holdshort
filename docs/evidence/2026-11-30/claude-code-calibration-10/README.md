@@ -39,6 +39,6 @@ This folder moves to `docs/evidence/<date>/claude-code-calibration-10/` with the
 - **Tokens:** 4,346,021 (30 agents): Fable 2,120,434, Opus 2,225,587, above the plan's upper estimate of 3.53M: sixteen
   other findings made five clusters (fifteen lenses) where the plan allowed three. Both runs together used 6.58M against
   6.43M, inside Gate 4's seven_day headroom of 22 Mtok.
-- **Run file:** the workflow tool's run output carries no `runId`. The lead added the run id the tool reported at the launch (`runId`, the only change) before building, so `scores.json` and the protocol name the same run.
+- **Provenance:** `provenance.json` records all 30 agents with their resolved models (graders, clustering and lenses included), each pin and fix grade's result and link check, and the seal where there is one. It also records the SHA-256 of the harness's run file as the tool wrote it (`08974ae3365f…`) and of the journal (`e73b162ff42d…`); both stay outside this folder, which holds no journal. The run file carries no `runId`. The lead built from a copy with that one key added, set to the id the tool reported at the launch (`run_id_source`: launch record).
 - **The qualification table** groups cells by protocol key (calibration-9's note).
 - **After reading:** recorded by amendment when the owner sends it.

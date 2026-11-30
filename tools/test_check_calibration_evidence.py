@@ -30,7 +30,7 @@ FIXTURES = ROOT / "tests" / "fixtures" / "calibration-evidence"
 FOLDER = "fixture-host-calibration-1"
 
 RULES = ("protocol-frozen", "prongs-declared", "scores-derivable", "fewer-prong-pass-flagged", "pin-category-mapping",
-         "judging-profile-named", "relayed-chat-statement", "no-secrets-or-bodies")
+         "judging-profile-named", "relayed-chat-statement", "no-secrets-or-bodies", "provenance-recorded")
 # one failing fixture per rule: its directory name and the rule it must fail, and nothing else
 FAILING = {
     "a-protocol-frozen": "protocol-frozen",
@@ -41,6 +41,7 @@ FAILING = {
     "f-judging-profile-named": "judging-profile-named",
     "g-relayed-chat-statement": "relayed-chat-statement",
     "h-no-secrets-or-bodies": "no-secrets-or-bodies",
+    "i-provenance-recorded": "provenance-recorded",
 }
 
 
@@ -150,7 +151,7 @@ def drop_review(folder: Path, judging_profile=None) -> None:
 
 
 def build_fixtures(dest: Path) -> None:
-    """Every fixture folder: pass/, and one per rule a-h, each the passing folder with one edit (d: the passing folder
+    """Every fixture folder: pass/, and one per rule a-i, each the passing folder with one edit (d: the passing folder
     built under two prongs, with the kit's would-fail flag taken away)."""
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
@@ -179,6 +180,8 @@ def build_fixtures(dest: Path) -> None:
         edit_json(f("f-judging-profile-named"), "protocol.json", lambda p: p["judging_profile"].update(qualification=None, limitation=None))
         edit_json(f("g-relayed-chat-statement"), "protocol.json", lambda p: p["relayed_operator_text"].update(statement=""))
         (f("h-no-secrets-or-bodies") / "journal.jsonl").write_text('{"type": "launched"}\n', encoding="utf-8", newline="\n")
+        # i: frozen on the day provenance.json became required, without one
+        edit_json(f("i-provenance-recorded"), "protocol.json", lambda p: p.update(frozen_at="2026-11-30T00:00:00Z"))
 
 
 def tree(root: Path) -> dict:
@@ -713,6 +716,84 @@ LEGACY_LIMITS = [
     f"LIMIT {RUN3} {JUDGE_LIMIT}",
     f"LIMIT {RUN3} relayed-chat-statement: legacy run: no relayed_operator_text before the launch; the relayed text is recorded after the run in amendment A-1",
 ]
+
+
+PROVENANCE = KIT / "provenance.py"
+CAL10 = ROOT / "docs" / "evidence" / "2026-11-30" / "claude-code-calibration-10"
+
+
+class Provenance(unittest.TestCase):
+    """Rule i (provenance-recorded) and the kit's provenance.py (GPT review of #156): every agent's resolved model and each
+    mechanical grade's link check, recorded beside observations.json and checked against it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def built(self, *extra: str) -> subprocess.CompletedProcess:
+        out = self.root / "fixture" / FOLDER
+        if not out.exists():
+            shutil.copytree(FIXTURES / "pass" / FOLDER, out)
+        run_id = read(out / "protocol.json")["run_id"]
+        return subprocess.run([sys.executable, str(PROVENANCE), str(KIT_FIX / "run.json"), str(KIT_FIX / "journal.jsonl"),
+                               str(KIT_FIX / "grades"), str(out), "--run-id", run_id, *extra], capture_output=True, text=True, timeout=60)
+
+    def test_the_kit_fixture_run_builds_a_record_the_check_accepts_after_the_cutoff(self):
+        p = self.built()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = self.root / "fixture" / FOLDER
+        doc = read(out / "provenance.json")
+        self.assertEqual(doc["run_id_source"], "run file")  # the kit fixture's run file carries its runId
+        self.assertEqual(len(doc["agents"]), len({a["label"] for a in doc["agents"]}))
+        edit_json(out, "protocol.json", lambda pr: pr.update(frozen_at="2026-12-01T00:00:00Z"))
+        c = run_check(out)
+        self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
+
+    def test_the_builder_refuses_a_run_id_the_run_file_contradicts_and_a_run_file_without_one(self):
+        doc = read(KIT_FIX / "run.json")
+        own = self.root / "run.json"
+        write(own, {**doc, "runId": "wf_own"})
+        out = self.root / "o"
+        p = subprocess.run([sys.executable, str(PROVENANCE), str(own), str(KIT_FIX / "journal.jsonl"), str(KIT_FIX / "grades"), str(out),
+                            "--run-id", "wf_other"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("is not the run file's runId", p.stderr)
+        bare = self.root / "bare.json"
+        write(bare, {k: v for k, v in doc.items() if k != "runId"})
+        p = subprocess.run([sys.executable, str(PROVENANCE), str(bare), str(KIT_FIX / "journal.jsonl"), str(KIT_FIX / "grades"), str(out)],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("--run-id", p.stderr)
+
+    def test_the_real_calibration_10_record_passes_and_each_tampering_fails(self):
+        self.assertEqual(run_check(CAL10).returncode, 0)
+        lens = lambda d: next(a for a in d["agents"] if a["label"].startswith("lens:"))  # noqa: E731
+        cand = lambda d: next(a for a in d["agents"] if a["label"].startswith("pin:"))  # noqa: E731
+        tamper = {
+            "a lens on another model": lambda d: lens(d).update(model="claude-sonnet-5-5"),
+            "a candidate on another model": lambda d: cand(d).update(model="claude-fable-5-1"),
+            "a lens missing": lambda d: d["agents"].remove(lens(d)),
+            "a link not intact": lambda d: d["grades"]["fix-fable-high"].update(linksIntact={"node_modules": False}),
+            "no seal": lambda d: d.update(seal=None),
+            "another run": lambda d: d.update(run_id="wf_other"),
+            "a grade result changed": lambda d: d["grades"]["pin-fable-medium"].update(PASS=False),
+        }
+        for name, edit in tamper.items():
+            with self.subTest(name):
+                out = self.root / name.replace(" ", "-") / CAL10.name
+                shutil.copytree(CAL10, out)
+                edit_json(out, "provenance.json", edit)
+                p = run_check(out)
+                self.assertEqual(p.returncode, 1, p.stdout)
+                self.assertEqual({rule_of(ln) for ln in lines(p.stdout, "FAIL")}, {"provenance-recorded"}, p.stdout)
+        out = self.root / "missing" / CAL10.name
+        shutil.copytree(CAL10, out)
+        (out / "provenance.json").unlink()
+        p = run_check(out)
+        self.assertIn("provenance.json is missing", p.stdout)
 
 
 class LegacyRuns(unittest.TestCase):
