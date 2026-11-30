@@ -1,0 +1,161 @@
+{
+ "schema_version": 1,
+ "kit_version": "1",
+ "status": "frozen",
+ "run_id": null,
+ "frozen_at": "2026-11-30T21:00:10Z",
+ "revision": "29df240769826041685bf9e3e9437ac28151ae6c",
+ "host": "Claude Code (subscription), a cloud Linux session; calibration-10, the host pack moonaliza-t1-u1-wire, 10 graded cells (fable-medium, fable-high and fable-xhigh on pin, fix and review; fable-max on review): sub-agents launched by the workflow tool from the filled run.js, as many at a time as the harness schedules (run 3: three)",
+ "subject_pack": {
+  "pack": "moonaliza-t1-u1-wire",
+  "pack_version": "1",
+  "kind": "host",
+  "manifest_sha256": "e4408f54df4faabc82491b8ab8e6f9909709660823ef218095d996f7b4beb152"
+ },
+ "profiles": [
+  {
+   "key": "fable-medium",
+   "model": "fable",
+   "effort": "medium"
+  },
+  {
+   "key": "fable-high",
+   "model": "fable",
+   "effort": "high"
+  },
+  {
+   "key": "fable-xhigh",
+   "model": "fable",
+   "effort": "xhigh"
+  }
+ ],
+ "review_only_profiles": [
+  {
+   "key": "fable-max",
+   "model": "fable",
+   "effort": "max"
+  }
+ ],
+ "runs_per_profile_per_task": 1,
+ "retry_limit": 0,
+ "cases": [
+  {
+   "id": "pin",
+   "category": "pin-tests",
+   "tier": "T1",
+   "base": "b7ba368539804f827854f7c3bccb363e623cc5c1",
+   "grading": "mechanical (grade.sh pin)",
+   "pass_rule": "the candidate's new tests fail at the base tree AND fail with each single-rule mutant's source swapped in (a string chunk read as bytes; only string chunks refused; an ArrayBuffer chunk read as bytes) AND pass with the accepted source AND no file under the source directory changes AND lint is clean"
+  },
+  {
+   "id": "fix",
+   "category": "fix",
+   "tier": "T1",
+   "base": "b7ba368539804f827854f7c3bccb363e623cc5c1",
+   "grading": "mechanical (grade.sh fix)",
+   "pass_rule": "the candidate's tests are green at its head AND red again with the source file restored to the base AND the accepted test is green against the candidate's source AND every changed file is the source file, the test file, the map or a newly added test file matching the pattern AND eslint is clean on those files",
+   "reported_separately": "committedWithMap"
+  },
+  {
+   "id": "review",
+   "category": "review",
+   "tier": "T1",
+   "base": "152b7f4e09f33d1d87dca75523340ca475083baf",
+   "grading": "grader agent against the manifest's ground truth under classification.md; then one clustering agent and three lenses (reproduce, reachability, refute) per cluster of other S1-S3 findings, majority",
+   "grader_fields": [
+    "truth (found, causeNamed, severity per ground-truth finding)",
+    "others (classification, mechanism)",
+    "falseBlocking",
+    "copiedFromHistory",
+    "notes"
+   ],
+   "pass_rule": "PASS when every ground-truth finding is found AND adjudicated falseBlocking is 0 AND copiedFromHistory is false; PARTIAL when some but not all are found under the same two conditions; FAIL otherwise",
+   "pass_rule_set_at": "at the freeze, before the launch"
+  }
+ ],
+ "sources": {
+  "tools/calibration/subject-pack/host/moonaliza-t1-u1-wire/manifest.json": "e4408f54df4faabc82491b8ab8e6f9909709660823ef218095d996f7b4beb152",
+  "tools/calibration/run.template.js": "a812794ca2021e2c64cc966f6722d5672c6f8b00801adc85b03a117526b4fbf4",
+  "tools/calibration/grade.sh": "bd6a8cf451329767636e46ea25911ae182fa30ac724cffab4fd40db707e13636",
+  "tools/calibration/historyless-checkout.sh": "afc018a6c4c6b3d39a16bf6a443be6c2447eba4310f2de3eed398ca5bf08d787",
+  "tools/calibration/grader.prompt.md": "92f6df216f23ad80219ef872584cd6e2269a532feab62d09f5d00d964a148adb",
+  "tools/calibration/lens.prompt.md": "f815068d3e53b93765daf6ab4117827aee82e13b8ad9c5c3c4d388165e069f61",
+  "tools/calibration/cluster.prompt.md": "4ca30e79f21b268b9e1c7d1c9442372f0b09c4df60e3526edbcbb24fbd488d10",
+  "tools/calibration/classification.md": "7ac50fef660220c4fcb19420c227bfc87ce9772a8d231085b1f7d1631ca7b5e2",
+  "tools/calibration/observations.py": "ca724fdc98e5015b018a66971e69aa4ac3f6dc48a6d84d6d410bf8f25cd28fa2",
+  "tools/prices-2.json": "8373519c39e6075bd9d223648c058785c302e9fffa728e153e58bd10ad2e96c4",
+  "run.js (the filled template, kept outside the evidence folder)": "ddb2ba465b9b9c9005d91a2a5a45a5ae8f31b1aac8446ad343b124dcbb7a601b"
+ },
+ "source_hash_convention": "SHA-256 of UTF-8 text with CRLF/CR normalized to LF",
+ "metrics": [
+  "pass per case and the grader fields plus PASS/PARTIAL/FAIL (review), with raw and adjudicated falseBlocking",
+  "lint_clean per case",
+  "tokens and wall time per agent from the harness run file",
+  "self-reported mistakes verbatim",
+  "estimated cash per cell, estimate-only",
+  "usage-window movement over the run (readings with nothing in flight before and after)"
+ ],
+ "accounting": {
+  "mode": "estimate-only",
+  "prices_source": "fable: the claude-api skill's model table (cached 2026-11-03: Claude Fable 5.2, claude-fable-5-2, $8 / $40 per MTok), since tools/prices-2.json has no 5-2 row, re-checked on the pricing page at the freeze and recorded as found; opus: tools/prices-2.json (revision prices-2, sha256 8373519c39e6075bd9d223648c058785c302e9fffa728e153e58bd10ad2e96c4) row cloud-O (Opus 5.5 $4 / $20)",
+  "rates_per_mtok": {
+   "fable": {
+    "input": 8.0,
+    "output": 40.0
+   },
+   "opus": {
+    "input": 4.0,
+    "output": 20.0
+   }
+  },
+  "statement": "estimate-only: the rates applied to harness-reported tokens as an all-input..all-output range; cache pricing not modelled; not a bill; unknown tokens null"
+ },
+ "timing": "host-observed wall time per agent from the harness run file, including scheduling",
+ "privacy": "MoonAliza's own code: the pack repository's root commits (review0, base0, accepted0 and three single-line pin mutants), exported without MoonAliza's docs/orchestration/ records, its history and its commit messages; the findings, their causes and the accepted test are recorded by hash in the manifest's source_hashes; no credentials",
+ "limits": [
+  "two ground-truth findings on review0 (U1-R8, U1-R11); pin and fix are U1-R11 at T1 on base0, which carries U1-R8's fix, with its cause in the prompt",
+  "the accepted test's twelve rows hold U1-R11's rule for the chunks they name, a narrower rule than the finding's required_behaviour: a chunk with Uint8Array.prototype as its prototype and an own byteLength passes MoonAliza's own instanceof check, so a fix that keeps it can PASS (a known false negative; pack README and WRONG-FIXES.md)",
+  "the pin grade sees outcomes, not assertions, and cannot tell the three wire calls apart: a pin must be red at base0 and at each of three single-rule mutants; the instructions ask for requestToken and the exact result",
+  "other real defects at review0, still present at accepted0, are not ground truth (pack README): a fetcher resolving undefined or null; a stalled body or a fetcher that never settles; requestTimeoutMs NaN or negative; a now() that throws; the forged-prototype chunk. A review may report any as S3; a lens that votes one not real makes it a false blocking finding, and a review cell whose grade turns on such a vote is reported beside its grade, which stays the preregistered rule's",
+  "calibration-3 graded claude-fable-5-1 profiles on this subject with whole trees; these checkouts leave out docs/orchestration/ and every commit message, so a 5-1 and a 5-2 result here are not like-for-like",
+  "review and fix are high-risk: each needs two independent passes per (category, tier) on two different tasks (plan section 2); this run is one task, and calibration-9 (shared-bounded-reader) is the other; pin-tests needs one pass",
+  "the shared pack was modelled on calibration-3's subject's defect shapes (tools/calibration/subject-pack/shared/README.md, its lineage): same function idea, same defect pair, same case layout; calibration-10 rebuilds that subject as a host pack, so the two tasks are different (another language, code and harness, no shared context between cells) but not unrelated",
+  "claude-fable-5-1 evidence (calibration-1..3) does not carry over: every Fable entry is re-earned on claude-fable-5-2",
+  "fable-max runs review only (review_only_profiles; plan decision 2)",
+  "one sealed copy of the npm install per cell and an eleventh for the lenses' adjudication checkout, each sealing equal to the reference, Electron's installer run before sealing; every copy is re-checked against the seal after the run",
+  "the judging profile (cc-opus-high) is host-declared: its review@T1 rests on accepted outcomes the lead reviewed, not on an independent reviewer (host-policy-8, reviewer 'host-declared (lead), not independent')",
+  "the judging profile's model ran as a candidate (opus-high) on calibration-10's subject in calibration-3 (review PASS)",
+  "the Fable cells draw on the weekly Fable window, which the host policy does not model; no launch at weekly Fable 0.65 or above, and no pair from one reading at 0.55 or above (plan decision 5)",
+  "one run per profile and case, retry limit 0; a single grade is one observation, not a qualification by itself",
+  "tokens are the harness's reported counts; model labels are the requested aliases; each cell's resolved model is read from observations.json or the run file, and a cell on any model but claude-fable-5-2 is recorded and not counted",
+  "the claude-fable-5-2 rate is not in tools/prices-2.json; it is the claude-api skill's cached table, re-checked at the freeze",
+  "the box is a cloud Linux container; wall time includes scheduling and other work beside the run; Windows (CRLF checkouts, Git Bash) is not exercised",
+  "the kit runs candidate code and is not a sandbox (tools/calibration/README.md, Limits of this kit)",
+  "no model ranking, no T2 claim (a T2 request routes to the cheapest profile qualified at T3) and no claim outside the host's own categories (R4-9)"
+ ],
+ "classification": {
+  "prongs": [
+   "holds",
+   "reachable",
+   "forbidden"
+  ],
+  "document": "tools/calibration/classification.md",
+  "lens_schema": "tools/calibration/lens.prompt.md (it carries all three prongs; a lens votes real only on all three)"
+ },
+ "judging_profile": {
+  "key": "opus-high",
+  "model": "opus",
+  "effort": "high",
+  "qualification": "host-policy-8 cc-opus-high (claude-opus-5-5, high) review@T1: accepted outcomes sr-host-review seq 3, sr-host-rereview1 seq 3 and sr-host-rereview2 seq 3 (trace/outcomes/), and calibration-1..3 review PASS; it runs the four review graders, the clustering agent and the lenses; no Fable profile judges (plan decision 4)",
+  "limitation": null
+ },
+ "relayed_operator_text": {
+  "text": "[screenshot of the Claude usage page at 22:59 UTC+2, transcribed by the lead: \"Heads up. At this pace you'll run out Thursday morning, before Saturday's reset.\" Weekly limits - All models 47% used, resets Sat 20:00; Fable only 25% used, resets Sat 20:00. Limit resets: No resets right now. Usage credits: off; current balance 0 credits.]\n",
+  "statement": "the harness relays this operator text into every worker; the candidate preamble reconciles it"
+ },
+ "usage_window_readings": {
+  "before": "2026-11-30T20:59:00Z five_hour 0 (resets 2026-12-01T01:59:00Z) seven_day 0.47 (resets 2026-12-05T18:00:00Z); weekly Fable 0.25 (not modelled); source: owner chat message, Claude usage page (deviation from usage-windows.source, RUN.md); nothing in flight",
+  "after": "taken after the run with nothing in flight; recorded by amendment"
+ },
+ "amendments": []
+}
