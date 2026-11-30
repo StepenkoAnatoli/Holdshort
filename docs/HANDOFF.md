@@ -7,7 +7,7 @@ Start here in a new session. Main is the source of truth; this note says where t
 | Area | State |
 | --- | --- |
 | Model comparison, live | Claude Opus, Sonnet and Haiku 5.5, and Gemini 3.6 Flash, run on manifest-v2 (`docs/reports/model-comparison-live-1.md`). Arena router exhibit run (`docs/reports/arena-router-exhibit-1.md`). |
-| GPT and DeepSeek | **Not run.** The owner expects Arena direct-model credit on 2026-12-01. They need Arena direct-model credit (manifest-v3 as is) or an OpenAI key (a new manifest revision on provider `openai`). Cheaper Inference was checked and rejected: it hides the serving seller (`docs/reports/model-comparison-gpt-providers.md`). An unattributed "reseller" arm was **declined by the owner** (2026-11-29). |
+| GPT and DeepSeek | **Not run. Route chosen by the owner (2026-11-30): OpenRouter.** The owner has no Arena direct credit (their $15 and expected $200 are Anthropic API credit). OpenRouter names each model's providers, lets a request pin one (`provider: {only: [...], allow_fallbacks: false, data_collection: "deny"}`), and reports `"provider"` in every response. Cheaper Inference was rejected (it hides the serving seller), and an unattributed "reseller" arm was declined (2026-11-29). |
 | Held-out set | 24 private cases and a sealed key in the owner's private repo `StepenkoAnatoli/probe-sandbox` (`holdshort/heldout-v1/`, branch `ccr-34873592-q1fd0r`, draft PR #2). Pinned by `tools/comparison/manifest-heldout-v1.json`. No run yet. |
 | Harness | User-Agent fix (#137); private task sets (#139); GPT-review fixes (#143): private egress approval, export redaction, aggregates only for private runs, output-limit check, response-level intervals. |
 | Calibration run 4 | 4a re-run: `claude-code-calibration-4`, 12 of 12 PASS. T1: `claude-code-calibration-5..8`, 12 of 12 PASS. 4a's first run is invalid (D-1) and recorded in `freeze/4a/`. host-policy-8 is ratified (calibration-6..8 qualify haiku, sonnet and opus at high for build-tests, research-collect and docs-mechanical at T1; build-core and fix@T3 still need a second pass). Amendment A1 (2026-11-30, `41e6c50`) raises cc-opus-high's headroom to 2651000 from sr-pack-4a, as the owner approved. |
@@ -16,7 +16,13 @@ Start here in a new session. Main is the source of truth; this note says where t
 
 The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RUN.md`, "Open items". Close each one when it is free.
 
-1. **GPT and DeepSeek comparison.** The owner expects Arena direct-model credit on 2026-12-01. Then run manifest-v3, smoke first, then the full run, with the owner's go at launch. With an OpenAI key instead, make a manifest revision on provider `openai` with prices from OpenAI on the day.
+1. **GPT and DeepSeek on OpenRouter** (the owner's choice, 2026-11-30). The owner creates the account, adds about $25 of credit and puts the key in the environment as `OpenRouter_API`. Then:
+   - Add an `openrouter` provider the way Arena was added (#133 is the template). Endpoint pinned to `https://openrouter.ai/api/v1/responses` (or chat completions if Responses lacks a needed field). Each request carries `provider: {only: [<slug>], allow_fallbacks: false, data_collection: "deny"}` and `require_parameters: true`.
+   - Pin GPT profiles to `openai`, the standard endpoint, not `openai/flex`, `/fast` or batch. Pin DeepSeek `deepseek-v4.1-flash-1017` to `deepseek`, DeepSeek's own API, never a quantized host.
+   - The identity check must match both the response's `model` (OpenRouter ids are namespaced, e.g. `openai/gpt-6.1-sol`) and its `provider` field. A mismatch on either is an unscored `identity-mismatch`.
+   - Prices: a sheet from `GET https://openrouter.ai/api/v1/models/<id>/endpoints` on the day (2026-11-30: luna $0.10/$0.50, 6.1-sol $2/$10, astra $10/$50, deepseek-v4.1-flash-1017 $0.15/$0.60 per Mtok).
+   - Then a manifest revision with the GPT and DeepSeek profiles on `openrouter`, tests with fake openers (red first), a Fable review, and PR → CI → Codex → merge.
+   - Expected cost: about $7–9 likely, $19 worst case. Run smoke, then full, with the owner's go at launch.
 2. **Held-out run** (manifest-heldout-v1). This needs:
    - `HOLDSHORT_PRIVATE_TASKS_DIR` pointing at a probe-sandbox clone;
    - `private_task_sets: "approved"` in each provider's run-time authorization record (the owner's call per provider; Arena's data policy is not yet checked);
