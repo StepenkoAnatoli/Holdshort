@@ -1,0 +1,59 @@
+# Holdshort handoff (2026-11-29, end of session)
+
+Start here in a new session. Main is the source of truth; this note says where things are and what is still open.
+
+## State at a glance
+
+| Area | State |
+| --- | --- |
+| Model comparison, live | Claude Opus, Sonnet and Haiku 5.5, and Gemini 3.6 Flash, run on manifest-v2 (`docs/reports/model-comparison-live-1.md`). Arena router exhibit run (`docs/reports/arena-router-exhibit-1.md`). |
+| GPT and DeepSeek | **Not run.** They need Arena direct-model credit (manifest-v3 as is) or an OpenAI key (a new manifest revision on provider `openai`). Cheaper Inference was checked and rejected: it hides the serving seller (`docs/reports/model-comparison-gpt-providers.md`). An unattributed "reseller" arm was **declined by the owner** (2026-11-29). |
+| Held-out set | 24 private cases and a sealed key in the owner's private repo `StepenkoAnatoli/probe-sandbox` (`holdshort/heldout-v1/`, branch `ccr-34873592-q1fd0r`, draft PR #2). Pinned by `tools/comparison/manifest-heldout-v1.json`. No run yet. |
+| Harness | User-Agent fix (#137); private task sets (#139); GPT-review fixes (#143): private egress approval, export redaction, aggregates only for private runs, output-limit check, response-level intervals. |
+| Calibration run 4 | 4a re-run: `claude-code-calibration-4`, 12 of 12 PASS. T1: `claude-code-calibration-5..8`, 12 of 12 PASS. 4a's first run is invalid (D-1) and recorded in `freeze/4a/`. host-policy-8 is ratified (calibration-6..8 qualify haiku, sonnet and opus at high for build-tests, research-collect and docs-mechanical at T1; build-core and fix@T3 still need a second pass). |
+
+## Open items
+
+The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RUN.md`, "Open items". Close each one when it is free.
+
+1. **GPT and DeepSeek comparison**, when credit arrives. With Arena direct credit, run manifest-v3, smoke first. With an OpenAI key, make a manifest revision on provider `openai` with prices from OpenAI on the day. Both need the owner's approval in chat.
+2. **Held-out run** (manifest-heldout-v1). This needs:
+   - `HOLDSHORT_PRIVATE_TASKS_DIR` pointing at a probe-sandbox clone;
+   - `private_task_sets: "approved"` in each provider's run-time authorization record (the owner's call per provider; Arena's data policy is not yet checked);
+   - the Anthropic input ceiling counted from the free count endpoint (the prompt is about 63 KB).
+3. **Router drift rerun** of `manifest-router-1.json`, around mid-December 2026. About $1 of router credit, a new run id, fresh records; restore `arena.json` afterwards.
+4. **Gemini 4**, only if the owner enables Google billing.
+5. **F5 (owner's call):** an echoed reasoning effort that differs from the request is flagged, not unscored. Changing that is a protocol change.
+6. **cc-opus-high headroom raise (owner's call):** `rate` proposes 1492000 -> 2651000 from an accepted production outcome (sr-pack-4a). Applying it would route requests of 1.49M–2.65M tokens, now blocked, to cc-opus-high (build-ui at every tier, review@T1, fix@T1 and T2, at $31–55 bounds). It was left unapplied in host-policy-8 on purpose.
+7. **Fable profiles on hold:** the `fable` alias now launches claude-fable-5-2, but the cc-fable-* profiles were calibrated on 5-1. Do not dispatch cc-fable-max, cc-fable-high or cc-fable-medium until they are re-bound to 5-2 with evidence and a price row, or pinned to 5-1. Lead-direct cc-fable-xhigh's Brief tuple and price also name 5-1.
+
+## Rules learned (also in memory)
+
+- **Owner preferences.**
+  - Minimal interventions. Use Fable for hard decisions.
+  - Merge when CI and Codex are clean. Codex reviews on "ready for review", or on an `@codex review` comment.
+  - Ping the owner only for spend approval, a usage reading or a credential.
+  - Record open items and close them when free.
+- **Live runs.**
+  - The owner's explicit approval is required.
+  - Run-time records go in a scratch worktree and are never committed.
+  - Smoke first. Count tokens before setting ceilings.
+- **Calibration launches.**
+  - A usage reading under 30 minutes old is required. The owner's plan has no five-hour window, so it is recorded as 0.
+  - One sealed install per cell.
+  - npm 11 blocks install scripts: run `node node_modules/electron/install.js` before sealing.
+  - Node 24 is at `/opt/node24/bin`.
+- **Commits.**
+  - Author Claude <noreply@anthropic.com>.
+  - The pre-commit hook runs the full gate. Run commits under `env -i PATH="$PATH" HOME="$HOME"`, and stage before committing: `commit -a` fails the hook's isolation.
+- **Pushing.**
+  - Push with `git push origin HEAD:<branch>`.
+  - CI also runs `node --test hosts/claude-code/route.test.mjs`, which the local gate does not. Run it when the trace or the policy changes.
+- **Pinned tests.** New evidence folders change tests that pin the real folders: `test_check_calibration_evidence.py`, `test_qualification_table.py`, and `route.test.mjs`'s committed-trace lines.
+- **Never** send the held-out cases or key to any model or chat that is not an approved contestant, and never to a free tier that trains on inputs.
+
+## Where things are
+
+- Work directory for calibration: `/home/user/run4-work`. It is session-local and is lost when the container is reclaimed; everything reportable is committed.
+- Private raw responses: `~/.holdshort-private/`, also session-local.
+- Keys in the environment: `Antropic_API` (sic), `GEMINI_API_KEY`, `Arena_AI_API` (router-only credit), `OmniRoute_API` (Cheaper Inference, $15, unused). Map them per command; never print them.
