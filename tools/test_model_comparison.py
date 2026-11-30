@@ -5187,7 +5187,7 @@ class GuardRemoval(unittest.TestCase):
 
     def test_cache_write_rate_guard(self):
         self.assert_needed(ArenaCacheWriteCost, "test_the_counter_is_in_the_cell_the_journal_and_priced_at_the_write_rate",
-                           mock.patch.object(rn, "cache_write_rate", lambda row, input_rate: input_rate))
+                           mock.patch.object(rn, "cache_write_rate", lambda row, input_rate, *rest: input_rate))
 
     def test_cache_write_reservation_guard(self):
         self.assert_needed(ArenaCacheWriteCost, "test_the_reservation_uses_the_higher_of_input_and_write_rates",

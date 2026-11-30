@@ -33,12 +33,13 @@ reuse the repository's adapters instead of re-implementing them:
     private task set), with the `X-OpenRouter-Metadata: enabled` header (the
     router metadata names the serving endpoint) and `X-OpenRouter-Cache: false`
     (OpenRouter's response cache would replay one answer for identical prompts).
-    The slug is the model's maker (`comparison_manifest.guard_openrouter_route`).
-    Identity (`openrouter_identity`) needs all of: the observed model is the
-    requested id (`exact`) or the endpoint's dated id from the route
-    (`dated`); the serving provider is the route's `provider_name` in the
-    response's `provider` field and in the router metadata's selected endpoint
-    and every attempt, each where present and at least one present; the
+    The slug is the model's maker (`comparison_manifest.guard_openrouter_route`),
+    and `service_tier: "default"` pins the standard tier. Identity
+    (`openrouter_identity`) needs all of: the observed model is the requested id
+    (`exact`) or the endpoint's dated id from the route (`dated`); the router
+    metadata is present and names the route's `provider_name` as its one
+    selected endpoint and on every attempt, at attempt 1, not BYOK, with no
+    pipeline stage; the top-level `provider`, where present, names it too; the
     `service_tier`, where reported, is the standard one; the response is not a
     cache replay. Anything else is an `identity-mismatch`. OpenRouter reports the
     serving provider itself (gateway attestation, as with Arena).
@@ -616,8 +617,11 @@ def _route_problem(model, route) -> Optional[str]:
 
 def openrouter_payload(model: str, prompt: str, settings: dict, route: dict, *, private_task_set: bool = False) -> dict:
     """The OpenAI Responses payload plus OpenRouter's provider block: one first-party endpoint, no fallback, every
-    parameter honoured, no provider that collects data; ZDR endpoints only for a private task set."""
+    parameter honoured, no provider that collects data; ZDR endpoints only for a private task set. `service_tier:
+    "default"` pins the standard tier: without it a workspace default tier fills it in, and a provider's priority
+    endpoints of open-weight models match its base slug."""
     payload = openai_payload(model, prompt, settings, provider="openrouter")
+    payload["service_tier"] = "default"
     payload["provider"] = {"only": [route["only"]], "allow_fallbacks": False, "require_parameters": True,
                            "data_collection": "deny"}
     if private_task_set:
@@ -625,32 +629,41 @@ def openrouter_payload(model: str, prompt: str, settings: dict, route: dict, *, 
     return payload
 
 
+def _model_token(value) -> str:
+    """An observed OpenRouter model id as a mismatch message prints it: a namespaced id is kept."""
+    if type(value) is str and cm.OPENROUTER_MODEL.fullmatch(value):
+        return value
+    return _provider_token(value)
+
+
 def serving_provider_check(doc: dict, name: str) -> Optional[str]:
-    """Why the response does not show `name` as the provider that served it, or None. Sources: the top-level
-    `provider` field and the router metadata (`openrouter_metadata`): exactly one selected endpoint, and every
-    attempt, must name `name`. Each source is checked where present; at least one must be present."""
-    seen = False
-    if "provider" in doc:
-        if doc["provider"] != name:
-            return f"the response's provider field is {_provider_token(doc['provider'])}"
-        seen = True
-    if "openrouter_metadata" in doc:
-        meta = doc["openrouter_metadata"]
-        available = ((meta.get("endpoints") or {}).get("available") if isinstance(meta, dict) else None)
-        if not isinstance(available, list) or not all(isinstance(e, dict) for e in available):
-            return "the router metadata lists no endpoints"
-        selected = [e for e in available if e.get("selected") is True]
-        if len(selected) != 1:
-            return f"the router metadata marks {len(selected)} endpoints as selected"
-        if selected[0].get("provider") != name:
-            return f"the router metadata's selected endpoint is {_provider_token(selected[0].get('provider'))}"
-        attempts = meta.get("attempts", [])
-        if not isinstance(attempts, list) or any(not isinstance(a, dict) or a.get("provider") != name
-                                                 for a in attempts):
-            return "the router metadata records an attempt on another provider (a fallback)"
-        seen = True
-    if not seen:
-        return "the response reports no serving provider (no provider field and no router metadata)"
+    """Why the response does not show `name` as the provider that served it, or None. The router metadata
+    (`openrouter_metadata`, opted in by header) is required: exactly one endpoint with `selected` true naming `name`,
+    every attempt naming `name`, attempt 1, not BYOK, and no pipeline stage (a plugin that altered the request or
+    response). The top-level `provider` field, where present, must name `name` too."""
+    if "provider" in doc and doc["provider"] != name:
+        return f"the response's provider field is {_provider_token(doc['provider'])}"
+    meta = doc.get("openrouter_metadata")
+    if not isinstance(meta, dict):
+        return "the response carries no router metadata (a cache replay, or the header was not honoured)"
+    endpoints = meta.get("endpoints")
+    available = endpoints.get("available") if isinstance(endpoints, dict) else None
+    if not isinstance(available, list) or not all(isinstance(e, dict) for e in available):
+        return "the router metadata lists no endpoints"
+    selected = [e for e in available if e.get("selected") is True]
+    if len(selected) != 1:
+        return f"the router metadata marks {len(selected)} endpoints as selected"
+    if selected[0].get("provider") != name:
+        return f"the router metadata's selected endpoint is {_provider_token(selected[0].get('provider'))}"
+    attempts = meta.get("attempts", [])
+    if not isinstance(attempts, list) or any(not isinstance(a, dict) or a.get("provider") != name for a in attempts):
+        return "the router metadata records an attempt on another provider (a fallback)"
+    if meta.get("attempt", 1) != 1 or type(meta.get("attempt", 1)) is not int:
+        return "the router metadata records a retried attempt"
+    if meta.get("is_byok", False) is not False:
+        return "the router metadata records a bring-your-own-key request"
+    if meta.get("pipeline") not in (None, []):
+        return "the router metadata records a pipeline stage that altered the request or response"
     return None
 
 
@@ -660,17 +673,17 @@ def openrouter_identity(route: dict, *, cache_status=None) -> Callable:
     def check(doc: dict, observed) -> tuple:
         accepted = route["observed_models"]
         if observed not in accepted:
-            return "mismatch", (f"observed model {_provider_token(observed)} is neither the requested "
+            return "mismatch", (f"observed model {_model_token(observed)} is neither the requested "
                                 f"{accepted[0]} nor its endpoint's dated id")
         identity = "exact" if observed == accepted[0] else "dated"
+        if type(cache_status) is str and cache_status.strip().upper() == CACHE_REPLAY:
+            return "mismatch", "the answer is a response-cache replay, not a call to the pinned endpoint"
         problem = serving_provider_check(doc, route["provider_name"])
         if problem:
             return "mismatch", f"the serving provider is not {route['provider_name']}: {problem}"
         tier = doc.get("service_tier")
         if tier not in STANDARD_TIERS or type(tier) not in (str, type(None)):
             return "mismatch", f"service tier {_provider_token(tier)} is not the standard tier"
-        if cache_status == CACHE_REPLAY:
-            return "mismatch", "the answer is a response-cache replay, not a call to the pinned endpoint"
         return identity, None
     return check
 

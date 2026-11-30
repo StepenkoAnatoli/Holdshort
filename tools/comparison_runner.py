@@ -605,8 +605,13 @@ def price_row(manifest: dict, profile: dict, root: Path):
     return sheet.get("revision"), row
 
 
-def cache_write_rate(row: dict, input_rate: float) -> float:
-    """The row's cache-write rate per MTok; the input rate when the row lists none (v1/v2 sheets)."""
+def cache_write_rate(row: dict, input_rate: float, input_tokens: Optional[int] = None) -> float:
+    """The row's cache-write rate per MTok; the input rate when the row lists none (v1/v2 sheets). Above a
+    long-context threshold, the long-context write rate where the row lists one (OpenRouter sheets)."""
+    lc = row.get("long_context")
+    if (input_tokens is not None and isinstance(lc, dict) and input_tokens > lc["threshold_input_tokens"]
+            and "cache_write_rate_per_mtok" in lc):
+        return lc["cache_write_rate_per_mtok"]
     return row.get("cache_write_rate_per_mtok", input_rate)
 
 
@@ -618,7 +623,7 @@ def _usd(row, input_tokens, output_tokens, cache_write_tokens=None):
     cost = pricing.token_cost(row, input_tokens, output_tokens)
     if cache_write_tokens:
         input_rate, _ = pricing.select_rates(row, input_tokens)
-        cost += cache_write_tokens * (cache_write_rate(row, input_rate) - input_rate) / 1_000_000.0
+        cost += cache_write_tokens * (cache_write_rate(row, input_rate, input_tokens) - input_rate) / 1_000_000.0
     return cost
 
 
@@ -628,7 +633,7 @@ def _reservation_usd(row, input_bound, output_bound):
     if row is None:
         return None
     input_rate, _ = pricing.select_rates(row, input_bound)
-    written = input_bound if cache_write_rate(row, input_rate) > input_rate else None
+    written = input_bound if cache_write_rate(row, input_rate, input_bound) > input_rate else None
     return _usd(row, input_bound, output_bound, written)
 
 

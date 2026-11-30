@@ -9,7 +9,7 @@
   61
  ],
  "status": "frozen",
- "frozen_at": "2026-11-30T01:20:24.497034+00:00",
+ "frozen_at": "2026-11-30T01:48:07.451572+00:00",
  "task_set": {
   "path": "tests/fixtures/model-comparison/tasks-v1.json",
   "sha256": "b9fd82bd7f349f6a6ca93b74fd14b8c5009e4c3905aac88343b4487039bbcb0a"
@@ -90,7 +90,7 @@
  "price_sheets": {
   "tools/comparison/prices-openrouter.json": {
    "revision": "openrouter-endpoints-2026-11-30",
-   "sha256": "1c9fc2be6fd8c4c5ea863a152b117c904dda36c435b07a9bd2124a3cfe3575b8"
+   "sha256": "7deb57f30667089321b2103ee12734fa708f8716e625b9d4c1b34920023dd74c"
   }
  },
  "profiles": [
@@ -219,11 +219,11 @@
  },
  "notes": [
   "Changed from v3 (holdshort-model-comparison-v3), which stays byte-identical: the GPT and DeepSeek profiles run through OpenRouter (provider openrouter), the route the owner chose on 2026-11-30 (Arena direct-model credit is not available). Only those four profiles are scheduled; Claude and Gemini ran on manifest-v2 (docs/reports/model-comparison-live-1.md). Task set, key, repeats, order conditions, schedule seed and protocol are v3's; with four profiles the schedule has 40 cells.",
-  "Each profile pins its model's maker at the base provider slug (GPT on openai, DeepSeek on deepseek) with allow_fallbacks false, require_parameters true and data_collection \"deny\"; OpenRouter reports the serving provider itself (gateway attestation), and the identity check requires the requested or dated model id, the pinned provider in the response's provider field and router metadata, the standard service tier, and no response-cache replay. A mismatch is an unscored identity-mismatch and stops the profile.",
-  "Prices: tools/comparison/prices-openrouter.json (revision openrouter-endpoints-2026-11-30), read by tools/openrouter_prices.py from the public endpoints API on 2026-11-30: luna $0.10/$0.50, 6.1-sol $2/$10, astra $10/$50 (cache write 1.25x input), deepseek-v4.1-flash-1017 $0.30/$1.20 per Mtok on DeepSeek's own endpoint (no write price listed: priced at the input rate). The $0.15/$0.60 noted for DeepSeek on 2026-11-30 is not the deepseek endpoint's rate; the cheaper hosts are quantized. Re-read the sheet before a live run; a changed rate is a new revision and a new manifest.",
+  "Each profile pins its model's maker at the base provider slug (GPT on openai, DeepSeek on deepseek) with allow_fallbacks false, require_parameters true and data_collection \"deny\"; OpenRouter reports the serving provider itself (gateway attestation), and the identity check requires the requested or dated model id, the pinned provider in the router metadata (required; the response's provider field too where present) at attempt 1 with no pipeline stage and no BYOK, the standard service tier (also pinned in the request, service_tier default), and no response-cache replay. A mismatch is an unscored identity-mismatch and stops the profile.",
+  "Prices: tools/comparison/prices-openrouter.json (revision openrouter-endpoints-2026-11-30), read by tools/openrouter_prices.py from the public endpoints API on 2026-11-30: luna $0.10/$0.50, 6.1-sol $2/$10, astra $10/$50 (cache write 1.25x input), deepseek-v4.1-flash-1017 $0.30/$1.20 per Mtok on DeepSeek's own endpoint (no write price listed: priced at the input rate). DeepSeek's endpoint also lists time-of-day overrides at $0.15/$0.60 (weekends and some weekday UTC windows); the base rate is the worst case and is what is reserved and priced, with no credit claimed for a cheaper window. The GPT rows carry OpenAI's long-context rates (2x input, 1.5x output from 272,000 prompt tokens); this prompt is far below that. Every priced endpoint reports quantization unknown (the maker's own). Re-read the sheet before a live run; a changed rate is a new revision and a new manifest.",
   "Worst case, the reservation the runner makes before each call (comparison_runner._reservation_usd: input bounded by the prompt's UTF-8 bytes at the longest run id and priced at the higher of the input and cache-write rates, output by max_output_tokens, at the pinned rates): deepseek-v4.1-flash-1017 $0.37, gpt-6-luna-medium $0.16, gpt-6.1-sol-medium $3.06, gpt-6-astra-medium $15.30; $18.87 in all, under run_limits.max_usd 19 (the smallest whole dollar over it) and the owner's OpenRouter credit (about $25). Set the authorization's spend_allowance_usd within the credit.",
   "Cache reads (cached_tokens) are counted and billed at the full input rate (no warm-prefix credit), as in v3. OpenRouter's usage.cost is recorded per cell as provider_reported_cost_usd and reconciled in the report; it is the gateway's figure, not verified here.",
   "Held-out set: manifest-heldout-v1 may later run on this provider only with private_task_sets: \"approved\" in the openrouter authorization record (the owner's run-time call). The transport then sends zdr: true beside data_collection: \"deny\", so only zero-data-retention endpoints may serve it; whether OpenAI's and DeepSeek's endpoints qualify as ZDR on OpenRouter must be checked on the day (a request no endpoint can serve is refused with HTTP 404 and stops the profile)."
  ],
- "manifest_sha256": "29b0ff615b28f80e19d36b722130d458f56421af45178641bbeeafe1c5c71797"
+ "manifest_sha256": "8ab184c63134935278c08e95b9369fbae06f0ba8d33a94dba4b410f4af36bd29"
 }

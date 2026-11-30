@@ -12,6 +12,10 @@ keeps exactly that provider's **standard** endpoint:
   * refused when no such endpoint exists, or when another non-tier endpoint
     shares the slug (`openai/eu`, `deepseek/fp8`): a base slug would route to it
     too, so one row could not price every endpoint the request may reach;
+  * refused when the endpoint reports a quantization (fp8, fp4, int8, ...);
+  * a `min_prompt_tokens` price override becomes the row's `long_context`; any
+    other override (time of day) may only lower a rate, so the base row stays the
+    worst case, and the row notes it; an override above the base refuses;
   * refused when the listing names another model, the endpoint carries a
     discount (the list rate would not be the billed rate), a rate is not a
     non-negative decimal, or the endpoint's `name` is not
@@ -50,6 +54,8 @@ except ImportError:
 ENDPOINTS_URL = "https://openrouter.ai/api/v1/models/{model}/endpoints"
 MAX_BYTES = 4 * 1024 * 1024
 RATE = re.compile(r"[0-9]+(\.[0-9]+)?([eE]-?[0-9]+)?")
+# the quantization an unquantized first-party endpoint reports ("unknown": the maker does not label its own weights)
+UNQUANTIZED = (None, "unknown", "bf16", "fp16", "fp32")
 
 
 class PriceSheetError(ValueError):
@@ -97,11 +103,15 @@ def row_from_endpoints(doc, model: str, slug: str) -> dict:
     pricing = endpoint.get("pricing")
     if not isinstance(pricing, dict):
         raise PriceSheetError(f"{model}: the endpoint lists no pricing")
-    if pricing.get("discount") not in (0, None):
+    discount = pricing.get("discount")
+    if discount is not None and (type(discount) not in (int, float) or discount != 0):
         raise PriceSheetError(f"{model}: the endpoint lists a discount; the list rate would not be the billed rate")
+    quantization = endpoint.get("quantization")
+    if quantization not in UNQUANTIZED:
+        raise PriceSheetError(f"{model}: the {slug!r} endpoint reports quantization {quantization!r}; a comparison "
+                              "profile never runs on a quantized host")
     row = {"model": model, "provider_slug": slug, "provider_name": provider, "endpoint_model": dated,
-           "service_tier": None, "quantization": endpoint.get("quantization") if type(endpoint.get("quantization"))
-           is str else None,
+           "service_tier": None, "quantization": quantization,
            "input_rate_per_mtok": _per_mtok(pricing.get("prompt"), "input"),
            "output_rate_per_mtok": _per_mtok(pricing.get("completion"), "output")}
     write = pricing.get("input_cache_write")
@@ -111,7 +121,43 @@ def row_from_endpoints(doc, model: str, slug: str) -> dict:
                                    "input rate; a listed write price would be a new revision.")
     else:
         row["cache_write_rate_per_mtok"] = _per_mtok(write, "cache-write")
+    _apply_overrides(row, pricing.get("overrides"), model)
     return row
+
+
+def _apply_overrides(row: dict, overrides, model: str) -> None:
+    """Price overrides (`pricing.overrides`). One with `min_prompt_tokens` is long-context pricing: it becomes the
+    row's `long_context` (pricing.select_rates applies it above the threshold), its write rate included. Any other
+    (time of day, weekdays) may only lower a rate: the base row is then the worst case, which is what the runner
+    reserves, and the row says so. An override that raises a rate, or that cannot be read, refuses."""
+    if overrides is None or overrides == []:
+        return
+    if not isinstance(overrides, list) or not all(isinstance(o, dict) for o in overrides):
+        raise PriceSheetError(f"{model}: pricing.overrides is not a list of objects")
+    base = {"prompt": row["input_rate_per_mtok"], "completion": row["output_rate_per_mtok"],
+            "input_cache_write": row["cache_write_rate_per_mtok"]}
+    lowered = 0
+    for override in overrides:
+        rates = {k: _per_mtok(override[k], f"override {k}") for k in base if k in override}
+        if "min_prompt_tokens" in override:
+            threshold = override["min_prompt_tokens"]
+            if (type(threshold) is not int or threshold <= 0 or "long_context" in row
+                    or not {"prompt", "completion"} <= set(rates)):
+                raise PriceSheetError(f"{model}: a long-context override is malformed or repeated")
+            row["long_context"] = {"threshold_input_tokens": threshold - 1,
+                                   "input_rate_per_mtok": rates["prompt"],
+                                   "output_rate_per_mtok": rates["completion"]}
+            if "input_cache_write" in rates:
+                row["long_context"]["cache_write_rate_per_mtok"] = rates["input_cache_write"]
+            continue
+        if any(rate > base[k] for k, rate in rates.items()):
+            raise PriceSheetError(f"{model}: a price override raises a rate above the base row; the base row would not "
+                                  "be the worst case")
+        lowered += 1
+    if lowered:
+        row["price_overrides_note"] = (f"The endpoint lists {lowered} time-of-day price override(s), each at or below "
+                                       "the base rates; the base rates are the worst case and are what is reserved "
+                                       "and priced (no credit is claimed for a cheaper window).")
 
 
 def fetch(model: str, *, opener=None, timeout_s: float = 30) -> bytes:

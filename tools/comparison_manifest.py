@@ -305,9 +305,11 @@ def guard_openrouter_price_row(profile: dict, row: dict) -> None:
     accepted = [profile["model"]] + ([endpoint_model] if endpoint_model != profile["model"] else [])
     if (row.get("provider_slug") != route["only"] or row.get("provider_name") != route["provider_name"]
             or row.get("service_tier") is not None or "service_tier" not in row
-            or type(endpoint_model) is not str or route["observed_models"] != accepted):
+            or type(endpoint_model) is not str or route["observed_models"] != accepted
+            or row.get("quantization") not in (None, "unknown", "bf16", "fp16", "fp32")):
         _refuse(f"profile {pid}: price row {profile['price']['row']!r} was not read from the endpoint the route pins "
-                "(provider_slug, provider_name, endpoint_model and a null service_tier must match the route)")
+                "(provider_slug, provider_name, endpoint_model and a null service_tier must match the route, and the "
+                "endpoint must not be quantized)")
 
 
 def _profile(profile, sheets: dict, exhibit=None) -> None:

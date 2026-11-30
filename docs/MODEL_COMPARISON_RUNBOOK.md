@@ -181,7 +181,7 @@ To change the plan, make a new file. A frozen manifest is never edited in place
 
 The owner chose OpenRouter on 2026-11-30 for the GPT and DeepSeek arms.
 `tools/comparison/manifest-v4.json`
-(`29b0ff615b28f80e19d36b722130d458f56421af45178641bbeeafe1c5c71797`) keeps v3's
+(`8ab184c63134935278c08e95b9369fbae06f0ba8d33a94dba4b410f4af36bd29`) keeps v3's
 task set, key, repeats, order conditions, schedule seed and protocol, and
 schedules only the four `openrouter` profiles (40 cells; Claude and Gemini ran on
 v2):
@@ -195,8 +195,14 @@ v2):
 
 The rates are `tools/comparison/prices-openrouter.json` (revision
 `openrouter-endpoints-2026-11-30`). DeepSeek's own endpoint lists $0.30/$1.20,
-not the $0.15/$0.60 first noted: that rate is not the `deepseek` endpoint's,
-and every cheaper host of this model is quantized (fp4, fp8, mxfp4). Worst case
+as its base rate; it also lists time-of-day overrides at $0.15/$0.60 (weekends
+and some weekday UTC windows), the figure first noted. The base rate is the
+worst case and is what the runner reserves and prices; no credit is claimed for a
+cheaper window (the row's `price_overrides_note`). Every cheaper third-party host
+of this model is quantized (fp4, fp8, mxfp4). The GPT rows carry OpenAI's
+long-context rates as `long_context` (2x input, 1.5x output, from 272,000 prompt
+tokens); this prompt is far below that. `tools/openrouter_prices.py` refuses an
+override above the base rate, a quantized endpoint and a discount. Worst case
 (`comparison_runner._reservation_usd` at the longest run id): luna $0.16,
 6.1-sol $3.06, astra $15.30, DeepSeek $0.37, **$18.87 in all**;
 `run_limits.max_usd` is 19.
@@ -215,17 +221,27 @@ the transport):
   `endpoint_model`; the row must name the same slug and provider name at the
   standard tier.
 
-Each request is v3's Responses payload plus `provider: {only: [<slug>],
+Each request is v3's Responses payload plus `service_tier: "default"` (without
+it a workspace default tier fills it in, and an open-weight model's priority
+endpoints match its base slug) and `provider: {only: [<slug>],
 allow_fallbacks: false, require_parameters: true, data_collection: "deny"}`, with
 the headers `X-OpenRouter-Metadata: enabled` and `X-OpenRouter-Cache: false`
 (OpenRouter's response cache, opt-in or preset-enabled, would replay one stored
 answer for identical prompts at zero usage). No `HTTP-Referer` or title header
 is sent. A cell is `identity-mismatch` (unscored, spend kept, the profile stops)
-unless the observed model is in `observed_models`, the serving provider is the
-route's `provider_name` in the response's `provider` field and in the router
-metadata's one selected endpoint and every attempt (each where present, at least
-one present), the `service_tier` is absent, `default` or `standard`, and the
-response is not a cache replay (`X-OpenRouter-Cache-Status: HIT`). This is
+unless:
+- the observed model is in `observed_models`;
+- the router metadata is present and names the route's `provider_name` as its
+  one selected endpoint (`selected: true`) and on every attempt;
+- the metadata shows attempt 1, no BYOK and no `pipeline` stage (a plugin such
+  as context compression or a redacting guardrail that altered the request or
+  response);
+- the top-level `provider`, where present, also names the route's provider;
+- the `service_tier` is absent, `default` or `standard`;
+- the response is not a cache replay (`X-OpenRouter-Cache-Status: HIT`, in any
+  case or spacing).
+
+A cache replay carries no metadata, so it fails the metadata check as well. This is
 gateway attestation, as with Arena: OpenRouter reports the serving provider, the
 maker does not confirm it. `usage.cost` is recorded as
 `provider_reported_cost_usd`.

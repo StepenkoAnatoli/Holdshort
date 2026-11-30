@@ -190,7 +190,8 @@ class OpenRouterManifest(Temp):
 
     def test_the_price_row_names_the_same_route(self):
         for field, value in (("provider_slug", "azure"), ("provider_name", "Azure"),
-                             ("endpoint_model", "openai/gpt-6-luna-20990101"), ("service_tier", "flex")):
+                             ("endpoint_model", "openai/gpt-6-luna-20990101"), ("service_tier", "flex"),
+                             ("quantization", "fp8")):
             sheet = copy.deepcopy(SHEET)
             sheet["profiles"]["or-luna"][field] = value
             with self.assertRaisesRegex(cm.ManifestError, "price row"):
@@ -215,7 +216,7 @@ class OpenRouterRequest(Temp):
         self.assertEqual(request["url"], "https://openrouter.ai/api/v1/responses")
         self.assertEqual(request["body"], {
             "model": "openai/gpt-6-luna", "input": "prompt text", "max_output_tokens": 2000, "store": False,
-            "reasoning": {"effort": "low"},
+            "reasoning": {"effort": "low"}, "service_tier": "default",
             "provider": {"only": ["openai"], "allow_fallbacks": False, "require_parameters": True,
                          "data_collection": "deny"}})
         headers = request["headers"]
@@ -287,17 +288,46 @@ class OpenRouterIdentity(Temp):
         self.assertEqual(self.identity(or_doc())[0], "exact")
         self.assertEqual(self.identity(or_doc(model="openai/gpt-6-luna-20260922"))[0], "dated")
 
+    def test_a_mismatch_message_names_the_observed_model(self):
+        _, failure = self.identity(or_doc(model="openai/gpt-6.1-sol"))
+        self.assertIn("observed model openai/gpt-6.1-sol is neither", str(failure))
+
     def test_another_model_or_an_unlisted_snapshot_is_a_mismatch(self):
         for model in ("openai/gpt-6.1-sol", "openai/gpt-6-luna-20990101", "gpt-6-luna", "openai/gpt-6-luna:floor",
                       None):
             self.assert_mismatch(or_doc(model=model), words="observed model")
 
-    def test_either_provider_source_alone_is_enough(self):
-        self.assertEqual(self.identity(or_doc(selected=None))[0], "exact")
+    def test_the_router_metadata_is_required_and_the_provider_field_optional(self):
         self.assertEqual(self.identity(or_doc(provider=None))[0], "exact")
+        self.assert_mismatch(or_doc(selected=None), words="no router metadata")
 
     def test_no_provider_report_is_a_mismatch(self):
         self.assert_mismatch(or_doc(provider=None, selected=None), words="serving provider")
+
+    def test_malformed_metadata_is_a_mismatch_not_a_crash(self):
+        for endpoints in ([{"provider": "OpenAI", "selected": True}], "x", True, 3, None):
+            doc = or_doc()
+            doc["openrouter_metadata"]["endpoints"] = endpoints
+            self.assert_mismatch(doc, words="lists no endpoints")
+
+    def test_a_selected_endpoint_of_another_provider_is_a_mismatch_even_with_clean_attempts(self):
+        doc = or_doc(provider=None, attempts=[{"provider": "OpenAI", "model": "openai/gpt-6-luna", "status": 200}])
+        doc["openrouter_metadata"]["endpoints"]["available"][0]["provider"] = "Azure"
+        self.assert_mismatch(doc, words="selected endpoint is Azure")
+        doc = or_doc()
+        doc["openrouter_metadata"]["endpoints"]["available"][0]["selected"] = 1
+        self.assert_mismatch(doc, words="0 endpoints as selected")
+
+    def test_a_pipeline_stage_byok_or_retry_is_a_mismatch(self):
+        for field, value, words in (("pipeline", [{"type": "context_compression"}], "pipeline"),
+                                    ("is_byok", True, "bring-your-own-key"), ("attempt", 2, "retried"),
+                                    ("attempt", True, "retried")):
+            doc = or_doc()
+            doc["openrouter_metadata"][field] = value
+            self.assert_mismatch(doc, words=words)
+        doc = or_doc()
+        doc["openrouter_metadata"]["pipeline"] = []
+        self.assertEqual(self.identity(doc)[0], "exact")
 
     def test_another_provider_is_a_mismatch(self):
         self.assert_mismatch(or_doc(provider="Azure", selected=None), words="serving provider")
@@ -327,7 +357,8 @@ class OpenRouterIdentity(Temp):
         self.assertEqual(self.identity(or_doc(tier=None))[0], "exact")
 
     def test_a_cache_replay_is_a_mismatch(self):
-        self.assert_mismatch(or_doc(), headers={"x-openrouter-cache-status": "HIT"}, words="cache")
+        for status in ("HIT", "hit", "HIT ", " Hit"):
+            self.assert_mismatch(or_doc(), headers={"x-openrouter-cache-status": status}, words="cache")
         self.assertEqual(self.identity(or_doc(), headers={"x-openrouter-cache-status": "MISS"})[0], "exact")
 
     def test_a_failed_answer_still_carries_the_identity(self):
@@ -381,6 +412,16 @@ class OpenRouterRun(Temp):
         fx = build(self, profiles=[or_profile(), deepseek_profile()], respond=lambda body: http_error(402))
         fx.runner().run()
         self.assertEqual(len(fx.http["openrouter"].requests), 1)
+
+    def test_the_runner_sends_zdr_for_a_private_set(self):
+        fx = build(self)
+        runner = fx.runner()
+        runner.private_set = True
+        runner._live_transport(runner.profiles["or-luna"])("p")
+        self.assertIs(fx.http["openrouter"].requests[-1]["body"]["provider"].get("zdr"), True)
+        public = fx.runner(run_id="mc-test-run-2")
+        public._live_transport(public.profiles["or-luna"])("p")
+        self.assertNotIn("zdr", fx.http["openrouter"].requests[-1]["body"]["provider"])
 
     def test_a_private_set_is_refused_without_the_private_approval(self):
         fx = build(self)
@@ -450,6 +491,36 @@ class PriceSheet(unittest.TestCase):
             with self.assertRaisesRegex(op.PriceSheetError, words):
                 op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")
 
+    def test_long_context_and_time_of_day_overrides(self):
+        doc = endpoints_doc()
+        doc["data"]["endpoints"][2]["pricing"]["overrides"] = [
+            {"min_prompt_tokens": 272000, "prompt": "0.0000002", "completion": "0.00000075",
+             "input_cache_write": "0.00000025"},
+            {"utc_days": ["saturday"], "prompt": "0.00000005", "completion": "0.00000025"}]
+        row = op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")
+        self.assertEqual(row["long_context"], {"threshold_input_tokens": 271999, "input_rate_per_mtok": 0.2,
+                                               "output_rate_per_mtok": 0.75, "cache_write_rate_per_mtok": 0.25})
+        self.assertIn("worst case", row["price_overrides_note"])
+        self.assertEqual(rn._reservation_usd(row, 300000, 0), 300000 * 0.25 / 1e6)  # long-context write rate
+        self.assertEqual(rn._reservation_usd(row, 1000, 0), 1000 * 0.125 / 1e6)
+        doc["data"]["endpoints"][2]["pricing"]["overrides"] = [{"utc_days": ["monday"], "prompt": "0.000001"}]
+        with self.assertRaisesRegex(op.PriceSheetError, "raises a rate"):
+            op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")
+        doc["data"]["endpoints"][2]["pricing"]["overrides"] = "x"
+        with self.assertRaisesRegex(op.PriceSheetError, "overrides"):
+            op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")
+
+    def test_a_quantized_endpoint_or_a_bool_discount_refuses(self):
+        for quantization in ("fp4", "fp8", "int8", "mxfp4"):
+            doc = endpoints_doc()
+            doc["data"]["endpoints"][2]["quantization"] = quantization
+            with self.assertRaisesRegex(op.PriceSheetError, "quantiz"):
+                op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")
+        doc = endpoints_doc()
+        doc["data"]["endpoints"][2]["pricing"]["discount"] = False
+        with self.assertRaisesRegex(op.PriceSheetError, "discount"):
+            op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")
+
     def test_build_sheet_fetches_each_model_once_with_no_key(self):
         calls = []
 
@@ -482,6 +553,12 @@ class PriceSheet(unittest.TestCase):
                                          0.3, 1.2, 0.3)})
         for row in sheet["profiles"].values():
             self.assertRegex(row["source_sha256"], r"^[0-9a-f]{64}$")
+            self.assertEqual(row["quantization"], "unknown")
+        for row_id in ("gpt-6-luna-medium", "gpt-6.1-sol-medium", "gpt-6-astra-medium"):
+            row = sheet["profiles"][row_id]
+            self.assertEqual(row["long_context"]["threshold_input_tokens"], 271999)
+            self.assertEqual(row["long_context"]["input_rate_per_mtok"], 2 * row["input_rate_per_mtok"])
+        self.assertIn("time-of-day", sheet["profiles"]["deepseek-v4.1-flash-1017"]["price_overrides_note"])
 
 
 # --------------------------------------------------------------------------- manifest-v4
@@ -601,6 +678,45 @@ class OpenRouterGuardRemoval(unittest.TestCase):
             return payload
         self.assert_needed(OpenRouterRequest, "test_the_request_is_pinned",
                            mock.patch.object(ct, "openrouter_payload", loose))
+
+    def test_selected_endpoint_guard(self):
+        real = ct.serving_provider_check
+
+        def without_selected(doc, name):
+            doc = json.loads(json.dumps(doc))
+            for e in ((doc.get("openrouter_metadata") or {}).get("endpoints") or {}).get("available") or []:
+                if isinstance(e, dict) and e.get("selected") is True:
+                    e["provider"] = name
+            return real(doc, name)
+        self.assert_needed(OpenRouterIdentity,
+                           "test_a_selected_endpoint_of_another_provider_is_a_mismatch_even_with_clean_attempts",
+                           mock.patch.object(ct, "serving_provider_check", without_selected))
+
+    def test_runner_zdr_guard(self):
+        real = ct.openrouter_transport
+
+        def public(*args, private_task_set=False, **kwargs):
+            return real(*args, private_task_set=False, **kwargs)
+        self.assert_needed(OpenRouterRun, "test_the_runner_sends_zdr_for_a_private_set",
+                           mock.patch.object(ct, "openrouter_transport", public))
+
+    def test_standard_tier_pin_guard(self):
+        real = ct.openrouter_payload
+
+        def unpinned(*args, **kwargs):
+            payload = real(*args, **kwargs)
+            payload.pop("service_tier")
+            return payload
+        self.assert_needed(OpenRouterRequest, "test_the_request_is_pinned",
+                           mock.patch.object(ct, "openrouter_payload", unpinned))
+
+    def test_metadata_required_guard(self):
+        real = ct.serving_provider_check
+
+        def metadata_optional(doc, name):
+            return None if "openrouter_metadata" not in doc else real(doc, name)
+        self.assert_needed(OpenRouterIdentity, "test_the_router_metadata_is_required_and_the_provider_field_optional",
+                           mock.patch.object(ct, "serving_provider_check", metadata_optional))
 
     def test_price_row_route_guard(self):
         self.assert_needed(OpenRouterManifest, "test_the_price_row_names_the_same_route",
