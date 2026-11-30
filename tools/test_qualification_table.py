@@ -120,12 +120,16 @@ class Table(unittest.TestCase):
     def test_pin_and_fix_cells_count_and_rest_on_no_adjudication(self):
         row = self.rows[("claude-code", "fable-medium", "pin-tests")]
         self.assertEqual([run_column(row, n) for n in (1, 2, 3)], ["PASS", "PASS", "FAIL"])
-        self.assertEqual(row["passes"], "2 of 3")
+        # calibration-9 and -10 ran claude-fable-5-2 under the same profile key; the table does not split models
+        self.assertEqual([run_column(row, n) for n in (9, 10)], ["PASS", "PASS"])
+        self.assertEqual(row["passes"], "4 of 5")
         self.assertEqual(row["adjudication"], "mechanical")
 
     def test_review_rows_name_the_schema_and_prongs_each_run_rests_on(self):
         row = self.rows[("claude-code", "fable-high", "review")]
-        self.assertEqual(row["adjudication"], "run 1: none; run 2: none; run 3: schema 1, holds+reachable (missing forbidden)")
+        self.assertEqual(row["adjudication"], "run 1: none; run 2: none; run 3: schema 1, holds+reachable (missing forbidden); "
+                                              "run 9: schema 1, holds+reachable+forbidden; run 10: schema 1, holds+reachable+forbidden")
+        self.assertEqual([run_column(row, n) for n in (9, 10)], ["PASS", "FAIL"])
 
     def test_the_header_states_what_the_table_does_not_support(self):
         tool = load_tool()

@@ -393,24 +393,86 @@
         }
       },
       "fable-high (no policy profile)": {
+        "fix": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 2,
+          "ungraded": 0
+        },
         "fix@T3": {
           "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        },
+        "pin-tests": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 2,
+          "ungraded": 0
+        },
+        "review": {
+          "fail": 1,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        }
+      },
+      "fable-max (no policy profile)": {
+        "review": {
+          "fail": 1,
           "partial": 0,
           "pass": 1,
           "ungraded": 0
         }
       },
       "fable-medium (no policy profile)": {
+        "fix": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 2,
+          "ungraded": 0
+        },
         "fix@T3": {
           "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        },
+        "pin-tests": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 2,
+          "ungraded": 0
+        },
+        "review": {
+          "fail": 1,
           "partial": 0,
           "pass": 1,
           "ungraded": 0
         }
       },
       "fable-xhigh (no policy profile)": {
+        "fix": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 2,
+          "ungraded": 0
+        },
         "fix@T3": {
           "fail": 0,
+          "partial": 0,
+          "pass": 1,
+          "ungraded": 0
+        },
+        "pin-tests": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 2,
+          "ungraded": 0
+        },
+        "review": {
+          "fail": 1,
           "partial": 0,
           "pass": 1,
           "ungraded": 0
@@ -449,6 +511,14 @@
       {
         "observations-sha256": "acb2bc2e19eee58719ba70590cbd036b718dfda27e4bf2422187934009865061",
         "run": "calibration-8"
+      },
+      {
+        "observations-sha256": "9114cf3598d3dd1f834172b2229ea2db73d3bc4e066b863a37d39ad5ac14c9bc",
+        "run": "calibration-9"
+      },
+      {
+        "observations-sha256": "a6a75ee6e92480741718eddf631d4c0ff00ee048ea0efec82c9ceccf69ad30b3",
+        "run": "calibration-10"
       }
     ]
   },
@@ -547,7 +617,7 @@
       "ratified-at": "2026-10-18T01:23:32Z",
       "skipped": {
         "negative-delta": 0,
-        "reset": 10,
+        "reset": 11,
         "spanning": 10,
         "unknown-tokens": 0,
         "zero-tokens": 8
@@ -569,7 +639,7 @@
       "ratified-at": "2026-10-18T01:23:32Z",
       "skipped": {
         "negative-delta": 0,
-        "reset": 4,
+        "reset": 5,
         "spanning": 11,
         "unknown-tokens": 0,
         "zero-tokens": 12
@@ -577,5 +647,5 @@
     }
   },
   "usage-proposals": [],
-  "usage-sha256": "a66bf7e4a76c4678b02255de257c29778641b5fa77fec6e1d52a0d8a102eb71d"
+  "usage-sha256": "390c1248f24a028c9b673f2e5e680f6704ffa78324a0226163e65b243eeeaa05"
 }

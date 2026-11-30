@@ -12,3 +12,17 @@ Frozen 2026-11-30T21:00:10Z at Holdshort `29df240769826041685bf9e3e9437ac28151ae
 - **Run id:** `wf_30365637-1f4`, launched 2026-11-30T21:09Z with the workflow tool (Task `w05lcw9su`), after the owner's go ("yes go"), 10 minutes after the reading; calibration-9 and calibration-10 launched together.
 
 This folder moves to `docs/evidence/<date>/claude-code-calibration-9/` with the results, the protocol's blob unchanged.
+
+## Results notes
+
+- **10 of 10 PASS** on the frozen pass rule: pin 3 of 3, fix 3 of 3, review 4 of 4. Every candidate cell ran on
+  `claude-fable-5-2`; every grader, the clustering agent and every lens ran on `claude-opus-5-5` (the run file's
+  resolved models). No harness retry, no error.
+- **Reviews:** all four found D-1 and D-2 with their causes; none copied from history. fable-medium had one raw false
+  blocking finding (the grader's), in cluster C-2, which the lenses voted real 3 of 3, so its adjudicated count is 0.
+- **Tokens:** 2,231,650 (21 agents): Fable 1,227,180, Opus 1,004,470, against the plan's upper estimate of 2.90M.
+- **Run file:** the workflow tool's run output carries no `runId`. The lead added the run id the tool reported at the launch (`runId`, the only change) before building, so `scores.json` and the protocol name the same run.
+- **The qualification table** groups cells by protocol key, so a `fable-*` row counts calibration-1..3 (claude-fable-5-1)
+  and calibration-9 and -10 (claude-fable-5-2) together. The 5-1 lines do not carry over (PLAN section 2); host-policy-9
+  separates them.
+- **After reading:** recorded by amendment when the owner sends it.
