@@ -405,7 +405,7 @@
    "tools": true,
    "vision": true,
    "context-tested": 1000000,
-   "headroom-tested": 1492000,
+   "headroom-tested": 2651000,
    "qualified-for": [
     "build-ui@T3",
     "build-tests",
@@ -459,7 +459,8 @@
     "wf_200e8ad5-5f2 (calibration-7): research-collect graded in trace/calibration-7/ (results-table.md, observations.json); run 4 T1 host-pack gate case moonaliza-t1-research-collect, closed from the cached corpus (nothing collected)",
     "calibration-7: research-collect PASS (n=1)",
     "wf_d2f6a519-7ac (calibration-8): docs-mechanical graded in trace/calibration-8/ (results-table.md, observations.json); run 4 T1 host-pack gate case moonaliza-t1-docs-mechanical, each report read before its grade was used, as LAUNCH section 5 step 2 requires (commit 03de14e)",
-    "calibration-8: docs-mechanical PASS (n=1)"
+    "calibration-8: docs-mechanical PASS (n=1)",
+    "sr-pack-4a outcome accepted 2026-11-01T05:51:39.114Z: 2650686 tokens completed (trace/outcomes/sr-pack-4a-3.json; the outcome notes call the count a lower bound); rate proposed headroom-tested 1492000 -> 2651000, approved by the owner 2026-11-30 and applied as amendment A1 to host-policy-8 (largest completed run, rounded up, never lowered); requests of 1492000-2650999 tokens, blocked before, now route to this profile"
    ],
    "qualified-at": "2026-11-29",
    "expires": "2027-01-15",

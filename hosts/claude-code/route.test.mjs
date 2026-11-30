@@ -4641,6 +4641,18 @@ const HP8_HAIKU_LOW_DEMOTION = 'fix@T3 PASS 2026-11-29 (calibration-4): one of t
 // review fix 1: rate's sr-pack-4a headroom proposal stays unapplied (it is not run-4 evidence, and it would open
 // 1492000-2650999-token requests to cc-opus-high: the owner's decision, RUN.md open items)
 const SR_PACK_4A_PROPOSAL = 'PROPOSAL profiles.cc-opus-high.headroom-tested: 1492000 -> 2651000 (accepted outcome sr-pack-4a completed 2650686 tokens); not applied — the lead ratifies by editing host-policy.json';
+// amendment A1 (the owner's decision of 2026-11-30): the sr-pack-4a raise applied to host-policy-8 in place, as the
+// sr-kit and sr-evidence raises amended revision 6 (1a26f46) and sr-policy-3's amended revision 3: headroom-tested
+// 1492000 -> 2651000 and one ratification line closing cc-opus-high's evidence; "policy-revision" stays host-policy-8
+const SR_PACK_4A_RATIFIED = 'sr-pack-4a outcome accepted 2026-11-01T05:51:39.114Z: 2650686 tokens completed (trace/outcomes/sr-pack-4a-3.json; the outcome notes call the count a lower bound); rate proposed headroom-tested 1492000 -> 2651000, approved by the owner 2026-11-30 and applied as amendment A1 to host-policy-8 (largest completed run, rounded up, never lowered); requests of 1492000-2650999 tokens, blocked before, now route to this profile';
+// the live policy's bytes as host-policy-8 was ratified (b946040), before amendment A1
+const HP8_RATIFIED_SHA256 = '5ebf7a86bb33e0b33926aae93e50d7e0d5d93f38afcb1bb5869cb8d919427996';
+// the ratified bytes, recovered from the live file by undoing A1's two edits exactly (the evidence line, the figure)
+const unamendA1 = (text) => text.replace(`,\n    ${JSON.stringify(SR_PACK_4A_RATIFIED)}`, '').replace('"headroom-tested": 2651000,', '"headroom-tested": 1492000,');
+// what A1 moves, from a sweep of the ratified revision 8 against the amended one: requests of 1492000-2650999 tokens,
+// blocked before, to cc-opus-high wherever it holds the (category, tier) - build-ui at every tier, undeclared included
+// (it reads T2), fix declared T1 or T2, and review, build-tests, research-collect, docs-mechanical and pin-tests declared T1
+const A1_MOVES = (category, tier, t) => t >= 1492000 && t < 2651000 && (category === 'build-ui' || (category === 'fix' && ['T1', 'T2'].includes(tier)) || (tier === 'T1' && ['review', 'build-tests', 'research-collect', 'docs-mechanical', 'pin-tests'].includes(category)));
 // review fix 6: the run-4 fable cells ran claude-fable-5-2, calibrations 1-3 ran claude-fable-5-1, so the alias now
 // launches 5-2; the three delegate fable profiles are held with qualified-at null (Gate 2 refuses them, deviation included)
 const FABLE_HOLD = 'held 2026-11-29: qualified-at set to null, so Gate 2 refuses every dispatch to this profile, deviation included, until the lead re-binds it to claude-fable-5-2 with evidence and a price row, or pins claude-fable-5-1; calibration-1..3 ran claude-fable-5-1 and the run-4 fable cells (calibration-4) claude-fable-5-2, so the fable alias now launches 5-2; qualified 2026-10-18 before the hold';
@@ -4656,7 +4668,7 @@ const HP8_TABLE = {
   'cc-sonnet-medium': { add: [`${runIdLine(RUN4[0])}${headroomNote(136786)}`, 'calibration-4: fix@T3 PASS (n=1)'], set: { 'headroom-tested': 137000 } },
   'cc-sonnet-high': { add: [runIdLine(RUN4[0]), 'calibration-4: fix@T3 PASS (n=1)', ...T1_LINES], set: { 'qualified-for': ['build-tests', 'review', 'fix', 'research-collect', 'docs-mechanical', 'pin-tests'], 'qualified-at': '2026-11-29', reviewer: 'host-declared (lead) from calibration-1 to calibration-8 grades' } },
   'cc-opus-medium': { add: [runIdLine(RUN4[0]), 'calibration-4: fix@T3 PASS (n=1)'] },
-  'cc-opus-high': { add: [runIdLine(RUN4[0]), 'calibration-4: fix@T3 PASS (n=1)', ...T1_LINES], set: { 'qualified-for': ['build-ui@T3', 'build-tests', 'review@T1', 'fix@T2', 'research-collect', 'docs-mechanical', 'pin-tests'], 'qualified-at': '2026-11-29' } },
+  'cc-opus-high': { add: [runIdLine(RUN4[0]), 'calibration-4: fix@T3 PASS (n=1)', ...T1_LINES, SR_PACK_4A_RATIFIED], set: { 'qualified-for': ['build-ui@T3', 'build-tests', 'review@T1', 'fix@T2', 'research-collect', 'docs-mechanical', 'pin-tests'], 'qualified-at': '2026-11-29', 'headroom-tested': 2651000 } },
   ...Object.fromEntries(FABLE_HELD.map((id) => [id, { add: [FABLE_HOLD], set: { 'qualified-at': null } }])),
   'cc-opus-xhigh': { add: [runIdLine(RUN4[0]), 'calibration-4: fix@T3 PASS (n=1)'] }
 };
@@ -4693,9 +4705,37 @@ test('host-policy-8 (H2-H6): revision 7 plus "policy-revision": "host-policy-8" 
   assert.equal(loadPolicy(COMMITTED_POLICY_PATH)['policy-revision'], 'host-policy-8');
   // the unchanged profiles: the lead-direct cc-fable-xhigh (its hold is in words only), cc-opus-max, cc-sonnet-xhigh
   assert.deepEqual(raw.profiles.filter((p) => !HP8_TABLE[p.id]).map((p) => p.id), ['cc-fable-xhigh', 'cc-opus-max', 'cc-sonnet-xhigh']);
-  assert.equal(profileOf(raw, 'cc-opus-high')['headroom-tested'], 1492000, 'the sr-pack-4a raise is not applied');
+  assert.equal(profileOf(raw, 'cc-opus-high')['headroom-tested'], 2651000, 'the sr-pack-4a raise is applied (amendment A1)');
   // expires is not extended (H6)
   assert.ok(raw.profiles.every((p) => p.expires === '2027-01-15'));
+});
+
+test('host-policy-8 amendment A1 (the owner\'s decision of 2026-11-30): cc-opus-high headroom-tested 1492000 -> 2651000 from the accepted sr-pack-4a outcome, with one ratification line; undone, the live bytes are the ratified revision 8\'s; still host-policy-8', () => {
+  const text = readFileSync(COMMITTED_POLICY_PATH, 'utf8');
+  // exactly two edits on the ratified bytes: undo them and the digest is b946040's policy
+  const ratified = unamendA1(text);
+  assert.notEqual(ratified, text, 'the amendment is present');
+  assert.equal(createHash('sha256').update(ratified).digest('hex'), HP8_RATIFIED_SHA256, 'undone, the live policy is the ratified host-policy-8');
+  const raw = JSON.parse(text);
+  assert.equal(raw['policy-revision'], 'host-policy-8', 'an amendment, not a revision (the in-place pattern of 1a26f46)');
+  const opus = profileOf(raw, 'cc-opus-high');
+  assert.deepEqual([opus['headroom-tested'], opus.evidence.at(-1)], [2651000, SR_PACK_4A_RATIFIED], 'the figure, and the ratification line closes its evidence');
+  // the never-lowered rule: the largest completed run (an accepted production outcome), rounded up to the next thousand
+  const out = JSON.parse(readFileSync(join(HERE, 'trace', 'outcomes', 'sr-pack-4a-3.json'), 'utf8'));
+  assert.deepEqual([out['task-id'], out.outcome, out['owner-profile'], out.evidence['actual-tokens']], ['sr-pack-4a', 'accepted', 'cc-opus-high', 2650686]);
+  assert.equal(Math.ceil(out.evidence['actual-tokens'] / 1000) * 1000, opus['headroom-tested']);
+  assert.match(out.evidence.notes, /Tokens are a lower bound/);
+  const rec = readFileSync(join(HERE, 'trace', 'ledger.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).find((r) => r['task-id'] === 'sr-pack-4a' && r.kind === 'outcome');
+  assert.ok(SR_PACK_4A_RATIFIED.startsWith(`sr-pack-4a outcome accepted ${rec.ts}: ${rec.tokens} tokens completed (trace/outcomes/sr-pack-4a-${rec.seq}.json`), `the line cites the ledger's outcome record: ${rec.ts}, ${rec.tokens}, seq ${rec.seq}`);
+  // nothing else in the profile, or the policy, changes (the digest above); the line validates and is prose
+  assert.equal(loadPolicy(COMMITTED_POLICY_PATH)['policy-revision'], 'host-policy-8');
+  // rate: the proposal is gone on the amended policy, and the ratified bytes still print it
+  const ratifiedPath = join(LIVE_OFF_DIR, 'host-policy-8-ratified.json');
+  writeFileSync(ratifiedPath, ratified);
+  const before = rate({ traceDir: committedTrace(), policyPath: ratifiedPath, now: NOW });
+  assert.deepEqual(before.text.split('\n').filter((l) => l.startsWith('PROPOSAL')), [SR_PACK_4A_PROPOSAL]);
+  const after = rate({ traceDir: committedTrace(), policyPath: COMMITTED_POLICY_PATH, now: NOW });
+  assert.deepEqual([after.proposals, after.headroomProposals, after.text.split('\n').filter((l) => l.startsWith('PROPOSAL'))], [[], [], []]);
 });
 
 test('host-policy-8 (H2): every run-4 grade entry matches the trace - one run-id entry and one grade entry per observation of a policy profile, the grade, category and tier as observed; no entry the trace lacks; stage 4a\'s first run is cited nowhere (D-1)', () => {
@@ -4788,12 +4828,12 @@ test('host-policy-8 (H3): the qualified-for changes are exactly the normal- and 
   assert.equal(protocol4.subject_pack.pack, 'moonaliza-x2-1');
 });
 
-test('host-policy-8 (H5): rate on the committed trace prints one PROPOSAL, the sr-pack-4a headroom raise, left unapplied for the owner (not run-4 evidence); the three calibration raises are applied', () => {
-  for (const policyPath of [COMMITTED_POLICY_PATH, HP7_POLICY_PATH]) {
-    const r = rate({ traceDir: committedTrace(), policyPath, now: NOW });
-    assert.deepEqual([r.proposals, r.headroomProposals], [[], [{ profile: 'cc-opus-high', from: 1492000, to: 2651000, tokens: 2650686, task: 'sr-pack-4a' }]], policyPath);
-    assert.deepEqual(r.text.split('\n').filter((l) => l.startsWith('PROPOSAL')), [SR_PACK_4A_PROPOSAL], policyPath);
-  }
+test('host-policy-8 (H5): rate on the committed trace prints no PROPOSAL since amendment A1 applied the sr-pack-4a raise (revision 7 still prints it); the three calibration raises are applied', () => {
+  const live = rate({ traceDir: committedTrace(), policyPath: COMMITTED_POLICY_PATH, now: NOW });
+  assert.deepEqual([live.proposals, live.headroomProposals, live.text.split('\n').filter((l) => l.startsWith('PROPOSAL'))], [[], [], []]);
+  const r = rate({ traceDir: committedTrace(), policyPath: HP7_POLICY_PATH, now: NOW });
+  assert.deepEqual([r.proposals, r.headroomProposals], [[], [{ profile: 'cc-opus-high', from: 1492000, to: 2651000, tokens: 2650686, task: 'sr-pack-4a' }]], HP7_POLICY_PATH);
+  assert.deepEqual(r.text.split('\n').filter((l) => l.startsWith('PROPOSAL')), [SR_PACK_4A_PROPOSAL], HP7_POLICY_PATH);
   // the calibration raises: each is the profile's largest completed calibration cell, rounded up, never lowered
   for (const [id, key, tokens] of [['cc-haiku-medium', 'haiku-medium', 186534], ['cc-sonnet-low', 'sonnet-low', 127649], ['cc-sonnet-medium', 'sonnet-medium', 136786]]) {
     const o = runObs(4)[key];
@@ -4812,9 +4852,13 @@ test('host-policy-8 (H5): rate on the committed trace prints one PROPOSAL, the s
   }
 });
 
-test('host-policy-8 routing: build-tests, research-collect and docs-mechanical declared T1 delegate to cc-haiku-high; undeclared (T2) they stay blocked, as do build-core at every tier and fix@T3; every other request, at every size, routes as under revision 7 but the ranges the calibration headroom raises move', () => {
+test('host-policy-8 routing: build-tests, research-collect and docs-mechanical declared T1 delegate to cc-haiku-high; undeclared (T2) they stay blocked, as do build-core at every tier and fix@T3; every other request, at every size, routes as under revision 7 but the ranges the calibration headroom raises and amendment A1 move; against the ratified revision 8, A1 moves exactly its range', () => {
   const live = loadPolicy(LIVE_OFF_PATH);
   const hp7 = loadPolicy(HP7_OFF_PATH);
+  // the ratified revision 8 (before A1), feature-off, beside the store copy as the live derivative is
+  const hp8rPath = join(LIVE_OFF_DIR, 'host-policy-8-ratified-off.json');
+  writeFileSync(hp8rPath, featureOff(JSON.parse(unamendA1(readFileSync(COMMITTED_POLICY_PATH, 'utf8')))));
+  const hp8r = loadPolicy(hp8rPath);
   const decideOnP = (policy, category, over) => computeDecision(reqFor(policy, category, over), policy, []);
   const pick = (d) => [d.route, d.profile, d['review-profile'], d['difficulty-tier'], d['all-in-bound-usd']];
   for (const [category, want] of [
@@ -4842,14 +4886,16 @@ test('host-policy-8 routing: build-tests, research-collect and docs-mechanical d
   // (and direct-max-tokens for the lead), so routing is constant between those breakpoints: every breakpoint of either
   // revision, one below and one above it, and a point between each pair cover every size up to past the largest
   const outcome = (policy, category, over) => { try { return computeDecision(reqFor(policy, category, over), policy, []); } catch (e) { return { threw: e.message }; } };
-  const marks = new Set([15000, ...[hp7, live].flatMap((p) => p.profiles.map((x) => x['headroom-tested'])), ...Object.values(live.categories).map((c) => c['median-tokens'])]);
+  const marks = new Set([15000, ...[hp7, hp8r, live].flatMap((p) => p.profiles.map((x) => x['headroom-tested'])), ...Object.values(live.categories).map((c) => c['median-tokens'])]);
   const sorted = [...marks].sort((a, b) => a - b);
   const sizes = new Set([1000, sorted.at(-1) + 1000]);
   sorted.forEach((m, i) => { for (const t of [m - 1, m, m + 1]) sizes.add(t); if (i) sizes.add(Math.floor((sorted[i - 1] + m) / 2)); });
   // the moves, exactly: the three categories qualified at T1 (blocked -> cc-haiku-high below its 726k headroom, then
-  // cc-opus-high below its 1492k), and the calibration raises: review@T1 of 114000-127999 tokens to cc-sonnet-low (was
-  // cc-sonnet-high), fix@T1 and pin-tests@T1 of 183000-186999 to cc-haiku-medium (was cc-haiku-high), each at the same bound
+  // cc-opus-high below its 2651k), the calibration raises: review@T1 of 114000-127999 tokens to cc-sonnet-low (was
+  // cc-sonnet-high), fix@T1 and pin-tests@T1 of 183000-186999 to cc-haiku-medium (was cc-haiku-high), each at the same
+  // bound; and amendment A1: 1492000-2650999 tokens, blocked under revision 7, to cc-opus-high (A1_MOVES)
   const expected = (category, tier, t) => {
+    if (A1_MOVES(category, tier, t)) return [null, 'cc-opus-high'];
     if (tier !== 'T1') return null;
     if (['build-tests', 'research-collect', 'docs-mechanical'].includes(category) && t > 15000 && t < 1492000) return [null, t < 726000 ? 'cc-haiku-high' : 'cc-opus-high'];
     if (category === 'review' && t >= 114000 && t < 128000) return ['cc-sonnet-high', 'cc-sonnet-low'];
@@ -4857,12 +4903,13 @@ test('host-policy-8 routing: build-tests, research-collect and docs-mechanical d
     return null;
   };
   let compared = 0;
+  const a1Bounds = {};
   const heldIds = FABLE_HELD;
   for (const category of Object.keys(hp7.categories)) {
     for (const tier of [undefined, 'T1', 'T2', 'T3']) {
       for (const t of sizes) {
         const over = { estimatedTokens: t, ...(tier ? { difficultyTier: tier } : {}) };
-        const [a, b] = [outcome(hp7, category, over), outcome(live, category, over)];
+        const [a, r8, b] = [outcome(hp7, category, over), outcome(hp8r, category, over), outcome(live, category, over)];
         const want = expected(category, tier, t);
         const where = `${category} ${tier ?? 'undeclared'} ${t}`;
         if (!want) assert.deepEqual(pick(b), pick(a), where);
@@ -4870,13 +4917,26 @@ test('host-policy-8 routing: build-tests, research-collect and docs-mechanical d
           assert.deepEqual([a.profile, b.profile, b.route], [...want, 'delegate'], where);
           if (want[0]) assert.equal(a['all-in-bound-usd'], b['all-in-bound-usd'], `${where}: the same bound`);
         }
+        // A1 against the ratified revision 8: blocked -> cc-opus-high in its range, nothing else moves
+        if (A1_MOVES(category, tier, t)) {
+          assert.deepEqual([r8.route, r8.profile, b.route, b.profile], ['blocked', null, 'delegate', 'cc-opus-high'], `${where}: A1`);
+          (a1Bounds[category] ??= []).push(b['all-in-bound-usd']);
+        } else assert.deepEqual(pick(b), pick(r8), `${where}: A1 moves nothing here`);
         // review fix 6: no route of revision 7 reached a held fable profile, as worker or reviewer, so the hold moves none
-        for (const d of [a, b]) assert.ok(!heldIds.includes(d.profile) && !heldIds.includes(d['review-profile']), where);
+        for (const d of [a, r8, b]) assert.ok(!heldIds.includes(d.profile) && !heldIds.includes(d['review-profile']), where);
         compared += 1;
       }
     }
   }
   assert.ok(compared > 2000, `${compared} requests swept`);
+  // A1's range in dollars (list-price estimates only; the host runs on the subscription): $30.84-54.02 for the
+  // categories with no reviewer, $32.93-56.11 with the required review at cc-sonnet-xhigh
+  const cents = (xs) => [Math.min(...xs), Math.max(...xs)].map((x) => Math.round(x * 100) / 100);
+  assert.deepEqual(Object.keys(a1Bounds).sort(), ['build-tests', 'build-ui', 'docs-mechanical', 'fix', 'pin-tests', 'research-collect', 'review']);
+  for (const [category, xs] of Object.entries(a1Bounds)) assert.deepEqual(cents(xs), ['build-ui', 'build-tests', 'fix'].includes(category) ? [32.93, 56.11] : [30.84, 54.02], category);
+  assert.deepEqual(cents(Object.values(a1Bounds).flat()), [30.84, 56.11]);
+  // at the policy's seven_day coefficient a 2650999-token unit is about 4 % of the weekly window
+  assert.equal(Math.round(COMMITTED_POLICY['usage-windows'].windows.seven_day['utilization-per-mtok'] * 2.650999 * 1000) / 10, 4);
   // the CLI agrees, and records the revision
   const decided = cliDecide(reqFor(live, 'build-tests', { taskId: 'hp8-build-tests', difficultyTier: 'T1' }), LIVE_OFF_PATH);
   assert.deepEqual([decided.bindings['policy-revision'], decided.decision.route, decided.decision.profile], ['host-policy-8', 'delegate', 'cc-haiku-high']);
@@ -4968,15 +5028,16 @@ test('README: Calibration run 4 (host-policy-8) - the runs, D-1, the entry forms
     '`calibration-7: research-collect PASS (n=1)`', '`calibration-8: docs-mechanical PASS (n=1)`',
     '`fable-medium (no policy profile)`', '`claude-fable-5-2`', '`claude-fable-5-1`', 'No rule calls for a new profile',
     'Stricter readings chosen', '(sha256 `9ed52225...`)',
-    // review fix 1: the sr-pack-4a proposal stays unapplied, with its consequence
+    // review fix 1: the sr-pack-4a proposal was left unapplied at ratification, with its consequence; amendment A1
+    // (the owner's decision of 2026-11-30) applied it
     '`profiles.cc-opus-high.headroom-tested: 1492000 -> 2651000 (accepted outcome sr-pack-4a completed 2650686 tokens)`',
-    'It stays unapplied', 'Requests of 1492000-2650999 tokens, blocked today, would go to `cc-opus-high`',
-    'Under host-policy-8 `rate` prints exactly this one PROPOSAL',
+    'Host-policy-8 as ratified left it unapplied', 'Requests of 1492000-2650999 tokens, blocked until then, would go to `cc-opus-high`',
+    'The owner approved it on 2026-11-30, and amendment A1 applies it (below).', 'Under host-policy-8 as amended `rate` prints no PROPOSAL',
     // review fix 2: the exact ranges the calibration raises move
     '`review` declared `T1` of 114000-127999 tokens: to `cc-sonnet-low` (was `cc-sonnet-high`)',
     '`fix` and `pin-tests` declared `T1` of 183000-186999 tokens: to `cc-haiku-medium` (was `cc-haiku-high`)',
     // review fix 3: the true consequence for build-tests and the amendment
-    '15001-725999 tokens to `cc-haiku-high`, whose cell used 168814', '726000-1491999 tokens to `cc-opus-high`, whose cell used 133847',
+    '15001-725999 tokens to `cc-haiku-high`, whose cell used 168814', '726000-2650999 tokens to `cc-opus-high`, whose cell used 133847', '2651000 or more: blocked',
     'rule 4a',
     // review fix 4: the quote is the Calibration-first section's, not the E6 bullet
     "the 'Calibration-first evidence' section's routing consequence (host-policy-6), \"Run 4 gains",
@@ -5006,6 +5067,19 @@ test('README: Calibration run 4 (host-policy-8) - the runs, D-1, the entry forms
   }
   const applied = readme.slice(readme.indexOf('### How calibration run 4 was applied (host-policy-8)'));
   for (const h of ['H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7']) assert.match(applied.slice(0, applied.indexOf('\n## ')), new RegExp(`\\n- \\*\\*${h}\\.\\*\\*`), h);
+  // amendment A1: its own subsection after H1-H7, the precedent for amending in place, the edits, what moves, the cost
+  const a1Start = readme.indexOf('### Amendment A1: the sr-pack-4a headroom (host-policy-8, 2026-11-30)');
+  assert.ok(a1Start > readme.indexOf('### How calibration run 4 was applied (host-policy-8)') && a1Start < readme.indexOf('## Qualification table'), 'the A1 subsection, after H1-H7');
+  const a1 = readme.slice(a1Start, readme.indexOf('\n## ', a1Start)).replace(/\s+/g, ' ');
+  for (const s of [
+    '"`headroom-tested` is the largest completed run, rounded up to the next thousand, never lowered: a calibration run or an accepted production outcome"',
+    '`1a26f46`', 'not host-policy-9', '`policy-revision` stays `host-policy-8`', `(sha256 \`${HP8_RATIFIED_SHA256.slice(0, 8)}...\`)`,
+    '`build-ui` at every tier, undeclared included', '`fix` declared `T1` or `T2`',
+    '`review`, `build-tests`, `research-collect`, `docs-mechanical` and `pin-tests` declared `T1`',
+    '$30.84-54.02', '$32.93-56.11', 'list-price estimates only', 'about 4 % of the weekly limit', 'Nothing else moves',
+    'the list omitted `build-tests`, `research-collect`, `docs-mechanical` and `pin-tests` at `T1`'
+  ]) assert.ok(a1.includes(s), `the A1 subsection lacks: ${s}`);
+  assert.ok(a1.includes(SR_PACK_4A_RATIFIED), 'the ratification line, verbatim');
   const fStart = readme.indexOf('## Policy findings (host-policy-8)');
   assert.ok(fStart >= 0 && fStart < readme.indexOf('## Policy findings (host-policy-7)'), 'the revision-8 findings come first');
   // the file table: the revision-7 fixture row with its digest
