@@ -70,10 +70,12 @@ README:
 - the commits `review0` (0e7a7f3), `base0` (e68583c) and `accepted0` (348aa2d plus the pack's accepted test), each a root
   commit without `docs/orchestration/`;
 - the ground truth re-authored from the fix commits' accepted findings;
-- an accepted test of ten rows: 348aa2d's two U1-R11 rows and eight of the pack's (other non-bytes chunks, a bad chunk
-  after a whole answer, a form media type, two long streams that must stop at the first chunk, a byte body still read);
-- twelve wrong fixes, each graded FAIL, and three correct changes graded PASS (`WRONG-FIXES.md`);
-- two single-rule pin mutants, so a pin must be red at each;
+- an accepted test of twelve rows: 348aa2d's two U1-R11 rows and ten of the pack's (other non-bytes chunks, an object
+  tagged as a Uint8Array, a bad chunk after a whole answer, a form media type, two long streams that must stop at the
+  first chunk, a byte body still read, a Uint8Array with an overridden tag still read);
+- thirteen wrong fixes, each graded FAIL, and three correct changes graded PASS (`WRONG-FIXES.md`);
+- three single-rule pin mutants, so a pin must be red at each (the third, an ArrayBuffer read as bytes, from the Codex
+  re-review of #151);
 - a review prompt whose promise quotes review0's own header comment, and a README list of the other real defects at
   review0, disclosed as a limit for the protocol (breaker review, 2026-11-30).
 

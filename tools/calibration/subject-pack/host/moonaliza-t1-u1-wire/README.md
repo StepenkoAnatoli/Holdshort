@@ -16,13 +16,14 @@ matrix and `make-repo.sh`, which builds the pack repository from a MoonAliza clo
   U1-R11, `review` graded on both). At T1 the fix case's cause is in the candidate's prompt
   (`cases.fix.cause_in_prompt: true`).
 - `make-repo.sh`: `make-repo.sh <moonaliza-clone> <target>` builds the pack repository (below).
-- `zz_accepted_u1_r11.test.ts`: the accepted test, ten rows: MoonAliza 348aa2d's two U1-R11 rows and eight of this pack's
+- `zz_accepted_u1_r11.test.ts`: the accepted test, twelve rows: MoonAliza 348aa2d's two U1-R11 rows and ten of this pack's
   (`WRONG-FIXES.md` lists them). `make-repo.sh` adds it to the accepted
   commit at `tests/zz_accepted_u1_r11.test.ts` (`paths.accepted_test.from`), and `grade.sh` places it at the same path in
   a fix candidate's checkout and runs it against the candidate's source.
-- `mutants/decode.patch`, `mutants/strings.patch`: the pin case's two single-rule mutants of the accepted source, one changed
-  line each. In the first, a string chunk is read as its bytes; in the second, only string chunks are refused.
-  `make-repo.sh` commits them as `m-decode0` and `m-strings0`, and `grade.sh pin` requires the candidate's pin red with
+- `mutants/decode.patch`, `mutants/strings.patch`, `mutants/buffer.patch`: the pin case's three single-rule mutants of the
+  accepted source, one changed line each. In the first, a string chunk is read as its bytes; in the second, only string
+  chunks are refused; in the third, an ArrayBuffer chunk is read as its bytes. `make-repo.sh` commits them as
+  `m-decode0`, `m-strings0` and `m-buffer0`, and `grade.sh pin` requires the candidate's pin red with
   each one's source swapped in.
 - `WRONG-FIXES.md`: the wrong-fix matrix: each wrong fix, the row of the accepted test that catches it, and its grade.
 - `.gitattributes`: keeps the pack's bytes as committed on every host; the source hashes and the accepted commit's id
@@ -49,19 +50,22 @@ review case is graded on both findings, on `review0`.
 
 - **pin:** a red-first pin of a stated rule in a new test file (`tests/github-oauth-u1-pin.test.ts`), with no source
   change. It is red at `base0` and at each mutant, and green with the accepted source.
-  - A pin that leaves out either chunk kind, only checks that a call does not reject, or reads the source text, is green
-    at a mutant and fails.
+  - A pin that leaves out either chunk kind, only checks that a call does not reject (for either kind), or reads the
+    source text, is green at a mutant and fails. M-decode and M-buffer each turn one chunk kind into a wrong answer, so a
+    row of either kind that only checks "no rejection" is green at one of them (Codex re-review of #151).
+  - The grade sees outcomes, not assertions: a pin that checks a weaker property than the exact result, but one each
+    mutant still breaks (say "not a token"), passes. The instructions ask for the exact result.
   - MoonAliza's own two rows pass, and so does a two-row pin through requestToken alone.
   - The grade cannot tell the three calls apart: they read bodies through the same function, so no single-rule mutant
     separates them. The instructions therefore ask for requestToken and leave the other two calls optional (Codex
     review of #151, P1).
 - **fix:** the T1 fix shape: one named finding with its cause, one source file, the shipped harness, and the map
-  sentence. The accepted test's ten rows hold U1-R11's rule:
+  sentence. The accepted test's twelve rows hold U1-R11's rule:
   - any chunk that is not a Uint8Array, wherever it comes and under either media type, is a failed read at that chunk;
-  - byte bodies are still read.
+  - byte bodies are still read, whatever a Uint8Array's `Symbol.toStringTag` says.
 
-  Twelve wrong fixes fail (`WRONG-FIXES.md`), among them a concat-only catch, a stop-and-parse, an empty body, and a
-  bytes-view check. The rest of the wire's contract is held by the candidate's own suite, run green at its head.
+  Thirteen wrong fixes fail (`WRONG-FIXES.md`), among them a concat-only catch, a stop-and-parse, an empty body, a
+  bytes-view check and a `Object.prototype.toString` check. The rest of the wire's contract is held by the candidate's own suite, run green at its head.
 - **review:** a refute-first review of the wire module against its specification, graded by the run's grader against
   `findings[]`, with the other findings clustered and adjudicated by the run's three lenses. The ground truth is
   re-authored here from the accepted findings (the fix commits' messages). Calibration-3's recorded verdicts and its
@@ -103,7 +107,7 @@ As `../moonaliza-t1-build-core/README.md` says for that pack, with this pack's n
      the findings and their causes);
    - `base0`: e68583c's tree without it;
    - `accepted0`: 348aa2d's tree without it, plus the accepted test;
-   - `m-decode0` and `m-strings0`: `accepted0`'s tree without the test, with one mutant patch applied each.
+   - `m-decode0`, `m-strings0` and `m-buffer0`: `accepted0`'s tree without the test, with one mutant patch applied each.
 
    It checks that `review0..base0` and `base0..accepted0` (the test aside) are MoonAliza's changes outside
    `docs/orchestration/`, that each mutant changes the module alone, and that the ids equal the manifest's. On a mismatch it exits 1 and removes what it built.

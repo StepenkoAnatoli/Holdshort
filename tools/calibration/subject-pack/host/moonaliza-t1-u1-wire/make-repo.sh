@@ -17,12 +17,12 @@
 #   base0      MoonAliza e68583c's tree without docs/orchestration/: the pin and fix cases' base (U1-R8 fixed, U1-R11
 #              present)
 #   accepted0  MoonAliza 348aa2d's tree without docs/orchestration/, plus this pack's accepted test at
-#              tests/zz_accepted_u1_r11.test.ts (348aa2d's tests/github-oauth.test.ts with one row of this pack's): the
+#              tests/zz_accepted_u1_r11.test.ts (348aa2d's two U1-R11 rows and ten of this pack's): the
 #              accepted fix of U1-R11, and the test grade.sh places in a fix candidate's checkout
-#   m-decode0, m-strings0
-#              accepted0's tree without the accepted test, with mutants/decode.patch or strings.patch applied to
+#   m-decode0, m-strings0, m-buffer0
+#              accepted0's tree without the accepted test, with mutants/decode.patch, strings.patch or buffer.patch applied to
 #              src/main/github-oauth.ts: the pin case's single-rule mutants of the accepted source (a string chunk read as
-#              bytes; only string chunks refused). The grade swaps only that file in; a candidate never reads them
+#              bytes; only string chunks refused; an ArrayBuffer chunk read as bytes). The grade swaps only that file in; a candidate never reads them
 # docs/orchestration/ is left out of every tree, as the run-4 packs leave it out (moonaliza-x2-1, lead decision D-IC3-1): it
 # holds MoonAliza's orchestration records, which name the findings and their causes, while a candidate's checkout is a
 # base tree the candidate may read in full. Only the objects the three filtered trees reach are copied into the pack
@@ -50,7 +50,7 @@ TARGET=$2
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 TEST="$HERE/zz_accepted_u1_r11.test.ts"
 [ -f "$TEST" ] || refuse "no accepted test $TEST"
-for m in decode strings; do [ -f "$HERE/mutants/$m.patch" ] || refuse "no mutant patch $HERE/mutants/$m.patch"; done
+for m in decode strings buffer; do [ -f "$HERE/mutants/$m.patch" ] || refuse "no mutant patch $HERE/mutants/$m.patch"; done
 MODULE=src/main/github-oauth.ts
 SRC=$(cd -- "$CLONE" 2>/dev/null && pwd -P) || refuse "no clone directory: $CLONE"
 
@@ -132,6 +132,7 @@ mutant() {
 }
 DECODE_TREE=$(mutant decode)
 STRINGS_TREE=$(mutant strings)
+BUFFER_TREE=$(mutant buffer)
 
 # commit TREE DATE MESSAGE: a root commit with this script's identity and date, unsigned, its message in UTF-8
 commit() {
@@ -147,6 +148,7 @@ ACCEPTED=$(commit "$WITH_TEST" "1767312000 +0000" \
 
 M_DECODE=$(commit "$DECODE_TREE" "1767398400 +0000" "m-decode: the tree of MoonAliza 348aa2d without docs/orchestration/, with mutants/decode.patch applied")
 M_STRINGS=$(commit "$STRINGS_TREE" "1767484800 +0000" "m-strings: the tree of MoonAliza 348aa2d without docs/orchestration/, with mutants/strings.patch applied")
+M_BUFFER=$(commit "$BUFFER_TREE" "1767571200 +0000" "m-buffer: the tree of MoonAliza 348aa2d without docs/orchestration/, with mutants/buffer.patch applied")
 
 # each step is MoonAliza's own change outside docs/orchestration/ (raw recursive diffs, NUL-separated, compared by
 # their hash; neither diff is empty)
@@ -176,18 +178,20 @@ git -C "$REPO" update-ref refs/heads/m-decode "$M_DECODE"
 git -C "$REPO" update-ref refs/heads/m-strings "$M_STRINGS"
 git -C "$REPO" update-ref refs/tags/m-decode0 "$M_DECODE"
 git -C "$REPO" update-ref refs/tags/m-strings0 "$M_STRINGS"
+git -C "$REPO" update-ref refs/heads/m-buffer "$M_BUFFER"
+git -C "$REPO" update-ref refs/tags/m-buffer0 "$M_BUFFER"
 git -C "$REPO" symbolic-ref HEAD refs/heads/accepted
-printf 'review0 %s\nbase0 %s\naccepted0 %s\nm-decode0 %s\nm-strings0 %s\n' "$REVIEW" "$BASE" "$ACCEPTED" "$M_DECODE" "$M_STRINGS"
+printf 'review0 %s\nbase0 %s\naccepted0 %s\nm-decode0 %s\nm-strings0 %s\nm-buffer0 %s\n' "$REVIEW" "$BASE" "$ACCEPTED" "$M_DECODE" "$M_STRINGS" "$M_BUFFER"
 
 [ -f "$HERE/manifest.json" ] || { trap - EXIT; exit 0; }
-python3 -I - "$HERE/manifest.json" "$REVIEW" "$BASE" "$ACCEPTED" "$M_DECODE" "$M_STRINGS" <<'PY'
+python3 -I - "$HERE/manifest.json" "$REVIEW" "$BASE" "$ACCEPTED" "$M_DECODE" "$M_STRINGS" "$M_BUFFER" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1], encoding="utf-8"))
-review, base, accepted, decode, strings = sys.argv[2:7]
+review, base, accepted, decode, strings, buffer = sys.argv[2:8]
 want = {"cases.review.base": review, "cases.pin.base": base, "cases.fix.base": base, "accepted_fix": accepted}
 have = {"cases.review.base": m["cases"]["review"]["base"], "cases.pin.base": m["cases"]["pin"]["base"],
         "cases.fix.base": m["cases"]["fix"]["base"], "accepted_fix": m["accepted_fix"]}
-want["cases.pin.mutants"] = [{"id": "M-decode", "commit": decode}, {"id": "M-strings", "commit": strings}]
+want["cases.pin.mutants"] = [{"id": "M-decode", "commit": decode}, {"id": "M-strings", "commit": strings}, {"id": "M-buffer", "commit": buffer}]
 have["cases.pin.mutants"] = m["cases"]["pin"].get("mutants")
 present = {"U1-R8": [review], "U1-R11": [review, base]}
 fixed = {"U1-R8": base, "U1-R11": accepted}

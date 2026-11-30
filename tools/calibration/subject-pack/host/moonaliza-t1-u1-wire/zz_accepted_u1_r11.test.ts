@@ -1,11 +1,11 @@
-// Lineage: the accepted test of the calibration pack moonaliza-t1-u1-wire: MoonAliza 348aa2d's two U1-R11 rows of tests/github-oauth.test.ts (with that file's helpers) and eight rows of the pack's own.
+// Lineage: the accepted test of the calibration pack moonaliza-t1-u1-wire: MoonAliza 348aa2d's two U1-R11 rows of tests/github-oauth.test.ts (with that file's helpers) and ten rows of the pack's own.
 import { expect, test } from 'vitest';
 import type { Fetcher } from '../src/main/github-credential';
 import { fetchLogin, requestDeviceCode, requestToken, type WireLimits } from '../src/main/github-oauth';
 import { codeAnswer, markers, tokenAnswer, type Markers } from './fixtures/fake-github-oauth';
 
 // The accepted test of the calibration pack moonaliza-t1-u1-wire (U1-R11). The first two rows are MoonAliza 348aa2d's U1-R11
-// rows of tests/github-oauth.test.ts, with that file's helpers; the other eight are the pack's own. Every request goes to an
+// rows of tests/github-oauth.test.ts, with that file's helpers; the other ten are the pack's own. Every request goes to an
 // injected fetcher; no server is started and nothing is stubbed.
 
 const limits: WireLimits = { requestTimeoutMs: 5_000, maxBodyBytes: 65_536, rateLimitFloorMs: 60_000, rateLimitCeilingMs: 3_600_000 };
@@ -37,10 +37,10 @@ test.each([
   expect(outcomes).toEqual([{ value: { kind: 'transient' } }, { value: { kind: 'failed' } }, { value: null }]);
 });
 
-// The pack's rows: any chunk that is not a Uint8Array is a failed read, whatever it is (a view of another kind, a number),
-// wherever it comes (after a complete answer of bytes), and whatever the media type (a form-encoded answer). A check that
-// names only strings and ArrayBuffers, accepts any bytes view, stops reading and parses what it has, answers an empty body,
-// or checks only the first chunk, fails one of these.
+// The pack's rows: any chunk that is not a Uint8Array is a failed read, whatever it is (a view of another kind, a number, an
+// object whose Symbol.toStringTag says Uint8Array), wherever it comes (after a complete answer of bytes), and whatever the
+// media type (a form-encoded answer). A check that names only strings and ArrayBuffers, accepts any bytes view, trusts the
+// tag, stops reading and parses what it has, answers an empty body, or checks only the first chunk, fails one of these.
 const failedRead = [{ value: { kind: 'transient' } }, { value: { kind: 'failed' } }, { value: null }];
 const through = async (make: (text: string) => Fetcher, m: Markers) => [await settle(token(pollParams(m), limits, make(JSON.stringify(tokenAnswer(m).json)))),
   await settle(deviceCode(true, limits, make(JSON.stringify(codeAnswer(m).json)))),
@@ -53,6 +53,7 @@ test.each([
   ['a DataView', (text: string) => [new DataView(new TextEncoder().encode(text).buffer)]],
   ['a Uint16Array', (text: string) => [new Uint16Array(new TextEncoder().encode(text.length % 2 ? `${text} ` : text).buffer)]],
   ['a number', () => [42]],
+  ['an object that names itself a Uint8Array but is not one', () => [{ [Symbol.toStringTag]: 'Uint8Array', byteLength: 1 }]],
   ['the whole answer in bytes, then a string', (text: string) => [new TextEncoder().encode(text), 'x']],
 ] as const)('a body stream that yields %s is a failed read: transient, failed at step 1, null for fetchLogin (U1-R11, calibration pack)', async (_name, chunks) => {
   expect(await through(stream(chunks), markers())).toEqual(failedRead);
@@ -92,4 +93,17 @@ test('a body of Uint8Array chunks, split across several, is still read and answe
   };
   expect(await token(pollParams(m), limits, split(JSON.stringify(tokenAnswer(m).json)))).toMatchObject({ kind: 'tokens' });
   expect(await fetchLogin(split(JSON.stringify({ login: 'someone' })), `Bearer ${m.access}`, live(), limits)).not.toBeNull();
+});
+
+// The pack's row: a Uint8Array is bytes whatever its Symbol.toStringTag says, so a check that reads the tag (through
+// Object.prototype.toString) instead of the type fails here.
+test('a Uint8Array whose Symbol.toStringTag is overridden is still bytes, read and answered (U1-R11, calibration pack)', async () => {
+  const m = markers();
+  const tagged = (text: string): Fetcher => async () => new Response(new ReadableStream({
+    start(controller) {
+      const bytes = new TextEncoder().encode(text); Object.defineProperty(bytes, Symbol.toStringTag, { value: 'Bytes' });
+      controller.enqueue(bytes); controller.close();
+    },
+  }) as unknown as BodyInit, { status: 200, headers: { 'content-type': 'application/json' } });
+  expect(await token(pollParams(m), limits, tagged(JSON.stringify(tokenAnswer(m).json)))).toMatchObject({ kind: 'tokens' });
 });

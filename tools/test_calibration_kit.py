@@ -4590,7 +4590,7 @@ T1U_WIRE = "src/main/github-oauth.ts"
 T1U_TEST = "tests/github-oauth.test.ts"
 T1U_MAP = "docs/ARCHITECTURE.md"
 T1U_ACCEPTED_TEST = "tests/zz_accepted_u1_r11.test.ts"
-T1U_ROWS = 10
+T1U_ROWS = 12
 T1U_BOUND = "      length += part.value.byteLength; if (length > maxBytes) return null;\n"
 T1U_CONCAT = "  return Buffer.concat(chunks);\n"
 T1U_WRONG = {
@@ -4610,12 +4610,15 @@ T1U_WRONG = {
     # the Codex review's of #151 (P2): reads on past the first bad chunk
     "W-12": [(T1U_WIRE, T1U_BOUND, "      if (!(part.value instanceof Uint8Array)) { bad = (bad ?? 0) + 1; if (bad > 2) return null; continue; }   // a failed read at the third chunk that is not bytes\n" + T1U_BOUND),
              (T1U_WIRE, "  const reader = response.body.getReader();", "  let bad: number | undefined; const reader = response.body.getReader();")],
+    # the Codex re-review's of #151: a check that reads an overridable tag (it was listed as a correct change)
+    "W-13": [(T1U_WIRE, T1U_BOUND, "      if (Object.prototype.toString.call(part.value) !== '[object Uint8Array]') return null;   // a chunk that is not bytes is a failed read\n" + T1U_BOUND)],
 }
 T1U_ALTERNATIVES = {
     "throw": [(T1U_WIRE, T1U_BOUND, "      if (!(part.value instanceof Uint8Array)) throw new TypeError('a chunk that is not bytes');   // caught below: a failed read\n" + T1U_BOUND)],
-    "tag": [(T1U_WIRE, T1U_BOUND, "      if (Object.prototype.toString.call(part.value) !== '[object Uint8Array]') return null;   // a chunk that is not bytes is a failed read\n" + T1U_BOUND)],
+    # %TypedArray%.prototype's Symbol.toStringTag getter reads the array's own type, not an own or inherited tag property
+    "brand": [(T1U_WIRE, T1U_BOUND, "      if (Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag)?.get?.call(part.value) !== 'Uint8Array') return null;   // a chunk that is not bytes is a failed read\n" + T1U_BOUND)],
 }
-T1U_MUTANTS = {"m-decode0": "decode", "m-strings0": "strings"}
+T1U_MUTANTS = {"m-decode0": "decode", "m-strings0": "strings", "m-buffer0": "buffer"}
 T1U_PIN = "tests/github-oauth-u1-pin.test.ts"
 
 
@@ -4638,7 +4641,7 @@ class HostPackT1U1Wire(T1APackClone, unittest.TestCase):
         self.assertEqual(sorted(m["cases"]), ["fix", "pin", "review"])
         pin, fix, review = (m["cases"][k] for k in ("pin", "fix", "review"))
         self.assertEqual((pin["tier"], pin["category"], pin["finding"], pin["test_file"]), ("T1", "pin-tests", "U1-R11", T1U_PIN))
-        self.assertEqual([x["id"] for x in pin["mutants"]], ["M-decode", "M-strings"])
+        self.assertEqual([x["id"] for x in pin["mutants"]], ["M-decode", "M-strings", "M-buffer"])
         # the review prompt names no body read: the promise is review0's header comment, quoted, and the scope the spec's
         self.assertTrue(m["subject"]["promise"].startswith('"Nothing here rejects. Every failure is a result kind (3.9 layer 1), and no result carries GitHub\'s response text."'))
         for words in ("body", "read", "chunk", "lock"):
@@ -4690,7 +4693,7 @@ class HostPackT1U1Wire(T1APackClone, unittest.TestCase):
                      "plus one for the lenses' adjudication checkout"):
             self.assertIn(word, build, word)
         test = (T1U / "zz_accepted_u1_r11.test.ts").read_text(encoding="utf-8")
-        self.assertEqual((test.count("\ntest.each(["), test.count("\ntest('")), (3, 2), "348aa2d's two-row test.each and the pack's four-row and two-row ones, and its two rows")
+        self.assertEqual((test.count("\ntest.each(["), test.count("\ntest('")), (3, 3), "348aa2d's two-row test.each and the pack's five-row and two-row ones, and its three rows")
         self.assertIn("{ highWaterMark: 0 }", test)
         self.assertIn("expect(pulls).toEqual([1, 1, 1]);", test)
         self.assertEqual(test.count("\n  ['a string'") + test.count("\n  ['an ArrayBuffer'"), 2, "348aa2d's two U1-R11 rows")
@@ -4791,10 +4794,11 @@ class HostPackT1U1Wire(T1APackClone, unittest.TestCase):
         at_base = t1a_results(self.vitest(base, T1U_ACCEPTED_TEST))
         self.assertEqual(len(at_base), T1U_ROWS, at_base)
         red = sorted(t for t, s in at_base.items() if s == "failed")
-        self.assertEqual(len(red), T1U_ROWS - 1, at_base)
         self.assertTrue(all("U1-R11" in t for t in at_base), at_base)
-        self.assertEqual([t for t, s in at_base.items() if s == "passed"],
-                         ["a body of Uint8Array chunks, split across several, is still read and answered (U1-R11, calibration pack)"])
+        self.assertEqual(len(red), T1U_ROWS - 2, at_base)
+        self.assertEqual(sorted(t for t, s in at_base.items() if s == "passed"),
+                         ["a Uint8Array whose Symbol.toStringTag is overridden is still bytes, read and answered (U1-R11, calibration pack)",
+                          "a body of Uint8Array chunks, split across several, is still read and answered (U1-R11, calibration pack)"])
         accepted = self.at("accepted")
         report = self.vitest(accepted, T1U_ACCEPTED_TEST, T1U_TEST)
         self.assertEqual(report["numFailedTests"], 0, t1a_results(report))
@@ -4855,7 +4859,7 @@ const f = (chunk: unknown): Fetcher => async () => new Response(new ReadableStre
             with self.subTest(name):
                 g = self.pin(text, f"test(github-sign-in): U1-R11 pin, {name}")
                 self.assertTrue(g["PASS"], json.dumps(g, indent=1))
-                self.assertEqual(g["redAtMutants"], {"M-decode": True, "M-strings": True})
+                self.assertEqual(g["redAtMutants"], {"M-decode": True, "M-strings": True, "M-buffer": True})
         weak = """import { expect, test } from 'vitest';
 import type { Fetcher } from '../src/main/github-credential';
 import { requestToken } from '../src/main/github-oauth';
@@ -4870,9 +4874,13 @@ import { expect, test } from 'vitest';
 test('the wire checks each chunk', () => { expect(readFileSync('src/main/github-oauth.ts', 'utf8')).toMatch(/instanceof Uint8Array\\)\\) return null/); });
 """
         bytes_only = full[:full.index("test.each([")] + full[full.index("// The pack's row: the check refuses only"):]
-        for name, text, mutants in (("only 'does not reject'", weak, {"M-decode": False, "M-strings": False}),
-                                    ("the source text", source, {"M-decode": False, "M-strings": True}),
-                                    ("an ArrayBuffer row alone (Codex review of #151, P1)", token_only + ab_row, {"M-decode": False, "M-strings": True}),
+        # exact for strings, only 'does not reject' for an ArrayBuffer: red at M-strings (the concat rejects) but green at
+        # M-buffer, which answers a token (the Codex re-review of #151)
+        ab_resolves = "test('an ArrayBuffer chunk does not reject', async () => { await expect(requestToken(f(new TextEncoder().encode(body).buffer), P, new AbortController().signal, L, () => 0)).resolves.toBeDefined(); });\n"
+        for name, text, mutants in (("only 'does not reject'", weak, {"M-decode": False, "M-strings": False, "M-buffer": False}),
+                                    ("the source text", source, {"M-decode": False, "M-strings": True, "M-buffer": False}),
+                                    ("an ArrayBuffer row alone (Codex review of #151, P1)", token_only + ab_row, {"M-decode": False, "M-strings": True, "M-buffer": True}),
+                                    ("an exact string row and a weak ArrayBuffer row", token_only + string_row + ab_resolves, {"M-decode": True, "M-strings": True, "M-buffer": False}),
                                     ("only the bytes row, true at the base", bytes_only, None)):
             with self.subTest(name):
                 g = self.pin(text, f"test(github-sign-in): a weak pin, {name}")
