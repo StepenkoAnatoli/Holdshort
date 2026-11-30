@@ -1456,13 +1456,22 @@ read only, for the subject trees the packs export.
   - a `claude-fable-5-2` price row in the policy's prices block;
   - the owner's usage reading at launch (under 30 minutes old).
   The hold above stays until a policy revision ratifies the run.
+  **Planned 2026-11-30:** `docs/orchestration/2026-11-30-fable-recalibration/PLAN.md` (Fable plan review: FIX, applied;
+  its five decisions in section 7). It has two launches:
+  - calibration-9 on the shared pack, frozen-ready once the plan merges;
+  - calibration-10 on a host pack rebuilt from calibration-3's subject, which is its own unit and still open.
+
+  The price row `claude-fable-5-2` ($8/$40) and the re-bind land in host-policy-9 after both runs. Each launch needs
+  the owner's reading.
 - [ ] Not run-4 items, tracked in the model-comparison reports:
   - **Router drift rerun: approved 2026-11-30**, for mid-December 2026. `tools/comparison/manifest-router-1.json`,
     about $1 of Arena router credit, smoke first, a new run id and fresh authorization records
     (`docs/reports/arena-router-exhibit-1.md`, 'Next').
-  - **GPT and DeepSeek:** the owner expects Arena direct-model credit on 2026-12-01. Then run manifest-v3, smoke then
-    full, with the owner's go at launch.
-  - the held-out run (manifest-heldout-v1), when Arena direct-model credit or an OpenAI key arrives;
+  - **GPT and DeepSeek:** through OpenRouter (the owner's choice, 2026-11-30; no Arena direct-model credit). The
+    provider and `manifest-v4.json` are built offline (PR #149). Waiting on the owner's OpenRouter credit and the key
+    `OpenRouter_API`; then smoke, then full, with the owner's go at launch.
+  - the held-out run (manifest-heldout-v1): it may run on OpenRouter only with `private_task_sets: "approved"` (zdr),
+    the owner's call;
   - Gemini 4, when Google billing is enabled.
 
 ## 2026-11-29T21:33:06Z: 4a re-run freeze (D-1)
