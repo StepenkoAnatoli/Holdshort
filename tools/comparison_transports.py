@@ -25,7 +25,23 @@ reuse the repository's adapters instead of re-implementing them:
     profile of a router exhibit manifest: the same payload with a router id;
     the observed model must equal the profile's `expected_observed_model`
     (`arena-router`) exactly. Its `usage.cost` (the price basis) is checked by
-    the runner: none, or one over the per-call ceiling, stops the profile.
+    the runner: none, or one over the per-call ceiling, stops the profile;
+  * **openrouter** - OpenRouter's Responses endpoint
+    (`POST https://openrouter.ai/api/v1/responses`): the OpenAI Responses
+    payload plus `provider: {only: [<slug>], allow_fallbacks: false,
+    require_parameters: true, data_collection: "deny"}` (and `zdr: true` for a
+    private task set), with the `X-OpenRouter-Metadata: enabled` header (the
+    router metadata names the serving endpoint) and `X-OpenRouter-Cache: false`
+    (OpenRouter's response cache would replay one answer for identical prompts).
+    The slug is the model's maker (`comparison_manifest.guard_openrouter_route`).
+    Identity (`openrouter_identity`) needs all of: the observed model is the
+    requested id (`exact`) or the endpoint's dated id from the route
+    (`dated`); the serving provider is the route's `provider_name` in the
+    response's `provider` field and in the router metadata's selected endpoint
+    and every attempt, each where present and at least one present; the
+    `service_tier`, where reported, is the standard one; the response is not a
+    cache replay. Anything else is an `identity-mismatch`. OpenRouter reports the
+    serving provider itself (gateway attestation, as with Arena).
 
 Identity (openai and arena): `parse_openai` compares the response's `model` with
 the requested id (`identity_check`). The exact id, or the requested id followed
@@ -79,11 +95,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 AUTHORIZATION_DIR = REPO_ROOT / "tools" / "comparison" / "authorizations"
 OPENAI_ENDPOINT = "https://api.openai.com/v1/responses"
 ARENA_ENDPOINT = "https://api.arena.ai/v1/responses"
+OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/responses"
 ENDPOINTS = {"openai": OPENAI_ENDPOINT, "anthropic": da.APPROVED_ENDPOINT, "gemini": ga.KNOWN_ENDPOINTS[0],
-             "arena": ARENA_ENDPOINT}
+             "arena": ARENA_ENDPOINT, "openrouter": OPENROUTER_ENDPOINT}
 # Key environment variables; LOCAL_LLM_BASE_URL is the local endpoint, LOCAL_LLM_API_KEY optional.
 KEY_ENV = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY",
-           "local": "LOCAL_LLM_BASE_URL", "arena": "ARENA_API_KEY"}
+           "local": "LOCAL_LLM_BASE_URL", "arena": "ARENA_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
 LOCAL_KEY_ENV = "LOCAL_LLM_API_KEY"
 # A response body larger than this is a recorded failure (`response-too-large`), never parsed or kept; its
 # usage is unknown, so the cell keeps its reservation. The packet's answers are a few kilobytes.
@@ -302,7 +319,7 @@ def unparsed_body(body: bytes) -> dict:
 
 
 # Response headers kept as metadata fingerprints when present (Arena's request trace id).
-FINGERPRINT_HEADERS = ("x-arena-trace-id",)
+FINGERPRINT_HEADERS = ("x-arena-trace-id", "x-openrouter-cache-status")
 
 
 def _post_json(url: str, payload: dict, headers: dict, *, timeout_s: float, opener,
@@ -437,15 +454,20 @@ def openai_payload(model: str, prompt: str, settings: dict, *, provider: str = "
 
 
 def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optional[str] = None, *,
-                 expected_observed: Optional[str] = None, trace_id=None) -> CallResult:
+                 expected_observed: Optional[str] = None, trace_id=None,
+                 identity_fn: Optional[Callable] = None) -> CallResult:
     """A Responses document. With `requested`, the observed model is checked (identity_check): a usable answer
     from another model raises `identity-mismatch` with status completed, so it is recorded, kept and unscored.
-    With `expected_observed` (a router profile), the observed model must equal it exactly instead."""
+    With `expected_observed` (a router profile), the observed model must equal it exactly instead. With
+    `identity_fn(doc, observed) -> (identity, why)` (OpenRouter), that check decides instead."""
     if not isinstance(doc, dict):
         raise TransportFailure("provider response is not an object", reason="malformed-response", sent=True,
                                raw={"unexpected_document": doc})
     observed = doc.get("model") if type(doc.get("model")) is str else None
-    if expected_observed is not None:
+    mismatch_why = None
+    if identity_fn is not None:
+        identity, mismatch_why = identity_fn(doc, observed)
+    elif expected_observed is not None:
         identity = router_identity_check(expected_observed, observed)
     else:
         identity = None if requested is None else identity_check(requested, observed)
@@ -505,13 +527,16 @@ def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optiona
         raise TransportFailure(f"response status {_provider_token(status)} without a usable answer", reason="no-answer",
                                sent=True, counters=counters, observed_model=observed, raw=doc, **seen)
     if identity == "mismatch":
-        why = (f"is not the router's expected {expected_observed} (a router profile accepts that id exactly)"
-               if expected_observed is not None else
-               f"is neither the requested {requested} nor it with a dated snapshot suffix")
+        if mismatch_why is not None:
+            text = mismatch_why
+        else:
+            why = (f"is not the router's expected {expected_observed} (a router profile accepts that id exactly)"
+                   if expected_observed is not None else
+                   f"is neither the requested {requested} nor it with a dated snapshot suffix")
+            text = f"observed model {_provider_token(observed)} {why}"
         raise TransportFailure(
-            f"observed model {_provider_token(observed)} {why}; the answer is kept privately, not scored, and the "
-            "profile stops", reason="identity-mismatch", status="completed", sent=True, counters=counters,
-            observed_model=observed, raw=doc, **seen)
+            f"{text}; the answer is kept privately, not scored, and the profile stops", reason="identity-mismatch",
+            status="completed", sent=True, counters=counters, observed_model=observed, raw=doc, **seen)
     return CallResult(text, observed, counters, "completed", "completed", doc, **seen)
 
 
@@ -565,6 +590,113 @@ def arena_router_transport(model: str, expected_observed: str, settings: dict, *
                                reason="router-model", sent=False, status="refused")
     return _responses_transport("arena", ARENA_ENDPOINT, model, settings, key=key, timeout_s=timeout_s,
                                 opener=opener, expected_observed=expected_observed)
+
+
+# --------------------------------------------------------------------------- OpenRouter (provider pinned)
+
+# Sent on every OpenRouter request: the router metadata names the endpoint that served it, and OpenRouter's response
+# cache (opt-in, but a preset can enable it) would replay one stored answer for identical prompts with zero usage.
+OPENROUTER_HEADERS = {"x-openrouter-metadata": "enabled", "x-openrouter-cache": "false"}
+# The `service_tier` values of OpenRouter's standard tier; None is a response that reports no tier (the base slug
+# never matches a tier endpoint, so an unreported tier is the standard one).
+STANDARD_TIERS = (None, "default", "standard")
+# `X-OpenRouter-Cache-Status` of a replayed answer
+CACHE_REPLAY = "HIT"
+
+
+def _route_problem(model, route) -> Optional[str]:
+    """Why a route cannot be sent (the manifest's rules, checked again here), or None."""
+    try:
+        cm.guard_openrouter_route({"profile_id": "transport", "model": model, "route": route})
+    except (cm.ManifestError, KeyError, TypeError) as error:
+        return str(error) if isinstance(error, cm.ManifestError) else "route must hold only, provider_name and " \
+            "observed_models"
+    return None
+
+
+def openrouter_payload(model: str, prompt: str, settings: dict, route: dict, *, private_task_set: bool = False) -> dict:
+    """The OpenAI Responses payload plus OpenRouter's provider block: one first-party endpoint, no fallback, every
+    parameter honoured, no provider that collects data; ZDR endpoints only for a private task set."""
+    payload = openai_payload(model, prompt, settings, provider="openrouter")
+    payload["provider"] = {"only": [route["only"]], "allow_fallbacks": False, "require_parameters": True,
+                           "data_collection": "deny"}
+    if private_task_set:
+        payload["provider"]["zdr"] = True
+    return payload
+
+
+def serving_provider_check(doc: dict, name: str) -> Optional[str]:
+    """Why the response does not show `name` as the provider that served it, or None. Sources: the top-level
+    `provider` field and the router metadata (`openrouter_metadata`): exactly one selected endpoint, and every
+    attempt, must name `name`. Each source is checked where present; at least one must be present."""
+    seen = False
+    if "provider" in doc:
+        if doc["provider"] != name:
+            return f"the response's provider field is {_provider_token(doc['provider'])}"
+        seen = True
+    if "openrouter_metadata" in doc:
+        meta = doc["openrouter_metadata"]
+        available = ((meta.get("endpoints") or {}).get("available") if isinstance(meta, dict) else None)
+        if not isinstance(available, list) or not all(isinstance(e, dict) for e in available):
+            return "the router metadata lists no endpoints"
+        selected = [e for e in available if e.get("selected") is True]
+        if len(selected) != 1:
+            return f"the router metadata marks {len(selected)} endpoints as selected"
+        if selected[0].get("provider") != name:
+            return f"the router metadata's selected endpoint is {_provider_token(selected[0].get('provider'))}"
+        attempts = meta.get("attempts", [])
+        if not isinstance(attempts, list) or any(not isinstance(a, dict) or a.get("provider") != name
+                                                 for a in attempts):
+            return "the router metadata records an attempt on another provider (a fallback)"
+        seen = True
+    if not seen:
+        return "the response reports no serving provider (no provider field and no router metadata)"
+    return None
+
+
+def openrouter_identity(route: dict, *, cache_status=None) -> Callable:
+    """The identity check parse_openai applies to an OpenRouter document: (identity, why) with why set on a
+    mismatch."""
+    def check(doc: dict, observed) -> tuple:
+        accepted = route["observed_models"]
+        if observed not in accepted:
+            return "mismatch", (f"observed model {_provider_token(observed)} is neither the requested "
+                                f"{accepted[0]} nor its endpoint's dated id")
+        identity = "exact" if observed == accepted[0] else "dated"
+        problem = serving_provider_check(doc, route["provider_name"])
+        if problem:
+            return "mismatch", f"the serving provider is not {route['provider_name']}: {problem}"
+        tier = doc.get("service_tier")
+        if tier not in STANDARD_TIERS or type(tier) not in (str, type(None)):
+            return "mismatch", f"service tier {_provider_token(tier)} is not the standard tier"
+        if cache_status == CACHE_REPLAY:
+            return "mismatch", "the answer is a response-cache replay, not a call to the pinned endpoint"
+        return identity, None
+    return check
+
+
+def openrouter_transport(model: str, settings: dict, route: dict, *, key: str, timeout_s: float, opener=None,
+                         private_task_set: bool = False) -> Callable:
+    """OpenRouter's Responses endpoint, pinned to the route's first-party provider. See the module docstring."""
+    problem = _route_problem(model, route)
+    if problem:
+        raise TransportFailure(f"openrouter transport: {problem}", reason="route", sent=False, status="refused")
+    timeout_s = _timeout(timeout_s)
+    http = opener or dc.build_opener()
+
+    def build(prompt):
+        return openrouter_payload(model, prompt, settings, route, private_task_set=private_task_set)
+
+    def call(prompt: str) -> CallResult:
+        payload = build(prompt)
+        received: dict = {}
+        doc = _post_json(OPENROUTER_ENDPOINT, payload, {**OPENROUTER_HEADERS, "authorization": f"Bearer {key}"},
+                         timeout_s=timeout_s, opener=http, received=received)
+        return parse_openai(doc, requested=model, requested_effort=settings.get("reasoning_effort"),
+                            identity_fn=openrouter_identity(route,
+                                                            cache_status=received.get("x-openrouter-cache-status")))
+    call.payload = build
+    return call
 
 
 # --------------------------------------------------------------------------- Anthropic via dispatch_adapter

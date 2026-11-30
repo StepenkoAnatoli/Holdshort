@@ -48,10 +48,12 @@ Checks (in order):
                                              live refusals, recording, attribution, private raw
                                              storage, report; mock transports only. Followed by
                                              `comparison_manifest.py check` on each shipped manifest
-                                             (manifest-v1.json, manifest-v2.json, manifest-v3.json,
+                                             (manifest-v1.json, manifest-v2.json, manifest-v3.json, manifest-v4.json,
                                              and the router exhibit manifest-router-1.json; the held-out
                                              manifest-heldout-v1.json with --structure-only, its cases
-                                             being private).
+                                             being private). Then tools/test_openrouter_comparison.py:
+                                             the OpenRouter provider (first-party route, pinned
+                                             request, gateway identity, price sheet, manifest-v4).
   N+14. tools/test_conform_spec.py           — §10 object conformance (Brief, SpeculativeSet,
                                              Outcome, NestedBrief bounds, LedgerRecord) with
                                              §12 violations failing the gate.
@@ -135,11 +137,14 @@ CHECKS = [
     ("test_usage_snapshot", [sys.executable, "tools/test_usage_snapshot.py"]),
     ("test_usage_attribution", [sys.executable, "tools/test_usage_attribution.py"]),
     ("test_model_comparison", [sys.executable, "tools/test_model_comparison.py"]),
+    ("test_openrouter_comparison", [sys.executable, "tools/test_openrouter_comparison.py"]),
     ("model_comparison_manifest", [sys.executable, "tools/comparison_manifest.py", "check"]),
     ("model_comparison_manifest_v2", [sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
                                       "tools/comparison/manifest-v2.json"]),
     ("model_comparison_manifest_v3", [sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
                                       "tools/comparison/manifest-v3.json"]),
+    ("model_comparison_manifest_v4", [sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
+                                      "tools/comparison/manifest-v4.json"]),
     ("model_comparison_manifest_router_1", [sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
                                             "tools/comparison/manifest-router-1.json"]),
     # private held-out set: CI has no private files, so everything but the cases is checked

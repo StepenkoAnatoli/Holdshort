@@ -34,7 +34,17 @@ refuses, naming the field, when:
     another model than the profile (a row priced for another model would reserve
     the wrong worst case). An Anthropic row is the profile's `adapter_profile`
     row of `prices-2.json`, whose `model` is a display name ("Claude Sonnet
-    5.5"), compared folded to the id form (`claude-sonnet-5-5`).
+    5.5"), compared folded to the id form (`claude-sonnet-5-5`);
+  * an `openrouter` profile names a model that is not a namespaced id
+    (`openai/gpt-6-luna`; no `:` routing variant such as `:floor` or `:nitro`), or
+    its `route` block does not pin the model's own maker: `route.only` must be a
+    base provider slug (no variant, region or tier segment, so `openai/flex`,
+    `openai/fast` and `deepseek/fp8` refuse) equal to the model's namespace (GPT
+    on `openai`, DeepSeek on `deepseek`; never a reseller or quantized host);
+    `route.observed_models` lists the requested id first and then at most the
+    endpoint's dated id, all in that namespace; the price row must name the same
+    slug and provider name at the standard tier, and its `endpoint_model` is
+    the only id the route accepts besides the requested one.
 
 `freeze` fills `frozen_at`, `schedule_sha256` and `manifest_sha256` on a draft
 whose digest is still null; a frozen manifest is never refrozen in place: a
@@ -63,12 +73,13 @@ except ImportError:
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = REPO_ROOT / "tools" / "comparison" / "manifest-v1.json"
 MIN_REPEATS = 5
-PROVIDERS = ("openai", "anthropic", "gemini", "local", "arena")
+PROVIDERS = ("openai", "anthropic", "gemini", "local", "arena", "openrouter")
 # The settings each transport maps onto its request. Anything else refuses here and
 # again in the transport, so a setting cannot ride along undeclared.
 ALLOWED_SETTINGS = {
     "openai": {"max_output_tokens", "reasoning_effort"},
     "arena": {"max_output_tokens", "reasoning_effort"},  # the OpenAI Responses payload at api.arena.ai
+    "openrouter": {"max_output_tokens", "reasoning_effort"},  # the same payload at openrouter.ai, provider pinned
     "anthropic": {"max_output_tokens"},       # dispatch_adapter's qualified plain-text scope: no thinking
                                               # field (the model's default adaptive thinking counts as
                                               # output), no system prompt, no cache_control (CLAUDE.md)
@@ -93,6 +104,16 @@ ROUTER_MODEL = re.compile(r"arena-router|.*router-preview")
 ROUTER_EXHIBIT = "router-black-box"
 PROFILE_KINDS = ("model", "router")
 ROUTER_PRICE_FIELDS = {"basis", "verifiable", "per_call_ceiling_usd"}
+# OpenRouter: a model id is `<maker>/<model>`; a `:` suffix is a routing variant (`:floor`, `:nitro`, `:free`) that
+# changes which endpoints may serve, so it refuses. A base provider slug has no `/` segment: OpenRouter matches a
+# base slug to the provider's variants and regions but never to its tier endpoints (flex, fast, priority).
+OPENROUTER_MODEL = re.compile(r"([a-z0-9][a-z0-9-]{0,39})/([A-Za-z0-9][A-Za-z0-9._-]{0,99})")
+OPENROUTER_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+OPENROUTER_PROVIDER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}")
+ROUTE_FIELDS = {"only", "provider_name", "observed_models"}
+# OpenRouter's own routers (openrouter/auto, openrouter/pareto, ...) choose the model: refused like arena-router
+OPENROUTER_ROUTER_NAMESPACES = ("openrouter",)
+MAX_OBSERVED_MODELS = 2
 
 
 # run_limits.max_output_tokens must cover the schedule's output ceilings (external review F12, 2026-11-29). The
@@ -236,12 +257,57 @@ def guard_price_rows(doc: dict, root: Path) -> None:
         if type(named) is not str or not named.strip():
             _refuse(f"profile {pid}: price row {ref['row']!r} names no model, so it cannot be tied to the profile")
         if named == profile["model"]:
+            if profile["provider"] == "openrouter":
+                guard_openrouter_price_row(profile, row)
             continue
         if (profile["provider"] == "anthropic" and ref["row"] == profile["adapter_profile"] and " " in named
                 and _folded_name(named) == profile["model"]):
             continue
         _refuse(f"profile {pid}: price row {ref['row']!r} names model {named!r}, not {profile['model']!r}; a row "
                 "priced for another model would reserve the wrong worst case")
+
+
+def guard_openrouter_route(profile: dict) -> None:
+    """An openrouter profile pins the model's own maker at its base slug, and lists the ids it may answer as."""
+    pid, route, model = profile["profile_id"], profile["route"], profile["model"]
+    match = OPENROUTER_MODEL.fullmatch(model) if type(model) is str else None
+    if match is None:
+        _refuse(f"profile {pid}: an openrouter model must be a namespaced model id such as openai/gpt-6-luna, "
+                "with no ':' routing variant")
+    if match.group(1) in OPENROUTER_ROUTER_NAMESPACES:
+        _refuse(f"profile {pid}: {model} is an OpenRouter router; it hides which model served the request")
+    if not isinstance(route, dict) or set(route) != ROUTE_FIELDS:
+        _refuse(f"profile {pid}: route must hold exactly {sorted(ROUTE_FIELDS)}")
+    slug = route["only"]
+    if type(slug) is not str or not OPENROUTER_SLUG.fullmatch(slug):
+        _refuse(f"profile {pid}: route.only must be a base provider slug (lower case, no variant, region or tier "
+                "segment such as openai/flex or deepseek/fp8)")
+    if slug != match.group(1):
+        _refuse(f"profile {pid}: route.only {slug!r} is not the model's namespace {match.group(1)!r}; only the "
+                "model's maker serves a comparison profile (no reseller, cloud or quantized host)")
+    name = route["provider_name"]
+    if type(name) is not str or not OPENROUTER_PROVIDER_NAME.fullmatch(name):
+        _refuse(f"profile {pid}: route.provider_name must be the provider's display name as OpenRouter reports it")
+    observed = route["observed_models"]
+    if (not isinstance(observed, list) or not 1 <= len(observed) <= MAX_OBSERVED_MODELS or observed[0] != model
+            or len(set(map(str, observed))) != len(observed)
+            or any(type(o) is not str or not OPENROUTER_MODEL.fullmatch(o) or not o.startswith(slug + "/")
+                   for o in observed[1:])):
+        _refuse(f"profile {pid}: route.observed_models must list the requested id first, then at most the "
+                "endpoint's dated id in the same namespace, with no repeats")
+
+
+def guard_openrouter_price_row(profile: dict, row: dict) -> None:
+    """The row was read from the endpoint the route pins: the same slug and provider, at the standard tier; the ids
+    the route accepts are the requested one and, besides it, exactly the endpoint model the listing names."""
+    route, pid = profile["route"], profile["profile_id"]
+    endpoint_model = row.get("endpoint_model")
+    accepted = [profile["model"]] + ([endpoint_model] if endpoint_model != profile["model"] else [])
+    if (row.get("provider_slug") != route["only"] or row.get("provider_name") != route["provider_name"]
+            or row.get("service_tier") is not None or "service_tier" not in row
+            or type(endpoint_model) is not str or route["observed_models"] != accepted):
+        _refuse(f"profile {pid}: price row {profile['price']['row']!r} was not read from the endpoint the route pins "
+                "(provider_slug, provider_name, endpoint_model and a null service_tier must match the route)")
 
 
 def _profile(profile, sheets: dict, exhibit=None) -> None:
@@ -253,6 +319,8 @@ def _profile(profile, sheets: dict, exhibit=None) -> None:
         if profile["kind"] not in PROFILE_KINDS:
             _refuse(f"profile kind must be one of {list(PROFILE_KINDS)}")
         expected = expected | {"kind"} | ({"expected_observed_model"} if profile["kind"] == "router" else set())
+    if profile.get("provider") == "openrouter":
+        expected = expected | {"route"}
     if set(profile) != expected:
         _refuse(f"profile fields must be exactly {sorted(expected)}")
     pid = profile["profile_id"]
@@ -265,6 +333,8 @@ def _profile(profile, sheets: dict, exhibit=None) -> None:
     if profile["identity_status"] == "unresolved":
         if profile["model"] is not None:
             _refuse(f"profile {pid}: an unresolved profile names no model")
+    elif profile["provider"] == "openrouter":
+        guard_openrouter_route(profile)
     elif type(profile["model"]) is not str or not TOKEN.fullmatch(profile["model"]):
         _refuse(f"profile {pid}: model must be a short visible token")
     if is_router(profile):

@@ -1,0 +1,18 @@
+{
+ "schema_version": 1,
+ "provider": "openrouter",
+ "status": "unqualified",
+ "endpoint": null,
+ "manifest_sha256": null,
+ "profiles": [],
+ "spend_allowance_usd": null,
+ "max_calls": null,
+ "approved_by": null,
+ "approved_at": null,
+ "expires_at": null,
+ "notes": [
+  "Ships unqualified. A live comparison needs the owner to set status to qualified, name the endpoint, the frozen manifest_sha256 it approves, the approved profile ids, a spend allowance in USD, a call cap, who approved it and an approved_at/expires_at window. See docs/MODEL_COMPARISON_RUNBOOK.md.",
+  "endpoint must be exactly https://openrouter.ai/api/v1/responses. The key is read from OPENROUTER_API_KEY (the owner's environment names it OpenRouter_API; map it per command). A smoke record lists all four manifest-v4 profiles with max_calls 4 (docs/MODEL_COMPARISON_RUNBOOK.md, section 5).",
+  "A private (held-out) task set also needs private_task_sets: \"approved\" here, the owner's run-time statement; the transport then adds zdr: true to every request beside data_collection: \"deny\", so only zero-data-retention endpoints may serve it."
+ ]
+}

@@ -138,7 +138,7 @@ _TOKEN_RUN = re.compile(r"[A-Za-z0-9_.:/+@-]+")
 ROUTER_COST_STOPS = {"unknown": "provider-cost-unknown", "over-ceiling": "provider-cost-over-ceiling"}
 # who asserts the observed model id: Arena's `model` is the gateway's report, not the serving provider's
 IDENTITY_SOURCE = {"arena": "gateway", "openai": "provider", "anthropic": "provider", "gemini": "provider",
-                   "local": "provider"}
+                   "local": "provider", "openrouter": "gateway"}
 LEDGER_DIR = "authorization-ledgers"
 # a rejected key, missing credit or access: with no answered cell before it, the provider stops
 STOP_HTTP_STATUSES = (401, 402, 403)
@@ -787,6 +787,10 @@ class Runner:
         if provider == "arena":
             return ct.arena_transport(profile["model"], settings, key=self.env[ct.KEY_ENV["arena"]],
                                       timeout_s=timeout, **options)
+        if provider == "openrouter":
+            return ct.openrouter_transport(profile["model"], settings, profile["route"],
+                                           key=self.env[ct.KEY_ENV["openrouter"]], timeout_s=timeout,
+                                           private_task_set=self.private_set, **options)
         if provider == "anthropic":
             return ct.anthropic_transport(profile["adapter_profile"], settings, key=self.env[ct.KEY_ENV["anthropic"]],
                                           timeout_s=timeout, **options)
@@ -1151,7 +1155,7 @@ class Runner:
     @staticmethod
     def _profile_stop_reason(profile_id: str, stopped: dict) -> str:
         if stopped.get("identity_check") == "mismatch":
-            why = "answered as a model other than the requested one (identity-mismatch)"
+            why = "answered as a model, or from an endpoint, other than the requested one (identity-mismatch)"
         elif stopped.get("provider_cost_check") == "over-ceiling" or stopped.get("reason_code") == \
                 "provider-cost-over-ceiling":
             why = "reported a cost over its per-call ceiling (provider-cost-over-ceiling)"
