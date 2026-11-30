@@ -230,7 +230,8 @@ result supports"). A held-out set lives outside the repository, and its manifest
 - **Egress needs the owner's approval per provider.** A live cell of a private set is refused before it is sent,
   recorded `refused` with reason code `private-egress`, unless that provider's comparison authorization record
   (section 3) also carries `"private_task_sets": "approved"`. Add it only for a provider that does not train on API
-  inputs (not Gemini's free tier): the harness cannot see a key's tier or a provider's data terms, so the field is
+  inputs (not Gemini's free tier, and not Arena, whose terms take a perpetual license to inputs:
+  `docs/reports/heldout-egress-data-terms.md`): the harness cannot see a key's tier or a provider's data terms, so the field is
   the owner's statement that they checked. Like the rest of the record it is written at run time, from the owner's
   approval, and never committed (the shipped records do not carry it). Its only accepted value is `"approved"`;
   `preflight` lists the missing approval as a blocker. A dry run needs none.

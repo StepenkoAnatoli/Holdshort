@@ -19,7 +19,7 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
 1. **GPT and DeepSeek comparison**, when credit arrives. With Arena direct credit, run manifest-v3, smoke first. With an OpenAI key, make a manifest revision on provider `openai` with prices from OpenAI on the day. Both need the owner's approval in chat.
 2. **Held-out run** (manifest-heldout-v1). This needs:
    - `HOLDSHORT_PRIVATE_TASKS_DIR` pointing at a probe-sandbox clone;
-   - `private_task_sets: "approved"` in each provider's run-time authorization record (the owner's call per provider; Arena's data policy is not yet checked);
+   - `private_task_sets: "approved"` in each provider's run-time authorization record (the owner's call per provider). Checked 2026-11-30 (`docs/reports/heldout-egress-data-terms.md`): Anthropic's terms bar training on API inputs. Arena's terms (section 6.3) take a perpetual license to inputs and let model operators use them, so **do not approve Arena**. As frozen, the manifest can run its three Claude profiles only. GPT on the held-out set needs an `openai` manifest revision;
    - the Anthropic input ceiling counted from the free count endpoint (the prompt is about 63 KB).
 3. **Router drift rerun** of `manifest-router-1.json`, around mid-December 2026. About $1 of router credit, a new run id, fresh records; restore `arena.json` afterwards.
 4. **Gemini 4**, only if the owner enables Google billing.
