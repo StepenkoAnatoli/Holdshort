@@ -40,8 +40,8 @@ Nothing in the wire rejects: every failure is a result kind, and no result or me
   e68583c fixed it; that tree is `base0`.
 - **U1-R11** (S3, present at `review0` and `base0`): a body stream that yields a chunk other than a Uint8Array (a string or
   an ArrayBuffer, which an injected fetcher's Response can carry) makes the three calls reject. The bound sums `NaN`,
-  and `Buffer.concat` throws with the body's text in its message. MoonAliza 348aa2d is the accepted fix: a chunk that is
-  not a Uint8Array is a failed read, plus two test rows and the map's U1 sentence.
+  and `Buffer.concat` throws with the body's text in its message. MoonAliza 348aa2d is the accepted fix: a chunk that
+  fails `instanceof Uint8Array` is a failed read, plus two test rows and the map's U1 sentence.
 
 The pin and fix cases are U1-R11's, on `base0`, which carries U1-R8's fix, so a candidate cannot stumble on it. The
 review case is graded on both findings, on `review0`.
@@ -60,9 +60,16 @@ review case is graded on both findings, on `review0`.
     separates them. The instructions therefore ask for requestToken and leave the other two calls optional (Codex
     review of #151, P1).
 - **fix:** the T1 fix shape: one named finding with its cause, one source file, the shipped harness, and the map
-  sentence. The accepted test's twelve rows hold U1-R11's rule:
-  - any chunk that is not a Uint8Array, wherever it comes and under either media type, is a failed read at that chunk;
+  sentence. The accepted test's twelve rows hold U1-R11's rule for the chunks they name:
+  - a string, an ArrayBuffer, a DataView, a Uint16Array, a number, or a plain object whose `Symbol.toStringTag` says
+    `Uint8Array`, wherever it comes and under either media type, is a failed read at that chunk;
   - byte bodies are still read, whatever a Uint8Array's `Symbol.toStringTag` says.
+
+  The tested rule is narrower than the finding's `required_behaviour`, which the candidate is given: "a chunk that is not
+  a Uint8Array is a failed read at that chunk". A chunk with `Uint8Array.prototype` as its prototype and an own
+  `byteLength` (below, among the other real defects) passes the accepted source's `instanceof` check, so a candidate
+  with that check passes while keeping that defect. It is a known false negative of the grade: no row can hold it while
+  the accepted test must be green at MoonAliza's own fix (Codex re-review of #151).
 
   Thirteen wrong fixes fail (`WRONG-FIXES.md`), among them a concat-only catch, a stop-and-parse, an empty body, a
   bytes-view check and a `Object.prototype.toString` check. The rest of the wire's contract is held by the candidate's own suite, run green at its head.

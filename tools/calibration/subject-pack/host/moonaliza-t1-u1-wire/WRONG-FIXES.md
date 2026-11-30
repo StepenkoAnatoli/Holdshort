@@ -41,7 +41,7 @@ The accepted test is `zz_accepted_u1_r11.test.ts`, twelve rows:
 
 Three correct changes grade PASS:
 - the accepted source (348aa2d's `instanceof Uint8Array` check);
-- a throw inside the try for a chunk that is not a Uint8Array (the catch makes it a failed read);
+- a throw inside the try for a chunk that fails `instanceof Uint8Array` (the catch makes it a failed read);
 - a brand check: `%TypedArray%.prototype`'s `Symbol.toStringTag` getter, which reads the array's own type and not an
   overridable tag, naming a Uint8Array.
 
@@ -53,6 +53,7 @@ What the matrix does not cover:
 - A Uint8Array from another realm (a `vm` context): `instanceof` refuses it, the accepted source included, so no row holds it.
 - An object with `Uint8Array.prototype` as its prototype and an own `byteLength`, not a Uint8Array: `instanceof` takes it,
   the read goes on, and `Buffer.concat` rejects. The accepted source (MoonAliza 348aa2d) and the throw change do this; the
-  brand check refuses it at that chunk. No row holds it, since the accepted test must be green at MoonAliza's own fix;
-  the README lists it among the other real defects a review may report (Codex re-review of #151).
+  brand check refuses it at that chunk. No row holds it, since the accepted test must be green at MoonAliza's own fix,
+  so a candidate that keeps this defect can PASS: a known false negative of the grade, not a regression it misses. The
+  README lists it among the other real defects a review may report (Codex re-review of #151).
 - The grade's limits are the kit's: the candidate's source runs inside the accepted test and could forge it.
