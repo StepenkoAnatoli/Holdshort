@@ -30,7 +30,7 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
 4. **Gemini 4**, only if the owner enables Google billing.
 5. **Fable re-calibration on claude-fable-5-2: planned** (`docs/orchestration/2026-11-30-fable-recalibration/PLAN.md`, Fable-reviewed). Two kit runs:
    - calibration-9 on the shared pack, frozen-ready once the plan merges;
-   - calibration-10 on `tools/calibration/subject-pack/host/moonaliza-t1-u1-wire/`, calibration-3's subject rebuilt as a pack (built 2026-11-30; pin, fix and review at T1; ground truth re-authored; five wrong fixes graded FAIL). The kit tests need `MOONALIZA_CLONE` (a MoonAliza worktree of `build/github-sign-in` with `node_modules`) to grade it.
+   - calibration-10 on `tools/calibration/subject-pack/host/moonaliza-t1-u1-wire/`, calibration-3's subject rebuilt as a pack (built 2026-11-30; pin, fix and review at T1; ground truth re-authored; eleven wrong fixes graded FAIL, two pin mutants). The kit tests need `MOONALIZA_CLONE` (a MoonAliza worktree of `build/github-sign-in` with `node_modules`) to grade it.
 
    Next unit: the two protocols (`launch/protocol-cal9.json` and `-cal10.json` from the kit template), the `LaunchPacket` extension and the setups, then a freeze each.
 

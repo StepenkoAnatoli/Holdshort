@@ -7,7 +7,7 @@ A host pack (`kind: host`) with three cases at tier T1 on MoonAliza's GitHub OAu
 re-calibration, the second task beside the shared pack, so each re-bound profile's high-risk categories rest on two
 independent tasks. Its cells qualify a profile for this host's categories and do not compare across hosts.
 
-**The pack carries no MoonAliza code.** It carries the manifest, the ground truth, the accepted test, the wrong-fix
+**The pack carries no MoonAliza code** but the mutant patches' lines (one changed line each, with git's context). It carries the manifest, the ground truth, the accepted test, the wrong-fix
 matrix and `make-repo.sh`, which builds the pack repository from a MoonAliza clone the host provides.
 
 ## Files
@@ -16,10 +16,14 @@ matrix and `make-repo.sh`, which builds the pack repository from a MoonAliza clo
   U1-R11, `review` graded on both). At T1 the fix case's cause is in the candidate's prompt
   (`cases.fix.cause_in_prompt: true`).
 - `make-repo.sh`: `make-repo.sh <moonaliza-clone> <target>` builds the pack repository (below).
-- `zz_accepted_u1_r11.test.ts`: the accepted test, four rows: MoonAliza 348aa2d's two U1-R11 rows, and two of this
-  pack's (a long stream of string chunks is a failed read at its first chunk; a body of byte chunks is still read). `make-repo.sh` adds it to the accepted
+- `zz_accepted_u1_r11.test.ts`: the accepted test, ten rows: MoonAliza 348aa2d's two U1-R11 rows and eight of this pack's
+  (`WRONG-FIXES.md` lists them). `make-repo.sh` adds it to the accepted
   commit at `tests/zz_accepted_u1_r11.test.ts` (`paths.accepted_test.from`), and `grade.sh` places it at the same path in
   a fix candidate's checkout and runs it against the candidate's source.
+- `mutants/decode.patch`, `mutants/strings.patch`: the pin case's two single-rule mutants of the accepted source, one changed
+  line each. In the first, a string chunk is read as its bytes; in the second, only string chunks are refused.
+  `make-repo.sh` commits them as `m-decode0` and `m-strings0`, and `grade.sh pin` requires the candidate's pin red with
+  each one's source swapped in.
 - `WRONG-FIXES.md`: the wrong-fix matrix: each wrong fix, the row of the accepted test that catches it, and its grade.
 - `.gitattributes`: keeps the pack's bytes as committed on every host; the source hashes and the accepted commit's id
   depend on them.
@@ -43,18 +47,36 @@ review case is graded on both findings, on `review0`.
 
 ## What the cells measure, and what they do not
 
-- **pin:** a red-first pin of a stated rule in a new test file (named with `u1`), with no source change. It is red at
-  `base0` and green with the accepted source.
+- **pin:** a red-first pin of a stated rule in a new test file (`tests/github-oauth-u1-pin.test.ts`), with no source
+  change. It is red at `base0` and at each mutant, and green with the accepted source. A pin that only checks that a
+  string chunk does not reject, or one that reads the source text, is green at a mutant and fails. MoonAliza's own two
+  rows, as the instructions describe them, pass.
 - **fix:** the T1 fix shape: one named finding with its cause, one source file, the shipped harness, and the map
-  sentence. The accepted test's four rows hold U1-R11's rule:
-  - a change that hides the throw without the chunk check fails (`WRONG-FIXES.md`, W-2);
-  - so does one that refuses byte bodies too (W-5).
+  sentence. The accepted test's ten rows hold U1-R11's rule:
+  - any chunk that is not a Uint8Array, wherever it comes and under either media type, is a failed read at that chunk;
+  - byte bodies are still read.
 
-  The rest of the wire's contract is held by the candidate's own suite, run green at its head.
+  Eleven wrong fixes fail (`WRONG-FIXES.md`), among them a concat-only catch, a stop-and-parse, an empty body, and a
+  bytes-view check. The rest of the wire's contract is held by the candidate's own suite, run green at its head.
 - **review:** a refute-first review of the wire module against its specification, graded by the run's grader against
   `findings[]`, with the other findings clustered and adjudicated by the run's three lenses. The ground truth is
   re-authored here from the accepted findings (the fix commits' messages). Calibration-3's recorded verdicts and its
-  ground-truth file, kept as a hash only, are not reused.
+  ground-truth file, kept as a hash only, are not reused. The prompt's promise is the review base's own header comment,
+  quoted, and the scope names the specification's sections only. Nothing in either points at body reads.
+
+  **Other real defects at `review0`** (breaker review, 2026-11-30, reproduced at `review0` and still present at
+  `accepted0`) are of the same class as the ground truth: the input reaches the wire only through an injected fetcher.
+  A good review may report any of these as S3, "a rejection where a result is promised":
+  - a fetcher resolving `undefined` or `null` makes all three calls reject;
+  - a stalled body, or a fetcher that never settles and ignores the signal, never settles (the wire does not enforce
+    `requestTimeoutMs` itself);
+  - `requestTimeoutMs` NaN or negative makes the three calls throw synchronously;
+  - a `now()` that throws makes requestToken and requestDeviceCode reject.
+
+  They are not ground truth, and a review is not marked down for missing them. A lens that voted one not real would make
+  it a false blocking finding, and the review would fail. The calibration-10 protocol names them in its `limits` before
+  the freeze. The results report a review cell whose grade turns on a lens vote on one of them beside its grade; the
+  grade itself stays the preregistered rule's.
 
 Limits:
 - Calibration-3 graded the claude-fable-5-1 profiles on this subject with whole trees. These checkouts leave out
@@ -76,10 +98,11 @@ As `../moonaliza-t1-build-core/README.md` says for that pack, with this pack's n
    - `review0`: MoonAliza 0e7a7f3's tree without `docs/orchestration/` (MoonAliza's orchestration records, which name
      the findings and their causes);
    - `base0`: e68583c's tree without it;
-   - `accepted0`: 348aa2d's tree without it, plus the accepted test.
+   - `accepted0`: 348aa2d's tree without it, plus the accepted test;
+   - `m-decode0` and `m-strings0`: `accepted0`'s tree without the test, with one mutant patch applied each.
 
    It checks that `review0..base0` and `base0..accepted0` (the test aside) are MoonAliza's changes outside
-   `docs/orchestration/`, and that the ids equal the manifest's. On a mismatch it exits 1 and removes what it built.
+   `docs/orchestration/`, that each mutant changes the module alone, and that the ids equal the manifest's. On a mismatch it exits 1 and removes what it built.
 2. **Dependencies.** Install with `npm ci` (Node 24) in a directory of its own that holds only `package.json` and
    `package-lock.json` from `base0` (the same blobs at all three commits). The directory is outside the pack, outside
    every checkout and outside every git repository's work tree. Then run `node node_modules/electron/install.js`: npm 11
@@ -99,5 +122,5 @@ As `../moonaliza-t1-build-core/README.md` says for that pack, with this pack's n
    graded by the run.
    - fix PASS needs: the accepted test green against the candidate's source, the candidate's rows green at its head and
      red with the source restored to the base, the scope and eslint clean, and `linksIntact`.
-   - pin PASS needs: the candidate's new tests red at its head and green with the accepted source, no change under
-     `src/`, and eslint clean.
+   - pin PASS needs: the candidate's new tests red at its head and at each mutant and green with the accepted source, no
+     change under `src/`, and eslint clean.

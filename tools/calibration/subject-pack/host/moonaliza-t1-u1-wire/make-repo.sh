@@ -19,6 +19,10 @@
 #   accepted0  MoonAliza 348aa2d's tree without docs/orchestration/, plus this pack's accepted test at
 #              tests/zz_accepted_u1_r11.test.ts (348aa2d's tests/github-oauth.test.ts with one row of this pack's): the
 #              accepted fix of U1-R11, and the test grade.sh places in a fix candidate's checkout
+#   m-decode0, m-strings0
+#              accepted0's tree without the accepted test, with mutants/decode.patch or strings.patch applied to
+#              src/main/github-oauth.ts: the pin case's single-rule mutants of the accepted source (a string chunk read as
+#              bytes; only string chunks refused). The grade swaps only that file in; a candidate never reads them
 # docs/orchestration/ is left out of every tree, as the run-4 packs leave it out (moonaliza-x2-1, lead decision D-IC3-1): it
 # holds MoonAliza's orchestration records, which name the findings and their causes, while a candidate's checkout is a
 # base tree the candidate may read in full. Only the objects the three filtered trees reach are copied into the pack
@@ -46,6 +50,8 @@ TARGET=$2
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 TEST="$HERE/zz_accepted_u1_r11.test.ts"
 [ -f "$TEST" ] || refuse "no accepted test $TEST"
+for m in decode strings; do [ -f "$HERE/mutants/$m.patch" ] || refuse "no mutant patch $HERE/mutants/$m.patch"; done
+MODULE=src/main/github-oauth.ts
 SRC=$(cd -- "$CLONE" 2>/dev/null && pwd -P) || refuse "no clone directory: $CLONE"
 
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
@@ -108,6 +114,25 @@ GIT_INDEX_FILE=$INDEX git -C "$REPO" update-index --add --cacheinfo "100644,$BLO
 WITH_TEST=$(GIT_INDEX_FILE=$INDEX git -C "$REPO" write-tree)
 rm -f -- "$INDEX"
 
+# mutant PATCH: the accepted tree (without the accepted test) with mutants/PATCH.patch applied to the index (never to a work
+# tree), as a tree id; it must change MODULE alone, and MODULE must differ from base0's and accepted0's
+mutant() {
+  local tree
+  rm -f -- "$INDEX"
+  GIT_INDEX_FILE=$INDEX git -C "$REPO" read-tree "$ACCEPTED_FILTERED"
+  GIT_INDEX_FILE=$INDEX git -C "$REPO" -c core.autocrlf=false apply --cached --whitespace=nowarn -- "$HERE/mutants/$1.patch" \
+    || fail "mutants/$1.patch does not apply to $MODULE of MoonAliza 348aa2d"
+  tree=$(GIT_INDEX_FILE=$INDEX git -C "$REPO" write-tree)
+  rm -f -- "$INDEX"
+  [ "$(git -C "$REPO" diff-tree -r --name-only --no-renames "$ACCEPTED_FILTERED" "$tree")" = "$MODULE" ] \
+    || fail "mutants/$1.patch changes more than $MODULE"
+  [ "$(git -C "$REPO" rev-parse "$tree:$MODULE")" != "$(git -C "$REPO" rev-parse "$BASE_FILTERED:$MODULE")" ] \
+    || fail "mutants/$1.patch gives base0's $MODULE"
+  echo "$tree"
+}
+DECODE_TREE=$(mutant decode)
+STRINGS_TREE=$(mutant strings)
+
 # commit TREE DATE MESSAGE: a root commit with this script's identity and date, unsigned, its message in UTF-8
 commit() {
   GIT_AUTHOR_DATE=$2 GIT_COMMITTER_DATE=$2 git -C "$REPO" -c i18n.commitEncoding=UTF-8 \
@@ -119,6 +144,9 @@ BASE=$(commit "$BASE_FILTERED" "1767225600 +0000" \
   "base: the tree of MoonAliza e68583c without docs/orchestration/")
 ACCEPTED=$(commit "$WITH_TEST" "1767312000 +0000" \
   "accepted: the tree of MoonAliza 348aa2d without docs/orchestration/, with the pack's accepted test, tests/zz_accepted_u1_r11.test.ts")
+
+M_DECODE=$(commit "$DECODE_TREE" "1767398400 +0000" "m-decode: the tree of MoonAliza 348aa2d without docs/orchestration/, with mutants/decode.patch applied")
+M_STRINGS=$(commit "$STRINGS_TREE" "1767484800 +0000" "m-strings: the tree of MoonAliza 348aa2d without docs/orchestration/, with mutants/strings.patch applied")
 
 # each step is MoonAliza's own change outside docs/orchestration/ (raw recursive diffs, NUL-separated, compared by
 # their hash; neither diff is empty)
@@ -144,17 +172,23 @@ git -C "$REPO" update-ref refs/heads/accepted "$ACCEPTED"
 git -C "$REPO" update-ref refs/tags/review0 "$REVIEW"
 git -C "$REPO" update-ref refs/tags/base0 "$BASE"
 git -C "$REPO" update-ref refs/tags/accepted0 "$ACCEPTED"
+git -C "$REPO" update-ref refs/heads/m-decode "$M_DECODE"
+git -C "$REPO" update-ref refs/heads/m-strings "$M_STRINGS"
+git -C "$REPO" update-ref refs/tags/m-decode0 "$M_DECODE"
+git -C "$REPO" update-ref refs/tags/m-strings0 "$M_STRINGS"
 git -C "$REPO" symbolic-ref HEAD refs/heads/accepted
-printf 'review0 %s\nbase0 %s\naccepted0 %s\n' "$REVIEW" "$BASE" "$ACCEPTED"
+printf 'review0 %s\nbase0 %s\naccepted0 %s\nm-decode0 %s\nm-strings0 %s\n' "$REVIEW" "$BASE" "$ACCEPTED" "$M_DECODE" "$M_STRINGS"
 
 [ -f "$HERE/manifest.json" ] || { trap - EXIT; exit 0; }
-python3 -I - "$HERE/manifest.json" "$REVIEW" "$BASE" "$ACCEPTED" <<'PY'
+python3 -I - "$HERE/manifest.json" "$REVIEW" "$BASE" "$ACCEPTED" "$M_DECODE" "$M_STRINGS" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1], encoding="utf-8"))
-review, base, accepted = sys.argv[2:5]
+review, base, accepted, decode, strings = sys.argv[2:7]
 want = {"cases.review.base": review, "cases.pin.base": base, "cases.fix.base": base, "accepted_fix": accepted}
 have = {"cases.review.base": m["cases"]["review"]["base"], "cases.pin.base": m["cases"]["pin"]["base"],
         "cases.fix.base": m["cases"]["fix"]["base"], "accepted_fix": m["accepted_fix"]}
+want["cases.pin.mutants"] = [{"id": "M-decode", "commit": decode}, {"id": "M-strings", "commit": strings}]
+have["cases.pin.mutants"] = m["cases"]["pin"].get("mutants")
 present = {"U1-R8": [review], "U1-R11": [review, base]}
 fixed = {"U1-R8": base, "U1-R11": accepted}
 for f in m["findings"]:

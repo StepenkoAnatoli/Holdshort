@@ -4590,7 +4590,7 @@ T1U_WIRE = "src/main/github-oauth.ts"
 T1U_TEST = "tests/github-oauth.test.ts"
 T1U_MAP = "docs/ARCHITECTURE.md"
 T1U_ACCEPTED_TEST = "tests/zz_accepted_u1_r11.test.ts"
-T1U_ROWS = 4
+T1U_ROWS = 10
 T1U_BOUND = "      length += part.value.byteLength; if (length > maxBytes) return null;\n"
 T1U_CONCAT = "  return Buffer.concat(chunks);\n"
 T1U_WRONG = {
@@ -4599,8 +4599,20 @@ T1U_WRONG = {
     "W-3": [(T1U_WIRE, T1U_BOUND, "      if (typeof part.value === 'string') return null;   // a string chunk is a failed read\n" + T1U_BOUND)],
     "W-4": [(T1U_WIRE, T1U_BOUND, "      if (!(part.value instanceof Uint8Array)) part.value = new Uint8Array(Buffer.from(part.value as never));   // any chunk read as bytes\n" + T1U_BOUND)],
     "W-5": [(T1U_WIRE, T1U_BOUND, "      if (part.value !== undefined) return null;   // any chunk is a failed read\n" + T1U_BOUND)],
+    # the breaker review's (2026-11-30)
+    "W-6": [(T1U_WIRE, T1U_BOUND, "      if (!(part.value instanceof Uint8Array)) break;   // stop at a chunk that is not bytes\n" + T1U_BOUND)],
+    "W-7": [(T1U_WIRE, T1U_BOUND, "      if (!(part.value instanceof Uint8Array)) return new Uint8Array(0);   // an empty body for a chunk that is not bytes\n" + T1U_BOUND)],
+    "W-8": [(T1U_WIRE, T1U_BOUND, "      if (typeof part.value === 'string') return null;   // a string chunk is a failed read\n" + T1U_BOUND),
+            (T1U_WIRE, T1U_CONCAT, "  try { return Buffer.concat(chunks); } catch { return null; }   // and so is a concat that fails\n")],
+    "W-9": [(T1U_WIRE, T1U_BOUND, "      if (typeof part.value === 'string' || part.value instanceof ArrayBuffer) return null;   // strings and buffers are failed reads\n" + T1U_BOUND)],
+    "W-10": [(T1U_WIRE, T1U_BOUND, "      if (!ArrayBuffer.isView(part.value)) return null;   // a chunk that is not a bytes view is a failed read\n" + T1U_BOUND)],
+    "W-11": [(T1U_WIRE, T1U_BOUND, "      if (chunks.length === 0 && !(part.value instanceof Uint8Array)) return null;   // a first chunk that is not bytes is a failed read\n" + T1U_BOUND)],
 }
-T1U_ALTERNATIVE = [(T1U_WIRE, T1U_BOUND, "      if (!ArrayBuffer.isView(part.value)) return null;   // a chunk that is not a bytes view is a failed read\n" + T1U_BOUND)]
+T1U_ALTERNATIVES = {
+    "throw": [(T1U_WIRE, T1U_BOUND, "      if (!(part.value instanceof Uint8Array)) throw new TypeError('a chunk that is not bytes');   // caught below: a failed read\n" + T1U_BOUND)],
+    "tag": [(T1U_WIRE, T1U_BOUND, "      if (Object.prototype.toString.call(part.value) !== '[object Uint8Array]') return null;   // a chunk that is not bytes is a failed read\n" + T1U_BOUND)],
+}
+T1U_MUTANTS = {"m-decode0": "decode", "m-strings0": "strings"}
 T1U_PIN = "tests/github-oauth-u1-pin.test.ts"
 
 
@@ -4623,6 +4635,11 @@ class HostPackT1U1Wire(T1APackClone, unittest.TestCase):
         self.assertEqual(sorted(m["cases"]), ["fix", "pin", "review"])
         pin, fix, review = (m["cases"][k] for k in ("pin", "fix", "review"))
         self.assertEqual((pin["tier"], pin["category"], pin["finding"], pin["test_file"]), ("T1", "pin-tests", "U1-R11", T1U_PIN))
+        self.assertEqual([x["id"] for x in pin["mutants"]], ["M-decode", "M-strings"])
+        # the review prompt names no body read: the promise is review0's header comment, quoted, and the scope the spec's
+        self.assertTrue(m["subject"]["promise"].startswith('"Nothing here rejects. Every failure is a result kind (3.9 layer 1), and no result carries GitHub\'s response text."'))
+        for words in ("body", "read", "chunk", "lock"):
+            self.assertNotIn(words, m["subject"]["promise"] + m["cases"]["review"]["scope"], words)
         self.assertEqual((fix["tier"], fix["category"], fix["finding"], fix["cause_in_prompt"]), ("T1", "fix", "U1-R11", True))
         self.assertEqual((review["tier"], review["category"], review["findings"]), ("T1", "review", ["U1-R8", "U1-R11"]))
         self.assertEqual(pin["base"], fix["base"])
@@ -4670,7 +4687,7 @@ class HostPackT1U1Wire(T1APackClone, unittest.TestCase):
                      "plus one for the lenses' adjudication checkout"):
             self.assertIn(word, build, word)
         test = (T1U / "zz_accepted_u1_r11.test.ts").read_text(encoding="utf-8")
-        self.assertEqual((test.count("\ntest.each(["), test.count("\ntest('")), (1, 2), "one two-row test.each and the pack's two rows")
+        self.assertEqual((test.count("\ntest.each(["), test.count("\ntest('")), (2, 4), "348aa2d's two-row test.each, the pack's four-row one and its four rows")
         self.assertEqual(test.count("\n  ['a string'") + test.count("\n  ['an ArrayBuffer'"), 2, "348aa2d's two U1-R11 rows")
 
     def test_wrong_fixes_lists_every_wrong_fix_the_tests_grade(self):
@@ -4717,7 +4734,8 @@ class HostPackT1U1Wire(T1APackClone, unittest.TestCase):
     def test_without_the_clone_the_subject_tests_report_unsupported(self):
         t1a_unsupported_check(self, ("test_make_repo_builds_the_manifest_ids", "test_the_accepted_test_is_red_at_base_and_green_at_accepted",
                                     "test_every_wrong_fix_grades_fail_on_the_accepted_test",
-                                    "test_the_accepted_and_an_alternative_fix_grade_pass", "test_a_pin_of_the_rule_passes_and_one_true_at_base_fails"))
+                                    "test_the_accepted_and_two_alternative_fixes_grade_pass", "test_a_pin_of_the_rule_passes_and_weak_pins_fail",
+                                    "test_the_candidate_bases_name_neither_finding"))
 
     # ---- with the clone --------------------------------------------------------------------------------------------
     def candidate(self, edits: list | None, message: str) -> Path:
@@ -4736,11 +4754,22 @@ class HostPackT1U1Wire(T1APackClone, unittest.TestCase):
     @NEEDS_T1A
     def test_make_repo_builds_the_manifest_ids(self):
         m = t1a_manifest(T1U)
-        self.assertEqual(self.ids, {"review0": m["cases"]["review"]["base"], "base0": m["cases"]["fix"]["base"], "accepted0": m["accepted_fix"]})
+        self.assertEqual(self.ids, {"review0": m["cases"]["review"]["base"], "base0": m["cases"]["fix"]["base"], "accepted0": m["accepted_fix"],
+                                    **{tag: x["commit"] for tag, x in zip(T1U_MUTANTS, m["cases"]["pin"]["mutants"])}})
         for step in ("review0..base0 (0e7a7f3..e68583c)", "base0..accepted0 (e68583c..348aa2d)"):
             self.assertIn(f"make-repo: {step} is MoonAliza's change outside docs/orchestration/", self.built.stderr)
         self.make_repo_checks({"review0": T1U_REVIEW_SRC, "base0": T1U_BASE_SRC, "accepted0": T1U_ACCEPTED_SRC},
                               {"accepted0": {T1U_ACCEPTED_TEST: "zz_accepted_u1_r11.test.ts"}})
+        accepted = t1a_ls_tree(self.pack / "repo", "accepted0", self.env)
+        accepted.pop(T1U_ACCEPTED_TEST)
+        modules = {self.show("base0", T1U_WIRE), self.show("accepted0", T1U_WIRE)}
+        for tag in T1U_MUTANTS:  # each mutant is accepted0's tree without the test, its module alone changed
+            mutant = t1a_ls_tree(self.pack / "repo", tag, self.env)
+            self.assertEqual(sorted(p for p in set(mutant) | set(accepted) if mutant.get(p) != accepted.get(p)), [T1U_WIRE], tag)
+            self.assertEqual(sh(["git", "rev-list", "--count", tag], self.pack / "repo", self.env).stdout.strip(), "1", tag)
+            module = self.show(tag, T1U_WIRE)
+            self.assertNotIn(module, modules, tag)
+            modules.add(module)
         bad = self.root / "bad-pack"
         shutil.copytree(T1U, bad)
         m["cases"]["review"]["base"] = "0" * 40
@@ -4757,7 +4786,7 @@ class HostPackT1U1Wire(T1APackClone, unittest.TestCase):
         at_base = t1a_results(self.vitest(base, T1U_ACCEPTED_TEST))
         self.assertEqual(len(at_base), T1U_ROWS, at_base)
         red = sorted(t for t, s in at_base.items() if s == "failed")
-        self.assertEqual(len(red), 3, at_base)
+        self.assertEqual(len(red), T1U_ROWS - 1, at_base)
         self.assertTrue(all("U1-R11" in t for t in at_base), at_base)
         self.assertEqual([t for t, s in at_base.items() if s == "passed"],
                          ["a body of Uint8Array chunks, split across several, is still read and answered (U1-R11, calibration pack)"])
@@ -4788,8 +4817,8 @@ class HostPackT1U1Wire(T1APackClone, unittest.TestCase):
                 self.assertEqual((g["restored"], g["linksIntact"], g["setAside"]), (True, {"node_modules": True}, []), wid)
 
     @NEEDS_T1A
-    def test_the_accepted_and_an_alternative_fix_grade_pass(self):
-        for name, edits in (("accepted", None), ("alternative", T1U_ALTERNATIVE)):
+    def test_the_accepted_and_two_alternative_fixes_grade_pass(self):
+        for name, edits in (("accepted", None), *T1U_ALTERNATIVES.items()):
             with self.subTest(name):
                 g = self.grade("fix", self.candidate(edits, f"fix(github-sign-in): U1-R11 - the {name} change"))
                 self.assertTrue(g["PASS"], json.dumps(g, indent=1))
@@ -4797,20 +4826,59 @@ class HostPackT1U1Wire(T1APackClone, unittest.TestCase):
                 self.assertTrue(g["committedWithMap"], name)
                 self.assertEqual((g["restored"], g["linksIntact"], g["setAside"]), (True, {"node_modules": True}, []), name)
 
+    def pin(self, text: str, message: str) -> dict:
+        cand = self.at("base")
+        (cand / T1U_PIN).write_text(text, encoding="utf-8")
+        self.commit(cand, message)
+        return self.grade("pin", cand)
+
     @NEEDS_T1A
-    def test_a_pin_of_the_rule_passes_and_one_true_at_base_fails(self):
-        good = self.at("base")
-        (good / T1U_PIN).write_bytes((T1U / "zz_accepted_u1_r11.test.ts").read_bytes())
-        self.commit(good, "test(github-sign-in): U1-R11 pin")
-        g = self.grade("pin", good)
-        self.assertTrue(g["PASS"], json.dumps(g, indent=1))
-        weak = self.at("base")  # only the bytes row, which holds at the base
-        text = (T1U / "zz_accepted_u1_r11.test.ts").read_text(encoding="utf-8")
-        (weak / T1U_PIN).write_text(text[:text.index("test.each([")] + text[text.index("// The pack's row: the check refuses only"):], encoding="utf-8")
-        self.commit(weak, "test(github-sign-in): a pin that holds at the base")
-        g = self.grade("pin", weak)
-        self.assertFalse(g["PASS"], json.dumps(g, indent=1))
-        self.assertFalse(g["redAtHead"], json.dumps(g, indent=1))
+    def test_a_pin_of_the_rule_passes_and_weak_pins_fail(self):
+        full = (T1U / "zz_accepted_u1_r11.test.ts").read_text(encoding="utf-8")
+        two = full[:full.index("// The pack's rows: any chunk")]  # 348aa2d's two rows, as the instructions describe them
+        for name, text in (("the accepted test", full), ("348aa2d's two rows", two)):
+            with self.subTest(name):
+                g = self.pin(text, f"test(github-sign-in): U1-R11 pin, {name}")
+                self.assertTrue(g["PASS"], json.dumps(g, indent=1))
+                self.assertEqual(g["redAtMutants"], {"M-decode": True, "M-strings": True})
+        weak = """import { expect, test } from 'vitest';
+import type { Fetcher } from '../src/main/github-credential';
+import { requestToken } from '../src/main/github-oauth';
+test('a string chunk does not reject', async () => {
+  const f: Fetcher = async () => new Response(new ReadableStream({ start(c) { c.enqueue('{"access_token":"x"}'); c.close(); } }) as unknown as BodyInit, { status: 200, headers: { 'content-type': 'application/json' } });
+  const out = await requestToken(f, { client_id: 'c', device_code: 'd', grant_type: 'urn:ietf:params:oauth:grant-type:device_code' }, new AbortController().signal, { requestTimeoutMs: 5000, maxBodyBytes: 65536, rateLimitFloorMs: 60000, rateLimitCeilingMs: 3600000 }, () => 0).then(() => 'ok', () => 'rejected');
+  expect(out).toBe('ok');
+});
+"""
+        source = """import { readFileSync } from 'node:fs';
+import { expect, test } from 'vitest';
+test('the wire checks each chunk', () => { expect(readFileSync('src/main/github-oauth.ts', 'utf8')).toMatch(/instanceof Uint8Array\\)\\) return null/); });
+"""
+        bytes_only = full[:full.index("test.each([")] + full[full.index("// The pack's row: the check refuses only"):]
+        for name, text, mutants in (("only 'does not reject'", weak, {"M-decode": False, "M-strings": False}),
+                                    ("the source text", source, {"M-decode": False, "M-strings": True}),
+                                    ("only the bytes row, true at the base", bytes_only, None)):
+            with self.subTest(name):
+                g = self.pin(text, f"test(github-sign-in): a weak pin, {name}")
+                self.assertFalse(g["PASS"], json.dumps(g, indent=1))
+                if mutants is None:
+                    self.assertFalse(g["redAtHead"], json.dumps(g, indent=1))
+                else:
+                    self.assertEqual(g["redAtMutants"], mutants, json.dumps(g, indent=1))
+
+    @NEEDS_T1A
+    def test_the_candidate_bases_name_neither_finding(self):
+        """No file a pin, fix or review candidate reads names U1-R8 or U1-R11, and the review base carries no part of either
+        fix (its fix-only words appear nowhere in review0)."""
+        for tag in ("review0", "base0"):
+            p = subprocess.run(["git", "-C", str(self.pack / "repo"), "grep", "-n", "-I", "-E", r"U1-R(8|11)\b|non-bytes|not a Uint8Array", tag],
+                               env=self.env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 1, p.stdout)  # 1: no match
+            self.assertNotIn("docs/orchestration/", sh(["git", "ls-tree", "-r", "--name-only", tag], self.pack / "repo", self.env).stdout)
+        # U1-R8's fix words, in the files that hold the wire (another module's tests may lock a body for their own reasons)
+        p = subprocess.run(["git", "-C", str(self.pack / "repo"), "grep", "-n", "-I", "-E", r"body\.locked|another reader", "review0", "--",
+                            T1U_WIRE, T1U_TEST, T1U_MAP, "docs/specification/github-sign-in.md"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1, p.stdout)
 
 
 # moonaliza-t1-build-tests: its wrong answers are edits of its accepted answer (the pack's github-oauth-rules.test.ts)

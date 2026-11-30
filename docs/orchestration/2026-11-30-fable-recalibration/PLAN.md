@@ -70,9 +70,12 @@ README:
 - the commits `review0` (0e7a7f3), `base0` (e68583c) and `accepted0` (348aa2d plus the pack's accepted test), each a root
   commit without `docs/orchestration/`;
 - the ground truth re-authored from the fix commits' accepted findings;
-- an accepted test of four rows: 348aa2d's two U1-R11 rows, a long-string-stream row that catches a concat-only fix,
-  and a byte-body row that catches a refuse-everything fix;
-- five wrong fixes, each graded FAIL (`WRONG-FIXES.md`).
+- an accepted test of ten rows: 348aa2d's two U1-R11 rows and eight of the pack's (other non-bytes chunks, a bad chunk
+  after a whole answer, a form media type, two long streams that must stop at the first chunk, a byte body still read);
+- eleven wrong fixes, each graded FAIL, and three correct changes graded PASS (`WRONG-FIXES.md`);
+- two single-rule pin mutants, so a pin must be red at each;
+- a review prompt whose promise quotes review0's own header comment, and a README list of the other real defects at
+  review0, disclosed as a limit for the protocol (breaker review, 2026-11-30).
 
 It is tested in `tools/test_calibration_kit.py` (`HostPackT1U1Wire`); the grading tests run against a MoonAliza clone.
 Electron's installer ran in this container on its second try; the setup allows a retry.

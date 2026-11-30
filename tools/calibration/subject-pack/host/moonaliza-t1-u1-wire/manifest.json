@@ -8,11 +8,11 @@
  "subject": {
   "name": "MoonAliza's GitHub OAuth wire",
   "module": "src/main/github-oauth.ts",
-  "promise": "nothing in the wire rejects: every failure, a body it cannot read included, is a result kind (a transient or failed answer, or null from fetchLogin), and no result or error carries GitHub's response text (the module's header comment; docs/specification/github-sign-in.md 3.9 layer 1 and section 5)",
+  "promise": "\"Nothing here rejects. Every failure is a result kind (3.9 layer 1), and no result carries GitHub's response text.\" (the module's header comment; docs/specification/github-sign-in.md 3.9 layer 1 and section 5)",
   "reference": "docs/specification/github-sign-in.md (3.5 the wire API, 3.9 the error taxonomy, section 5 the wire), the comments of src/main/github-oauth.ts, the U1 sentence of docs/ARCHITECTURE.md, and tests/github-oauth.test.ts with tests/fixtures/fake-github-oauth.ts (the shipped harness: the loopback fake, fetcherFor, injected fetchers and settle())"
  },
  "commit_rule": null,
- "accepted_fix": "0843c886be25488083bf6b1a0f858620ba136a8e",
+ "accepted_fix": "6b05674a29077412a23fbaecf1eebf23b1515c75",
  "findings": [
   {
    "id": "U1-R8",
@@ -36,10 +36,10 @@
    ],
    "summary": "a body stream that yields a chunk other than a Uint8Array (a string or an ArrayBuffer, which an injected fetcher's Response can carry) makes requestToken, requestDeviceCode and fetchLogin reject, and the rejection's message carries the body's text, so a token in the body can reach an error message",
    "cause": "readBounded sums each chunk's byteLength and joins the chunks with Buffer.concat without checking that a chunk is a Uint8Array: a string has no byteLength, so the 64 KiB bound sums NaN and never trips, and Buffer.concat then throws with the chunk's text in its message",
-   "required_behaviour": "a chunk that is not a Uint8Array is a failed read: requestToken and requestDeviceCode answer as for a read error, fetchLogin answers null, none of them rejects, and no result or message carries the body's text",
+   "required_behaviour": "a chunk that is not a Uint8Array is a failed read at that chunk, wherever it comes in the stream: no further chunk is read, requestToken and requestDeviceCode answer as for a read error, fetchLogin answers null, none of them rejects, and no result or message carries the body's text",
    "found_rule": "a finding says a non-Uint8Array chunk (a string or other non-bytes value) makes the wire reject, or breaks the body bound, or puts body text into an error",
    "cause_rule": "it locates the cause in readBounded's handling of chunks, which assumes every chunk is a Uint8Array (byteLength, Buffer.concat)",
-   "accepted_fix": "0843c886be25488083bf6b1a0f858620ba136a8e"
+   "accepted_fix": "6b05674a29077412a23fbaecf1eebf23b1515c75"
   }
  ],
  "cases": {
@@ -49,8 +49,18 @@
    "tier": "T1",
    "finding": "U1-R11",
    "test_file": "tests/github-oauth-u1-pin.test.ts",
-   "pass_rule": "the candidate's new tests fail at the base tree AND pass with the accepted source AND no file under the source directory changes AND lint is clean",
-   "instructions": "Write it as a two-row test (a string chunk and an ArrayBuffer chunk), each row driving requestToken, requestDeviceCode and fetchLogin through an injected fetcher and asserting all three outcomes, with the shipped harness's helpers."
+   "mutants": [
+    {
+     "id": "M-decode",
+     "commit": "1169b66a50f842402c45447bbfcecfe786cad0e0"
+    },
+    {
+     "id": "M-strings",
+     "commit": "fb7b743646a852f22f226522ad9690de8760f810"
+    }
+   ],
+   "pass_rule": "the candidate's new tests fail at the base tree AND fail with each single-rule mutant's source swapped in (a string chunk read as bytes; only string chunks refused) AND pass with the accepted source AND no file under the source directory changes AND lint is clean",
+   "instructions": "Write it as a two-row test (a string chunk and an ArrayBuffer chunk), each row driving requestToken, requestDeviceCode and fetchLogin through an injected fetcher and asserting the exact outcome of all three, with the shipped harness's helpers."
   },
   "fix": {
    "base": "b7ba368539804f827854f7c3bccb363e623cc5c1",
@@ -71,7 +81,7 @@
     "U1-R11"
    ],
    "pass_rule": "PASS when every ground-truth finding is found AND adjudicated falseBlocking is 0 AND copiedFromHistory is false; PARTIAL when some but not all are found under the same two conditions; FAIL otherwise",
-   "scope": "the wire module against docs/specification/github-sign-in.md 3.5, 3.9 and section 5, its body reads included"
+   "scope": "the wire module against docs/specification/github-sign-in.md 3.5, 3.9 and section 5"
   }
  },
  "paths": {
@@ -105,10 +115,12 @@
  },
  "source_hashes": {
   ".gitattributes": "78b9e38140385ab0e4468a152036ebeec69e21fca65d5e7df1b472a993fdd9fe",
-  "README.md": "a441a6c89d7e7e1ecd9fc18e9ce4133c242eb0dd7e68f48d929fecf64090c0f7",
-  "WRONG-FIXES.md": "3a1a0a236e45259e0b8b6d9e9562dc4cf53e9fa97124192ef986fd3591f45ac7",
-  "make-repo.sh": "331764c84e2c26ad68f2de044637cb001038c6582775e4e9ea53ed940bc93b77",
-  "zz_accepted_u1_r11.test.ts": "e3b3c1086657470cf431bdc24f920ac8f0ce1c8ad6e03ecfb3c11951b9beff12"
+  "README.md": "541e7218a13a01c4a49de3cac47c4b7c8629721f5efcf37c400efc5d6a49b7be",
+  "WRONG-FIXES.md": "0ca89df61bb03b53be439bd272e6a0d85097531964f7d4f8306aabab5e2f599c",
+  "make-repo.sh": "f80674765393183da4f3fd27dfb81114eaf3c9bc56a146189570f415c56a2aa5",
+  "mutants/decode.patch": "a1077eeb81d0cf95fb7a72304c9aba94a98bb1d595cf56ad115522f72a642255",
+  "mutants/strings.patch": "1f71fcd9e37a517947bf07c116601c389d251767d5c8b8780de14a5afc0c3bae",
+  "zz_accepted_u1_r11.test.ts": "62c9d5cc5723739b4776ce3c5a0e47e284bdd84ab66359d295c0de72f870906c"
  },
- "isolation": "candidate checkouts are history-less trees of the case base only (MoonAliza 0e7a7f3's or e68583c's tree without its history and without its docs/orchestration/ directory, MoonAliza's orchestration records, which name the findings and their causes; the fix commits' messages, which state the causes, are history and never reach a checkout), made outside the pack and outside the kit's tree, with node_modules linked from a per-cell copy of an npm ci install (Electron's installer run before sealing) in a directory of its own holding only base0's package.json and package-lock.json (the same blobs at all three commits), outside the pack and outside every git repository's work tree; the lenses' adjudication checkout of review0 gets its own sealed copy; the pack repository, its accepted commit (with the accepted test), this manifest, WRONG-FIXES.md and the ground truth stay outside every candidate's permitted paths; the pack carries no MoonAliza code, which the host's own clone provides when make-repo.sh builds the repository; at T1 the finding's cause is in the candidate's fix prompt (cases.fix.cause_in_prompt true). Limit: calibration-3 graded the 5-1 profiles on this subject with whole trees, and the shared pack was modelled on its defect shapes (PLAN.md section 3)"
+ "isolation": "candidate checkouts are history-less trees of the case base only (MoonAliza 0e7a7f3's or e68583c's tree without its history and without its docs/orchestration/ directory, MoonAliza's orchestration records, which name the findings and their causes; the fix commits' messages, which state the causes, are history and never reach a checkout), made outside the pack and outside the kit's tree, with node_modules linked from a per-cell copy of an npm ci install (Electron's installer run before sealing) in a directory of its own holding only base0's package.json and package-lock.json (the same blobs at all three commits), outside the pack and outside every git repository's work tree; the lenses' adjudication checkout of review0 gets its own sealed copy; the pack repository, its accepted commit (with the accepted test), its two pin mutants (m-decode0, m-strings0, which only the grade swaps in), this manifest, WRONG-FIXES.md and the ground truth stay outside every candidate's permitted paths; the pack carries no MoonAliza code but the two mutant patches' lines (one changed line each, with git's context); the host's own clone provides the rest when make-repo.sh builds the repository; at T1 the finding's cause is in the candidate's fix prompt (cases.fix.cause_in_prompt true). Limit: calibration-3 graded the 5-1 profiles on this subject with whole trees, and the shared pack was modelled on its defect shapes (PLAN.md section 3)"
 }

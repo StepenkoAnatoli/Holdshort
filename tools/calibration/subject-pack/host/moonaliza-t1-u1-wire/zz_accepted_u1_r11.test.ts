@@ -37,6 +37,40 @@ test.each([
   expect(outcomes).toEqual([{ value: { kind: 'transient' } }, { value: { kind: 'failed' } }, { value: null }]);
 });
 
+// The pack's rows: any chunk that is not a Uint8Array is a failed read, whatever it is (a view of another kind, a number),
+// wherever it comes (after a complete answer of bytes), and whatever the media type (a form-encoded answer). A check that
+// names only strings and ArrayBuffers, accepts any bytes view, stops reading and parses what it has, answers an empty body,
+// or checks only the first chunk, fails one of these.
+const failedRead = [{ value: { kind: 'transient' } }, { value: { kind: 'failed' } }, { value: null }];
+const through = async (make: (text: string) => Fetcher, m: Markers) => [await settle(token(pollParams(m), limits, make(JSON.stringify(tokenAnswer(m).json)))),
+  await settle(deviceCode(true, limits, make(JSON.stringify(codeAnswer(m).json)))),
+  await settle(fetchLogin(make(JSON.stringify({ login: 'someone' })), `Bearer ${m.access}`, live(), limits))];
+const stream = (chunks: (text: string) => unknown[], type = 'application/json') => (text: string): Fetcher => async () => new Response(new ReadableStream({
+  start(controller) { for (const c of chunks(text)) controller.enqueue(c); controller.close(); },
+}) as unknown as BodyInit, { status: 200, headers: { 'content-type': type } });
+
+test.each([
+  ['a DataView', (text: string) => [new DataView(new TextEncoder().encode(text).buffer)]],
+  ['a Uint16Array', (text: string) => [new Uint16Array(new TextEncoder().encode(text.length % 2 ? `${text} ` : text).buffer)]],
+  ['a number', () => [42]],
+  ['the whole answer in bytes, then a string', (text: string) => [new TextEncoder().encode(text), 'x']],
+] as const)('a body stream that yields %s is a failed read: transient, failed at step 1, null for fetchLogin (U1-R11, calibration pack)', async (_name, chunks) => {
+  expect(await through(stream(chunks), markers())).toEqual(failedRead);
+});
+
+test('a string chunk under a form-encoded media type is a failed read too, not an unusable answer (U1-R11, calibration pack)', async () => {
+  expect(await through(stream(text => [text], 'application/x-www-form-urlencoded'), markers())).toEqual(failedRead);
+});
+
+test('a long stream of number chunks is a failed read at its first chunk, not read to its end (U1-R11, calibration pack)', async () => {
+  const m = markers(); let pulls = 0;
+  const long = (): Fetcher => async () => new Response(new ReadableStream({
+    pull(controller) { pulls++; if (pulls > 600) { controller.close(); return; } controller.enqueue(7); },
+  }) as unknown as BodyInit, { status: 200, headers: { 'content-type': 'application/json' } });
+  expect(await through(() => long(), m)).toEqual(failedRead);
+  expect(pulls).toBeLessThanOrEqual(9);
+});
+
 // The pack's row: a stream of string chunks longer than the 64 KiB bound is a failed read at its first chunk. A change that only
 // catches the concat's throw reads every chunk, since a string's missing byteLength makes the bound sum NaN; the answer is the
 // same, so the row counts the pulls.
