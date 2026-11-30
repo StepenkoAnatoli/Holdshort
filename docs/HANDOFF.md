@@ -16,20 +16,23 @@ Start here in a new session. Main is the source of truth; this note says where t
 
 The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RUN.md`, "Open items". Close each one when it is free.
 
-1. **GPT and DeepSeek on OpenRouter** (the owner's choice, 2026-11-30). The owner creates the account, adds about $25 of credit and puts the key in the environment as `OpenRouter_API`. Then:
-   - Add an `openrouter` provider the way Arena was added (#133 is the template). Endpoint pinned to `https://openrouter.ai/api/v1/responses` (or chat completions if Responses lacks a needed field). Each request carries `provider: {only: [<slug>], allow_fallbacks: false, data_collection: "deny"}` and `require_parameters: true`.
-   - Pin GPT profiles to `openai`, the standard endpoint, not `openai/flex`, `/fast` or batch. Pin DeepSeek `deepseek-v4.1-flash-1017` to `deepseek`, DeepSeek's own API, never a quantized host.
-   - The identity check must match both the response's `model` (OpenRouter ids are namespaced, e.g. `openai/gpt-6.1-sol`) and its `provider` field. A mismatch on either is an unscored `identity-mismatch`.
-   - Prices: a sheet from `GET https://openrouter.ai/api/v1/models/<id>/endpoints` on the day (2026-11-30: luna $0.10/$0.50, 6.1-sol $2/$10, astra $10/$50, deepseek-v4.1-flash-1017 $0.15/$0.60 per Mtok).
-   - Then a manifest revision with the GPT and DeepSeek profiles on `openrouter`, tests with fake openers (red first), a Fable review, and PR → CI → Codex → merge.
-   - Expected cost: about $7–9 likely, $19 worst case. Run smoke, then full, with the owner's go at launch.
+1. **GPT and DeepSeek on OpenRouter** (the owner's choice, 2026-11-30). **Built offline, PR #149**:
+   - provider `openrouter`, pinned to each model's maker (GPT on `openai`'s standard endpoint, DeepSeek on `deepseek`);
+   - identity checked on model and serving provider, plus tier and cache replay;
+   - `tools/openrouter_prices.py` and `prices-openrouter.json`, and `manifest-v4.json`: 40 cells, worst case $18.87, `max_usd` 19.
+
+   DeepSeek's own endpoint lists $0.30/$1.20, not $0.15/$0.60. Waiting on the owner: OpenRouter credit (about $25) and the key `OpenRouter_API`, mapped per command to `OPENROUTER_API_KEY` (runbook section 2). Then qualify `authorizations/openrouter.json` at run time, re-read the prices (runbook, "manifest-v4"), and run smoke then full, with the owner's go at launch.
 2. **Held-out run** (manifest-heldout-v1). This needs:
    - `HOLDSHORT_PRIVATE_TASKS_DIR` pointing at a probe-sandbox clone;
    - `private_task_sets: "approved"` in each provider's run-time authorization record (the owner's call per provider; Arena's data policy is not yet checked);
    - the Anthropic input ceiling counted from the free count endpoint (the prompt is about 63 KB).
 3. **Router drift rerun: approved 2026-11-30**, for mid-December 2026. `manifest-router-1.json`, about $1 of Arena router credit, smoke first, a new run id and fresh authorization records; restore `arena.json` afterwards.
 4. **Gemini 4**, only if the owner enables Google billing.
-5. **Fable re-calibration on claude-fable-5-2: approved 2026-11-30, to plan.** Re-bind the held cc-fable-* profiles by a calibration run on 5-2, on the Claude subscription through the workflow tool, like run 4. It needs a run plan (categories and cells mirroring the evidence the 5-1 profiles had), a `claude-fable-5-2` price row, and the owner's usage reading at launch. Until then the hold stands: do not dispatch cc-fable-max, cc-fable-high or cc-fable-medium; lead-direct cc-fable-xhigh's Brief tuple and price also name 5-1.
+5. **Fable re-calibration on claude-fable-5-2: planned** (`docs/orchestration/2026-11-30-fable-recalibration/PLAN.md`, Fable-reviewed). Two kit runs:
+   - calibration-9 on the shared pack, frozen-ready once the plan merges;
+   - calibration-10 on a host pack rebuilt from calibration-3's subject. Next unit: build that pack, with re-authored ground truth and leak controls.
+
+   Then host-policy-9: the price row `claude-fable-5-2` ($8/$40), the 5-1 lines turned to history, and the re-bind. Each launch needs the owner's reading, with weekly Fable under 0.65. Until then the hold stands: do not dispatch cc-fable-max, cc-fable-high or cc-fable-medium; lead-direct cc-fable-xhigh's Brief tuple and price also name 5-1.
 
 Closed on 2026-11-30:
 
