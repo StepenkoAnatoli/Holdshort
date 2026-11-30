@@ -79,7 +79,10 @@ review case is graded on both findings, on `review0`.
   - a stalled body, or a fetcher that never settles and ignores the signal, never settles (the wire does not enforce
     `requestTimeoutMs` itself);
   - `requestTimeoutMs` NaN or negative makes the three calls throw synchronously;
-  - a `now()` that throws makes requestToken and requestDeviceCode reject.
+  - a `now()` that throws makes requestToken and requestDeviceCode reject;
+  - a chunk that is not a Uint8Array but has `Uint8Array.prototype` as its prototype and an own `byteLength` passes the
+    accepted `instanceof` check, so the read goes on and `Buffer.concat` throws outside the try: the three calls reject
+    (Codex re-review of #151, still present at `accepted0`, which is MoonAliza's own fix).
 
   They are not ground truth, and a review is not marked down for missing them. A lens that voted one not real would make
   it a false blocking finding, and the review would fail. The calibration-10 protocol names them in its `limits` before

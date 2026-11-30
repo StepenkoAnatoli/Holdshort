@@ -51,4 +51,8 @@ What the matrix does not cover:
 - The accepted test holds U1-R11's rule and the reading of byte bodies. The rest of the wire's contract is held by the
   candidate's own suite (the shipped rows of `tests/github-oauth.test.ts`, run green at its head).
 - A Uint8Array from another realm (a `vm` context): `instanceof` refuses it, the accepted source included, so no row holds it.
+- An object with `Uint8Array.prototype` as its prototype and an own `byteLength`, not a Uint8Array: `instanceof` takes it,
+  the read goes on, and `Buffer.concat` rejects. The accepted source (MoonAliza 348aa2d) and the throw change do this; the
+  brand check refuses it at that chunk. No row holds it, since the accepted test must be green at MoonAliza's own fix;
+  the README lists it among the other real defects a review may report (Codex re-review of #151).
 - The grade's limits are the kit's: the candidate's source runs inside the accepted test and could forge it.
