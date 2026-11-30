@@ -29,8 +29,8 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
 3. **Router drift rerun: approved 2026-11-30**, for mid-December 2026. `manifest-router-1.json`, about $1 of Arena router credit, smoke first, a new run id and fresh authorization records; restore `arena.json` afterwards.
 4. **Gemini 4**, only if the owner enables Google billing.
 5. **Fable re-calibration on claude-fable-5-2: planned** (`docs/orchestration/2026-11-30-fable-recalibration/PLAN.md`, Fable-reviewed). Two kit runs:
-   - calibration-9 on the shared pack, frozen-ready once the plan merges;
-   - calibration-10 on `tools/calibration/subject-pack/host/moonaliza-t1-u1-wire/`, calibration-3's subject rebuilt as a pack (built 2026-11-30; pin, fix and review at T1; ground truth re-authored; thirteen wrong fixes graded FAIL, three pin mutants). The kit tests need `MOONALIZA_CLONE` (a MoonAliza worktree of `build/github-sign-in` with `node_modules`) to grade it.
+   - calibration-9 on the shared pack, frozen-ready (the plan merged as #150);
+   - calibration-10 on `tools/calibration/subject-pack/host/moonaliza-t1-u1-wire/`, calibration-3's subject rebuilt as a pack (merged as #151 on 2026-11-30, Codex-reviewed by hand; pin, fix and review at T1; ground truth re-authored; thirteen wrong fixes graded FAIL, three pin mutants). Disclosed, not graded: a forged-prototype chunk passes MoonAliza's own `instanceof` check, so a fix keeping it can PASS (a known false negative, pack README); the calibration-10 protocol names it and the other real defects at `review0` in its `limits`. The kit tests need `MOONALIZA_CLONE` (a MoonAliza worktree of `build/github-sign-in` with `node_modules`) to grade it.
 
    Next unit: the two protocols (`launch/protocol-cal9.json` and `-cal10.json` from the kit template), the `LaunchPacket` extension and the setups, then a freeze each.
 
