@@ -3472,13 +3472,38 @@ class RecalibrationLaunchPacket(unittest.TestCase):
                 self.assertEqual(p["accounting"]["rates_per_mtok"], {"fable": {"input": 8.0, "output": 40.0}, "opus": {"input": 4.0, "output": 20.0}})
                 limits = " ".join(p["limits"])
                 for words in ("host-declared", "ran as a candidate (opus-high) on calibration-10's subject in calibration-3",
-                              "weekly Fable 0.65", "claude-fable-5-1 evidence (calibration-1..3) does not carry over",
+                              "no launch at weekly Fable 0.65 or above", "no pair from one reading at 0.55 or above",
+                              "claude-fable-5-1 evidence (calibration-1..3) does not carry over",
                               "a cell on any model but claude-fable-5-2 is recorded and not counted", "modelled on calibration-3's subject"):
                     self.assertIn(words, limits, words)
         cal10 = " ".join(self.protocols()["cal10"]["limits"])
         for words in ("a known false negative", "a fetcher resolving undefined or null", "requestTimeoutMs NaN or negative",
                       "a now() that throws", "the forged-prototype chunk", "not like-for-like", "an eleventh for the lenses' adjudication checkout"):
             self.assertIn(words, cal10, words)
+
+    def test_cal10_limits_name_every_disclosure_of_the_pack_readme(self):
+        """Each of the pack README's other real defects at review0, and its known false negative, is in the protocol's limits:
+        a disclosure added to the README fails here until the protocol names it before the freeze (Codex review of #154)."""
+        readme = (self.PACKS["cal10"] / "README.md").read_text(encoding="utf-8").replace("`", "")
+        block = readme.split("**Other real defects at review0**", 1)[1].split("They are not ground truth", 1)[0]
+        bullets = [" ".join(b.split()) for b in re.split(r"\n  - ", block)[1:]]
+        limits = " ".join(" ".join(self.protocols()["cal10"]["limits"]).split())
+        named = {  # the README bullet's opening words -> the words the protocol's limits use for it
+            "a fetcher resolving undefined or null": "a fetcher resolving undefined or null",
+            "a stalled body, or a fetcher that never settles": "a stalled body or a fetcher that never settles",
+            "requestTimeoutMs NaN or negative": "requestTimeoutMs NaN or negative",
+            "a now() that throws": "a now() that throws",
+            "a chunk that is not a Uint8Array but has Uint8Array.prototype as its prototype": "the forged-prototype chunk",
+        }
+        self.assertEqual(len(bullets), len(named), bullets)
+        for bullet in bullets:
+            opening = next((k for k in named if bullet.startswith(k)), None)
+            self.assertIsNotNone(opening, f"a README disclosure the protocol does not name: {bullet}")
+            self.assertIn(named[opening], limits, opening)
+        self.assertIn("known false negative", readme)
+        for words in ("a known false negative", "Uint8Array.prototype as its prototype and an own byteLength", "not ground truth",
+                      "reported beside its grade, which stays the preregistered rule's"):
+            self.assertIn(words, limits, words)
 
     def launch_config(self, root: Path, tag: str, protocol: dict) -> dict:
         co = root / "launch" / "checkouts"
