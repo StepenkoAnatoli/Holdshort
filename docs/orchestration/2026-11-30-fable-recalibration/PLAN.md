@@ -127,7 +127,8 @@ Any FAIL leaves that (profile, category, tier) held, recorded, and needing two l
   LAUNCH section 6:
   - keys equal the template's, and cases equal the manifest's;
   - the launch step refuses as written, and runs one cell per profile and case under the kit test's stub harness.
-- **`LaunchPacket`** (`tools/test_calibration_kit.py`) is extended to pin the two new protocols beside run 4's five.
+- **The packet test** (`tools/test_calibration_kit.py`, `RecalibrationLaunchPacket`, beside run 4's `LaunchPacket`) pins the
+  two new protocols: `launch/protocol-cal9.json`, `launch/protocol-cal10.json` and `LAUNCH.md` (written 2026-11-30).
 - **Judging profile limits line:** `cc-opus-high`, `limitation` null (its `review@T1` rests on three accepted
   outcomes). Two `limits` entries: it is host-declared, and it was a candidate on F2's subject in calibration-3
   (decision 4).
