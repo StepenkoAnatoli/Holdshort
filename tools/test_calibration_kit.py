@@ -3390,6 +3390,140 @@ class LaunchPacket(unittest.TestCase):
 NEEDS_NODE =unittest.skipUnless(shutil.which("node"), "node is not installed: the workflow template cannot be executed here")
 
 
+RECAL = ROOT / "docs" / "orchestration" / "2026-11-30-fable-recalibration"
+RECAL_MARKERS = {  # the seven fields run 4 LAUNCH section 4 leaves to the freeze, and the kind of each marker
+    "frozen_at": "BLANK", "revision": "FILL", "relayed_operator_text.text": "BLANK", "relayed_operator_text.statement": "BLANK",
+    "usage_window_readings.before": "BLANK", "usage_window_readings.after": "BLANK",
+    "sources.run.js (the filled template, kept outside the evidence folder)": "DERIVED",
+}
+RECAL_STATEMENT = "the harness relays this operator text into every worker; the candidate preamble reconciles it"
+
+
+def json_markers(v, at="") -> dict[str, str]:
+    """{path: marker kind} for every string holding a {{...}} marker, keys included."""
+    out = {}
+    if isinstance(v, str):
+        m = re.match(r"\{\{(\w+)", v)
+        if "{{" in v:
+            out[at] = m.group(1) if m else "?"
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            if "{{" in k:
+                out[f"{at}.{k}".lstrip(".")] = "key"
+            out.update(json_markers(x, f"{at}.{k}".lstrip(".")))
+    elif isinstance(v, list):
+        for i, x in enumerate(v):
+            out.update(json_markers(x, f"{at}[{i}]"))
+    return out
+
+
+class RecalibrationLaunchPacket(unittest.TestCase):
+    """The Fable re-calibration's launch packet (launch/protocol-cal9.json and -cal10.json, LAUNCH.md) names the packs and
+    the kit as they are in this tree, holds exactly the seven freeze markers, and launches as written only once frozen
+    (LAUNCH section 6)."""
+    PACKS = {"cal9": KIT / "subject-pack" / "shared", "cal10": KIT / "subject-pack" / "host" / "moonaliza-t1-u1-wire"}
+
+    def protocols(self) -> dict[str, dict]:
+        found = sorted(p.name for p in (RECAL / "launch").glob("protocol-*.json"))
+        self.assertEqual(found, ["protocol-cal10.json", "protocol-cal9.json"])
+        return {t: json.loads((RECAL / "launch" / f"protocol-{t}.json").read_text(encoding="utf-8")) for t in self.PACKS}
+
+    def test_keys_equal_the_template_and_the_markers_are_the_seven(self):
+        t = json.loads((KIT / "protocol.template.json").read_text(encoding="utf-8"))
+        t.pop("_lineage")
+        t["relayed_operator_text"].pop("_fill")
+        for tag, p in self.protocols().items():
+            with self.subTest(tag):
+                self.assertEqual(list(p), list(t))
+                for k in ("subject_pack", "relayed_operator_text", "usage_window_readings", "classification", "judging_profile", "accounting"):
+                    self.assertEqual(sorted(p[k]), sorted(t[k]), k)
+                self.assertEqual({c["id"]: sorted(c) for c in p["cases"]}, {c["id"]: sorted(c) for c in t["cases"]})
+                self.assertEqual(json_markers(p), RECAL_MARKERS)
+                self.assertEqual((p["status"], p["run_id"], p["amendments"], p["retry_limit"], p["runs_per_profile_per_task"]), ("frozen", None, [], 0, 1))
+                self.assertEqual(p["classification"], t["classification"])
+
+    def test_hashes_and_cases_are_the_packs_and_the_launch_table_lists_each_base(self):
+        table = (RECAL / "LAUNCH.md").read_text(encoding="utf-8")
+        for tag, p in self.protocols().items():
+            pack = self.PACKS[tag]
+            m = json.loads((pack / "manifest.json").read_text(encoding="utf-8"))
+            with self.subTest(tag):
+                rel = (pack / "manifest.json").relative_to(ROOT).as_posix()
+                self.assertEqual(p["subject_pack"], {"pack": m["pack"], "pack_version": m["pack_version"], "kind": m["kind"],
+                                                     "manifest_sha256": text_hash(pack / "manifest.json")})
+                files = {k for k in p["sources"] if not k.startswith("run.js")}
+                self.assertIn(rel, files)
+                for name in files:
+                    self.assertEqual(p["sources"][name], text_hash(ROOT / name), name)
+                self.assertEqual([c["id"] for c in p["cases"]], ["pin", "fix", "review"])
+                for c in p["cases"]:
+                    mc = m["cases"][c["id"]]
+                    self.assertEqual((c["base"], c["tier"], c["category"], c["pass_rule"]), (mc["base"], mc["tier"], mc["category"], mc["pass_rule"]))
+                    self.assertIn(f"`{c['base']}`", table)
+
+    def test_profiles_judge_and_rates_are_the_plans(self):
+        for tag, p in self.protocols().items():
+            with self.subTest(tag):
+                self.assertEqual(p["profiles"], [{"key": f"fable-{e}", "model": "fable", "effort": e} for e in ("medium", "high", "xhigh")])
+                self.assertEqual(p["review_only_profiles"], [{"key": "fable-max", "model": "fable", "effort": "max"}])
+                j = p["judging_profile"]
+                self.assertEqual((j["key"], j["model"], j["effort"], j["limitation"]), ("opus-high", "opus", "high", None))
+                self.assertIn("cc-opus-high (claude-opus-5-5, high) review@T1", j["qualification"])
+                self.assertEqual(p["accounting"]["rates_per_mtok"], {"fable": {"input": 8.0, "output": 40.0}, "opus": {"input": 4.0, "output": 20.0}})
+                limits = " ".join(p["limits"])
+                for words in ("host-declared", "ran as a candidate (opus-high) on calibration-10's subject in calibration-3",
+                              "weekly Fable 0.65", "claude-fable-5-1 evidence (calibration-1..3) does not carry over",
+                              "a cell on any model but claude-fable-5-2 is recorded and not counted", "modelled on calibration-3's subject"):
+                    self.assertIn(words, limits, words)
+        cal10 = " ".join(self.protocols()["cal10"]["limits"])
+        for words in ("a known false negative", "a fetcher resolving undefined or null", "requestTimeoutMs NaN or negative",
+                      "a now() that throws", "the forged-prototype chunk", "not like-for-like", "an eleventh for the lenses' adjudication checkout"):
+            self.assertIn(words, cal10, words)
+
+    def launch_config(self, root: Path, tag: str, protocol: dict) -> dict:
+        co = root / "launch" / "checkouts"
+        cfg = run_config(root / "launch", **{"pack_dir": str(self.PACKS[tag]), "checkout_root": str(co),
+                                              "adjudication_checkout": str(co / f"{tag}-adjudication"), "run_tag": tag})
+        cfg["manifest"] = json.loads((self.PACKS[tag] / "manifest.json").read_text(encoding="utf-8"))
+        cfg["protocol"] = {k: v for k, v in copy.deepcopy(protocol).items() if k != "sources"}
+        return cfg
+
+    @NEEDS_NODE
+    def test_the_launch_refuses_as_written_and_runs_one_cell_per_profile_and_case_once_frozen(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for tag, p in self.protocols().items():
+            root = Path(tmp.name) / tag
+            root.mkdir()
+            with self.subTest(tag, step="as written"):
+                out = execute_template(self.launch_config(root, tag, p), root)
+                self.assertIn("frozen_at", out["error"] or "")
+                self.assertEqual(out["calls"], [])
+            filled = copy.deepcopy(p)
+            filled["frozen_at"] = "2026-12-01T00:00:00Z"
+            filled["revision"] = "0" * 40
+            filled["relayed_operator_text"]["text"] = "Weekly (all models): 40% used\nWeekly Fable: 20% used\ngo"
+            filled["usage_window_readings"] = {"before": "test reading", "after": "taken after the run with nothing in flight; recorded by amendment"}
+            with self.subTest(tag, step="statement unfilled"):
+                out = execute_template(self.launch_config(root, tag, filled), root)
+                self.assertIn("relayed_operator_text.statement", out["error"] or "")
+                self.assertEqual(out["calls"], [])
+            filled["relayed_operator_text"]["statement"] = RECAL_STATEMENT
+            with self.subTest(tag, step="filled"):
+                out = execute_template(self.launch_config(root, tag, filled), root)
+                self.assertIsNone(out["error"], out["error"])
+                cells = {c["label"]: c for c in out["calls"] if c["label"].split(":")[0] in ("pin", "fix", "review")}
+                want = [f"{c}:fable-{e}" for c in ("pin", "fix", "review") for e in ("medium", "high", "xhigh")] + ["review:fable-max"]
+                self.assertEqual(sorted(cells), sorted(want))
+                for label, c in cells.items():
+                    self.assertEqual((c["model"], c["effort"]), ("fable", label.split("-")[-1]), label)
+                    self.assertIn("Weekly Fable: 20% used", c["prompt"], label)
+                    self.assertIn(str(root / "launch" / "checkouts" / f"{tag}-{label.replace(':', '-')}"), c["prompt"], label)
+                judges = [c for c in out["calls"] if c["label"].split(":")[0] in ("grade", "cluster", "lens")]
+                self.assertTrue(judges)
+                self.assertEqual({(c["model"], c["effort"]) for c in judges}, {("opus", "high")})
+
+
 class RunTemplate(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
