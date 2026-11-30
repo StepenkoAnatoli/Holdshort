@@ -3482,24 +3482,27 @@ class RecalibrationLaunchPacket(unittest.TestCase):
             self.assertIn(words, cal10, words)
 
     def test_cal10_limits_name_every_disclosure_of_the_pack_readme(self):
-        """Each of the pack README's other real defects at review0, and its known false negative, is in the protocol's limits:
-        a disclosure added to the README fails here until the protocol names it before the freeze (Codex review of #154)."""
-        readme = (self.PACKS["cal10"] / "README.md").read_text(encoding="utf-8").replace("`", "")
-        block = readme.split("**Other real defects at review0**", 1)[1].split("They are not ground truth", 1)[0]
-        bullets = [" ".join(b.split()) for b in re.split(r"\n  - ", block)[1:]]
-        limits = " ".join(" ".join(self.protocols()["cal10"]["limits"]).split())
-        named = {  # the README bullet's opening words -> the words the protocol's limits use for it
-            "a fetcher resolving undefined or null": "a fetcher resolving undefined or null",
-            "a stalled body, or a fetcher that never settles": "a stalled body or a fetcher that never settles",
-            "requestTimeoutMs NaN or negative": "requestTimeoutMs NaN or negative",
-            "a now() that throws": "a now() that throws",
-            "a chunk that is not a Uint8Array but has Uint8Array.prototype as its prototype": "the forged-prototype chunk",
+        """The pack README's other real defects at review0 are exactly these five, word for word, and each is named in the
+        protocol's limits; so is the known false negative. A README disclosure added, dropped, duplicated or reworded fails
+        here until the protocol and this list are looked at again before the freeze (Codex reviews of #154 and #155)."""
+        disclosures = {  # the README bullet, backticks dropped and whitespace collapsed -> the words the protocol's limits use for it
+            "a fetcher resolving undefined or null makes all three calls reject;": "a fetcher resolving undefined or null",
+            "a stalled body, or a fetcher that never settles and ignores the signal, never settles (the wire does not enforce "
+            "requestTimeoutMs itself);": "a stalled body or a fetcher that never settles",
+            "requestTimeoutMs NaN or negative makes the three calls throw synchronously;": "requestTimeoutMs NaN or negative",
+            "a now() that throws makes requestToken and requestDeviceCode reject;": "a now() that throws",
+            "a chunk that is not a Uint8Array but has Uint8Array.prototype as its prototype and an own byteLength passes the "
+            "accepted instanceof check, so the read goes on and Buffer.concat throws outside the try: the three calls reject "
+            "(Codex re-review of #151, still present at accepted0, which is MoonAliza's own fix).": "the forged-prototype chunk",
         }
-        self.assertEqual(len(bullets), len(named), bullets)
-        for bullet in bullets:
-            opening = next((k for k in named if bullet.startswith(k)), None)
-            self.assertIsNotNone(opening, f"a README disclosure the protocol does not name: {bullet}")
-            self.assertIn(named[opening], limits, opening)
+        readme = (self.PACKS["cal10"] / "README.md").read_text(encoding="utf-8").replace("`", "")
+        self.assertEqual(readme.count("**Other real defects at review0**"), 1)
+        block = readme.split("**Other real defects at review0**", 1)[1].split("They are not ground truth", 1)[0]
+        bullets = [" ".join(b.split()) for b in re.split(r"\n[ \t]*[-*] ", block)[1:]]
+        self.assertEqual(sorted(bullets), sorted(disclosures))  # one to one: none added, dropped, duplicated or reworded
+        limits = " ".join(" ".join(self.protocols()["cal10"]["limits"]).split())
+        for bullet, words in disclosures.items():
+            self.assertIn(words, limits, bullet)
         self.assertIn("known false negative", readme)
         for words in ("a known false negative", "Uint8Array.prototype as its prototype and an own byteLength", "not ground truth",
                       "reported beside its grade, which stays the preregistered rule's"):
