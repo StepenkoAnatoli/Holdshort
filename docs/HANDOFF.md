@@ -45,7 +45,15 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
    (`classification.caller_input`, copied from `tools/calibration/caller-input.md`), and the reviewers, the grader and
    the lenses get the same text; prong 3's promises hold for every admissible input. It is a precondition of
    any later Fable review run (two later passes on two tasks), and later review grades are not like-for-like with
-   calibration-1..10.
+   calibration-1..10. Merged as #160. Open: widening the wire pack's declaration to a fetcher that resolves `undefined`
+   or `null` (`tools/calibration/subject-pack/host/caller-input.md`) is the lead's call, before a freeze.
+6. **Reliability-first proposal (the owner's, 2026-12-01): the owner decides the direction** (ADR-0004, `proposed`).
+   Tested first. `host_watchdog` killed only the direct child on a timeout ("session killed"), hung on Windows,
+   held all output in memory, and exited 1 ("repair granted") on a launch error. Fixed in Python
+   (`tools/host_execution.py`, #159), proved on Linux, macOS and Windows CI. No Rust runner: Python met every case CI
+   can test. Open gaps (ADR-0004): a killed watchdog leaves its tree running; stderr alone and an invalid `--timeout`
+   are not tested; `skills/holdshort/references/host-hil-policy.md` (a frozen comparison policy source) still assigns
+   descendant cleanup to the host.
 
 Closed on 2026-11-30:
 
