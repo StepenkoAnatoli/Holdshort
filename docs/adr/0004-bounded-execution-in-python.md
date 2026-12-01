@@ -30,7 +30,7 @@ The same pull request fixed them in Python, in `tools/host_execution.py`, and th
 platforms on the final head (`b6a68c1`): Linux 10 of 10, macOS 9 of 9 and Windows 7 of 7 applicable cases (the others
 skipped by platform: W4f is Linux only, W4w Windows only, and W3, W4 and W9 POSIX only).
 
-## Decision (proposed)
+## Decision
 
 1. **Execution stays in Python.** `tools/host_execution.py` runs one already-authorized command. No Rust runner is
    added: every M1 acceptance case below that a platform allows is met in Python on that platform's CI. The proposal's
@@ -59,11 +59,13 @@ skipped by platform: W4f is Linux only, W4w Windows only, and W3, W4 and W9 POSI
      - Linux: a new session, and the supervisor as a child subreaper, so a descendant that left the group is still
        found. Cleanup is verified only when the kernel reports the supervisor has no child left (`waitid` with
        `WNOWAIT`): as a subreaper, no child means no descendant. An empty `/proc` scan is not taken for proof. A
-       supervisor that had a child before the command reports "not verified".
+       supervisor that had a child before the command reports "not verified". (Since ADR-0005 a keeper process is the
+       subreaper and runs this cleanup, so the supervisor's own children no longer matter.)
      - Windows: a Job Object, assigned while the command is suspended. Breakaway is refused. Cleanup is verified. A
        command that cannot be assigned or resumed is terminated unrun within a bounded wait.
      - macOS: the process group only. Cleanup is not verified.
-   - **No wait without a limit.** A run returns at most five grace periods past its deadline on POSIX and four on
+   - **No wait without a limit.** A run returns at most five grace periods past its deadline on POSIX (six since
+     ADR-0005, for a keeper that reports late) and four on
      Windows, whatever a descendant holds open.
 4. **Repositioning Holdshort is not decided here.** Today Holdshort is "a routing policy: advisory and stateless"
    (README). Becoming "a reliability and control system for AI coding agents" changes what the project is, and that
@@ -90,7 +92,7 @@ skipped by platform: W4f is Linux only, W4w Windows only, and W3, W4 and W9 POSI
 | concurrent executions | W8 | pass on all three |
 | secret-shaped output | W7 (the tail is redacted in the state and the package) | pass on all three |
 | a descendant leaves the containment (not in the proposal's list) | W4 (`setsid`): Linux killed and verified, macOS reported not verified (and the process does survive there); W4f (Linux): an escaped descendant that keeps forking during cleanup leaves nothing when verified; W4w (Windows breakaway): refused and killed | pass |
-| a failure inside the runner (not in the proposal's list) | `test_host_execution_failures.py`, failures injected: F1 a live descendant the `/proc` scan misses is never "verified"; F5 a supervisor with another child reports "not verified" and leaves that child's status alone; F2-F4 a Windows setup failure terminates the command unrun within a bounded wait | pass (F1, F2 and F5 failed on the first version, GPT review of #159) |
+| a failure inside the runner (not in the proposal's list) | `test_host_execution_failures.py`, failures injected: F1 a live descendant the `/proc` scan misses is never "verified"; F5 a supervisor with another child reports "not verified" and leaves that child's status alone; F2-F4 a Windows setup failure terminates the command unrun within a bounded wait | pass (F1, F2 and F5 failed on the first version, GPT review of #159). Since ADR-0005 the keeper runs the check, so F5 expects a verified cleanup |
 
 ## Consequences
 

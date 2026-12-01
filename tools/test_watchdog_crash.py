@@ -2,8 +2,8 @@
 """host_watchdog when the supervisor itself dies, or two supervisors meet on one task (ADR-0005).
 
 Each case drives the watchdog CLI as a host does and checks what is left running and what the next invocation does.
-Written red first against main at b571add, where a killed watchdog left its whole command tree running and wrote
-nothing, so the next invocation launched the task again:
+C1 to C5 were written red first against 5e38295 (main at b571add with #162's usage-error fix), where a killed watchdog
+left its whole command tree running and wrote nothing, so the next invocation launched the task again:
 
   C1. the watchdog is killed hard (SIGKILL; TerminateProcess on Windows) mid-run: the command and its grandchild are
       dead within 10 s
@@ -13,8 +13,16 @@ nothing, so the next invocation launched the task again:
   C4. while one supervisor runs a task, a second invocation on its state refuses with exit 3, launches nothing, and
       leaves the first to finish and record its attempt
   C5. a command that exits normally still leaves a detached background child running, as before (no new killing)
-  C6. the keeper between the supervisor and the command is invisible in the result: the command's exit status, its
-      death by a signal (POSIX), and its stdout and stderr come back exactly as the command produced them
+
+Added after the review of the first ADR-0005 version, each failing on that version:
+
+  C6. the keeper between the supervisor and the command is invisible: the command's exit status, its death by a
+      signal (SIGKILL too, which that version reported as 137), and its stdout and stderr come back as the command
+      produced them; and on POSIX the command still leads its own process group, so a command that ignores SIGINT or
+      SIGHUP and sends it to its own group goes on and exits 0 (that version's keeper, in the command's group, died of
+      it or killed the tree)
+  C7. the watchdog is killed after the command exited while a descendant still holds the output pipes (the run is not
+      over until they close): the descendant is dead within 10 s (that version's keeper had already exited)
 """
 from __future__ import annotations
 
@@ -162,9 +170,26 @@ class Crash(unittest.TestCase):
     def test_c6_the_keeper_is_invisible_in_the_result(self):
         r = self.run_direct("import sys; print('to out'); print('to err', file=sys.stderr); sys.exit(7)")
         self.assertEqual((r["rc"], r["out"], r["err"], r["timed_out"]), (7, "to out\n", "to err\n", False))
-        if not WINDOWS:
-            r = self.run_direct("import os, signal; os.kill(os.getpid(), signal.SIGTERM)")
-            self.assertEqual((r["rc"], r["out"], r["err"]), (-signal.SIGTERM, "", ""))
+        if WINDOWS:
+            return
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            r = self.run_direct(f"import os; os.kill(os.getpid(), {int(sig)})")
+            self.assertEqual((r["rc"], r["out"], r["err"]), (-sig, "", ""), sig.name)
+        r = self.run_direct("import os; print(os.getpgrp() == os.getpid(), os.getsid(0) == os.getpid())")
+        self.assertEqual(r["out"], "True True\n", "the command no longer leads its own session and process group")
+        for sig in (signal.SIGINT, signal.SIGHUP):
+            r = self.run_direct(f"import os, signal, time; signal.signal({int(sig)}, signal.SIG_IGN); "
+                                f"os.killpg(os.getpgrp(), {int(sig)}); time.sleep(0.5); print('survived')")
+            self.assertEqual((r["rc"], r["out"], r["timed_out"]), (0, "survived\n", False), sig.name)
+
+    def test_c7_a_watchdog_killed_while_a_descendant_holds_the_pipes_leaves_it_dead(self):
+        p = self.start("drain", 120, self.tree("orphan"))
+        child, grand = self.pids_of_tree()
+        self.assertTrue(gone_within(child, 30), "the command never exited")
+        time.sleep(0.5)  # the run is now waiting for the pipes the grandchild holds
+        self.assertTrue(alive(grand))
+        self.kill_hard(p)
+        self.assertTrue(gone_within(grand, 10), f"the grandchild {grand} holding the pipes survived its supervisor")
 
 
 if __name__ == "__main__":

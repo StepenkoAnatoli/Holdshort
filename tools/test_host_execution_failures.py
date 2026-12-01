@@ -10,14 +10,17 @@ the run reports and what is left running. Written red first against 2affcda/f4d2
       bounded time, with the command terminated and never run (2affcda waited without a limit on the suspended process).
   F3. Windows: resuming fails (TerminateJobObject works): the command is not run and is terminated.
   F4. Windows: AssignProcessToJobObject fails: the command is not run, is terminated, and the run returns in bounded time.
-  F5. Linux: a command started while the supervisor already has a child of its own cannot be verified by "this process
-      has no children", so the cleanup is "not verified", and the other child is neither killed nor reaped.
+  F5. Linux: a supervisor that already has a child of its own. Before ADR-0005 the supervisor ran the cleanup check and
+      could only report "not verified"; since then the keeper, whose only children are the command's tree, runs it, so
+      the cleanup is verified, and the supervisor's other child is neither killed nor reaped.
 
-Added with ADR-0005 (the keeper and the Job Object's kill-on-close limit):
+Added with ADR-0005 (the keeper, and the Job Object's kill-on-close limit). F1's fault is now injected into the keeper,
+the process that runs the scan:
 
-  F6. POSIX: the keeper starts the command and its grandchild, then ends without saying whether the command started.
-      The run refuses (LaunchError) and kills the keeper's whole process group: neither the command nor its grandchild
-      is left running.
+  F6. POSIX, at the watchdog: a keeper that starts the command, then ends without saying whether it started. The
+      command may have run, so the watchdog stops the task as "outcome unknown" (exit 2), not "nothing ran" (exit 3,
+      which let the next invocation run it again: the review of the first ADR-0005 version), and a second invocation
+      does not start it again. The keeper's process group, the command's tree with it here, is killed.
   F7. Windows: the Job Object cannot be given its kill-on-close limit: the command is not run (it is never created).
 """
 from __future__ import annotations
@@ -48,25 +51,25 @@ case, d, tree = sys.argv[2], sys.argv[3], sys.argv[4]
 started = time.monotonic()
 cmd = [sys.executable, tree, d, "setsid" if case in ("hidden", "busy") else "plain"]
 pid_seen = []
-if case == "hidden":
-    real = he._proc_table
-    def table():
-        t = real()
-        p = os.path.join(d, "grandchild.pid")
-        hide = int(open(p).read()) if os.path.exists(p) else None
-        return {k: v for k, v in t.items() if k != hide}
-    he._proc_table = table
+if case == "hidden":  # the keeper runs the scan: a keeper whose /proc scan cannot see the grandchild
+    fake = os.path.join(d, "hidden_keeper.py")
+    with open(fake, "w") as f:
+        f.write("import os, sys\n"
+                f"sys.path.insert(0, {sys.argv[1]!r})\n"
+                "import host_execution as he\n"
+                "real = he._proc_table\n"
+                "def table():\n"
+                "    t = real()\n"
+                f"    p = os.path.join({d!r}, 'grandchild.pid')\n"
+                "    hide = int(open(p).read()) if os.path.exists(p) else None\n"
+                "    return {k: v for k, v in t.items() if k != hide}\n"
+                "he._proc_table = table\n"
+                "import host_keeper\n"
+                "sys.exit(host_keeper.main(sys.argv[1:]))\n")
+    he.KEEPER = fake
 if case == "busy":
     import subprocess
     other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-if case == "silent-keeper":  # a keeper that starts the tree, waits for the grandchild, and exits without a report
-    fake = os.path.join(d, "silent_keeper.py")
-    with open(fake, "w") as f:
-        f.write("import os, subprocess, sys, time\n"
-                "subprocess.Popen(sys.argv[4:])\n"
-                "while not os.path.exists(os.path.join(sys.argv[6], 'grandchild.pid')):\n"
-                "    time.sleep(0.02)\n")
-    he.KEEPER = fake
 if case in ("resume", "resume-terminate", "assign", "kill-on-close"):
     real_win32 = he._win32
     real_popen = he.subprocess.Popen
@@ -96,7 +99,7 @@ out = {"case": case}
 try:
     r = he.run(cmd, 3.0, grace_s=1.0)
     out.update(cleanup=r.cleanup, detail=r.cleanup_detail, timed_out=r.timed_out)
-except OSError as e:
+except (OSError, he.OutcomeUnknown) as e:
     out.update(error=type(e).__name__, message=str(e))
 out["seconds"] = time.monotonic() - started
 out["pids"] = pid_seen
@@ -105,6 +108,29 @@ if case == "busy":
     other.kill()
     out["other_status"] = other.wait(timeout=10)
 print(json.dumps(out))
+'''
+
+# runs in a child process: host_watchdog twice on one task, with a keeper that starts the command tree (in its own
+# process group), counts its own launches, waits for the grandchild, and exits without a report
+SILENT = r'''
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+import host_execution as he
+import host_watchdog as wd
+d, tree = sys.argv[2], sys.argv[3]
+fake = os.path.join(d, "silent_keeper.py")
+with open(fake, "w") as f:
+    f.write("import os, subprocess, sys, time\n"
+            f"open({os.path.join(d, 'launches')!r}, 'a').write('x')\n"
+            "subprocess.Popen(sys.argv[4:])\n"
+            f"while not os.path.exists({os.path.join(d, 'grandchild.pid')!r}):\n"
+            "    time.sleep(0.02)\n")
+he.KEEPER = fake
+argv = ["--task-id", "silent", "--state", os.path.join(d, "state.json"), "--timeout", "30",
+        "--escalation-out", os.path.join(d, "esc.json"), "--", sys.executable, tree, d, "plain"]
+first = wd.main(argv)
+second = wd.main(argv)
+print(json.dumps({"first": first, "second": second}))
 '''
 
 
@@ -156,12 +182,12 @@ class Failures(unittest.TestCase):
         self.assertTrue(alive(pid), "the hidden process is still alive, so 'failed' is the true report")
 
     @unittest.skipUnless(LINUX, "the subreaper is Linux")
-    def test_f5_a_supervisor_with_another_child_reports_not_verified_and_leaves_that_child_alone(self):
+    def test_f5_a_supervisor_with_another_child_still_verifies_and_leaves_that_child_alone(self):
         r = self.harness("busy")
         self.assertIsNotNone(r, "the run did not return")
-        self.grandchild()
-        self.assertEqual(r["cleanup"], "not-verified", r)
-        self.assertIn("other children", r["detail"])
+        pid = self.grandchild()
+        self.assertEqual(r["cleanup"], "verified", r)
+        self.assertFalse(alive(pid), "the escaped grandchild survived a verified cleanup")
         self.assertTrue(r["other_alive"], "the supervisor's other child was killed")
         self.assertEqual(r["other_status"], -9, "the other child's exit status was taken from its own Popen")
 
@@ -193,12 +219,18 @@ class Failures(unittest.TestCase):
         self.assertIsNone(self.grandchild(), "the command ran")
 
     @unittest.skipIf(WINDOWS, "the keeper is POSIX")
-    def test_f6_a_keeper_that_never_reports_has_its_whole_group_killed(self):
-        r = self.harness("silent-keeper", wait=60)
-        self.assertIsNotNone(r, "the run did not return")
-        self.assertEqual(r.get("error"), "LaunchError", r)
-        self.assertIn("ended without reporting", r["message"])
-        self.assertLess(r["seconds"], 30, r)
+    def test_f6_a_keeper_that_never_reports_stops_the_task_as_outcome_unknown(self):
+        (self.dir / "silent.py").write_text(SILENT, encoding="utf-8")
+        done = subprocess.run([sys.executable, str(self.dir / "silent.py"), str(TOOLS), str(self.dir), str(self.dir / "tree.py")],
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        r = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual((r["first"], r["second"]), (2, 2), done.stderr)
+        self.assertEqual((self.dir / "launches").read_text(), "x", "the task was started again")
+        state = json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
+        self.assertIn("outcome unknown", state["terminal_reason"])
+        self.assertNotIn("in_flight", state)
+        self.assertEqual(state["history"], [], "an attempt with no known outcome was recorded as one")
         grand = self.grandchild()
         self.assertIsNotNone(grand, "the fake keeper's command never started")
         child = int((self.dir / "child.pid").read_text())

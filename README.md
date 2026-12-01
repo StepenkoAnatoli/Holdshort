@@ -185,7 +185,7 @@ could verify:
 
 | Platform | How the tree is contained | Reason on timeout |
 |---|---|---|
-| Linux | own process group; the supervisor is a child subreaper, so a descendant that calls `setsid` is still found | `process tree killed, cleanup verified` |
+| Linux | own process group; a keeper process between the supervisor and the command is a child subreaper, so a descendant that calls `setsid` is still found | `process tree killed, cleanup verified` |
 | Windows | a Job Object, assigned before the command runs | `process tree killed, cleanup verified` |
 | macOS | own process group; a descendant that leaves it cannot be seen | `process group killed, cleanup not verified (...)` |
 
@@ -205,14 +205,17 @@ next invocation for that task then stops with `supervisor interrupted: ...`
 unknown. One supervisor runs a task at a time: a second invocation on the same
 state file exits `3` while the first holds `<state>.lock`. See
 [ADR-0005](docs/adr/0005-supervisor-death-and-one-supervisor-per-task.md);
-`tools/test_watchdog_crash.py` proves it on the same three platforms.
+`tools/test_watchdog_crash.py` tests it on the same three platforms in CI. If
+the supervisor cannot tell whether the command started or how it ended (its
+keeper process ended early), the task stops with `outcome unknown: ...`
+(exit `2`), never as "nothing ran".
 
 | Exit code | Meaning |
 | --- | --- |
 | `0` | The supervised command succeeded. The host still owns the task's full acceptance checks. |
 | `1` | One corrective attempt is granted within the original allowance. The host decides and performs the repair. |
 | `2` | Terminal stop: `blocked` by default, or `needs-human` when explicitly requested. |
-| `3` | Invalid configuration or unreadable state; execution is refused. |
+| `3` | Invalid configuration, unreadable state, a command that cannot be launched, or another supervisor already running this task; execution is refused. |
 
 This tool supervises one command per invocation. A host integration must supply
 current budget counters and enforce model dispatch, reservations, and descendant

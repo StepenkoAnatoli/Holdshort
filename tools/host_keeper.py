@@ -1,28 +1,26 @@
 #!/usr/bin/env python3
 """The keeper between host_execution and the command, on POSIX (ADR-0005).
 
-host_execution starts this process as the leader of a new session. The keeper starts the command as its child, in the
-same session and process group, and waits for it. Its one extra job is to outlive its supervisor by a moment: when the
-supervisor (host_watchdog) dies, even by SIGKILL, the keeper kills the whole command tree and exits, so nothing the
-command started keeps running without a supervisor.
+host_execution starts this process in a new session of its own, with two private pipes: REPORT, which the keeper
+writes, and CONTROL, which only the supervisor (the host_watchdog process) holds open for writing. The keeper:
 
-- Linux: the kernel sends the keeper SIGTERM when the supervisor thread that started it ends (PR_SET_PDEATHSIG), and
-  the keeper is a child subreaper (PR_SET_CHILD_SUBREAPER), so a descendant that left the process group is still its
-  descendant and is found in /proc and killed.
-- macOS: there is no parent-death signal; the keeper checks every 0.1 s whether its parent changed. A descendant that
-  left the process group cannot be found there and survives: the same limit host_execution reports on a timeout.
+1. becomes a child subreaper (Linux), then starts the command in a new session, so the command leads its own process
+   group exactly as it did when the supervisor started it directly: a signal the command sends to its own group never
+   reaches the keeper;
+2. reports {"pid": ...}, or {"error": ...} with the OSError's errno, strerror and filename when the command could not
+   start (nothing ran), then points its own stdin, stdout and stderr at /dev/null, so that only the command's tree
+   holds the supervisor's output pipes;
+3. reports {"exit": status} when the command ends (a negative status is the signal that killed it, as Popen gives it),
+   and reaps every child it adopted as a subreaper;
+4. obeys CONTROL: "terminate <grace>" runs host_execution's timeout cleanup on the command's tree (SIGTERM, the grace
+   period, SIGKILL, and on Linux the /proc sweep and the kernel's "no child left" check) and reports {"cleanup",
+   "detail", "exit"}; "done" ends the keeper and leaves alone whatever still runs (a detached background child after a
+   normal exit);
+5. when CONTROL reaches end of file without "done", the supervisor is gone (killed, crashed, interrupted): the keeper
+   kills the command's group and, on Linux, every descendant it can find, then exits. This holds at any point after
+   the command started, also after the command exited while a descendant still holds the output pipes.
 
-The keeper is single-threaded and sleeps in select() on its signal wakeup pipe, so a SIGCHLD (the command ended) or a
-SIGTERM wakes it at once. A SIGTERM while the supervisor is alive is the supervisor's own group signal on a timeout:
-the command received it too, and the keeper goes on waiting for the command, so the supervisor's SIGTERM -> grace ->
-SIGKILL sequence and the exit status it sees are what they were before the keeper existed.
-
-The keeper reports one JSON line on the status descriptor the supervisor passes: {"pid": <command pid>} once the
-command started, or {"error": .., "errno": .., "strerror": .., "filename": ..} when it could not start (nothing ran).
-It writes nothing to stdout or stderr, which belong to the command. It exits with the command's status, and when the
-command died of a signal it dies of the same signal (without a core file).
-
-usage: host_keeper.py STATUS_FD SUPERVISOR_PID -- COMMAND...
+usage: host_keeper.py REPORT_FD CONTROL_FD -- COMMAND...
 """
 from __future__ import annotations
 
@@ -34,126 +32,103 @@ import subprocess
 import sys
 import time
 
-LINUX = sys.platform.startswith("linux")
-if LINUX:
-    from host_execution import _descendants, _proc_table  # the same /proc walk the supervisor uses
-
-
-def _prctl(option: int, arg: int) -> bool:
-    try:
-        import ctypes
-        return ctypes.CDLL(None, use_errno=True).prctl(option, arg, 0, 0, 0) == 0
-    except (OSError, AttributeError):
-        return False
-
-
-def _kill_tree() -> None:
-    """The supervisor is gone: kill every descendant (on Linux through /proc, the ones that left the group included),
-    then the keeper's own process group, the keeper with it. Never returns."""
-    if LINUX:
-        me = os.getpid()
-        deadline = time.monotonic() + 5
-        try:
-            while time.monotonic() < deadline:
-                live = _descendants(_proc_table(), me, set())
-                if not live:
-                    break
-                for pid in live:
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        pass
-                try:  # reap this process's zombie children (orphans re-parented here); nothing else waits for them now
-                    while os.waitpid(-1, os.WNOHANG)[0]:
-                        pass
-                except ChildProcessError:
-                    pass
-                time.sleep(0.02)
-        except Exception:  # noqa: BLE001 - the group kill below still runs
-            pass
-    try:
-        os.killpg(os.getpgrp(), signal.SIGKILL)
-    finally:
-        os._exit(137)
+import host_execution as he
 
 
 def _report(fd: int, record: dict) -> None:
-    """One JSON line to the supervisor, then the descriptor is closed. A supervisor that is already gone cannot read
-    it (EPIPE); the loop then finds the keeper orphaned and kills the tree."""
     try:
         os.write(fd, (json.dumps(record) + "\n").encode("utf-8"))
-    except OSError:
-        pass
-    try:
-        os.close(fd)
-    except OSError:
+    except OSError:  # the supervisor is gone; CONTROL's end of file says so too
         pass
 
 
-def _die_like(rc: int) -> int:
-    """Exit as the command did: with its status, or by the signal that killed it (core files off)."""
-    if rc >= 0:
-        return rc
-    sig = -rc
-    try:
-        import resource
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    except (ImportError, ValueError, OSError):
-        pass
-    try:
-        signal.signal(sig, signal.SIG_DFL)
-        os.kill(os.getpid(), sig)
-        time.sleep(1)
-    except (OSError, ValueError):
-        pass
-    return 128 + sig
+def _reap(proc: subprocess.Popen) -> None:
+    """Reap every child that has exited: the command (its status kept for its Popen) and the orphans this process
+    adopted as a subreaper. The keeper has no other child to protect."""
+    while True:
+        try:
+            pid, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid == 0:
+            return
+        if pid == proc.pid and proc.returncode is None:
+            proc.returncode = os.waitstatus_to_exitcode(status)
+
+
+def _kill_all(proc: subprocess.Popen) -> None:
+    """The supervisor is gone: SIGKILL the command's group, then (Linux) every descendant of the keeper, until none is
+    left or 5 s pass."""
+    he._signal_group(proc.pid, signal.SIGKILL)
+    if not (he.LINUX and he._subreaper):
+        return
+    me, deadline = os.getpid(), time.monotonic() + 5
+    while time.monotonic() < deadline:
+        _reap(proc)
+        live = he._descendants(he._proc_table(), me, set())
+        if not live:
+            return
+        for pid in live:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        time.sleep(0.02)
 
 
 def main(argv: list[str]) -> int:
     if len(argv) < 4 or argv[2] != "--":
         return 2
-    status = int(argv[0])
-    supervisor = int(argv[1])
-    cmd = argv[3:]
-
-    wake_r, wake_w = os.pipe()  # non-inheritable (PEP 446): the command never sees them
+    report, control, cmd = int(argv[0]), int(argv[1]), argv[3:]
+    wake_r, wake_w = os.pipe()  # not inheritable (PEP 446): the command never sees it
     os.set_blocking(wake_r, False)
     os.set_blocking(wake_w, False)
     signal.set_wakeup_fd(wake_w)
-    signal.signal(signal.SIGCHLD, lambda signum, frame: None)
-    signal.signal(signal.SIGTERM, lambda signum, frame: None)  # see the module docstring
-    if LINUX:
-        _prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
-        _prctl(36, 1)  # PR_SET_CHILD_SUBREAPER
-
-    def orphaned() -> bool:
-        return os.getppid() != supervisor
-
-    if orphaned():  # the supervisor died before the parent-death signal was armed
-        _kill_tree()
+    signal.signal(signal.SIGCHLD, lambda signum, frame: None)  # a child's end wakes select() below
+    he._become_subreaper()
     try:
-        proc = subprocess.Popen(cmd)
+        proc = subprocess.Popen(cmd, start_new_session=True)
     except OSError as e:
-        _report(status, {"error": type(e).__name__, "errno": e.errno, "strerror": e.strerror,
+        _report(report, {"error": type(e).__name__, "errno": e.errno, "strerror": e.strerror,
                          "filename": e.filename if isinstance(e.filename, str) else None})
-        return 127
-    _report(status, {"pid": proc.pid})
+        return 0
+    _report(report, {"pid": proc.pid})
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(null, fd)
+    os.close(null)
+    running, pending = True, b""
     try:
         while True:
-            if orphaned():
-                _kill_tree()
-            rc = proc.poll()
-            if rc is not None:
-                break
-            select.select([wake_r], [], [], 0.1)
+            _reap(proc)
+            if running and proc.returncode is not None:
+                running = False
+                _report(report, {"exit": proc.returncode})
+            ready = select.select([control, wake_r], [], [], 1.0)[0]
             try:
                 while os.read(wake_r, 512):
                     pass
             except BlockingIOError:
                 pass
-    except BaseException:  # noqa: BLE001 - a keeper that cannot keep watch takes its command with it, silently
-        _kill_tree()
-    return _die_like(rc)
+            if control not in ready:
+                continue
+            chunk = os.read(control, 4096)
+            if not chunk:  # the supervisor is gone without saying "done"
+                _kill_all(proc)
+                return 0
+            pending += chunk
+            while b"\n" in pending:
+                line, _, pending = pending.partition(b"\n")
+                words = line.decode("ascii", "replace").split()
+                if words == ["done"]:
+                    return 0
+                if len(words) == 2 and words[0] == "terminate":
+                    cleanup, detail = he._terminate_posix(proc, float(words[1]))
+                    running = False
+                    _report(report, {"cleanup": cleanup, "detail": detail, "exit": proc.poll()})
+    except Exception:  # noqa: BLE001 - a keeper that cannot keep watch takes the command's tree with it
+        _kill_all(proc)
+        return 1
 
 
 if __name__ == "__main__":

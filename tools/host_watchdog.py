@@ -266,10 +266,13 @@ class _TaskLock:
     """An exclusive OS lock on <state>.lock, held for one invocation (ADR-0005).
 
     flock on POSIX, msvcrt.locking on Windows: the operating system releases it when the holder exits, however it
-    exits, so a lock is never stale. The descriptor is not inheritable (PEP 446), so a command never holds it. The file
-    holds no data and stays in place (removing it would let two supervisors lock two different files)."""
+    exits, so a lock is never stale. Windows may release the lock of a killed process only after a delay ("depends upon
+    available system resources", LockFile's documentation), so there a busy lock is tried again for WINDOWS_RETRY_S
+    before it counts as another supervisor's. The descriptor is not inheritable (PEP 446), so a command never holds it.
+    The file holds no data and stays in place (removing it would let two supervisors lock two different files)."""
 
     BUSY, OK, FAILED = "busy", "ok", "failed"
+    WINDOWS_RETRY_S = 3.0
 
     def __init__(self, state: Path):
         self.path = state.with_name(state.name + ".lock")
@@ -283,26 +286,39 @@ class _TaskLock:
         except OSError as e:
             self.error = str(e)
             return self.FAILED
-        try:
-            if os.name == "nt":
-                import msvcrt
-                f.seek(0)
-                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as e:
-            f.close()
-            busy = isinstance(e, BlockingIOError) or (os.name == "nt" and e.errno in (13, 36))  # EACCES, EDEADLOCK
-            self.error = str(e)
-            return self.BUSY if busy else self.FAILED
-        self._file = f
-        return self.OK
+        deadline = time.monotonic() + (self.WINDOWS_RETRY_S if os.name == "nt" else 0)
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as e:
+                busy = isinstance(e, BlockingIOError) or (os.name == "nt" and e.errno in (13, 36))  # EACCES, EDEADLOCK
+                if busy and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                    continue
+                f.close()
+                self.error = str(e)
+                return self.BUSY if busy else self.FAILED
+            self._file = f
+            return self.OK
 
     def release(self) -> None:
-        if self._file is not None:
-            self._file.close()  # closing the descriptor releases the lock
-            self._file = None
+        if self._file is None:
+            return
+        if os.name == "nt":
+            import msvcrt
+            try:
+                self._file.seek(0)
+                msvcrt.locking(self._file.fileno(), msvcrt.LK_UNLCK, 1)  # at once, not when Windows gets to it
+            except OSError:
+                pass
+        self._file.close()  # on POSIX, closing the descriptor releases the lock
+        self._file = None
 
 
 class _Parser(argparse.ArgumentParser):
@@ -437,6 +453,9 @@ def _run_locked(args, cmd: list[str]) -> int:
     # timeout the whole command tree terminated, with the cleanup it could verify reported (never assumed)
     try:
         result = host_execution.run(cmd, args.timeout)
+    except host_execution.OutcomeUnknown as e:  # it may have run: never "nothing ran", never run again
+        state.pop("in_flight")
+        return _escalate(args, state, f"outcome unknown: {e}")
     except OSError as e:  # not found, not executable, or not containable: nothing ran, so no attempt is recorded
         state.pop("in_flight")
         if fresh:

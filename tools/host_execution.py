@@ -2,37 +2,40 @@
 """Run one command with a hard deadline, bounded output and whole-tree termination (host_watchdog's executor).
 
 host_watchdog decides whether a command runs and under which limits; this module only runs it and contains it.
-What it guarantees, by platform (each proved on CI by tools/test_watchdog_containment.py):
+What it guarantees, by platform (proved on CI by tools/test_watchdog_containment.py, and the supervisor's own death by
+tools/test_watchdog_crash.py):
 
-- POSIX, both: a keeper process (tools/host_keeper.py, ADR-0005) leads a new session and starts the command in it, so
-  the keeper, the command and their descendants share one process group. The keeper's one extra job is the supervisor's
-  own death: when this process dies, even by SIGKILL, the keeper kills the command tree (below) and exits. While this
-  process lives, the keeper only waits, mirrors the command's exit status or signal, and reports on a private pipe
-  whether the command started (a missing executable is still FileNotFoundError here).
-- Linux: this process becomes a child subreaper (prctl PR_SET_CHILD_SUBREAPER), and so does the keeper, so a
-  descendant that leaves the group (setsid, a double fork) stays a descendant of both: it is re-parented to the keeper
-  when its parent dies, and here when the keeper dies. On timeout: SIGTERM to the group, a grace period, SIGKILL, then every
-  remaining descendant of this process (read from /proc) is killed, and this process's zombie children are reaped by
-  pid (never waitpid(-1), which could take another child's status from its Popen). Cleanup is verified only when the
-  kernel reports that this process has no child at all (waitid with WNOWAIT), never on an empty /proc scan, which is
-  not atomic: as a subreaper, no child means no descendant. The subreaper setting is process-wide: run the watchdog as
-  its own process, as every host does; a process that already had a child before the command cannot ask "no child
-  left", and reports cleanup as not verified.
+- POSIX, both: a keeper process (tools/host_keeper.py, ADR-0005) starts the command and stays its parent until this
+  process tells it the run is over. The command leads its own session and process group, as if this process had
+  started it, so a signal the command sends to its own group reaches only its own tree. The keeper reports on a private
+  pipe whether the command started (a missing executable is still FileNotFoundError here) and its exit status, holds
+  none of the command's output pipes, and runs the timeout cleanup below when this process asks. When this process
+  dies, even by SIGKILL, the keeper's control pipe reaches end of file without "done", and the keeper kills the tree:
+  also after the command exited while a descendant still holds the output pipes.
+- Linux: the keeper is a child subreaper (prctl PR_SET_CHILD_SUBREAPER), so a descendant that leaves the group (setsid,
+  a double fork) is re-parented to it when its parent dies. On timeout: SIGTERM to the group, a grace period, SIGKILL,
+  then every remaining descendant of the keeper (read from /proc) is killed and its zombie children are reaped by pid.
+  Cleanup is verified only when the kernel reports that the keeper has no child at all (waitid with WNOWAIT), never on
+  an empty /proc scan, which is not atomic: as a subreaper, no child means no descendant. The keeper has no child but
+  the command's tree, so the check holds whatever other children this process has.
 - macOS: the same group kill, checked for the group. macOS has no subreaper, so a descendant that left the group
-  cannot be found: cleanup is reported as not verified. When this process dies, the keeper notices within 0.1 s (no
-  parent-death signal there) and kills the group; a descendant that left it survives, the same limit.
+  cannot be found: cleanup is reported as not verified, and such a descendant also outlives the supervisor's death.
+- POSIX: if the keeper ends, or does not answer, before it says whether the command started, or while the command
+  runs, the command may have run: OutcomeUnknown, never "nothing ran", after killing what can be found.
 - Windows: the command is created suspended, assigned to a Job Object before its first instruction runs, then
   resumed, so every descendant is in the job (no breakaway is allowed). On timeout the job is terminated and checked
   empty. The job is created with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, and this process holds its only handle, so when
   this process dies, even by TerminateProcess, Windows closes the handle and kills every process in the job; after a
-  normal exit the limit is cleared before the handle is closed, so a detached background child keeps running. If the job cannot be set up, or the command cannot be resumed, the command is not run: it is terminated
-  (through the job, else the process itself) within a bounded wait, and there is no fallback to an uncontained run.
+  normal exit the limit is cleared before the handle is closed, so a detached background child keeps running. If the
+  job cannot be set up, or the command cannot be resumed, the command is not run: it is terminated (through the job,
+  else the process itself) within a bounded wait, and there is no fallback to an uncontained run.
 
 Output: each stream is read in chunks and only its last TAIL_BYTES are kept, so memory stays bounded whatever the
 command writes. The kept bytes are decoded as subprocess's text mode decodes them (the default text encoding, errors
-replaced, universal newlines). Nothing waits without a limit: a run returns at most five grace periods after its
-deadline on POSIX (SIGTERM, SIGKILL, the sweep, one join per reader) and four on Windows (the job, the process, the
-readers), and a descendant that still holds a pipe after a failed cleanup is reported, not waited for.
+replaced, universal newlines). Nothing waits without a limit: a run returns at most six grace periods after its
+deadline on POSIX (one for a late first report from the keeper, four for its SIGTERM, SIGKILL, sweep and cleanup
+report, one for the readers and the keeper to finish) and four on Windows (the job, the process, the readers), and a
+descendant that still holds a pipe after a failed cleanup is reported, not waited for.
 
 After a command that exits normally, descendants it left running are not killed (as before this module): only a
 timeout, or the death of this process, terminates the tree.
@@ -56,7 +59,6 @@ TAIL_BYTES = 1 << 20  # per stream; the watchdog keeps at most the last 2000 cha
 CHUNK = 64 * 1024
 GRACE_S = 2.0  # SIGTERM -> SIGKILL, and each later wait for the tree to be gone
 KEEPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "host_keeper.py")
-KEEPER_START_S = 10.0  # the longest wait for the keeper's report, when that is longer than the command's own deadline
 
 # the reason suffixes host_watchdog writes after "wall-clock timeout: ...s >= ...s — "
 VERIFIED = "verified"
@@ -66,6 +68,12 @@ FAILED = "failed"
 
 class LaunchError(OSError):
     """The command was not run: it could not be launched, or it could not be contained."""
+
+
+class OutcomeUnknown(Exception):
+    """The command may have run, and its outcome is not known: the keeper ended, or stopped answering, before it
+    reported. What could be found was killed; the message says what. Not an OSError, so that no caller takes it for
+    "nothing ran"."""
 
 
 @dataclass
@@ -130,6 +138,8 @@ class _Tail:
 
 
 # ------------------------------------------------------------------------------------------------- POSIX
+# The keeper (tools/host_keeper.py) runs the functions from _become_subreaper to _terminate_posix in its own process;
+# this process only starts the keeper and talks to it (_run_posix).
 
 _subreaper = False
 
@@ -179,9 +189,8 @@ def _descendants(table, root: int, exclude: set[int]) -> list[int]:
 
 
 def _reap_children(table, exclude: set[int]) -> None:
-    """Linux: reap the zombie children of this process, by pid, except `exclude` (the command, whose status its Popen
-    collects, and any child this process had before the command). Never waitpid(-1): that could take another
-    child's exit status from its own Popen."""
+    """Linux: reap the zombie children of this process (the keeper), by pid, except `exclude` (the command, whose
+    status its Popen collects)."""
     me = os.getpid()
     for pid, (state, ppid, _) in table.items():
         if ppid == me and state == "Z" and pid not in exclude:
@@ -202,12 +211,12 @@ def _has_children() -> bool:
     return True
 
 
-def _group_alive(proc: subprocess.Popen, pgid: int, before: set[int]) -> bool:
+def _group_alive(proc: subprocess.Popen, pgid: int) -> bool:
     proc.poll()
     if LINUX:
         table = _proc_table()
         if _subreaper:
-            _reap_children(table, before | {proc.pid})
+            _reap_children(table, {proc.pid})
         return any(pgrp == pgid and state != "Z" for state, _, pgrp in table.values())
     try:
         os.killpg(pgid, 0)
@@ -235,73 +244,11 @@ def _signal_group(pgid: int, sig: int) -> None:
         pass
 
 
-def _read_report(fd: int, until: float) -> dict | None:
-    """The keeper's one JSON line; {} when it ended without one; None when none came by `until`. Closes `fd`."""
-    data = b""
-    try:
-        while True:
-            left = until - time.monotonic()
-            if left <= 0 or not select.select([fd], [], [], left)[0]:
-                return None
-            chunk = os.read(fd, 4096)
-            if not chunk:
-                break
-            data += chunk
-    finally:
-        os.close(fd)
-    try:
-        report = json.loads(data.decode("utf-8"))
-    except ValueError:
-        return {}
-    return report if isinstance(report, dict) else {}
-
-
-def _spawn_posix(cmd: list[str], before: set[int], deadline: float, grace_s: float) -> subprocess.Popen:
-    """Start the keeper, which starts the command; return the keeper's Popen once the command started. Raises
-    FileNotFoundError or LaunchError, as starting the command directly did, when it did not start."""
-    r, w = os.pipe()
-    try:
-        proc = subprocess.Popen([sys.executable, "-E", "-s", KEEPER, str(w), str(os.getpid()), "--", *cmd],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, pass_fds=(w,))
-    except OSError as e:
-        os.close(r)
-        raise LaunchError(f"cannot start the keeper ({e}); the command was not run") from e
-    finally:
-        os.close(w)
-    report = _read_report(r, max(deadline, time.monotonic() + KEEPER_START_S))
-    if report and isinstance(report.get("pid"), int):
-        return proc
-    if report and report.get("error"):  # the keeper could not start the command; it exits on its own
-        _close_after(proc, grace_s)
-        e = OSError(report.get("errno"), report.get("strerror"), report.get("filename"))
-        if report["error"] == "FileNotFoundError":
-            raise FileNotFoundError(e.errno, e.strerror, e.filename)
-        raise LaunchError(str(e))
-    # no report: the keeper died, or hung, before it said whether the command started. Kill its whole group (the
-    # command with it, if it started), then refuse.
-    cleanup, detail = _terminate_posix(proc, before, grace_s)
-    _close_after(proc, grace_s)
-    why = "the keeper ended without reporting" if report == {} else "the keeper did not report in time"
-    raise LaunchError(f"{why} whether the command started; its process group was killed "
-                      f"({cleanup}{': ' + detail if detail else ''}) and no attempt ran to completion")
-
-
-def _close_after(proc: subprocess.Popen, grace_s: float) -> None:
-    try:
-        proc.wait(timeout=grace_s)
-    except subprocess.TimeoutExpired:
-        _signal_group(proc.pid, signal.SIGKILL)
-        try:
-            proc.wait(timeout=grace_s)
-        except subprocess.TimeoutExpired:
-            pass
-    for stream in (proc.stdout, proc.stderr):
-        stream.close()
-
-
-def _terminate_posix(proc: subprocess.Popen, before: set[int], grace_s: float) -> tuple[str, str]:
-    pgid = proc.pid  # start_new_session: the keeper leads its own session and group, the command in it
-    gone = lambda: not _group_alive(proc, pgid, before)  # noqa: E731
+def _terminate_posix(proc: subprocess.Popen, grace_s: float) -> tuple[str, str]:
+    """The timeout cleanup, run by the keeper: `proc` is the command, the keeper's child, which leads its own session
+    and group. The keeper has no other child than the command's tree, so "no child left" proves an empty tree."""
+    pgid = proc.pid
+    gone = lambda: not _group_alive(proc, pgid)  # noqa: E731
     _signal_group(pgid, signal.SIGTERM)
     if not _until(gone, grace_s):
         _signal_group(pgid, signal.SIGKILL)
@@ -309,36 +256,169 @@ def _terminate_posix(proc: subprocess.Popen, before: set[int], grace_s: float) -
     if not gone():
         return FAILED, f"process group {pgid} still has live members after SIGKILL"
     if not (LINUX and _subreaper):
-        why = ("macOS has no subreaper" if sys.platform == "darwin" else "this process could not become a subreaper")
+        why = ("macOS has no subreaper" if sys.platform == "darwin" else "the keeper could not become a subreaper")
         return NOT_VERIFIED, f"the group is gone; a descendant that left it cannot be seen: {why}"
     me = os.getpid()
-    exclude = before | {proc.pid}
 
     def sweep() -> list[int]:
         """Kill every live descendant the scan finds, reap this process's zombie children; the live ones it found."""
         proc.poll()
         table = _proc_table()
-        live = _descendants(table, me, before)
+        live = _descendants(table, me, set())
         for pid in live:
             try:
                 os.kill(pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
-        _reap_children(table, exclude)
+        _reap_children(table, {proc.pid})
         return live
 
-    if before:
-        # another child of this process was there before the command, so "no child left" cannot be asked: kill what
-        # the scan finds, and claim nothing (run the watchdog as its own process, as hosts do)
-        _until(lambda: not sweep(), grace_s)
-        return NOT_VERIFIED, (f"this process had other children before the command ({len(before)}), so an empty tree "
-                              "cannot be checked; run the supervisor as its own process")
-    # verified only on the kernel's answer that this process has no child at all, never on an empty scan alone
+    # verified only on the kernel's answer that the keeper has no child at all, never on an empty scan alone
     if _until(lambda: (sweep(), not _has_children())[1], grace_s):
         return VERIFIED, ""
-    left = _descendants(_proc_table(), me, before)
-    return FAILED, (f"this process still has children after SIGKILL; the scan sees {len(left)} live: "
+    left = _descendants(_proc_table(), me, set())
+    return FAILED, (f"the keeper still has children after SIGKILL; the scan sees {len(left)} live: "
                     f"{', '.join(map(str, left[:10])) or 'none (one it cannot see)'}")
+
+
+class _Reports:
+    """The keeper's report pipe: one JSON object per line."""
+
+    def __init__(self, fd: int):
+        self.fd = fd
+        self._buf = b""
+        self._eof = False
+
+    def next(self, until: float) -> dict | None:
+        """The next report; {} once the keeper has closed the pipe (it ended) or wrote something unreadable; None when
+        nothing came by `until`."""
+        while b"\n" not in self._buf:
+            if self._eof:
+                return {}
+            left = until - time.monotonic()
+            if left <= 0 or not select.select([self.fd], [], [], left)[0]:
+                return None
+            chunk = os.read(self.fd, 4096)
+            if chunk:
+                self._buf += chunk
+            else:
+                self._eof = True
+        line, _, self._buf = self._buf.partition(b"\n")
+        try:
+            report = json.loads(line.decode("utf-8"))
+        except ValueError:
+            return {}
+        return report if isinstance(report, dict) and report else {}
+
+
+def _tell(fd: int, line: str) -> None:
+    try:
+        os.write(fd, line.encode("ascii") + b"\n")
+    except OSError:  # the keeper is gone; what follows finds that out
+        pass
+
+
+def _finish(keeper: subprocess.Popen, control: int, reports: _Reports, out: _Tail, err: _Tail, grace_s: float, *,
+            done: bool) -> None:
+    """End the run with the keeper. done=True: the run is over, "done" lets the keeper exit and leave alone whatever
+    still runs. done=False: the control pipe closes without "done", and the keeper kills what it started, as it would if
+    this process died. Either way one grace period at most for the readers and the keeper, then the keeper is killed."""
+    end = time.monotonic() + grace_s
+    if done:
+        _tell(control, "done")
+    os.close(control)
+    try:
+        keeper.wait(timeout=max(0.0, end - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        pass
+    if not done or keeper.poll() is None:
+        # the keeper's own process group: the keeper, and anything it started without a session of its own (a real
+        # keeper starts the command in its own session, so the command is not in it)
+        _signal_group(keeper.pid, signal.SIGKILL)
+        try:
+            keeper.wait(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            pass
+    out.join(end - time.monotonic())
+    err.join(end - time.monotonic())
+    os.close(reports.fd)
+    for stream, tail in ((keeper.stdout, out), (keeper.stderr, err)):
+        if not tail.thread.is_alive():
+            stream.close()  # a reader still blocked on a held pipe keeps its fd until this process exits
+
+
+def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float) -> Result:
+    started = time.monotonic()
+    deadline = started + timeout_s
+    report_r, report_w = os.pipe()
+    control_r, control_w = os.pipe()
+    try:
+        keeper = subprocess.Popen([sys.executable, "-E", "-s", KEEPER, str(report_w), str(control_r), "--", *cmd],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                                  pass_fds=(report_w, control_r))
+    except OSError as e:
+        os.close(report_r)
+        os.close(control_w)
+        raise LaunchError(f"cannot start the keeper ({e}); the command was not run") from e
+    finally:
+        os.close(report_w)
+        os.close(control_r)
+    reports = _Reports(report_r)
+    out, err = _Tail(keeper.stdout.fileno(), tail_bytes), _Tail(keeper.stderr.fileno(), tail_bytes)
+
+    first = reports.next(deadline + grace_s)
+    if first and first.get("error"):  # the keeper could not start the command: nothing ran
+        _finish(keeper, control_w, reports, out, err, grace_s, done=True)
+        e = OSError(first.get("errno"), first.get("strerror"), first.get("filename"))
+        if first["error"] == "FileNotFoundError":
+            raise FileNotFoundError(e.errno, e.strerror, e.filename)
+        raise LaunchError(str(e))
+    if not (first and type(first.get("pid")) is int):
+        _finish(keeper, control_w, reports, out, err, grace_s, done=False)
+        why = "ended" if first == {} else "did not answer within the deadline and one grace period"
+        raise OutcomeUnknown(f"the keeper {why} before saying whether the command started; it was told to kill what it "
+                             "started and its own process group was killed, but a command it started may still run")
+    pgid = first["pid"]
+
+    returncode, timed_out = None, False
+    report = reports.next(deadline)
+    if report is None:
+        timed_out = True
+    elif type(report.get("exit")) is int:
+        returncode = report["exit"]
+    else:  # the keeper ended while the command ran: nothing will now kill the tree but this
+        _signal_group(pgid, signal.SIGKILL)
+        _finish(keeper, control_w, reports, out, err, grace_s, done=False)
+        raise OutcomeUnknown(f"the keeper ended while the command ran; the command's process group {pgid} was killed, "
+                             "and a descendant that left it may still run")
+    # the command is done when it has exited and both pipes reached EOF: a descendant still holding a pipe at the
+    # deadline makes it a timeout, as subprocess.run's communicate(timeout) did
+    if not timed_out and not (out.join(deadline - time.monotonic()) and err.join(deadline - time.monotonic())):
+        timed_out = True
+    elapsed = time.monotonic() - started
+    if elapsed >= timeout_s:
+        timed_out = True
+    cleanup, detail = "", ""
+    if timed_out:
+        _tell(control_w, f"terminate {grace_s!r}")
+        until = time.monotonic() + 4 * grace_s  # the keeper's SIGTERM, SIGKILL and sweep, and its report
+        while True:
+            report = reports.next(until)
+            if report and report.get("cleanup") in (VERIFIED, NOT_VERIFIED, FAILED):
+                cleanup, detail = report["cleanup"], str(report.get("detail", ""))
+                if type(report.get("exit")) is int:
+                    returncode = report["exit"]
+                break
+            if report and type(report.get("exit")) is int:  # the command ended just before the request
+                returncode = report["exit"]
+                continue
+            _signal_group(pgid, signal.SIGKILL)
+            cleanup = FAILED
+            detail = ("the keeper did not report its cleanup; the command's process group was killed, and a descendant "
+                      "that left it may still run")
+            break
+    _finish(keeper, control_w, reports, out, err, grace_s, done=True)
+    return Result(returncode, out.text(), err.text(), elapsed, timed_out, cleanup, detail)
 
 
 # ------------------------------------------------------------------------------------------------- Windows
@@ -502,26 +582,20 @@ def run(cmd: list[str], timeout_s: float, *, tail_bytes: int = TAIL_BYTES, grace
     """Run `cmd` (an argument list, never a shell string) until it exits or `timeout_s` passes (equality expires).
 
     Raises FileNotFoundError when the command does not exist, and LaunchError when it cannot be launched or contained;
-    in both cases nothing ran. Never returns before the readers are done or the bounded waits have passed.
+    in both cases nothing ran. Raises OutcomeUnknown (POSIX) when the keeper ended or stopped answering before it
+    reported: the command may have run. Never returns before the readers are done or the bounded waits have passed.
     """
-    job = None
-    before: set[int] = set()
+    if not WINDOWS:
+        return _run_posix(cmd, timeout_s, tail_bytes, grace_s)
     started = time.monotonic()
     deadline = started + timeout_s
-    if WINDOWS:
-        proc, job = _spawn_windows(cmd)
-    else:
-        if _become_subreaper():
-            before = set(_descendants(_proc_table(), os.getpid(), set()))
-        proc = _spawn_posix(cmd, before, deadline, grace_s)
+    proc, job = _spawn_windows(cmd)
     out, err = _Tail(proc.stdout.fileno(), tail_bytes), _Tail(proc.stderr.fileno(), tail_bytes)
     timed_out = False
     try:
         proc.wait(timeout=max(0.0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
         timed_out = True
-    # the command is done when it has exited and both pipes reached EOF: a descendant still holding a pipe at the
-    # deadline makes it a timeout, as subprocess.run's communicate(timeout) did
     if not timed_out and not (out.join(deadline - time.monotonic()) and err.join(deadline - time.monotonic())):
         timed_out = True
     elapsed = time.monotonic() - started
@@ -530,14 +604,13 @@ def run(cmd: list[str], timeout_s: float, *, tail_bytes: int = TAIL_BYTES, grace
     cleanup, detail = "", ""
     try:
         if timed_out:
-            cleanup, detail = (_terminate_windows(proc, job, grace_s) if WINDOWS else _terminate_posix(proc, before, grace_s))
+            cleanup, detail = _terminate_windows(proc, job, grace_s)
             out.join(grace_s)
             err.join(grace_s)
     finally:
-        if job is not None:
-            if not timed_out:
-                _kill_on_close(job, False)  # a normal end leaves detached children running, as before
-            _win32()[1].CloseHandle(job)
+        if not timed_out:
+            _kill_on_close(job, False)  # a normal end leaves detached children running, as before
+        _win32()[1].CloseHandle(job)
     for stream, tail in ((proc.stdout, out), (proc.stderr, err)):
         if not tail.thread.is_alive():
             stream.close()  # a reader still blocked on a held pipe keeps its fd until this process exits

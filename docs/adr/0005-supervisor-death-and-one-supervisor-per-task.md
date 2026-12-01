@@ -1,16 +1,17 @@
 # ADR-0005 — A supervisor's death leaves no command running and the task stopped; one supervisor per task
 
 - **Date:** 2026-12-01
-- **Status:** accepted by the owner on 2026-12-01 ("Do as you suggested earlier": adopt ADR-0004's executor, decline
-  the mission change for now, and design the fix for a killed watchdog). It takes effect when its pull request merges
-  with `tools/test_watchdog_crash.py` passing on Linux, macOS and Windows CI.
+- **Status:** accepted. On 2026-12-01 the owner approved building this fix ("Do as you suggested earlier": adopt
+  ADR-0004's executor, decline the mission change for now, and fix a killed watchdog with a keeper process and an
+  in-flight marker). The design details below are this ADR's own, reviewed through its pull request. It takes effect
+  when that pull request merges with `tools/test_watchdog_crash.py` passing on Linux, macOS and Windows CI.
 - **Area:** `tools/host_execution.py`, the new `tools/host_keeper.py`, `tools/host_watchdog.py`, and the watchdog's
   state file (an additive change to the format ADR-0001 froze)
 
 ## Context
 
-ADR-0004 left one acceptance case open: **the supervisor is interrupted**. Two separate gaps sat behind it, proved
-by `tools/test_watchdog_crash.py`, written red first against `5e38295`:
+ADR-0004 left one acceptance case open: **the supervisor is interrupted**. Two separate gaps sat behind it, proved by
+`tools/test_watchdog_crash.py`, written red first against `5e38295` (main at `b571add` with #162's usage-error fix):
 
 | case | on `5e38295` |
 |---|---|
@@ -26,37 +27,49 @@ ended. Nothing stopped two watchdogs from reading the same state.
 
 ## Decision
 
-1. **A keeper process on POSIX.** `host_execution` starts `tools/host_keeper.py` as the leader of a new session, and
-   the keeper starts the command in that session and process group. So the group the executor already terminates on a
-   timeout (its id is the keeper's pid) is unchanged. The keeper reports on a private pipe whether the command started
-   (`{"pid"}` or the `OSError` that `Popen` raised, so a missing executable is still `FileNotFoundError`, exit 3), then
-   waits. It exits with the command's status, or dies of the command's signal, and writes nothing to stdout or stderr.
-   While the supervisor lives, a SIGTERM to the group is the supervisor's own timeout: the keeper keeps waiting for the
-   command, so the SIGTERM, grace, SIGKILL sequence and the reported result are what they were.
-   When the supervisor dies:
-   - Linux: the kernel signals the keeper (`PR_SET_PDEATHSIG`), and the keeper, a child subreaper like the supervisor,
-     kills every descendant it finds in `/proc` (a `setsid` escape included), then its own group.
-   - macOS: no parent-death signal; the keeper sees its parent change within 0.1 s and kills its group. A descendant
-     that left the group survives, the limit ADR-0004 already reports for a macOS timeout.
-   A keeper that ends without reporting whether the command started, or does not report within the deadline (at
-   least 10 s), has its whole group killed, and the run refuses with `LaunchError`.
+1. **A keeper process on POSIX** (`tools/host_keeper.py`). `host_execution` starts the keeper in a session of its
+   own, with two private pipes: a report pipe, which the keeper writes, and a control pipe, which only the supervisor
+   holds open for writing.
+   - The keeper starts the command in a new session, so the command leads its own session and process group, as it
+     did when the supervisor started it directly. A signal the command sends to its own group never reaches the keeper.
+   - It reports `{"pid"}`, or the `OSError` that `Popen` raised (so a missing executable is still `FileNotFoundError`,
+     exit 3, nothing ran). Then it points its own stdin, stdout and stderr at `/dev/null`: only the command's tree holds
+     the output pipes. It reports `{"exit"}` with the status `Popen` gives (a negative number for a signal), and stays
+     alive.
+   - On a timeout the supervisor writes `terminate`, and the keeper runs ADR-0004's cleanup on the command's group:
+     SIGTERM, the grace period, SIGKILL, and on Linux the `/proc` sweep and the kernel's "no child left" check. The
+     keeper is the child subreaper now, and its only children are the command's tree, so a supervisor's other children
+     no longer make the check impossible. It reports the cleanup.
+   - The supervisor writes `done` when the run is over, and the keeper exits, leaving alone whatever still runs (a
+     detached background child after a normal exit, C5).
+   - **When the supervisor dies**, however it dies, the kernel closes its end of the control pipe. The keeper reads end
+     of file without `done` and kills the command's group, and on Linux every descendant it finds (a `setsid` escape
+     included), then exits. This needs no parent-death signal, and holds at any point of the run: also after the
+     command exited while a descendant still holds the output pipes (C7). On macOS a descendant that left the group
+     survives, the limit ADR-0004 already reports for a macOS timeout.
+   - **The command may have run** when the keeper ends, or does not answer within the deadline and one grace period,
+     before it reports that the command started, or while the command runs. Then `host_execution` raises
+     `OutcomeUnknown`, not an `OSError`, after killing what it can find, and the watchdog stops the task with the
+     terminal reason `outcome unknown: ...` (exit 2). Only an explicit `{"error"}` report means that nothing ran.
 2. **Kill on job close on Windows.** The Job Object is created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and the
    supervisor holds its only handle (not inheritable). When the supervisor dies, however it dies, Windows closes the
    handle and kills every process in the job. After a normal exit the limit is cleared before the handle is closed, so
    a detached background child keeps running, as before (C5). A job that cannot be given the limit is refused before
-   the command is created. Windows needs no keeper.
+   the command is created. Windows needs no keeper: the command is not in a process group the supervisor shares.
 3. **One supervisor per task.** `host_watchdog` takes an exclusive OS lock on `<state>.lock` (`flock`;
-   `msvcrt.locking` on Windows) after validating its arguments and holds it until it returns. A second invocation on
+   `msvcrt.locking` on Windows) after validating its arguments, and holds it until it returns. A second invocation on
    the same state exits 3, "another supervisor is running this task", and launches nothing. The operating system
    releases the lock when its holder exits, however it exits, so a lock is never stale and is never removed by hand.
-   The lock file holds no data and stays beside the state.
+   Windows may release a killed process's lock only after a delay, so there a busy lock is tried again for 3 s before
+   it counts as another supervisor's, and a normal end unlocks explicitly. The lock file holds no data and stays beside
+   the state.
 4. **An attempt in flight is recorded.** Before it launches, the watchdog writes `in_flight: {started, pid}` to the
    state, and clears it in the same write that records the attempt's outcome. A launch that fails (nothing ran) clears
    it, or removes a state file that this invocation created. When an invocation holds the lock and finds `in_flight`,
    the supervisor that wrote it is gone: the attempt's outcome is unknown, so the task stops with the terminal reason
-   `supervisor interrupted: ...` and a blocked package, and is not run again (C3). It is not recorded as a history
-   record: history outcomes stay `success`, `failed` and `timeout`, as ADR-0001 froze them, and an interrupted attempt
-   has no elapsed time or log to give.
+   `supervisor interrupted: ...` and a blocked package, and is not run again (C3). Neither this nor `outcome unknown`
+   adds a history record: history outcomes stay `success`, `failed` and `timeout`, as ADR-0001 froze them, and such an
+   attempt has no elapsed time or log to give.
 
 ## The format change (ADR-0001)
 
@@ -64,7 +77,7 @@ ADR-0001 froze the watchdog's state format because agent hosts read and write th
 is an additive change, in the manner of ADR-0001's 2026-10-16 compatibility amendment:
 
 - `in_flight` is optional. Absent means no attempt is running, so every existing state file stays valid and means
-  what it meant. It is present only between the launch and the write that records the outcome, so a host only sees it
+  what it meant. It is present only between the launch and the write that records the outcome, so a host sees it only
   while a supervisor runs or after one stopped mid-attempt. When present it must be exactly `{started: a finite
   nonnegative time, pid: a positive integer}`, and never beside `terminal_reason` or `repair_pending: true`; any other
   value is invalid state, preserved for reconciliation and refused (exit 3), as other invalid states are.
@@ -76,37 +89,57 @@ is an additive change, in the manner of ADR-0001's 2026-10-16 compatibility amen
 
 ## Evidence
 
-`tools/test_watchdog_crash.py` (C1 to C6) runs in the stdlib gate and in the `watchdog-containment` CI job on
-Linux, macOS and Windows. C6 checks that the keeper is invisible in the result: an exit status, a death by signal,
-and both streams come back as the command produced them. `tools/test_host_execution_failures.py` adds F6 (POSIX: a
-keeper that never reports has its whole group, command and grandchild, killed) and F7 (Windows: a job without the
-kill-on-close limit is refused and the command is never created). `tools/test_host_watchdog.py` adds the invalid
-`in_flight` shapes and a launch failure on a saved state.
+`tools/test_watchdog_crash.py` runs in the stdlib gate and in the `watchdog-containment` CI job on Linux, macOS and
+Windows; the platform results are in the pull request. C1 to C5 are in the table above. The review of the first
+version of this ADR's code found three more failures, and C6, C7 and F6 were written for them, each failing on that
+version (run against it before the fix):
+
+- C6: the keeper is invisible. The command's exit status, its death by a signal (that version reported SIGKILL as
+  137), and both streams come back as the command produced them. On POSIX the command leads its own session and group
+  (that version's command did not), and a command that ignores SIGINT or SIGHUP and sends it to its own group goes on
+  and exits 0 (that version gave −9 and −1).
+- C7: the watchdog is killed after the command exited while a descendant still holds the output pipes; the descendant
+  must be dead within 10 s (that version's keeper had already exited, and the descendant ran on).
+- F6 (`tools/test_host_execution_failures.py`, POSIX): a keeper that starts the command and ends without reporting
+  stops the task as `outcome unknown` (exit 2), and a second invocation does not start it again (that version exited
+  3 twice, "nothing ran", and started the task twice).
+
+`tools/test_host_execution_failures.py` also has F7 (Windows: a job without the kill-on-close limit is refused, and
+the command is never created); F1 now injects its fault into the keeper, and F5 expects a verified cleanup for a
+supervisor with another child. `tools/test_host_watchdog.py` adds the invalid `in_flight` shapes and a launch failure
+on a saved state.
 
 ## Consequences
 
-- Every POSIX run starts one more Python process, the keeper, for the life of the command: about 17 MB resident, and
-  about 70 ms more per run (measured on the Linux container that wrote this: `true` took 0.003 s through the old
-  executor and 0.073 s through the keeper). It wakes at once when the command ends (SIGCHLD through its signal wakeup
-  pipe), and every 0.1 s otherwise, to check its parent.
+- Every POSIX run starts one more Python process, the keeper, for the life of the run: about 17 MB resident, and
+  about 55 ms more per run (measured on the Linux container that wrote this: `true` took 0.003 s through the old
+  executor and a median of 0.058 s through the keeper). It wakes when a child ends (SIGCHLD through its signal wakeup
+  pipe) or the control pipe has news, and once a second otherwise.
+- The bound on a run's return moves from five grace periods past the deadline to six on POSIX: one more for a keeper
+  whose first report comes after the deadline (`host_execution`'s docstring counts them).
 - A killed supervisor leaves no attempt that runs on and no task that runs twice. The interrupted task needs a fresh
   authorized task, as a timeout does.
 - A Ctrl-C or a SIGTERM to the watchdog (a host's own timeout, a cancelled CI job), which killed it without cleanup,
-  now ends the command tree too, and the task then stops as interrupted (checked by hand on Linux for SIGINT and
-  SIGTERM; C1 tests SIGKILL, the hardest case).
+  now ends the command tree too, a `setsid` grandchild included, and the task then stops as interrupted (checked by
+  hand on Linux for SIGINT and SIGTERM; C1 tests SIGKILL, the hardest case).
 - **Still open:** a command that exits normally can leave descendants running (C5 keeps this deliberately: killing
   them changes behaviour hosts rely on, and needs its own decision); process count, memory, CPU and file descriptors
-  are not bounded; on macOS a descendant that left the process group survives a timeout and a supervisor's death.
+  are not bounded; on macOS a descendant that left the process group survives a timeout and a supervisor's death; if
+  the keeper itself is killed while the command runs, a descendant that left the command's group may run on (the task
+  stops as `outcome unknown`).
 - **Noticed, not changed:** a launch failure after a repair grant still consumes the grant (`repair_pending` is
   cleared before the launch, as before this ADR).
 
 ## Alternatives considered
 
+- **The keeper in the command's process group, exiting with the command** (the first version of this ADR's code).
+  Rejected after its review: a command's own group signals reached the keeper, the command no longer led its group,
+  and a supervisor killed after the command exited, while a descendant held the pipes, left that descendant running.
 - **Only the Linux parent-death signal on the command itself** (`preexec_fn` with `PR_SET_PDEATHSIG`). Rejected: it
-  covers the direct child only, not a grandchild or a `setsid` escape, and does nothing on macOS.
+  covers the direct child only, not a grandchild or a `setsid` escape, and does nothing on macOS. The control pipe's
+  end of file works on both.
 - **A pid file and a liveness check instead of the lock.** Rejected: pids are reused, and two supervisors that start
-  together both see no live owner. The OS lock is atomic and is released by the kernel.
-- **A stale lock broken after a time limit.** Not needed: an OS lock cannot outlive its holder.
-- **Recording the interrupted attempt in history as a new outcome.** Rejected for now: it changes a closed value set
+  together both see no live owner. The OS lock is atomic and is released by the operating system.
+- **Recording an interrupted attempt in history as a new outcome.** Rejected for now: it changes a closed value set
   that hosts and the task-state owner read, for no decision it would change; the terminal reason carries the fact.
-- **A Rust or other compiled keeper.** Not needed: the cases pass in Python on CI (ADR-0004's rule: only on evidence).
+- **A Rust or other compiled keeper.** Not needed: the cases pass in Python (ADR-0004's rule: only on evidence).
