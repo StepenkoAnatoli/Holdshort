@@ -1440,13 +1440,16 @@ read only, for the subject trees the packs export.
   subscription a 2.65M-token unit is about 4% of the weekly limit (seven_day 0.015 per Mtok).
 - [x] **F5 decided (owner, 2026-11-30).** A reply whose echoed reasoning effort differs from the request stays scored
   and flagged, as today (`docs/reports/arena-router-probe-2026-11-29.md`). No code change.
-- [ ] **Hold: do not dispatch cc-fable-max, cc-fable-high or cc-fable-medium.** Calibrations 1-3 ran claude-fable-5-1
+- [x] **Hold: do not dispatch cc-fable-max, cc-fable-high or cc-fable-medium.** *Closed 2026-12-01 by host-policy-9:
+  medium and high re-bound to claude-fable-5-2 and dispatchable for `fix` and `pin-tests`; cc-fable-max re-bound with
+  `[]` and still held (`qualified-at: null`); cc-fable-xhigh's tuple and price name 5-2.* Calibrations 1-3 ran claude-fable-5-1
   and run 4's fable cells ran claude-fable-5-2, so the `fable` alias now launches 5-2. The policy names 5-1 and prices only
   5-1. Host-policy-8 holds the three with `qualified-at: null` (Gate 2 refuses them, deviation included). No default
   route reaches them. The lead-direct cc-fable-xhigh is held in words only: its Brief tuple and price name 5-1. The hold
   lifts when the lead re-binds the profiles to 5-2 with evidence and a price row, or pins 5-1. The owner chose the
   re-bind (next item).
-- [ ] **Fable re-calibration on claude-fable-5-2: approved 2026-11-30, to plan.** Re-bind the held cc-fable-* profiles
+- [x] **Fable re-calibration on claude-fable-5-2: approved 2026-11-30, to plan.** *Done: calibration-9 and -10 run
+  and merged (#156); host-policy-9 ratifies them (adapter README, 'Fable re-bind on claude-fable-5-2 (host-policy-9)').* Re-bind the held cc-fable-* profiles
   by a calibration run on claude-fable-5-2. It runs on the Claude subscription through the workflow tool, like run 4.
   It needs:
   - a run plan: which categories and cells, mirroring the evidence the 5-1 profiles had (calibration-1..3 pin, fix and
@@ -1464,6 +1467,10 @@ read only, for the subject trees the packs export.
 
   The price row `claude-fable-5-2` ($8/$40) and the re-bind land in host-policy-9 after both runs. Each launch needs
   the owner's reading.
+- [ ] **Fable review: blocked for all four profiles (host-policy-9).** Calibration-10's review FAILed for every Fable
+  profile; calibration-9's PASS ran in the same launch window, so two later review passes on two tasks are needed.
+  First the judging Definition change (its own PR; HP9-DECISIONS.md, "The judging change"), then a shared-pack rerun
+  and the wire pack under the amended definition, or a third review pack. Each launch needs the owner's reading.
 - [ ] Not run-4 items, tracked in the model-comparison reports:
   - **Router drift rerun: approved 2026-11-30**, for mid-December 2026. `tools/comparison/manifest-router-1.json`,
     about $1 of Arena router credit, smoke first, a new run id and fresh authorization records
