@@ -28,6 +28,10 @@ try:
     from redact_text import redact
 except ImportError:
     from tools.redact_text import redact
+try:
+    import host_execution
+except ImportError:
+    from tools import host_execution
 
 REPAIR_ALLOWANCE_DEFAULT = 1  # plan R01/R02/R03, tightened HITL §9.1: one total
 ACTIONS = ["Approve", "Guide", "Take over", "Abort"]
@@ -322,37 +326,28 @@ def main(argv: list[str] | None = None) -> int:
         state["repair_pending"] = False
         save_state(args.state, state)
 
-    started = time.monotonic()
+    # tools/host_execution.py runs the command: a hard deadline, the last TAIL_BYTES of each stream kept, and on
+    # timeout the whole command tree terminated, with the cleanup it could verify reported (never assumed)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=args.timeout)
-        proc.stdout = sanitize(proc.stdout or "")
-        proc.stderr = sanitize(proc.stderr or "")
-        elapsed = time.monotonic() - started
-        expired = elapsed >= args.timeout
-    except subprocess.TimeoutExpired as e:
-        elapsed = time.monotonic() - started
-        expired = True
-        proc = None
-        timeout_out = sanitize(e.stdout.decode("utf-8", errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""))
-        timeout_err = sanitize(e.stderr.decode("utf-8", errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or ""))
+        result = host_execution.run(cmd, args.timeout)
     except FileNotFoundError as e:
         safe_print(f"host_watchdog: FAIL-CLOSED — command not found ({e})", file=sys.stderr)
         return 3
+    except OSError as e:  # not executable, or not containable: nothing ran, so no attempt is recorded
+        safe_print(f"host_watchdog: FAIL-CLOSED — command could not be launched ({e})", file=sys.stderr)
+        return 3
+    proc = subprocess.CompletedProcess(cmd, result.returncode, sanitize(result.stdout), sanitize(result.stderr))
+    elapsed = result.elapsed
 
-    if expired:
-        tail = ""
-        if proc is None:
-            tail = ((timeout_out or "") + (timeout_err or ""))[-2000:]
-        else:
-            tail = ((proc.stdout or "") + (proc.stderr or ""))[-2000:]
+    if result.timed_out:
+        tail = ((proc.stdout or "") + (proc.stderr or ""))[-2000:]
         state["attempts"] += 1
         state["history"].append({"ts": time.time(), "outcome": "timeout",
                                  "elapsed_s": round(elapsed, 2), "log_tail": tail[-1000:]})
         save_state(args.state, state)
-        return _escalate(args, state, f"wall-clock timeout: {elapsed:.1f}s >= {args.timeout:g}s — session killed",
+        return _escalate(args, state, f"wall-clock timeout: {elapsed:.1f}s >= {args.timeout:g}s — {result.cleanup_summary()}",
                          log_tail=tail)
 
-    assert proc is not None
     if proc.returncode == 0:
         state["attempts"] += 1
         state["history"].append({"ts": time.time(), "outcome": "success",
