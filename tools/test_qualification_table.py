@@ -10,6 +10,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -17,6 +18,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+# the evidence check reads a pack's manifest from its pack roots (rule provenance-recorded); the kit fixture's pack lives here
+os.environ["HOLDSHORT_CALIBRATION_PACK_ROOTS"] = str(Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "calibration" / "packs")
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools" / "qualification_table.py"

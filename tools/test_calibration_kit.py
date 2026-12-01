@@ -10,6 +10,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import shlex
 import shutil
@@ -20,6 +21,9 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+
+# the evidence check reads a pack's manifest from its pack roots (rule provenance-recorded); the kit fixture's pack lives here
+os.environ["HOLDSHORT_CALIBRATION_PACK_ROOTS"] = str(Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "calibration" / "packs")
 
 # Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
 _git_env_spec = importlib.util.spec_from_file_location(

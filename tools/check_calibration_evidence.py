@@ -42,6 +42,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -577,37 +578,67 @@ def no_secrets_or_bodies(r: Report) -> None:
                 r.fail(rule, f"{rel}:{n}: matches check_secrets pattern {hit}")
 
 
-def manifest_at_revision(rel: str, revision) -> bytes | None:
-    """The file at the protocol's frozen revision, or None when this checkout cannot show it (no such commit or path)."""
+def text_hash(raw: bytes) -> str:
+    """The protocol's source hash convention: SHA-256 of the UTF-8 text with CRLF and CR read as LF."""
+    return hashlib.sha256(raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").encode()).hexdigest()
+
+
+def pack_roots() -> list[Path]:
+    """Where a pack's manifest is looked for: the kit's subject-pack directory, then any directory named in
+    HOLDSHORT_CALIBRATION_PACK_ROOTS (os.pathsep-separated, the same <kind>/<pack>/manifest.json layout; the kit's tests
+    name their fixture pack's)."""
+    extra = os.environ.get("HOLDSHORT_CALIBRATION_PACK_ROOTS", "")
+    return [KIT / "subject-pack"] + [Path(p) for p in extra.split(os.pathsep) if p]
+
+
+def manifest_at_revision(rel: str, revision) -> tuple[str, bytes | None, str | None]:
+    """("found", bytes, None) | ("absent", None, None): the revision is a commit here and holds no such file |
+    ("unknown", None, why): the revision is malformed, or this checkout cannot show it (no such commit, a shallow clone)."""
     if not (isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{7,40}", revision)):
-        return None
+        return "unknown", None, f"the protocol's revision {revision!r} is not a commit id"
+    have = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{revision}^{{commit}}"], capture_output=True, timeout=60)
+    if have.returncode != 0:
+        return "unknown", None, f"the protocol's revision {revision} is not a commit this checkout holds"
     p = subprocess.run(["git", "-C", str(ROOT), "show", f"{revision}:{rel}"], capture_output=True, timeout=60)
-    return p.stdout if p.returncode == 0 else None
+    if p.returncode == 0:
+        return "found", p.stdout, None
+    listed = subprocess.run(["git", "-C", str(ROOT), "ls-tree", "--name-only", revision, "--", rel], capture_output=True, timeout=60)
+    if listed.returncode == 0 and not listed.stdout.strip():
+        return "absent", None, None
+    return "unknown", None, f"{rel} at revision {revision} cannot be read"
 
 
 def manifest_links(r: Report):
-    """The checkout links the protocol's pack manifest declares: (links, None), or (None, why) when a manifest of that
-    pack exists but none hashes to the protocol's manifest_sha256 (a FAIL: links are never waived by a hash that
-    disagrees). The manifest is the one in this tree when its hash is the protocol's, else the one at the protocol's
-    frozen revision when that one's is (a pack updated after the run); (None, None) only when the pack is neither in this
-    tree nor at that revision (a fixture's pack)."""
+    """The checkout links the protocol's pack manifest declares: (links, None), or (None, why) for a FAIL.
+
+    The manifest is a copy that hashes to the protocol's manifest_sha256 (the source hash convention): one in a pack root
+    (this tree's subject-pack, or a root the environment names), else the one at the protocol's frozen revision (a pack
+    updated after the run). (None, None), no links declared, only when the pack is in no root and the revision is a
+    commit here that holds no such file. A copy that exists and does not match, or a revision this checkout cannot read
+    where no copy here matches, is a FAIL: a link check is never waived for want of the manifest."""
     sp = r.protocol.get("subject_pack")
     if not isinstance(sp, dict) or not all(isinstance(sp.get(k), str) for k in ("kind", "pack", "manifest_sha256")):
         return None, "protocol.json subject_pack does not name a pack (kind, pack, manifest_sha256)"
     rel = f"tools/calibration/subject-pack/{sp['kind']}/{sp['pack']}/manifest.json"
-    here = KIT / "subject-pack" / sp["kind"] / sp["pack"] / "manifest.json"
-    candidates = [here.read_bytes()] if here.is_file() else []
-    frozen = manifest_at_revision(rel, r.protocol.get("revision"))
-    if frozen is not None:
-        candidates.append(frozen)
-    if not candidates:
-        return None, None
-    for raw in candidates:
-        if hashlib.sha256(raw).hexdigest() == sp["manifest_sha256"]:
-            links = (json.loads(raw.decode("utf-8")).get("checkout") or {}).get("links") or []
-            return (sorted(links), None) if isinstance(links, list) else (None, f"{rel} checkout.links is not a list")
-    return None, (f"{rel} exists, and neither the copy in this tree nor the one at the protocol's revision "
-                  f"{r.protocol.get('revision')!r} hashes to the protocol's manifest_sha256, so its checkout links cannot be read")
+
+    def links_of(raw: bytes):
+        links = (json.loads(raw.decode("utf-8")).get("checkout") or {}).get("links") or []
+        return (sorted(links), None) if isinstance(links, list) else (None, f"{rel} checkout.links is not a list")
+
+    here = [root / sp["kind"] / sp["pack"] / "manifest.json" for root in pack_roots()]
+    here = [p.read_bytes() for p in here if p.is_file()]
+    for raw in here:
+        if text_hash(raw) == sp["manifest_sha256"]:
+            return links_of(raw)
+    state, raw, why = manifest_at_revision(rel, r.protocol.get("revision"))
+    if state == "found" and text_hash(raw) == sp["manifest_sha256"]:
+        return links_of(raw)
+    if state == "unknown":
+        return None, f"no copy of the pack's manifest here hashes to the protocol's manifest_sha256, and {why}"
+    if here or state == "found":
+        return None, (f"{rel} exists, and neither the copy here nor the one at the protocol's revision "
+                      f"{r.protocol.get('revision')!r} hashes to the protocol's manifest_sha256, so its checkout links cannot be read")
+    return None, None
 
 
 def kit_provenance(r: Report, obs: dict, adjudication) -> None:

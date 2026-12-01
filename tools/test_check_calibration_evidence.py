@@ -15,12 +15,16 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+# the evidence check reads a pack's manifest from its pack roots (rule provenance-recorded); the kit fixture's pack lives here
+os.environ["HOLDSHORT_CALIBRATION_PACK_ROOTS"] = str(Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "calibration" / "packs")
 
 # Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
 _git_env_spec = importlib.util.spec_from_file_location(
@@ -845,6 +849,36 @@ class Provenance(unittest.TestCase):
         links, why = check.manifest_links(r)
         self.assertIsNone(links)
         self.assertIn("hashes to the protocol's manifest_sha256", why)
+
+    def test_the_manifest_is_chosen_by_its_hash_and_an_unreadable_revision_is_never_a_waiver(self):
+        check = load_check()
+        protocol = read(CAL10 / "protocol.json")
+        rel = "tools/calibration/subject-pack/host/moonaliza-t1-u1-wire/manifest.json"
+        r = check.Report(CAL10)
+        # the tree's copy matches: it is read, whatever the revision holds or whether it can be read at all
+        for revision in (protocol["revision"], "0" * 40, "not-a-commit"):
+            r.protocol = {**protocol, "revision": revision}
+            self.assertEqual(check.manifest_links(r), (["node_modules"], None), revision)
+        older = [c for c in subprocess.run(["git", "-C", str(ROOT), "log", "--format=%H", "--", rel], capture_output=True, text=True).stdout.split()
+                 if check.text_hash(subprocess.run(["git", "-C", str(ROOT), "show", f"{c}:{rel}"], capture_output=True).stdout) != protocol["subject_pack"]["manifest_sha256"]]
+        if older:  # a revision whose copy differs: the tree's matching copy is still the one read
+            r.protocol = {**protocol, "revision": older[0]}
+            self.assertEqual(check.manifest_links(r), (["node_modules"], None))
+        # a pack in no root: a revision this checkout cannot read fails; a commit that holds no such file declares none
+        gone = {**protocol["subject_pack"], "pack": "no-such-pack"}
+        for revision in ("0" * 40, "not-a-commit"):
+            r.protocol = {**protocol, "subject_pack": gone, "revision": revision}
+            links, why = check.manifest_links(r)
+            self.assertIsNone(links)
+            self.assertTrue(why, revision)
+        have = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{protocol['revision']}^{{commit}}"], capture_output=True)
+        if have.returncode == 0:
+            r.protocol = {**protocol, "subject_pack": gone}
+            self.assertEqual(check.manifest_links(r), (None, None))
+
+    def test_the_fixture_pack_root_holds_the_kit_fixture_manifest(self):
+        self.assertEqual((KIT_FIX / "packs" / "shared" / "fixture-pack" / "manifest.json").read_bytes(), (KIT_FIX / "manifest.json").read_bytes())
+        self.assertEqual(read(KIT_FIX / "protocol.json")["subject_pack"]["manifest_sha256"], load_check().text_hash((KIT_FIX / "manifest.json").read_bytes()))
 
     def test_run_4s_five_runs_are_exempt_by_run_id(self):
         check = load_check()
