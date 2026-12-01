@@ -1469,8 +1469,9 @@ read only, for the subject trees the packs export.
   the owner's reading.
 - [ ] **Fable review: blocked for all four profiles (host-policy-9).** Calibration-10's review FAILed for every Fable
   profile; calibration-9's PASS ran in the same launch window, so two later review passes on two tasks are needed.
-  First the judging Definition change (its own PR; HP9-DECISIONS.md, "The judging change"), then a shared-pack rerun
-  and the wire pack under the amended definition, or a third review pack. Each launch needs the owner's reading.
+  First the judging Definition change (HP9-DECISIONS.md, "The judging change"; built as G-3 in
+  tools/calibration/classification.md), then a shared-pack rerun and the wire pack under the amended definition, or a
+  third review pack. Each launch needs the owner's reading.
 - [ ] Not run-4 items, tracked in the model-comparison reports:
   - **Router drift rerun: approved 2026-11-30**, for mid-December 2026. `tools/comparison/manifest-router-1.json`,
     about $1 of Arena router credit, smoke first, a new run id and fresh authorization records
