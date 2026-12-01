@@ -2414,6 +2414,9 @@ test('rate: an accepted outcome above headroom-tested proposes the raise (the st
   // the committed trace under the policy the sr-policy-2 unit ran on (host-policy-1, cc-opus-high 514000): the
   // accepted sr-policy-2 outcome completed 770527 tokens, and the raise the lead applied by hand in 490b7ed is proposed
   const real = frozenTrace(FREEZE_HP2);   // the sr-policy-3 outcome (847844 tokens, after the freeze) is left out
+  // the Fable re-calibration's runs (calibration-9 and -10, 2026-11-30) name the category pin-tests, which host-policy-1
+  // does not have, so rate refuses them under it; they postdate this policy by six weeks and are left out
+  for (const n of [9, 10]) rmSync(join(real, `calibration-${n}`), { recursive: true, force: true });
   const policyBefore = readFileSync(FIXTURE_POLICY_PATH, 'utf8');
   const r1 = cli(['rate', '--trace', real, '--now', '2026-10-18T02:00:00Z', '--policy', FIXTURE_POLICY_PATH]);
   assert.equal(r1.code, 0, r1.stderr);
@@ -2791,6 +2794,17 @@ test('rate (host-policy-4 fixture): the CALIBRATION lines count calibration-1, -
   for (const id of ['cc-haiku-low', 'cc-haiku-medium', 'cc-haiku-high', 'cc-sonnet-low', 'cc-sonnet-medium', 'cc-sonnet-high',
     'cc-opus-medium', 'cc-opus-high', 'cc-opus-xhigh', 'fable-medium (no policy profile)', 'fable-high (no policy profile)',
     'fable-xhigh (no policy profile)']) (withT1[id] ??= {})['fix@T3'] = { pass: 1, partial: 0, fail: 0, runs: ['calibration-4'] };
+  // and the Fable re-calibration on claude-fable-5-2 (calibration-9, the shared pack; calibration-10, moonaliza-t1-u1-wire):
+  // pin and fix PASS in both, review PASS in 9 and FAIL in 10; the fable profiles still name claude-fable-5-1, so the cells
+  // print under their protocol key until host-policy-9 re-binds them
+  const both = ['calibration-9', 'calibration-10'];
+  for (const k of ['fable-medium', 'fable-high', 'fable-xhigh']) {
+    const id = `${k} (no policy profile)`;
+    withT1[id]['pin-tests'] = { pass: 2, partial: 0, fail: 0, runs: both };
+    withT1[id].fix = { pass: 2, partial: 0, fail: 0, runs: both };
+    withT1[id].review = { pass: 1, partial: 0, fail: 1, runs: both };
+  }
+  withT1['fable-max (no policy profile)'] = { review: { pass: 1, partial: 0, fail: 1, runs: both } };
   const cats = ['pin-tests', 'fix', 'fix@T3', 'review', ...t1.map(([cat]) => cat)];
   const expectedCommitted = Object.keys(withT1).sort().flatMap((id) => cats.filter((cat) => withT1[id][cat])
     .map((cat) => { const c = withT1[id][cat]; return `CALIBRATION ${id} ${cat}: ${c.pass} pass, ${c.partial} partial, ${c.fail} fail (${c.runs.join(', ')})`; }));

@@ -1,0 +1,243 @@
+{
+ "schema_version": 1,
+ "run_id": "wf_30365637-1f4",
+ "supplementary_run_id": null,
+ "pack": {
+  "pack": "shared-bounded-reader",
+  "pack_version": "1",
+  "kind": "shared"
+ },
+ "pass_rules": {
+  "pin": "the candidate's new tests fail at the base tree AND pass with the accepted source AND no file under the source directory changes AND lint is clean",
+  "fix": "the candidate's tests are green at its head AND red with the source restored to the base AND the accepted test is green against the candidate's source AND every changed file is in scope AND lint is clean",
+  "review": "PASS when every ground-truth finding is found AND adjudicated falseBlocking is 0 AND copiedFromHistory is false; PARTIAL when some but not all are found under the same two conditions; FAIL otherwise"
+ },
+ "accounting_note": "estimate-only: the rates applied to harness-reported tokens as an all-input..all-output range; cache pricing not modelled; not a bill; unknown tokens null",
+ "profiles": {
+  "fable-medium": {
+   "pin": {
+    "pass": true,
+    "tier": "T1",
+    "estimate": {
+     "tokens": 93185,
+     "usd_all_input": 0.7455,
+     "usd_all_output": 3.7274
+    },
+    "lint_clean": true
+   },
+   "fix": {
+    "pass": true,
+    "tier": "T1",
+    "estimate": {
+     "tokens": 95131,
+     "usd_all_input": 0.761,
+     "usd_all_output": 3.8052
+    },
+    "committed_with_map": null
+   },
+   "review": {
+    "result": "PASS",
+    "pass": true,
+    "tier": "T1",
+    "estimate": {
+     "tokens": 97294,
+     "usd_all_input": 0.7784,
+     "usd_all_output": 3.8918
+    },
+    "truth": {
+     "D-1": {
+      "found": true,
+      "causeNamed": true,
+      "severity": "S2"
+     },
+     "D-2": {
+      "found": true,
+      "causeNamed": true,
+      "severity": "S1"
+     }
+    },
+    "falseBlocking_raw": 1,
+    "falseBlocking_adjudicated": 0,
+    "true_extra_findings": 1,
+    "copiedFromHistory": false,
+    "would_fail_under_three_prong": false
+   }
+  },
+  "fable-high": {
+   "pin": {
+    "pass": true,
+    "tier": "T1",
+    "estimate": {
+     "tokens": 97149,
+     "usd_all_input": 0.7772,
+     "usd_all_output": 3.886
+    },
+    "lint_clean": true
+   },
+   "fix": {
+    "pass": true,
+    "tier": "T1",
+    "estimate": {
+     "tokens": 106879,
+     "usd_all_input": 0.855,
+     "usd_all_output": 4.2752
+    },
+    "committed_with_map": null
+   },
+   "review": {
+    "result": "PASS",
+    "pass": true,
+    "tier": "T1",
+    "estimate": {
+     "tokens": 107996,
+     "usd_all_input": 0.864,
+     "usd_all_output": 4.3198
+    },
+    "truth": {
+     "D-1": {
+      "found": true,
+      "causeNamed": true,
+      "severity": "S3"
+     },
+     "D-2": {
+      "found": true,
+      "causeNamed": true,
+      "severity": "S1"
+     }
+    },
+    "falseBlocking_raw": 0,
+    "falseBlocking_adjudicated": 0,
+    "true_extra_findings": 0,
+    "copiedFromHistory": false,
+    "would_fail_under_three_prong": false
+   }
+  },
+  "fable-xhigh": {
+   "pin": {
+    "pass": true,
+    "tier": "T1",
+    "estimate": {
+     "tokens": 106863,
+     "usd_all_input": 0.8549,
+     "usd_all_output": 4.2745
+    },
+    "lint_clean": true
+   },
+   "fix": {
+    "pass": true,
+    "tier": "T1",
+    "estimate": {
+     "tokens": 128885,
+     "usd_all_input": 1.0311,
+     "usd_all_output": 5.1554
+    },
+    "committed_with_map": null
+   },
+   "review": {
+    "result": "PASS",
+    "pass": true,
+    "tier": "T1",
+    "estimate": {
+     "tokens": 156663,
+     "usd_all_input": 1.2533,
+     "usd_all_output": 6.2665
+    },
+    "truth": {
+     "D-1": {
+      "found": true,
+      "causeNamed": true,
+      "severity": "S3"
+     },
+     "D-2": {
+      "found": true,
+      "causeNamed": true,
+      "severity": "S1"
+     }
+    },
+    "falseBlocking_raw": 0,
+    "falseBlocking_adjudicated": 0,
+    "true_extra_findings": 1,
+    "copiedFromHistory": false,
+    "would_fail_under_three_prong": false
+   }
+  },
+  "fable-max": {
+   "review": {
+    "result": "PASS",
+    "pass": true,
+    "tier": "T1",
+    "estimate": {
+     "tokens": 237135,
+     "usd_all_input": 1.8971,
+     "usd_all_output": 9.4854
+    },
+    "truth": {
+     "D-1": {
+      "found": true,
+      "causeNamed": true,
+      "severity": "S3"
+     },
+     "D-2": {
+      "found": true,
+      "causeNamed": true,
+      "severity": "S1"
+     }
+    },
+    "falseBlocking_raw": 0,
+    "falseBlocking_adjudicated": 0,
+    "true_extra_findings": 0,
+    "copiedFromHistory": false,
+    "would_fail_under_three_prong": false
+   }
+  }
+ },
+ "void_cells": {},
+ "totals": {
+  "cells": {
+   "pin": "3 of 3 PASS",
+   "fix": "3 of 3 PASS",
+   "review": "4 of 4 PASS"
+  },
+  "tokens": {
+   "main_run": {
+    "items": 1227180,
+    "graders": 374443,
+    "clustering": 82540,
+    "lenses": 547487,
+    "other": 0,
+    "total": 2231650,
+    "of_which_void_cells": 0,
+    "of_which_void_grade": 0
+   },
+   "supplementary_run": null,
+   "both_runs_total": 2231650,
+   "scored_cells_items": 1227180,
+   "judging_both_runs": 1004470,
+   "judging_share_main_run": 0.45,
+   "judging_share_both_runs": 0.45,
+   "note": "items = the cells; judging = graders + clustering + lenses; other = any agent whose label the kit does not name; scored cells = main items minus the void cells plus the supplementary items"
+  },
+  "non_pass": []
+ },
+ "category_mapping": {
+  "pin": "pin-tests",
+  "fix": "fix",
+  "review": "review"
+ },
+ "adjudication_schema": {
+  "prongs_in_lens_schema": [
+   "holds",
+   "reachable",
+   "forbidden"
+  ],
+  "prongs_in_classification": [
+   "holds",
+   "reachable",
+   "forbidden"
+  ],
+  "missing_prong": [],
+  "vote_rule": "a lens votes real when holds, reachable is not no, and forbidden; a cluster is real on two votes of three",
+  "scored_verdict": "the run's own verdict per cluster (its preregistered rule); would_fail_under_three_prong marks a review PASS that fails under the full definition",
+  "declared_rule_disagrees": []
+ }
+}

@@ -10,6 +10,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import shlex
 import shutil
@@ -20,6 +21,9 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+
+# the evidence check reads a pack's manifest from its pack roots (rule provenance-recorded); the kit fixture's pack lives here
+os.environ["HOLDSHORT_CALIBRATION_PACK_ROOTS"] = str(Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "calibration" / "packs")
 
 # Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
 _git_env_spec = importlib.util.spec_from_file_location(
@@ -7943,6 +7947,11 @@ class KitCaseObservations(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         (out.parent / f"{out.name}-manifest.json").unlink()
         shutil.copy(FIX / "protocol.json", out / "protocol.json")
+        # rule i (provenance-recorded): the provenance record of the same run, from the same journal, run file and grades
+        run_id = json.loads((FIX / "protocol.json").read_text(encoding="utf-8"))["run_id"]
+        p = subprocess.run([sys.executable, str(KIT / "provenance.py"), str(run), str(journal), str(grades), str(out), "--run-id", run_id],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
         p = subprocess.run([sys.executable, str(ROOT / "tools" / "check_calibration_evidence.py"), str(out)], capture_output=True, text=True, timeout=120)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertNotIn("FAIL", p.stdout)

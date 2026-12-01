@@ -6,7 +6,7 @@ docs/proposals/calibration-first-onboarding.md Item 4.3. Run in the regression g
 usage: check_calibration_evidence.py [FOLDER ...]
 
 Default folders: every docs/evidence/*/claude-code-calibration*/ and docs/evidence/*/*-calibration-*/ directory.
-Each folder is checked under eight named rules:
+Each folder is checked under nine named rules:
 
   (a) protocol-frozen           the protocol is frozen with its run id recorded
   (b) prongs-declared           the protocol's classification prongs equal the prongs the adjudication's lens schema carried
@@ -23,6 +23,11 @@ Each folder is checked under eight named rules:
                                 null in a kit run with no review case (it judges nothing)
   (g) relayed-chat-statement    the relayed operator text is recorded verbatim, or null with the harness statement
   (h) no-secrets-or-bodies      no file matches tools/check_secrets.py's patterns; no prompt body, journal or transcript
+  (i) provenance-recorded       every kit run but run 4's five (exempt by run id) carries provenance.json
+                                (tools/calibration/provenance.py): every agent's resolved model, each candidate and grader as
+                                observations.json records it, one model for every grader, clustering agent and lens, three
+                                lenses per adjudicated cluster, each pin, fix or gate grade's result, and, where the pack
+                                links installed directories, every grade's link check, intact on a PASS, against the seal
 
 A KIT RUN is a folder whose protocol.json carries the kit's keys (classification.prongs, judging_profile,
 relayed_operator_text) at the kit template's schema_version or later; every rule applies in full. A LEGACY RUN carries
@@ -37,8 +42,11 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import re
+import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,7 +54,7 @@ KIT = ROOT / "tools" / "calibration"
 TEMPLATE = KIT / "protocol.template.json"
 
 RULES = ("protocol-frozen", "prongs-declared", "scores-derivable", "fewer-prong-pass-flagged", "pin-category-mapping",
-         "judging-profile-named", "relayed-chat-statement", "no-secrets-or-bodies")
+         "judging-profile-named", "relayed-chat-statement", "no-secrets-or-bodies", "provenance-recorded")
 BOOTSTRAP = "judging profile not independently qualified"  # Item 3.3; the kit's launch step requires the same prefix
 FORBIDDEN_NAMES = (re.compile(r".*\.prompt.*", re.I), re.compile(r"journal\.jsonl", re.I), re.compile(r"transcript.*", re.I))
 BINARY = {".png", ".jpg", ".jpeg", ".gif", ".zip", ".pdf", ".woff", ".woff2", ".ico"}
@@ -56,7 +64,25 @@ CASES = ("pin", "fix", "review")
 # hosts/claude-code/route.mjs `rate` counts under; the fixed mapping of the pin, fix and review cases (a gate case has none)
 POLICY = ROOT / "hosts" / "claude-code" / "host-policy.json"
 FIXED_CATEGORY = {"pin": "pin-tests", "fix": "fix", "review": "review"}
-TASK_OBJECT = {"review": "review-grade"}  # the observation key that carries a case's category, where it is not the case
+TASK_OBJECT = {"review": "review-grade"}
+# rule i: provenance.json is required of every kit run but run 4's five, which predate it (the class is closed, as the
+# legacy class is: a kit run is exempt by its run id, never by its frozen_at); one of them that carries one is checked
+PRE_PROVENANCE_RUN_IDS = frozenset({"wf_6ce5465a-ba1", "wf_4569da52-d18", "wf_ddeefeb5-a5c", "wf_200e8ad5-5f2", "wf_d2f6a519-7ac"})
+FROZEN_AT = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+def valid_frozen_at(v) -> bool:
+    """An ISO-8601 UTC time of this exact form that is a real date and time (2026-02-30 or 25:00 is not)."""
+    if not (isinstance(v, str) and FROZEN_AT.match(v)):
+        return False
+    try:
+        datetime.strptime(v, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return False
+    return True
+JUDGE_KINDS = ("grade", "cluster", "lens")
+GRADED_KINDS = ("pin", "fix", "gate")
+HEX64 = re.compile(r"^[0-9a-f]{64}$")  # the observation key that carries a case's category, where it is not the case
 
 
 def _load(path: Path, name: str):
@@ -279,7 +305,7 @@ def check_stated_count(r: Report, n_pass: int, flagged: list[str]) -> None:
 
 # ---- rules over a kit run -------------------------------------------------------------------------------------------
 
-def kit_protocol_frozen(r: Report) -> None:
+def kit_protocol_frozen(r: Report) -> None:  # noqa: C901 (one rule, its checks in order)
     p, rule = r.protocol, "protocol-frozen"
     try:
         sv = int(p.get("schema_version"))
@@ -296,6 +322,8 @@ def kit_protocol_frozen(r: Report) -> None:
         r.fail(rule, f"scores.json run_id {r.scores.get('run_id')!r} is not the protocol's {p.get('run_id')!r}")
     if not filled(p.get("frozen_at")):
         r.fail(rule, "frozen_at is not recorded")
+    elif not valid_frozen_at(p["frozen_at"]):
+        r.fail(rule, f"frozen_at {p['frozen_at']!r} is not an ISO-8601 UTC time (YYYY-MM-DDTHH:MM:SSZ)")
     left = placeholder_at(p, "protocol")
     if left:
         r.fail(rule, f"a placeholder is left at {left}")
@@ -550,6 +578,172 @@ def no_secrets_or_bodies(r: Report) -> None:
                 r.fail(rule, f"{rel}:{n}: matches check_secrets pattern {hit}")
 
 
+def text_hash(raw: bytes) -> str:
+    """The protocol's source hash convention: SHA-256 of the UTF-8 text with CRLF and CR read as LF."""
+    return hashlib.sha256(raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").encode()).hexdigest()
+
+
+def pack_roots() -> list[Path]:
+    """Where a pack's manifest is looked for: the kit's subject-pack directory, then any directory named in
+    HOLDSHORT_CALIBRATION_PACK_ROOTS (os.pathsep-separated, the same <kind>/<pack>/manifest.json layout; the kit's tests
+    name their fixture pack's)."""
+    extra = os.environ.get("HOLDSHORT_CALIBRATION_PACK_ROOTS", "")
+    return [KIT / "subject-pack"] + [Path(p) for p in extra.split(os.pathsep) if p]
+
+
+def manifest_at_revision(rel: str, revision) -> tuple[str, bytes | None, str | None]:
+    """("found", bytes, None) | ("absent", None, None): the revision is a commit here and holds no such file |
+    ("unknown", None, why): the revision is malformed, or this checkout cannot show it (no such commit, a shallow clone)."""
+    if not (isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{7,40}", revision)):
+        return "unknown", None, f"the protocol's revision {revision!r} is not a commit id"
+    have = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{revision}^{{commit}}"], capture_output=True, timeout=60)
+    if have.returncode != 0:
+        return "unknown", None, f"the protocol's revision {revision} is not a commit this checkout holds"
+    p = subprocess.run(["git", "-C", str(ROOT), "show", f"{revision}:{rel}"], capture_output=True, timeout=60)
+    if p.returncode == 0:
+        return "found", p.stdout, None
+    listed = subprocess.run(["git", "-C", str(ROOT), "ls-tree", "--name-only", revision, "--", rel], capture_output=True, timeout=60)
+    if listed.returncode == 0 and not listed.stdout.strip():
+        return "absent", None, None
+    return "unknown", None, f"{rel} at revision {revision} cannot be read"
+
+
+def manifest_links(r: Report):
+    """The checkout links the protocol's pack manifest declares: (links, None), or (None, why) for a FAIL.
+
+    The manifest is a copy that hashes to the protocol's manifest_sha256 (the source hash convention): one in a pack root
+    (this tree's subject-pack, or a root the environment names), else the one at the protocol's frozen revision (a pack
+    updated after the run). (None, None), no links declared, only when the pack is in no root and the revision is a
+    commit here that holds no such file. A copy that exists and does not match, or a revision this checkout cannot read
+    where no copy here matches, is a FAIL: a link check is never waived for want of the manifest."""
+    sp = r.protocol.get("subject_pack")
+    if not isinstance(sp, dict) or not all(isinstance(sp.get(k), str) for k in ("kind", "pack", "manifest_sha256")):
+        return None, "protocol.json subject_pack does not name a pack (kind, pack, manifest_sha256)"
+    rel = f"tools/calibration/subject-pack/{sp['kind']}/{sp['pack']}/manifest.json"
+
+    def links_of(raw: bytes):
+        links = (json.loads(raw.decode("utf-8")).get("checkout") or {}).get("links") or []
+        return (sorted(links), None) if isinstance(links, list) else (None, f"{rel} checkout.links is not a list")
+
+    here = [root / sp["kind"] / sp["pack"] / "manifest.json" for root in pack_roots()]
+    here = [p.read_bytes() for p in here if p.is_file()]
+    for raw in here:
+        if text_hash(raw) == sp["manifest_sha256"]:
+            return links_of(raw)
+    state, raw, why = manifest_at_revision(rel, r.protocol.get("revision"))
+    if state == "found" and text_hash(raw) == sp["manifest_sha256"]:
+        return links_of(raw)
+    if state == "unknown":
+        return None, f"no copy of the pack's manifest here hashes to the protocol's manifest_sha256, and {why}"
+    if here or state == "found":
+        return None, (f"{rel} exists, and neither the copy here nor the one at the protocol's revision "
+                      f"{r.protocol.get('revision')!r} hashes to the protocol's manifest_sha256, so its checkout links cannot be read")
+    return None, None
+
+
+def kit_provenance(r: Report, obs: dict, adjudication) -> None:
+    rule = "provenance-recorded"
+    if not (r.folder / "provenance.json").exists():
+        if r.protocol.get("run_id") not in PRE_PROVENANCE_RUN_IDS:
+            r.fail(rule, "provenance.json is missing: every kit run after run 4's five records every agent's resolved model "
+                         "and each grade's link check (tools/calibration/provenance.py)")
+        return
+    doc, err = read_json(r.folder, "provenance.json")
+    if err or not isinstance(doc, dict):
+        r.fail(rule, err or "provenance.json is not an object")
+        return
+    if doc.get("schema_version") != 1:
+        r.fail(rule, f"provenance.json schema_version {doc.get('schema_version')!r} is not 1")
+    run_id = r.protocol.get("run_id")
+    if filled(run_id) and doc.get("run_id") != run_id:
+        r.fail(rule, f"provenance.json run_id {doc.get('run_id')!r} is not the protocol's {run_id!r}")
+    run_id = run_id if filled(run_id) else doc.get("run_id")  # a protocol without one fails protocol-frozen
+    for k in ("run_output_sha256", "journal_sha256"):
+        if not (isinstance(doc.get(k), str) and HEX64.match(doc[k])):
+            r.fail(rule, f"provenance.json {k} is not a SHA-256")
+    agents = doc.get("agents")
+    if not isinstance(agents, list) or not agents:
+        r.fail(rule, "provenance.json agents is not a non-empty list")
+        return
+    by_label = {}
+    for i, a in enumerate(agents):
+        if not (isinstance(a, dict) and isinstance(a.get("label"), str) and isinstance(a.get("model"), str) and a["model"]):
+            r.fail(rule, f"provenance.json agents[{i}] has no label or no resolved model")
+            return
+        if a.get("state") not in ("done", "error"):
+            r.fail(rule, f"agent {a['label']}: state {a.get('state')!r} is neither done nor error")
+        if a["label"] in by_label:
+            r.fail(rule, f"agent {a['label']} is listed twice")
+        by_label[a["label"]] = a
+    recorded = set()
+    for key, o in obs.items():
+        usage = o.get("usage") if isinstance(o, dict) else None
+        if usage is not None and not isinstance(usage, dict):
+            raise Malformed(f"observations.json {key}.usage is not an object")
+        for kind, u in (usage or {}).items():
+            if not isinstance(u, dict) or u.get("run") not in (None, run_id):
+                continue  # a supplementary run's cell is that run's provenance
+            if not isinstance(u.get("label"), str):
+                raise Malformed(f"observations.json {key}.usage.{kind}.label is not a label")
+            recorded.add(u.get("label"))
+            a = by_label.get(u.get("label"))
+            if a is None:
+                r.fail(rule, f"{key} {kind}: agent {u.get('label')!r} is not in provenance.json")
+            elif (a["model"], a.get("tokens")) != (u.get("model"), u.get("tokens")):
+                r.fail(rule, f"agent {a['label']}: provenance.json model/tokens {a['model']}/{a.get('tokens')} are not "
+                             f"observations.json's {u.get('model')}/{u.get('tokens')}")
+    for lab in sorted(by_label):
+        if lab.split(":")[0] in OBS.KINDS + ("grade",) and lab not in recorded:
+            r.fail(rule, f"agent {lab} is in provenance.json but in no observation's usage")
+    judges = sorted({a["model"] for a in by_label.values() if a["label"].split(":")[0] in JUDGE_KINDS})
+    if len(judges) > 1:
+        r.fail(rule, f"the graders, clustering agent and lenses ran on more than one model: {', '.join(judges)}")
+    raw = (adjudication or {}).get("clusters") or []
+    if not isinstance(raw, list):
+        raise Malformed("adjudication.json clusters is not a list")
+    clusters = [c.get("id") for c in raw if isinstance(c, dict)]
+    want = {f"lens:{c}:{lens}" for c in clusters for lens in OBS.LENSES}
+    have = {lab for lab in by_label if lab.startswith("lens:")}
+    if want != have:
+        r.fail(rule, f"the lens agents are not three per adjudicated cluster: missing {sorted(want - have)}, extra {sorted(have - want)}")
+    if clusters and not any(lab.startswith("cluster:") for lab in by_label):
+        r.fail(rule, "adjudication.json has clusters but provenance.json has no clustering agent")
+    grades = doc.get("grades")
+    seal = doc.get("seal")
+    if not isinstance(grades, dict):
+        r.fail(rule, "provenance.json grades is not an object")
+        return
+    declared, why = manifest_links(r)
+    if why:
+        r.fail(rule, why)
+    need_links = bool(declared) or seal is not None or any(isinstance(g, dict) and g.get("linksIntact") is not None for g in grades.values())
+    if declared and not (isinstance(seal, dict) and isinstance(seal.get("links"), dict) and sorted(seal["links"]) == declared):
+        r.fail(rule, f"the pack's manifest declares checkout links {declared}, and provenance.json records no seal of them")
+    for profile, o in obs.items():
+        for case in GRADED_KINDS:
+            t = o.get(case) if isinstance(o, dict) else None
+            if not isinstance(t, dict):
+                continue
+            g = grades.get(f"{case}-{profile}")
+            if not isinstance(g, dict):
+                r.fail(rule, f"{case}-{profile}: no grade record in provenance.json")
+                continue
+            if g.get("PASS") is not t.get("score"):
+                r.fail(rule, f"{case}-{profile}: grade PASS {g.get('PASS')!r} is not observations.json's score {t.get('score')!r}")
+            links = g.get("linksIntact")
+            if not need_links:
+                if links is not None:
+                    r.fail(rule, f"{case}-{profile}: a link check with no links declared and no seal")
+                continue
+            if not isinstance(links, dict) or not links:
+                r.fail(rule, f"{case}-{profile}: no link check recorded (linksIntact {links!r}) where the pack links installed directories")
+                continue
+            if g.get("PASS") and not all(v is True for v in links.values()):
+                r.fail(rule, f"{case}-{profile}: a PASS with a link not intact ({links!r})")
+            if not (isinstance(seal, dict) and isinstance(seal.get("links"), dict) and sorted(seal["links"]) == sorted(links)):
+                r.fail(rule, f"{case}-{profile}: its links {sorted(links) if isinstance(links, dict) else links!r} are not the recorded seal's")
+
+
 def check_kit(r: Report, obs, adjudication) -> None:
     lenses = lens_records(adjudication or {})
     guarded(r, "protocol-frozen", kit_protocol_frozen, r)
@@ -561,6 +755,7 @@ def check_kit(r: Report, obs, adjudication) -> None:
         guarded(r, "pin-category-mapping", pin_mapping, r, False, obs)
     guarded(r, "judging-profile-named", kit_judging, r)
     guarded(r, "relayed-chat-statement", kit_relayed, r)
+    guarded(r, "provenance-recorded", kit_provenance, r, obs if isinstance(obs, dict) else {}, adjudication)
 
 
 # ---- rules over a legacy run (calibration runs 1-3: no kit keys) -----------------------------------------------------

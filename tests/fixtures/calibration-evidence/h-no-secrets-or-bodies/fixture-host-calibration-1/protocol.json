@@ -11,7 +11,7 @@
     "pack": "fixture-pack",
     "pack_version": "1",
     "kind": "shared",
-    "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    "manifest_sha256": "ee5f32ef100110654603c8143aaed7c2fab5fccf116deab22d9f24b0d17ce2ca"
   },
   "profiles": [
     {

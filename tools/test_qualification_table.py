@@ -10,6 +10,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -18,10 +19,21 @@ import tempfile
 import unittest
 from pathlib import Path
 
+# the evidence check reads a pack's manifest from its pack roots (rule provenance-recorded); the kit fixture's pack lives here
+os.environ["HOLDSHORT_CALIBRATION_PACK_ROOTS"] = str(Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "calibration" / "packs")
+
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools" / "qualification_table.py"
 TABLE = ROOT / "docs" / "evidence" / "qualification-table.md"
 FIXTURES = ROOT / "tests" / "fixtures" / "calibration-evidence"
+
+
+def sync_provenance(folder: Path) -> None:
+    """The evidence check's tests keep a fixture's provenance record in step with an edit (rule i); the same here."""
+    spec = importlib.util.spec_from_file_location("test_check_calibration_evidence", ROOT / "tools" / "test_check_calibration_evidence.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.sync_provenance(folder)
 RUNS = ["docs/evidence/2026-10-17/claude-code-calibration", "docs/evidence/2026-10-17/claude-code-calibration-2",
         "docs/evidence/2026-10-18/claude-code-calibration-3"]
 CATEGORY = {"pin": "pin-tests", "fix": "fix", "review": "review"}
@@ -120,12 +132,16 @@ class Table(unittest.TestCase):
     def test_pin_and_fix_cells_count_and_rest_on_no_adjudication(self):
         row = self.rows[("claude-code", "fable-medium", "pin-tests")]
         self.assertEqual([run_column(row, n) for n in (1, 2, 3)], ["PASS", "PASS", "FAIL"])
-        self.assertEqual(row["passes"], "2 of 3")
+        # calibration-9 and -10 ran claude-fable-5-2 under the same profile key; the table does not split models
+        self.assertEqual([run_column(row, n) for n in (9, 10)], ["PASS", "PASS"])
+        self.assertEqual(row["passes"], "4 of 5")
         self.assertEqual(row["adjudication"], "mechanical")
 
     def test_review_rows_name_the_schema_and_prongs_each_run_rests_on(self):
         row = self.rows[("claude-code", "fable-high", "review")]
-        self.assertEqual(row["adjudication"], "run 1: none; run 2: none; run 3: schema 1, holds+reachable (missing forbidden)")
+        self.assertEqual(row["adjudication"], "run 1: none; run 2: none; run 3: schema 1, holds+reachable (missing forbidden); "
+                                              "run 9: schema 1, holds+reachable+forbidden; run 10: schema 1, holds+reachable+forbidden")
+        self.assertEqual([run_column(row, n) for n in (9, 10)], ["PASS", "FAIL"])
 
     def test_the_header_states_what_the_table_does_not_support(self):
         tool = load_tool()
@@ -260,6 +276,7 @@ class Gate(unittest.TestCase):
         proto = json.loads((folder / "protocol.json").read_text())
         proto["judging_profile"].update(qualification=None, limitation="judging profile not independently qualified, host-declared by the lead")
         (folder / "protocol.json").write_text(json.dumps(proto, indent=1) + "\n")
+        sync_provenance(folder)
         out = self.root / "out.md"
         self.assertEqual(run_tool("--table", str(out), str(folder)).returncode, 0)
         review = rows(out.read_text(encoding="utf-8"))[("fixture-host", "beta-max", "review")]
@@ -274,6 +291,7 @@ class Gate(unittest.TestCase):
         obs = json.loads((folder / "observations.json").read_text())
         obs["alpha-low"]["gate"] = {"score": False, "tier": "T2", "category": "docs-mechanical", "gateExit": 1, "committed": True, "commits": 1}
         (folder / "observations.json").write_text(json.dumps(obs, indent=1) + "\n")
+        sync_provenance(folder)
         scores = json.loads((folder / "scores.json").read_text())
         scores["profiles"]["alpha-low"]["gate"] = {"pass": False, "tier": "T2", "estimate": dict(scores["profiles"]["alpha-low"]["pin"]["estimate"]), "committed": True}
         if mapping:
@@ -334,6 +352,7 @@ class Gate(unittest.TestCase):
                 obs = json.loads((folder / "observations.json").read_text())
                 obs["alpha-low"]["gate"] = None if gate is None else {**obs["alpha-low"]["gate"], **gate}
                 (folder / "observations.json").write_text(json.dumps(obs, indent=1) + "\n")
+                sync_provenance(folder)
                 scores = json.loads((folder / "scores.json").read_text())
                 scores["profiles"]["alpha-low"]["gate"]["pass"] = True
                 (folder / "scores.json").write_text(json.dumps(scores, indent=1) + "\n")
@@ -353,6 +372,7 @@ class Gate(unittest.TestCase):
         scores["run_id"] = proto["run_id"] = f"run-main-{n}"
         for f, doc in (("observations.json", obs), ("scores.json", scores), ("protocol.json", proto)):
             (folder / f).write_text(json.dumps(doc, indent=1) + "\n")
+            sync_provenance(folder)
         return folder
 
     def test_a_case_whose_category_varies_between_runs_gets_one_row_per_category(self):
