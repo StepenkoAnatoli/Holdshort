@@ -3360,8 +3360,9 @@ RUN4_LAUNCH = ROOT / "docs" / "orchestration" / "2026-10-19-calibration-run-4"
 
 
 def frozen_from(launch: dict) -> dict | None:
-    """The frozen protocol in docs/evidence/ that froze this launch packet (the same pack, manifest hash and sources),
-    or None while the packet is unfrozen. Once a packet is frozen its run reads the kit and the pack at the protocol's
+    """The frozen protocol in docs/evidence/ that froze this launch packet (the same pack and manifest hash, and the same
+    sources with the same hashes but the run.js marker's), or None while the packet is unfrozen. The hashes matter: a
+    later packet on the same pack names the same files, and only the kit it was written against tells it apart. Once a packet is frozen its run reads the kit and the pack at the protocol's
     revision, so the packet's hashes are checked against that revision; the tree may move on (G-3 changed the kit's
     judging files and the review packs' manifests after calibration-4..10 froze)."""
     sp = launch["subject_pack"]
@@ -3369,7 +3370,9 @@ def frozen_from(launch: dict) -> dict | None:
     for path in sorted((ROOT / "docs" / "evidence").glob("*/claude-code-calibration-*/protocol.json")):
         p = json.loads(path.read_text(encoding="utf-8"))
         q = p.get("subject_pack") or {}
-        if (q.get("pack"), q.get("manifest_sha256")) == (sp["pack"], sp["manifest_sha256"]) and set(p.get("sources") or {}) == set(launch["sources"]):
+        same_sources = set(p.get("sources") or {}) == set(launch["sources"]) and all(
+            p["sources"][k] == v for k, v in launch["sources"].items() if not k.startswith("run.js"))
+        if (q.get("pack"), q.get("manifest_sha256")) == (sp["pack"], sp["manifest_sha256"]) and same_sources:
             found.append(p)
     assert len(found) <= 1, f"{len(found)} frozen protocols match the launch packet of {sp['pack']}"
     return found[0] if found else None
@@ -3620,6 +3623,104 @@ class RecalibrationLaunchPacket(unittest.TestCase):
                 self.assertTrue(judges)
                 self.assertEqual({(c["model"], c["effort"]) for c in judges}, {("opus", "high")})
 
+
+
+REVIEW_RUNS = ROOT / "docs" / "orchestration" / "2026-12-01-fable-review-runs"
+FABLE_REVIEW_ONLY = [{"key": f"fable-{e}", "model": "fable", "effort": e} for e in ("medium", "high", "xhigh", "max")]
+
+
+class ReviewRunsLaunchPacket(unittest.TestCase):
+    """The Fable review runs' launch packet (calibration-11 on the shared pack, calibration-12 on the wire pack;
+    docs/orchestration/2026-12-01-fable-review-runs/): review only, judged under G-3, and unfrozen, so it is checked
+    against the tree (LAUNCH.md, "How the protocols are checked")."""
+    PACKS = {"cal11": KIT / "subject-pack" / "shared", "cal12": KIT / "subject-pack" / "host" / "moonaliza-t1-u1-wire"}
+
+    def protocols(self) -> dict[str, dict]:
+        found = sorted(p.name for p in (REVIEW_RUNS / "launch").glob("protocol-*.json"))
+        self.assertEqual(found, ["protocol-cal11.json", "protocol-cal12.json"])
+        return {t: json.loads((REVIEW_RUNS / "launch" / f"protocol-{t}.json").read_text(encoding="utf-8")) for t in self.PACKS}
+
+    def manifest(self, tag: str) -> dict:
+        return json.loads((self.PACKS[tag] / "manifest.json").read_text(encoding="utf-8"))
+
+    def test_keys_markers_and_the_declaration(self):
+        t = json.loads((KIT / "protocol.template.json").read_text(encoding="utf-8"))
+        t.pop("_lineage")
+        t["relayed_operator_text"].pop("_fill")
+        for tag, p in self.protocols().items():
+            with self.subTest(tag):
+                self.assertEqual(list(p), list(t))
+                for k in ("subject_pack", "relayed_operator_text", "usage_window_readings", "classification", "judging_profile", "accounting"):
+                    self.assertEqual(sorted(p[k]), sorted(t[k]), k)
+                self.assertEqual({c["id"]: sorted(c) for c in p["cases"]}, {c["id"]: sorted(c) for c in t["cases"] if c["id"] == "review"})
+                self.assertEqual(json_markers(p), RECAL_MARKERS)
+                self.assertEqual((p["status"], p["run_id"], p["amendments"], p["retry_limit"], p["runs_per_profile_per_task"]), ("frozen", None, [], 0, 1))
+                cls = p["classification"]
+                self.assertEqual({k: v for k, v in cls.items() if k != "caller_input"}, {k: v for k, v in t["classification"].items() if k != "caller_input"})
+                self.assertEqual(cls["caller_input"], declarations()[self.manifest(tag)["pack"]], "the pack's block, unchanged")
+
+    def test_hashes_the_review_case_profiles_judge_and_limits(self):
+        for tag, p in self.protocols().items():
+            m = self.manifest(tag)
+            with self.subTest(tag):
+                self.assertIsNone(frozen_from(p), "not frozen yet: checked against the tree")
+                rel = (self.PACKS[tag] / "manifest.json").relative_to(ROOT).as_posix()
+                self.assertEqual(p["subject_pack"], {"pack": m["pack"], "pack_version": m["pack_version"], "kind": m["kind"],
+                                                     "manifest_sha256": text_hash(self.PACKS[tag] / "manifest.json")})
+                files = {k for k in p["sources"] if not k.startswith("run.js")}
+                self.assertIn(rel, files)
+                for name in files:
+                    self.assertEqual(p["sources"][name], text_hash(ROOT / name), name)
+                [c] = p["cases"]
+                mc = m["cases"]["review"]
+                self.assertEqual((c["id"], c["base"], c["tier"], c["category"], c["pass_rule"]), ("review", mc["base"], mc["tier"], mc["category"], mc["pass_rule"]))
+                self.assertEqual((p["profiles"], p["review_only_profiles"]), ([], FABLE_REVIEW_ONLY))
+                j = p["judging_profile"]
+                self.assertEqual((j["key"], j["model"], j["effort"], j["limitation"]), ("opus-high", "opus", "high", None))
+                limits = " ".join(p["limits"])
+                for words in ("G-3 (tools/calibration/classification.md)", "not like-for-like with calibration-1..10",
+                              "a second measurement on a known task", "both run after calibration-10, so a PASS in each is a later pass",
+                              "no launch at weekly Fable 0.65 or above", "no pair from one reading at 0.55 or above",
+                              "every Fable profile runs review only", "host-declared"):
+                    self.assertIn(words, limits, words)
+                self.assertEqual("lies outside the fetcher's declared type" in limits, tag == "cal12")
+
+    def launch_config(self, root: Path, tag: str, protocol: dict) -> dict:
+        co = root / "launch" / "checkouts"
+        cfg = run_config(root / "launch", **{"pack_dir": str(self.PACKS[tag]), "checkout_root": str(co),
+                                              "adjudication_checkout": str(co / f"{tag}-adjudication"), "run_tag": tag})
+        cfg["manifest"] = self.manifest(tag)
+        cfg["protocol"] = {k: v for k, v in copy.deepcopy(protocol).items() if k != "sources"}
+        return cfg
+
+    @NEEDS_NODE
+    def test_the_launch_refuses_as_written_and_runs_four_review_cells_once_filled(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for tag, p in self.protocols().items():
+            root = Path(tmp.name) / tag
+            root.mkdir()
+            with self.subTest(tag, step="as written"):
+                out = execute_template(self.launch_config(root, tag, p), root)
+                self.assertIn("frozen_at", out["error"] or "")
+                self.assertEqual(out["calls"], [])
+            filled = copy.deepcopy(p)
+            filled["frozen_at"] = "2026-12-02T00:00:00Z"
+            filled["revision"] = "0" * 40
+            filled["relayed_operator_text"] = {"text": "Weekly (all models): 40% used\nWeekly Fable: 20% used\ngo", "statement": RECAL_STATEMENT}
+            filled["usage_window_readings"] = {"before": "test reading", "after": "taken after the run with nothing in flight; recorded by amendment"}
+            with self.subTest(tag, step="filled"):
+                out = execute_template(self.launch_config(root, tag, filled), root)
+                self.assertIsNone(out["error"], out["error"])
+                cells = {c["label"]: c for c in out["calls"] if c["label"].split(":")[0] in ("pin", "fix", "review")}
+                self.assertEqual(sorted(cells), sorted(f"review:fable-{e}" for e in ("medium", "high", "xhigh", "max")))
+                for label, c in cells.items():
+                    self.assertEqual((c["model"], c["effort"]), ("fable", label.split("-")[-1]), label)
+                text = caller_input_text(p["classification"]["caller_input"])
+                judged = [c for c in out["calls"] if c["label"].split(":")[0] in ("review", "grade", "lens")]
+                self.assertTrue(any(c["label"].startswith("lens:") for c in judged), "the canned run adjudicates a cluster")
+                for c in judged:
+                    self.assertIn(text, c["prompt"], c["label"])
 
 class RunTemplate(unittest.TestCase):
     def setUp(self):
