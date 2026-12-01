@@ -17,7 +17,8 @@ and the kit's own test fails on a host path, a session id or a run id anywhere u
 | File | What it is | Lineage (run 3 artefact it generalises) |
 |------|------------|-----------------------------------------|
 | `protocol.template.json` | the preregistration form, values blank: subject pack, profiles, cases with pass rules and `tier`, sources with the hash convention, metrics, accounting, timing, privacy, limits, `classification.prongs`, `judging_profile`, `relayed_operator_text`, `run_id` null until the launch, `amendments` [] | `protocol.json` |
-| `classification.md` | the three-prong definition of a true other finding, the S4 rule, the rules G-1 and G-2 | the CLASSIFICATION text of the workflow script |
+| `classification.md` | the three-prong definition of a true other finding, the S4 rule, the rules G-1, G-2 and G-3 (admissible input is the caller input the protocol declares) | the CLASSIFICATION text of the workflow script |
+| `caller-input.md` | each review pack's caller input, which a protocol with a review case copies into `classification.caller_input` (G-3) | the judging change of HP9-DECISIONS.md |
 | `grader.prompt.md` | the grader prompt (one per review cell) and its output schema | the grader prompt and GRADE schema |
 | `lens.prompt.md` | the adjudication lens prompt (three per cluster) and its schema, which carries `forbidden`; a lens votes real only on all three prongs | the lens prompt and LENS schema, with G-2 applied |
 | `cluster.prompt.md` | the clustering prompt and the supplementary run's assignment variant, with their schema | the clustering step of both run-3 scripts |

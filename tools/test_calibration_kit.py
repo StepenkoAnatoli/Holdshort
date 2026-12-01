@@ -175,12 +175,14 @@ PROTOCOL_KEYS = {"_lineage", "schema_version", "kit_version", "status", "run_id"
                  "usage_window_readings", "amendments"}
 
 
-def fill_template(cfg: dict, template: str | None = None) -> str:
+def fill_template(cfg: dict, template: str | None = None, prompts: dict | None = None) -> str:
     """The README's fill step: the run config into `null // {{RUN}}`, the prompt files into `null // {{PROMPTS}}`
-    (`template`: another template's text, e.g. an earlier commit's, in place of the kit's run.template.js)."""
+    (`template`: another template's text, e.g. an earlier commit's, in place of the kit's run.template.js; `prompts`:
+    the four prompt files' texts likewise, e.g. a frozen run's)."""
     text = template if template is not None else (KIT / "run.template.js").read_text(encoding="utf-8")
-    prompts = {n: (KIT / f"{n}.prompt.md").read_text(encoding="utf-8") for n in ("grader", "lens", "cluster")}
-    prompts["classification"] = (KIT / "classification.md").read_text(encoding="utf-8")
+    if prompts is None:
+        prompts = {n: (KIT / f"{n}.prompt.md").read_text(encoding="utf-8") for n in ("grader", "lens", "cluster")}
+        prompts["classification"] = (KIT / "classification.md").read_text(encoding="utf-8")
     assert text.count("null // {{RUN}}") == 1 and text.count("null // {{PROMPTS}}") == 1
     return text.replace("null // {{RUN}}", json.dumps(cfg)).replace("null // {{PROMPTS}}", json.dumps(prompts))
 
@@ -231,9 +233,9 @@ console.log(JSON.stringify({ calls, result, error }));
 """
 
 
-def execute_template(cfg: dict, root: Path, canned: dict | None = None, template: str | None = None) -> dict:
+def execute_template(cfg: dict, root: Path, canned: dict | None = None, template: str | None = None, prompts: dict | None = None) -> dict:
     """Run the filled template under node with stub harness globals (the harness wraps a script body the same way)."""
-    body = fill_template(cfg, template).replace("export const meta", "const meta", 1)
+    body = fill_template(cfg, template, prompts).replace("export const meta", "const meta", 1)
     src = STUB_HARNESS.replace("__CANNED__", json.dumps(canned or canned_outputs())).replace("__BODY__", body)
     path = root / "filled-run.mjs"
     path.write_text(src)
@@ -3357,6 +3359,47 @@ class Hygiene(unittest.TestCase):
 RUN4_LAUNCH = ROOT / "docs" / "orchestration" / "2026-10-19-calibration-run-4"
 
 
+def frozen_from(launch: dict) -> dict | None:
+    """The frozen protocol in docs/evidence/ that froze this launch packet (the same pack, manifest hash and sources),
+    or None while the packet is unfrozen. Once a packet is frozen its run reads the kit and the pack at the protocol's
+    revision, so the packet's hashes are checked against that revision; the tree may move on (G-3 changed the kit's
+    judging files and the review packs' manifests after calibration-4..10 froze)."""
+    sp = launch["subject_pack"]
+    found = []
+    for path in sorted((ROOT / "docs" / "evidence").glob("*/claude-code-calibration-*/protocol.json")):
+        p = json.loads(path.read_text(encoding="utf-8"))
+        q = p.get("subject_pack") or {}
+        if (q.get("pack"), q.get("manifest_sha256")) == (sp["pack"], sp["manifest_sha256"]) and set(p.get("sources") or {}) == set(launch["sources"]):
+            found.append(p)
+    assert len(found) <= 1, f"{len(found)} frozen protocols match the launch packet of {sp['pack']}"
+    return found[0] if found else None
+
+
+def bytes_at(rev: str | None, name: str) -> bytes | None:
+    """A file's bytes at a revision (None: the tree's; absent: None). Raises unittest.SkipTest when this checkout
+    cannot read the revision (a shallow clone): the check cannot be made here, and CI's full clone makes it."""
+    if rev is None:
+        path = ROOT / name
+        return path.read_bytes() if path.is_file() else None
+    have = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{rev}^{{commit}}"], capture_output=True, timeout=60)
+    if have.returncode != 0:
+        raise unittest.SkipTest(f"this checkout does not hold revision {rev} (a shallow clone)")
+    shown = subprocess.run(["git", "-C", str(ROOT), "show", f"{rev}:{name}"], capture_output=True, timeout=60)
+    return shown.stdout if shown.returncode == 0 else None
+
+
+def kit_at(rev: str) -> tuple[str, dict]:
+    """run.template.js and the four prompt files as a frozen run read them, at its revision."""
+    read = lambda name: bytes_at(rev, f"tools/calibration/{name}").decode("utf-8")  # noqa: E731
+    prompts = {n: read(f"{n}.prompt.md") for n in ("grader", "lens", "cluster")}
+    prompts["classification"] = read("classification.md")
+    return read("run.template.js"), prompts
+
+
+def text_hash_of(data: bytes) -> str:
+    return hashlib.sha256(data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").encode()).hexdigest()
+
+
 class LaunchPacket(unittest.TestCase):
     """The run-4 launch packet (launch/protocol-*.json, LAUNCH.md) names the packs as they are in this tree.
 
@@ -3369,15 +3412,23 @@ class LaunchPacket(unittest.TestCase):
         return [(p, json.loads(p.read_text())) for p in found]
 
     def test_each_protocol_hashes_its_sources_and_its_manifest_as_they_are(self):
+        # as they are where the run read them: the tree while the packet is unfrozen, its frozen revision after
         for path, pr in self.protocols():
             sp = pr["subject_pack"]
-            manifest = ROOT / "tools" / "calibration" / "subject-pack" / sp["kind"] / sp["pack"] / "manifest.json"
-            digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
-            with self.subTest(protocol=path.name):
-                self.assertEqual(sp["manifest_sha256"], digest)
+            frozen = frozen_from(pr)
+            rev = frozen["revision"] if frozen else None
+            manifest = f"tools/calibration/subject-pack/{sp['kind']}/{sp['pack']}/manifest.json"
+            with self.subTest(protocol=path.name, revision=rev):
+                self.assertEqual(sp["manifest_sha256"], hashlib.sha256(bytes_at(rev, manifest)).hexdigest())
                 for name, want in pr["sources"].items():
-                    if (ROOT / name).is_file():
-                        self.assertEqual(want, hashlib.sha256((ROOT / name).read_bytes()).hexdigest(), name)
+                    data = bytes_at(rev, name)
+                    if data is not None:
+                        self.assertEqual(want, hashlib.sha256(data).hexdigest(), name)
+
+    def test_every_run4_packet_is_frozen(self):
+        # the five launches ran (calibration-4..8), so each packet is checked at its run's revision, not the tree's
+        self.assertEqual([frozen_from(pr)["run_id"] for _, pr in self.protocols()],
+                         ["wf_6ce5465a-ba1", "wf_4569da52-d18", "wf_ddeefeb5-a5c", "wf_d2f6a519-7ac", "wf_200e8ad5-5f2"])
 
     def test_each_case_base_is_its_manifest_base_and_the_launch_table_lists_it(self):
         table = (RUN4_LAUNCH / "LAUNCH.md").read_text()
@@ -3433,10 +3484,12 @@ class RecalibrationLaunchPacket(unittest.TestCase):
         return {t: json.loads((RECAL / "launch" / f"protocol-{t}.json").read_text(encoding="utf-8")) for t in self.PACKS}
 
     def test_keys_equal_the_template_and_the_markers_are_the_seven(self):
-        t = json.loads((KIT / "protocol.template.json").read_text(encoding="utf-8"))
-        t.pop("_lineage")
-        t["relayed_operator_text"].pop("_fill")
         for tag, p in self.protocols().items():
+            # the template the packet was written from: the one at its frozen revision (G-3 added a classification key
+            # after calibration-9 and -10 froze)
+            t = json.loads(bytes_at(frozen_from(p)["revision"], "tools/calibration/protocol.template.json").decode("utf-8"))
+            t.pop("_lineage")
+            t["relayed_operator_text"].pop("_fill")
             with self.subTest(tag):
                 self.assertEqual(list(p), list(t))
                 for k in ("subject_pack", "relayed_operator_text", "usage_window_readings", "classification", "judging_profile", "accounting"):
@@ -3450,15 +3503,19 @@ class RecalibrationLaunchPacket(unittest.TestCase):
         table = (RECAL / "LAUNCH.md").read_text(encoding="utf-8")
         for tag, p in self.protocols().items():
             pack = self.PACKS[tag]
-            m = json.loads((pack / "manifest.json").read_text(encoding="utf-8"))
-            with self.subTest(tag):
-                rel = (pack / "manifest.json").relative_to(ROOT).as_posix()
+            # both launches ran (calibration-9 and -10): the packet is checked at its frozen revision (frozen_from)
+            frozen = frozen_from(p)
+            self.assertIsNotNone(frozen, tag)
+            rev = frozen["revision"]
+            rel = (pack / "manifest.json").relative_to(ROOT).as_posix()
+            m = json.loads(bytes_at(rev, rel).decode("utf-8"))
+            with self.subTest(tag, revision=rev):
                 self.assertEqual(p["subject_pack"], {"pack": m["pack"], "pack_version": m["pack_version"], "kind": m["kind"],
-                                                     "manifest_sha256": text_hash(pack / "manifest.json")})
+                                                     "manifest_sha256": text_hash_of(bytes_at(rev, rel))})
                 files = {k for k in p["sources"] if not k.startswith("run.js")}
                 self.assertIn(rel, files)
                 for name in files:
-                    self.assertEqual(p["sources"][name], text_hash(ROOT / name), name)
+                    self.assertEqual(p["sources"][name], text_hash_of(bytes_at(rev, name)), name)
                 self.assertEqual([c["id"] for c in p["cases"]], ["pin", "fix", "review"])
                 for c in p["cases"]:
                     mc = m["cases"][c["id"]]
@@ -3527,8 +3584,12 @@ class RecalibrationLaunchPacket(unittest.TestCase):
         for tag, p in self.protocols().items():
             root = Path(tmp.name) / tag
             root.mkdir()
+            # both launches ran: replay each under the kit at its frozen revision (the current kit refuses a review case
+            # whose protocol declares no caller input, G-3)
+            template, prompts = kit_at(frozen_from(p)["revision"])
+            run = lambda cfg: execute_template(cfg, root, template=template, prompts=prompts)  # noqa: E731
             with self.subTest(tag, step="as written"):
-                out = execute_template(self.launch_config(root, tag, p), root)
+                out = run(self.launch_config(root, tag, p))
                 self.assertIn("frozen_at", out["error"] or "")
                 self.assertEqual(out["calls"], [])
             filled = copy.deepcopy(p)
@@ -3537,12 +3598,12 @@ class RecalibrationLaunchPacket(unittest.TestCase):
             filled["relayed_operator_text"]["text"] = "Weekly (all models): 40% used\nWeekly Fable: 20% used\ngo"
             filled["usage_window_readings"] = {"before": "test reading", "after": "taken after the run with nothing in flight; recorded by amendment"}
             with self.subTest(tag, step="statement unfilled"):
-                out = execute_template(self.launch_config(root, tag, filled), root)
+                out = run(self.launch_config(root, tag, filled))
                 self.assertIn("relayed_operator_text.statement", out["error"] or "")
                 self.assertEqual(out["calls"], [])
             filled["relayed_operator_text"]["statement"] = RECAL_STATEMENT
             with self.subTest(tag, step="filled"):
-                out = execute_template(self.launch_config(root, tag, filled), root)
+                out = run(self.launch_config(root, tag, filled))
                 self.assertIsNone(out["error"], out["error"])
                 cells = {c["label"]: c for c in out["calls"] if c["label"].split(":")[0] in ("pin", "fix", "review")}
                 want = [f"{c}:fable-{e}" for c in ("pin", "fix", "review") for e in ("medium", "high", "xhigh")] + ["review:fable-max"]
@@ -9786,6 +9847,143 @@ class HostPackT1DocsMechanical(unittest.TestCase):
                     self.assertEqual((checker, rules), (1 if want["rules"] else 0, want["rules"]), out)
                     self.assertEqual(g["gateExit"], checker, out)
 
+
+
+# G-3 (tools/calibration/classification.md, caller-input.md; the judging change of
+# docs/orchestration/2026-11-30-fable-recalibration/HP9-DECISIONS.md): admissible input is the caller input the run's
+# protocol declares for the pack, the specification's promises hold for all of it, the reviewers, the grader and the
+# lenses get the same text, and the lenses never get a pack's disclosed defects.
+WIRE = KIT / "subject-pack" / "host" / "moonaliza-t1-u1-wire"
+NEUTRAL = "any value of its declared type"
+
+
+def caller_input_text(entries: list) -> str:
+    return "The caller input this run declares for the module: " + "; ".join(f"{c['name']} ({c['type']}): {c['admissible']}" for c in entries) + "."
+
+
+def declarations() -> dict:
+    """caller-input.md and subject-pack/host/caller-input.md: {pack: its JSON list}."""
+    text = "\n".join(p.read_text(encoding="utf-8") for p in (KIT / "caller-input.md", KIT / "subject-pack" / "host" / "caller-input.md"))
+    out = {}
+    for m in re.finditer(r"^## Pack: (\S+)\n(.*?)(?=^## |\Z)", text, re.S | re.M):
+        block = re.search(r"```json\n(.*?)\n```", m.group(2), re.S)
+        out[m.group(1)] = json.loads(block.group(1))
+    return out
+
+
+class CallerInput(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_the_definition_reads_the_declared_caller_input_and_promises_over_all_of_it(self):
+        text = (KIT / "classification.md").read_text(encoding="utf-8")
+        definition = " ".join(md_section(text, "Definition").split())
+        self.assertEqual(definition.count("{{caller_input}}"), 1)
+        self.assertNotIn("a caller the specification does not define", definition)
+        self.assertIn("whether or not the specification names a caller that passes it", definition)
+        self.assertIn("A promise holds for every admissible input", definition)
+        self.assertIn("G-3", md_section(text, "Rules the runs produced"))
+        template = (KIT / "run.template.js").read_text(encoding="utf-8")
+        self.assertNotIn("Any input the module's stated API lets a caller hand it is admissible input", template)
+        t = json.loads((KIT / "protocol.template.json").read_text(encoding="utf-8"))
+        self.assertIn("caller-input.md", t["classification"]["caller_input"])
+
+    @NEEDS_NODE
+    def test_reviewers_graders_and_lenses_get_the_same_caller_input(self):
+        out = execute_template(run_config(self.root), self.root)
+        self.assertIsNone(out["error"])
+        text = caller_input_text(json.loads((FIX / "protocol.json").read_text(encoding="utf-8"))["classification"]["caller_input"])
+        roles = {}
+        for c in out["calls"]:
+            roles.setdefault(c["label"].split(":")[0], []).append(text in c["prompt"])
+        self.assertEqual({r: all(v) for r, v in roles.items() if r in ("review", "grade", "lens")}, {"review": True, "grade": True, "lens": True})
+        self.assertEqual({r: any(v) for r, v in roles.items() if r in ("pin", "fix", "cluster")}, {"pin": False, "fix": False, "cluster": False})
+        for c in out["calls"]:
+            self.assertNotIn("{{caller_input}}", c["prompt"], c["label"])
+
+    @NEEDS_NODE
+    def test_a_review_case_without_a_declaration_or_with_a_malformed_one_is_refused_before_any_agent(self):
+        for name, value, why in (("absent", None, "G-3"), ("null", "null", "G-3"), ("empty", [], "G-3"), ("a string", "any input", "G-3"),
+                                 ("a missing field", [{"name": "a", "type": "int"}], "G-3"),
+                                 ("a blank field", [{"name": "a", "type": "int", "admissible": " "}], "G-3"),
+                                 ("a placeholder", [{"name": "a", "type": "int", "admissible": "{{x}}"}], "unfilled placeholder")):
+            with self.subTest(name):
+                cfg = run_config(self.root)
+                if value is None:
+                    cfg["protocol"]["classification"].pop("caller_input")
+                else:
+                    cfg["protocol"]["classification"]["caller_input"] = None if value == "null" else value
+                out = execute_template(cfg, self.root)
+                self.assertIn("calibration launch refused", out["error"] or "")
+                self.assertIn(why, out["error"])
+                self.assertEqual(out["calls"], [], "no agent starts")
+        # without a review case the declaration is null (or, in a protocol made before G-3, absent); a malformed one is
+        # still refused
+        for value in (None, "null"):
+            cfg = run_config(self.root)
+            cfg["manifest"]["cases"].pop("review")
+            if value is None:
+                cfg["protocol"]["classification"].pop("caller_input")
+            else:
+                cfg["protocol"]["classification"]["caller_input"] = None
+            self.assertIsNone(execute_template(cfg, self.root)["error"], value)
+        cfg["protocol"]["classification"]["caller_input"] = []
+        self.assertIn("G-3", execute_template(cfg, self.root)["error"] or "")
+
+    @NEEDS_NODE
+    def test_the_judges_never_get_a_packs_disclosed_defects(self):
+        cfg = run_config(self.root)
+        sentinel = "DISCLOSED-DEFECT-SENTINEL"
+        cfg["protocol"]["limits"] = list(cfg["protocol"]["limits"]) + [f"{sentinel}: a real defect the ground truth leaves out"]
+        out = execute_template(cfg, self.root)
+        self.assertIsNone(out["error"])
+        self.assertTrue(out["calls"])
+        for c in out["calls"]:
+            self.assertNotIn(sentinel, c["prompt"], c["label"])
+
+    def test_each_review_pack_has_a_neutral_declaration(self):
+        decl = declarations()
+        packs = {}
+        for path in sorted((KIT / "subject-pack").rglob("manifest.json")):
+            m = json.loads(path.read_text(encoding="utf-8"))
+            if "review" in (m.get("cases") or {}):
+                packs[m["pack"]] = m
+        self.assertEqual(sorted(decl), sorted(packs), "one declaration per pack with a review case")
+        for pack, entries in decl.items():
+            self.assertTrue(entries and all(set(e) == {"name", "type", "admissible"} and all(isinstance(v, str) and v.strip() for v in e.values()) for e in entries), pack)
+            self.assertNotIn("caller_input", packs[pack], f"{pack}: the manifest is not edited (G-3 lives in the protocol)")
+        self.assertEqual([e["name"] for e in decl["moonaliza-t1-u1-wire"]], ["fetcher", "now", "limits", "signal", "clientId, offline, params, authorization"])
+        self.assertTrue(all(e["admissible"] == NEUTRAL for e in decl["moonaliza-t1-u1-wire"]))
+        self.assertEqual([e["name"] for e in decl["shared-bounded-reader"]], ["chunks", "limit"])
+        # no example value: the text goes to the reviewers and the lenses, and a value could point at a disclosed defect
+        # (the wire README's list; the shared pack's D-1 and D-2 chunk kinds)
+        wire = json.dumps(decl["moonaliza-t1-u1-wire"]).lower()
+        for word in ("nan", "negative", "infinity", "undefined", "null", "throw", "ignore", "settle", "stall", "bytelength", "uint8array", "aborted"):
+            self.assertNotIn(word, wire, word)  # AbortSignal is a type name; "aborted" would be a value
+        shared = json.dumps(decl["shared-bounded-reader"]).lower()
+        for word in ("memoryview", "bytearray", " str", "utf-8", "encode"):
+            self.assertNotIn(word, shared, word)
+        self.assertIn("**Other real defects at `review0`**", (WIRE / "README.md").read_text(encoding="utf-8"))
+
+    def test_the_shared_manifest_is_the_one_the_gemini_plan_pins(self):
+        # why the declaration is not in the manifests: the frozen Gemini comparison plan refuses a changed shared manifest
+        spec = importlib.util.spec_from_file_location("gemini_adapter", ROOT / "tools" / "gemini_adapter.py")
+        g = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, str(ROOT / "tools"))
+        try:
+            spec.loader.exec_module(g)
+        finally:
+            sys.path.remove(str(ROOT / "tools"))
+        self.assertEqual(hashlib.sha256((PACK / "manifest.json").read_bytes()).hexdigest(), g.EXPECTED_PACK_MANIFEST_SHA256)
+
+    def test_caller_input_md_says_which_disclosed_defect_lies_outside_the_wire_declaration(self):
+        host = " ".join((KIT / "subject-pack" / "host" / "caller-input.md").read_text(encoding="utf-8").split())
+        self.assertIn("a fetcher resolving `undefined` or `null`, lies outside the fetcher's declared type", host)
+        self.assertIn("never give that list to the lenses", " ".join((KIT / "caller-input.md").read_text(encoding="utf-8").split()))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

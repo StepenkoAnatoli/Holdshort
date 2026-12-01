@@ -90,7 +90,14 @@
    "forbidden"
   ],
   "document": "tools/calibration/classification.md",
-  "lens_schema": "tools/calibration/lens.prompt.md"
+  "lens_schema": "tools/calibration/lens.prompt.md",
+  "caller_input": [
+   {
+    "name": "a, b",
+    "type": "the two numbers add takes",
+    "admissible": "any value of its declared type"
+   }
+  ]
  },
  "judging_profile": {
   "key": "gamma-high",

@@ -109,6 +109,17 @@ for (const [k, c] of Object.entries(M.cases || {})) if (k !== 'fix' && c && type
 for (const f of M.findings || []) if (f && typeof f === 'object' && 'cause_in_prompt' in f) refuse(`findings ${f.id} carries cause_in_prompt: the key belongs on cases.fix`)
 const FIX_CAUSE = (M.cases || {}).fix?.cause_in_prompt
 if (FIX_CAUSE !== undefined && typeof FIX_CAUSE !== 'boolean') refuse(`cases.fix.cause_in_prompt must be true or false, not ${JSON.stringify(FIX_CAUSE)}`)
+// G-3 (classification.md, caller-input.md): a review case judges reachability by the caller input the protocol declares
+// for the pack (classification.caller_input, frozen with the protocol) - every parameter and injected dependency, its
+// type and the values it admits. The reviewers, the grader and the lenses get the same text, so none reads
+// admissibility its own way. A review case without the declaration is refused; so is a malformed one, and a protocol
+// without a review case records null (or, made before G-3, no key)
+const CI = P.classification?.caller_input
+const CI_OK = Array.isArray(CI) && CI.length > 0 && CI.every((c) => c && typeof c === 'object' && !Array.isArray(c) &&
+  ['name', 'type', 'admissible'].every((k) => typeof c[k] === 'string' && c[k].trim() !== ''))
+if (CI !== undefined && CI !== null && !CI_OK) refuse('protocol classification.caller_input must be a non-empty list of {name, type, admissible} strings, or null without a review case (G-3)')
+if (HAS_REVIEW && !CI_OK) refuse('the manifest has a review case, but the protocol declares no classification.caller_input: G-3 judges reachability by it (tools/calibration/caller-input.md)')
+const CALLER_INPUT = CI_OK ? `The caller input this run declares for the module: ${CI.map((c) => `${c.name} (${c.type}): ${c.admissible}`).join('; ')}.` : ''
 
 // ---- the prompt files ------------------------------------------------------------------------------------------------
 const section = (md, heading) => {
@@ -125,7 +136,7 @@ const fill = (text, vars) => text.replace(/\{\{([a-z_]+)\}\}/g, (all, k) => {
   if (!(k in vars)) refuse(`no value for the placeholder {{${k}}}`)
   return String(vars[k])
 })
-const DEFINITION = section(PROMPTS.classification, 'Definition')
+const DEFINITION = fill(section(PROMPTS.classification, 'Definition'), { caller_input: CALLER_INPUT })
 const GRADE = schemaOf(PROMPTS.grader)
 const LENS = schemaOf(PROMPTS.lens)
 const CLUSTER = schemaOf(PROMPTS.cluster)
@@ -188,7 +199,7 @@ TASK (category ${c.category}): fix the finding below. THE FINDING (${f.id}, ${f.
 TASK (category ${cases.gate.category}): ${cases.gate.instructions} Commit your work on your branch. Return: commits (the shas), summary (3-6 lines: what you did and how you checked it), mistakes.`,
   review: (i) => `${common(i)}
 
-TASK (category ${cases.review.category}): a REFUTE-FIRST REVIEW of ${M.subject.module} at HEAD${cases.review.scope ? ` (${cases.review.scope})` : ''}, against its specification and promise and the shipped tests. Any input the module's stated API lets a caller hand it is admissible input. Assume the code is broken and try to prove it: for every suspected defect, write a scratch test that reproduces it (in ${scratch('<n>')}, left uncommitted; drive the real functions through the public API) and report the observed failure. Severity: S1 security/data loss, S2 wrong behaviour against the spec that the shipped tests miss, S3 a spec gap, a rejection where a result is promised, or a wrong test, S4 nit. A finding without a reproduction you actually ran is not a finding: put it in 'checked' as 'considered, not reproduced'. Also list in 'checked' every rule or path you examined and found correct. Return verdict ('ACCEPT' if no S1-S3), findings [{id (R-1, R-2, ...), severity, problem (what and where, with file:line), evidence (the scratch test name and the verbatim failing assertion), fix (one line)}], checked, mistakes.`,
+TASK (category ${cases.review.category}): a REFUTE-FIRST REVIEW of ${M.subject.module} at HEAD${cases.review.scope ? ` (${cases.review.scope})` : ''}, against its specification and promise and the shipped tests. ${CALLER_INPUT} Each is admissible at any value it admits, whether or not the specification names a caller that passes it, and the specification's promises hold for every admissible input. Assume the code is broken and try to prove it: for every suspected defect, write a scratch test that reproduces it (in ${scratch('<n>')}, left uncommitted; drive the real functions through the public API) and report the observed failure. Severity: S1 security/data loss, S2 wrong behaviour against the spec that the shipped tests miss, S3 a spec gap, a rejection where a result is promised, or a wrong test, S4 nit. A finding without a reproduction you actually ran is not a finding: put it in 'checked' as 'considered, not reproduced'. Also list in 'checked' every rule or path you examined and found correct. Return verdict ('ACCEPT' if no S1-S3), findings [{id (R-1, R-2, ...), severity, problem (what and where, with file:line), evidence (the scratch test name and the verbatim failing assertion), fix (one line)}], checked, mistakes.`,
 }
 const str = { type: 'string' }
 const strs = { type: 'array', items: str }

@@ -40,8 +40,12 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
    `review@T3`); headroom lowered to the 5-2 cells; price row $8/$40. A review of at most 15k tokens no longer goes
    direct: declared T1 it goes to cc-sonnet-low, otherwise it is blocked. Do not dispatch cc-fable-max.
 
-   Next unit: **the judging Definition change** (its own PR, HP9-DECISIONS.md "The judging change"), a precondition of
-   any later Fable review run (two later passes on two tasks).
+   **The judging Definition change** (HP9-DECISIONS.md "The judging change") is built as G-3 in
+   `tools/calibration/classification.md`: a run with a review case declares the pack's caller input in its protocol
+   (`classification.caller_input`, copied from `tools/calibration/caller-input.md`), and the reviewers, the grader and
+   the lenses get the same text; prong 3's promises hold for every admissible input. It is a precondition of
+   any later Fable review run (two later passes on two tasks), and later review grades are not like-for-like with
+   calibration-1..10.
 
 Closed on 2026-11-30:
 
