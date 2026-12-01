@@ -47,14 +47,17 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
    any later Fable review run (two later passes on two tasks), and later review grades are not like-for-like with
    calibration-1..10. Merged as #160. Open: widening the wire pack's declaration to a fetcher that resolves `undefined`
    or `null` (`tools/calibration/subject-pack/host/caller-input.md`) is the lead's call, before a freeze.
-6. **Reliability-first proposal (the owner's, 2026-12-01): the owner decides the direction** (ADR-0004, `proposed`).
-   Tested first. `host_watchdog` killed only the direct child on a timeout ("session killed"), hung on Windows,
+6. **Reliability-first proposal (the owner's, 2026-12-01): executor adopted, mission change declined for now**
+   (ADR-0004, accepted for the executor on 2026-12-01: "Do as you suggested earlier"). Tested first. `host_watchdog` killed only the direct child on a timeout ("session killed"), hung on Windows,
    held all output in memory, and exited 1 ("repair granted") on a launch error. Fixed in Python
    (`tools/host_execution.py`, #159), proved on Linux, macOS and Windows CI. No Rust runner: Python met every case CI
    can test. Stderr alone, an invalid `--timeout` and a missing executable are tested since the test-gap PR, which
-   also makes a usage error exit 3 (invalid configuration), not argparse's 2 (this tool's terminal stop). Open gaps
-   (ADR-0004): a killed watchdog leaves its tree running; `skills/holdshort/references/host-hil-policy.md` (a frozen
-   comparison policy source) still assigns descendant cleanup to the host.
+   also makes a usage error exit 3 (invalid configuration), not argparse's 2 (this tool's terminal stop). A killed
+   watchdog left its tree running and its task free to run again: closed by ADR-0005 (a POSIX keeper process, the
+   Windows Job Object's kill-on-close limit, a `<state>.lock` per task, and `in_flight` in the state; proved by
+   `tools/test_watchdog_crash.py`). Still open: `skills/holdshort/references/host-hil-policy.md` (a frozen comparison
+   policy source) still assigns descendant cleanup to the host; a normal exit can leave descendants running; no
+   process, memory or CPU limits.
 
 Closed on 2026-11-30:
 

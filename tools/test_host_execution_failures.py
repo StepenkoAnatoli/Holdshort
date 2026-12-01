@@ -12,6 +12,13 @@ the run reports and what is left running. Written red first against 2affcda/f4d2
   F4. Windows: AssignProcessToJobObject fails: the command is not run, is terminated, and the run returns in bounded time.
   F5. Linux: a command started while the supervisor already has a child of its own cannot be verified by "this process
       has no children", so the cleanup is "not verified", and the other child is neither killed nor reaped.
+
+Added with ADR-0005 (the keeper and the Job Object's kill-on-close limit):
+
+  F6. POSIX: the keeper starts the command and its grandchild, then ends without saying whether the command started.
+      The run refuses (LaunchError) and kills the keeper's whole process group: neither the command nor its grandchild
+      is left running.
+  F7. Windows: the Job Object cannot be given its kill-on-close limit: the command is not run (it is never created).
 """
 from __future__ import annotations
 
@@ -52,7 +59,15 @@ if case == "hidden":
 if case == "busy":
     import subprocess
     other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-if case in ("resume", "resume-terminate", "assign"):
+if case == "silent-keeper":  # a keeper that starts the tree, waits for the grandchild, and exits without a report
+    fake = os.path.join(d, "silent_keeper.py")
+    with open(fake, "w") as f:
+        f.write("import os, subprocess, sys, time\n"
+                "subprocess.Popen(sys.argv[4:])\n"
+                "while not os.path.exists(os.path.join(sys.argv[6], 'grandchild.pid')):\n"
+                "    time.sleep(0.02)\n")
+    he.KEEPER = fake
+if case in ("resume", "resume-terminate", "assign", "kill-on-close"):
     real_win32 = he._win32
     real_popen = he.subprocess.Popen
     class Popen(real_popen):
@@ -69,6 +84,8 @@ if case in ("resume", "resume-terminate", "assign"):
             return 0 if case == "resume-terminate" else self._k.TerminateJobObject(*a)
         def AssignProcessToJobObject(self, *a):
             return 0 if case == "assign" else self._k.AssignProcessToJobObject(*a)
+        def SetInformationJobObject(self, *a):
+            return 0 if case == "kill-on-close" else self._k.SetInformationJobObject(*a)
     def win32():
         c, k, t, a = real_win32()
         return c, K(k), t, a
@@ -173,6 +190,29 @@ class Failures(unittest.TestCase):
         self.assertEqual(r.get("error"), "LaunchError", r)
         self.assertLess(r["seconds"], 30, r)
         self.assertFalse(alive(r["pids"][0]), r)
+        self.assertIsNone(self.grandchild(), "the command ran")
+
+    @unittest.skipIf(WINDOWS, "the keeper is POSIX")
+    def test_f6_a_keeper_that_never_reports_has_its_whole_group_killed(self):
+        r = self.harness("silent-keeper", wait=60)
+        self.assertIsNotNone(r, "the run did not return")
+        self.assertEqual(r.get("error"), "LaunchError", r)
+        self.assertIn("ended without reporting", r["message"])
+        self.assertLess(r["seconds"], 30, r)
+        grand = self.grandchild()
+        self.assertIsNotNone(grand, "the fake keeper's command never started")
+        child = int((self.dir / "child.pid").read_text())
+        self.pids.append(child)
+        self.assertFalse(alive(child), "the command of a silent keeper was left running")
+        self.assertFalse(alive(grand), "the grandchild of a silent keeper was left running")
+
+    @unittest.skipUnless(WINDOWS, "Job Objects are Windows")
+    def test_f7_a_job_without_kill_on_close_is_refused_and_nothing_runs(self):
+        r = self.harness("kill-on-close", wait=60)
+        self.assertIsNotNone(r, "the run did not return")
+        self.assertEqual(r.get("error"), "LaunchError", r)
+        self.assertIn("kill its processes", r["message"])
+        self.assertEqual(r["pids"], [], "the command was created")
         self.assertIsNone(self.grandchild(), "the command ran")
 
 

@@ -196,6 +196,17 @@ attempt. Descendants left running by a command that exits normally are not
 killed. `tools/test_watchdog_containment.py` proves each row on Linux, macOS and
 Windows CI.
 
+If the supervisor itself dies (killed, Ctrl-C, a lost session), the command
+tree dies with it: on POSIX a keeper process between the supervisor and the
+command kills it (on macOS, a descendant that left the process group survives),
+and on Windows the Job Object kills it when the supervisor's handle closes. The
+next invocation for that task then stops with `supervisor interrupted: ...`
+(exit `2`) instead of running it again, because the attempt's outcome is
+unknown. One supervisor runs a task at a time: a second invocation on the same
+state file exits `3` while the first holds `<state>.lock`. See
+[ADR-0005](docs/adr/0005-supervisor-death-and-one-supervisor-per-task.md);
+`tools/test_watchdog_crash.py` proves it on the same three platforms.
+
 | Exit code | Meaning |
 | --- | --- |
 | `0` | The supervised command succeeded. The host still owns the task's full acceptance checks. |

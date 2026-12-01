@@ -1,7 +1,9 @@
 # ADR-0004 — Command execution is bounded and contained in Python; the reliability-first direction is the owner's to adopt
 
 - **Date:** 2026-12-01
-- **Status:** proposed (the owner decides; the executor part rests on the evidence of pull request #159)
+- **Status:** accepted for the executor (owner, 2026-12-01: "Do as you suggested earlier", the recommendation to adopt
+  decision 1 to 3 and to decline the mission change for now). Decision 4 stands: Holdshort is not repositioned. The
+  supervisor-interrupted gap is closed by [ADR-0005](0005-supervisor-death-and-one-supervisor-per-task.md)
 - **Area:** `tools/host_execution.py`, `tools/host_watchdog.py`, the generic and Cursor hosts that supervise commands
   through the watchdog
 
@@ -84,7 +86,7 @@ skipped by platform: W4f is Linux only, W4w Windows only, and W3, W4 and W9 POSI
 | invalid command: missing executable | `FileNotFoundError` exit 3, a handler that predates #159 (`host_watchdog.py` at `9f69e21`) and is kept; `test_a_missing_executable_fails_closed_with_exit_3` | pass (added after #161) |
 | invalid JSON | not applicable: the watchdog takes command-line arguments, not a JSON request | — |
 | invalid timeout or limit | the watchdog's configuration checks (exit 3, nothing launched): `test_host_watchdog.py` tests the cash and call limits and `--timeout` of 0, a negative, NaN, an infinity, a non-number and an empty value. A usage error (a non-number, an unknown option, a missing `--timeout`) exited 2, argparse's code and this tool's "terminal stop"; it is exit 3 since the test-gap PR | pass |
-| the supervisor is interrupted | not met: a watchdog killed with SIGKILL (or SIGTERM, which has no handler) leaves the tree running, as before | **gap** |
+| the supervisor is interrupted | was not met: a watchdog killed with SIGKILL (or SIGTERM, which has no handler) left the tree running. [ADR-0005](0005-supervisor-death-and-one-supervisor-per-task.md): `test_watchdog_crash.py` C1 to C4 | closed by ADR-0005 |
 | concurrent executions | W8 | pass on all three |
 | secret-shaped output | W7 (the tail is redacted in the state and the package) | pass on all three |
 | a descendant leaves the containment (not in the proposal's list) | W4 (`setsid`): Linux killed and verified, macOS reported not verified (and the process does survive there); W4f (Linux): an escaped descendant that keeps forking during cleanup leaves nothing when verified; W4w (Windows breakaway): refused and killed | pass |
@@ -97,7 +99,7 @@ skipped by platform: W4f is Linux only, W4w Windows only, and W3, W4 and W9 POSI
 - The guarantees differ by platform, and the result says which one held. macOS's is the weakest: a descendant that
   left the process group cannot be seen there.
 - **Open, in the proposal's later milestones (M3, recovery and crash consistency):**
-  - the supervisor-interrupted gap;
+  - the supervisor-interrupted gap (closed since by ADR-0005);
   - a command that exits normally can still leave descendants running (not killed, as before);
   - process count, memory, CPU and file descriptors are not bounded.
 - **Frozen policy text.** `skills/holdshort/references/host-hil-policy.md` still assigns descendant cleanup to the

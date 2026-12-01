@@ -13,6 +13,8 @@ nothing, so the next invocation launched the task again:
   C4. while one supervisor runs a task, a second invocation on its state refuses with exit 3, launches nothing, and
       leaves the first to finish and record its attempt
   C5. a command that exits normally still leaves a detached background child running, as before (no new killing)
+  C6. the keeper between the supervisor and the command is invisible in the result: the command's exit status, its
+      death by a signal (POSIX), and its stdout and stderr come back exactly as the command produced them
 """
 from __future__ import annotations
 
@@ -146,6 +148,23 @@ class Crash(unittest.TestCase):
         state = json.loads(self.state.read_text(encoding="utf-8"))
         self.assertEqual([h["outcome"] for h in state["history"]], ["success"])
         self.assertNotIn("in_flight", state)
+
+    def run_direct(self, code: str) -> dict:
+        """host_execution.run on `python -c code`, in a child process (the run makes its caller a subreaper)."""
+        probe = ("import json, sys; sys.path.insert(0, sys.argv[1]); import host_execution as he; "
+                 "r = he.run([sys.executable, '-c', sys.argv[2]], 30); "
+                 "print(json.dumps({'rc': r.returncode, 'out': r.stdout, 'err': r.stderr, 'timed_out': r.timed_out}))")
+        done = subprocess.run([sys.executable, "-c", probe, str(ROOT / "tools"), code], capture_output=True, text=True,
+                              timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return json.loads(done.stdout.strip().splitlines()[-1])
+
+    def test_c6_the_keeper_is_invisible_in_the_result(self):
+        r = self.run_direct("import sys; print('to out'); print('to err', file=sys.stderr); sys.exit(7)")
+        self.assertEqual((r["rc"], r["out"], r["err"], r["timed_out"]), (7, "to out\n", "to err\n", False))
+        if not WINDOWS:
+            r = self.run_direct("import os, signal; os.kill(os.getpid(), signal.SIGTERM)")
+            self.assertEqual((r["rc"], r["out"], r["err"]), (-signal.SIGTERM, "", ""))
 
 
 if __name__ == "__main__":

@@ -132,6 +132,20 @@ class Watchdog(unittest.TestCase):
             self.assertNotIn("Traceback", result.stderr)
             self.assertFalse(state.exists(), "nothing ran, so no attempt is recorded")
 
+    def test_a_launch_failure_on_a_saved_state_leaves_no_attempt_in_flight(self):
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state.json"
+            doc = {"task_id": "missing", "attempts": 1, "repairs_used": 1,
+                   "history": [{"ts": 1.0, "outcome": "failed", "elapsed_s": 0.1, "failing_tests": [],
+                                "diff_hash": "a", "error": "failed", "log_tail": ""}], "repair_pending": True}
+            state.write_text(json.dumps(doc), encoding="utf-8")
+            result = run_watchdog(state, "missing", "--timeout", "10", cmd=["holdshort-no-such-command-xyz"])
+            self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+            after = json.loads(state.read_text(encoding="utf-8"))
+            self.assertNotIn("in_flight", after, "a launch that never ran was left looking interrupted")
+            self.assertEqual(after["history"], doc["history"])
+            self.assertEqual(after["attempts"], 1)
+
     def test_invalid_saved_state_is_preserved_and_never_launches(self):
         zero = {"task_id": "validated", "attempts": 0, "repairs_used": 0, "history": []}
         failed = {"task_id": "validated", "attempts": 1, "repairs_used": 1,
@@ -174,6 +188,18 @@ class Watchdog(unittest.TestCase):
         doc["attempts"] = 1
         doc["history"] = [{"ts": 1, "outcome": "timeout", "elapsed_s": 1, "log_tail": ""}]
         cases.append(("timeout without terminal authority", doc))
+        for value in (None, [], "x", {"started": 1.0}, {"pid": 5}, {"started": 1.0, "pid": 5, "extra": 1},
+                      {"started": -1, "pid": 5}, {"started": float("inf"), "pid": 5}, {"started": "1", "pid": 5},
+                      {"started": 1.0, "pid": 0}, {"started": 1.0, "pid": True}, {"started": 1.0, "pid": 5.0}):
+            doc = copy.deepcopy(zero)
+            doc["in_flight"] = value
+            cases.append((f"in_flight={value!r}", doc))
+        doc = copy.deepcopy(failed)
+        doc["in_flight"] = {"started": 1.0, "pid": 5}
+        cases.append(("in flight with a pending repair", doc))
+        doc = copy.deepcopy(zero)
+        doc.update(terminal_reason="blocked", in_flight={"started": 1.0, "pid": 5})
+        cases.append(("in flight after a terminal stop", doc))
         with tempfile.TemporaryDirectory() as td:
             state = Path(td) / "state.json"
             for name, doc in cases:
@@ -186,7 +212,10 @@ class Watchdog(unittest.TestCase):
                     self.assertEqual(result, 3)
                     run.assert_not_called()
                     self.assertEqual(state.read_bytes(), original, "invalid counters must never reset")
-            self.assertEqual(list(Path(td).iterdir()), [state])
+            # no stop package and no temporary file: only the state and its empty lock file (ADR-0005)
+            lock = state.with_name("state.json.lock")
+            self.assertEqual(sorted(Path(td).iterdir()), [state, lock])
+            self.assertEqual(lock.read_bytes(), b"")
 
     def test_unreadable_or_ambiguous_json_state_is_preserved(self):
         cases = [b"{", b"\xff", b'{"task_id":"validated","attempts":9,"attempts":0,"repairs_used":0,"history":[]}']
@@ -210,6 +239,7 @@ class Watchdog(unittest.TestCase):
             self.assertEqual(result, 3)
             run.assert_not_called()
             self.assertEqual(list(Path(td).iterdir()), [])
+            self.assertFalse(Path(td + ".lock").exists(), "a lock file was created beside a directory")
 
     def test_complete_legacy_state_keeps_consumed_repair_counter(self):
         with tempfile.TemporaryDirectory() as td:
