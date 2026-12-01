@@ -154,5 +154,13 @@
   "before": "2026-11-30T20:59:00Z five_hour 0 (resets 2026-12-01T01:59:00Z) seven_day 0.47 (resets 2026-12-05T18:00:00Z); weekly Fable 0.25 (not modelled); source: owner chat message, Claude usage page (deviation from usage-windows.source, RUN.md); nothing in flight",
   "after": "taken after the run with nothing in flight; recorded by amendment"
  },
- "amendments": []
+ "amendments": [
+  {
+   "id": "A-1",
+   "at": "2026-12-01T00:58:00Z",
+   "case": "usage_window_readings.after",
+   "change": "after reading 2026-12-01T00:58:00Z five_hour 0 (resets 2026-12-01T05:58:00Z) seven_day 0.56 (resets 2026-12-05T17:59:00Z); weekly Fable 0.38 (not modelled); source: owner chat message, Claude usage page (deviation from usage-windows.source, RUN.md); nothing in flight. The owner's message, transcribed: [screenshot of the Claude usage page at 02:58 UTC+2, transcribed by the lead: \"Heads up. At this pace you'll run out tomorrow night, before Saturday's reset.\" Weekly limits - All models 56% used, resets Sat 19:59; Fable only 38% used, resets Sat 19:59. Limit resets: No resets right now. Usage credits: off; current balance 0 credits.]",
+   "reason": "protocol rule 5: a reading with nothing in flight after the run. Against the before reading (2026-11-30T20:59:00Z: seven_day 0.47, weekly Fable 0.25), calibration-9 and -10 together moved seven_day +0.09 and weekly Fable +0.13. The Fable window moved only with the 20 Fable cells (3,347,614 tokens: about 0.039 per Mtok, under the plan's 0.07). seven_day also carries the two runs' Opus judging and the lead's own work between the readings, so its 0.09 over 6,577,671 run tokens (about 0.0137 per Mtok) is an upper bound for the runs, under the policy's 0.015"
+  }
+ ]
 }

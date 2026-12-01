@@ -41,4 +41,4 @@ This folder moves to `docs/evidence/<date>/claude-code-calibration-10/` with the
   6.43M, inside Gate 4's seven_day headroom of 22 Mtok.
 - **Provenance:** `provenance.json` records all 30 agents with their resolved models (graders, clustering and lenses included), each pin and fix grade's result and link check, and the seal where there is one. It also records the SHA-256 of the harness's run file as the tool wrote it (`08974ae3365f…`) and of the journal (`e73b162ff42d…`); both stay outside this folder, which holds no journal. The run file carries no `runId`. The lead built from a copy with that one key added, set to the id the tool reported at the launch (`run_id_source`: launch record).
 - **The qualification table** groups cells by protocol key (calibration-9's note).
-- **After reading:** recorded by amendment when the owner sends it.
+- **After reading** (amendment A-1, 2026-12-01T00:58Z, nothing in flight): weekly all models 0.56, Fable 0.38, from 0.47 and 0.25 before. The Fable window moved about 0.039 per Mtok of Fable cell tokens; the all-models window's +0.09 includes the lead's work between the readings.

@@ -25,4 +25,4 @@ This folder moves to `docs/evidence/<date>/claude-code-calibration-9/` with the 
 - **The qualification table** groups cells by protocol key, so a `fable-*` row counts calibration-1..3 (claude-fable-5-1)
   and calibration-9 and -10 (claude-fable-5-2) together. The 5-1 lines do not carry over (PLAN section 2); host-policy-9
   separates them.
-- **After reading:** recorded by amendment when the owner sends it.
+- **After reading** (amendment A-1, 2026-12-01T00:58Z, nothing in flight): weekly all models 0.56, Fable 0.38, from 0.47 and 0.25 before. The Fable window moved about 0.039 per Mtok of Fable cell tokens; the all-models window's +0.09 includes the lead's work between the readings.
