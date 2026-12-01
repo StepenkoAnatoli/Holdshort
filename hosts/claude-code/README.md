@@ -984,9 +984,9 @@ are eligible. A `fix` declared `T1` (193000 tokens) still goes to `cc-haiku-high
 Status of every row: **host-declared, reviewer: lead, expires 2027-01-15**. The seven profiles whose qualifications
 host-policy-4 adds or removes carry the reviewer `host-declared (lead) from calibration-1, calibration-2 and
 calibration-3 grades` and `qualified-at` 2026-10-18. The other profiles whose qualifications host-policy-3 added or
-changed keep `host-declared (lead) from calibration-1 and calibration-2 grades`; `cc-opus-high`, `cc-fable-high` and
-`cc-fable-xhigh` keep their production qualifications and reviewer (`host-declared (lead), not independent`);
-host-policy-5 re-declares those qualifications at the tier of the units that produced them, with `qualified-at`
+changed keep `host-declared (lead) from calibration-1 and calibration-2 grades`; `cc-opus-high` and `cc-fable-xhigh`
+keep their production qualifications and reviewer (`host-declared (lead), not independent`); host-policy-5
+re-declared the production qualifications at the tier of the units that produced them, with `qualified-at`
 2026-10-18 (section 'Difficulty tiers'). Host-policy-6 requires typed evidence behind every entry of every profile but
 the lead-direct one: each production-derived entry is backed by typed references to accepted outcomes in the store, or
 dropped (section 'Calibration-first evidence'). Host-policy-8 adds calibration run 4's grade entries and the three
@@ -1038,8 +1038,8 @@ category, recorded and not qualifying. Each calibrated profile carries the run i
 `evidence`, in the form `calibration-<n>: <category> PASS|FAIL (n=<k>)` (the adapter refuses another form, or a
 category the policy does not have). The four review FAILs (`cc-haiku-low`, `cc-haiku-medium`, `cc-haiku-high`,
 `cc-sonnet-high`) are recorded as fails, and under rule 3 they need two later review passes before any review
-qualification. `cc-opus-high` and `cc-fable-high` keep their production qualifications and gain the calibration
-entries. `headroom-tested` of a profile qualified from calibration-1 is its largest completed calibration run, rounded
+qualification. Under host-policy-2, `cc-opus-high` and `cc-fable-high` kept their production qualifications and gained
+the calibration entries (`cc-fable-high`'s are 5-1 history since host-policy-9). `headroom-tested` of a profile qualified from calibration-1 is its largest completed calibration run, rounded
 up to the next thousand (the host-policy-1 basis: a 91k run gave 92000), and is never lowered. The rules are applied by
 the lead when editing the policy. The adapter checks only the form of the entries; it does not count passes.
 

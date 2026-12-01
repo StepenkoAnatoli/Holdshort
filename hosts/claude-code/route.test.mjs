@@ -5446,4 +5446,12 @@ test('README: Fable re-bind on claude-fable-5-2 (host-policy-9) - the runs, 5-1 
   const row = readme.split('\n').find((l) => l.startsWith('| `trace/policies/host-policy-8.json` |'));
   assert.ok(row && row.includes(`(sha256 \`${HP8_SHA256.slice(0, 8)}...\`)`) && row.includes('never edited'), row);
   assert.ok(readme.split('\n').find((l) => l.startsWith('| `host-policy.json` |')).includes('Current revision: `host-policy-9`'));
+  // GPT review of #158: the qualification table's intro names cc-fable-high nowhere as keeping its production
+  // qualifications or reviewer; host-policy-9's sentence alone says what superseded them
+  const intro = readme.slice(readme.indexOf('## Qualification table'), readme.indexOf('### Qualification rules')).replace(/\s+/g, ' ');
+  assert.ok(intro.includes('`cc-opus-high` and `cc-fable-xhigh` keep their production qualifications and reviewer'), 'the intro');
+  assert.ok(!/cc-fable-high`[^.]*keep their production qualifications/.test(intro) && !/`cc-fable-high` and `cc-fable-xhigh` keep/.test(intro), 'cc-fable-high is not said to keep its production qualifications');
+  assert.ok(intro.includes("That supersedes `cc-fable-high`'s 5-1 production qualifications"), 'the host-policy-9 sentence');
+  const rulesFlat = readme.slice(readme.indexOf('### Qualification rules'), readme.indexOf('### How calibration run 2 was applied')).replace(/\s+/g, ' ');
+  assert.ok(!rulesFlat.includes('`cc-fable-high` keep their production qualifications'), 'the run-1 narrative is past tense');
 });
