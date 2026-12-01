@@ -10,7 +10,8 @@ the escalation package, and how much memory it used. Written red first against t
   W2. an orphaned grandchild (its parent already exited, the pipes still open) is dead after the timeout
   W3. a grandchild that ignores SIGTERM is killed by the escalation (POSIX)
   W4. a descendant that leaves the process group (setsid) is dead on Linux; on macOS the watchdog says it cannot
-      verify cleanup rather than claim it
+      verify cleanup rather than claim it. W4w (Windows): a descendant that asks to break away from the Job Object is
+      refused and killed
   W5. the timeout reason states the cleanup it verified, never "session killed"
   W6. 256 MiB of output: the watchdog's peak memory stays bounded, and the tail is kept
   W7. the tail of a large output is still redacted
@@ -50,6 +51,8 @@ RETURN_SLACK = 20.0
 #   orphan       the child exits as soon as the grandchild is ready (the grandchild keeps the inherited pipes open)
 #   ignore-term  the grandchild ignores SIGTERM
 #   setsid       the grandchild calls os.setsid(): a new session and process group (POSIX)
+#   breakaway    the child starts the grandchild with CREATE_BREAKAWAY_FROM_JOB (Windows); if Windows refuses, it
+#                records that and starts it normally
 TREE = r'''
 import os, subprocess, sys, time
 d, mode = sys.argv[1], sys.argv[2]
@@ -67,7 +70,15 @@ os.replace(tmp, os.path.join(d, "grandchild.pid"))
 while True:
     time.sleep(0.2)
 """
-g = subprocess.Popen([sys.executable, "-c", grand, d, mode])
+argv = [sys.executable, "-c", grand, d, mode]
+if mode == "breakaway":  # Windows: ask to leave the supervisor's Job Object
+    try:
+        g = subprocess.Popen(argv, creationflags=0x01000000)  # CREATE_BREAKAWAY_FROM_JOB
+    except OSError:
+        open(os.path.join(d, "breakaway-refused"), "w").close()
+        g = subprocess.Popen(argv)
+else:
+    g = subprocess.Popen(argv)
 while not os.path.exists(os.path.join(d, "grandchild.pid")):
     time.sleep(0.02)
 print("tree ready", flush=True)
@@ -205,6 +216,14 @@ class Tree(unittest.TestCase):
             # macOS has no subreaper: a descendant outside the group cannot be found, so cleanup is not claimed
             self.assertIn("cleanup not verified", reason, reason)
             self.assertNotIn("cleanup verified", reason.replace("cleanup not verified", ""))
+
+    @unittest.skipUnless(WINDOWS, "Job Object breakaway is Windows")
+    def test_w4w_descendant_that_asks_to_break_away_from_the_job(self):
+        pid, reason, _ = self.run_tree("breakaway")
+        refused = (self.dir / "breakaway-refused").exists()
+        self.assertTrue(gone_within(pid, 5), f"the grandchild {pid} survived (breakaway refused: {refused}); reason: {reason}")
+        self.assertIn("process tree killed, cleanup verified", reason)
+        self.assertTrue(refused, "Windows allowed CREATE_BREAKAWAY_FROM_JOB: the job must not permit breakaway")
 
     def test_w5_reason_states_the_verified_cleanup(self):
         _, reason, _ = self.run_tree("plain")
