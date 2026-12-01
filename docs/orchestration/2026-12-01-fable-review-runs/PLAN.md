@@ -80,7 +80,8 @@ The owner's plan shows no five-hour window; it is recorded as 0.
 - These runs hold 0.72M (shared) and 1.42M (wire) Fable tokens with margin, about +0.03 and +0.06.
 - The limits stay the plan's: no launch at weekly Fable 0.65 or above, no pair from one reading at 0.55 or above.
 
-The standing rules apply: stop and save at seven_day 0.90, and no new launch past 0.85.
+The standing rules apply: stop and save at seven_day 0.90, and no new launch past 0.85. The launch step itself enforces
+Gate 4 against these uppers and the weekly Fable limits, from the owner's recorded reading (kit Item 3.6, LAUNCH.md).
 
 ## 4. Decisions (the lead's, 2026-12-01)
 

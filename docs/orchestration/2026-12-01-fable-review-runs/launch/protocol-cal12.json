@@ -57,7 +57,7 @@
  ],
  "sources": {
   "tools/calibration/subject-pack/host/moonaliza-t1-u1-wire/manifest.json": "e4408f54df4faabc82491b8ab8e6f9909709660823ef218095d996f7b4beb152",
-  "tools/calibration/run.template.js": "18a756e21ce48f2fcc2381e9fa00b971f72cb3849537bb22dbe425db572d31bb",
+  "tools/calibration/run.template.js": "6632382670d0de588d8b9d95979a663cecef44e645a628a0fcdafef23a33904b",
   "tools/calibration/grade.sh": "bd6a8cf451329767636e46ea25911ae182fa30ac724cffab4fd40db707e13636",
   "tools/calibration/historyless-checkout.sh": "afc018a6c4c6b3d39a16bf6a443be6c2447eba4310f2de3eed398ca5bf08d787",
   "tools/calibration/grader.prompt.md": "92f6df216f23ad80219ef872584cd6e2269a532feab62d09f5d00d964a148adb",
@@ -166,6 +166,18 @@
  "usage_window_readings": {
   "before": "{{BLANK usage_window_readings.before: the owner's reading as recorded by route.mjs usage, e.g. '<ts> five_hour <u> (resets <iso>) seven_day <u> (resets <iso>); weekly Fable <u> (not modelled); source: owner chat message, Claude usage page (deviation from usage-windows.source, RUN.md); nothing in flight'}}",
   "after": "{{BLANK usage_window_readings.after: at the freeze, exactly 'taken after the run with nothing in flight; recorded by amendment' (the launch step refuses any placeholder)}}"
+ },
+ "launch_authorization": {
+  "owner_message": "{{BLANK launch_authorization.owner_message: the owner's message, verbatim: the usage-page reading (5-hour if shown, weekly all models, weekly Fable) and a line that is only 'go'}}",
+  "message_at": "{{BLANK launch_authorization.message_at: the message's own time, UTC, YYYY-MM-DDTHH:MM:SSZ}}",
+  "five_hour": "{{BLANK launch_authorization.five_hour: the message's five-hour percent / 100, or 0 when the page shows none}}",
+  "seven_day": "{{BLANK launch_authorization.seven_day: the message's weekly (all models) percent / 100}}",
+  "weekly_fable": "{{BLANK launch_authorization.weekly_fable: the message's weekly Fable percent / 100}}",
+  "launches_from_this_reading": "{{BLANK launch_authorization.launches_from_this_reading: 1 alone, 2 when calibration-11 and -12 are frozen together and launched from this reading}}",
+  "upper_mtok": {
+   "1": 3.98,
+   "2": 6.1
+  }
  },
  "amendments": []
 }

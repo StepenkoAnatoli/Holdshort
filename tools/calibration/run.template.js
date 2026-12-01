@@ -4,7 +4,8 @@
 // candidate preamble reconciles a relayed operator request (amendment A-1); a lens votes real only on all three prongs
 // (amendment G-2); the launch refuses a run whose checkouts share a path with the pack, whose relayed operator text is
 // unrecorded, whose judging profile has neither a qualification nor the bootstrap line, whose protocol is not frozen
-// or still holds a placeholder (proposal Items 2, 3.1-3.3); one supplementary mode re-runs void cells. Run 4 adds the
+// or still holds a placeholder (proposal Items 2, 3.1-3.3), or whose owner's reading and go are missing, stale,
+// inconsistent or outside Gate 4 (Item 3.6, added for calibration-11 and -12); one supplementary mode re-runs void cells. Run 4 adds the
 // gate case kind (a task graded by the pack's command, run like pin and fix: no grader agent; its prompt is the case's
 // instructions and the common preamble) and lets a run with no review case leave `judging_profile` null. The lead's
 // integration adds `cases.fix.cause_in_prompt` (false leaves the finding's cause out of the fix prompt).
@@ -25,15 +26,18 @@
 //   "manifest": the subject pack's manifest.json, verbatim;
 //   "protocol": the frozen protocol.json without its sources (they record this filled script's hash), otherwise
 //               verbatim (profiles, review_only_profiles, judging_profile, classification, relayed_operator_text,
-//               frozen_at, retry_limit, runs_per_profile_per_task are read);
+//               launch_authorization, frozen_at, retry_limit, runs_per_profile_per_task are read);
 //   "host": {"checkout_root": the directory holding the candidates' checkouts, made beforehand by
 //            historyless-checkout.sh as <checkout_root>/<run_tag>-<case>-<profile> on branch <run_tag>/<case>-<profile>;
 //            "adjudication_checkout": one history-less checkout of the review base for the lenses (not a candidate's);
 //            "pack_dir": the pack's directory (only compared with the paths above, never named to a candidate);
 //            "run_tag": a short run name; "commit_command": the git commit command the candidates use;
 //            "supplementary": null, or {"cells": ["<case>:<profile>", ...], "main_clusters": [{id, title, claim}],
-//                                       "main_adjudications": the main run's adjudications}}
+//                                       "main_adjudications": the main run's adjudications,
+//                                       "launch_authorization": the owner's reading and go for this later launch}}
 // } and PROMPTS = {"grader", "lens", "cluster", "classification"}: the text of the four markdown files.
+// LAUNCH with the Workflow's args {"launched_at": "<the launch's UTC time, YYYY-MM-DDTHH:MM:SSZ>"}: the script cannot read
+// the clock, and the launch step checks the owner's reading against it (Item 3.6).
 
 export const meta = { // HARNESS: the harness reads the run's name and phases from this export
   name: 'calibration',
@@ -120,6 +124,67 @@ const CI_OK = Array.isArray(CI) && CI.length > 0 && CI.every((c) => c && typeof 
 if (CI !== undefined && CI !== null && !CI_OK) refuse('protocol classification.caller_input must be a non-empty list of {name, type, admissible} strings, or null without a review case (G-3)')
 if (HAS_REVIEW && !CI_OK) refuse('the manifest has a review case, but the protocol declares no classification.caller_input: G-3 judges reachability by it (tools/calibration/caller-input.md)')
 const CALLER_INPUT = CI_OK ? `The caller input this run declares for the module: ${CI.map((c) => `${c.name} (${c.type}): ${c.admissible}`).join('; ')}.` : ''
+
+// ---- the owner's reading and go (Item 3.6; GPT review of #163): recorded in launch_authorization, checked here --------
+// The kit cannot tell who wrote a message; it checks that the recorded authorization is complete and consistent and
+// that it admits this launch. A workflow script cannot read the clock (it would break resume), so the launch passes its
+// own UTC time in the Workflow's args: {"launched_at": "YYYY-MM-DDTHH:MM:SSZ"}. GATE4 is the Claude Code host policy's
+// usage-windows block (stop-at minus lead-reserve, utilization per Mtok, reading-max-age-minutes); a test holds it to
+// the policy. The weekly Fable limits are the Fable runs' (amendment A-1 of the 2026-11-30 re-calibration plan).
+const GATE4 = { max_age_minutes: 30, windows: { five_hour: { limit: 0.65, per_mtok: 0.05 }, seven_day: { limit: 0.80, per_mtok: 0.015 } } }
+const WEEKLY_FABLE_BELOW = { alone: 0.65, together: 0.55 }
+const isoSeconds = (s) => {
+  const m = typeof s === 'string' && /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)Z$/.exec(s)
+  if (!m) return NaN
+  const [y0, mo, d, h, mi, se] = m.slice(1).map(Number)
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 59) return NaN
+  const y = y0 - (mo <= 2 ? 1 : 0) // days from the civil date, so no Date object is needed
+  const era = Math.floor(y / 400), yoe = y - era * 400
+  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + Math.floor((153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5) + d - 1
+  return ((((era * 146097 + doe - 719468) * 24 + h) * 60 + mi) * 60) + se
+}
+// a supplementary run (host.supplementary) is a later launch from the same frozen protocol: it carries its own
+// authorization, given after the freeze, in host.supplementary.launch_authorization
+const SUPP_LAUNCH = H.supplementary !== null && H.supplementary !== undefined
+const AUTH = SUPP_LAUNCH ? H.supplementary.launch_authorization : P.launch_authorization
+const AT = SUPP_LAUNCH ? 'host.supplementary.launch_authorization' : 'launch_authorization'
+if (!AUTH || typeof AUTH !== 'object' || Array.isArray(AUTH)) refuse(`the ${SUPP_LAUNCH ? 'supplementary run' : 'protocol'} records no ${AT} (the owner's reading and go): Item 3.6`)
+const OWNER = AUTH.owner_message
+if (typeof OWNER !== 'string' || OWNER.trim() === '') refuse(`${AT}.owner_message is empty: the owner\'s message, verbatim, is required (Item 3.6)`)
+if (!/^[ \t]*go[ \t]*$/im.test(OWNER)) refuse(`${AT}.owner_message has no line that is only "go": the owner has not given the go (Item 3.6)`)
+const LAUNCHED_AT = typeof args === 'object' && args !== null ? args.launched_at : undefined
+const T = { message_at: isoSeconds(AUTH.message_at), frozen_at: isoSeconds(P.frozen_at), launched_at: isoSeconds(LAUNCHED_AT) }
+for (const [k, v] of Object.entries(T)) if (Number.isNaN(v)) refuse(`${k === 'launched_at' ? 'the launch\'s args.launched_at' : k === 'message_at' ? AT + '.message_at' : 'frozen_at'} is not a UTC time YYYY-MM-DDTHH:MM:SSZ (Item 3.6)`)
+if (SUPP_LAUNCH ? !(T.frozen_at <= T.message_at && T.message_at <= T.launched_at) : !(T.message_at <= T.frozen_at && T.frozen_at <= T.launched_at)) refuse(`the ${SUPP_LAUNCH ? 'freeze (' + P.frozen_at + '), the owner\'s message (' + AUTH.message_at + ')' : 'owner\'s message (' + AUTH.message_at + '), the freeze (' + P.frozen_at + ')'} and the launch (${LAUNCHED_AT}) are not in that order (Item 3.6)`)
+if (T.launched_at - T.message_at > GATE4.max_age_minutes * 60) refuse(`the reading is ${Math.floor((T.launched_at - T.message_at) / 60)} minutes old at the launch; at most ${GATE4.max_age_minutes} (Item 3.6)`)
+const LAUNCHES = AUTH.launches_from_this_reading
+if (!Number.isInteger(LAUNCHES) || LAUNCHES < 1) refuse(`${AT}.launches_from_this_reading must be a whole number of launches, 1 or more (Item 3.6)`)
+const UPPER = AUTH.upper_mtok && typeof AUTH.upper_mtok === 'object' ? AUTH.upper_mtok[String(LAUNCHES)] : undefined
+if (!(typeof UPPER === 'number' && UPPER > 0)) refuse(`${AT}.upper_mtok has no upper estimate for ${LAUNCHES} launch(es) from one reading (Item 3.6)`)
+const FABLE_RUNS = [...(P.profiles || []), ...(P.review_only_profiles || [])].some((p) => p && p.model === 'fable')
+const utilization = (k) => AUTH[k] === null ? null : typeof AUTH[k] === 'number' && AUTH[k] >= 0 && AUTH[k] <= 1 ? AUTH[k] : NaN
+const U = { five_hour: utilization('five_hour'), seven_day: utilization('seven_day'), weekly_fable: utilization('weekly_fable') }
+for (const k of ['five_hour', 'seven_day']) if (U[k] === null || Number.isNaN(U[k])) refuse(`${AT}.${k} must be a utilization from 0 to 1 (Item 3.6)`)
+if (Number.isNaN(U.weekly_fable) || (FABLE_RUNS && U.weekly_fable === null)) refuse(`${AT}.weekly_fable must be a utilization from 0 to 1${FABLE_RUNS ? ' (a Fable profile runs)' : ', or null'} (Item 3.6)`)
+// the recorded reading is the message's: each percent the message gives must be the one recorded
+const said = (re) => { const m = re.exec(OWNER); return m ? Number(m[1]) / 100 : null }
+const SAID = { five_hour: said(/5-hour\D{0,30}?(\d{1,3}(?:\.\d+)?)\s*%/i), seven_day: said(/all models\D{0,30}?(\d{1,3}(?:\.\d+)?)\s*%/i), weekly_fable: said(/fable\D{0,30}?(\d{1,3}(?:\.\d+)?)\s*%/i) }
+const differs = (a, b) => Math.abs(a - b) > 0.0005
+if (SAID.seven_day === null) refuse(`${AT}.owner_message gives no weekly (all models) percent (Item 3.6)`)
+if (SAID.five_hour === null ? U.five_hour !== 0 : differs(SAID.five_hour, U.five_hour)) refuse(`${AT}.five_hour ${U.five_hour} is not the message's ${SAID.five_hour === null ? 'absent five-hour window (recorded as 0)' : SAID.five_hour} (Item 3.6)`)
+if (differs(SAID.seven_day, U.seven_day)) refuse(`${AT}.seven_day ${U.seven_day} is not the message's ${SAID.seven_day} (Item 3.6)`)
+if (FABLE_RUNS && SAID.weekly_fable === null) refuse(`a Fable profile runs, but ${AT}.owner_message gives no weekly Fable percent (Item 3.6)`)
+if (U.weekly_fable !== null && SAID.weekly_fable !== null && differs(SAID.weekly_fable, U.weekly_fable)) refuse(`${AT}.weekly_fable ${U.weekly_fable} is not the message's ${SAID.weekly_fable} (Item 3.6)`)
+// Gate 4: each window's headroom, (limit - utilization) / utilization per Mtok, covers the upper estimate of every launch
+// made from this reading
+for (const [k, w] of Object.entries(GATE4.windows)) {
+  const headroom = (w.limit - U[k]) / w.per_mtok
+  if (headroom < UPPER) refuse(`Gate 4: ${k} at ${U[k]} leaves ${headroom.toFixed(2)} Mtok, below the upper estimate ${UPPER} Mtok of ${LAUNCHES} launch(es) from this reading (Item 3.6)`)
+}
+if (FABLE_RUNS) {
+  const below = LAUNCHES === 1 ? WEEKLY_FABLE_BELOW.alone : WEEKLY_FABLE_BELOW.together
+  if (U.weekly_fable >= below) refuse(`weekly Fable at ${U.weekly_fable}: no ${LAUNCHES === 1 ? 'launch' : 'pair of launches from one reading'} at ${below} or above (Item 3.6)`)
+}
 
 // ---- the prompt files ------------------------------------------------------------------------------------------------
 const section = (md, heading) => {

@@ -17,9 +17,25 @@ the plan is `PLAN.md`.
 | grading | `grade.sh` for pin and fix; the run for the reviews | the run only: there is no pin or fix cell |
 | ratification | host-policy-9 | host-policy-10, after both runs (PLAN section 2) |
 
+## The owner's reading and go, now checked by the launch step (Item 3.6)
+
+Calibration-9 and -10 kept the owner's reading and go as the lead's rule. Since the review of #163 the launch step
+enforces them from the protocol's `launch_authorization`, which the freeze fills beside the seven markers:
+- `owner_message`: the owner's message, verbatim, with its 5-hour line if the page shows one, the weekly (all models)
+  and weekly Fable lines, and a line that is only `go`;
+- `message_at`: the message's own time, UTC (`YYYY-MM-DDTHH:MM:SSZ`), before `frozen_at`;
+- `five_hour` (0 when the page shows none), `seven_day`, `weekly_fable`: the message's percents divided by 100;
+- `launches_from_this_reading`: 1, or 2 when both runs are frozen together and launched from this reading.
+
+`upper_mtok` is already filled from PLAN.md section 3: 2.12 and 3.98 alone, 6.1 for the pair. The launch passes the
+Workflow's args `{"launched_at": "<UTC now>"}`. The script then refuses, before any agent starts, a missing `go` line, a
+recorded percent the message does not give, a reading over 30 minutes old at the launch, a Gate 4 window below the
+upper estimate, and weekly Fable at 0.65 or above alone or 0.55 or above for the pair. The check is of what the lead
+records: the kit cannot tell who wrote the message.
+
 Everything else is calibration-9 and -10's:
 - the owner's message, with its weekly Fable line, under 30 minutes old;
-- the seven freeze markers;
+- the seven freeze markers (and `launch_authorization`, above);
 - the host block of the run config;
 - the re-check of the claude-fable-5-2 rate at the freeze;
 - the model check: each cell must resolve to `claude-fable-5-2`, or it is not counted;
@@ -38,7 +54,10 @@ Everything else is calibration-9 and -10's:
 ## How the protocols are checked
 
 `tools/test_calibration_kit.py`, class `ReviewRunsLaunchPacket`, for each protocol:
-- **Keys:** its keys and sub-keys equal the current template's, and its markers are exactly the seven.
+- **Keys:** its keys and sub-keys equal the current template's, and its markers are exactly the seven and the six
+  `launch_authorization` blanks; `upper_mtok` is the plan's.
+- **Sources:** the same source list as the last frozen run on the pack (calibration-9, calibration-10), so a source
+  cannot drop out unnoticed.
 - **Packs:** its manifest and source hashes equal the files' while it is unfrozen. Its one case is the manifest's
   review case.
 - **The declaration:** `classification.caller_input` is the pack's block in the caller-input files, unchanged.
@@ -46,5 +65,6 @@ Everything else is calibration-9 and -10's:
   `cc-opus-high`, with `limitation` null.
 - **Launch replay** under the kit test's stub harness, with the real manifest:
   - as written, the launch refuses at `frozen_at`;
-  - with every blank filled, it runs exactly four review cells, each with its profile's model and effort;
+  - with every blank filled (a valid authorization included), it runs exactly four review cells, each with its
+    profile's model and effort;
   - the caller input is in every review, grader and lens prompt.

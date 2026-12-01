@@ -114,5 +114,16 @@
   "before": null,
   "after": null
  },
+ "launch_authorization": {
+  "owner_message": "5-hour: 10% used, resets 03:00 UTC\nWeekly (all models): 40% used, resets Sat 18:00 UTC\ngo",
+  "message_at": "2025-12-31T23:55:00Z",
+  "five_hour": 0.1,
+  "seven_day": 0.4,
+  "weekly_fable": null,
+  "launches_from_this_reading": 1,
+  "upper_mtok": {
+   "1": 2.0
+  }
+ },
  "amendments": []
 }
