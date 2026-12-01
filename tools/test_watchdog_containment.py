@@ -14,7 +14,7 @@ the escalation package, and how much memory it used. Written red first against t
       descendant that keeps forking while the cleanup runs leaves nothing alive when the cleanup is reported verified.
       W4w (Windows): a descendant that asks to break away from the Job Object is refused and killed
   W5. the timeout reason states the cleanup it verified, never "session killed"
-  W6. 256 MiB of output: the watchdog's peak memory stays bounded, and the tail is kept
+  W6. 256 MiB of output: the watchdog's peak memory stays bounded, and the tail is kept (W6e: the same on stderr)
   W7. the tail of a large output is still redacted
   W8. a timeout in one watchdog does not touch a concurrent watchdog's command
   W9. a command that cannot be launched (not executable) fails closed with exit 3, never exit 1 (a repair grant)
@@ -300,6 +300,9 @@ NOISY_MIB = 256
 NOISY = ("import sys\nchunk = b'x' * 65535 + b'\\n'\nout = sys.stdout.buffer\n"
          f"for _ in range({NOISY_MIB * 16}):\n    out.write(chunk)\nout.write(b'END-OF-OUTPUT\\n')\nout.flush()\n")
 PEAK_LIMIT = 128 * 1024 * 1024
+# the same on stderr, and the command fails: a failed attempt's tail is stdout + stderr (a success keeps stdout only)
+NOISY_ERR = ("import sys\nchunk = b'x' * 65535 + b'\\n'\nerr = sys.stderr.buffer\n"
+             f"for _ in range({NOISY_MIB * 16}):\n    err.write(chunk)\nerr.write(b'END-OF-OUTPUT\\n')\nerr.flush()\nsys.exit(1)\n")
 
 
 class Output(unittest.TestCase):
@@ -314,6 +317,20 @@ class Output(unittest.TestCase):
             self.assertEqual(got["rc"], 0)
             self.assertLess(got["peak"], PEAK_LIMIT,
                             f"peak memory {got['peak'] / 2**20:.0f} MiB for {NOISY_MIB} MiB of output (limit {PEAK_LIMIT / 2**20:.0f} MiB)")
+            tail = json.loads(state.read_text(encoding="utf-8"))["history"][-1]["log_tail"]
+            self.assertTrue(tail.rstrip("\n").endswith("END-OF-OUTPUT"), tail[-80:])
+
+    def test_w6e_stderr_is_bounded_on_its_own(self):
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state.json"
+            argv = [sys.executable, str(TOOL), "--task-id", "noisy-err", "--state", str(state), "--timeout", "300",
+                    "--allowance", "0", "--", sys.executable, "-c", NOISY_ERR]
+            p = subprocess.run([sys.executable, "-c", PROBE, json.dumps(argv)], capture_output=True, text=True, timeout=600)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            got = json.loads(p.stdout)
+            self.assertEqual(got["rc"], 2, "a failed attempt with no repair allowance is a terminal stop")
+            self.assertLess(got["peak"], PEAK_LIMIT,
+                            f"peak memory {got['peak'] / 2**20:.0f} MiB for {NOISY_MIB} MiB of stderr (limit {PEAK_LIMIT / 2**20:.0f} MiB)")
             tail = json.loads(state.read_text(encoding="utf-8"))["history"][-1]["log_tail"]
             self.assertTrue(tail.rstrip("\n").endswith("END-OF-OUTPUT"), tail[-80:])
 

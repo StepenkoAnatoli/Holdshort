@@ -244,8 +244,18 @@ def build_package(*, task_id: str, brief_path: str, decision_path: str, reason: 
 
 # ---------------------------------------------------------------- runner
 
+class _Parser(argparse.ArgumentParser):
+    """A usage error is invalid configuration: exit 3, as the exit codes above say. argparse's own exit 2 is this tool's
+    code for a terminal automatic stop, which a host reads as a blocked task with an escalation package."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        safe_print(f"host_watchdog: FAIL-CLOSED — invalid arguments ({message})", file=sys.stderr)
+        sys.exit(3)
+
+
 def parse_args(argv: list[str] | None = None):
-    ap = argparse.ArgumentParser(description="Enforce HITL timeouts, repair caps, and no-progress escalation for one agent attempt.")
+    ap = _Parser(description="Enforce HITL timeouts, repair caps, and no-progress escalation for one agent attempt.")
     ap.add_argument("--task-id", required=True)
     ap.add_argument("--state", type=Path, required=True, help="restart-proof counters file (JSON)")
     ap.add_argument("--brief", default="", help="path to the Brief JSON (embedded into escalation package)")

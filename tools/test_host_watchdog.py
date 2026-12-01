@@ -89,9 +89,48 @@ class Watchdog(unittest.TestCase):
                 with self.subTest(flag=flag):
                     result = run_watchdog(root / "state.json", "typed", "--timeout", "10", flag,
                         cmd=[sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"])
-                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    # a usage error is invalid configuration, exit 3 (argparse's own 2 is this tool's terminal stop)
+                    self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
                     self.assertFalse(marker.exists())
                     self.assertFalse((root / "state.json").exists())
+
+    def test_an_invalid_timeout_never_launches_and_exits_3(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            marker = root / "ran.txt"
+            for value in ("0", "-1", "nan", "inf", "-inf", "abc", ""):
+                with self.subTest(timeout=value):
+                    result = run_watchdog(root / "state.json", "timeout", f"--timeout={value}",
+                                          cmd=[sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"])
+                    self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                    self.assertIn("FAIL-CLOSED", result.stderr)
+                    self.assertFalse(marker.exists(), "the command ran")
+                    self.assertFalse((root / "state.json").exists(), "an attempt was recorded")
+
+    def test_a_usage_error_is_invalid_configuration_exit_3(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            marker = root / "ran.txt"
+            ran = [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"]
+            for name, extra in (("an unknown option", ("--timeout", "10", "--no-such-option")),
+                                ("no --timeout", ()),
+                                ("a non-integer allowance", ("--timeout", "10", "--allowance", "one"))):
+                with self.subTest(name):
+                    result = run_watchdog(root / "state.json", "usage", *extra, cmd=ran)
+                    self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                    self.assertIn("FAIL-CLOSED", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertFalse(marker.exists())
+                    self.assertFalse((root / "state.json").exists())
+
+    def test_a_missing_executable_fails_closed_with_exit_3(self):
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state.json"
+            result = run_watchdog(state, "missing", "--timeout", "10", cmd=["holdshort-no-such-command-xyz"])
+            self.assertEqual(result.returncode, 3, result.stdout + result.stderr)  # never 1: that grants a repair
+            self.assertIn("FAIL-CLOSED — command not found", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse(state.exists(), "nothing ran, so no attempt is recorded")
 
     def test_invalid_saved_state_is_preserved_and_never_launches(self):
         zero = {"task_id": "validated", "attempts": 0, "repairs_used": 0, "history": []}

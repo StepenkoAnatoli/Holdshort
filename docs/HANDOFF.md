@@ -51,9 +51,10 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
    Tested first. `host_watchdog` killed only the direct child on a timeout ("session killed"), hung on Windows,
    held all output in memory, and exited 1 ("repair granted") on a launch error. Fixed in Python
    (`tools/host_execution.py`, #159), proved on Linux, macOS and Windows CI. No Rust runner: Python met every case CI
-   can test. Open gaps (ADR-0004): a killed watchdog leaves its tree running; stderr alone and an invalid `--timeout`
-   are not tested; `skills/holdshort/references/host-hil-policy.md` (a frozen comparison policy source) still assigns
-   descendant cleanup to the host.
+   can test. Stderr alone, an invalid `--timeout` and a missing executable are tested since the test-gap PR, which
+   also makes a usage error exit 3 (invalid configuration), not argparse's 2 (this tool's terminal stop). Open gaps
+   (ADR-0004): a killed watchdog leaves its tree running; `skills/holdshort/references/host-hil-policy.md` (a frozen
+   comparison policy source) still assigns descendant cleanup to the host.
 
 Closed on 2026-11-30:
 
