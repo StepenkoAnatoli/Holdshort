@@ -22,6 +22,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+# Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
+_git_env_spec = importlib.util.spec_from_file_location(
+    "git_env", Path(__file__).resolve().parent / "git_env.py")
+_git_env = importlib.util.module_from_spec(_git_env_spec)
+_git_env_spec.loader.exec_module(_git_env)
+_git_env.isolate_git_config()
+
 ROOT = Path(__file__).resolve().parents[1]
 CHECK = ROOT / "tools" / "check_calibration_evidence.py"
 KIT = ROOT / "tools" / "calibration"
@@ -803,8 +810,41 @@ class Provenance(unittest.TestCase):
             edit_json(out, "protocol.json", lambda pr: pr.update(frozen_at=frozen))
             c = run_check(out)
             self.assertIn("provenance.json is missing", c.stdout, frozen)
-        edit_json(out, "protocol.json", lambda pr: pr.update(frozen_at="30 Nov 2026"))
-        self.assertIn("is not an ISO-8601 UTC time", run_check(out).stdout)
+        for bad in ("30 Nov 2026", "2026-99-99T99:99:99Z", "2026-02-30T00:00:00Z", "2026-11-30T25:00:00Z", "2026-11-30T21:00:10+00:00"):
+            edit_json(out, "protocol.json", lambda pr: pr.update(frozen_at=bad))
+            self.assertIn("is not an ISO-8601 UTC time", run_check(out).stdout, bad)
+
+    def test_a_manifest_hash_the_pack_does_not_have_fails_and_never_waives_the_links(self):
+        out = self.root / "hash" / CAL10.name
+        shutil.copytree(CAL10, out)
+        protocol = read(out / "protocol.json")
+        protocol["subject_pack"]["manifest_sha256"] = "0" * 64
+        write(out / "protocol.json", protocol)  # written directly: the record is not synced to the edit
+        p = run_check(out)
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("hashes to the protocol's manifest_sha256", p.stdout)
+        self.assertIn("provenance-recorded", {rule_of(ln) for ln in lines(p.stdout, "FAIL")})
+
+    def test_a_pack_updated_after_the_run_is_read_at_the_protocols_revision(self):
+        protocol = read(CAL10 / "protocol.json")
+        have = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{protocol['revision']}^{{commit}}"], capture_output=True)
+        if have.returncode != 0:
+            self.skipTest("this checkout does not hold the protocol's revision (a shallow clone)")
+        check = load_check()
+        kit = self.root / "kit"
+        rel = Path("subject-pack") / protocol["subject_pack"]["kind"] / protocol["subject_pack"]["pack"] / "manifest.json"
+        (kit / rel).parent.mkdir(parents=True)
+        manifest = read(KIT / rel)
+        manifest["pack_version"] = "2"  # the pack as a later commit might leave it: another hash in this tree
+        write(kit / rel, manifest)
+        check.KIT = kit
+        r = check.Report(CAL10)
+        r.protocol = protocol
+        self.assertEqual(check.manifest_links(r), (["node_modules"], None))
+        r.protocol = {**protocol, "revision": "0" * 40}  # no copy hashes to the protocol's: a failure, not a waiver
+        links, why = check.manifest_links(r)
+        self.assertIsNone(links)
+        self.assertIn("hashes to the protocol's manifest_sha256", why)
 
     def test_run_4s_five_runs_are_exempt_by_run_id(self):
         check = load_check()

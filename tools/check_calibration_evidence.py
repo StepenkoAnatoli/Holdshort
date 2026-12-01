@@ -43,7 +43,9 @@ import hashlib
 import importlib.util
 import json
 import re
+import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -66,6 +68,17 @@ TASK_OBJECT = {"review": "review-grade"}
 # legacy class is: a kit run is exempt by its run id, never by its frozen_at); one of them that carries one is checked
 PRE_PROVENANCE_RUN_IDS = frozenset({"wf_6ce5465a-ba1", "wf_4569da52-d18", "wf_ddeefeb5-a5c", "wf_200e8ad5-5f2", "wf_d2f6a519-7ac"})
 FROZEN_AT = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+def valid_frozen_at(v) -> bool:
+    """An ISO-8601 UTC time of this exact form that is a real date and time (2026-02-30 or 25:00 is not)."""
+    if not (isinstance(v, str) and FROZEN_AT.match(v)):
+        return False
+    try:
+        datetime.strptime(v, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return False
+    return True
 JUDGE_KINDS = ("grade", "cluster", "lens")
 GRADED_KINDS = ("pin", "fix", "gate")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")  # the observation key that carries a case's category, where it is not the case
@@ -308,7 +321,7 @@ def kit_protocol_frozen(r: Report) -> None:  # noqa: C901 (one rule, its checks 
         r.fail(rule, f"scores.json run_id {r.scores.get('run_id')!r} is not the protocol's {p.get('run_id')!r}")
     if not filled(p.get("frozen_at")):
         r.fail(rule, "frozen_at is not recorded")
-    elif not FROZEN_AT.match(p["frozen_at"]):
+    elif not valid_frozen_at(p["frozen_at"]):
         r.fail(rule, f"frozen_at {p['frozen_at']!r} is not an ISO-8601 UTC time (YYYY-MM-DDTHH:MM:SSZ)")
     left = placeholder_at(p, "protocol")
     if left:
@@ -564,17 +577,37 @@ def no_secrets_or_bodies(r: Report) -> None:
                 r.fail(rule, f"{rel}:{n}: matches check_secrets pattern {hit}")
 
 
+def manifest_at_revision(rel: str, revision) -> bytes | None:
+    """The file at the protocol's frozen revision, or None when this checkout cannot show it (no such commit or path)."""
+    if not (isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{7,40}", revision)):
+        return None
+    p = subprocess.run(["git", "-C", str(ROOT), "show", f"{revision}:{rel}"], capture_output=True, timeout=60)
+    return p.stdout if p.returncode == 0 else None
+
+
 def manifest_links(r: Report):
-    """The checkout links the protocol's pack manifest declares, read from this tree when its hash is the protocol's;
-    None when the manifest is not here (a fixture's pack)."""
+    """The checkout links the protocol's pack manifest declares: (links, None), or (None, why) when a manifest of that
+    pack exists but none hashes to the protocol's manifest_sha256 (a FAIL: links are never waived by a hash that
+    disagrees). The manifest is the one in this tree when its hash is the protocol's, else the one at the protocol's
+    frozen revision when that one's is (a pack updated after the run); (None, None) only when the pack is neither in this
+    tree nor at that revision (a fixture's pack)."""
     sp = r.protocol.get("subject_pack")
     if not isinstance(sp, dict) or not all(isinstance(sp.get(k), str) for k in ("kind", "pack", "manifest_sha256")):
-        return None
-    path = KIT / "subject-pack" / sp["kind"] / sp["pack"] / "manifest.json"
-    if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != sp["manifest_sha256"]:
-        return None
-    links = (json.loads(path.read_text(encoding="utf-8")).get("checkout") or {}).get("links") or []
-    return sorted(links) if isinstance(links, list) else None
+        return None, "protocol.json subject_pack does not name a pack (kind, pack, manifest_sha256)"
+    rel = f"tools/calibration/subject-pack/{sp['kind']}/{sp['pack']}/manifest.json"
+    here = KIT / "subject-pack" / sp["kind"] / sp["pack"] / "manifest.json"
+    candidates = [here.read_bytes()] if here.is_file() else []
+    frozen = manifest_at_revision(rel, r.protocol.get("revision"))
+    if frozen is not None:
+        candidates.append(frozen)
+    if not candidates:
+        return None, None
+    for raw in candidates:
+        if hashlib.sha256(raw).hexdigest() == sp["manifest_sha256"]:
+            links = (json.loads(raw.decode("utf-8")).get("checkout") or {}).get("links") or []
+            return (sorted(links), None) if isinstance(links, list) else (None, f"{rel} checkout.links is not a list")
+    return None, (f"{rel} exists, and neither the copy in this tree nor the one at the protocol's revision "
+                  f"{r.protocol.get('revision')!r} hashes to the protocol's manifest_sha256, so its checkout links cannot be read")
 
 
 def kit_provenance(r: Report, obs: dict, adjudication) -> None:
@@ -649,7 +682,9 @@ def kit_provenance(r: Report, obs: dict, adjudication) -> None:
     if not isinstance(grades, dict):
         r.fail(rule, "provenance.json grades is not an object")
         return
-    declared = manifest_links(r)
+    declared, why = manifest_links(r)
+    if why:
+        r.fail(rule, why)
     need_links = bool(declared) or seal is not None or any(isinstance(g, dict) and g.get("linksIntact") is not None for g in grades.values())
     if declared and not (isinstance(seal, dict) and isinstance(seal.get("links"), dict) and sorted(seal["links"]) == declared):
         r.fail(rule, f"the pack's manifest declares checkout links {declared}, and provenance.json records no seal of them")
