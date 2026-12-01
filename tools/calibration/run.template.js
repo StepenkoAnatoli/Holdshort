@@ -137,7 +137,9 @@ const isoSeconds = (s) => {
   const m = typeof s === 'string' && /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)Z$/.exec(s)
   if (!m) return NaN
   const [y0, mo, d, h, mi, se] = m.slice(1).map(Number)
-  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 59) return NaN
+  const leap = (y0 % 4 === 0 && y0 % 100 !== 0) || y0 % 400 === 0
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1]
+  if (mo < 1 || mo > 12 || d < 1 || d > days || h > 23 || mi > 59 || se > 59) return NaN // a real calendar date, leap years included
   const y = y0 - (mo <= 2 ? 1 : 0) // days from the civil date, so no Date object is needed
   const era = Math.floor(y / 400), yoe = y - era * 400
   const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + Math.floor((153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5) + d - 1
@@ -158,7 +160,7 @@ for (const [k, v] of Object.entries(T)) if (Number.isNaN(v)) refuse(`${k === 'la
 if (SUPP_LAUNCH ? !(T.frozen_at <= T.message_at && T.message_at <= T.launched_at) : !(T.message_at <= T.frozen_at && T.frozen_at <= T.launched_at)) refuse(`the ${SUPP_LAUNCH ? 'freeze (' + P.frozen_at + '), the owner\'s message (' + AUTH.message_at + ')' : 'owner\'s message (' + AUTH.message_at + '), the freeze (' + P.frozen_at + ')'} and the launch (${LAUNCHED_AT}) are not in that order (Item 3.6)`)
 if (T.launched_at - T.message_at > GATE4.max_age_minutes * 60) refuse(`the reading is ${Math.floor((T.launched_at - T.message_at) / 60)} minutes old at the launch; at most ${GATE4.max_age_minutes} (Item 3.6)`)
 const LAUNCHES = AUTH.launches_from_this_reading
-if (!Number.isInteger(LAUNCHES) || LAUNCHES < 1) refuse(`${AT}.launches_from_this_reading must be a whole number of launches, 1 or more (Item 3.6)`)
+if (LAUNCHES !== 1 && LAUNCHES !== 2) refuse(`${AT}.launches_from_this_reading must be 1 (one launch) or 2 (a pair frozen together): Item 3.6`)
 const UPPER = AUTH.upper_mtok && typeof AUTH.upper_mtok === 'object' ? AUTH.upper_mtok[String(LAUNCHES)] : undefined
 if (!(typeof UPPER === 'number' && UPPER > 0)) refuse(`${AT}.upper_mtok has no upper estimate for ${LAUNCHES} launch(es) from one reading (Item 3.6)`)
 const FABLE_RUNS = [...(P.profiles || []), ...(P.review_only_profiles || [])].some((p) => p && p.model === 'fable')
@@ -166,10 +168,17 @@ const utilization = (k) => AUTH[k] === null ? null : typeof AUTH[k] === 'number'
 const U = { five_hour: utilization('five_hour'), seven_day: utilization('seven_day'), weekly_fable: utilization('weekly_fable') }
 for (const k of ['five_hour', 'seven_day']) if (U[k] === null || Number.isNaN(U[k])) refuse(`${AT}.${k} must be a utilization from 0 to 1 (Item 3.6)`)
 if (Number.isNaN(U.weekly_fable) || (FABLE_RUNS && U.weekly_fable === null)) refuse(`${AT}.weekly_fable must be a utilization from 0 to 1${FABLE_RUNS ? ' (a Fable profile runs)' : ', or null'} (Item 3.6)`)
-// the recorded reading is the message's: each percent the message gives must be the one recorded
-const said = (re) => { const m = re.exec(OWNER); return m ? Number(m[1]) / 100 : null }
-const SAID = { five_hour: said(/5-hour\D{0,30}?(\d{1,3}(?:\.\d+)?)\s*%/i), seven_day: said(/all models\D{0,30}?(\d{1,3}(?:\.\d+)?)\s*%/i), weekly_fable: said(/fable\D{0,30}?(\d{1,3}(?:\.\d+)?)\s*%/i) }
+// the recorded reading is the message's: every percent the message gives for a window must be the one recorded. A
+// message joined from several gives each window once, or the same percent each time; two different readings of one
+// window are refused rather than one of them chosen (GPT re-review of #163)
 const differs = (a, b) => Math.abs(a - b) > 0.0005
+const said = (window, re) => {
+  const all = [...OWNER.matchAll(re)].map((m) => Number(m[1]) / 100)
+  if (all.some((v) => differs(v, all[0]))) refuse(`${AT}.owner_message gives conflicting ${window} readings (${all.join(', ')}): one reading per window (Item 3.6)`)
+  return all.length ? all[0] : null
+}
+const SAID = { five_hour: said('five-hour', /5-hour\D{0,30}?(\d{1,3}(?:\.\d+)?)\s*%/gi), seven_day: said('weekly (all models)', /all models\D{0,30}?(\d{1,3}(?:\.\d+)?)\s*%/gi),
+  weekly_fable: said('weekly Fable', /fable\D{0,30}?(\d{1,3}(?:\.\d+)?)\s*%/gi) }
 if (SAID.seven_day === null) refuse(`${AT}.owner_message gives no weekly (all models) percent (Item 3.6)`)
 if (SAID.five_hour === null ? U.five_hour !== 0 : differs(SAID.five_hour, U.five_hour)) refuse(`${AT}.five_hour ${U.five_hour} is not the message's ${SAID.five_hour === null ? 'absent five-hour window (recorded as 0)' : SAID.five_hour} (Item 3.6)`)
 if (differs(SAID.seven_day, U.seven_day)) refuse(`${AT}.seven_day ${U.seven_day} is not the message's ${SAID.seven_day} (Item 3.6)`)
@@ -182,7 +191,7 @@ for (const [k, w] of Object.entries(GATE4.windows)) {
   if (headroom < UPPER) refuse(`Gate 4: ${k} at ${U[k]} leaves ${headroom.toFixed(2)} Mtok, below the upper estimate ${UPPER} Mtok of ${LAUNCHES} launch(es) from this reading (Item 3.6)`)
 }
 if (FABLE_RUNS) {
-  const below = LAUNCHES === 1 ? WEEKLY_FABLE_BELOW.alone : WEEKLY_FABLE_BELOW.together
+  const below = LAUNCHES === 1 ? WEEKLY_FABLE_BELOW.alone : WEEKLY_FABLE_BELOW.together // LAUNCHES is 1 or 2
   if (U.weekly_fable >= below) refuse(`weekly Fable at ${U.weekly_fable}: no ${LAUNCHES === 1 ? 'launch' : 'pair of launches from one reading'} at ${below} or above (Item 3.6)`)
 }
 

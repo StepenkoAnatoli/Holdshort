@@ -208,10 +208,12 @@ host's duty and the protocol records them.
    measures the host's usage-window coefficients; when no clean reading exists the protocol says why.
 6. **The owner's reading and go** (Item 3.6, added with calibration-11 and -12 after the review of #163). The protocol's
    `launch_authorization` records the owner's message verbatim, its time, the utilizations it gives (five-hour, weekly
-   all models, weekly Fable), how many launches share the reading, and the plan's upper estimate for each count. The
-   launch step refuses, before any agent starts, when:
+   all models, weekly Fable), how many launches share the reading (1, or 2 for a pair), and the plan's upper estimate
+   for each count. The launch step refuses, before any agent starts, when:
    - the message has no line that is only `go`;
-   - a recorded utilization is not the percent the message gives;
+   - a recorded utilization is not the percent the message gives, or the message gives two different percents for one
+     window;
+   - a time is not a real UTC calendar time, or the number of launches is not 1 or 2;
    - the message is not before the freeze, the freeze not before the launch, or the reading is over 30 minutes old;
    - either Gate 4 window, `(stop-at - lead-reserve - utilization) / utilization-per-Mtok`, is below the upper estimate;
    - a Fable profile runs at weekly Fable 0.65 or above, or a pair from one reading at 0.55 or above.

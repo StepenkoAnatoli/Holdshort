@@ -3384,7 +3384,7 @@ def run_configuration(protocol: dict) -> tuple:
     j = protocol.get("judging_profile") or {}
     return (json.dumps(protocol.get("profiles"), sort_keys=True), json.dumps(protocol.get("review_only_profiles"), sort_keys=True),
             protocol.get("runs_per_profile_per_task"), protocol.get("retry_limit"),
-            tuple((c.get("id"), c.get("base"), c.get("tier"), c.get("category"), c.get("pass_rule")) for c in protocol.get("cases") or []),
+            json.dumps(protocol.get("cases"), sort_keys=True),  # every case field: id, base, tier, category, grading, grader_fields, pass rule
             (j.get("key"), j.get("model"), j.get("effort")))
 
 
@@ -3728,8 +3728,11 @@ class ReviewRunsLaunchPacket(unittest.TestCase):
     def test_frozen_from_needs_the_same_configuration(self):
         packet = json.loads((ROOT / "docs" / "orchestration" / "2026-11-30-fable-recalibration" / "launch" / "protocol-cal9.json").read_text(encoding="utf-8"))
         self.assertIsNotNone(frozen_from(packet), "calibration-9's packet resolves to its frozen protocol")
+        review = next(i for i, c in enumerate(packet["cases"]) if c["id"] == "review")
         for change in (lambda p: p["review_only_profiles"].pop(), lambda p: p["judging_profile"].update(effort="max"),
-                       lambda p: p["cases"][0].update(tier="T3"), lambda p: p.update(retry_limit=1)):
+                       lambda p: p["cases"][0].update(tier="T3"), lambda p: p.update(retry_limit=1),
+                       lambda p: p["cases"][review].update(grading=p["cases"][review]["grading"] + "; two lenses"),
+                       lambda p: p["cases"][review]["grader_fields"].pop()):
             other = copy.deepcopy(packet)
             change(other)
             self.assertIsNone(frozen_from(other), "a packet with another configuration took calibration-9's frozen protocol")
@@ -3825,6 +3828,16 @@ class LaunchAuthorization(unittest.TestCase):
         self.refused("not in that order", change=lambda p, a: a.update(message_at="2026-01-01T00:01:00Z"))  # after the freeze
         self.refused("not in that order", launched_at="2025-12-31T23:59:00Z")  # the launch before the freeze
 
+    def test_impossible_calendar_dates(self):
+        # validated without Date: the month's length and the leap years (GPT re-review of #163)
+        for bad in ("2026-02-31T00:00:00Z", "2025-02-29T00:00:00Z", "2100-02-29T00:00:00Z", "2025-04-31T00:00:00Z", "2025-12-32T00:00:00Z",
+                    "2025-13-01T00:00:00Z", "2025-12-31T24:00:00Z"):
+            with self.subTest(bad):
+                self.refused("message_at is not a UTC time", change=lambda p, a, t=bad: a.update(message_at=t))
+        for leap_day in ("2024-02-29T00:00:00Z", "2000-02-29T00:00:00Z"):  # real dates, so the next check speaks: the reading is old
+            with self.subTest(leap_day):
+                self.refused("minutes old at the launch", change=lambda p, a, t=leap_day: a.update(message_at=t))
+
     def test_a_stale_reading(self):
         self.refused("31 minutes old at the launch; at most 30", launched_at="2026-01-01T00:26:00Z")
 
@@ -3834,6 +3847,14 @@ class LaunchAuthorization(unittest.TestCase):
         self.refused("gives no weekly (all models) percent", change=lambda p, a: a.update(owner_message="5-hour: 10% used\ngo"))
         self.refused("absent five-hour window", change=lambda p, a: a.update(owner_message="Weekly (all models): 40% used\ngo"))
         self.refused("must be a utilization from 0 to 1", change=lambda p, a: a.update(seven_day=1.2))
+        # a message joined from several may not give two different readings of one window (GPT re-review of #163)
+        later = "5-hour: 10% used\nWeekly (all models): 40% used\nlater: Weekly (all models): 79% used\ngo"
+        self.refused("conflicting weekly (all models) readings (0.4, 0.79)", change=lambda p, a: a.update(owner_message=later))
+        self.refused("conflicting five-hour readings", change=lambda p, a: a.update(
+            owner_message="5-hour: 10% used\nWeekly (all models): 40% used\n5-hour: 60% used\ngo"))
+        self.assertIsNone(self.launch(change=lambda p, a: a.update(
+            owner_message="5-hour: 10% used\nWeekly (all models): 40% used\nagain: Weekly (all models): 40% used\ngo"))["error"],
+            "the same reading twice is one reading")
         self.refused("must be a utilization from 0 to 1", change=lambda p, a: a.update(five_hour="0.1"))
 
     def test_gate_4_on_each_window(self):
@@ -3846,13 +3867,16 @@ class LaunchAuthorization(unittest.TestCase):
 
     def test_the_upper_estimate_and_the_number_of_launches(self):
         self.refused("no upper estimate for 2 launch(es)", change=lambda p, a: a.update(launches_from_this_reading=2))
-        self.refused("must be a whole number of launches", change=lambda p, a: a.update(launches_from_this_reading=1.5))
-        self.refused("must be a whole number of launches", change=lambda p, a: a.update(launches_from_this_reading=0))
+        for count in (0, 1.5, 3, "2", True):  # one launch or a pair, nothing else (GPT re-review of #163)
+            with self.subTest(count=count):
+                self.refused("must be 1 (one launch) or 2 (a pair", change=lambda p, a, n=count: a.update(launches_from_this_reading=n, upper_mtok={"1": 2.0, "2": 4.0, "3": 6.0}))
 
     def test_the_weekly_fable_limits(self):
         self.refused("must be a utilization from 0 to 1 (a Fable profile runs)", fable=True, change=lambda p, a: a.update(weekly_fable=None))
         self.refused("no launch at 0.65 or above", fable=True,
                      change=lambda p, a: a.update(weekly_fable=0.65, owner_message="Weekly (all models): 40% used\nWeekly Fable: 65% used\ngo"))
+        self.refused("conflicting weekly Fable readings", fable=True, change=lambda p, a: a.update(
+            owner_message="Weekly (all models): 40% used\nWeekly Fable: 20% used\nWeekly Fable: 70% used\ngo"))
         self.refused("no pair of launches from one reading at 0.55 or above", fable=True,
                      change=lambda p, a: a.update(weekly_fable=0.55, launches_from_this_reading=2, upper_mtok={"1": 2.0, "2": 4.0},
                                                   owner_message="Weekly (all models): 40% used\nWeekly Fable: 55% used\ngo"))

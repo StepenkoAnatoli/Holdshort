@@ -57,7 +57,7 @@
  ],
  "sources": {
   "tools/calibration/subject-pack/host/moonaliza-t1-u1-wire/manifest.json": "e4408f54df4faabc82491b8ab8e6f9909709660823ef218095d996f7b4beb152",
-  "tools/calibration/run.template.js": "6632382670d0de588d8b9d95979a663cecef44e645a628a0fcdafef23a33904b",
+  "tools/calibration/run.template.js": "20372af283e11f35b4635bc4ba53bd47a28d8ddf9fea5b5e04fd347573b88ad3",
   "tools/calibration/grade.sh": "bd6a8cf451329767636e46ea25911ae182fa30ac724cffab4fd40db707e13636",
   "tools/calibration/historyless-checkout.sh": "afc018a6c4c6b3d39a16bf6a443be6c2447eba4310f2de3eed398ca5bf08d787",
   "tools/calibration/grader.prompt.md": "92f6df216f23ad80219ef872584cd6e2269a532feab62d09f5d00d964a148adb",
