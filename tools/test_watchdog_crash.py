@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""host_watchdog when the supervisor itself dies, or two supervisors meet on one task (ADR-0005).
+
+Each case drives the watchdog CLI as a host does and checks what is left running and what the next invocation does.
+Written red first against main at b571add, where a killed watchdog left its whole command tree running and wrote
+nothing, so the next invocation launched the task again:
+
+  C1. the watchdog is killed hard (SIGKILL; TerminateProcess on Windows) mid-run: the command and its grandchild are
+      dead within 10 s
+  C2. Linux: the same when the grandchild has left the process group (setsid)
+  C3. after such a crash, the next invocation for the task does not launch: exit 2, a terminal "supervisor interrupted"
+      reason and a blocked package, because the interrupted attempt's outcome is unknown
+  C4. while one supervisor runs a task, a second invocation on its state refuses with exit 3, launches nothing, and
+      leaves the first to finish and record its attempt
+  C5. a command that exits normally still leaves a detached background child running, as before (no new killing)
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOL = ROOT / "tools" / "host_watchdog.py"
+sys.path.insert(0, str(ROOT / "tools"))
+from test_watchdog_containment import LINUX, TREE, WINDOWS, alive, gone_within, kill_quietly  # noqa: E402
+
+
+def wait_for(path: Path, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.exists():
+            return True
+        time.sleep(0.05)
+    return path.exists()
+
+
+class Crash(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="wd-crash-"))
+        (self.dir / "tree.py").write_text(TREE, encoding="utf-8")
+        self.state = self.dir / "state.json"
+        self.pids: list[int] = []
+        self.procs: list[subprocess.Popen] = []
+
+    def tearDown(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=30)
+        for pid in self.pids:
+            kill_quietly(pid)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def start(self, task: str, timeout: float, cmd: list[str], name: str = "first") -> subprocess.Popen:
+        out = open(self.dir / f"{name}.out", "wb")
+        self.addCleanup(out.close)
+        p = subprocess.Popen([sys.executable, str(TOOL), "--task-id", task, "--state", str(self.state), "--timeout", str(timeout),
+                              "--escalation-out", str(self.dir / f"{name}.esc.json"), "--", *cmd], stdout=out, stderr=subprocess.STDOUT)
+        self.procs.append(p)
+        return p
+
+    def run_once(self, task: str, cmd: list[str], name: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(TOOL), "--task-id", task, "--state", str(self.state), "--timeout", "30",
+                               "--escalation-out", str(self.dir / f"{name}.esc.json"), "--", *cmd],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+
+    def tree(self, mode: str) -> list[str]:
+        return [sys.executable, str(self.dir / "tree.py"), str(self.dir), mode]
+
+    def pids_of_tree(self) -> tuple[int, int]:
+        self.assertTrue(wait_for(self.dir / "grandchild.pid", 30), "the tree never started")
+        child, grand = int((self.dir / "child.pid").read_text()), int((self.dir / "grandchild.pid").read_text())
+        self.pids += [child, grand]
+        return child, grand
+
+    def kill_hard(self, p: subprocess.Popen) -> None:
+        if WINDOWS:
+            p.kill()  # TerminateProcess: no handler runs
+        else:
+            os.kill(p.pid, signal.SIGKILL)
+        p.wait(timeout=30)
+
+    def crash(self, mode: str) -> tuple[int, int]:
+        p = self.start("crash", 120, self.tree(mode))
+        child, grand = self.pids_of_tree()
+        self.kill_hard(p)
+        return child, grand
+
+    def test_c1_a_killed_watchdog_leaves_no_command_running(self):
+        child, grand = self.crash("plain")
+        self.assertTrue(gone_within(child, 10), f"the command {child} survived its supervisor")
+        self.assertTrue(gone_within(grand, 10), f"the grandchild {grand} survived its supervisor")
+
+    @unittest.skipUnless(LINUX, "a descendant outside the process group is found only through the Linux subreaper")
+    def test_c2_linux_a_killed_watchdog_leaves_no_escaped_descendant(self):
+        _, grand = self.crash("setsid")
+        self.assertTrue(gone_within(grand, 10), f"the setsid grandchild {grand} survived its supervisor")
+
+    def test_c3_after_a_crash_the_task_is_stopped_not_launched_again(self):
+        self.crash("plain")
+        marker = self.dir / "ran-again"
+        r = self.run_once("crash", [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"], "second")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertFalse(marker.exists(), "the task was launched again after an interrupted attempt")
+        pkg = json.loads((self.dir / "second.esc.json").read_text(encoding="utf-8"))
+        self.assertEqual(pkg["status"], "blocked")
+        self.assertIn("supervisor interrupted", pkg["reason"])
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertIn("supervisor interrupted", state["terminal_reason"])
+        self.assertNotIn("in_flight", state)
+        # and it stays stopped: a third invocation refuses too, from the terminal reason
+        again = self.run_once("crash", [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"], "third")
+        self.assertEqual(again.returncode, 2, again.stdout + again.stderr)
+        self.assertFalse(marker.exists())
+
+    def test_c4_a_second_supervisor_on_a_running_task_refuses(self):
+        done = self.dir / "first-done"
+        first = self.start("shared", 60, [sys.executable, "-c", f"import time; time.sleep(4); open({str(done)!r}, 'w').write('ok')"])
+        self.assertTrue(wait_for(self.state, 20), "the first supervisor recorded nothing before launching")
+        marker = self.dir / "second-ran"
+        r = self.run_once("shared", [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"], "second")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("another supervisor", r.stderr)
+        self.assertFalse(marker.exists(), "the second supervisor launched the task")
+        self.assertEqual(first.wait(timeout=60), 0)
+        self.assertTrue(done.exists())
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual([h["outcome"] for h in state["history"]], ["success"])
+        self.assertNotIn("in_flight", state)
+        self.assertNotIn("terminal_reason", state)
+
+    def test_c5_a_normal_exit_still_leaves_a_detached_child_running(self):
+        p = self.start("detach", 60, self.tree("detach"))
+        self.assertEqual(p.wait(timeout=60), 0, (self.dir / "first.out").read_text(errors="replace"))
+        _, grand = self.pids_of_tree()
+        time.sleep(1)
+        self.assertTrue(alive(grand), "a normal exit killed a detached background child (a behaviour change)")
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual([h["outcome"] for h in state["history"]], ["success"])
+        self.assertNotIn("in_flight", state)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

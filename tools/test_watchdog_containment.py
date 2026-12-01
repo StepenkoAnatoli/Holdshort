@@ -47,7 +47,8 @@ TREE_TIMEOUT = 6.0 if WINDOWS else 3.0
 RETURN_SLACK = 20.0
 
 # The command tree: tree.py <dir> <mode>. The child starts one grandchild and waits; the grandchild sets itself up
-# for the mode, then writes its pid to <dir>/grandchild.pid (atomically) and sleeps. Modes:
+# for the mode, then writes its pid to <dir>/grandchild.pid (atomically) and sleeps; the child writes its own to
+# <dir>/child.pid first. Modes:
 #   plain        the grandchild just sleeps
 #   orphan       the child exits as soon as the grandchild is ready (the grandchild keeps the inherited pipes open)
 #   ignore-term  the grandchild ignores SIGTERM
@@ -55,11 +56,15 @@ RETURN_SLACK = 20.0
 #   storm        the grandchild calls os.setsid(), ignores SIGTERM, and keeps forking children that each call os.setsid()
 #                (400 at most, one every 10 ms, so it is still forking when a 3 s deadline passes): an escaped descendant
 #                that creates more while the cleanup runs (POSIX)
+#   detach       the grandchild drops stdin, stdout and stderr (DEVNULL), and the child exits 0 once it is ready
 #   breakaway    the child starts the grandchild with CREATE_BREAKAWAY_FROM_JOB (Windows); if Windows refuses, it
 #                records that and starts it normally
 TREE = r'''
 import os, subprocess, sys, time
 d, mode = sys.argv[1], sys.argv[2]
+with open(os.path.join(d, "child.pid.tmp"), "w") as f:
+    f.write(str(os.getpid()))
+os.replace(os.path.join(d, "child.pid.tmp"), os.path.join(d, "child.pid"))
 grand = r"""
 import os, signal, sys, time
 d, mode = sys.argv[1], sys.argv[2]
@@ -92,12 +97,14 @@ if mode == "breakaway":  # Windows: ask to leave the supervisor's Job Object
     except OSError:
         open(os.path.join(d, "breakaway-refused"), "w").close()
         g = subprocess.Popen(argv)
+elif mode == "detach":  # a background child that lets go of the output pipes; the command then exits normally
+    g = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 else:
     g = subprocess.Popen(argv)
 while not os.path.exists(os.path.join(d, "grandchild.pid")):
     time.sleep(0.02)
 print("tree ready", flush=True)
-if mode == "orphan":
+if mode in ("orphan", "detach"):
     sys.exit(0)
 while True:
     time.sleep(0.2)
