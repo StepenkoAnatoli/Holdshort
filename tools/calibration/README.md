@@ -16,7 +16,7 @@ and the kit's own test fails on a host path, a session id or a run id anywhere u
 
 | File | What it is | Lineage (run 3 artefact it generalises) |
 |------|------------|-----------------------------------------|
-| `protocol.template.json` | the preregistration form, values blank: subject pack, profiles, cases with pass rules and `tier`, sources with the hash convention, metrics, accounting, timing, privacy, limits, `classification.prongs`, `judging_profile`, `relayed_operator_text`, `run_id` null until the launch, `amendments` [] | `protocol.json` |
+| `protocol.template.json` | the preregistration form, values blank: subject pack, profiles, cases with pass rules and `tier`, sources with the hash convention, metrics, accounting, timing, privacy, limits, `classification.prongs`, `judging_profile`, `relayed_operator_text`, `launch_authorization` (Item 3.6), `run_id` null until the launch, `amendments` [] | `protocol.json` |
 | `classification.md` | the three-prong definition of a true other finding, the S4 rule, the rules G-1, G-2 and G-3 (admissible input is the caller input the protocol declares) | the CLASSIFICATION text of the workflow script |
 | `caller-input.md` | each review pack's caller input, which a protocol with a review case copies into `classification.caller_input` (G-3) | the judging change of HP9-DECISIONS.md |
 | `grader.prompt.md` | the grader prompt (one per review cell) and its output schema | the grader prompt and GRADE schema |
@@ -130,11 +130,12 @@ the checkouts, the grades and the harness files stay outside it and outside ever
    c = json.loads(pathlib.Path(sys.argv[2]).read_text())
    sys.stdout.write(t.replace("null // {{RUN}}", json.dumps(c)).replace("null // {{PROMPTS}}", json.dumps(p)))' tools/calibration run-config.json > run.js
    ```
-5. **Launch.** Launch `run.js` in the harness (Claude Code: the workflow tool, with the script path). The script's launch
+5. **Launch.** Launch `run.js` in the harness (Claude Code: the workflow tool, with the script path and the args
+   `{"launched_at": "<the launch's UTC time, YYYY-MM-DDTHH:MM:SSZ>"}`). The script's launch
    step refuses, before any agent starts, a protocol that is not frozen, an unrecorded relayed text or statement, prongs
    other than the three, a judging profile with neither its qualification nor the bootstrap line (a `{{placeholder}}`
    qualification counts as none, and the limitation must begin with that line), any `{{placeholder}}` left in the
-   protocol, and a checkout that shares a path with the pack. Record the run id the harness assigns in `protocol.json` (`run_id`) and in the folder's README at the
+   protocol, a checkout that shares a path with the pack, and an owner's reading and go that Item 3.6 does not admit. Record the run id the harness assigns in `protocol.json` (`run_id`) and in the folder's README at the
    launch, with the time.
 6. **Grade.** For each pin and fix cell, after it finishes:
    `bash tools/calibration/grade.sh [--links <seal file>] <pack dir>/manifest.json <case> <checkout> > <grades dir>/<case>-<profile>.json`.
@@ -205,6 +206,21 @@ host's duty and the protocol records them.
    `attempt`), never as a model retry. The host's two-pass rule needs two runs, or one run and accepted outcomes.
 5. **Readings with nothing in flight** (Item 3.5), before and after the run, in `usage_window_readings`, so the run also
    measures the host's usage-window coefficients; when no clean reading exists the protocol says why.
+6. **The owner's reading and go** (Item 3.6, added with calibration-11 and -12 after the review of #163). The protocol's
+   `launch_authorization` records the owner's message verbatim, its time, the utilizations it gives (five-hour, weekly
+   all models, weekly Fable), how many launches share the reading (1, or 2 for a pair), and the plan's upper estimate
+   for each count. The launch step refuses, before any agent starts, when:
+   - the message has no line that is only `go`;
+   - a recorded utilization is not the percent the message gives, or the message gives two different percents for one
+     window;
+   - a time is not a real UTC calendar time, or the number of launches is not 1 or 2;
+   - the message is not before the freeze, the freeze not before the launch, or the reading is over 30 minutes old;
+   - either Gate 4 window, `(stop-at - lead-reserve - utilization) / utilization-per-Mtok`, is below the upper estimate;
+   - a Fable profile runs at weekly Fable 0.65 or above, or a pair from one reading at 0.55 or above.
+
+   A workflow script cannot read the clock, so the launch passes its own UTC time as the Workflow's args
+   (`{"launched_at": "YYYY-MM-DDTHH:MM:SSZ"}`): the check is of what the lead records, not of who wrote the message. A
+   supplementary run carries its own authorization, given after the freeze, in `host.supplementary`.
 
 ## Run ids and amendments
 
