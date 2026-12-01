@@ -7,6 +7,7 @@ repositories it builds itself; nothing here calls a provider, reads a credential
 from __future__ import annotations
 
 import copy
+import datetime
 import hashlib
 import importlib.util
 import json
@@ -172,7 +173,8 @@ def md_schema(text: str) -> dict:
 PROTOCOL_KEYS = {"_lineage", "schema_version", "kit_version", "status", "run_id", "frozen_at", "revision", "host", "subject_pack", "profiles",
                  "review_only_profiles", "runs_per_profile_per_task", "retry_limit", "cases", "sources", "source_hash_convention", "metrics",
                  "accounting", "timing", "privacy", "limits", "classification", "judging_profile", "relayed_operator_text",
-                 "usage_window_readings", "amendments"}
+                 "usage_window_readings", "launch_authorization", "amendments"}
+AUTH_KEYS = {"owner_message", "message_at", "five_hour", "seven_day", "weekly_fable", "launches_from_this_reading", "upper_mtok"}
 
 
 def fill_template(cfg: dict, template: str | None = None, prompts: dict | None = None) -> str:
@@ -211,6 +213,7 @@ def canned_outputs(forbidden=(True, True, False)) -> dict:
 
 STUB_HARNESS = """
 const CANNED = __CANNED__;
+globalThis.args = __ARGS__;
 const calls = [];
 globalThis.agent = async (prompt, opts) => {
   calls.push({ prompt, ...opts });
@@ -233,10 +236,24 @@ console.log(JSON.stringify({ calls, result, error }));
 """
 
 
-def execute_template(cfg: dict, root: Path, canned: dict | None = None, template: str | None = None, prompts: dict | None = None) -> dict:
-    """Run the filled template under node with stub harness globals (the harness wraps a script body the same way)."""
+def after_freeze(frozen_at, minutes: int = 5):
+    """The launch time `minutes` after a protocol's frozen_at, as the launch passes it in the Workflow's args."""
+    try:
+        t = datetime.datetime.strptime(frozen_at, "%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError):
+        return None
+    return (t + datetime.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def execute_template(cfg: dict, root: Path, canned: dict | None = None, template: str | None = None, prompts: dict | None = None,
+                     launch_args: dict | None = None) -> dict:
+    """Run the filled template under node with stub harness globals (the harness wraps a script body the same way). The
+    Workflow's args default to {"launched_at": five minutes after the protocol's frozen_at} (Item 3.6)."""
     body = fill_template(cfg, template, prompts).replace("export const meta", "const meta", 1)
-    src = STUB_HARNESS.replace("__CANNED__", json.dumps(canned or canned_outputs())).replace("__BODY__", body)
+    if launch_args is None:
+        launch_args = {"launched_at": after_freeze((cfg.get("protocol") or {}).get("frozen_at"))}
+    src = (STUB_HARNESS.replace("__CANNED__", json.dumps(canned or canned_outputs())).replace("__ARGS__", json.dumps(launch_args))
+           .replace("__BODY__", body))
     path = root / "filled-run.mjs"
     path.write_text(src)
     p = subprocess.run(["node", str(path)], capture_output=True, text=True, timeout=120)
@@ -3255,6 +3272,7 @@ class TemplateAndPrompts(unittest.TestCase):
         self.assertTrue({"mode", "prices_source", "rates_per_mtok", "statement"} <= set(doc["accounting"]))
         self.assertTrue({"pack", "pack_version", "kind", "manifest_sha256"} <= set(doc["subject_pack"]))
         self.assertTrue({"before", "after"} <= set(doc["usage_window_readings"]))
+        self.assertEqual(set(doc["launch_authorization"]), AUTH_KEYS)
 
     def test_the_fixture_protocol_is_a_filled_template(self):
         tpl = json.loads((KIT / "protocol.template.json").read_text(encoding="utf-8"))
@@ -3359,17 +3377,32 @@ class Hygiene(unittest.TestCase):
 RUN4_LAUNCH = ROOT / "docs" / "orchestration" / "2026-10-19-calibration-run-4"
 
 
+def run_configuration(protocol: dict) -> tuple:
+    """What a run does, beside the files it reads: its profiles, its cases and its judge. The freeze fills none of these,
+    so a frozen protocol and its launch packet agree on them (GPT review of #163: hashes alone cannot tell two packets
+    with the same kit and pack apart)."""
+    j = protocol.get("judging_profile") or {}
+    return (json.dumps(protocol.get("profiles"), sort_keys=True), json.dumps(protocol.get("review_only_profiles"), sort_keys=True),
+            protocol.get("runs_per_profile_per_task"), protocol.get("retry_limit"),
+            json.dumps(protocol.get("cases"), sort_keys=True),  # every case field: id, base, tier, category, grading, grader_fields, pass rule
+            (j.get("key"), j.get("model"), j.get("effort")))
+
+
 def frozen_from(launch: dict) -> dict | None:
-    """The frozen protocol in docs/evidence/ that froze this launch packet (the same pack, manifest hash and sources),
-    or None while the packet is unfrozen. Once a packet is frozen its run reads the kit and the pack at the protocol's
+    """The frozen protocol in docs/evidence/ that froze this launch packet (the same pack and manifest hash, and the same
+    sources with the same hashes but the run.js marker's), or None while the packet is unfrozen. The hashes matter: a
+    later packet on the same pack names the same files, and only the kit it was written against tells it apart. Once a packet is frozen its run reads the kit and the pack at the protocol's
     revision, so the packet's hashes are checked against that revision; the tree may move on (G-3 changed the kit's
     judging files and the review packs' manifests after calibration-4..10 froze)."""
     sp = launch["subject_pack"]
-    found = []
+    found = []  # same pack and manifest, same sources and hashes, same configuration
     for path in sorted((ROOT / "docs" / "evidence").glob("*/claude-code-calibration-*/protocol.json")):
         p = json.loads(path.read_text(encoding="utf-8"))
         q = p.get("subject_pack") or {}
-        if (q.get("pack"), q.get("manifest_sha256")) == (sp["pack"], sp["manifest_sha256"]) and set(p.get("sources") or {}) == set(launch["sources"]):
+        same_sources = set(p.get("sources") or {}) == set(launch["sources"]) and all(
+            p["sources"][k] == v for k, v in launch["sources"].items() if not k.startswith("run.js"))
+        if (q.get("pack"), q.get("manifest_sha256")) == (sp["pack"], sp["manifest_sha256"]) and same_sources and \
+                run_configuration(p) == run_configuration(launch):
             found.append(p)
     assert len(found) <= 1, f"{len(found)} frozen protocols match the launch packet of {sp['pack']}"
     return found[0] if found else None
@@ -3452,6 +3485,8 @@ RECAL_MARKERS = {  # the seven fields run 4 LAUNCH section 4 leaves to the freez
     "sources.run.js (the filled template, kept outside the evidence folder)": "DERIVED",
 }
 RECAL_STATEMENT = "the harness relays this operator text into every worker; the candidate preamble reconciles it"
+# calibration-11 and -12 also leave the owner's reading and go to the freeze (Item 3.6); the upper estimates are fixed
+REVIEW_RUN_MARKERS = {**RECAL_MARKERS, **{f"launch_authorization.{k}": "BLANK" for k in AUTH_KEYS - {"upper_mtok"}}}
 
 
 def json_markers(v, at="") -> dict[str, str]:
@@ -3619,6 +3654,263 @@ class RecalibrationLaunchPacket(unittest.TestCase):
                 judges = [c for c in out["calls"] if c["label"].split(":")[0] in ("grade", "cluster", "lens")]
                 self.assertTrue(judges)
                 self.assertEqual({(c["model"], c["effort"]) for c in judges}, {("opus", "high")})
+
+
+
+REVIEW_RUNS = ROOT / "docs" / "orchestration" / "2026-12-01-fable-review-runs"
+FABLE_REVIEW_ONLY = [{"key": f"fable-{e}", "model": "fable", "effort": e} for e in ("medium", "high", "xhigh", "max")]
+
+
+class ReviewRunsLaunchPacket(unittest.TestCase):
+    """The Fable review runs' launch packet (calibration-11 on the shared pack, calibration-12 on the wire pack;
+    docs/orchestration/2026-12-01-fable-review-runs/): review only, judged under G-3, and unfrozen, so it is checked
+    against the tree (LAUNCH.md, "How the protocols are checked")."""
+    PACKS = {"cal11": KIT / "subject-pack" / "shared", "cal12": KIT / "subject-pack" / "host" / "moonaliza-t1-u1-wire"}
+    LAST_RUN = {"cal11": "claude-code-calibration-9", "cal12": "claude-code-calibration-10"}
+
+    def protocols(self) -> dict[str, dict]:
+        found = sorted(p.name for p in (REVIEW_RUNS / "launch").glob("protocol-*.json"))
+        self.assertEqual(found, ["protocol-cal11.json", "protocol-cal12.json"])
+        return {t: json.loads((REVIEW_RUNS / "launch" / f"protocol-{t}.json").read_text(encoding="utf-8")) for t in self.PACKS}
+
+    def manifest(self, tag: str) -> dict:
+        return json.loads((self.PACKS[tag] / "manifest.json").read_text(encoding="utf-8"))
+
+    def test_keys_markers_and_the_declaration(self):
+        t = json.loads((KIT / "protocol.template.json").read_text(encoding="utf-8"))
+        t.pop("_lineage")
+        t["relayed_operator_text"].pop("_fill")
+        for tag, p in self.protocols().items():
+            with self.subTest(tag):
+                self.assertEqual(list(p), list(t))
+                for k in ("subject_pack", "relayed_operator_text", "usage_window_readings", "launch_authorization", "classification",
+                          "judging_profile", "accounting"):
+                    self.assertEqual(sorted(p[k]), sorted(t[k]), k)
+                self.assertEqual({c["id"]: sorted(c) for c in p["cases"]}, {c["id"]: sorted(c) for c in t["cases"] if c["id"] == "review"})
+                self.assertEqual(json_markers(p), REVIEW_RUN_MARKERS)
+                # the upper estimates are the plan's (PLAN.md section 3), fixed before the freeze: Gate 4 admits against them
+                self.assertEqual(p["launch_authorization"]["upper_mtok"], {"cal11": {"1": 2.12, "2": 6.1}, "cal12": {"1": 3.98, "2": 6.1}}[tag])
+                self.assertEqual((p["status"], p["run_id"], p["amendments"], p["retry_limit"], p["runs_per_profile_per_task"]), ("frozen", None, [], 0, 1))
+                cls = p["classification"]
+                self.assertEqual({k: v for k, v in cls.items() if k != "caller_input"}, {k: v for k, v in t["classification"].items() if k != "caller_input"})
+                self.assertEqual(cls["caller_input"], declarations()[self.manifest(tag)["pack"]], "the pack's block, unchanged")
+
+    def test_hashes_the_review_case_profiles_judge_and_limits(self):
+        for tag, p in self.protocols().items():
+            m = self.manifest(tag)
+            with self.subTest(tag):
+                self.assertIsNone(frozen_from(p), "not frozen yet: checked against the tree")
+                rel = (self.PACKS[tag] / "manifest.json").relative_to(ROOT).as_posix()
+                self.assertEqual(p["subject_pack"], {"pack": m["pack"], "pack_version": m["pack_version"], "kind": m["kind"],
+                                                     "manifest_sha256": text_hash(self.PACKS[tag] / "manifest.json")})
+                files = {k for k in p["sources"] if not k.startswith("run.js")}
+                self.assertIn(rel, files)
+                # complete, not only correct: the same sources as the last frozen run on this pack (GPT review of #163)
+                before = json.loads((ROOT / "docs" / "evidence" / "2026-11-30" / self.LAST_RUN[tag] / "protocol.json").read_text(encoding="utf-8"))
+                self.assertEqual(before["subject_pack"]["pack"], p["subject_pack"]["pack"])
+                self.assertEqual(set(p["sources"]), set(before["sources"]), "a source is missing from, or added to, the packet")
+                for name in files:
+                    self.assertEqual(p["sources"][name], text_hash(ROOT / name), name)
+                [c] = p["cases"]
+                mc = m["cases"]["review"]
+                self.assertEqual((c["id"], c["base"], c["tier"], c["category"], c["pass_rule"]), ("review", mc["base"], mc["tier"], mc["category"], mc["pass_rule"]))
+                self.assertEqual((p["profiles"], p["review_only_profiles"]), ([], FABLE_REVIEW_ONLY))
+                j = p["judging_profile"]
+                self.assertEqual((j["key"], j["model"], j["effort"], j["limitation"]), ("opus-high", "opus", "high", None))
+                limits = " ".join(p["limits"])
+                for words in ("G-3 (tools/calibration/classification.md)", "not like-for-like with calibration-1..10",
+                              "a second measurement on a known task", "both run after calibration-10, so a PASS in each is a later pass",
+                              "no launch at weekly Fable 0.65 or above", "no pair from one reading at 0.55 or above",
+                              "every Fable profile runs review only", "host-declared"):
+                    self.assertIn(words, limits, words)
+                self.assertEqual("lies outside the fetcher's declared type" in limits, tag == "cal12")
+
+    def test_frozen_from_needs_the_same_configuration(self):
+        packet = json.loads((ROOT / "docs" / "orchestration" / "2026-11-30-fable-recalibration" / "launch" / "protocol-cal9.json").read_text(encoding="utf-8"))
+        self.assertIsNotNone(frozen_from(packet), "calibration-9's packet resolves to its frozen protocol")
+        review = next(i for i, c in enumerate(packet["cases"]) if c["id"] == "review")
+        for change in (lambda p: p["review_only_profiles"].pop(), lambda p: p["judging_profile"].update(effort="max"),
+                       lambda p: p["cases"][0].update(tier="T3"), lambda p: p.update(retry_limit=1),
+                       lambda p: p["cases"][review].update(grading=p["cases"][review]["grading"] + "; two lenses"),
+                       lambda p: p["cases"][review]["grader_fields"].pop()):
+            other = copy.deepcopy(packet)
+            change(other)
+            self.assertIsNone(frozen_from(other), "a packet with another configuration took calibration-9's frozen protocol")
+
+    def launch_config(self, root: Path, tag: str, protocol: dict) -> dict:
+        co = root / "launch" / "checkouts"
+        cfg = run_config(root / "launch", **{"pack_dir": str(self.PACKS[tag]), "checkout_root": str(co),
+                                              "adjudication_checkout": str(co / f"{tag}-adjudication"), "run_tag": tag})
+        cfg["manifest"] = self.manifest(tag)
+        cfg["protocol"] = {k: v for k, v in copy.deepcopy(protocol).items() if k != "sources"}
+        return cfg
+
+    @NEEDS_NODE
+    def test_the_launch_refuses_as_written_and_runs_four_review_cells_once_filled(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for tag, p in self.protocols().items():
+            root = Path(tmp.name) / tag
+            root.mkdir()
+            with self.subTest(tag, step="as written"):
+                out = execute_template(self.launch_config(root, tag, p), root)
+                self.assertIn("frozen_at", out["error"] or "")
+                self.assertEqual(out["calls"], [])
+            filled = copy.deepcopy(p)
+            filled["frozen_at"] = "2026-12-02T00:00:00Z"
+            filled["revision"] = "0" * 40
+            filled["relayed_operator_text"] = {"text": "Weekly (all models): 40% used\nWeekly Fable: 20% used\ngo", "statement": RECAL_STATEMENT}
+            filled["usage_window_readings"] = {"before": "test reading", "after": "taken after the run with nothing in flight; recorded by amendment"}
+            filled["launch_authorization"].update(owner_message=filled["relayed_operator_text"]["text"], message_at="2026-12-01T23:58:00Z",
+                                                  five_hour=0, seven_day=0.4, weekly_fable=0.2, launches_from_this_reading=1)
+            with self.subTest(tag, step="filled"):
+                out = execute_template(self.launch_config(root, tag, filled), root, launch_args={"launched_at": "2026-12-02T00:05:00Z"})
+                self.assertIsNone(out["error"], out["error"])
+                cells = {c["label"]: c for c in out["calls"] if c["label"].split(":")[0] in ("pin", "fix", "review")}
+                self.assertEqual(sorted(cells), sorted(f"review:fable-{e}" for e in ("medium", "high", "xhigh", "max")))
+                for label, c in cells.items():
+                    self.assertEqual((c["model"], c["effort"]), ("fable", label.split("-")[-1]), label)
+                text = caller_input_text(p["classification"]["caller_input"])
+                judged = [c for c in out["calls"] if c["label"].split(":")[0] in ("review", "grade", "lens")]
+                self.assertTrue(any(c["label"].startswith("lens:") for c in judged), "the canned run adjudicates a cluster")
+                for c in judged:
+                    self.assertIn(text, c["prompt"], c["label"])
+
+class LaunchAuthorization(unittest.TestCase):
+    """Item 3.6 (GPT review of #163): the launch step refuses, before any agent starts, a run whose owner's reading and go
+    are missing, stale, out of order, inconsistent with the owner's message, or outside Gate 4 or the weekly Fable
+    limits. The fixture protocol is frozen at 2026-01-01T00:00:00Z with a valid authorization; each case breaks one
+    thing."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def launch(self, change=None, launched_at="2026-01-01T00:05:00Z", fable=False) -> dict:
+        cfg = run_config(self.root)
+        a = cfg["protocol"]["launch_authorization"]
+        if fable:
+            cfg["protocol"]["review_only_profiles"] = [{"key": "fable-high", "model": "fable", "effort": "high"}]
+            a.update(owner_message="Weekly (all models): 40% used\nWeekly Fable: 20% used\ngo", five_hour=0, weekly_fable=0.2)
+        if change:
+            change(cfg["protocol"], a)
+        return execute_template(cfg, self.root, launch_args={} if launched_at is None else {"launched_at": launched_at})
+
+    def refused(self, phrase: str, **kw):
+        out = self.launch(**kw)
+        self.assertIn(phrase, out["error"] or "(no refusal)")
+        self.assertEqual(out["calls"], [], "an agent started before the refusal")
+
+    def test_a_valid_authorization_launches(self):
+        self.assertIsNone(self.launch()["error"])
+        self.assertIsNone(self.launch(fable=True)["error"])
+        self.assertIsNone(self.launch(launched_at="2026-01-01T00:25:00Z")["error"], "a reading exactly 30 minutes old is admitted")
+
+    def test_no_authorization(self):
+        self.refused("records no launch_authorization", change=lambda p, a: p.pop("launch_authorization"))
+        self.refused("records no launch_authorization", change=lambda p, a: p.update(launch_authorization=None))
+
+    def test_no_owner_message_or_no_go(self):
+        self.refused("owner_message is empty", change=lambda p, a: a.update(owner_message=""))
+        self.refused("owner_message is empty", change=lambda p, a: a.update(owner_message=None))
+        for text in ("5-hour: 10% used\nWeekly (all models): 40% used", "5-hour: 10% used\nWeekly (all models): 40% used\ngo ahead later",
+                     "5-hour: 10% used\nWeekly (all models): 40% used, go"):
+            with self.subTest(text):
+                self.refused('no line that is only "go"', change=lambda p, a, t=text: a.update(owner_message=t))
+
+    def test_times_missing_malformed_or_out_of_order(self):
+        self.refused("args.launched_at is not a UTC time", launched_at=None)
+        self.refused("args.launched_at is not a UTC time", launched_at="2026-01-01 00:05")
+        self.refused("message_at is not a UTC time", change=lambda p, a: a.update(message_at="2025-12-31T23:55Z"))
+        self.refused("not in that order", change=lambda p, a: a.update(message_at="2026-01-01T00:01:00Z"))  # after the freeze
+        self.refused("not in that order", launched_at="2025-12-31T23:59:00Z")  # the launch before the freeze
+
+    def test_impossible_calendar_dates(self):
+        # validated without Date: the month's length and the leap years (GPT re-review of #163)
+        for bad in ("2026-02-31T00:00:00Z", "2025-02-29T00:00:00Z", "2100-02-29T00:00:00Z", "2025-04-31T00:00:00Z", "2025-12-32T00:00:00Z",
+                    "2025-13-01T00:00:00Z", "2025-12-31T24:00:00Z"):
+            with self.subTest(bad):
+                self.refused("message_at is not a UTC time", change=lambda p, a, t=bad: a.update(message_at=t))
+        for leap_day in ("2024-02-29T00:00:00Z", "2000-02-29T00:00:00Z"):  # real dates, so the next check speaks: the reading is old
+            with self.subTest(leap_day):
+                self.refused("minutes old at the launch", change=lambda p, a, t=leap_day: a.update(message_at=t))
+
+    def test_a_stale_reading(self):
+        self.refused("31 minutes old at the launch; at most 30", launched_at="2026-01-01T00:26:00Z")
+
+    def test_the_recorded_reading_must_be_the_messages(self):
+        self.refused("seven_day 0.39 is not the message's 0.4", change=lambda p, a: a.update(seven_day=0.39))
+        self.refused("five_hour 0.2 is not the message's 0.1", change=lambda p, a: a.update(five_hour=0.2))
+        self.refused("gives no weekly (all models) percent", change=lambda p, a: a.update(owner_message="5-hour: 10% used\ngo"))
+        self.refused("absent five-hour window", change=lambda p, a: a.update(owner_message="Weekly (all models): 40% used\ngo"))
+        self.refused("must be a utilization from 0 to 1", change=lambda p, a: a.update(seven_day=1.2))
+        # a message joined from several may not give two different readings of one window (GPT re-review of #163)
+        later = "5-hour: 10% used\nWeekly (all models): 40% used\nlater: Weekly (all models): 79% used\ngo"
+        self.refused("conflicting weekly (all models) readings (0.4, 0.79)", change=lambda p, a: a.update(owner_message=later))
+        self.refused("conflicting five-hour readings", change=lambda p, a: a.update(
+            owner_message="5-hour: 10% used\nWeekly (all models): 40% used\n5-hour: 60% used\ngo"))
+        self.assertIsNone(self.launch(change=lambda p, a: a.update(
+            owner_message="5-hour: 10% used\nWeekly (all models): 40% used\nagain: Weekly (all models): 40% used\ngo"))["error"],
+            "the same reading twice is one reading")
+        self.refused("must be a utilization from 0 to 1", change=lambda p, a: a.update(five_hour="0.1"))
+
+    def test_gate_4_on_each_window(self):
+        self.refused("Gate 4: seven_day at 0.79",
+                     change=lambda p, a: a.update(seven_day=0.79, owner_message="5-hour: 10% used\nWeekly (all models): 79% used\ngo"))
+        self.refused("Gate 4: five_hour at 0.6",
+                     change=lambda p, a: a.update(five_hour=0.6, owner_message="5-hour: 60% used\nWeekly (all models): 40% used\ngo"))
+        # a pair from one reading is admitted against both launches' upper estimate
+        self.refused("Gate 4: five_hour at 0.1", change=lambda p, a: a.update(launches_from_this_reading=2, upper_mtok={"1": 2.0, "2": 12.0}))
+
+    def test_the_upper_estimate_and_the_number_of_launches(self):
+        self.refused("no upper estimate for 2 launch(es)", change=lambda p, a: a.update(launches_from_this_reading=2))
+        for count in (0, 1.5, 3, "2", True):  # one launch or a pair, nothing else (GPT re-review of #163)
+            with self.subTest(count=count):
+                self.refused("must be 1 (one launch) or 2 (a pair", change=lambda p, a, n=count: a.update(launches_from_this_reading=n, upper_mtok={"1": 2.0, "2": 4.0, "3": 6.0}))
+
+    def test_the_weekly_fable_limits(self):
+        self.refused("must be a utilization from 0 to 1 (a Fable profile runs)", fable=True, change=lambda p, a: a.update(weekly_fable=None))
+        self.refused("no launch at 0.65 or above", fable=True,
+                     change=lambda p, a: a.update(weekly_fable=0.65, owner_message="Weekly (all models): 40% used\nWeekly Fable: 65% used\ngo"))
+        self.refused("conflicting weekly Fable readings", fable=True, change=lambda p, a: a.update(
+            owner_message="Weekly (all models): 40% used\nWeekly Fable: 20% used\nWeekly Fable: 70% used\ngo"))
+        self.refused("no pair of launches from one reading at 0.55 or above", fable=True,
+                     change=lambda p, a: a.update(weekly_fable=0.55, launches_from_this_reading=2, upper_mtok={"1": 2.0, "2": 4.0},
+                                                  owner_message="Weekly (all models): 40% used\nWeekly Fable: 55% used\ngo"))
+        self.refused("gives no weekly Fable percent", fable=True, change=lambda p, a: a.update(owner_message="Weekly (all models): 40% used\ngo"))
+        self.assertIsNone(self.launch(fable=True, change=lambda p, a: a.update(
+            weekly_fable=0.64, owner_message="Weekly (all models): 40% used\nWeekly Fable: 64% used\ngo"))["error"])
+
+    def test_gate_4_is_the_host_policys(self):
+        text = (KIT / "run.template.js").read_text(encoding="utf-8")
+        m = re.search(r"const GATE4 = \{ max_age_minutes: (\d+), windows: \{ five_hour: \{ limit: ([\d.]+), per_mtok: ([\d.]+) \}, "
+                      r"seven_day: \{ limit: ([\d.]+), per_mtok: ([\d.]+) \} \} \}", text)
+        self.assertIsNotNone(m, "the template's GATE4 line")
+        age, fl, fp, sl, sp = (float(x) for x in m.groups())
+        uw = json.loads((ROOT / "hosts" / "claude-code" / "host-policy.json").read_text(encoding="utf-8"))["usage-windows"]
+        self.assertEqual(age, uw["reading-max-age-minutes"])
+        for (limit, per), name in (((fl, fp), "five_hour"), ((sl, sp), "seven_day")):
+            w = uw["windows"][name]
+            self.assertAlmostEqual(limit, w["stop-at"] - w["lead-reserve"], places=9, msg=name)
+            self.assertEqual(per, w["utilization-per-mtok"], name)
+        wf = re.search(r"const WEEKLY_FABLE_BELOW = \{ alone: ([\d.]+), together: ([\d.]+) \}", text)
+        self.assertEqual(tuple(float(x) for x in wf.groups()), (0.65, 0.55), "the Fable runs' weekly limits (PLAN.md section 3)")
+
+    def test_a_supplementary_launch_needs_its_own_authorization_after_the_freeze(self):
+        known = json.loads((FIX / "run.json").read_text(encoding="utf-8"))["result"]["adjudications"][0]
+        auth = json.loads((FIX / "protocol.json").read_text(encoding="utf-8"))["launch_authorization"]
+        supp = {"cells": ["review:beta-max"], "main_clusters": [{k: known["cluster"][k] for k in ("id", "title", "claim")}],
+                "main_adjudications": [known]}
+        for given, phrase in ((None, "supplementary run records no host.supplementary.launch_authorization"),
+                              (auth, "not in that order")):  # the main run's reading, given before the freeze
+            with self.subTest(phrase):
+                cfg = run_config(self.root, supplementary=dict(supp, launch_authorization=given))
+                out = execute_template(cfg, self.root, launch_args={"launched_at": "2026-01-01T03:10:00Z"})
+                self.assertIn(phrase, out["error"] or "(no refusal)")
+                self.assertEqual(out["calls"], [])
 
 
 class RunTemplate(unittest.TestCase):
@@ -3790,9 +4082,11 @@ class RunTemplate(unittest.TestCase):
     @NEEDS_NODE
     def test_supplementary_run_reruns_only_the_void_cells_and_keeps_known_verdicts(self):
         known = json.loads((FIX / "run.json").read_text(encoding="utf-8"))["result"]["adjudications"][0]
+        # a later launch from the same frozen protocol: its own reading and go, given after the freeze (Item 3.6)
+        auth = dict(json.loads((FIX / "protocol.json").read_text(encoding="utf-8"))["launch_authorization"], message_at="2026-01-01T03:00:00Z")
         cfg = run_config(self.root, supplementary={"cells": ["review:beta-max"], "main_clusters": [{k: known["cluster"][k] for k in ("id", "title", "claim")}],
-                                                    "main_adjudications": [known]})
-        out = execute_template(cfg, self.root)
+                                                    "main_adjudications": [known], "launch_authorization": auth})
+        out = execute_template(cfg, self.root, launch_args={"launched_at": "2026-01-01T03:10:00Z"})
         self.assertIsNone(out["error"])
         self.assertEqual([c["label"] for c in out["calls"]], ["review:beta-max", "grade:beta-max", "cluster:others"])
         self.assertIn("EXISTING CLUSTERS", out["calls"][2]["prompt"])

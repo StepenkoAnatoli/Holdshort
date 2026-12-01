@@ -45,8 +45,13 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
    (`classification.caller_input`, copied from `tools/calibration/caller-input.md`), and the reviewers, the grader and
    the lenses get the same text; prong 3's promises hold for every admissible input. It is a precondition of
    any later Fable review run (two later passes on two tasks), and later review grades are not like-for-like with
-   calibration-1..10. Merged as #160. Open: widening the wire pack's declaration to a fetcher that resolves `undefined`
-   or `null` (`tools/calibration/subject-pack/host/caller-input.md`) is the lead's call, before a freeze.
+   calibration-1..10. Merged as #160. The lead keeps the wire declaration at the declared types (a fetcher resolving
+   `undefined` or `null` is outside them); the owner can reverse that before the freeze.
+
+   **Next: calibration-11 and -12, the Fable review runs under G-3** (`docs/orchestration/2026-12-01-fable-review-runs/`,
+   PLAN.md and LAUNCH.md, packet checked by `ReviewRunsLaunchPacket`): review only, the four Fable profiles, the shared
+   pack and the wire pack, about 2.1M and 4.0M tokens. Ready to freeze; the launch needs the owner's reading and go,
+   which the launch step now enforces (kit Item 3.6, #163).
 6. **Reliability-first proposal (the owner's, 2026-12-01): executor adopted, mission change declined for now**
    (ADR-0004, accepted for the executor on 2026-12-01: "Do as you suggested earlier"). Tested first. `host_watchdog` killed only the direct child on a timeout ("session killed"), hung on Windows,
    held all output in memory, and exited 1 ("repair granted") on a launch error. Fixed in Python
