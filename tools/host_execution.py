@@ -348,12 +348,19 @@ def _finish(keeper: subprocess.Popen, control: int, reports: _Reports, out: _Tai
 
 
 def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float) -> Result:
+    if not os.access(KEEPER, os.R_OK):
+        raise LaunchError(f"the keeper {KEEPER} is missing or unreadable (an incomplete copy of tools/?); the command "
+                          "was not run")
     started = time.monotonic()
     deadline = started + timeout_s
     report_r, report_w = os.pipe()
     control_r, control_w = os.pipe()
+    # Python may set LC_CTYPE while the keeper starts (PEP 538 locale coercion, which -E stops PYTHONCOERCECLOCALE from
+    # turning off): the keeper restores this process's value for the command, so the command sees the same environment
+    lc_ctype = json.dumps(os.environ.get("LC_CTYPE"))
     try:
-        keeper = subprocess.Popen([sys.executable, "-E", "-s", KEEPER, str(report_w), str(control_r), "--", *cmd],
+        keeper = subprocess.Popen([sys.executable, "-E", "-s", KEEPER, str(report_w), str(control_r), lc_ctype, "--",
+                                   *cmd],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
                                   pass_fds=(report_w, control_r))
     except OSError as e:
@@ -376,8 +383,10 @@ def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float
     if not (first and type(first.get("pid")) is int):
         _finish(keeper, control_w, reports, out, err, grace_s, done=False)
         why = "ended" if first == {} else "did not answer within the deadline and one grace period"
+        said = err.text().strip()[-500:]  # before the command starts, the keeper's stderr is its own
         raise OutcomeUnknown(f"the keeper {why} before saying whether the command started; it was told to kill what it "
-                             "started and its own process group was killed, but a command it started may still run")
+                             "started and its own process group was killed, but a command it started may still run"
+                             + (f"; the keeper's stderr: {said}" if said else ""))
     pgid = first["pid"]
 
     returncode, timed_out = None, False
@@ -386,11 +395,12 @@ def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float
         timed_out = True
     elif type(report.get("exit")) is int:
         returncode = report["exit"]
-    else:  # the keeper ended while the command ran: nothing will now kill the tree but this
+    else:  # the keeper failed or ended while the command ran: nothing will now kill the tree but this
         _signal_group(pgid, signal.SIGKILL)
         _finish(keeper, control_w, reports, out, err, grace_s, done=False)
-        raise OutcomeUnknown(f"the keeper ended while the command ran; the command's process group {pgid} was killed, "
-                             "and a descendant that left it may still run")
+        crash = f" ({report['crash']})" if isinstance(report.get("crash"), str) else ""
+        raise OutcomeUnknown(f"the keeper ended while the command ran{crash}; the command's process group {pgid} was "
+                             "killed, and a descendant that left it may still run")
     # the command is done when it has exited and both pipes reached EOF: a descendant still holding a pipe at the
     # deadline makes it a timeout, as subprocess.run's communicate(timeout) did
     if not timed_out and not (out.join(deadline - time.monotonic()) and err.join(deadline - time.monotonic())):
@@ -409,13 +419,14 @@ def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float
                 if type(report.get("exit")) is int:
                     returncode = report["exit"]
                 break
-            if report and type(report.get("exit")) is int:  # the command ended just before the request
+            if report and type(report.get("exit")) is int and "crash" not in report:  # it ended just before the request
                 returncode = report["exit"]
                 continue
             _signal_group(pgid, signal.SIGKILL)
+            crash = f" ({report['crash']})" if report and isinstance(report.get("crash"), str) else ""
             cleanup = FAILED
-            detail = ("the keeper did not report its cleanup; the command's process group was killed, and a descendant "
-                      "that left it may still run")
+            detail = (f"the keeper did not report its cleanup{crash}; the command's process group was killed, and a "
+                      "descendant that left it may still run")
             break
     _finish(keeper, control_w, reports, out, err, grace_s, done=True)
     return Result(returncode, out.text(), err.text(), elapsed, timed_out, cleanup, detail)

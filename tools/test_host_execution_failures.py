@@ -22,6 +22,10 @@ the process that runs the scan:
       which let the next invocation run it again: the review of the first ADR-0005 version), and a second invocation
       does not start it again. The keeper's process group, the command's tree with it here, is killed.
   F7. Windows: the Job Object cannot be given its kill-on-close limit: the command is not run (it is never created).
+  F8. POSIX: a keeper that fails before it reports: what it wrote to stderr is in the "outcome unknown" reason, which
+      was empty before (second review of ADR-0005).
+  F9. POSIX: the keeper's file is missing (an incomplete copy of tools/): exit 3, nothing ran, nothing recorded, not a
+      task stopped for good as "outcome unknown" (second review of ADR-0005).
 """
 from __future__ import annotations
 
@@ -70,6 +74,13 @@ if case == "hidden":  # the keeper runs the scan: a keeper whose /proc scan cann
 if case == "busy":
     import subprocess
     other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+if case == "broken-keeper":  # a keeper that fails before it reports, saying why on stderr
+    fake = os.path.join(d, "broken_keeper.py")
+    with open(fake, "w") as f:
+        f.write("import sys\nprint('keeper broke: no such module frobnicate', file=sys.stderr)\nsys.exit(1)\n")
+    he.KEEPER = fake
+if case == "missing-keeper":
+    he.KEEPER = os.path.join(d, "no_such_keeper.py")
 if case in ("resume", "resume-terminate", "assign", "kill-on-close"):
     real_win32 = he._win32
     real_popen = he.subprocess.Popen
@@ -122,7 +133,7 @@ fake = os.path.join(d, "silent_keeper.py")
 with open(fake, "w") as f:
     f.write("import os, subprocess, sys, time\n"
             f"open({os.path.join(d, 'launches')!r}, 'a').write('x')\n"
-            "subprocess.Popen(sys.argv[4:])\n"
+            "subprocess.Popen(sys.argv[5:])\n"
             f"while not os.path.exists({os.path.join(d, 'grandchild.pid')!r}):\n"
             "    time.sleep(0.02)\n")
 he.KEEPER = fake
@@ -237,6 +248,22 @@ class Failures(unittest.TestCase):
         self.pids.append(child)
         self.assertFalse(alive(child), "the command of a silent keeper was left running")
         self.assertFalse(alive(grand), "the grandchild of a silent keeper was left running")
+
+    @unittest.skipIf(WINDOWS, "the keeper is POSIX")
+    def test_f8_a_keeper_that_fails_says_why_in_the_reason(self):
+        r = self.harness("broken-keeper", wait=60)
+        self.assertIsNotNone(r, "the run did not return")
+        self.assertEqual(r.get("error"), "OutcomeUnknown", r)
+        self.assertIn("keeper broke: no such module frobnicate", r["message"])
+        self.assertIsNone(self.grandchild(), "the command ran")
+
+    @unittest.skipIf(WINDOWS, "the keeper is POSIX")
+    def test_f9_a_missing_keeper_is_a_launch_error_and_nothing_runs(self):
+        r = self.harness("missing-keeper", wait=60)
+        self.assertIsNotNone(r, "the run did not return")
+        self.assertEqual(r.get("error"), "LaunchError", r)
+        self.assertIn("missing or unreadable", r["message"])
+        self.assertIsNone(self.grandchild(), "the command ran")
 
     @unittest.skipUnless(WINDOWS, "Job Objects are Windows")
     def test_f7_a_job_without_kill_on_close_is_refused_and_nothing_runs(self):

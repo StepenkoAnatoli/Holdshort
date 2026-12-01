@@ -23,6 +23,15 @@ Added after the review of the first ADR-0005 version, each failing on that versi
       it or killed the tree)
   C7. the watchdog is killed after the command exited while a descendant still holds the output pipes (the run is not
       over until they close): the descendant is dead within 10 s (that version's keeper had already exited)
+
+Added after the second review:
+
+  C1b. POSIX: the same as C1 when the watchdog gets SIGTERM (a host's own timeout, a cancelled job) or SIGINT (Ctrl-C),
+       and the task then stops as interrupted
+  C6 also checks the environment: with PYTHONCOERCECLOCALE=0 under the C locale, the command sees LC_CTYPE as it would
+     if started directly (the keeper's own start set it to C.UTF-8)
+  C8. POSIX: the keeper is killed while the command runs: the watchdog stops the task as "outcome unknown" (exit 2) and
+      the command and its grandchild are dead within 10 s
 """
 from __future__ import annotations
 
@@ -109,6 +118,25 @@ class Crash(unittest.TestCase):
         self.assertTrue(gone_within(child, 10), f"the command {child} survived its supervisor")
         self.assertTrue(gone_within(grand, 10), f"the grandchild {grand} survived its supervisor")
 
+    def signal_watchdog(self, sig: int) -> None:
+        p = self.start("crash", 120, self.tree("plain"))
+        child, grand = self.pids_of_tree()
+        os.kill(p.pid, sig)
+        p.wait(timeout=30)
+        self.assertTrue(gone_within(child, 10), f"the command {child} survived its supervisor's {sig!r}")
+        self.assertTrue(gone_within(grand, 10), f"the grandchild {grand} survived its supervisor's {sig!r}")
+        r = self.run_once("crash", [sys.executable, "-c", "print('again')"], "second")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("supervisor interrupted", json.loads(self.state.read_text(encoding="utf-8"))["terminal_reason"])
+
+    @unittest.skipIf(WINDOWS, "POSIX signals")
+    def test_c1b_sigterm_to_the_watchdog_leaves_no_command_running(self):
+        self.signal_watchdog(signal.SIGTERM)
+
+    @unittest.skipIf(WINDOWS, "POSIX signals")
+    def test_c1b_sigint_to_the_watchdog_leaves_no_command_running(self):
+        self.signal_watchdog(signal.SIGINT)
+
     @unittest.skipUnless(LINUX, "a descendant outside the process group is found only through the Linux subreaper")
     def test_c2_linux_a_killed_watchdog_leaves_no_escaped_descendant(self):
         _, grand = self.crash("setsid")
@@ -132,15 +160,20 @@ class Crash(unittest.TestCase):
         self.assertFalse(marker.exists())
 
     def test_c4_a_second_supervisor_on_a_running_task_refuses(self):
-        done = self.dir / "first-done"
-        first = self.start("shared", 60, [sys.executable, "-c", f"import time; time.sleep(4); open({str(done)!r}, 'w').write('ok')"])
+        done, go = self.dir / "first-done", self.dir / "go"
+        # the first command runs until the test says go, after the second invocation returned (no race with Windows'
+        # lock retry window); it gives up after 60 s so that a failing test still ends
+        first = self.start("shared", 120, [sys.executable, "-c",
+                                           f"import os, time\nfor _ in range(1200):\n    if os.path.exists({str(go)!r}): break\n"
+                                           f"    time.sleep(0.05)\nopen({str(done)!r}, 'w').write('ok')"])
         self.assertTrue(wait_for(self.state, 20), "the first supervisor recorded nothing before launching")
         marker = self.dir / "second-ran"
         r = self.run_once("shared", [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"], "second")
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("another supervisor", r.stderr)
         self.assertFalse(marker.exists(), "the second supervisor launched the task")
-        self.assertEqual(first.wait(timeout=60), 0)
+        go.write_text("go")
+        self.assertEqual(first.wait(timeout=120), 0)
         self.assertTrue(done.exists())
         state = json.loads(self.state.read_text(encoding="utf-8"))
         self.assertEqual([h["outcome"] for h in state["history"]], ["success"])
@@ -182,6 +215,20 @@ class Crash(unittest.TestCase):
                                 f"os.killpg(os.getpgrp(), {int(sig)}); time.sleep(0.5); print('survived')")
             self.assertEqual((r["rc"], r["out"], r["timed_out"]), (0, "survived\n", False), sig.name)
 
+    def test_c6_the_command_sees_the_supervisors_environment(self):
+        env = {"PATH": os.environ.get("PATH", ""), "LANG": "C", "PYTHONCOERCECLOCALE": "0"}
+        if WINDOWS:
+            env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", "")
+        show = "import os; print(sorted((k, v) for k, v in os.environ.items() if k.startswith(('LC_', 'LANG', 'PYTHON'))))"
+        probe = ("import json, subprocess, sys; sys.path.insert(0, sys.argv[1]); import host_execution as he; "
+                 "cmd = [sys.executable, '-c', sys.argv[2]]; "
+                 "print(json.dumps([he.run(cmd, 30).stdout, subprocess.run(cmd, capture_output=True, text=True).stdout]))")
+        done = subprocess.run([sys.executable, "-c", probe, str(ROOT / "tools"), show], capture_output=True, text=True,
+                              timeout=120, env=env)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        through_keeper, direct = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(through_keeper, direct)
+
     def test_c7_a_watchdog_killed_while_a_descendant_holds_the_pipes_leaves_it_dead(self):
         p = self.start("drain", 120, self.tree("orphan"))
         child, grand = self.pids_of_tree()
@@ -190,6 +237,20 @@ class Crash(unittest.TestCase):
         self.assertTrue(alive(grand))
         self.kill_hard(p)
         self.assertTrue(gone_within(grand, 10), f"the grandchild {grand} holding the pipes survived its supervisor")
+
+    @unittest.skipIf(WINDOWS, "the keeper is POSIX")
+    def test_c8_a_killed_keeper_stops_the_task_as_outcome_unknown_and_kills_the_command(self):
+        p = self.start("keeper", 120, self.tree("plain"))
+        child, grand = self.pids_of_tree()
+        keepers = subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()
+        self.assertEqual(len(keepers), 1, f"the watchdog should have one child, its keeper: {keepers}")
+        os.kill(int(keepers[0]), signal.SIGKILL)
+        self.assertEqual(p.wait(timeout=60), 2, (self.dir / "first.out").read_text(errors="replace"))
+        self.assertTrue(gone_within(child, 10), f"the command {child} survived its keeper")
+        self.assertTrue(gone_within(grand, 10), f"the grandchild {grand} survived its keeper")
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertIn("outcome unknown", state["terminal_reason"])
+        self.assertNotIn("in_flight", state)
 
 
 if __name__ == "__main__":

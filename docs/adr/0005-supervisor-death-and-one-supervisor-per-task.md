@@ -50,7 +50,13 @@ ended. Nothing stopped two watchdogs from reading the same state.
    - **The command may have run** when the keeper ends, or does not answer within the deadline and one grace period,
      before it reports that the command started, or while the command runs. Then `host_execution` raises
      `OutcomeUnknown`, not an `OSError`, after killing what it can find, and the watchdog stops the task with the
-     terminal reason `outcome unknown: ...` (exit 2). Only an explicit `{"error"}` report means that nothing ran.
+     terminal reason `outcome unknown: ...` (exit 2). Only an explicit `{"error"}` report means that nothing ran. The
+     reason says why when it can: the keeper's own stderr before it started the command, or the exception it reports
+     (`{"crash"}`) after. A keeper file that is missing or unreadable is found before anything starts: exit 3.
+   - **The environment is the supervisor's.** The keeper runs with `-E -s`, so a `PYTHONPATH` or `PYTHONWARNINGS`
+     cannot change it. Python may still set `LC_CTYPE` while the keeper starts (PEP 538 locale coercion, which `-E`
+     stops `PYTHONCOERCECLOCALE=0` from turning off), so the supervisor passes its own `LC_CTYPE`, or its absence, and
+     the keeper gives the command exactly that.
 2. **Kill on job close on Windows.** The Job Object is created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and the
    supervisor holds its only handle (not inheritable). When the supervisor dies, however it dies, Windows closes the
    handle and kills every process in the job. After a normal exit the limit is cleared before the handle is closed, so
@@ -62,9 +68,11 @@ ended. Nothing stopped two watchdogs from reading the same state.
    releases the lock when its holder exits, however it exits, so a lock is never stale and is never removed by hand.
    Windows may release a killed process's lock only after a delay, so there a busy lock is tried again for 3 s before
    it counts as another supervisor's, and a normal end unlocks explicitly. The lock file holds no data and stays beside
-   the state.
+   the state. It is locked through a read-only descriptor, so a lock file another user created still serves.
 4. **An attempt in flight is recorded.** Before it launches, the watchdog writes `in_flight: {started, pid}` to the
-   state, and clears it in the same write that records the attempt's outcome. A launch that fails (nothing ran) clears
+   state, and clears it in the same write that records the attempt's outcome. Every state write is flushed to disk
+   (`fsync` of the file before its rename, and on POSIX of the directory after it), so the mark survives a lost
+   machine, not only a killed process. A launch that fails (nothing ran) clears
    it, or removes a state file that this invocation created. When an invocation holds the lock and finds `in_flight`,
    the supervisor that wrote it is gone: the attempt's outcome is unknown, so the task stops with the terminal reason
    `supervisor interrupted: ...` and a blocked package, and is not run again (C3). Neither this nor `outcome unknown`
@@ -104,6 +112,20 @@ version (run against it before the fix):
   stops the task as `outcome unknown` (exit 2), and a second invocation does not start it again (that version exited
   3 twice, "nothing ran", and started the task twice).
 
+A second review, of the reworked code, found no race in the protocol and five smaller gaps, now closed. The tests that
+can fail on that version do (run against it):
+- C6's environment check: with `PYTHONCOERCECLOCALE=0` under the C locale, the command gained `LC_CTYPE=C.UTF-8`;
+- F8: a keeper that fails before it reports put nothing of why in the reason;
+- F9: a missing keeper file stopped the task for good as `outcome unknown` (now exit 3, nothing ran);
+- `test_state_writes_reach_the_disk_before_the_command_runs`: no state write was flushed.
+
+`test_a_lock_file_this_user_cannot_write_still_serves` checks the read-only lock; it cannot fail as root, so CI's
+runners carry it. Three more close gaps in the tests rather than bugs, and pass on both versions:
+- C1b: SIGTERM or SIGINT to the watchdog;
+- C8: the keeper killed while the command runs (exit 2, `outcome unknown`, the command and grandchild dead);
+- C4 now holds the first command until the second invocation has returned, instead of a fixed 4 s that Windows' lock
+  retry window could have overlapped.
+
 `tools/test_host_execution_failures.py` also has F7 (Windows: a job without the kill-on-close limit is refused, and
 the command is never created); F1 now injects its fault into the keeper, and F5 expects a verified cleanup for a
 supervisor with another child. `tools/test_host_watchdog.py` adds the invalid `in_flight` shapes and a launch failure
@@ -126,7 +148,8 @@ on a saved state.
   them changes behaviour hosts rely on, and needs its own decision); process count, memory, CPU and file descriptors
   are not bounded; on macOS a descendant that left the process group survives a timeout and a supervisor's death; if
   the keeper itself is killed while the command runs, a descendant that left the command's group may run on (the task
-  stops as `outcome unknown`).
+  stops as `outcome unknown`); on Windows the directory of the state file cannot be flushed, and NTFS's journal is
+  relied on for the rename.
 - **Noticed, not changed:** a launch failure after a repair grant still consumes the grant (`repair_pending` is
   cleared before the launch, as before this ADR).
 

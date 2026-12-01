@@ -223,10 +223,22 @@ def load_state(path: Path, task_id: str) -> dict[str, Any]:
 
 
 def save_state(path: Path, doc: dict) -> None:
+    """Write the state atomically and durably: the temporary file is flushed to disk before it replaces the state, and
+    on POSIX the directory too after the rename, so a mark such as `in_flight` survives a lost machine, not only a
+    killed process (ADR-0005). Windows cannot open a directory to flush it; there NTFS's journal keeps the rename."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(sanitize(doc), indent=2) + "\n", encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(sanitize(doc), indent=2) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
     tmp.replace(path)
+    if os.name != "nt":
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def diff_hash_of(text: str) -> str:
@@ -269,7 +281,9 @@ class _TaskLock:
     exits, so a lock is never stale. Windows may release the lock of a killed process only after a delay ("depends upon
     available system resources", LockFile's documentation), so there a busy lock is tried again for WINDOWS_RETRY_S
     before it counts as another supervisor's. The descriptor is not inheritable (PEP 446), so a command never holds it.
-    The file holds no data and stays in place (removing it would let two supervisors lock two different files)."""
+    The file holds no data and stays in place (removing it would let two supervisors lock two different files). It is
+    locked through a read-only descriptor, so a lock file another user created (and cannot be written here) still
+    serves."""
 
     BUSY, OK, FAILED = "busy", "ok", "failed"
     WINDOWS_RETRY_S = 3.0
@@ -282,7 +296,7 @@ class _TaskLock:
     def acquire(self) -> str:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            f = open(self.path, "a+b")
+            f = os.fdopen(os.open(self.path, os.O_RDONLY | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o666), "rb")
         except OSError as e:
             self.error = str(e)
             return self.FAILED

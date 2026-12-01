@@ -20,7 +20,11 @@ writes, and CONTROL, which only the supervisor (the host_watchdog process) holds
    kills the command's group and, on Linux, every descendant it can find, then exits. This holds at any point after
    the command started, also after the command exited while a descendant still holds the output pipes.
 
-usage: host_keeper.py REPORT_FD CONTROL_FD -- COMMAND...
+LC_CTYPE is the supervisor's value as JSON (null when it is unset): Python may set LC_CTYPE while the keeper starts
+(PEP 538 locale coercion), and the command gets the supervisor's value back. Any failure of the keeper itself after the
+command started is reported as {"crash": ...} before the tree is killed.
+
+usage: host_keeper.py REPORT_FD CONTROL_FD LC_CTYPE -- COMMAND...
 """
 from __future__ import annotations
 
@@ -77,9 +81,14 @@ def _kill_all(proc: subprocess.Popen) -> None:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 4 or argv[2] != "--":
+    if len(argv) < 5 or argv[3] != "--":
         return 2
-    report, control, cmd = int(argv[0]), int(argv[1]), argv[3:]
+    report, control, lc_ctype, cmd = int(argv[0]), int(argv[1]), json.loads(argv[2]), argv[4:]
+    env = dict(os.environ)
+    if lc_ctype is None:
+        env.pop("LC_CTYPE", None)
+    else:
+        env["LC_CTYPE"] = lc_ctype
     wake_r, wake_w = os.pipe()  # not inheritable (PEP 446): the command never sees it
     os.set_blocking(wake_r, False)
     os.set_blocking(wake_w, False)
@@ -87,7 +96,7 @@ def main(argv: list[str]) -> int:
     signal.signal(signal.SIGCHLD, lambda signum, frame: None)  # a child's end wakes select() below
     he._become_subreaper()
     try:
-        proc = subprocess.Popen(cmd, start_new_session=True)
+        proc = subprocess.Popen(cmd, start_new_session=True, env=env)
     except OSError as e:
         _report(report, {"error": type(e).__name__, "errno": e.errno, "strerror": e.strerror,
                          "filename": e.filename if isinstance(e.filename, str) else None})
@@ -126,7 +135,8 @@ def main(argv: list[str]) -> int:
                     cleanup, detail = he._terminate_posix(proc, float(words[1]))
                     running = False
                     _report(report, {"cleanup": cleanup, "detail": detail, "exit": proc.poll()})
-    except Exception:  # noqa: BLE001 - a keeper that cannot keep watch takes the command's tree with it
+    except Exception as e:  # noqa: BLE001 - a keeper that cannot keep watch takes the command's tree with it
+        _report(report, {"crash": repr(e)[:500]})
         _kill_all(proc)
         return 1
 

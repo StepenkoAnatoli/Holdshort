@@ -328,6 +328,7 @@ class Output(unittest.TestCase):
             self.assertTrue(tail.rstrip("\n").endswith("END-OF-OUTPUT"), tail[-80:])
 
     def test_w6e_stderr_is_bounded_on_its_own(self):
+        """Pins existing behaviour (coverage, not a regression test): #159's executor already bounded each stream."""
         with tempfile.TemporaryDirectory() as td:
             state = Path(td) / "state.json"
             argv = [sys.executable, str(TOOL), "--task-id", "noisy-err", "--state", str(state), "--timeout", "300",

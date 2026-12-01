@@ -95,6 +95,8 @@ class Watchdog(unittest.TestCase):
                     self.assertFalse((root / "state.json").exists())
 
     def test_an_invalid_timeout_never_launches_and_exits_3(self):
+        """Partly a regression test: `abc` and the empty value are usage errors, which exited 2 before #162. The numeric
+        values (0, negatives, nan, infinities) already exited 3: those cases pin existing behaviour."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             marker = root / "ran.txt"
@@ -124,6 +126,7 @@ class Watchdog(unittest.TestCase):
                     self.assertFalse((root / "state.json").exists())
 
     def test_a_missing_executable_fails_closed_with_exit_3(self):
+        """Pins existing behaviour (coverage, not a regression test): the handler predates #159 and passed before #162."""
         with tempfile.TemporaryDirectory() as td:
             state = Path(td) / "state.json"
             result = run_watchdog(state, "missing", "--timeout", "10", cmd=["holdshort-no-such-command-xyz"])
@@ -131,6 +134,38 @@ class Watchdog(unittest.TestCase):
             self.assertIn("FAIL-CLOSED — command not found", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
             self.assertFalse(state.exists(), "nothing ran, so no attempt is recorded")
+
+    def test_state_writes_reach_the_disk_before_the_command_runs(self):
+        """ADR-0005: `in_flight` must survive a lost machine, so each state write flushes the file before the rename and,
+        on POSIX, the directory after it (second review of ADR-0005: neither was flushed)."""
+        import os
+        import stat
+        synced: list[str] = []
+        real = os.fsync
+
+        def fsync(fd):
+            synced.append("dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+            return real(fd)
+
+        with tempfile.TemporaryDirectory() as td, patch.object(wd.os, "fsync", fsync):
+            wd.save_state(Path(td) / "state.json", {"task_id": "t", "attempts": 0, "repairs_used": 0, "history": []})
+        self.assertEqual(synced, ["file"] if os.name == "nt" else ["file", "dir"])
+
+    def test_a_lock_file_this_user_cannot_write_still_serves(self):
+        """A lock file left by another user (here: read-only) must not block the task: it is locked through a read-only
+        descriptor (second review of ADR-0005). As root on POSIX the mode is not enforced, so CI's runners carry it."""
+        import os
+        import stat
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state.json"
+            lock = Path(td) / "state.json.lock"
+            lock.write_bytes(b"")
+            os.chmod(lock, stat.S_IREAD)
+            try:
+                result = run_watchdog(state, "readonly-lock", "--timeout", "30", cmd=[sys.executable, "-c", "print('ran')"])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            finally:
+                os.chmod(lock, stat.S_IREAD | stat.S_IWRITE)
 
     def test_a_launch_failure_on_a_saved_state_leaves_no_attempt_in_flight(self):
         with tempfile.TemporaryDirectory() as td:
