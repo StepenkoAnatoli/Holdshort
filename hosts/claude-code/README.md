@@ -920,7 +920,7 @@ below.
 
 **Price row** `claude-fable-5-2`: input $8.00, output $40.00 per MTok, from the `claude-api` skill's model table,
 re-checked on the pricing page on 2026-11-30. `tools/prices-2.json` has no 5-2 row, so the prices block's `source` names
-this source. The 5-1 row stays (the frozen revisions name it).
+this source. The 5-1 row stays as the record of the 5-1 rate; no live profile names it.
 
 **The routing consequence.** A sweep of revision 8 against revision 9 (every category, every tier and undeclared, every
 headroom and median breakpoint of both, one token either side and a point between each pair; with the default

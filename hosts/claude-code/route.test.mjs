@@ -2805,8 +2805,8 @@ test('rate (host-policy-4 fixture): the CALIBRATION lines count calibration-1, -
     'cc-opus-medium', 'cc-opus-high', 'cc-opus-xhigh', 'fable-medium (no policy profile)', 'fable-high (no policy profile)',
     'fable-xhigh (no policy profile)']) (withT1[id] ??= {})['fix@T3'] = { pass: 1, partial: 0, fail: 0, runs: ['calibration-4'] };
   // and the Fable re-calibration on claude-fable-5-2 (calibration-9, the shared pack; calibration-10, moonaliza-t1-u1-wire):
-  // pin and fix PASS in both, review PASS in 9 and FAIL in 10; the fable profiles still name claude-fable-5-1, so the cells
-  // print under their protocol key until host-policy-9 re-binds them
+  // pin and fix PASS in both, review PASS in 9 and FAIL in 10; this test's policy (host-policy-4) names claude-fable-5-1 for
+  // its fable profiles, so the cells print under their protocol key (host-policy-9 attributes them: its own rate test)
   const both = ['calibration-9', 'calibration-10'];
   for (const k of ['fable-medium', 'fable-high', 'fable-xhigh']) {
     const id = `${k} (no policy profile)`;
