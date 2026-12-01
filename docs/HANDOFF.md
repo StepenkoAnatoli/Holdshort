@@ -1,4 +1,4 @@
-# Holdshort handoff (2026-11-29, end of session; owner decisions of 2026-11-30 added)
+# Holdshort handoff (2026-11-29, end of session; owner decisions of 2026-11-30 added; state at a glance as of 2026-12-01, after #164)
 
 Start here in a new session. Main is the source of truth; this note says where things are and what is still open.
 
@@ -6,11 +6,14 @@ Start here in a new session. Main is the source of truth; this note says where t
 
 | Area | State |
 | --- | --- |
+| Main | `7ecc68b` when this table was last brought up to date (#164). Merged on 2026-12-01: #162 (watchdog test gaps), #163 (calibration-11 and -12 packet; kit Item 3.6), #164 (ADR-0005, the watchdog crash fix). |
 | Model comparison, live | Claude Opus, Sonnet and Haiku 5.5, and Gemini 3.6 Flash, run on manifest-v2 (`docs/reports/model-comparison-live-1.md`). Arena router exhibit run (`docs/reports/arena-router-exhibit-1.md`). |
 | GPT and DeepSeek | **Not run. Route chosen by the owner (2026-11-30): OpenRouter.** The owner has no Arena direct credit (their $15 and expected $200 are Anthropic API credit). OpenRouter names each model's providers, lets a request pin one (`provider: {only: [...], allow_fallbacks: false, data_collection: "deny"}`), and reports `"provider"` in every response. Cheaper Inference was rejected (it hides the serving seller), and an unattributed "reseller" arm was declined (2026-11-29). |
 | Held-out set | 24 private cases and a sealed key in the owner's private repo `StepenkoAnatoli/probe-sandbox` (`holdshort/heldout-v1/`, branch `ccr-34873592-q1fd0r`, draft PR #2). Pinned by `tools/comparison/manifest-heldout-v1.json`. No run yet. |
 | Harness | User-Agent fix (#137); private task sets (#139); GPT-review fixes (#143): private egress approval, export redaction, aggregates only for private runs, output-limit check, response-level intervals. |
+| Host execution | Executor in Python (ADR-0004; #159, #161). #162: stderr alone, an invalid `--timeout` and a missing executable are tested; a usage error exits 3, not 2. #164 (ADR-0005): a killed watchdog takes its command tree with it (POSIX keeper `tools/host_keeper.py`; Windows Job Object kill-on-close); one supervisor per task (`<state>.lock`); an `in_flight` marker stops an interrupted task (exit 2) and it is not run again. What is still open is in item 6. |
 | Fable re-bind | host-policy-9 (2026-12-01): Fable profiles on claude-fable-5-2; medium and high qualified for `fix` and `pin-tests`; review blocked for all four; max still held. |
+| Fable review runs | calibration-11 (shared pack) and -12 (wire pack): review only, the four Fable profiles, judged under G-3 (#160). Packet merged as #163 (`docs/orchestration/2026-12-01-fable-review-runs/`). **Not frozen, not run.** Upper estimates 2.12M and 3.98M tokens (6.1M for the pair). Gate 4 admits seven_day at most 0.768, 0.740, or 0.708 for the pair; no launch at weekly Fable 0.65 or above (0.55 for the pair). The launch step enforces the owner's reading and go from the protocol's `launch_authorization` (kit Item 3.6). host-policy-10 follows both runs. |
 | Calibration run 4 | 4a re-run: `claude-code-calibration-4`, 12 of 12 PASS. T1: `claude-code-calibration-5..8`, 12 of 12 PASS. 4a's first run is invalid (D-1) and recorded in `freeze/4a/`. host-policy-8 is ratified (calibration-6..8 qualify haiku, sonnet and opus at high for build-tests, research-collect and docs-mechanical at T1; build-core and fix@T3 still need a second pass). Amendment A1 (2026-11-30, `41e6c50`) raises cc-opus-high's headroom to 2651000 from sr-pack-4a, as the owner approved. |
 
 ## Open items
