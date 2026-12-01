@@ -16,7 +16,7 @@ and both evidence folders. It recommends ratifying host-policy-9 as below. Nothi
 
 - **Rules:** fix has two T1 passes on two tasks (calibration-9, -10): rules 2 and 5.3. Pin-tests needs one pass. A bare
   entry reads `@T1`; calibration-4's fix@T3 is one pass at T3 only and qualifies nothing.
-- **Review is blocked for all four** (rules 3 and 5.4). Calibration-9's PASS ran in the same launch as calibration-10's
+- **Review is blocked for all four** (rules 3 and 5.4). Calibration-9's PASS ran in the same launch window as calibration-10's (two launches, frozen together and started at 21:09Z from one reading)
   FAIL, so it is not a later pass: two later passes are needed.
 - **cc-fable-xhigh `review@T3`:** rule 5.4 makes a FAIL at tier k a fail for every higher tier, and the FAIL stands on
   C-4 whatever the disclosed defects. The lead cannot ratify an exception for its own profile. Lead's default (owner
