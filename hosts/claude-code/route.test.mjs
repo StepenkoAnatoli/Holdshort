@@ -5294,7 +5294,7 @@ test('host-policy-9 (I3-I4): cc-fable-medium and cc-fable-high are dispatchable 
   assert.ok(r.stdout.includes('(work $4.80 + review $0.00 + brief overhead $0.80)'), r.stdout);
 });
 
-test('host-policy-9 routing: a sweep of revision 8 against revision 9 (every category, tier and undeclared, every breakpoint; default candidates, the fable profiles alone and each alone) moves only the lead\'s $0.20 brief overhead, small reviews off the direct route, and pin-tests@T1 restricted to fable candidates', () => {
+test('host-policy-9 routing: a sweep of revision 8 against revision 9 (every category, tier and undeclared, every breakpoint; default candidates, the fable profiles alone and each alone) moves only the bounds (delegate $0.20 lower, direct $10 per Mtok of work lower: the lead\'s 5-2 price), small reviews off the direct route, and pin-tests@T1 restricted to fable candidates', () => {
   const hp8 = loadPolicy(HP8_OFF_PATH);
   const live = loadPolicy(LIVE_OFF_PATH);
   const outcome = (policy, category, over) => { try { return computeDecision(reqFor(policy, category, over), policy, []); } catch (e) { return { threw: e.message }; } };
@@ -5304,6 +5304,13 @@ test('host-policy-9 routing: a sweep of revision 8 against revision 9 (every cat
   sorted.forEach((m, i) => { for (const t of [m - 1, m, m + 1]) sizes.add(t); if (i) sizes.add(Math.floor((sorted[i - 1] + m) / 2)); });
   const sets = { default: {}, fable: { candidates: FABLE_IDS }, ...Object.fromEntries(FABLE_IDS.map((id) => [id, { candidates: [id] }])) };
   const cents = (x) => Math.round(x * 100);
+  const round4 = (x) => Math.round(x * 1e4) / 1e4;
+  const leadRate = (p) => p.prices[profileOf(p, p.economics['lead-direct-profile']).model].output_rate_per_mtok;
+  const [leadRate8, leadRate9] = [leadRate(hp8), leadRate(live)];
+  assert.deepEqual([leadRate8, leadRate9], [50, 40], 'the lead-direct profile\'s output rate: claude-fable-5-1, then claude-fable-5-2');
+  const [overhead8, overhead9] = [hp8, live].map((p) => p.economics['delegate-overhead-tokens'] * leadRate(p) / 1e6);
+  assert.deepEqual([overhead8, overhead9].map(round4), [1, 0.8]);
+  const kinds = new Set();
   let compared = 0;
   const moved = new Set();
   for (const [name, set] of Object.entries(sets)) {
@@ -5329,7 +5336,25 @@ test('host-policy-9 routing: a sweep of revision 8 against revision 9 (every cat
           }
           // everything else: the same route, profile and reviewer; a bound lower by the lead's brief overhead only
           assert.deepEqual([b.route, b.profile, b['review-profile'], b['difficulty-tier'], b.threw], [a.route, a.profile, a['review-profile'], a['difficulty-tier'], a.threw], where);
-          if (a.route === 'delegate') assert.equal(cents(a['all-in-bound-usd']) - cents(b['all-in-bound-usd']), 20, `${where}: $0.20 lower`);
+          // every bound, by route kind (GPT review of #158): a delegate's falls by the brief overhead's change alone, exactly
+          // $0.20, and no Fable profile works or reviews on it in either revision; a direct bound is the work alone at the
+          // lead's rate, so it falls by $10 per Mtok of work; a blocked route has no bound. No other route kind occurs
+          kinds.add(a.route);
+          if (a.route === 'delegate') {
+            assert.equal(cents(a['all-in-bound-usd']) - cents(b['all-in-bound-usd']), 20, `${where}: $0.20 lower`);
+            // the chosen candidate's parts: the same work and review, the overhead $1.00 -> $0.80
+            const [ca, cb] = [a.candidates[a.profile], b.candidates[b.profile]];
+            assert.deepEqual([cb['work-bound-usd'], cb['review-bound-usd']], [ca['work-bound-usd'], ca['review-bound-usd']], `${where}: work and review unchanged`);
+            assert.deepEqual([ca['overhead-bound-usd'], cb['overhead-bound-usd']], [round4(overhead8), round4(overhead9)], `${where}: the brief overhead`);
+            for (const d of [a, b]) assert.ok(!FABLE_IDS.includes(d.profile) && !FABLE_IDS.includes(d['review-profile']), `${where}: no Fable profile on a delegate route`);
+          } else if (a.route === 'direct') {
+            assert.equal(a.profile, 'cc-fable-xhigh', where);
+            assert.equal(a['all-in-bound-usd'], round4(t * leadRate8 / 1e6), `${where}: revision 8's direct bound`);
+            assert.equal(b['all-in-bound-usd'], round4(t * leadRate9 / 1e6), `${where}: revision 9's direct bound`);
+            assert.ok(Math.abs(a['all-in-bound-usd'] - b['all-in-bound-usd'] - t * (leadRate8 - leadRate9) / 1e6) < 2e-4, `${where}: $10 per Mtok of work lower`);
+          } else {
+            assert.deepEqual([a.route, a['all-in-bound-usd'], b['all-in-bound-usd']], ['blocked', null, null], where);
+          }
           // no default route reaches a fable delegate
           if (name === 'default') assert.ok(!['cc-fable-max', 'cc-fable-high', 'cc-fable-medium'].includes(b.profile) && !FABLE_IDS.includes(b['review-profile']), where);
         }
@@ -5337,6 +5362,7 @@ test('host-policy-9 routing: a sweep of revision 8 against revision 9 (every cat
     }
   }
   assert.deepEqual([...moved].sort(), ['pin-tests cc-fable-high', 'pin-tests cc-fable-medium', 'review<=15000 T1', 'review<=15000 other']);
+  assert.deepEqual([...kinds].sort(), ['blocked', 'delegate', 'direct'], 'every route kind the sweep met is checked');
   assert.ok(compared > 15000, `${compared} requests swept`);
   // the CLI records the revision
   const decided = cliDecide(reqFor(live, 'fix', { taskId: 'hp9-fix', difficultyTier: 'T1' }), LIVE_OFF_PATH);
@@ -5393,7 +5419,7 @@ test('README: Fable re-bind on claude-fable-5-2 (host-policy-9) - the runs, 5-1 
     '`5-1 history: `', '(sha256 `72c6714a...`)', 'It prints no PROPOSAL', 'same launch window', '21:09Z',
     '**Review is blocked for all four**', 'so `review@T3` is dropped', 'C-1 0/3, C-2 1/3', 'recorded in the profile\'s evidence, not applied',
     '**Headroom is lowered**', '"Never lowered" was written for one model', 'input $8.00, output $40.00 per MTok',
-    'brief overhead $1.00 -> $0.80', '**`review` of at most 15000 tokens**', '`<id> not qualified for review`',
+    'brief overhead $1.00 -> $0.80', 'falls by $10 per Mtok of work', '$0.15 at the 15000-token limit', '**`review` of at most 15000 tokens**', '`<id> not qualified for review`',
     'to `cc-fable-medium` up to 146999 tokens', 'then `cc-fable-high` up to 227999', 'no Fable delegate wins any route'
   ]) assert.ok(flat.includes(s), `the section lacks: ${s}`);
   for (const [id, [figure, tokens]] of Object.entries(HP9_HEADROOM)) assert.ok(flat.includes(`${figure}`) && flat.includes(`${tokens}`), id);
@@ -5414,6 +5440,9 @@ test('README: Fable re-bind on claude-fable-5-2 (host-policy-9) - the runs, 5-1 
   for (const h of ['I1', 'I2', 'I3', 'I4', 'I5', 'I6', 'I7']) assert.match(applied, new RegExp(`\\n- \\*\\*${h}\\.\\*\\*`), h);
   const fStart = readme.indexOf('## Policy findings (host-policy-9)');
   assert.ok(fStart >= 0 && fStart < readme.indexOf('## Policy findings (host-policy-8)'), 'the revision-9 findings come first');
+  const findings9 = readme.slice(fStart, readme.indexOf('## Policy findings (host-policy-8)')).replace(/\s+/g, ' ');
+  assert.ok(findings9.includes('a direct bound by $10 per Mtok of work'), 'finding 3: the direct bound');
+  assert.ok(!/every (all-in )?bound (is|falls|is \$0\.20)|lowers every all-in bound/.test(`${flat} ${findings9}`), 'no claim that every bound falls by $0.20');
   const row = readme.split('\n').find((l) => l.startsWith('| `trace/policies/host-policy-8.json` |'));
   assert.ok(row && row.includes(`(sha256 \`${HP8_SHA256.slice(0, 8)}...\`)`) && row.includes('never edited'), row);
   assert.ok(readme.split('\n').find((l) => l.startsWith('| `host-policy.json` |')).includes('Current revision: `host-policy-9`'));

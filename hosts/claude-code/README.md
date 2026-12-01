@@ -926,9 +926,14 @@ this source. The 5-1 row stays as the record of the 5-1 rate; no live profile na
 headroom and median breakpoint of both, one token either side and a point between each pair; with the default
 candidates, the four fable profiles alone, and each one alone) finds these moves, and no other:
 
-- **The lead's price.** The brief overhead is bounded at the lead-direct profile's output rate (20000 tokens), so every
-  delegate's all-in bound falls by $0.20 (brief overhead $1.00 -> $0.80), and every direct bound falls too. The order
-  of candidates does not change, so no profile changes but the ones below.
+- **The lead's price.** Two kinds of bound move, by different amounts:
+  - a delegate's all-in bound carries the brief overhead, 20000 tokens at the lead-direct profile's output rate, so it
+    falls by exactly $0.20 (brief overhead $1.00 -> $0.80); no Fable worker or reviewer is on any delegate route of
+    either revision, so nothing else in a delegate bound changes;
+  - a direct bound is the work alone at the lead's rate (no review, no overhead), so it falls by $10 per Mtok of work:
+    $0.01 at 1000 tokens, $0.15 at the 15000-token limit.
+
+  No route or profile changes but the ones below.
 - **`review` of at most 15000 tokens** lost its direct route (`cc-fable-xhigh` no longer holds `review@T3`). Declared
   `T1` it delegates to `cc-sonnet-low`; undeclared (it reads `T3`), `T2` or `T3`, it is blocked:
 
@@ -987,7 +992,10 @@ the lead-direct one: each production-derived entry is backed by typed references
 dropped (section 'Calibration-first evidence'). Host-policy-8 adds calibration run 4's grade entries and the three
 normal- and low-risk T1 qualifications they allow, with `qualified-at` 2026-11-29 (section 'Calibration run 4').
 Host-policy-9 re-binds the four fable profiles to `claude-fable-5-2` on their 5-2 grade entries alone, the 5-1 lines
-kept as history, with `qualified-at` 2026-12-01 for medium and high (section 'Fable re-bind on claude-fable-5-2').
+kept as history, with `qualified-at` 2026-12-01 for medium and high (section 'Fable re-bind on claude-fable-5-2'). That
+supersedes `cc-fable-high`'s 5-1 production qualifications (`review@T1` from the U5 rounds, now `5-1 history`) and its
+reviewer, which is now `host-declared (lead) from calibration-4, calibration-9 and calibration-10 grades
+(claude-fable-5-2)`; `cc-fable-xhigh` keeps its reviewer and its lead-direct `@T3` lines, reworded on 5-2.
 Every profile gains the entries of each run. None of this is an independent review. Qualification is declared by the host, never inferred from price
 or label (gates.md, 'Qualification, freshness and pre-dispatch binding').
 
@@ -1327,7 +1335,8 @@ fable rows change from the host-policy-8 table below; the calibration-1..3 grade
 | `cc-haiku-low` | low, no vision | pin-tests | 175k | PASS | - / - / - / - | - / - | - / - | - / - | unchanged from host-policy-8 |
 
 With the current prices and host-policy-9 every request routes as under host-policy-8 but the moves of the
-section's sweep: every all-in bound is $0.20 lower (the lead's 5-2 price), a `review` of at most 15k tokens delegates
+section's sweep: every delegate bound is $0.20 lower and every direct bound $10 per Mtok of work lower (the lead's 5-2
+price), a `review` of at most 15k tokens delegates
 to `cc-sonnet-low` when declared T1 and is blocked otherwise (no lead-direct `review@T3`), and `pin-tests` declared T1
 restricted to Fable candidates delegates to `cc-fable-medium` or `cc-fable-high`. With the default candidates no Fable
 delegate wins a route. Other work of at most 15k tokens goes direct to the lead.
@@ -1746,8 +1755,9 @@ Found while re-binding the fable profiles. The lead decides.
    another profile holds `review` above `T1`. The lead declares the tier of every review.
 2. **"Never lowered" met a model change.** The headroom rule was written for one model. Lowering it for medium, high
    and xhigh is the lead's reading (a 5-1 run says nothing about 5-2); a later 5-2 run raises it again by the usual rule.
-3. **The lead's price fell, so every bound moved.** The brief overhead is priced at the lead-direct profile's output
-   rate, so the $10/$50 -> $8/$40 change lowers every all-in bound by $0.20. No ranking changes. The bounds are
+3. **The lead's price fell, so every bound moved.** The $10/$50 -> $8/$40 change lowers a delegate's all-in bound by
+   $0.20 (the brief overhead, 20000 tokens at the lead's output rate) and a direct bound by $10 per Mtok of work (at
+   most $0.15, at the 15000-token limit). No route or profile changes but the sweep's three moves. The bounds are
    list-price estimates; the host runs on the subscription.
 4. **Review needs the judging change first.** Two later review passes on two tasks are needed for any Fable profile,
    and the lenses' reading of "a caller the specification does not define" rejected the wire pack's disclosed defects.
