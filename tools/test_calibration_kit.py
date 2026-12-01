@@ -3573,7 +3573,11 @@ class RecalibrationLaunchPacket(unittest.TestCase):
         co = root / "launch" / "checkouts"
         cfg = run_config(root / "launch", **{"pack_dir": str(self.PACKS[tag]), "checkout_root": str(co),
                                               "adjudication_checkout": str(co / f"{tag}-adjudication"), "run_tag": tag})
-        cfg["manifest"] = json.loads((self.PACKS[tag] / "manifest.json").read_text(encoding="utf-8"))
+        # the manifest as the launch read it: at the frozen revision once the packet ran (GPT review of #160), the tree's
+        # while it is unfrozen
+        frozen = frozen_from(protocol)
+        rel = (self.PACKS[tag] / "manifest.json").relative_to(ROOT).as_posix()
+        cfg["manifest"] = json.loads(bytes_at(frozen["revision"] if frozen else None, rel).decode("utf-8"))
         cfg["protocol"] = {k: v for k, v in copy.deepcopy(protocol).items() if k != "sources"}
         return cfg
 
