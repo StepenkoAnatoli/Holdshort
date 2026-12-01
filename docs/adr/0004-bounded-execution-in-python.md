@@ -25,7 +25,8 @@ watchdog. They failed on every platform:
 | a descendant that calls `setsid` escapes a process-group kill | yes | yes | (no `setsid`) |
 
 The same pull request fixed them in Python, in `tools/host_execution.py`, and the same tests passed on all three
-platforms: Linux and macOS 9 of 9, Windows every case that applies there.
+platforms on the final head (`b6a68c1`): Linux 10 of 10, macOS 9 of 9 and Windows 7 of 7 applicable cases (the others
+skipped by platform: W4f is Linux only, W4w Windows only, and W3, W4 and W9 POSIX only).
 
 ## Decision (proposed)
 
@@ -79,7 +80,8 @@ platforms: Linux and macOS 9 of 9, Windows every case that applies there.
 | a grandchild ignores graceful termination | W3 | pass on Linux and macOS; Windows has no graceful signal (the job is terminated) |
 | massive stdout | W6 (256 MiB, peak below 128 MiB) | pass on all three |
 | massive stderr | the same per-stream reader; no separate test | **not tested on its own** |
-| invalid command | W9 (not executable); `FileNotFoundError`, exit 3 as before | pass on Linux and macOS; Windows not tested |
+| invalid command: not executable | W9 (`PermissionError`, exit 3, no attempt recorded; it exited 1 before #159) | pass on Linux and macOS; Windows not tested |
+| invalid command: missing executable | `FileNotFoundError` exit 3, a handler that predates #159 (`host_watchdog.py` at `9f69e21`) and is kept | **not tested** |
 | invalid JSON | not applicable: the watchdog takes command-line arguments, not a JSON request | — |
 | invalid timeout or limit | the watchdog's configuration checks (exit 3, nothing launched): `test_host_watchdog.py` tests the cash and call limits; `--timeout` of 0, a negative or a non-finite value is refused by the code | limits pass; **the timeout check is not tested** |
 | the supervisor is interrupted | not met: a watchdog killed with SIGKILL (or SIGTERM, which has no handler) leaves the tree running, as before | **gap** |
