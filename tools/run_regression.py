@@ -31,6 +31,9 @@ Checks (in order):
   N+5b. tools/test_host_execution_failures.py — host_execution's failure paths by injection: an
                                              empty /proc scan is never "verified", and a Windows
                                              setup failure is terminated within a bounded wait.
+  N+5c. tools/test_watchdog_crash.py        — a killed supervisor leaves no command running and the
+                                             task stopped, not launched again; two supervisors on one
+                                             task cannot both run it (ADR-0005).
   N+6. tools/test_task_ids.py               — task-id mint/format/entropy/uniqueness
                                              semantics + live-scope collision checks.
   N+7. tools/test_host_dry_run.py            — two-parallel-worker lifecycle proof
@@ -142,6 +145,7 @@ CHECKS = [
     ("test_host_watchdog", [sys.executable, "tools/test_host_watchdog.py"]),
     ("test_watchdog_containment", [sys.executable, "tools/test_watchdog_containment.py"]),
     ("test_host_execution_failures", [sys.executable, "tools/test_host_execution_failures.py"]),
+    ("test_watchdog_crash", [sys.executable, "tools/test_watchdog_crash.py"]),
     ("test_usage_snapshot", [sys.executable, "tools/test_usage_snapshot.py"]),
     ("test_usage_attribution", [sys.executable, "tools/test_usage_attribution.py"]),
     ("test_model_comparison", [sys.executable, "tools/test_model_comparison.py"]),

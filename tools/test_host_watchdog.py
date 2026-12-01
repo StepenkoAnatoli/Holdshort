@@ -95,6 +95,8 @@ class Watchdog(unittest.TestCase):
                     self.assertFalse((root / "state.json").exists())
 
     def test_an_invalid_timeout_never_launches_and_exits_3(self):
+        """Partly a regression test: `abc` and the empty value are usage errors, which exited 2 before #162. The numeric
+        values (0, negatives, nan, infinities) already exited 3: those cases pin existing behaviour."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             marker = root / "ran.txt"
@@ -124,6 +126,7 @@ class Watchdog(unittest.TestCase):
                     self.assertFalse((root / "state.json").exists())
 
     def test_a_missing_executable_fails_closed_with_exit_3(self):
+        """Pins existing behaviour (coverage, not a regression test): the handler predates #159 and passed before #162."""
         with tempfile.TemporaryDirectory() as td:
             state = Path(td) / "state.json"
             result = run_watchdog(state, "missing", "--timeout", "10", cmd=["holdshort-no-such-command-xyz"])
@@ -131,6 +134,93 @@ class Watchdog(unittest.TestCase):
             self.assertIn("FAIL-CLOSED — command not found", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
             self.assertFalse(state.exists(), "nothing ran, so no attempt is recorded")
+
+    def test_each_state_write_flushes_the_file_and_the_directory(self):
+        """ADR-0005: `in_flight` must survive a lost machine, so each state write flushes the file before the rename and,
+        on POSIX, the directory after it (second review of ADR-0005: neither was flushed). The order against the launch
+        is the next test's."""
+        import os
+        import stat
+        synced: list[str] = []
+        real = os.fsync
+
+        def fsync(fd):
+            synced.append("dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+            return real(fd)
+
+        with tempfile.TemporaryDirectory() as td, patch.object(wd.os, "fsync", fsync):
+            wd.save_state(Path(td) / "state.json", {"task_id": "t", "attempts": 0, "repairs_used": 0, "history": []})
+        self.assertEqual(synced, ["file"] if os.name == "nt" else ["file", "dir"])
+
+    def test_the_in_flight_mark_is_on_disk_before_the_command_starts(self):
+        """The order, not only the calls (GPT review of #164): the write that records in_flight is flushed, file and (on
+        POSIX) directory, before host_execution.run is entered, and the state then on disk carries the mark."""
+        import os
+        import stat
+        events: list = []
+        real_fsync = os.fsync
+
+        def fsync(fd):
+            events.append("dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+            return real_fsync(fd)
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state.json"
+
+            def run(cmd, timeout):
+                events.append(("run", json.loads(state.read_text(encoding="utf-8")).get("in_flight") is not None))
+                return wd.host_execution.Result(0, "ran\n", "", 0.1, False)
+
+            with patch.object(wd.os, "fsync", fsync), patch.object(wd.host_execution, "run", run), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(wd.main(["--task-id", "ordered", "--state", str(state), "--timeout", "10", "--", "cmd"]), 0)
+        launch = events.index(("run", True))
+        self.assertEqual(events[:launch], ["file"] if os.name == "nt" else ["file", "dir"], events)
+        self.assertEqual(events[launch + 1:], ["file"] if os.name == "nt" else ["file", "dir"], "the outcome write")
+
+    def test_a_note_from_the_executor_is_printed_beside_the_outcome(self):
+        """host_execution's note (Windows: kill-on-close could not be cleared) reaches the host: printed, and the outcome
+        unchanged (GPT review of #164)."""
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state.json"
+            note = "the Job Object's kill-on-close limit could not be cleared (error 5): closing it ended any process"
+            result = wd.host_execution.Result(0, "ran\n", "", 0.1, False, note=note)
+            err = io.StringIO()
+            with patch.object(wd.host_execution, "run", lambda cmd, timeout: result), redirect_stderr(err), \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(wd.main(["--task-id", "noted", "--state", str(state), "--timeout", "10", "--", "cmd"]), 0)
+            self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["history"][0]["outcome"], "success")
+        self.assertIn(f"host_watchdog: note — {note}", err.getvalue())
+
+    def test_a_lock_file_this_user_cannot_write_still_serves(self):
+        """A lock file left by another user (here: read-only) must not block the task: it is locked through a read-only
+        descriptor (second review of ADR-0005). As root on POSIX the mode is not enforced, so CI's runners carry it."""
+        import os
+        import stat
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state.json"
+            lock = Path(td) / "state.json.lock"
+            lock.write_bytes(b"")
+            os.chmod(lock, stat.S_IREAD)
+            try:
+                result = run_watchdog(state, "readonly-lock", "--timeout", "30", cmd=[sys.executable, "-c", "print('ran')"])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            finally:
+                os.chmod(lock, stat.S_IREAD | stat.S_IWRITE)
+
+    def test_a_launch_failure_on_a_saved_state_leaves_no_attempt_in_flight(self):
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state.json"
+            doc = {"task_id": "missing", "attempts": 1, "repairs_used": 1,
+                   "history": [{"ts": 1.0, "outcome": "failed", "elapsed_s": 0.1, "failing_tests": [],
+                                "diff_hash": "a", "error": "failed", "log_tail": ""}], "repair_pending": True}
+            state.write_text(json.dumps(doc), encoding="utf-8")
+            result = run_watchdog(state, "missing", "--timeout", "10", cmd=["holdshort-no-such-command-xyz"])
+            self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+            after = json.loads(state.read_text(encoding="utf-8"))
+            self.assertNotIn("in_flight", after, "a launch that never ran was left looking interrupted")
+            self.assertEqual(after["history"], doc["history"])
+            self.assertEqual(after["attempts"], 1)
 
     def test_invalid_saved_state_is_preserved_and_never_launches(self):
         zero = {"task_id": "validated", "attempts": 0, "repairs_used": 0, "history": []}
@@ -174,6 +264,18 @@ class Watchdog(unittest.TestCase):
         doc["attempts"] = 1
         doc["history"] = [{"ts": 1, "outcome": "timeout", "elapsed_s": 1, "log_tail": ""}]
         cases.append(("timeout without terminal authority", doc))
+        for value in (None, [], "x", {"started": 1.0}, {"pid": 5}, {"started": 1.0, "pid": 5, "extra": 1},
+                      {"started": -1, "pid": 5}, {"started": float("inf"), "pid": 5}, {"started": "1", "pid": 5},
+                      {"started": 1.0, "pid": 0}, {"started": 1.0, "pid": True}, {"started": 1.0, "pid": 5.0}):
+            doc = copy.deepcopy(zero)
+            doc["in_flight"] = value
+            cases.append((f"in_flight={value!r}", doc))
+        doc = copy.deepcopy(failed)
+        doc["in_flight"] = {"started": 1.0, "pid": 5}
+        cases.append(("in flight with a pending repair", doc))
+        doc = copy.deepcopy(zero)
+        doc.update(terminal_reason="blocked", in_flight={"started": 1.0, "pid": 5})
+        cases.append(("in flight after a terminal stop", doc))
         with tempfile.TemporaryDirectory() as td:
             state = Path(td) / "state.json"
             for name, doc in cases:
@@ -186,7 +288,10 @@ class Watchdog(unittest.TestCase):
                     self.assertEqual(result, 3)
                     run.assert_not_called()
                     self.assertEqual(state.read_bytes(), original, "invalid counters must never reset")
-            self.assertEqual(list(Path(td).iterdir()), [state])
+            # no stop package and no temporary file: only the state and its empty lock file (ADR-0005)
+            lock = state.with_name("state.json.lock")
+            self.assertEqual(sorted(Path(td).iterdir()), [state, lock])
+            self.assertEqual(lock.read_bytes(), b"")
 
     def test_unreadable_or_ambiguous_json_state_is_preserved(self):
         cases = [b"{", b"\xff", b'{"task_id":"validated","attempts":9,"attempts":0,"repairs_used":0,"history":[]}']
@@ -210,6 +315,7 @@ class Watchdog(unittest.TestCase):
             self.assertEqual(result, 3)
             run.assert_not_called()
             self.assertEqual(list(Path(td).iterdir()), [])
+            self.assertFalse(Path(td + ".lock").exists(), "a lock file was created beside a directory")
 
     def test_complete_legacy_state_keeps_consumed_repair_counter(self):
         with tempfile.TemporaryDirectory() as td:

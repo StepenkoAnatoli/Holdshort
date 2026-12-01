@@ -185,7 +185,7 @@ could verify:
 
 | Platform | How the tree is contained | Reason on timeout |
 |---|---|---|
-| Linux | own process group; the supervisor is a child subreaper, so a descendant that calls `setsid` is still found | `process tree killed, cleanup verified` |
+| Linux | own process group; a keeper process between the supervisor and the command is a child subreaper, so a descendant that calls `setsid` is still found | `process tree killed, cleanup verified` |
 | Windows | a Job Object, assigned before the command runs | `process tree killed, cleanup verified` |
 | macOS | own process group; a descendant that leaves it cannot be seen | `process group killed, cleanup not verified (...)` |
 
@@ -196,16 +196,33 @@ attempt. Descendants left running by a command that exits normally are not
 killed. `tools/test_watchdog_containment.py` proves each row on Linux, macOS and
 Windows CI.
 
+If the supervisor itself dies (killed, Ctrl-C, a lost session), the command
+tree dies with it: on POSIX a keeper process between the supervisor and the
+command kills it (on macOS, a descendant that left the process group survives),
+and on Windows the Job Object kills it when the supervisor's handle closes. The
+next invocation for that task then stops with `supervisor interrupted: ...`
+(exit `2`) instead of running it again, because the attempt's outcome is
+unknown. One supervisor runs a task at a time: a second invocation on the same
+state file exits `3` while the first holds `<state>.lock`. See
+[ADR-0005](docs/adr/0005-supervisor-death-and-one-supervisor-per-task.md);
+`tools/test_watchdog_crash.py` tests it on the same three platforms in CI. If
+the supervisor cannot tell whether the command started or how it ended (its
+keeper process ended early), the task stops with `outcome unknown: ...`
+(exit `2`), never as "nothing ran".
+
 | Exit code | Meaning |
 | --- | --- |
 | `0` | The supervised command succeeded. The host still owns the task's full acceptance checks. |
 | `1` | One corrective attempt is granted within the original allowance. The host decides and performs the repair. |
 | `2` | Terminal stop: `blocked` by default, or `needs-human` when explicitly requested. |
-| `3` | Invalid configuration or unreadable state; execution is refused. |
+| `3` | Invalid configuration, unreadable state, a command that cannot be launched, or another supervisor already running this task; execution is refused. |
 
 This tool supervises one command per invocation. A host integration must supply
-current budget counters and enforce model dispatch, reservations, and descendant
-process cleanup. The example is a local supervision demonstration.
+current budget counters and enforce model dispatch and reservations. The
+supervisor ends the command's process tree on a timeout and on its own death,
+within the platform limits above (on macOS, a descendant that leaves the process
+group survives; descendants left by a command that exits normally are not
+killed). The example is a local supervision demonstration.
 
 ## Use Holdshort in a coding-agent host
 

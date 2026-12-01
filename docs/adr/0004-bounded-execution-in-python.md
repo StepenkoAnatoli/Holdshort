@@ -1,7 +1,9 @@
 # ADR-0004 — Command execution is bounded and contained in Python; the reliability-first direction is the owner's to adopt
 
 - **Date:** 2026-12-01
-- **Status:** proposed (the owner decides; the executor part rests on the evidence of pull request #159)
+- **Status:** accepted for the executor (owner, 2026-12-01: "Do as you suggested earlier", the recommendation to adopt
+  decision 1 to 3 and to decline the mission change for now). Decision 4 stands: Holdshort is not repositioned. The
+  supervisor-interrupted gap is closed by [ADR-0005](0005-supervisor-death-and-one-supervisor-per-task.md)
 - **Area:** `tools/host_execution.py`, `tools/host_watchdog.py`, the generic and Cursor hosts that supervise commands
   through the watchdog
 
@@ -28,7 +30,7 @@ The same pull request fixed them in Python, in `tools/host_execution.py`, and th
 platforms on the final head (`b6a68c1`): Linux 10 of 10, macOS 9 of 9 and Windows 7 of 7 applicable cases (the others
 skipped by platform: W4f is Linux only, W4w Windows only, and W3, W4 and W9 POSIX only).
 
-## Decision (proposed)
+## Decision
 
 1. **Execution stays in Python.** `tools/host_execution.py` runs one already-authorized command. No Rust runner is
    added: every M1 acceptance case below that a platform allows is met in Python on that platform's CI. The proposal's
@@ -54,14 +56,16 @@ skipped by platform: W4f is Linux only, W4w Windows only, and W3, W4 and W9 POSI
      replaced, universal newlines); elapsed time; whether it timed out; and on timeout the cleanup state and its
      detail.
    - **Containment and cleanup by platform:**
-     - Linux: a new session, and the supervisor as a child subreaper, so a descendant that left the group is still
-       found. Cleanup is verified only when the kernel reports the supervisor has no child left (`waitid` with
-       `WNOWAIT`): as a subreaper, no child means no descendant. An empty `/proc` scan is not taken for proof. A
-       supervisor that had a child before the command reports "not verified".
+     - Linux: a new session for the command, and a keeper process (ADR-0005) between the supervisor and the command
+       as the child subreaper, so a descendant that left the group is still found. The keeper runs the cleanup, and it
+       is verified only when the kernel reports the keeper has no child left (`waitid` with `WNOWAIT`): as a
+       subreaper, no child means no descendant. An empty `/proc` scan is not taken for proof. (Before ADR-0005 the
+       supervisor was the subreaper, and a supervisor with a child of its own reported "not verified".)
      - Windows: a Job Object, assigned while the command is suspended. Breakaway is refused. Cleanup is verified. A
        command that cannot be assigned or resumed is terminated unrun within a bounded wait.
      - macOS: the process group only. Cleanup is not verified.
-   - **No wait without a limit.** A run returns at most five grace periods past its deadline on POSIX and four on
+   - **No wait without a limit.** A run returns at most five grace periods past its deadline on POSIX (six since
+     ADR-0005: one for a keeper that reports late, four for its cleanup and report, one for the end of the run) and four on
      Windows, whatever a descendant holds open.
 4. **Repositioning Holdshort is not decided here.** Today Holdshort is "a routing policy: advisory and stateless"
    (README). Becoming "a reliability and control system for AI coding agents" changes what the project is, and that
@@ -84,11 +88,11 @@ skipped by platform: W4f is Linux only, W4w Windows only, and W3, W4 and W9 POSI
 | invalid command: missing executable | `FileNotFoundError` exit 3, a handler that predates #159 (`host_watchdog.py` at `9f69e21`) and is kept; `test_a_missing_executable_fails_closed_with_exit_3` | pass (added after #161) |
 | invalid JSON | not applicable: the watchdog takes command-line arguments, not a JSON request | — |
 | invalid timeout or limit | the watchdog's configuration checks (exit 3, nothing launched): `test_host_watchdog.py` tests the cash and call limits and `--timeout` of 0, a negative, NaN, an infinity, a non-number and an empty value. A usage error (a non-number, an unknown option, a missing `--timeout`) exited 2, argparse's code and this tool's "terminal stop"; it is exit 3 since the test-gap PR | pass |
-| the supervisor is interrupted | not met: a watchdog killed with SIGKILL (or SIGTERM, which has no handler) leaves the tree running, as before | **gap** |
+| the supervisor is interrupted | was not met: a watchdog killed with SIGKILL (or SIGTERM, which has no handler) left the tree running. [ADR-0005](0005-supervisor-death-and-one-supervisor-per-task.md): `test_watchdog_crash.py` C1 to C4 | closed by ADR-0005 |
 | concurrent executions | W8 | pass on all three |
 | secret-shaped output | W7 (the tail is redacted in the state and the package) | pass on all three |
 | a descendant leaves the containment (not in the proposal's list) | W4 (`setsid`): Linux killed and verified, macOS reported not verified (and the process does survive there); W4f (Linux): an escaped descendant that keeps forking during cleanup leaves nothing when verified; W4w (Windows breakaway): refused and killed | pass |
-| a failure inside the runner (not in the proposal's list) | `test_host_execution_failures.py`, failures injected: F1 a live descendant the `/proc` scan misses is never "verified"; F5 a supervisor with another child reports "not verified" and leaves that child's status alone; F2-F4 a Windows setup failure terminates the command unrun within a bounded wait | pass (F1, F2 and F5 failed on the first version, GPT review of #159) |
+| a failure inside the runner (not in the proposal's list) | `test_host_execution_failures.py`, failures injected: F1 a live descendant the `/proc` scan misses is never "verified"; F5 a supervisor with another child reports "not verified" and leaves that child's status alone; F2-F4 a Windows setup failure terminates the command unrun within a bounded wait | pass (F1, F2 and F5 failed on the first version, GPT review of #159). Since ADR-0005 the keeper runs the check, so F5 expects a verified cleanup |
 
 ## Consequences
 
@@ -97,7 +101,7 @@ skipped by platform: W4f is Linux only, W4w Windows only, and W3, W4 and W9 POSI
 - The guarantees differ by platform, and the result says which one held. macOS's is the weakest: a descendant that
   left the process group cannot be seen there.
 - **Open, in the proposal's later milestones (M3, recovery and crash consistency):**
-  - the supervisor-interrupted gap;
+  - the supervisor-interrupted gap (closed since by ADR-0005);
   - a command that exits normally can still leave descendants running (not killed, as before);
   - process count, memory, CPU and file descriptors are not bounded.
 - **Frozen policy text.** `skills/holdshort/references/host-hil-policy.md` still assigns descendant cleanup to the

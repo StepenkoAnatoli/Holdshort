@@ -11,6 +11,15 @@ Exit codes: 0 command succeeded; 1 one repair granted; 2 terminal stop
 (blocked by default, needs-human when requested); 3 invalid configuration.
 The supervisor returns one attempt at a time; the host consumes the repair
 grant, collects acceptance evidence, and supplies current cash/call totals.
+
+One supervisor per task (ADR-0005): an invocation holds an OS lock on
+<state>.lock for its whole run, and a second one for the same state exits 3
+without launching. Before it launches, the supervisor records the attempt as
+`in_flight` in the state, and clears it in the same write that records the
+attempt's outcome. A state that still says `in_flight` when its lock is free
+belongs to a supervisor that stopped mid-attempt (killed, crashed, a lost
+machine): the attempt's outcome is unknown, so the task stops with a terminal
+"supervisor interrupted" reason instead of running the command again.
 """
 from __future__ import annotations
 
@@ -18,9 +27,11 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -181,6 +192,13 @@ def _validate_state(doc: Any, task_id: str) -> None:
             doc["repairs_used"] != 1 or failed != 1 or not history or history[-1]["outcome"] != "failed"
             or "terminal_reason" in doc):
         raise ValueError("pending repair is inconsistent with counters or terminal state")
+    if "in_flight" in doc:
+        flight = doc["in_flight"]
+        if (not isinstance(flight, dict) or set(flight) != {"started", "pid"}
+                or not _nonnegative_finite(flight["started"]) or type(flight["pid"]) is not int or flight["pid"] < 1):
+            raise ValueError("in_flight must be {started: a finite nonnegative time, pid: a positive integer}")
+        if "terminal_reason" in doc or doc.get("repair_pending"):
+            raise ValueError("an attempt in flight is inconsistent with a terminal or pending-repair state")
 
 
 def _unique_state_object(pairs):
@@ -205,10 +223,22 @@ def load_state(path: Path, task_id: str) -> dict[str, Any]:
 
 
 def save_state(path: Path, doc: dict) -> None:
+    """Write the state atomically and durably: the temporary file is flushed to disk before it replaces the state, and
+    on POSIX the directory too after the rename, so a mark such as `in_flight` survives a lost machine, not only a
+    killed process (ADR-0005). Windows cannot open a directory to flush it; there NTFS's journal keeps the rename."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(sanitize(doc), indent=2) + "\n", encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(sanitize(doc), indent=2) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
     tmp.replace(path)
+    if os.name != "nt":
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def diff_hash_of(text: str) -> str:
@@ -243,6 +273,67 @@ def build_package(*, task_id: str, brief_path: str, decision_path: str, reason: 
 
 
 # ---------------------------------------------------------------- runner
+
+class _TaskLock:
+    """An exclusive OS lock on <state>.lock, held for one invocation (ADR-0005).
+
+    flock on POSIX, msvcrt.locking on Windows: the operating system releases it when the holder exits, however it
+    exits, so a lock is never stale. Windows may release the lock of a killed process only after a delay ("depends upon
+    available system resources", LockFile's documentation), so there a busy lock is tried again for WINDOWS_RETRY_S
+    before it counts as another supervisor's. The descriptor is not inheritable (PEP 446), so a command never holds it.
+    The file holds no data and stays in place (removing it would let two supervisors lock two different files). It is
+    locked through a read-only descriptor, so a lock file another user created (and cannot be written here) still
+    serves."""
+
+    BUSY, OK, FAILED = "busy", "ok", "failed"
+    WINDOWS_RETRY_S = 3.0
+
+    def __init__(self, state: Path):
+        self.path = state.with_name(state.name + ".lock")
+        self.error = ""
+        self._file = None
+
+    def acquire(self) -> str:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            f = os.fdopen(os.open(self.path, os.O_RDONLY | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o666), "rb")
+        except OSError as e:
+            self.error = str(e)
+            return self.FAILED
+        deadline = time.monotonic() + (self.WINDOWS_RETRY_S if os.name == "nt" else 0)
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as e:
+                busy = isinstance(e, BlockingIOError) or (os.name == "nt" and e.errno in (13, 36))  # EACCES, EDEADLOCK
+                if busy and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                    continue
+                f.close()
+                self.error = str(e)
+                return self.BUSY if busy else self.FAILED
+            self._file = f
+            return self.OK
+
+    def release(self) -> None:
+        if self._file is None:
+            return
+        if os.name == "nt":
+            import msvcrt
+            try:
+                self._file.seek(0)
+                msvcrt.locking(self._file.fileno(), msvcrt.LK_UNLCK, 1)  # at once, not when Windows gets to it
+            except OSError:
+                pass
+        self._file.close()  # on POSIX, closing the descriptor releases the lock
+        self._file = None
+
 
 class _Parser(argparse.ArgumentParser):
     """A usage error is invalid configuration: exit 3, as the exit codes above say. argparse's own exit 2 is this tool's
@@ -301,14 +392,46 @@ def main(argv: list[str] | None = None) -> int:
             args.cash_cap is not None and not _nonnegative_finite(args.cash_cap)):
         safe_print("host_watchdog: FAIL-CLOSED — cash values must be finite and nonnegative", file=sys.stderr)
         return 3
+    if args.state.is_dir():  # refused before the lock, so nothing is created beside a directory
+        safe_print(f"host_watchdog: FAIL-CLOSED — state file {args.state} invalid (it is a directory); "
+                   "preserved for host reconciliation", file=sys.stderr)
+        return 3
+    lock = _TaskLock(args.state)
+    held = lock.acquire()
+    if held == _TaskLock.BUSY:
+        safe_print(f"host_watchdog: FAIL-CLOSED — another supervisor is running this task ({lock.path} is locked); "
+                   "nothing launched", file=sys.stderr)
+        return 3
+    if held != _TaskLock.OK:
+        safe_print(f"host_watchdog: FAIL-CLOSED — cannot lock {lock.path} ({lock.error}); nothing launched", file=sys.stderr)
+        return 3
+    try:
+        return _run_locked(args, cmd)
+    finally:
+        lock.release()
+
+
+def _interrupted_reason(flight: dict) -> str:
+    try:
+        started = datetime.fromtimestamp(flight["started"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        started = f"time {flight['started']}"
+    return (f"supervisor interrupted: the attempt started at {started} by supervisor process {flight['pid']} was still "
+            "in flight when that supervisor stopped; its outcome is unknown, so the task is not run again")
+
+
+def _run_locked(args, cmd: list[str]) -> int:
     try:
         state = load_state(args.state, args.task_id)
     except SystemExit as e:
         safe_print(str(e), file=sys.stderr)
         return 3
+    fresh = not args.state.exists()
 
     if state.get("terminal_reason"):
         return _escalate(args, state, state["terminal_reason"])
+    if "in_flight" in state:  # the lock is ours, so the supervisor that wrote this is gone
+        return _escalate(args, state, _interrupted_reason(state.pop("in_flight")))
 
     # Pre-run ceilings escalate before spending another dispatch (HITL §9.2).
     if args.calls_limit is not None and args.calls_used >= args.calls_limit:
@@ -336,16 +459,29 @@ def main(argv: list[str] | None = None) -> int:
         state["repair_pending"] = False
         save_state(args.state, state)
 
+    # the attempt is in flight from here until the write that records its outcome, which clears the mark
+    state["in_flight"] = {"started": time.time(), "pid": os.getpid()}
+    save_state(args.state, state)
+
     # tools/host_execution.py runs the command: a hard deadline, the last TAIL_BYTES of each stream kept, and on
     # timeout the whole command tree terminated, with the cleanup it could verify reported (never assumed)
     try:
         result = host_execution.run(cmd, args.timeout)
-    except FileNotFoundError as e:
-        safe_print(f"host_watchdog: FAIL-CLOSED — command not found ({e})", file=sys.stderr)
+    except host_execution.OutcomeUnknown as e:  # it may have run: never "nothing ran", never run again
+        state.pop("in_flight")
+        return _escalate(args, state, f"outcome unknown: {e}")
+    except OSError as e:  # not found, not executable, or not containable: nothing ran, so no attempt is recorded
+        state.pop("in_flight")
+        if fresh:
+            args.state.unlink(missing_ok=True)
+        else:
+            save_state(args.state, state)
+        what = "command not found" if isinstance(e, FileNotFoundError) else "command could not be launched"
+        safe_print(f"host_watchdog: FAIL-CLOSED — {what} ({e})", file=sys.stderr)
         return 3
-    except OSError as e:  # not executable, or not containable: nothing ran, so no attempt is recorded
-        safe_print(f"host_watchdog: FAIL-CLOSED — command could not be launched ({e})", file=sys.stderr)
-        return 3
+    state.pop("in_flight")
+    if result.note:  # beside the outcome, never instead of it (Windows: kill-on-close could not be cleared)
+        safe_print(f"host_watchdog: note — {result.note}", file=sys.stderr)
     proc = subprocess.CompletedProcess(cmd, result.returncode, sanitize(result.stdout), sanitize(result.stderr))
     elapsed = result.elapsed
 
