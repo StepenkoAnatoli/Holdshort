@@ -171,6 +171,7 @@ jobs:
 
   # host_watchdog containment on each platform it claims (tools/test_watchdog_containment.py): a timeout leaves no
   # descendant running, the watchdog returns, its memory stays bounded, and the reason states the cleanup it verified.
+  # tools/test_watchdog_crash.py adds the supervisor's own death (ADR-0005): nothing left running, the task stopped.
   # The Linux gate runs the same file; this job adds macOS and Windows, where the guarantees differ (macOS cannot see a
   # descendant that left the process group). Not a required context.
   watchdog-containment:
@@ -196,6 +197,9 @@ jobs:
       - name: host_execution failure paths (injected)
         if: ${{ !cancelled() }}
         run: python tools/test_host_execution_failures.py
+      - name: A killed or doubled supervisor (ADR-0005)
+        if: ${{ !cancelled() }}
+        run: python tools/test_watchdog_crash.py
 
   strict-canary:
     name: strict-canary
