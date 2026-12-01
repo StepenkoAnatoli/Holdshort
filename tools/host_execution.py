@@ -7,18 +7,24 @@ What it guarantees, by platform (each proved on CI by tools/test_watchdog_contai
 - Linux: the command starts in a new session, so it and its descendants share one process group, and this process
   becomes a child subreaper (prctl PR_SET_CHILD_SUBREAPER), so a descendant that leaves the group (setsid, a double
   fork) is re-parented here when its parent dies. On timeout: SIGTERM to the group, a grace period, SIGKILL, then every
-  remaining descendant of this process (read from /proc) is killed. Cleanup is verified when none remains. The
-  subreaper setting is process-wide: run the watchdog as its own process, as every host does.
+  remaining descendant of this process (read from /proc) is killed, and this process's zombie children are reaped by
+  pid (never waitpid(-1), which could take another child's status from its Popen). Cleanup is verified only when the
+  kernel reports that this process has no child at all (waitid with WNOWAIT), never on an empty /proc scan, which is
+  not atomic: as a subreaper, no child means no descendant. The subreaper setting is process-wide: run the watchdog as
+  its own process, as every host does; a process that already had a child before the command cannot ask "no child
+  left", and reports cleanup as not verified.
 - macOS: the same group kill, checked for the group. macOS has no subreaper, so a descendant that left the group
   cannot be found: cleanup is reported as not verified.
 - Windows: the command is created suspended, assigned to a Job Object before its first instruction runs, then
   resumed, so every descendant is in the job (no breakaway is allowed). On timeout the job is terminated and checked
-  empty. If the job cannot be set up the command is not run: there is no fallback to an uncontained run.
+  empty. If the job cannot be set up, or the command cannot be resumed, the command is not run: it is terminated
+  (through the job, else the process itself) within a bounded wait, and there is no fallback to an uncontained run.
 
 Output: each stream is read in chunks and only its last TAIL_BYTES are kept, so memory stays bounded whatever the
 command writes. The kept bytes are decoded as subprocess's text mode decodes them (the default text encoding, errors
-replaced, universal newlines). Readers never block the caller past the deadline and the grace periods: a descendant
-that still holds a pipe after a failed cleanup is reported, not waited for.
+replaced, universal newlines). Nothing waits without a limit: a run returns at most five grace periods after its
+deadline on POSIX (SIGTERM, SIGKILL, the sweep, one join per reader) and four on Windows (the job, the process, the
+readers), and a descendant that still holds a pipe after a failed cleanup is reported, not waited for.
 
 After a command that exits normally, descendants it left running are not killed (as before this module): only a
 timeout terminates the tree.
@@ -160,25 +166,37 @@ def _descendants(table, root: int, exclude: set[int]) -> list[int]:
     return found
 
 
-def _reap_orphans(proc: subprocess.Popen) -> None:
-    """Reap zombies re-parented to this subreaper; only once the command's own status is collected by Popen."""
-    if proc.poll() is None:
-        return
-    while True:
-        try:
-            pid, _ = os.waitpid(-1, os.WNOHANG)
-        except ChildProcessError:
-            return
-        if pid == 0:
-            return
+def _reap_children(table, exclude: set[int]) -> None:
+    """Linux: reap the zombie children of this process, by pid, except `exclude` (the command, whose status its Popen
+    collects, and any child this process had before the command). Never waitpid(-1): that could take another
+    child's exit status from its own Popen."""
+    me = os.getpid()
+    for pid, (state, ppid, _) in table.items():
+        if ppid == me and state == "Z" and pid not in exclude:
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
 
 
-def _group_alive(proc: subprocess.Popen, pgid: int) -> bool:
+def _has_children() -> bool:
+    """Linux: whether this process has any child, live or zombie, as the kernel answers it at once (waitid with WNOWAIT
+    reaps nothing). With this process a subreaper, every orphaned descendant becomes its child, so no child means no
+    descendant: the one test of an empty tree that a /proc scan, which is not atomic, cannot give."""
+    try:
+        os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return False
+    return True
+
+
+def _group_alive(proc: subprocess.Popen, pgid: int, before: set[int]) -> bool:
     proc.poll()
     if LINUX:
+        table = _proc_table()
         if _subreaper:
-            _reap_orphans(proc)
-        return any(pgrp == pgid and state != "Z" for state, _, pgrp in _proc_table().values())
+            _reap_children(table, before | {proc.pid})
+        return any(pgrp == pgid and state != "Z" for state, _, pgrp in table.values())
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
@@ -207,31 +225,44 @@ def _signal_group(pgid: int, sig: int) -> None:
 
 def _terminate_posix(proc: subprocess.Popen, before: set[int], grace_s: float) -> tuple[str, str]:
     pgid = proc.pid  # start_new_session: the command leads its own session and group
+    gone = lambda: not _group_alive(proc, pgid, before)  # noqa: E731
     _signal_group(pgid, signal.SIGTERM)
-    if not _until(lambda: not _group_alive(proc, pgid), grace_s):
+    if not _until(gone, grace_s):
         _signal_group(pgid, signal.SIGKILL)
-        _until(lambda: not _group_alive(proc, pgid), grace_s)
-    if _group_alive(proc, pgid):
+        _until(gone, grace_s)
+    if not gone():
         return FAILED, f"process group {pgid} still has live members after SIGKILL"
     if not (LINUX and _subreaper):
         why = ("macOS has no subreaper" if sys.platform == "darwin" else "this process could not become a subreaper")
         return NOT_VERIFIED, f"the group is gone; a descendant that left it cannot be seen: {why}"
     me = os.getpid()
+    exclude = before | {proc.pid}
 
-    def swept() -> bool:
-        live = _descendants(_proc_table(), me, before)
+    def sweep() -> list[int]:
+        """Kill every live descendant the scan finds, reap this process's zombie children; the live ones it found."""
+        proc.poll()
+        table = _proc_table()
+        live = _descendants(table, me, before)
         for pid in live:
             try:
                 os.kill(pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
-        _reap_orphans(proc)
-        return not _descendants(_proc_table(), me, before)
+        _reap_children(table, exclude)
+        return live
 
-    if _until(swept, grace_s):
+    if before:
+        # another child of this process was there before the command, so "no child left" cannot be asked: kill what
+        # the scan finds, and claim nothing (run the watchdog as its own process, as hosts do)
+        _until(lambda: not sweep(), grace_s)
+        return NOT_VERIFIED, (f"this process had other children before the command ({len(before)}), so an empty tree "
+                              "cannot be checked; run the supervisor as its own process")
+    # verified only on the kernel's answer that this process has no child at all, never on an empty scan alone
+    if _until(lambda: (sweep(), not _has_children())[1], grace_s):
         return VERIFIED, ""
     left = _descendants(_proc_table(), me, before)
-    return FAILED, f"{len(left)} descendant process(es) still alive after SIGKILL: {', '.join(map(str, left[:10]))}"
+    return FAILED, (f"this process still has children after SIGKILL; the scan sees {len(left)} live: "
+                    f"{', '.join(map(str, left[:10])) or 'none (one it cannot see)'}")
 
 
 # ------------------------------------------------------------------------------------------------- Windows
@@ -317,17 +348,31 @@ def _spawn_windows(cmd: list[str]):
         k32.CloseHandle(job)
         raise
     if not k32.AssignProcessToJobObject(job, int(proc._handle)):
-        err = ctypes.get_last_error()
-        proc.kill()
-        proc.wait()
-        k32.CloseHandle(job)
-        raise LaunchError(f"cannot assign the command to a Job Object (error {err}); not run uncontained")
+        _abandon(proc, job, k32, f"cannot assign the command to a Job Object (error {ctypes.get_last_error()}); not run uncontained",
+                 in_job=False)
     if _resume_threads(proc.pid) == 0:
-        k32.TerminateJobObject(job, 1)
-        proc.wait()
-        k32.CloseHandle(job)
-        raise LaunchError("cannot resume the suspended command; not run")
+        _abandon(proc, job, k32, "cannot resume the suspended command; not run", in_job=True)
     return proc, job
+
+
+def _abandon(proc: subprocess.Popen, job, k32, why: str, *, in_job: bool, grace_s: float = GRACE_S):
+    """The command never ran (it is still suspended): terminate it, through the job when it is in one, and the process
+    itself when that fails; wait a bounded time; then refuse. Never waits without a limit, and says so when the suspended
+    process could not be terminated."""
+    if not (in_job and k32.TerminateJobObject(job, 1)):
+        try:
+            proc.kill()  # TerminateProcess: it works on a suspended process
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=grace_s)
+        left = ""
+    except subprocess.TimeoutExpired:
+        left = f"; the suspended process {proc.pid} could not be terminated"
+    for stream in (proc.stdout, proc.stderr):
+        stream.close()
+    k32.CloseHandle(job)
+    raise LaunchError(why + left)
 
 
 def _terminate_windows(proc: subprocess.Popen, job, grace_s: float) -> tuple[str, str]:

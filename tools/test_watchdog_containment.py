@@ -10,8 +10,9 @@ the escalation package, and how much memory it used. Written red first against t
   W2. an orphaned grandchild (its parent already exited, the pipes still open) is dead after the timeout
   W3. a grandchild that ignores SIGTERM is killed by the escalation (POSIX)
   W4. a descendant that leaves the process group (setsid) is dead on Linux; on macOS the watchdog says it cannot
-      verify cleanup rather than claim it. W4w (Windows): a descendant that asks to break away from the Job Object is
-      refused and killed
+      verify cleanup rather than claim it (and the escaped process does survive there). W4f (Linux): an escaped
+      descendant that keeps forking while the cleanup runs leaves nothing alive when the cleanup is reported verified.
+      W4w (Windows): a descendant that asks to break away from the Job Object is refused and killed
   W5. the timeout reason states the cleanup it verified, never "session killed"
   W6. 256 MiB of output: the watchdog's peak memory stays bounded, and the tail is kept
   W7. the tail of a large output is still redacted
@@ -51,6 +52,9 @@ RETURN_SLACK = 20.0
 #   orphan       the child exits as soon as the grandchild is ready (the grandchild keeps the inherited pipes open)
 #   ignore-term  the grandchild ignores SIGTERM
 #   setsid       the grandchild calls os.setsid(): a new session and process group (POSIX)
+#   storm        the grandchild calls os.setsid(), ignores SIGTERM, and keeps forking children that each call os.setsid()
+#                (400 at most, one every 10 ms, so it is still forking when a 3 s deadline passes): an escaped descendant
+#                that creates more while the cleanup runs (POSIX)
 #   breakaway    the child starts the grandchild with CREATE_BREAKAWAY_FROM_JOB (Windows); if Windows refuses, it
 #                records that and starts it normally
 TREE = r'''
@@ -61,14 +65,25 @@ import os, signal, sys, time
 d, mode = sys.argv[1], sys.argv[2]
 if mode == "ignore-term":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-if mode == "setsid":
+if mode in ("setsid", "storm"):
     os.setsid()
+if mode == "storm":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 tmp = os.path.join(d, "grandchild.pid.tmp")
 with open(tmp, "w") as f:
     f.write(str(os.getpid()))
 os.replace(tmp, os.path.join(d, "grandchild.pid"))
+forks = 0
 while True:
-    time.sleep(0.2)
+    if mode == "storm" and forks < 400:
+        forks += 1
+        if os.fork() == 0:
+            os.setsid()
+            while True:
+                time.sleep(0.2)
+        time.sleep(0.01)
+    else:
+        time.sleep(0.2)
 """
 argv = [sys.executable, "-c", grand, d, mode]
 if mode == "breakaway":  # Windows: ask to leave the supervisor's Job Object
@@ -213,9 +228,28 @@ class Tree(unittest.TestCase):
             self.assertTrue(gone_within(pid, 5), f"the setsid grandchild {pid} survived on Linux; reason: {reason}")
             self.assertIn("cleanup verified", reason)
         else:
-            # macOS has no subreaper: a descendant outside the group cannot be found, so cleanup is not claimed
+            # macOS has no subreaper: a descendant outside the group cannot be found, so cleanup is not claimed; and the
+            # escaped process does survive there, so "not verified" is the true report, not a cautious one
             self.assertIn("cleanup not verified", reason, reason)
             self.assertNotIn("cleanup verified", reason.replace("cleanup not verified", ""))
+            self.assertTrue(alive(pid), f"the setsid grandchild {pid} did not survive on macOS")
+
+    @unittest.skipUnless(LINUX, "the subreaper is Linux")
+    def test_w4f_an_escaped_descendant_that_forks_during_cleanup_leaves_nothing_when_verified(self):
+        pid, reason, _ = self.run_tree("storm")
+        self.assertIn("process tree killed, cleanup verified", reason)
+        # verified must mean empty: no process of this tree is alive, the forked ones included
+        mark = str(self.dir).encode()
+        left = []
+        for entry in Path("/proc").iterdir():
+            if entry.name.isdigit():
+                try:
+                    if mark in (entry / "cmdline").read_bytes() and alive(int(entry.name)):
+                        left.append(int(entry.name))
+                except OSError:
+                    continue
+        self.pids.extend(left)
+        self.assertEqual(left, [], f"reported verified while {len(left)} process(es) of the tree live")
 
     @unittest.skipUnless(WINDOWS, "Job Object breakaway is Windows")
     def test_w4w_descendant_that_asks_to_break_away_from_the_job(self):
