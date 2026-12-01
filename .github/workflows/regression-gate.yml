@@ -193,6 +193,9 @@ jobs:
       - name: Watchdog behaviour suite
         if: ${{ !cancelled() }}
         run: python tools/test_host_watchdog.py
+      - name: host_execution failure paths (injected)
+        if: ${{ !cancelled() }}
+        run: python tools/test_host_execution_failures.py
 
   strict-canary:
     name: strict-canary
