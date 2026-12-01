@@ -1,8 +1,7 @@
 # Fable re-calibration on claude-fable-5-2: run plan
 
-Status: **plan, not launched; reviewed (Fable plan review, 2026-11-30: FIX, applied below).** Approved by the owner on 2026-11-30 ("re-bind", RUN.md open items). Nothing here has
-been frozen or run. The launch needs the owner's usage reading, under 30 minutes old, once every item in section 6 is
-done.
+Status: **both runs done (calibration-9, -10); host-policy-9 built from section 5 as corrected (HP9-DECISIONS.md). Plan text below as reviewed (Fable plan review, 2026-11-30: FIX, applied below).** Approved by the owner on 2026-11-30 ("re-bind", RUN.md open items). Both launches
+were frozen and run on the owner's reading (section 3, "The outcome").
 
 ## 1. Why
 
@@ -106,16 +105,20 @@ No existing pack can replace this one. None has a review case; `build-core` and 
 `pin-tests` under rule 1; x2-1 is T3 and 5-2 has already run it. If the pack unit stalls, F1 runs alone: it
 qualifies `pin-tests` for `cc-fable-high` and records first passes for the rest.
 
-### What each profile can gain
+### The outcome (calibration-9 and -10, both run; host-policy-9)
 
-| Profile | After F1 and F2, all PASS | Notes |
+Both launches ran (21:09Z, 2026-11-30, from one reading; every candidate cell on `claude-fable-5-2`). Pin and fix
+passed in both; review passed in calibration-9 and failed for all four profiles in calibration-10. So:
+
+| Profile | host-policy-9 | Notes |
 |---|---|---|
-| `cc-fable-medium` | `review`, `fix`; `pin-tests` too (two later passes lift calibration-3's block) | |
-| `cc-fable-high` | `review@T1`, `fix`, `pin-tests` | `pin-tests` already from F1 alone |
-| `cc-fable-max` | `review` | review-only (decision 2) |
-| `cc-fable-xhigh` | the calibration grade lines on 5-2; its eight `@T3` lines kept (decision 3) | |
+| `cc-fable-medium` | `fix`, `pin-tests`; hold lifted | review blocked; its calibration-10 FAIL would be a PASS with the disclosed defects counted real (recorded, not applied) |
+| `cc-fable-high` | `fix`, `pin-tests`; hold lifted | loses `review@T1` |
+| `cc-fable-max` | `[]`; still held | re-bound so the FAIL sits on the profile |
+| `cc-fable-xhigh` | its `@T3` lines on 5-2 without `review@T3` (rule 5.4); lead-direct | still not dispatched as a sub-agent |
 
-Any FAIL leaves that (profile, category, tier) held, recorded, and needing two later passes.
+Calibration-9's review PASS ran in the same launch window as calibration-10's FAIL, so it is not a later pass. Review
+needs two later passes on two tasks, after the judging Definition change (HP9-DECISIONS.md).
 
 ## 4. Launch mechanics (run 4 LAUNCH.md pattern)
 
@@ -163,17 +166,23 @@ Any FAIL leaves that (profile, category, tier) held, recorded, and needing two l
 
   So every 5-1 `calibration-...` and `outcome: ...` line of the four profiles is rewritten as prose under another
   prefix (`5-1 history: ...`), which neither regex reads. The three `calibration-4: fix@T3 PASS (n=1)` lines are
-  added: one pass at T3 each, not qualifying. A test shows that each profile's `qualified-for` fails validation
-  without its 5-2 lines.
-- **Re-bind** each profile's `model` to `claude-fable-5-2`. Add:
+  added: one pass at T3 each, not qualifying. A test shows that medium's and high's `qualified-for` fail validation
+  without their 5-2 lines (not max: it holds nothing). The calibration-10 review FAIL lines are added as grade
+  entries, with a prose `review blocked ...` line per profile.
+- **Re-bind** each profile's `model` to `claude-fable-5-2` (`cc-fable-max` too: it ends at `qualified-for: []` and stays
+  held, so its FAIL sits on the profile). Add:
   - the run ids and the `calibration-<n>: <category>@T1 PASS|PARTIAL|FAIL (n=1)` lines;
   - `qualified-for` as the rules allow on the 5-2 lines alone;
   - `qualified-at`. `expires` is kept.
-- **`headroom-tested`** comes from the largest completed 5-2 cell, rounded up to the next thousand. That can lower a
+- **`headroom-tested`** comes from the largest completed 5-2 cell graded PASS, calibration-4 included, rounded up to the
+  next thousand (medium 146034, high 227915, xhigh 339677 from calibration-4; max 237135 from its calibration-9 review;
+  max's FAIL-graded 519281-token calibration-10 review is not taken). That can lower a
   value, against the README's "never lowered" (it was written for one model). It is recorded as a lead decision, with
   a routing sweep showing which requests move.
 - **cc-fable-xhigh** (decision 3): `model` and its Brief tuple and price name 5-2. Its eight `@T3` entries are kept:
-  they authorise the lead's inline work, and dropping them makes `direct` unroutable. Each line is reworded as
+  they authorise the lead's inline work, and dropping them makes `direct` unroutable. **Except `review@T3`** (corrected
+  after the runs): rule 5.4 makes calibration-10's review FAIL at T1 a fail for every higher tier, and the lead cannot
+  ratify an exception for its own profile, so it keeps seven. Each line is reworded as
   host-declared on 5-2, with the 5-1 lead work as history. Its calibration lines are added and support no `@T3`. It
   is still not dispatched as a sub-agent.
 - README section and tests; `node --test hosts/claude-code/route.test.mjs`.

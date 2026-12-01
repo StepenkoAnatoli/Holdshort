@@ -13,6 +13,7 @@ usage: test_check_calibration_evidence.py            run the tests
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -22,6 +23,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # the evidence check reads a pack's manifest from its pack roots (rule provenance-recorded); the kit fixture's pack lives here
 os.environ["HOLDSHORT_CALIBRATION_PACK_ROOTS"] = str(Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "calibration" / "packs")
@@ -875,6 +877,57 @@ class Provenance(unittest.TestCase):
         if have.returncode == 0:
             r.protocol = {**protocol, "subject_pack": gone}
             self.assertEqual(check.manifest_links(r), (None, None))
+
+    def test_text_hash_reads_crlf_and_cr_as_lf(self):
+        """The source hash convention (GPT review of #156): a manifest checked out with CRLF or CR line ends hashes as LF."""
+        check = load_check()
+        lf = b'{\n  "pack": "x",\n  "links": ["node_modules"]\n}\n'
+        crlf, cr = lf.replace(b"\n", b"\r\n"), lf.replace(b"\n", b"\r")
+        self.assertEqual(check.text_hash(lf), hashlib.sha256(lf).hexdigest())
+        self.assertEqual(check.text_hash(crlf), check.text_hash(lf))
+        self.assertEqual(check.text_hash(cr), check.text_hash(lf))
+        self.assertEqual(check.text_hash(lf.replace(b"\n", b"\r\n", 1)), check.text_hash(lf), "mixed line ends")
+        self.assertNotEqual(hashlib.sha256(crlf).hexdigest(), check.text_hash(crlf), "the raw CRLF bytes hash differently")
+        self.assertNotEqual(check.text_hash(lf + b"\n"), check.text_hash(lf), "only line ends are normalised")
+        # the real wire-pack manifest, rewritten with CRLF, still hashes to the protocol's manifest_sha256
+        protocol = read(CAL10 / "protocol.json")
+        raw = (KIT / "subject-pack" / protocol["subject_pack"]["kind"] / protocol["subject_pack"]["pack"] / "manifest.json").read_bytes()
+        self.assertEqual(check.text_hash(raw.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")), protocol["subject_pack"]["manifest_sha256"])
+
+    def test_a_git_timeout_in_manifest_at_revision_is_unknown_never_absent(self):
+        """GPT review of #156: a git call that times out reads as "unknown" (a FAIL for a pack in no root), not a crash."""
+        check = load_check()
+        protocol = read(CAL10 / "protocol.json")
+        rel = "tools/calibration/subject-pack/host/no-such-pack/manifest.json"
+        real = subprocess.run
+        for slow in ("cat-file", "show", "ls-tree"):
+            with self.subTest(slow):
+                def fake(cmd, *a, **kw):
+                    if cmd[:1] == ["git"] and slow in cmd:
+                        self.assertEqual(kw.get("timeout"), check.GIT_TIMEOUT_SECONDS)
+                        raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+                    return real(cmd, *a, **kw)
+                with mock.patch.object(check.subprocess, "run", fake):
+                    state, raw, why = check.manifest_at_revision(rel, protocol["revision"])
+                have = real(["git", "-C", str(ROOT), "cat-file", "-e", f"{protocol['revision']}^{{commit}}"], capture_output=True)
+                if have.returncode != 0 and slow != "cat-file":
+                    self.assertEqual(state, "unknown")  # a shallow clone never reaches the later calls
+                    continue
+                self.assertEqual((state, raw), ("unknown", None))
+                self.assertIn("timed out after 60 s", why)
+                self.assertIn(f"git {slow}", why)
+        # and manifest_links turns it into a FAIL with the reason, never a waiver
+        gone = {**protocol["subject_pack"], "pack": "no-such-pack"}
+        r = check.Report(CAL10)
+        r.protocol = {**protocol, "subject_pack": gone}
+        def fake(cmd, *a, **kw):
+            if cmd[:1] == ["git"]:
+                raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+            return real(cmd, *a, **kw)
+        with mock.patch.object(check.subprocess, "run", fake):
+            links, why = check.manifest_links(r)
+        self.assertIsNone(links)
+        self.assertIn("timed out", why)
 
     def test_the_fixture_pack_root_holds_the_kit_fixture_manifest(self):
         self.assertEqual((KIT_FIX / "packs" / "shared" / "fixture-pack" / "manifest.json").read_bytes(), (KIT_FIX / "manifest.json").read_bytes())

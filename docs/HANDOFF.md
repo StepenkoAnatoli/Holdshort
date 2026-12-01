@@ -10,6 +10,7 @@ Start here in a new session. Main is the source of truth; this note says where t
 | GPT and DeepSeek | **Not run. Route chosen by the owner (2026-11-30): OpenRouter.** The owner has no Arena direct credit (their $15 and expected $200 are Anthropic API credit). OpenRouter names each model's providers, lets a request pin one (`provider: {only: [...], allow_fallbacks: false, data_collection: "deny"}`), and reports `"provider"` in every response. Cheaper Inference was rejected (it hides the serving seller), and an unattributed "reseller" arm was declined (2026-11-29). |
 | Held-out set | 24 private cases and a sealed key in the owner's private repo `StepenkoAnatoli/probe-sandbox` (`holdshort/heldout-v1/`, branch `ccr-34873592-q1fd0r`, draft PR #2). Pinned by `tools/comparison/manifest-heldout-v1.json`. No run yet. |
 | Harness | User-Agent fix (#137); private task sets (#139); GPT-review fixes (#143): private egress approval, export redaction, aggregates only for private runs, output-limit check, response-level intervals. |
+| Fable re-bind | host-policy-9 (2026-12-01): Fable profiles on claude-fable-5-2; medium and high qualified for `fix` and `pin-tests`; review blocked for all four; max still held. |
 | Calibration run 4 | 4a re-run: `claude-code-calibration-4`, 12 of 12 PASS. T1: `claude-code-calibration-5..8`, 12 of 12 PASS. 4a's first run is invalid (D-1) and recorded in `freeze/4a/`. host-policy-8 is ratified (calibration-6..8 qualify haiku, sonnet and opus at high for build-tests, research-collect and docs-mechanical at T1; build-core and fix@T3 still need a second pass). Amendment A1 (2026-11-30, `41e6c50`) raises cc-opus-high's headroom to 2651000 from sr-pack-4a, as the owner approved. |
 
 ## Open items
@@ -33,7 +34,14 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
    - calibration-10 (`moonaliza-t1-u1-wire`, `wf_11625f49-fa0`): pin 3 of 3 and fix 3 of 3 PASS; review 0 of 4. Every review found U1-R8 and U1-R11 with causes and failed on adjudicated false blocking findings. The lenses voted two of the pack README's disclosed real defects not real (C-1 0/3, C-2 1/3); with them counted real, fable-medium's review would PASS, and the others still FAIL on C-4 and C-5. Reported beside the grade; the grade stays the preregistered rule's.
    - After reading (amendment A-1 in both protocols, 2026-12-01T00:58Z): weekly 0.56, Fable 0.38 (from 0.47 and 0.25); about 0.039 weekly Fable per Mtok of Fable tokens.
 
-   Next unit: **host-policy-9**, built from `docs/orchestration/2026-11-30-fable-recalibration/HP9-DECISIONS.md` (the Fable review of 2026-12-01: medium and high get `fix` and `pin-tests` and their hold lifted; no Fable profile gets `review` (calibration-10 FAIL); max re-bound to 5-2 with `[]`, still held; xhigh keeps its `@T3` lines on 5-2 but drops `review@T3`, the lead's default the owner did not object to; headroom lowered to the 5-2 cells; price row $8/$40). Then its own PR: the judging Definition change, a precondition of any later review run. Until host-policy-9 merges the hold stands: do not dispatch cc-fable-max, cc-fable-high or cc-fable-medium; lead-direct cc-fable-xhigh's Brief tuple and price also name 5-1.
+   **host-policy-9 built** (2026-12-01; adapter README, 'Fable re-bind on claude-fable-5-2 (host-policy-9)'): the four
+   Fable profiles name claude-fable-5-2; medium and high hold `fix` and `pin-tests` with the hold lifted; no Fable profile
+   holds `review` (calibration-10 FAIL); max is re-bound with `[]` and still held; xhigh keeps seven `@T3` lines (no
+   `review@T3`); headroom lowered to the 5-2 cells; price row $8/$40. A review of at most 15k tokens no longer goes
+   direct: declared T1 it goes to cc-sonnet-low, otherwise it is blocked. Do not dispatch cc-fable-max.
+
+   Next unit: **the judging Definition change** (its own PR, HP9-DECISIONS.md "The judging change"), a precondition of
+   any later Fable review run (two later passes on two tasks).
 
 Closed on 2026-11-30:
 

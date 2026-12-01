@@ -11,7 +11,7 @@ itself. Every output it prints carries `Advisory: recommendation only — no dis
 
 | File | What it is |
 |---|---|
-| `host-policy.json` | The host's declared inputs: harness, authorization, accounting mode, prices, categories, profiles with qualification evidence, economics constants, opt-ins. Edited only by the lead. Current revision: `host-policy-8` (calibration run 4's grade entries and the qualifications the rules allow on them, section 'Calibration run 4 (host-policy-8)'; amended in place on 2026-11-30 by the owner's A1, `cc-opus-high` `headroom-tested` 1492000 -> 2651000 from the accepted sr-pack-4a outcome, section 'Amendment A1'; since `host-policy-7` `rate` reads a calibration task object's category and the gate task, section 'Calibration task categories'; calibration-first evidence since `host-policy-6`: every qualification backed by a typed evidence entry, section 'Calibration-first evidence'; difficulty tiers enforced since `host-policy-5`, section 'Difficulty tiers'). |
+| `host-policy.json` | The host's declared inputs: harness, authorization, accounting mode, prices, categories, profiles with qualification evidence, economics constants, opt-ins. Edited only by the lead. Current revision: `host-policy-9` (the four fable profiles re-bound to `claude-fable-5-2` on calibration-4, -9 and -10, the hold lifted for medium and high, review blocked for all four, and a 5-2 price row, section 'Fable re-bind on claude-fable-5-2 (host-policy-9)'; since `host-policy-8` calibration run 4's grade entries and the qualifications the rules allow on them, section 'Calibration run 4 (host-policy-8)', with the owner's amendment A1, section 'Amendment A1'; since `host-policy-7` `rate` reads a calibration task object's category and the gate task, section 'Calibration task categories'; calibration-first evidence since `host-policy-6`: every qualification backed by a typed evidence entry, section 'Calibration-first evidence'; difficulty tiers enforced since `host-policy-5`, section 'Difficulty tiers'). |
 | `route.mjs` | The adapter: CLI plus named exports. Node built-ins only. |
 | `route.test.mjs` | `node --test` suite, one test per Holdshort fixture it mirrors, plus the three golden hand-walked decisions. The base tests and the goldens run on `host-policy-1`, the usage-window and host-policy-2 tests on `host-policy-2`, the host-policy-3 tests on `host-policy-3`, the host-policy-4 tests on `host-policy-4`, the host-policy-5 tests on `host-policy-5`, the host-policy-6 tests on `host-policy-6`, the host-policy-7 tests on `host-policy-7` (the fixtures below), the live policy on its own tests. Since host-policy-6 the tests write the live policy's derivatives beside a copy of the committed store, because its typed references resolve against the policy file's directory. |
 | `trace/ledger.jsonl` | The Outcome Ledger: spec-v2 §10.5 records, append-only, never rewritten. |
@@ -23,6 +23,7 @@ itself. Every output it prints carries `Advisory: recommendation only — no dis
 | `trace/policies/host-policy-5.json` | The policy before revision 6 (tiered, free-text production evidence), byte-identical to the one the `sr-policy-6` decisions were bound to (sha256 `47b14000...`). A test fixture, never edited: the host-policy-5 assertions (its table, its routing, the tiers section's routing consequence, its rate and dispatch tests) run on it. It carries no typed reference, so it loads from `trace/policies/`. |
 | `trace/policies/host-policy-6.json` | The policy before revision 7 (tiered, typed evidence, the renamed upstream block `holdshort`), byte-identical to the live policy when `sr-policy-7` started from it (sha256 `4dfbb063...`). A test fixture, never edited: the host-policy-6 assertions (its table, its typed support, its routing, the evidence section's routing consequence, ADR-0003's frozen copy) run on it. Its typed references resolve against the directory that holds `trace/` (the fixture-root rule, E1). |
 | `trace/policies/host-policy-7.json` | The policy before revision 8 (revision 6 plus the three G4 lines), byte-identical to the live policy when the host-policy-8 ratification started from it (sha256 `9ed52225...`). A test fixture, never edited: the host-policy-7 assertions (its diff from revision 6, its routing, G3's grade-entry support) run on it. Its typed references resolve against the directory that holds `trace/` (the fixture-root rule, E1). |
+| `trace/policies/host-policy-8.json` | The policy before revision 9 (revision 8 with amendment A1), byte-identical to the live policy when the host-policy-9 ratification started from it (sha256 `72c6714a...`). A test fixture, never edited: the host-policy-8 assertions (its diff from revision 7, A1, its grade entries, its routing, the fable hold, its table) and the runs-1-3 rate tests run on it. Its typed references resolve against the directory that holds `trace/` (the fixture-root rule, E1). |
 | `trace/outcomes/<task>-<seq>.json` | The §10.3 Outcome objects that outcome records point at. Since host-policy-6 also the outcome store the policy's typed production references resolve against (section 'Calibration-first evidence'). |
 | `trace/calibration-<n>/` | A graded calibration run: `observations.json` (per profile: the pin, fix and review grades, since run 4 a gate grade and each task's category, and the tokens used), `results-table.md`, the lead's notes. Evidence for the qualification rules, read by `rate`, never written to the ledger. |
 | `trace/usage.jsonl` | The usage readings (the subscription's five-hour and seven-day windows) pasted by the lead with `route.mjs usage`. Append-only, never rewritten, separate from the ledger. |
@@ -858,20 +859,159 @@ checks the ratified digest, the ratification line against the ledger and the sto
 proposal on the ratified bytes and none on the amended ones; the routing sweep checks the moves above against both
 revision 7 and the ratified revision 8, with the bounds.
 
+## Fable re-bind on claude-fable-5-2 (host-policy-9)
+
+Host-policy-9 lifts the fable hold of host-policy-8. It re-binds the four `cc-fable-*` profiles to `claude-fable-5-2`
+on the evidence of calibration-4, -9 and -10, as the lead's decisions after the Fable review of 2026-12-01 say
+(`docs/orchestration/2026-11-30-fable-recalibration/HP9-DECISIONS.md`; plan `PLAN.md` section 5). Revision 8, amendment A1
+included, is frozen as `trace/policies/host-policy-8.json` (sha256 `72c6714a...`). Nothing else changes: categories,
+economics, usage windows, harness, authorization, isolation, accounting, `holdshort.revision` and every non-fable profile
+are revision 8's (tested). The prices block gains one row.
+
+**The evidence** (`rate` on the committed trace; every cell n=1, every cell's model `claude-fable-5-2`):
+
+| trace | run id | evidence folder | fable cells | grades |
+|---|---|---|---|---|
+| `calibration-4` | `wf_6ce5465a-ba1` | `docs/evidence/2026-11-29/claude-code-calibration-4/` | medium, high, xhigh | `fix@T3` PASS x3 |
+| `calibration-9` | `wf_30365637-1f4` | `docs/evidence/2026-11-30/claude-code-calibration-9/` (the shared pack) | medium, high, xhigh (pin, fix, review); max (review) | 10 of 10 PASS |
+| `calibration-10` | `wf_11625f49-fa0` | `docs/evidence/2026-11-30/claude-code-calibration-10/` (`moonaliza-t1-u1-wire`) | medium, high, xhigh (pin, fix, review); max (review) | pin and fix 6 of 6 PASS; review 0 of 4 |
+
+**5-1 evidence does not carry over.** The adapter cannot tell a 5-1 line from a 5-2 line: it counts any line matching
+`calibration-<n>: <category> PASS (n=<k>)` as typed support, and an `outcome:` line resolves by profile id only. So every
+evidence line the four profiles held under revision 8 is kept as prose under the prefix `5-1 history: `, which neither
+form reads (the `held 2026-11-29: ...` line stays as written). The 5-2 lines follow: per profile the run-id entry and the
+grade entries of calibration-4, -9 and -10, in run order (`calibration-4: fix@T3 PASS (n=1)`; `calibration-9: pin-tests
+PASS (n=1)`, `calibration-9: fix PASS (n=1)`, `calibration-9: review PASS (n=1)`; `calibration-10: pin-tests PASS (n=1)`,
+`calibration-10: fix PASS (n=1)`, `calibration-10: review FAIL (n=1)`; `cc-fable-max` the two review entries only). The T1
+cells carry tier T1, so their entries are tierless, as in host-policy-8. `rate` now prints the 5-2 cells under the
+profiles and runs 1-3's fable cells, which ran `claude-fable-5-1`, under their protocol key (`fable-high (no policy
+profile)`). It prints no PROPOSAL.
+
+**The profiles:**
+
+| profile | `qualified-for` | `qualified-at` | `headroom-tested` | why |
+|---|---|---|---|---|
+| `cc-fable-medium` | `fix`, `pin-tests` | 2026-12-01 (hold lifted) | 147000 (calibration-4 fix@T3, 146034) | `fix`: two T1 passes on two tasks (rules 2 and 5.3); `pin-tests`: one pass (rule 2); `review` blocked (calibration-10 FAIL) |
+| `cc-fable-high` | `fix`, `pin-tests` | 2026-12-01 (hold lifted) | 228000 (calibration-4 fix@T3, 227915) | the same; loses `review@T1` |
+| `cc-fable-xhigh` | its `@T3` lines on 5-2, without `review@T3` | 2026-10-18 (kept, lead-direct) | 340000 (calibration-4 fix@T3, 339677) | model, Brief tuple and price name 5-2; still not dispatched as a sub-agent |
+| `cc-fable-max` | none (`[]`) | null (still held) | 238000 (its passing calibration-9 review, 237135) | re-bound so the FAIL sits on the profile; the 519281-token calibration-10 review is FAIL-graded and is not taken as tested headroom |
+
+**Review is blocked for all four** (rule 3, and rule 5.4: "blocks them until two later passes at that tier").
+Calibration-9's PASS ran in the same launch window as calibration-10's FAIL (two launches, frozen together and started
+at 21:09Z from one reading), so it is not a later pass. Two later review passes are needed, on two tasks. The judging
+Definition change comes first (its own PR, section 'The judging change' of HP9-DECISIONS.md).
+
+**`cc-fable-xhigh` and `review@T3`.** Rule 5.4 makes a FAIL at tier k a fail for every higher tier, and
+calibration-10's FAIL stands on C-4 whatever the disclosed defects. The lead cannot ratify an exception for its own
+profile, so `review@T3` is dropped (the lead's default; the owner was told on 2026-12-01). Its other seven `@T3` lines
+are kept, reworded as host-declared on 5-2 with the 5-1 lead work as history: they authorise the lead's inline work, and
+dropping them makes `direct` unroutable. The lead-direct profile is exempt from the typed-evidence rule (E3), so its
+calibration lines support no `@T3` entry and are the record.
+
+**The contested grade.** The lenses voted two of the pack README's disclosed real defects not real (C-1 0/3, C-2 1/3).
+Counted real, `cc-fable-medium`'s calibration-10 review would PASS; the others still FAIL on C-4 and C-5. That is
+recorded in the profile's evidence, not applied: the preregistered rule stands for the grade, as for `cc-opus-medium`'s
+calibration-2 review (G-1).
+
+**Headroom is lowered** for medium (172000 -> 147000), high (352000 -> 228000) and xhigh (460000 -> 340000), and set for
+max (230000 -> 238000). "Never lowered" was written for one model; a 5-1 run says nothing about 5-2. Each figure is the
+largest completed 5-2 cell graded PASS, rounded up to the next thousand. This is the lead's decision, with the sweep
+below.
+
+**Price row** `claude-fable-5-2`: input $8.00, output $40.00 per MTok, from the `claude-api` skill's model table,
+re-checked on the pricing page on 2026-11-30. `tools/prices-2.json` has no 5-2 row, so the prices block's `source` names
+this source. The 5-1 row stays as the record of the 5-1 rate; no live profile names it.
+
+**The routing consequence.** A sweep of revision 8 against revision 9 (every category, every tier and undeclared, every
+headroom and median breakpoint of both, one token either side and a point between each pair; with the default
+candidates, the four fable profiles alone, and each one alone) finds these moves, and no other:
+
+- **The lead's price.** Two kinds of bound move, by different amounts:
+  - a delegate's all-in bound carries the brief overhead, 20000 tokens at the lead-direct profile's output rate, so it
+    falls by exactly $0.20 (brief overhead $1.00 -> $0.80); no Fable worker or reviewer is on any delegate route of
+    either revision, so nothing else in a delegate bound changes;
+  - a direct bound is the work alone at the lead's rate (no review, no overhead), so it falls by $10 per Mtok of work:
+    $0.01 at 1000 tokens, $0.15 at the 15000-token limit.
+
+  No route or profile changes but the ones below.
+- **`review` of at most 15000 tokens** lost its direct route (`cc-fable-xhigh` no longer holds `review@T3`). Declared
+  `T1` it delegates to `cc-sonnet-low`; undeclared (it reads `T3`), `T2` or `T3`, it is blocked:
+
+```
+Difficulty:        high-or-ambiguous
+DifficultyTier:    T1
+Route:             delegate
+Profile:           (cc-sonnet-low, claude-code-workflow-subagent, anthropic, <model>, low, workflow-subagent/structured-output@1)
+Reservations:      $0.90 conservative all-in bound, estimate only (work $0.10 + review $0.00 + brief overhead $0.80)
+```
+
+- **A request naming Fable candidates for review** is blocked: each fails Gate 2 with `<id> not qualified for review`
+  (and `cc-fable-max` also on `missing or stale capability fingerprint (qualified-at null)`).
+- **`pin-tests` declared `T1` restricted to Fable candidates** now delegates: to `cc-fable-medium` up to 146999 tokens,
+  then `cc-fable-high` up to 227999 (blocked before). At its 120000 median:
+
+```
+Difficulty:        moderate
+DifficultyTier:    T1
+Route:             delegate
+Profile:           (cc-fable-medium, claude-code-workflow-subagent, anthropic, <model>, medium, workflow-subagent/structured-output@1)
+Reservations:      $5.60 conservative all-in bound, estimate only (work $4.80 + review $0.00 + brief overhead $0.80)
+```
+
+`fix` restricted to Fable candidates stays blocked: the required reviewer is drawn from the candidates, and none holds
+`review`. With the default candidates no Fable delegate wins any route: haiku, sonnet and opus are cheaper wherever they
+are eligible. A `fix` declared `T1` (193000 tokens) still goes to `cc-haiku-high`; `cc-fable-high` is eligible at $10.61.
+
+### How the Fable re-bind was applied (host-policy-9)
+
+- **I1.** Revision 8, amendment A1 included, is frozen as `trace/policies/host-policy-8.json`, the live policy's bytes
+  when this ratification started (sha256 `72c6714a...`). The revision-8 tests run on the fixture.
+- **I2.** The four fable profiles name `claude-fable-5-2`. Every line they held is kept under `5-1 history: `, the
+  `held 2026-11-29` line as written; then the calibration-4, -9 and -10 run-id and grade entries, from the trace.
+- **I3.** `qualified-for`: `fix` and `pin-tests` for medium and high (bare, T1); `[]` for max; xhigh's `@T3` lines without
+  `review@T3`. Review is withheld for all four (rules 3 and 5.4).
+- **I4.** `qualified-at` 2026-12-01 for medium and high (hold lifted); null for max (still held); xhigh's kept. `expires`
+  unchanged. The reviewer of medium, high and max is `host-declared (lead) from calibration-4, calibration-9 and
+  calibration-10 grades (claude-fable-5-2)`; xhigh's is unchanged.
+- **I5.** `headroom-tested` from the largest completed 5-2 cell graded PASS (a lead decision: lowered for three).
+- **I6.** The price row `claude-fable-5-2`, $8 / $40.
+- **I7.** The tests pin these: the diff from revision 8, field by field; every 5-2 grade entry against the trace; no
+  5-1 line left typed; medium's and high's `qualified-for` failing validation without their 5-2 calibration lines; the
+  routing sweep above; max still held, red first; the table below; and `rate` on the committed trace.
+
 ## Qualification table
 
-Status of every row: **host-declared, reviewer: lead, expires 2027-01-15**. The seven profiles whose qualifications
-host-policy-4 adds or removes carry the reviewer `host-declared (lead) from calibration-1, calibration-2 and
-calibration-3 grades` and `qualified-at` 2026-10-18. The other profiles whose qualifications host-policy-3 added or
-changed keep `host-declared (lead) from calibration-1 and calibration-2 grades`; `cc-opus-high`, `cc-fable-high` and
-`cc-fable-xhigh` keep their production qualifications and reviewer (`host-declared (lead), not independent`);
-host-policy-5 re-declares those qualifications at the tier of the units that produced them, with `qualified-at`
-2026-10-18 (section 'Difficulty tiers'). Host-policy-6 requires typed evidence behind every entry of every profile but
-the lead-direct one: each production-derived entry is backed by typed references to accepted outcomes in the store, or
-dropped (section 'Calibration-first evidence'). Host-policy-8 adds calibration run 4's grade entries and the three
-normal- and low-risk T1 qualifications they allow, with `qualified-at` 2026-11-29 (section 'Calibration run 4').
-Every profile gains the entries of each run. None of this is an independent review. Qualification is declared by the host, never inferred from price
-or label (gates.md, 'Qualification, freshness and pre-dispatch binding').
+Status of every row: **host-declared, reviewer: lead, expires 2027-01-15**. None of this is an independent review.
+Qualification is declared by the host, never inferred from price or label (gates.md, 'Qualification, freshness and
+pre-dispatch binding').
+
+Each profile's `reviewer` and `qualified-at` under host-policy-9, the live policy (tested against it):
+
+| reviewer | profiles (`qualified-at`) |
+|---|---|
+| `host-declared (lead), not independent` | `cc-fable-xhigh` (2026-10-18), `cc-opus-high` (2026-11-29) |
+| `host-declared (lead) from calibration-4, calibration-9 and calibration-10 grades (claude-fable-5-2)` | `cc-fable-max` (null), `cc-fable-high` (2026-12-01), `cc-fable-medium` (2026-12-01) |
+| `host-declared (lead) from calibration-1, calibration-2 and calibration-3 grades` | `cc-opus-max` (2026-10-18), `cc-sonnet-xhigh` (2026-10-18), `cc-sonnet-low` (2026-10-18), `cc-haiku-low` (2026-10-18) |
+| `host-declared (lead) from calibration-1 and calibration-2 grades` | `cc-opus-xhigh` (2026-10-18), `cc-opus-medium` (2026-10-18), `cc-sonnet-medium` (2026-10-18), `cc-haiku-medium` (2026-10-18) |
+| `host-declared (lead) from calibration-1 to calibration-8 grades` | `cc-sonnet-high` (2026-11-29), `cc-haiku-high` (2026-11-29) |
+
+How they got there (history; each revision's section has the detail). Host-policy-3 gave the profiles whose
+qualifications it added or changed the reviewer `host-declared (lead) from calibration-1 and calibration-2 grades`;
+host-policy-4 gave the seven it changed (`cc-fable-max`, `cc-fable-medium`, `cc-opus-max`, `cc-sonnet-xhigh`,
+`cc-sonnet-high`, `cc-sonnet-low`, `cc-haiku-low`) `host-declared (lead) from calibration-1, calibration-2 and
+calibration-3 grades` and `qualified-at` 2026-10-18. `cc-opus-high`, `cc-fable-high` and `cc-fable-xhigh` kept their
+production qualifications and reviewer (`host-declared (lead), not independent`), and host-policy-5 re-declared those
+qualifications at the tier of the units that produced them, with `qualified-at` 2026-10-18 (section 'Difficulty
+tiers'). Host-policy-6 requires typed evidence behind every entry of every profile but the lead-direct one: each
+production-derived entry is backed by typed references to accepted outcomes in the store, or dropped (section
+'Calibration-first evidence'). Host-policy-8 added calibration run 4's grade entries and the three normal- and low-risk
+T1 qualifications they allow, with `qualified-at` 2026-11-29, and gave `cc-haiku-high` and `cc-sonnet-high` the reviewer
+`host-declared (lead) from calibration-1 to calibration-8 grades` (section 'Calibration run 4'). Host-policy-9 re-bound
+the four fable profiles to `claude-fable-5-2` on their 5-2 grade entries alone, the 5-1 lines kept as history, with
+`qualified-at` 2026-12-01 for medium and high (section 'Fable re-bind on claude-fable-5-2'). That superseded
+`cc-fable-high`'s 5-1 production qualifications (`review@T1` from the U5 rounds, now `5-1 history`) and the earlier
+reviewers of `cc-fable-max`, `cc-fable-high` and `cc-fable-medium`; `cc-fable-xhigh` kept its reviewer and its
+lead-direct `@T3` lines, reworded on 5-2. Every profile gained the entries of each run.
 
 ### Qualification rules (the lead's, from host-policy-2)
 
@@ -912,8 +1052,8 @@ category, recorded and not qualifying. Each calibrated profile carries the run i
 `evidence`, in the form `calibration-<n>: <category> PASS|FAIL (n=<k>)` (the adapter refuses another form, or a
 category the policy does not have). The four review FAILs (`cc-haiku-low`, `cc-haiku-medium`, `cc-haiku-high`,
 `cc-sonnet-high`) are recorded as fails, and under rule 3 they need two later review passes before any review
-qualification. `cc-opus-high` and `cc-fable-high` keep their production qualifications and gain the calibration
-entries. `headroom-tested` of a profile qualified from calibration-1 is its largest completed calibration run, rounded
+qualification. Under host-policy-2, `cc-opus-high` and `cc-fable-high` kept their production qualifications and gained
+the calibration entries (`cc-fable-high`'s are 5-1 history since host-policy-9). `headroom-tested` of a profile qualified from calibration-1 is its largest completed calibration run, rounded
 up to the next thousand (the host-policy-1 basis: a 91k run gave 92000), and is never lowered. The rules are applied by
 the lead when editing the policy. The adapter checks only the form of the entries; it does not count passes.
 
@@ -1184,7 +1324,38 @@ evidence') under the lead's decisions, which bind where the proposal leaves a ch
   store <dir> is outside the policy file's directory <dir>, and a reference cannot leave it (E1)` and the proposal
   carries no `references`.
 
-### The table (host-policy-8, the live policy)
+### The table (host-policy-9, the live policy)
+
+Revision 9's profiles, in policy order (section 'Fable re-bind on claude-fable-5-2 (host-policy-9)'). Only the four
+fable rows change from the host-policy-8 table below; the calibration-1..3 grades of the fable profiles ran
+`claude-fable-5-1` and are history. A `-` is a cell the profile did not run.
+
+| Profile | Effort | Qualified for | Headroom tested | calibration-4 fix@T3 | calibration-5 / -6 / -7 / -8 build-core / build-tests / research-collect / docs-mechanical | calibration-9 / -10 pin-tests | calibration-9 / -10 fix | calibration-9 / -10 review | Basis (host-policy-9) |
+|---|---|---|---|---|---|---|---|---|---|
+| `cc-fable-xhigh` | xhigh, **direct only** (the lead), up to 15k tokens | build-core@T3, build-ui@T3, build-tests@T3, fix@T3, docs-mechanical@T3, research-collect@T3, pin-tests@T3 | 340k | PASS | - / - / - / - | PASS / PASS | PASS / PASS | PASS / FAIL | lead-direct, exempt from the typed-evidence rule (E3); re-bound to claude-fable-5-2 (tuple and price); `review@T3` dropped (rule 5.4: calibration-10 review FAIL); headroom from its calibration-4 cell (339677 tokens) |
+| `cc-fable-max` | max | none | 238k | - | - / - / - / - | - / - | - / - | PASS / FAIL | re-bound to claude-fable-5-2 with `[]`; **still held** (`qualified-at: null`); review FAIL in calibration-10; headroom from its calibration-9 review (237135 tokens) |
+| `cc-fable-high` | high | fix, pin-tests | 228k | PASS | - / - / - / - | PASS / PASS | PASS / PASS | PASS / FAIL | re-bound to claude-fable-5-2, hold lifted: `fix` (two T1 passes, two tasks), `pin-tests`; `review@T1` dropped (calibration-10 FAIL); headroom from its calibration-4 cell (227915 tokens) |
+| `cc-fable-medium` | medium | fix, pin-tests | 147k | PASS | - / - / - / - | PASS / PASS | PASS / PASS | PASS / FAIL | re-bound to claude-fable-5-2, hold lifted: `fix`, `pin-tests`; `review` blocked (calibration-10 FAIL; a PASS with the disclosed defects counted real, recorded, not applied); headroom from its calibration-4 cell (146034 tokens) |
+| `cc-opus-max` | max | review | 307k | - | - / - / - / - | - / - | - / - | - / - | unchanged from host-policy-8 |
+| `cc-opus-xhigh` | xhigh | review, fix, pin-tests | 246k | PASS | - / - / - / - | - / - | - / - | - / - | unchanged from host-policy-8 |
+| `cc-opus-high` | high | build-ui@T3, build-tests, review@T1, fix@T2, research-collect, docs-mechanical, pin-tests | 2651k | PASS | PASS / PASS / PASS / PASS | - / - | - / - | - / - | unchanged from host-policy-8 |
+| `cc-opus-medium` | medium | fix, pin-tests | 154k | PASS | - / - / - / - | - / - | - / - | - / - | unchanged from host-policy-8 |
+| `cc-sonnet-xhigh` | xhigh | review | 328k | - | - / - / - / - | - / - | - / - | - / - | unchanged from host-policy-8 |
+| `cc-sonnet-high` | high | build-tests, review, fix, research-collect, docs-mechanical, pin-tests | 183k | PASS | PASS / PASS / PASS / PASS | - / - | - / - | - / - | unchanged from host-policy-8 |
+| `cc-sonnet-medium` | medium | fix, pin-tests | 137k | PASS | - / - / - / - | - / - | - / - | - / - | unchanged from host-policy-8 |
+| `cc-sonnet-low` | low | review, fix, pin-tests | 128k | PASS | - / - / - / - | - / - | - / - | - / - | unchanged from host-policy-8 |
+| `cc-haiku-high` | high, no vision | build-tests, fix, research-collect, docs-mechanical, pin-tests | 726k | PASS | PASS / PASS / PASS / PASS | - / - | - / - | - / - | unchanged from host-policy-8 |
+| `cc-haiku-medium` | medium, no vision | fix, pin-tests | 187k | PASS | - / - / - / - | - / - | - / - | - / - | unchanged from host-policy-8 |
+| `cc-haiku-low` | low, no vision | pin-tests | 175k | PASS | - / - / - / - | - / - | - / - | - / - | unchanged from host-policy-8 |
+
+With the current prices and host-policy-9 every request routes as under host-policy-8 but the moves of the
+section's sweep: every delegate bound is $0.20 lower and every direct bound $10 per Mtok of work lower (the lead's 5-2
+price), a `review` of at most 15k tokens delegates
+to `cc-sonnet-low` when declared T1 and is blocked otherwise (no lead-direct `review@T3`), and `pin-tests` declared T1
+restricted to Fable candidates delegates to `cc-fable-medium` or `cc-fable-high`. With the default candidates no Fable
+delegate wins a route. Other work of at most 15k tokens goes direct to the lead.
+
+### The table (host-policy-8, the `trace/policies/host-policy-8.json` fixture)
 
 Revision 8's profiles, in policy order (section 'Calibration run 4 (host-policy-8)'). The calibration-1..3 grades of
 each profile are those of the host-policy-6 table below, unchanged. A `-` is a cell the profile did not run.
@@ -1587,6 +1758,25 @@ the three-in-a-row downward rule, so a ratified downward change is not followed 
 older history (re-review finding SW-5). Ratify by editing the coefficient and `ratified-at` together. Pairs
 of readings with a unit in flight at either reading are skipped as `spanning` (SW-8): a unit's tokens are
 recorded whole at its outcome, so such a pair cannot say what they cost.
+
+## Policy findings (host-policy-9)
+
+Found while re-binding the fable profiles. The lead decides.
+
+1. **Small reviews lost their direct route.** Dropping `review@T3` from the lead-direct profile (rule 5.4) leaves no
+   direct holder of `review`. A review of at most 15000 tokens declared `T1` now delegates to `cc-sonnet-low` (about
+   $0.90 all-in); undeclared (it reads `T3`), `T2` or `T3` it is blocked until two later Fable review passes, or until
+   another profile holds `review` above `T1`. The lead declares the tier of every review.
+2. **"Never lowered" met a model change.** The headroom rule was written for one model. Lowering it for medium, high
+   and xhigh is the lead's reading (a 5-1 run says nothing about 5-2); a later 5-2 run raises it again by the usual rule.
+3. **The lead's price fell, so every bound moved.** The $10/$50 -> $8/$40 change lowers a delegate's all-in bound by
+   $0.20 (the brief overhead, 20000 tokens at the lead's output rate) and a direct bound by $10 per Mtok of work (at
+   most $0.15, at the 15000-token limit). No route or profile changes but the sweep's three moves. The bounds are
+   list-price estimates; the host runs on the subscription.
+4. **Review needs the judging change first.** Two later review passes on two tasks are needed for any Fable profile,
+   and the lenses' reading of "a caller the specification does not define" rejected the wire pack's disclosed defects.
+   The judging Definition change (its own PR) is a precondition of the next review run; that run is then not
+   like-for-like with calibration-10, which is not regraded.
 
 ## Policy findings (host-policy-8)
 

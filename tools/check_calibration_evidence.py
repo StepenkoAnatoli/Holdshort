@@ -591,18 +591,36 @@ def pack_roots() -> list[Path]:
     return [KIT / "subject-pack"] + [Path(p) for p in extra.split(os.pathsep) if p]
 
 
+GIT_TIMEOUT_SECONDS = 60
+
+
+class GitTimeout(Exception):
+    """A git call that did not finish within GIT_TIMEOUT_SECONDS (GPT review of #156): read as "unknown", never as absent."""
+
+
+def _git(*args: str) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, timeout=GIT_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as e:
+        raise GitTimeout(f"git {args[0]} timed out after {GIT_TIMEOUT_SECONDS} s") from e
+
+
 def manifest_at_revision(rel: str, revision) -> tuple[str, bytes | None, str | None]:
     """("found", bytes, None) | ("absent", None, None): the revision is a commit here and holds no such file |
-    ("unknown", None, why): the revision is malformed, or this checkout cannot show it (no such commit, a shallow clone)."""
+    ("unknown", None, why): the revision is malformed, or this checkout cannot show it (no such commit, a shallow clone,
+    a git call that timed out)."""
     if not (isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{7,40}", revision)):
         return "unknown", None, f"the protocol's revision {revision!r} is not a commit id"
-    have = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{revision}^{{commit}}"], capture_output=True, timeout=60)
-    if have.returncode != 0:
-        return "unknown", None, f"the protocol's revision {revision} is not a commit this checkout holds"
-    p = subprocess.run(["git", "-C", str(ROOT), "show", f"{revision}:{rel}"], capture_output=True, timeout=60)
-    if p.returncode == 0:
-        return "found", p.stdout, None
-    listed = subprocess.run(["git", "-C", str(ROOT), "ls-tree", "--name-only", revision, "--", rel], capture_output=True, timeout=60)
+    try:
+        have = _git("cat-file", "-e", f"{revision}^{{commit}}")
+        if have.returncode != 0:
+            return "unknown", None, f"the protocol's revision {revision} is not a commit this checkout holds"
+        p = _git("show", f"{revision}:{rel}")
+        if p.returncode == 0:
+            return "found", p.stdout, None
+        listed = _git("ls-tree", "--name-only", revision, "--", rel)
+    except GitTimeout as e:
+        return "unknown", None, f"{rel} at revision {revision} cannot be read: {e}"
     if listed.returncode == 0 and not listed.stdout.strip():
         return "absent", None, None
     return "unknown", None, f"{rel} at revision {revision} cannot be read"
