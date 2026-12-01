@@ -41,7 +41,7 @@ definition".
 | profile | both runs PASS | one or none |
 |---|---|---|
 | `cc-fable-medium`, `cc-fable-high` | `review` (bare, T1): two later passes on two tasks | review stays blocked; a FAIL is one more fail |
-| `cc-fable-max` | `review`, and the hold lifted (qualified-at set) | stays `[]` and held |
+| `cc-fable-max` | `review`, and the hold lifted (qualified-at set, as qualifying did for medium and high in HP9; the lead's reading at ratification) | stays `[]` and held |
 | `cc-fable-xhigh` | the block lifted, so `review@T3` may be re-declared as the lead's own inline work (E3); the lead's call at ratification | no `review@T3` |
 
 The grade stays the preregistered rule's. A review whose grade turns on a lens vote about a disclosed real defect is
@@ -60,6 +60,10 @@ their `tokens-and-estimates.md`. A 20% margin is added to the Fable cells, and r
 | clustering | 83k | 89k |
 | lenses (105k-110k each) | up to 3 clusters: 945k (547k in calibration-9) | up to 6 clusters: 1.98M (1.65M in calibration-10) |
 | **upper** | **2.12M** | **3.98M** |
+
+The uppers assume the cluster counts above; the kit does not cap them. Calibration-10 made five clusters where its
+plan allowed three. Each cluster past the assumed count adds three lenses, about 0.33M tokens and +0.005 on seven_day.
+The standing stop at seven_day 0.90 is the backstop.
 
 Gate 4 (run 4 LAUNCH section 3): the seven-day headroom is `(0.80 - u) / 0.015` Mtok.
 
