@@ -135,9 +135,10 @@ class Watchdog(unittest.TestCase):
             self.assertNotIn("Traceback", result.stderr)
             self.assertFalse(state.exists(), "nothing ran, so no attempt is recorded")
 
-    def test_state_writes_reach_the_disk_before_the_command_runs(self):
+    def test_each_state_write_flushes_the_file_and_the_directory(self):
         """ADR-0005: `in_flight` must survive a lost machine, so each state write flushes the file before the rename and,
-        on POSIX, the directory after it (second review of ADR-0005: neither was flushed)."""
+        on POSIX, the directory after it (second review of ADR-0005: neither was flushed). The order against the launch
+        is the next test's."""
         import os
         import stat
         synced: list[str] = []
@@ -150,6 +151,32 @@ class Watchdog(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, patch.object(wd.os, "fsync", fsync):
             wd.save_state(Path(td) / "state.json", {"task_id": "t", "attempts": 0, "repairs_used": 0, "history": []})
         self.assertEqual(synced, ["file"] if os.name == "nt" else ["file", "dir"])
+
+    def test_the_in_flight_mark_is_on_disk_before_the_command_starts(self):
+        """The order, not only the calls (GPT review of #164): the write that records in_flight is flushed, file and (on
+        POSIX) directory, before host_execution.run is entered, and the state then on disk carries the mark."""
+        import os
+        import stat
+        events: list = []
+        real_fsync = os.fsync
+
+        def fsync(fd):
+            events.append("dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+            return real_fsync(fd)
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state.json"
+
+            def run(cmd, timeout):
+                events.append(("run", json.loads(state.read_text(encoding="utf-8")).get("in_flight") is not None))
+                return wd.host_execution.Result(0, "ran\n", "", 0.1, False)
+
+            with patch.object(wd.os, "fsync", fsync), patch.object(wd.host_execution, "run", run), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(wd.main(["--task-id", "ordered", "--state", str(state), "--timeout", "10", "--", "cmd"]), 0)
+        launch = events.index(("run", True))
+        self.assertEqual(events[:launch], ["file"] if os.name == "nt" else ["file", "dir"], events)
+        self.assertEqual(events[launch + 1:], ["file"] if os.name == "nt" else ["file", "dir"], "the outcome write")
 
     def test_a_lock_file_this_user_cannot_write_still_serves(self):
         """A lock file left by another user (here: read-only) must not block the task: it is locked through a read-only

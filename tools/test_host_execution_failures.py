@@ -26,6 +26,16 @@ the process that runs the scan:
       was empty before (second review of ADR-0005).
   F9. POSIX: the keeper's file is missing (an incomplete copy of tools/): exit 3, nothing ran, nothing recorded, not a
       task stopped for good as "outcome unknown" (second review of ADR-0005).
+
+Added after GPT's review of #164:
+
+  F10. POSIX, at the watchdog: an OSError after the command started (here from reading the keeper's report) stops the
+       task as "outcome unknown" (exit 2), kills the command, and a second invocation does not start it again. Before,
+       the watchdog took any OSError for "nothing ran": exit 3, the in-flight mark cleared, and the task free to run.
+  F11. POSIX: a keeper that reports late (after the deadline) and then never answers: the run still returns within
+       six grace periods of the deadline, reports the cleanup failed, and the command's group is killed.
+  F12. Windows: the kill-on-close limit cannot be cleared after a normal exit: the result says so in its note, and the
+       detached child the job then ends is indeed gone.
 """
 from __future__ import annotations
 
@@ -44,7 +54,7 @@ TOOLS = ROOT / "tools"
 WINDOWS = os.name == "nt"
 LINUX = sys.platform.startswith("linux")
 sys.path.insert(0, str(TOOLS))
-from test_watchdog_containment import TREE, alive, kill_quietly  # noqa: E402
+from test_watchdog_containment import TREE, alive, gone_within, kill_quietly  # noqa: E402
 
 # runs in a child process: host_execution with the injection the case names, then prints the result as JSON
 HARNESS = r'''
@@ -53,7 +63,7 @@ sys.path.insert(0, sys.argv[1])
 import host_execution as he
 case, d, tree = sys.argv[2], sys.argv[3], sys.argv[4]
 started = time.monotonic()
-cmd = [sys.executable, tree, d, "setsid" if case in ("hidden", "busy") else "plain"]
+cmd = [sys.executable, tree, d, "setsid" if case in ("hidden", "busy") else "detach" if case == "clear-fails" else "plain"]
 pid_seen = []
 if case == "hidden":  # the keeper runs the scan: a keeper whose /proc scan cannot see the grandchild
     fake = os.path.join(d, "hidden_keeper.py")
@@ -81,7 +91,18 @@ if case == "broken-keeper":  # a keeper that fails before it reports, saying why
     he.KEEPER = fake
 if case == "missing-keeper":
     he.KEEPER = os.path.join(d, "no_such_keeper.py")
-if case in ("resume", "resume-terminate", "assign", "kill-on-close"):
+if case == "late-keeper":  # starts the command in its own session, reports half a grace period after the deadline, then
+    fake = os.path.join(d, "late_keeper.py")  # ignores SIGTERM and never reads its control pipe
+    with open(fake, "w") as f:
+        f.write("import json, os, signal, subprocess, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "p = subprocess.Popen(sys.argv[5:], start_new_session=True)\n"
+                "time.sleep(3.5)\n"
+                "os.write(int(sys.argv[1]), (json.dumps({'pid': p.pid}) + '\\n').encode())\n"
+                "while True:\n"
+                "    time.sleep(1)\n")
+    he.KEEPER = fake
+if case in ("resume", "resume-terminate", "assign", "kill-on-close", "clear-fails"):
     real_win32 = he._win32
     real_popen = he.subprocess.Popen
     class Popen(real_popen):
@@ -99,7 +120,11 @@ if case in ("resume", "resume-terminate", "assign", "kill-on-close"):
         def AssignProcessToJobObject(self, *a):
             return 0 if case == "assign" else self._k.AssignProcessToJobObject(*a)
         def SetInformationJobObject(self, *a):
-            return 0 if case == "kill-on-close" else self._k.SetInformationJobObject(*a)
+            set_calls.append(1)
+            if case == "kill-on-close" or (case == "clear-fails" and len(set_calls) > 1):  # clear-fails: setting works,
+                return 0                                                                    # clearing it does not
+            return self._k.SetInformationJobObject(*a)
+    set_calls = []
     def win32():
         c, k, t, a = real_win32()
         return c, K(k), t, a
@@ -109,7 +134,7 @@ if case in ("resume", "resume-terminate", "assign", "kill-on-close"):
 out = {"case": case}
 try:
     r = he.run(cmd, 3.0, grace_s=1.0)
-    out.update(cleanup=r.cleanup, detail=r.cleanup_detail, timed_out=r.timed_out)
+    out.update(cleanup=r.cleanup, detail=r.cleanup_detail, timed_out=r.timed_out, note=r.note)
 except (OSError, he.OutcomeUnknown) as e:
     out.update(error=type(e).__name__, message=str(e))
 out["seconds"] = time.monotonic() - started
@@ -119,6 +144,37 @@ if case == "busy":
     other.kill()
     out["other_status"] = other.wait(timeout=10)
 print(json.dumps(out))
+'''
+
+# runs in a child process: host_watchdog twice on one task; the first run's second read of the keeper's report raises
+# an OSError once the command has written its pid (an I/O error after the launch)
+POSTLAUNCH = r'''
+import json, os, sys, time
+sys.path.insert(0, sys.argv[1])
+import host_execution as he
+import host_watchdog as wd
+d = sys.argv[2]
+real = he._Reports.next
+calls = {"n": 0}
+def next_(self, until):
+    calls["n"] += 1
+    if calls["n"] == 2:
+        for _ in range(500):
+            if os.path.exists(os.path.join(d, "cmd.pid")):
+                break
+            time.sleep(0.02)
+        raise OSError(5, "Input/output error (injected)")
+    return real(self, until)
+he._Reports.next = next_
+code = ("import os, sys, time; d = sys.argv[1]; open(os.path.join(d, 'launches'), 'a').write('x'); "
+        "open(os.path.join(d, 'cmd.pid.tmp'), 'w').write(str(os.getpid())); os.replace(os.path.join(d, 'cmd.pid.tmp'), os.path.join(d, 'cmd.pid')); "
+        "time.sleep(60)")
+argv = ["--task-id", "post", "--state", os.path.join(d, "state.json"), "--timeout", "30",
+        "--escalation-out", os.path.join(d, "esc.json"), "--", sys.executable, "-c", code, d]
+first = wd.main(argv)
+calls["n"] = 99  # no more injection: a second invocation that launched would run normally
+second = wd.main(argv)
+print(json.dumps({"first": first, "second": second}))
 '''
 
 # runs in a child process: host_watchdog twice on one task, with a keeper that starts the command tree (in its own
@@ -264,6 +320,45 @@ class Failures(unittest.TestCase):
         self.assertEqual(r.get("error"), "LaunchError", r)
         self.assertIn("missing or unreadable", r["message"])
         self.assertIsNone(self.grandchild(), "the command ran")
+
+    @unittest.skipIf(WINDOWS, "the keeper is POSIX")
+    def test_f10_an_oserror_after_the_launch_is_outcome_unknown_not_nothing_ran(self):
+        (self.dir / "post.py").write_text(POSTLAUNCH, encoding="utf-8")
+        done = subprocess.run([sys.executable, str(self.dir / "post.py"), str(TOOLS), str(self.dir)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        r = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual((r["first"], r["second"]), (2, 2), done.stderr)
+        self.assertEqual((self.dir / "launches").read_text(), "x", "the command was started again")
+        pid = int((self.dir / "cmd.pid").read_text())
+        self.pids.append(pid)
+        self.assertTrue(gone_within(pid, 10), "the command outlived an error after its launch")
+        state = json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
+        self.assertIn("outcome unknown", state["terminal_reason"])
+        self.assertIn("OSError", state["terminal_reason"])
+        self.assertEqual(state["history"], [])
+        self.assertNotIn("in_flight", state)
+
+    @unittest.skipIf(WINDOWS, "the keeper is POSIX")
+    def test_f11_a_late_silent_keeper_still_returns_within_six_grace_periods(self):
+        r = self.harness("late-keeper", wait=60)
+        self.assertIsNotNone(r, "the run did not return")
+        self.assertTrue(r.get("timed_out"), r)
+        self.assertEqual(r["cleanup"], "failed", r)
+        self.assertIn("did not report its cleanup", r["detail"])
+        self.assertLessEqual(r["seconds"], 3.0 + 6 * 1.0 + 0.5, r)  # the harness: a 3 s deadline, 1 s grace periods
+        child, grand = int((self.dir / "child.pid").read_text()), self.grandchild()
+        self.pids.append(child)
+        self.assertTrue(gone_within(child, 10) and gone_within(grand, 10), "the command's group outlived the run")
+
+    @unittest.skipUnless(WINDOWS, "Job Objects are Windows")
+    def test_f12_a_kill_on_close_limit_that_cannot_be_cleared_is_noted(self):
+        r = self.harness("clear-fails", wait=60)
+        self.assertIsNotNone(r, "the run did not return")
+        self.assertFalse(r.get("timed_out"), r)
+        self.assertIn("could not be cleared", r.get("note", ""), r)
+        grand = self.grandchild()
+        self.assertIsNotNone(grand, "the detached child never started")
+        self.assertTrue(gone_within(grand, 10), "the note says the job ended the detached child, but it lives")
 
     @unittest.skipUnless(WINDOWS, "Job Objects are Windows")
     def test_f7_a_job_without_kill_on_close_is_refused_and_nothing_runs(self):

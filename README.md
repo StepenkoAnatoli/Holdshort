@@ -218,8 +218,11 @@ keeper process ended early), the task stops with `outcome unknown: ...`
 | `3` | Invalid configuration, unreadable state, a command that cannot be launched, or another supervisor already running this task; execution is refused. |
 
 This tool supervises one command per invocation. A host integration must supply
-current budget counters and enforce model dispatch, reservations, and descendant
-process cleanup. The example is a local supervision demonstration.
+current budget counters and enforce model dispatch and reservations. The
+supervisor ends the command's process tree on a timeout and on its own death,
+within the platform limits above (on macOS, a descendant that leaves the process
+group survives; descendants left by a command that exits normally are not
+killed). The example is a local supervision demonstration.
 
 ## Use Holdshort in a coding-agent host
 

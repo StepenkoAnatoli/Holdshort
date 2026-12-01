@@ -480,6 +480,8 @@ def _run_locked(args, cmd: list[str]) -> int:
         safe_print(f"host_watchdog: FAIL-CLOSED — {what} ({e})", file=sys.stderr)
         return 3
     state.pop("in_flight")
+    if result.note:  # beside the outcome, never instead of it (Windows: kill-on-close could not be cleared)
+        safe_print(f"host_watchdog: note — {result.note}", file=sys.stderr)
     proc = subprocess.CompletedProcess(cmd, result.returncode, sanitize(result.stdout), sanitize(result.stderr))
     elapsed = result.elapsed
 

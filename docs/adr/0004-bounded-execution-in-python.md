@@ -56,16 +56,16 @@ skipped by platform: W4f is Linux only, W4w Windows only, and W3, W4 and W9 POSI
      replaced, universal newlines); elapsed time; whether it timed out; and on timeout the cleanup state and its
      detail.
    - **Containment and cleanup by platform:**
-     - Linux: a new session, and the supervisor as a child subreaper, so a descendant that left the group is still
-       found. Cleanup is verified only when the kernel reports the supervisor has no child left (`waitid` with
-       `WNOWAIT`): as a subreaper, no child means no descendant. An empty `/proc` scan is not taken for proof. A
-       supervisor that had a child before the command reports "not verified". (Since ADR-0005 a keeper process is the
-       subreaper and runs this cleanup, so the supervisor's own children no longer matter.)
+     - Linux: a new session for the command, and a keeper process (ADR-0005) between the supervisor and the command
+       as the child subreaper, so a descendant that left the group is still found. The keeper runs the cleanup, and it
+       is verified only when the kernel reports the keeper has no child left (`waitid` with `WNOWAIT`): as a
+       subreaper, no child means no descendant. An empty `/proc` scan is not taken for proof. (Before ADR-0005 the
+       supervisor was the subreaper, and a supervisor with a child of its own reported "not verified".)
      - Windows: a Job Object, assigned while the command is suspended. Breakaway is refused. Cleanup is verified. A
        command that cannot be assigned or resumed is terminated unrun within a bounded wait.
      - macOS: the process group only. Cleanup is not verified.
    - **No wait without a limit.** A run returns at most five grace periods past its deadline on POSIX (six since
-     ADR-0005, for a keeper that reports late) and four on
+     ADR-0005: one for a keeper that reports late, four for its cleanup and report, one for the end of the run) and four on
      Windows, whatever a descendant holds open.
 4. **Repositioning Holdshort is not decided here.** Today Holdshort is "a routing policy: advisory and stateless"
    (README). Becoming "a reliability and control system for AI coding agents" changes what the project is, and that

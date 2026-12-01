@@ -34,8 +34,9 @@ Output: each stream is read in chunks and only its last TAIL_BYTES are kept, so 
 command writes. The kept bytes are decoded as subprocess's text mode decodes them (the default text encoding, errors
 replaced, universal newlines). Nothing waits without a limit: a run returns at most six grace periods after its
 deadline on POSIX (one for a late first report from the keeper, four for its SIGTERM, SIGKILL, sweep and cleanup
-report, one for the readers and the keeper to finish) and four on Windows (the job, the process, the readers), and a
-descendant that still holds a pipe after a failed cleanup is reported, not waited for.
+report, and one in all for the keeper and the readers to finish, the keeper's own group killed after three quarters of
+it) and four on Windows (the job, the process, the readers), and a descendant that still holds a pipe after a failed
+cleanup is reported, not waited for.
 
 After a command that exits normally, descendants it left running are not killed (as before this module): only a
 timeout, or the death of this process, terminates the tree.
@@ -85,6 +86,7 @@ class Result:
     timed_out: bool
     cleanup: str = ""  # "" when nothing had to be terminated; else VERIFIED, NOT_VERIFIED or FAILED
     cleanup_detail: str = ""
+    note: str = ""  # something the caller should report beside the outcome (Windows: kill-on-close could not be cleared)
 
     def cleanup_summary(self) -> str:
         if self.cleanup == VERIFIED:
@@ -318,33 +320,66 @@ def _tell(fd: int, line: str) -> None:
         pass
 
 
-def _finish(keeper: subprocess.Popen, control: int, reports: _Reports, out: _Tail, err: _Tail, grace_s: float, *,
-            done: bool) -> None:
-    """End the run with the keeper. done=True: the run is over, "done" lets the keeper exit and leave alone whatever
-    still runs. done=False: the control pipe closes without "done", and the keeper kills what it started, as it would if
-    this process died. Either way one grace period at most for the readers and the keeper, then the keeper is killed."""
-    end = time.monotonic() + grace_s
-    if done:
-        _tell(control, "done")
-    os.close(control)
+def _close(fd: int) -> None:
     try:
-        keeper.wait(timeout=max(0.0, end - time.monotonic()))
-    except subprocess.TimeoutExpired:
+        os.close(fd)
+    except OSError:
         pass
-    if not done or keeper.poll() is None:
-        # the keeper's own process group: the keeper, and anything it started without a session of its own (a real
-        # keeper starts the command in its own session, so the command is not in it)
-        _signal_group(keeper.pid, signal.SIGKILL)
+
+
+class _KeeperRun:
+    """One run through the keeper: its two pipes, its output readers, and the one way the run ends (finish)."""
+
+    def __init__(self, keeper: subprocess.Popen, control: int, reports: _Reports, out: _Tail, err: _Tail, grace_s: float):
+        self.keeper, self.control, self.reports, self.out, self.err, self.grace_s = keeper, control, reports, out, err, grace_s
+        self.pgid: int | None = None  # the command's process group, once the keeper reports it
+        self.finished = False
+        self.nothing_ran = False  # set only on the keeper's explicit report that the command could not start
+
+    def finish(self, *, done: bool) -> None:
+        """End the run with the keeper, in one grace period at most. done=True: the run is over, and "done" lets the
+        keeper exit and leave alone whatever still runs. done=False: the control pipe closes without "done", and the
+        keeper kills what it started, as it would if this process died. The keeper gets three quarters of the grace
+        period to exit; then its own process group is killed (the command, in a session of its own, is not in it) and
+        the rest of the period goes to the keeper's exit and the readers."""
+        if self.finished:
+            return
+        self.finished = True
+        end = time.monotonic() + self.grace_s
         try:
-            keeper.wait(timeout=grace_s)
+            if done:
+                _tell(self.control, "done")
+        finally:
+            _close(self.control)
+        try:
+            self.keeper.wait(timeout=max(0.0, end - self.grace_s / 4 - time.monotonic()))
         except subprocess.TimeoutExpired:
             pass
-    out.join(end - time.monotonic())
-    err.join(end - time.monotonic())
-    os.close(reports.fd)
-    for stream, tail in ((keeper.stdout, out), (keeper.stderr, err)):
-        if not tail.thread.is_alive():
-            stream.close()  # a reader still blocked on a held pipe keeps its fd until this process exits
+        if not done or self.keeper.poll() is None:
+            _signal_group(self.keeper.pid, signal.SIGKILL)
+            try:
+                self.keeper.wait(timeout=max(0.0, end - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pass
+        self.out.join(end - time.monotonic())
+        self.err.join(end - time.monotonic())
+        _close(self.reports.fd)
+        for stream, tail in ((self.keeper.stdout, self.out), (self.keeper.stderr, self.err)):
+            if not tail.thread.is_alive():
+                stream.close()  # a reader still blocked on a held pipe keeps its fd until this process exits
+
+    def abort(self) -> None:
+        """Containment after an unexpected failure: kill the command's group if it is known, and end the run without
+        "done", so the keeper kills the tree; if the run had already begun to finish, kill the keeper's group too."""
+        if self.pgid is not None:
+            _signal_group(self.pgid, signal.SIGKILL)
+        if self.finished:
+            _signal_group(self.keeper.pid, signal.SIGKILL)
+            return
+        try:
+            self.finish(done=False)
+        except Exception:  # noqa: BLE001 - containment is best effort here; the caller reports the outcome unknown
+            _signal_group(self.keeper.pid, signal.SIGKILL)
 
 
 def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float) -> Result:
@@ -370,24 +405,42 @@ def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float
     finally:
         os.close(report_w)
         os.close(control_r)
-    reports = _Reports(report_r)
-    out, err = _Tail(keeper.stdout.fileno(), tail_bytes), _Tail(keeper.stderr.fileno(), tail_bytes)
+    # From here the keeper runs, and the command may: an unexpected failure is never "nothing ran" (GPT review of #164)
+    run = _KeeperRun(keeper, control_w, _Reports(report_r), None, None, grace_s)
+    try:
+        run.out, run.err = _Tail(keeper.stdout.fileno(), tail_bytes), _Tail(keeper.stderr.fileno(), tail_bytes)
+        return _supervise(run, started, deadline, timeout_s)
+    except OutcomeUnknown:
+        raise
+    except BaseException as e:
+        if run.nothing_ran and isinstance(e, OSError):
+            raise  # the keeper's own report: the command did not start
+        run.abort()
+        if not isinstance(e, Exception):
+            raise  # KeyboardInterrupt and the like: the caller stops, and its in_flight mark says the run was cut
+        raise OutcomeUnknown(f"an unexpected {type(e).__name__} after the keeper started ({e}); the command may have run: "
+                             "the keeper was told to kill what it started"
+                             + (f", and the command's process group {run.pgid} was killed" if run.pgid else "")) from e
 
+
+def _supervise(run: _KeeperRun, started: float, deadline: float, timeout_s: float) -> Result:
+    grace_s, reports, out, err = run.grace_s, run.reports, run.out, run.err
     first = reports.next(deadline + grace_s)
     if first and first.get("error"):  # the keeper could not start the command: nothing ran
-        _finish(keeper, control_w, reports, out, err, grace_s, done=True)
+        run.nothing_ran = True
+        run.finish(done=True)
         e = OSError(first.get("errno"), first.get("strerror"), first.get("filename"))
         if first["error"] == "FileNotFoundError":
             raise FileNotFoundError(e.errno, e.strerror, e.filename)
         raise LaunchError(str(e))
     if not (first and type(first.get("pid")) is int):
-        _finish(keeper, control_w, reports, out, err, grace_s, done=False)
+        run.finish(done=False)
         why = "ended" if first == {} else "did not answer within the deadline and one grace period"
         said = err.text().strip()[-500:]  # before the command starts, the keeper's stderr is its own
         raise OutcomeUnknown(f"the keeper {why} before saying whether the command started; it was told to kill what it "
                              "started and its own process group was killed, but a command it started may still run"
                              + (f"; the keeper's stderr: {said}" if said else ""))
-    pgid = first["pid"]
+    run.pgid = pgid = first["pid"]
 
     returncode, timed_out = None, False
     report = reports.next(deadline)
@@ -397,7 +450,7 @@ def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float
         returncode = report["exit"]
     else:  # the keeper failed or ended while the command ran: nothing will now kill the tree but this
         _signal_group(pgid, signal.SIGKILL)
-        _finish(keeper, control_w, reports, out, err, grace_s, done=False)
+        run.finish(done=False)
         crash = f" ({report['crash']})" if isinstance(report.get("crash"), str) else ""
         raise OutcomeUnknown(f"the keeper ended while the command ran{crash}; the command's process group {pgid} was "
                              "killed, and a descendant that left it may still run")
@@ -410,7 +463,7 @@ def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float
         timed_out = True
     cleanup, detail = "", ""
     if timed_out:
-        _tell(control_w, f"terminate {grace_s!r}")
+        _tell(run.control, f"terminate {grace_s!r}")
         until = time.monotonic() + 4 * grace_s  # the keeper's SIGTERM, SIGKILL and sweep, and its report
         while True:
             report = reports.next(until)
@@ -428,7 +481,7 @@ def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float
             detail = (f"the keeper did not report its cleanup{crash}; the command's process group was killed, and a "
                       "descendant that left it may still run")
             break
-    _finish(keeper, control_w, reports, out, err, grace_s, done=True)
+    run.finish(done=True)
     return Result(returncode, out.text(), err.text(), elapsed, timed_out, cleanup, detail)
 
 
@@ -593,14 +646,34 @@ def run(cmd: list[str], timeout_s: float, *, tail_bytes: int = TAIL_BYTES, grace
     """Run `cmd` (an argument list, never a shell string) until it exits or `timeout_s` passes (equality expires).
 
     Raises FileNotFoundError when the command does not exist, and LaunchError when it cannot be launched or contained;
-    in both cases nothing ran. Raises OutcomeUnknown (POSIX) when the keeper ended or stopped answering before it
-    reported: the command may have run. Never returns before the readers are done or the bounded waits have passed.
+    in both cases nothing ran, and these are the only OSErrors it raises. Raises OutcomeUnknown when the command may
+    have run and its outcome is not known: the keeper ended or stopped answering, or any unexpected error came after
+    the keeper started (POSIX) or the command was resumed (Windows); what could be found was killed first. Never returns
+    before the readers are done or the bounded waits have passed.
     """
     if not WINDOWS:
         return _run_posix(cmd, timeout_s, tail_bytes, grace_s)
     started = time.monotonic()
     deadline = started + timeout_s
-    proc, job = _spawn_windows(cmd)
+    proc, job = _spawn_windows(cmd)  # LaunchError before the command's first instruction: nothing ran
+    try:
+        result = _supervise_windows(proc, job, started, deadline, timeout_s, tail_bytes, grace_s)
+    except BaseException as e:
+        # the command was resumed, so it may have run: end the job (every process in it), close it, and never report
+        # "nothing ran" (GPT review of #164)
+        k32 = _win32()[1]
+        k32.TerminateJobObject(job, 1)
+        k32.CloseHandle(job)
+        if not isinstance(e, Exception):
+            raise
+        raise OutcomeUnknown(f"an unexpected {type(e).__name__} after the command was resumed ({e}); the command may have "
+                             "run: its Job Object was terminated and closed") from e
+    _win32()[1].CloseHandle(job)  # this process's only handle; the limit was cleared above unless the result notes otherwise
+    return result
+
+
+def _supervise_windows(proc: subprocess.Popen, job, started: float, deadline: float, timeout_s: float, tail_bytes: int,
+                       grace_s: float) -> Result:
     out, err = _Tail(proc.stdout.fileno(), tail_bytes), _Tail(proc.stderr.fileno(), tail_bytes)
     timed_out = False
     try:
@@ -612,17 +685,17 @@ def run(cmd: list[str], timeout_s: float, *, tail_bytes: int = TAIL_BYTES, grace
     elapsed = time.monotonic() - started
     if elapsed >= timeout_s:
         timed_out = True
-    cleanup, detail = "", ""
-    try:
-        if timed_out:
-            cleanup, detail = _terminate_windows(proc, job, grace_s)
-            out.join(grace_s)
-            err.join(grace_s)
-    finally:
-        if not timed_out:
-            _kill_on_close(job, False)  # a normal end leaves detached children running, as before
-        _win32()[1].CloseHandle(job)
+    cleanup, detail, note = "", "", ""
+    if timed_out:
+        cleanup, detail = _terminate_windows(proc, job, grace_s)
+        out.join(grace_s)
+        err.join(grace_s)
+    # a normal end leaves detached children running, as before: the kill-on-close limit is cleared before the job is
+    # closed. When Windows refuses to clear it, closing the job ends them, and the result says so (GPT review of #164)
+    if not timed_out and not _kill_on_close(job, False):
+        note = (f"the Job Object's kill-on-close limit could not be cleared (error {_win32()[0].get_last_error()}): closing "
+                "it ended any process the command left running")
     for stream, tail in ((proc.stdout, out), (proc.stderr, err)):
         if not tail.thread.is_alive():
             stream.close()  # a reader still blocked on a held pipe keeps its fd until this process exits
-    return Result(proc.poll(), out.text(), err.text(), elapsed, timed_out, cleanup, detail)
+    return Result(proc.poll(), out.text(), err.text(), elapsed, timed_out, cleanup, detail, note)

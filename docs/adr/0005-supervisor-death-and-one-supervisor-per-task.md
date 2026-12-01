@@ -126,6 +126,25 @@ runners carry it. Three more close gaps in the tests rather than bugs, and pass 
 - C4 now holds the first command until the second invocation has returned, instead of a fixed 4 s that Windows' lock
   retry window could have overlapped.
 
+GPT's review of the pull request found three more, now closed:
+- **An OSError after the launch was taken for "nothing ran".** The watchdog clears `in_flight` and exits 3 on any
+  `OSError` from `host_execution.run`. A failure after the keeper started (reading its report, closing a pipe) could
+  therefore erase the mark of an attempt that may have run. Now `run` raises only `FileNotFoundError` and
+  `LaunchError`, both meaning nothing ran, as `OSError`s. Every unexpected error after the keeper started (POSIX), or
+  after the command was resumed (Windows), kills what can be found and becomes `OutcomeUnknown`. F10 injects an
+  `OSError` after the launch: exit 2, the command dead, no second launch. It failed on the reviewed head with exit 3.
+- **The six-grace-period bound.** The end of a run could take two grace periods (wait for the keeper, kill it, wait
+  again), seven in all. It now takes one in all: three quarters for the keeper to exit, then its group is killed. F11
+  (a keeper that reports after the deadline and never answers) checks the bound. The seventh period needed a killed
+  keeper that did not die, so F11 guards the bound rather than reproducing a breach.
+- **Windows: kill-on-close not cleared.** When the limit cannot be cleared after a normal exit, closing the job ends
+  the processes the command left running. The result now carries a `note` saying so, and the watchdog prints it. F12
+  injects the failure (Windows CI).
+
+The same review strengthened two tests. C4 now waits for the first command to say it is running, not for the state
+file. A new watchdog test shows the `in_flight` write is flushed before `host_execution.run` is entered. The README no
+longer assigns descendant cleanup to the host.
+
 `tools/test_host_execution_failures.py` also has F7 (Windows: a job without the kill-on-close limit is refused, and
 the command is never created); F1 now injects its fault into the keeper, and F5 expects a verified cleanup for a
 supervisor with another child. `tools/test_host_watchdog.py` adds the invalid `in_flight` shapes and a launch failure

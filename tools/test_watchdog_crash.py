@@ -160,13 +160,16 @@ class Crash(unittest.TestCase):
         self.assertFalse(marker.exists())
 
     def test_c4_a_second_supervisor_on_a_running_task_refuses(self):
-        done, go = self.dir / "first-done", self.dir / "go"
-        # the first command runs until the test says go, after the second invocation returned (no race with Windows'
-        # lock retry window); it gives up after 60 s so that a failing test still ends
+        done, go, running = self.dir / "first-done", self.dir / "go", self.dir / "first-running"
+        # the first command says it is running, then waits until the test says go, after the second invocation returned
+        # (no race with Windows' lock retry window); it gives up after 60 s so that a failing test still ends
         first = self.start("shared", 120, [sys.executable, "-c",
-                                           f"import os, time\nfor _ in range(1200):\n    if os.path.exists({str(go)!r}): break\n"
+                                           f"import os, time\nopen({str(running)!r}, 'w').write('yes')\n"
+                                           f"for _ in range(1200):\n    if os.path.exists({str(go)!r}): break\n"
                                            f"    time.sleep(0.05)\nopen({str(done)!r}, 'w').write('ok')"])
-        self.assertTrue(wait_for(self.state, 20), "the first supervisor recorded nothing before launching")
+        # the second supervisor starts only once the first one's command is running (GPT review of #164: the state
+        # file appears before the launch, so waiting for it could test a supervisor that had not launched yet)
+        self.assertTrue(wait_for(running, 30), "the first supervisor's command never started")
         marker = self.dir / "second-ran"
         r = self.run_once("shared", [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"], "second")
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
