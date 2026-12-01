@@ -79,11 +79,11 @@ skipped by platform: W4f is Linux only, W4w Windows only, and W3, W4 and W9 POSI
 | child spawns child | W1 | pass on all three |
 | a grandchild ignores graceful termination | W3 | pass on Linux and macOS; Windows has no graceful signal (the job is terminated) |
 | massive stdout | W6 (256 MiB, peak below 128 MiB) | pass on all three |
-| massive stderr | the same per-stream reader; no separate test | **not tested on its own** |
+| massive stderr | W6e (256 MiB on stderr, a failed attempt; peak below 128 MiB, the tail kept) | pass (added after #161) |
 | invalid command: not executable | W9 (`PermissionError`, exit 3, no attempt recorded; it exited 1 before #159) | pass on Linux and macOS; Windows not tested |
-| invalid command: missing executable | `FileNotFoundError` exit 3, a handler that predates #159 (`host_watchdog.py` at `9f69e21`) and is kept | **not tested** |
+| invalid command: missing executable | `FileNotFoundError` exit 3, a handler that predates #159 (`host_watchdog.py` at `9f69e21`) and is kept; `test_a_missing_executable_fails_closed_with_exit_3` | pass (added after #161) |
 | invalid JSON | not applicable: the watchdog takes command-line arguments, not a JSON request | — |
-| invalid timeout or limit | the watchdog's configuration checks (exit 3, nothing launched): `test_host_watchdog.py` tests the cash and call limits; `--timeout` of 0, a negative or a non-finite value is refused by the code | limits pass; **the timeout check is not tested** |
+| invalid timeout or limit | the watchdog's configuration checks (exit 3, nothing launched): `test_host_watchdog.py` tests the cash and call limits and `--timeout` of 0, a negative, NaN, an infinity, a non-number and an empty value. A usage error (a non-number, an unknown option, a missing `--timeout`) exited 2, argparse's code and this tool's "terminal stop"; it is exit 3 since the test-gap PR | pass |
 | the supervisor is interrupted | not met: a watchdog killed with SIGKILL (or SIGTERM, which has no handler) leaves the tree running, as before | **gap** |
 | concurrent executions | W8 | pass on all three |
 | secret-shaped output | W7 (the tail is redacted in the state and the package) | pass on all three |
