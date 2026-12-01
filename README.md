@@ -179,6 +179,23 @@ Keep the state files as the record of each task. The supervisor refuses further
 execution from a terminal state. For new work, choose a new task ID and a new
 state path; do not reset or discard the old counters.
 
+On a timeout the supervisor terminates the command's whole process tree
+(`tools/host_execution.py`), and the terminal reason states only the cleanup it
+could verify:
+
+| Platform | How the tree is contained | Reason on timeout |
+|---|---|---|
+| Linux | own process group; the supervisor is a child subreaper, so a descendant that calls `setsid` is still found | `process tree killed, cleanup verified` |
+| Windows | a Job Object, assigned before the command runs | `process tree killed, cleanup verified` |
+| macOS | own process group; a descendant that leaves it cannot be seen | `process group killed, cleanup not verified (...)` |
+
+A tree that survives is reported as `cleanup FAILED (...)`. Captured output is
+bounded: the last 1 MiB of each stream is kept. A command that cannot be
+launched (missing, not executable, or not containable) exits `3` and records no
+attempt. Descendants left running by a command that exits normally are not
+killed. `tools/test_watchdog_containment.py` proves each row on Linux, macOS and
+Windows CI.
+
 | Exit code | Meaning |
 | --- | --- |
 | `0` | The supervised command succeeded. The host still owns the task's full acceptance checks. |

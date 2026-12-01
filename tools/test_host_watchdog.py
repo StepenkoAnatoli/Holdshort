@@ -3,7 +3,8 @@
 
 Invariants (each a real loop-prevention failure mode, HITL §6/§9 after the 2026-10-12
 tightening to ONE repair total per original task, plan R01/R02/R03):
-  H1. wall-clock timeout kills the session and escalates (exit 2 + package)
+  H1. wall-clock timeout kills the command tree and escalates (exit 2 + package); what a timeout leaves
+      running, and the output bound, are tools/test_watchdog_containment.py's
   H2. success exits 0 and is recorded
   H3. first failure exits 1 (repair consumed); second DISTINCT failure exits 2 with the
       repair-cap reason — there is no second cycle, CI or otherwise, without a fresh task
@@ -181,7 +182,7 @@ class Watchdog(unittest.TestCase):
             ]
             state.write_text(json.dumps({"task_id": "legacy", "attempts": 2,
                                          "repairs_used": 1, "history": history}))
-            with patch.object(wd.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "ok", "")):
+            with patch.object(wd.host_execution, "run", return_value=wd.host_execution.Result(0, "ok", "", 0.1, False)):
                 with redirect_stdout(io.StringIO()):
                     result = wd.main(["--task-id", "legacy", "--state", str(state),
                                       "--timeout", "10", "--", "synthetic-command"])
@@ -237,7 +238,7 @@ class Watchdog(unittest.TestCase):
             ]
             state.write_text(json.dumps({"task_id": "bounded", "attempts": 2, "repairs_used": 1,
                                          "history": history, "repair_pending": True}))
-            with patch.object(wd.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "ok", "")):
+            with patch.object(wd.host_execution, "run", return_value=wd.host_execution.Result(0, "ok", "", 0.1, False)):
                 with redirect_stdout(io.StringIO()):
                     result = wd.main(["--task-id", "bounded", "--state", str(state),
                                       "--timeout", "10", "--", "synthetic-command"])

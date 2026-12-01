@@ -25,6 +25,12 @@ Checks (in order):
                                              no-progress escalation, needs-human package);
                                              its hermetic test joins the gate so the HITL
                                              contract cannot rot unseen.
+  N+5a. tools/test_watchdog_containment.py — what a watchdog timeout leaves running (the whole
+                                             command tree, setsid escapes on Linux), its memory on
+                                             large output, and a command that cannot launch.
+  N+5b. tools/test_host_execution_failures.py — host_execution's failure paths by injection: an
+                                             empty /proc scan is never "verified", and a Windows
+                                             setup failure is terminated within a bounded wait.
   N+6. tools/test_task_ids.py               — task-id mint/format/entropy/uniqueness
                                              semantics + live-scope collision checks.
   N+7. tools/test_host_dry_run.py            — two-parallel-worker lifecycle proof
@@ -134,6 +140,8 @@ CHECKS = [
     ("app_db_secrets", [sys.executable, "tools/check_app_db_secrets.py"]),
     ("test_redact_text", [sys.executable, "tools/test_redact_text.py"]),
     ("test_host_watchdog", [sys.executable, "tools/test_host_watchdog.py"]),
+    ("test_watchdog_containment", [sys.executable, "tools/test_watchdog_containment.py"]),
+    ("test_host_execution_failures", [sys.executable, "tools/test_host_execution_failures.py"]),
     ("test_usage_snapshot", [sys.executable, "tools/test_usage_snapshot.py"]),
     ("test_usage_attribution", [sys.executable, "tools/test_usage_attribution.py"]),
     ("test_model_comparison", [sys.executable, "tools/test_model_comparison.py"]),
