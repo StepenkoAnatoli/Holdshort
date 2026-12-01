@@ -388,8 +388,15 @@ def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float
                           "was not run")
     started = time.monotonic()
     deadline = started + timeout_s
-    report_r, report_w = os.pipe()
-    control_r, control_w = os.pipe()
+    made: list[int] = []
+    try:
+        report_r, report_w = os.pipe()
+        made += [report_r, report_w]
+        control_r, control_w = os.pipe()
+    except OSError as e:  # before the keeper exists: nothing ran (GPT review of #164)
+        for fd in made:
+            _close(fd)
+        raise LaunchError(f"cannot create the keeper's pipes ({e}); the command was not run") from e
     # Python may set LC_CTYPE while the keeper starts (PEP 538 locale coercion, which -E stops PYTHONCOERCECLOCALE from
     # turning off): the keeper restores this process's value for the command, so the command sees the same environment
     lc_ctype = json.dumps(os.environ.get("LC_CTYPE"))
@@ -596,6 +603,12 @@ def _spawn_windows(cmd: list[str]):
         raise LaunchError(f"cannot make the Job Object kill its processes when this process dies (error {error}); not run")
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x4)  # CREATE_SUSPENDED
+    except FileNotFoundError:
+        k32.CloseHandle(job)
+        raise  # the command does not exist: nothing ran
+    except OSError as e:  # any other failure to create it (not executable, no resources): nothing ran (GPT review of #164)
+        k32.CloseHandle(job)
+        raise LaunchError(f"cannot create the command ({e}); not run") from e
     except BaseException:
         k32.CloseHandle(job)
         raise

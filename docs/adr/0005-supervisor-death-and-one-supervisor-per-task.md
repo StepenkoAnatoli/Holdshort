@@ -141,6 +141,12 @@ GPT's review of the pull request found three more, now closed:
   the processes the command left running. The result now carries a `note` saying so, and the watchdog prints it. F12
   injects the failure (Windows CI).
 
+GPT's re-review found the contract's other half open: two failures before anything runs escaped as raw `OSError`s,
+not `LaunchError`. One was a Windows command that cannot be created (a `PermissionError`), the other a keeper pipe that
+cannot be made on POSIX. Both are now `LaunchError`; the job handle, or the first pipe, is closed. F13 covers both. The
+POSIX case failed on the re-reviewed head with a raw `OSError`; the Windows case runs on Windows CI. A watchdog test,
+and F12 through the watchdog on Windows, show the note is printed.
+
 The same review strengthened two tests. C4 now waits for the first command to say it is running, not for the state
 file. A new watchdog test shows the `in_flight` write is flushed before `host_execution.run` is entered. The README no
 longer assigns descendant cleanup to the host.

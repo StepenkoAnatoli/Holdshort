@@ -178,6 +178,20 @@ class Watchdog(unittest.TestCase):
         self.assertEqual(events[:launch], ["file"] if os.name == "nt" else ["file", "dir"], events)
         self.assertEqual(events[launch + 1:], ["file"] if os.name == "nt" else ["file", "dir"], "the outcome write")
 
+    def test_a_note_from_the_executor_is_printed_beside_the_outcome(self):
+        """host_execution's note (Windows: kill-on-close could not be cleared) reaches the host: printed, and the outcome
+        unchanged (GPT review of #164)."""
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state.json"
+            note = "the Job Object's kill-on-close limit could not be cleared (error 5): closing it ended any process"
+            result = wd.host_execution.Result(0, "ran\n", "", 0.1, False, note=note)
+            err = io.StringIO()
+            with patch.object(wd.host_execution, "run", lambda cmd, timeout: result), redirect_stderr(err), \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(wd.main(["--task-id", "noted", "--state", str(state), "--timeout", "10", "--", "cmd"]), 0)
+            self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["history"][0]["outcome"], "success")
+        self.assertIn(f"host_watchdog: note — {note}", err.getvalue())
+
     def test_a_lock_file_this_user_cannot_write_still_serves(self):
         """A lock file left by another user (here: read-only) must not block the task: it is locked through a read-only
         descriptor (second review of ADR-0005). As root on POSIX the mode is not enforced, so CI's runners carry it."""

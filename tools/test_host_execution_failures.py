@@ -35,7 +35,10 @@ Added after GPT's review of #164:
   F11. POSIX: a keeper that reports late (after the deadline) and then never answers: the run still returns within
        six grace periods of the deadline, reports the cleanup failed, and the command's group is killed.
   F12. Windows: the kill-on-close limit cannot be cleared after a normal exit: the result says so in its note, and the
-       detached child the job then ends is indeed gone.
+       detached child the job then ends is indeed gone; through the watchdog, the note is printed (third review).
+  F13. Before anything runs, every failure is LaunchError (or FileNotFoundError), never another OSError (third review):
+       POSIX, the keeper's second pipe cannot be made (the first one is closed, no descriptor leaks); Windows, the
+       suspended command cannot be created (PermissionError).
 """
 from __future__ import annotations
 
@@ -63,7 +66,7 @@ sys.path.insert(0, sys.argv[1])
 import host_execution as he
 case, d, tree = sys.argv[2], sys.argv[3], sys.argv[4]
 started = time.monotonic()
-cmd = [sys.executable, tree, d, "setsid" if case in ("hidden", "busy") else "detach" if case == "clear-fails" else "plain"]
+cmd = [sys.executable, tree, d, "setsid" if case in ("hidden", "busy") else "detach" if case.startswith("clear-fails") else "plain"]
 pid_seen = []
 if case == "hidden":  # the keeper runs the scan: a keeper whose /proc scan cannot see the grandchild
     fake = os.path.join(d, "hidden_keeper.py")
@@ -102,11 +105,21 @@ if case == "late-keeper":  # starts the command in its own session, reports half
                 "while True:\n"
                 "    time.sleep(1)\n")
     he.KEEPER = fake
-if case in ("resume", "resume-terminate", "assign", "kill-on-close", "clear-fails"):
+if case == "no-pipes":  # the second os.pipe() fails (EMFILE)
+    real_pipe, pipes = os.pipe, []
+    def pipe():
+        pipes.append(1)
+        if len(pipes) == 2:
+            raise OSError(24, "Too many open files (injected)")
+        return real_pipe()
+    he.os.pipe = pipe
+if case in ("resume", "resume-terminate", "assign", "kill-on-close", "clear-fails", "clear-fails-watchdog", "create-fails"):
     real_win32 = he._win32
     real_popen = he.subprocess.Popen
     class Popen(real_popen):
         def __init__(self, *a, **k):
+            if case == "create-fails":
+                raise PermissionError(13, "Access is denied (injected)")
             super().__init__(*a, **k)
             pid_seen.append(self.pid)
     he.subprocess.Popen = Popen
@@ -121,7 +134,7 @@ if case in ("resume", "resume-terminate", "assign", "kill-on-close", "clear-fail
             return 0 if case == "assign" else self._k.AssignProcessToJobObject(*a)
         def SetInformationJobObject(self, *a):
             set_calls.append(1)
-            if case == "kill-on-close" or (case == "clear-fails" and len(set_calls) > 1):  # clear-fails: setting works,
+            if case == "kill-on-close" or (case.startswith("clear-fails") and len(set_calls) > 1):  # setting works,
                 return 0                                                                    # clearing it does not
             return self._k.SetInformationJobObject(*a)
     set_calls = []
@@ -132,11 +145,21 @@ if case in ("resume", "resume-terminate", "assign", "kill-on-close", "clear-fail
     if case in ("resume", "resume-terminate"):
         he._resume_threads = lambda pid: 0
 out = {"case": case}
+fds_before = len(os.listdir("/dev/fd")) if os.path.isdir("/dev/fd") else None
 try:
-    r = he.run(cmd, 3.0, grace_s=1.0)
-    out.update(cleanup=r.cleanup, detail=r.cleanup_detail, timed_out=r.timed_out, note=r.note)
+    if case == "clear-fails-watchdog":  # the same injection, through the watchdog: the note must be printed
+        import contextlib, io
+        import host_watchdog as wd
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf), contextlib.redirect_stdout(io.StringIO()):
+            code = wd.main(["--task-id", "note", "--state", os.path.join(d, "state.json"), "--timeout", "60", "--", *cmd])
+        out.update(watchdog_exit=code, watchdog_stderr=buf.getvalue())
+    else:
+        r = he.run(cmd, 3.0, grace_s=1.0)
+        out.update(cleanup=r.cleanup, detail=r.cleanup_detail, timed_out=r.timed_out, note=r.note)
 except (OSError, he.OutcomeUnknown) as e:
     out.update(error=type(e).__name__, message=str(e))
+out["fds_leaked"] = None if fds_before is None else len(os.listdir("/dev/fd")) - fds_before
 out["seconds"] = time.monotonic() - started
 out["pids"] = pid_seen
 if case == "busy":
@@ -359,6 +382,31 @@ class Failures(unittest.TestCase):
         grand = self.grandchild()
         self.assertIsNotNone(grand, "the detached child never started")
         self.assertTrue(gone_within(grand, 10), "the note says the job ended the detached child, but it lives")
+
+    @unittest.skipUnless(WINDOWS, "Job Objects are Windows")
+    def test_f12_through_the_watchdog_the_note_is_printed(self):
+        r = self.harness("clear-fails-watchdog", wait=60)
+        self.assertIsNotNone(r, "the run did not return")
+        self.assertEqual(r.get("watchdog_exit"), 0, r)
+        self.assertIn("host_watchdog: note", r["watchdog_stderr"])
+        self.assertIn("could not be cleared", r["watchdog_stderr"])
+
+    @unittest.skipIf(WINDOWS, "the keeper's pipes are POSIX")
+    def test_f13_a_pipe_that_cannot_be_made_is_a_launch_error(self):
+        r = self.harness("no-pipes", wait=60)
+        self.assertIsNotNone(r, "the run did not return")
+        self.assertEqual(r.get("error"), "LaunchError", r)
+        self.assertIn("cannot create the keeper's pipes", r["message"])
+        self.assertEqual(r["fds_leaked"], 0, "the first pipe's descriptors were left open")
+        self.assertIsNone(self.grandchild(), "the command ran")
+
+    @unittest.skipUnless(WINDOWS, "Job Objects are Windows")
+    def test_f13_a_command_that_cannot_be_created_is_a_launch_error(self):
+        r = self.harness("create-fails", wait=60)
+        self.assertIsNotNone(r, "the run did not return")
+        self.assertEqual(r.get("error"), "LaunchError", r)
+        self.assertIn("cannot create the command", r["message"])
+        self.assertEqual(r["pids"], [], "the command was created")
 
     @unittest.skipUnless(WINDOWS, "Job Objects are Windows")
     def test_f7_a_job_without_kill_on_close_is_refused_and_nothing_runs(self):
