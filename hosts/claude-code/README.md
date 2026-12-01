@@ -981,23 +981,37 @@ are eligible. A `fix` declared `T1` (193000 tokens) still goes to `cc-haiku-high
 
 ## Qualification table
 
-Status of every row: **host-declared, reviewer: lead, expires 2027-01-15**. The seven profiles whose qualifications
-host-policy-4 adds or removes carry the reviewer `host-declared (lead) from calibration-1, calibration-2 and
-calibration-3 grades` and `qualified-at` 2026-10-18. The other profiles whose qualifications host-policy-3 added or
-changed keep `host-declared (lead) from calibration-1 and calibration-2 grades`; `cc-opus-high` and `cc-fable-xhigh`
-keep their production qualifications and reviewer (`host-declared (lead), not independent`); host-policy-5
-re-declared the production qualifications at the tier of the units that produced them, with `qualified-at`
-2026-10-18 (section 'Difficulty tiers'). Host-policy-6 requires typed evidence behind every entry of every profile but
-the lead-direct one: each production-derived entry is backed by typed references to accepted outcomes in the store, or
-dropped (section 'Calibration-first evidence'). Host-policy-8 adds calibration run 4's grade entries and the three
-normal- and low-risk T1 qualifications they allow, with `qualified-at` 2026-11-29 (section 'Calibration run 4').
-Host-policy-9 re-binds the four fable profiles to `claude-fable-5-2` on their 5-2 grade entries alone, the 5-1 lines
-kept as history, with `qualified-at` 2026-12-01 for medium and high (section 'Fable re-bind on claude-fable-5-2'). That
-supersedes `cc-fable-high`'s 5-1 production qualifications (`review@T1` from the U5 rounds, now `5-1 history`) and its
-reviewer, which is now `host-declared (lead) from calibration-4, calibration-9 and calibration-10 grades
-(claude-fable-5-2)`; `cc-fable-xhigh` keeps its reviewer and its lead-direct `@T3` lines, reworded on 5-2.
-Every profile gains the entries of each run. None of this is an independent review. Qualification is declared by the host, never inferred from price
-or label (gates.md, 'Qualification, freshness and pre-dispatch binding').
+Status of every row: **host-declared, reviewer: lead, expires 2027-01-15**. None of this is an independent review.
+Qualification is declared by the host, never inferred from price or label (gates.md, 'Qualification, freshness and
+pre-dispatch binding').
+
+Each profile's `reviewer` and `qualified-at` under host-policy-9, the live policy (tested against it):
+
+| reviewer | profiles (`qualified-at`) |
+|---|---|
+| `host-declared (lead), not independent` | `cc-fable-xhigh` (2026-10-18), `cc-opus-high` (2026-11-29) |
+| `host-declared (lead) from calibration-4, calibration-9 and calibration-10 grades (claude-fable-5-2)` | `cc-fable-max` (null), `cc-fable-high` (2026-12-01), `cc-fable-medium` (2026-12-01) |
+| `host-declared (lead) from calibration-1, calibration-2 and calibration-3 grades` | `cc-opus-max` (2026-10-18), `cc-sonnet-xhigh` (2026-10-18), `cc-sonnet-low` (2026-10-18), `cc-haiku-low` (2026-10-18) |
+| `host-declared (lead) from calibration-1 and calibration-2 grades` | `cc-opus-xhigh` (2026-10-18), `cc-opus-medium` (2026-10-18), `cc-sonnet-medium` (2026-10-18), `cc-haiku-medium` (2026-10-18) |
+| `host-declared (lead) from calibration-1 to calibration-8 grades` | `cc-sonnet-high` (2026-11-29), `cc-haiku-high` (2026-11-29) |
+
+How they got there (history; each revision's section has the detail). Host-policy-3 gave the profiles whose
+qualifications it added or changed the reviewer `host-declared (lead) from calibration-1 and calibration-2 grades`;
+host-policy-4 gave the seven it changed (`cc-fable-max`, `cc-fable-medium`, `cc-opus-max`, `cc-sonnet-xhigh`,
+`cc-sonnet-high`, `cc-sonnet-low`, `cc-haiku-low`) `host-declared (lead) from calibration-1, calibration-2 and
+calibration-3 grades` and `qualified-at` 2026-10-18. `cc-opus-high`, `cc-fable-high` and `cc-fable-xhigh` kept their
+production qualifications and reviewer (`host-declared (lead), not independent`), and host-policy-5 re-declared those
+qualifications at the tier of the units that produced them, with `qualified-at` 2026-10-18 (section 'Difficulty
+tiers'). Host-policy-6 requires typed evidence behind every entry of every profile but the lead-direct one: each
+production-derived entry is backed by typed references to accepted outcomes in the store, or dropped (section
+'Calibration-first evidence'). Host-policy-8 added calibration run 4's grade entries and the three normal- and low-risk
+T1 qualifications they allow, with `qualified-at` 2026-11-29, and gave `cc-haiku-high` and `cc-sonnet-high` the reviewer
+`host-declared (lead) from calibration-1 to calibration-8 grades` (section 'Calibration run 4'). Host-policy-9 re-bound
+the four fable profiles to `claude-fable-5-2` on their 5-2 grade entries alone, the 5-1 lines kept as history, with
+`qualified-at` 2026-12-01 for medium and high (section 'Fable re-bind on claude-fable-5-2'). That superseded
+`cc-fable-high`'s 5-1 production qualifications (`review@T1` from the U5 rounds, now `5-1 history`) and the earlier
+reviewers of `cc-fable-max`, `cc-fable-high` and `cc-fable-medium`; `cc-fable-xhigh` kept its reviewer and its
+lead-direct `@T3` lines, reworded on 5-2. Every profile gained the entries of each run.
 
 ### Qualification rules (the lead's, from host-policy-2)
 
