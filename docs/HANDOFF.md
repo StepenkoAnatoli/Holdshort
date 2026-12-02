@@ -31,6 +31,13 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
    - `HOLDSHORT_PRIVATE_TASKS_DIR` pointing at a probe-sandbox clone;
    - `private_task_sets: "approved"` in each provider's run-time authorization record (the owner's call per provider; Arena's data policy is not yet checked);
    - the Anthropic input ceiling counted from the free count endpoint (the prompt is about 63 KB).
+
+   **Deferred** (decision A, 2026-12-02, the owner with GPT):
+   - The token count already sends the prompt to Anthropic, so each provider is approved before it: on its retention
+     and training terms, and for OpenRouter on the actual endpoint's ZDR eligibility.
+   - Arena is not approved, and the Gemini free tier is excluded.
+   - Arms run in different weeks are recorded as such, never presented as one contemporaneous comparison.
+   - The run keeps the frozen policy text (decision D), unless the owner declares a new series.
 3. **Router drift rerun: approved 2026-11-30**, for mid-December 2026. `manifest-router-1.json`, about $1 of Arena router credit, smoke first, a new run id and fresh authorization records; restore `arena.json` afterwards. The owner's condition (2026-12-02): only on the Arena key's router-only promotional credit (it paid the exhibit and the probe); it measures Arena's router, so it cannot move to OpenRouter. If the smoke shows the credit gone, it is dropped.
 4. **Gemini 4: through OpenRouter.** The owner cancelled Google billing (2026-12-02). Once the OpenRouter credit is in, it needs its own manifest cells and price rows.
 5. **Fable re-calibration on claude-fable-5-2: both runs done and merged (#156, b513ad3); host-policy-9 built** (`docs/orchestration/2026-11-30-fable-recalibration/PLAN.md`). Frozen at 29df240 from the owner's reading (weekly 0.47, Fable 0.25), launched 21:09Z on the owner's go. Results in `docs/evidence/2026-11-30/claude-code-calibration-9/` and `-10/`; every candidate cell ran claude-fable-5-2.
@@ -72,7 +79,11 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
    itself is killed, a descendant that left the command's group may run on (the task stops as `outcome unknown`); no
    process, memory, CPU or file-descriptor limits; on Windows the state file's directory cannot be flushed, and NTFS's
    journal is relied on for the rename (ADR-0005, "Still open").
-7. **Second passes for build-core and fix@T3** (host-policy-8 withholds build-core, one pass, rule 2, R4-6, and every `fix@T3`, one pass at T3, rule 5.3). The owner's go is given (2026-12-02: "if enough then go"), but that day's reading (weekly 0.80) leaves Gate 4 no seven_day headroom: after the reset of 2026-12-05T18:00Z and calibration-11. The lead writes its run plan and launch packet first (none exists).
+7. **Second passes for build-core and fix@T3** (host-policy-8 withholds build-core, one pass, rule 2, R4-6, and every `fix@T3`, one pass at T3, rule 5.3). The owner's go is given (2026-12-02: "if enough then go"), but that day's reading (weekly 0.80) leaves Gate 4 no seven_day headroom: after the reset of 2026-12-05T18:00Z and calibration-11. Its run plan is `docs/orchestration/2026-12-02-second-passes/PLAN.md` (#173):
+   - calibration-13 (`build-core`, T1, 3 profiles) on X2-2;
+   - calibration-14 (`fix@T3`, 11 profiles) on BRK-1.
+
+   Two new packs (`briefs/packs-builder.md`) and a launch packet come first.
 
 Closed on 2026-11-30:
 
