@@ -140,8 +140,10 @@ class Table(unittest.TestCase):
     def test_review_rows_name_the_schema_and_prongs_each_run_rests_on(self):
         row = self.rows[("claude-code", "fable-high", "review")]
         self.assertEqual(row["adjudication"], "run 1: none; run 2: none; run 3: schema 1, holds+reachable (missing forbidden); "
-                                              "run 9: schema 1, holds+reachable+forbidden; run 10: schema 1, holds+reachable+forbidden")
-        self.assertEqual([run_column(row, n) for n in (9, 10)], ["PASS", "FAIL"])
+                                              "run 9: schema 1, holds+reachable+forbidden; run 10: schema 1, holds+reachable+forbidden; "
+                                              "run 12: schema 1, holds+reachable+forbidden")
+        # calibration-12 (the wire pack under G-3): fable-high's review PASS where calibration-10's on the same pack FAILed
+        self.assertEqual([run_column(row, n) for n in (9, 10, 12)], ["PASS", "FAIL", "PASS"])
 
     def test_the_header_states_what_the_table_does_not_support(self):
         tool = load_tool()

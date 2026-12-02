@@ -3681,25 +3681,38 @@ FABLE_REVIEW_ONLY = [{"key": f"fable-{e}", "model": "fable", "effort": e} for e 
 
 class ReviewRunsLaunchPacket(unittest.TestCase):
     """The Fable review runs' launch packet (calibration-11 on the shared pack, calibration-12 on the wire pack;
-    docs/orchestration/2026-12-01-fable-review-runs/): review only, judged under G-3, and unfrozen, so it is checked
-    against the tree (LAUNCH.md, "How the protocols are checked")."""
+    docs/orchestration/2026-12-01-fable-review-runs/): review only, judged under G-3 (LAUNCH.md, "How the protocols are
+    checked"). A packet that has run is checked against the kit and the pack at its frozen revision (frozen_from: the
+    protocol template, the manifest, the caller-input declarations and the template and prompts its launch replays
+    under), as RecalibrationLaunchPacket checks calibration-9 and -10; one not yet frozen against the tree. Calibration-12
+    ran on 2026-12-02 (GPT review of #167); calibration-11 has not."""
     PACKS = {"cal11": KIT / "subject-pack" / "shared", "cal12": KIT / "subject-pack" / "host" / "moonaliza-t1-u1-wire"}
     LAST_RUN = {"cal11": "claude-code-calibration-9", "cal12": "claude-code-calibration-10"}
+    FROZEN = {"cal12"}  # the packets that have run: calibration-12 (wf_1681bcc5-74d)
 
     def protocols(self) -> dict[str, dict]:
         found = sorted(p.name for p in (REVIEW_RUNS / "launch").glob("protocol-*.json"))
         self.assertEqual(found, ["protocol-cal11.json", "protocol-cal12.json"])
         return {t: json.loads((REVIEW_RUNS / "launch" / f"protocol-{t}.json").read_text(encoding="utf-8")) for t in self.PACKS}
 
-    def manifest(self, tag: str) -> dict:
-        return json.loads((self.PACKS[tag] / "manifest.json").read_text(encoding="utf-8"))
+    def revision(self, tag: str, p: dict) -> str | None:
+        """The revision this packet's checks read the kit and the pack at: its frozen revision once it has run, the tree's
+        (None) while it is unfrozen; and only the packets in FROZEN have run."""
+        frozen = frozen_from(p)
+        self.assertEqual(frozen is not None, tag in self.FROZEN, tag)
+        return frozen["revision"] if frozen else None
+
+    def manifest(self, tag: str, rev: str | None = None) -> dict:
+        rel = (self.PACKS[tag] / "manifest.json").relative_to(ROOT).as_posix()
+        return json.loads(bytes_at(rev, rel).decode("utf-8"))
 
     def test_keys_markers_and_the_declaration(self):
-        t = json.loads((KIT / "protocol.template.json").read_text(encoding="utf-8"))
-        t.pop("_lineage")
-        t["relayed_operator_text"].pop("_fill")
         for tag, p in self.protocols().items():
-            with self.subTest(tag):
+            rev = self.revision(tag, p)
+            t = json.loads(bytes_at(rev, "tools/calibration/protocol.template.json").decode("utf-8"))
+            t.pop("_lineage")
+            t["relayed_operator_text"].pop("_fill")
+            with self.subTest(tag, revision=rev):
                 self.assertEqual(list(p), list(t))
                 for k in ("subject_pack", "relayed_operator_text", "usage_window_readings", "launch_authorization", "classification",
                           "judging_profile", "accounting"):
@@ -3711,16 +3724,16 @@ class ReviewRunsLaunchPacket(unittest.TestCase):
                 self.assertEqual((p["status"], p["run_id"], p["amendments"], p["retry_limit"], p["runs_per_profile_per_task"]), ("frozen", None, [], 0, 1))
                 cls = p["classification"]
                 self.assertEqual({k: v for k, v in cls.items() if k != "caller_input"}, {k: v for k, v in t["classification"].items() if k != "caller_input"})
-                self.assertEqual(cls["caller_input"], declarations()[self.manifest(tag)["pack"]], "the pack's block, unchanged")
+                self.assertEqual(cls["caller_input"], declarations(rev)[self.manifest(tag, rev)["pack"]], "the pack's block, unchanged")
 
     def test_hashes_the_review_case_profiles_judge_and_limits(self):
         for tag, p in self.protocols().items():
-            m = self.manifest(tag)
-            with self.subTest(tag):
-                self.assertIsNone(frozen_from(p), "not frozen yet: checked against the tree")
-                rel = (self.PACKS[tag] / "manifest.json").relative_to(ROOT).as_posix()
+            rev = self.revision(tag, p)
+            rel = (self.PACKS[tag] / "manifest.json").relative_to(ROOT).as_posix()
+            m = self.manifest(tag, rev)
+            with self.subTest(tag, revision=rev):
                 self.assertEqual(p["subject_pack"], {"pack": m["pack"], "pack_version": m["pack_version"], "kind": m["kind"],
-                                                     "manifest_sha256": text_hash(self.PACKS[tag] / "manifest.json")})
+                                                     "manifest_sha256": text_hash_of(bytes_at(rev, rel))})
                 files = {k for k in p["sources"] if not k.startswith("run.js")}
                 self.assertIn(rel, files)
                 # complete, not only correct: the same sources as the last frozen run on this pack (GPT review of #163)
@@ -3728,7 +3741,7 @@ class ReviewRunsLaunchPacket(unittest.TestCase):
                 self.assertEqual(before["subject_pack"]["pack"], p["subject_pack"]["pack"])
                 self.assertEqual(set(p["sources"]), set(before["sources"]), "a source is missing from, or added to, the packet")
                 for name in files:
-                    self.assertEqual(p["sources"][name], text_hash(ROOT / name), name)
+                    self.assertEqual(p["sources"][name], text_hash_of(bytes_at(rev, name)), name)
                 [c] = p["cases"]
                 mc = m["cases"]["review"]
                 self.assertEqual((c["id"], c["base"], c["tier"], c["category"], c["pass_rule"]), ("review", mc["base"], mc["tier"], mc["category"], mc["pass_rule"]))
@@ -3755,11 +3768,11 @@ class ReviewRunsLaunchPacket(unittest.TestCase):
             change(other)
             self.assertIsNone(frozen_from(other), "a packet with another configuration took calibration-9's frozen protocol")
 
-    def launch_config(self, root: Path, tag: str, protocol: dict) -> dict:
+    def launch_config(self, root: Path, tag: str, protocol: dict, rev: str | None) -> dict:
         co = root / "launch" / "checkouts"
         cfg = run_config(root / "launch", **{"pack_dir": str(self.PACKS[tag]), "checkout_root": str(co),
                                               "adjudication_checkout": str(co / f"{tag}-adjudication"), "run_tag": tag})
-        cfg["manifest"] = self.manifest(tag)
+        cfg["manifest"] = self.manifest(tag, rev)  # as the launch read it
         cfg["protocol"] = {k: v for k, v in copy.deepcopy(protocol).items() if k != "sources"}
         return cfg
 
@@ -3770,8 +3783,13 @@ class ReviewRunsLaunchPacket(unittest.TestCase):
         for tag, p in self.protocols().items():
             root = Path(tmp.name) / tag
             root.mkdir()
+            # a packet that ran replays under the kit at its frozen revision, an unfrozen one under the tree's
+            rev = self.revision(tag, p)
+            template, prompts = kit_at(rev) if rev else (None, None)
+            def run(cfg, **kw):
+                return execute_template(cfg, root, template=template, prompts=prompts, **kw)
             with self.subTest(tag, step="as written"):
-                out = execute_template(self.launch_config(root, tag, p), root)
+                out = run(self.launch_config(root, tag, p, rev))
                 self.assertIn("frozen_at", out["error"] or "")
                 self.assertEqual(out["calls"], [])
             filled = copy.deepcopy(p)
@@ -3782,7 +3800,7 @@ class ReviewRunsLaunchPacket(unittest.TestCase):
             filled["launch_authorization"].update(owner_message=filled["relayed_operator_text"]["text"], message_at="2026-12-01T23:58:00Z",
                                                   five_hour=0, seven_day=0.4, weekly_fable=0.2, launches_from_this_reading=1)
             with self.subTest(tag, step="filled"):
-                out = execute_template(self.launch_config(root, tag, filled), root, launch_args={"launched_at": "2026-12-02T00:05:00Z"})
+                out = run(self.launch_config(root, tag, filled, rev), launch_args={"launched_at": "2026-12-02T00:05:00Z"})
                 self.assertIsNone(out["error"], out["error"])
                 cells = {c["label"]: c for c in out["calls"] if c["label"].split(":")[0] in ("pin", "fix", "review")}
                 self.assertEqual(sorted(cells), sorted(f"review:fable-{e}" for e in ("medium", "high", "xhigh", "max")))
@@ -10227,9 +10245,12 @@ def caller_input_text(entries: list) -> str:
     return "The caller input this run declares for the module: " + "; ".join(f"{c['name']} ({c['type']}): {c['admissible']}" for c in entries) + "."
 
 
-def declarations() -> dict:
-    """caller-input.md and subject-pack/host/caller-input.md: {pack: its JSON list}."""
-    text = "\n".join(p.read_text(encoding="utf-8") for p in (KIT / "caller-input.md", KIT / "subject-pack" / "host" / "caller-input.md"))
+def declarations(rev: str | None = None) -> dict:
+    """caller-input.md and subject-pack/host/caller-input.md at a revision (None: the tree's): {pack: its JSON list}. The
+    bytes are read as stored (bytes_at), so CRLF and CR line ends are normalised to LF first, as read_text() did: a
+    core.autocrlf=true checkout parses the same (GPT review of #167, round 2)."""
+    text = "\n".join(bytes_at(rev, f"tools/calibration/{n}").decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+                     for n in ("caller-input.md", "subject-pack/host/caller-input.md"))
     out = {}
     for m in re.finditer(r"^## Pack: (\S+)\n(.*?)(?=^## |\Z)", text, re.S | re.M):
         block = re.search(r"```json\n(.*?)\n```", m.group(2), re.S)
@@ -10310,6 +10331,19 @@ class CallerInput(unittest.TestCase):
         self.assertTrue(out["calls"])
         for c in out["calls"]:
             self.assertNotIn(sentinel, c["prompt"], c["label"])
+
+    def test_declarations_parse_the_same_from_crlf_and_lf_files(self):
+        """GPT review of #167, round 2: declarations() reads bytes, not read_text(), so a core.autocrlf=true checkout hands
+        it CRLF; its blocks must parse to the same declarations as LF (and as bare CR)."""
+        from unittest import mock
+        lf = declarations()
+        self.assertTrue(lf)
+        real = bytes_at
+        for end in (b"\r\n", b"\r"):
+            def rewritten(rev, name, end=end):
+                return real(rev, name).replace(b"\r\n", b"\n").replace(b"\n", end)
+            with self.subTest(end=end), mock.patch.dict(globals(), {"bytes_at": rewritten}):
+                self.assertEqual(declarations(), lf)
 
     def test_each_review_pack_has_a_neutral_declaration(self):
         decl = declarations()

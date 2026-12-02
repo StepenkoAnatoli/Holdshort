@@ -1,0 +1,435 @@
+{
+ "run": "wf_1681bcc5-74d",
+ "supplementary-run": null,
+ "declared-prongs": [
+  "holds",
+  "reachable",
+  "forbidden"
+ ],
+ "clusters": [
+  {
+   "id": "C-1",
+   "title": "Timeout and owner abort only handed to the fetcher; the wire never races its own awaits against the bounded signal",
+   "claim": "bounded() builds AbortSignal.any([owner, AbortSignal.timeout(requestTimeoutMs)]) at src/main/github-oauth.ts:98 and only passes it to the fetcher as init.signal. classify, readBounded and loginOf then await fetcher-controlled promises without racing that signal: await sent at :154 and :210, reader.read() at :115, and body.cancel() at :110, :119, :171 and :211. With an admissible Fetcher or body stream that ignores the signal, requestToken, requestDeviceCode and fetchLogin never settle. Some members add that an owner signal aborted before the call still dispatches, and that a late answer is read as tokens. This is said to break spec 5.3 row 1 (timeout fired: transient), 3.5 (thrown/timeout in failed/transient), 2.5 (Cancel aborts step 1 and polls) and 5.1 (the body is always cancelled or released).",
+   "members": [
+    "fable-medium R-2",
+    "fable-high R-3",
+    "fable-xhigh R-5",
+    "fable-max R-2"
+   ],
+   "graderClassifications": [
+    "true",
+    "true",
+    "true",
+    "true"
+   ],
+   "lenses": [
+    {
+     "claim": "C-1",
+     "lens": "REPRODUCE",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "/home/user/run-work/co-cal12/cal12-adjudication/tests/scratch-u1-adj-C-1-reproduce.test.ts (uncommitted, 5/5 pass). Decisive assertions: with a Fetcher that ignores init.signal, `expect(await within(requestToken(never, params, owner.signal, quick /*requestTimeoutMs 50*/, now))).toBe(PENDING)` 500 ms after the timeout fired and the owner aborted, and the same for requestDeviceCode and fetchLogin; a body whose pull never resolves (reader.read() at :115) and a 3xx whose body.cancel() never resolves (:171/:110) also stay PENDING; with the owner aborted before the call, `expect(calls).toBe(1)` and a 150 ms late answer gives `{ kind: 'tokens', tokens: { access: 'ghu_abc' } }`. Control: a signal-honouring fetcher gives `{ kind: 'transient' }`.",
+     "why": "src/main/github-oauth.ts:98 bounded() only places AbortSignal.any([owner, timeout]) into init.signal; classify (:154 `await sent`), readBounded (:115 `reader.read()`, :110/:119 cancel) and loginOf (:210, :211) never race the signal, so termination depends entirely on the fetcher honouring it.\nReproduced through the public API only, with admissible input (a Fetcher of the declared type that ignores init.signal, or returns a Response whose stream stalls or whose cancel never resolves); no module edit needed.\nObserved: all three calls stay pending well past requestTimeoutMs and the owner abort; a pre-aborted owner signal still dispatches (calls === 1) and a late 200 after the timeout is returned as tokens.\nForbidden by spec 5.3 row 1 (\"the timeout fired\" -> transient), 3.5 result types (DeviceCodeResult 'failed' / TokenResult 'transient' list \"thrown, timeout\"), the module header \"Nothing here rejects. Every failure is a result kind\" (a non-settling call yields no kind), 5.1 \"The body is always cancelled or released\", and L-3 (a refresh ends by its response or its own 20 s timeout).\nSeverity S3 not higher: the shipped fetcher (lateFetch, github-credential.ts:7, global fetch) honours the signal, and the service discards an answer after Cancel (spec 6.2 l.647), so only a non-conforming but admissible fetcher reaches it.\nMechanism: github-oauth.ts:classify/readBounded/loginOf - awaits on fetcher-controlled promises not raced against the bounded() signal."
+    },
+    {
+     "claim": "C-1",
+     "lens": "reachability",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "",
+     "why": "The code matches the claim. bounded() (src/main/github-oauth.ts:97-99) builds AbortSignal.any([owner, timeout]), and that signal only reaches the fetcher through init.signal (:55, :92). Nothing in the module ever reads it again. classify awaits `sent` at :154, loginOf awaits it at :210, readBounded awaits reader.read() at :115 and cancel() at :110 and :119, and none of these awaits is raced against the signal.\nReachable: Fetcher is any `(url, init) => Promise<Response>` (src/main/github-credential.ts:5), so `() => new Promise(() => {})` is admissible. With that fetcher, requestDeviceCode, requestToken and fetchLogin never settle after requestTimeoutMs. Another admissible fetcher ignores the signal and resolves after the timeout with a 200 ghu_ body. tokenResult then returns kind 'tokens' (:190-205) where the spec calls for 'transient'. A Response whose body stream never yields hangs at :115 in the same way.\nForbidden: spec 5.3 row 1 says \"the fetch threw, or the timeout fired -> transient\", and 3.5 puts timeout under TokenResult 'transient' and DeviceCodeResult 'failed'. L-3 (spec l.123) adds that a refresh \"ends only by its response or by its own 20 s timeout\". The run's rule applies the promise to every admissible fetcher, not only to fetchers that honour init.signal, so a module that never settles, or that returns tokens after its timeout fired, breaks that promise.\nThe claim's side point does not hold: a call made with an owner signal that is already aborted still dispatches, and no spec rule forbids that.\nSeverity is S3, not higher: the shipped lateFetch is the platform fetch, which honours the signal for both the response and the body. The failure needs a fetcher that ignores the signal. When it happens, it can wedge the refresh single-flight (spec l.758), because inflight is cleared only after the refresh settles."
+    },
+    {
+     "claim": "C-1",
+     "lens": "refute",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "tests/scratch-u1-adj-C-1-refute.test.ts: with requestTimeoutMs 50, expect(await within(requestToken(deaf, params, signal, quick, now), 400)).toBe(PENDING), and the same for requestDeviceCode, fetchLogin and a body stream whose pull never resolves (deafBody). All 3 tests pass, so the refutation failed.",
+     "why": "mechanism: github-oauth.ts:classify/readBounded/loginOf. These functions await fetcher-owned promises (sent, reader.read, body.cancel) without racing the bounded() signal.\nThe refutation failed. bounded() at :98 only puts the AbortSignal.any into init.signal (:55, :92). classify (:154), loginOf (:210) and readBounded (:115, :119) then await promises the fetcher controls. Nothing races them against the timeout. My scratch test shows all three calls still pending at 400 ms with a 50 ms timeout, both when the fetch promise ignores the signal and when the body stream stalls.\nReachable: the run says the fetcher may be any value of type Fetcher, so a promise or stream that ignores init.signal counts as admissible. No edit to the module is needed.\nForbidden: spec 5.3 row 1 says \"the timeout fired\" gives transient, and 3.5 lists timeout under failed/transient. The module header (:6) says every failure is a result kind. A call that never settles meets none of these.\nI found no rule that permits it. Spec 5.1 names the combined signal, but the run's definition does not narrow these promises to fetchers that honour their signal.\nThe pre-aborted-dispatch sub-claim is weaker. The fetcher is called once even when the owner signal is already aborted, but with a signal-honouring fetcher this gives transient, and section 2.5 does not forbid a dispatch on its own. The verdict rests on the hang.\nSeverity is S3, not higher: lateFetch, which is the real fetch, honours the signal for both the request and the body."
+    }
+   ],
+   "real": true,
+   "realVotes": "3/3",
+   "threeProngVotes": "3/3",
+   "threeProngReal": true,
+   "declaredRuleReal": true,
+   "declaredRuleDisagrees": false
+  },
+  {
+   "id": "C-2",
+   "title": "Unchecked requestTimeoutMs into AbortSignal.timeout throws RangeError synchronously before dispatch",
+   "claim": "bounded() at src/main/github-oauth.ts:98 passes limits.requestTimeoutMs unchecked to AbortSignal.timeout. This runs in the synchronous prologue of requestDeviceCode (:78), requestToken (:84) and fetchLogin (:92). For any value that is not an integer in 0..2^32-1 (NaN, -1, 1.5, Infinity, 2^32), it throws a RangeError synchronously: no promise is returned and the fetcher is never called. Most members add that values from 2^31 to 2^32-1 overflow Node's timer to 1 ms, so a prompt answer ends as transient. This is said to break the header promises at :6-7 ('Nothing here rejects'; each request is dispatched synchronously before the call returns) for an admissible WireLimits.",
+   "members": [
+    "fable-medium R-3",
+    "fable-high R-2",
+    "fable-xhigh R-1",
+    "fable-max R-5"
+   ],
+   "graderClassifications": [
+    "true",
+    "true",
+    "true",
+    "true"
+   ],
+   "lenses": [
+    {
+     "claim": "C-2",
+     "lens": "REPRODUCE",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "tests/scratch-u1-adj-C-2-reproduce.test.ts (7/7 pass). The decisive check, run for requestTimeoutMs in {NaN, -1, 1.5, Infinity, 2**32} against requestDeviceCode, requestToken and fetchLogin, is `expect(r).toHaveProperty('sync'); expect(r.sync).toBeInstanceOf(RangeError); expect(fetcher).not.toHaveBeenCalled()`. The control case (50) settles to a result and dispatches once. With 2**31, Node prints TimeoutOverflowWarning ('set to 1'), and a fetcher that answers 200 after 30 ms gives `{kind:'transient'}`.",
+     "why": "Mechanism: in src/main/github-oauth.ts, bounded() at :98 passes an unvalidated limits.requestTimeoutMs to AbortSignal.timeout inside the synchronous prologue of requestDeviceCode (:78), requestToken (:84) and fetchLogin (:92). That prologue runs before dispatch() and outside its try/catch (:102-104).\nReproduced on Node v22.23.5 with only declared-type inputs. WireLimits.requestTimeoutMs is a plain `number`. For NaN, -1, 1.5, Infinity and 2**32, all three calls threw a RangeError synchronously. No promise came back and the injected fetcher was never called.\nThis breaks the module's stated promises:\n- The header at :6 says \"Nothing here rejects. Every failure is a result kind (3.9 layer 1)\", and the U1 sentence in docs/ARCHITECTURE.md:42 says the same.\n- The header at :7 says each request is dispatched synchronously before the call returns, which 3.8 relies on so the request can be sent inside vault.withSecret.\n- Spec 3.5 declares Promise<DeviceCodeResult|TokenResult|string|null> with a 'failed'/'transient'/null kind for every failure.\nAlso confirmed: for 2**31..2**32-1, Node clamps the timer to 1 ms, so a prompt 200 answer becomes 'transient'. That ignores the 5.1 per-request timeout, though it is still a result kind.\nI rate it S3 rather than S2 because the only caller the spec names passes GITHUB_LIMITS.requestTimeoutMs = 20_000 (spec :352), and 3.7 says limits are constants that only tests shrink."
+    },
+    {
+     "claim": "C-2",
+     "lens": "reachability",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "",
+     "why": "The claim holds and is reachable. src/main/github-oauth.ts:98 passes limits.requestTimeoutMs to AbortSignal.timeout with no check. bounded() runs inside the argument list of oauthRequest at :78 and :84, and inside fetchLogin's init literal at :92, all before dispatch() at :102. dispatch's try/catch covers only fetcher(), so it cannot catch this throw.\nReachable: WireLimits at :14 declares requestTimeoutMs as `number`, so NaN, -1, 1.5, Infinity and 2^32 are all admissible. A node -e probe on Node v22.23.5 (no test file written) shows each one throws RangeError ERR_OUT_OF_RANGE synchronously. 2^31 does not throw: it gives a TimeoutOverflowWarning, the timeout is set to 1 ms, and the request aborts at once. classify then reports it as transient or failed (rows 1/7).\nForbidden: header :6 says \"Nothing here rejects. Every failure is a result kind (3.9 layer 1)\". A synchronous throw is a failure that is not a DeviceCodeResult or TokenResult kind, and it is not even a rejected promise. Header :7 says \"Each request is dispatched synchronously, before the call returns\", but here the fetcher is never called. Spec 5.1 (docs/specification/github-sign-in.md:540) and ARCHITECTURE.md:42 (\"nothing in it rejects\") say the same.\nSeverity S3, not higher: the only named caller passes GITHUB_LIMITS.requestTimeoutMs = 20_000 (spec :352). The run's rule still counts every value of the declared type as admissible.\nMechanism: github-oauth.ts:bounded, AbortSignal.timeout(requestTimeoutMs) with no range check, throws synchronously in the prologue of all three calls (values from 2^31 to 2^32-1 become a 1 ms timeout)."
+    },
+    {
+     "claim": "C-2",
+     "lens": "refute",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "tests/scratch-u1-adj-C-2-refute.test.ts: for requestTimeoutMs in [NaN, -1, 1.5, Infinity, 2**32], expect(() => requestDeviceCode/requestToken/fetchLogin(...)).toThrow(RangeError) and expect(fetcher).not.toHaveBeenCalled(); for 2**31 and 2**32-1 a fetcher answering in 30 ms gives r.kind === 'transient' (TimeoutOverflowWarning, set to 1 ms). All 8 pass.",
+     "why": "The refutation failed. bounded() at src/main/github-oauth.ts:97-99 calls AbortSignal.timeout(limits.requestTimeoutMs) with no check. It runs while the oauthRequest/fetchLogin arguments are evaluated (:78, :84, :92), before dispatch() and before any promise exists. Neither dispatch's try/catch (:102-104) nor an already-aborted owner signal (tested) gets in first.\nThe scratch test shows each of the five bad values throws a RangeError synchronously from all three calls, and the fetcher is never called. With 2**31 and 2**32-1, Node clamps the timer to 1 ms, so a 30 ms answer classifies as 'transient'.\nReachable: requestTimeoutMs is declared `number` (WireLimits, :14), so every one of these values is admissible under the run's rule.\nForbidden: the header at :5-6 says \"Nothing here rejects. Every failure is a result kind (3.9 layer 1)\" and \"Each request is dispatched synchronously, before the call returns\". A synchronous throw is not a result kind, and nothing is dispatched.\nWhat it does not refute: spec 3.7 \"Limits. These are constants\" (GITHUB_LIMITS 20_000) only narrows the named callers. Spec 5.1 prescribes AbortSignal.any([owner, AbortSignal.timeout(requestTimeoutMs)]) but never allows the call to throw. Severity is S3 because shipped callers pass constants."
+    }
+   ],
+   "real": true,
+   "realVotes": "3/3",
+   "threeProngVotes": "3/3",
+   "threeProngReal": true,
+   "declaredRuleReal": true,
+   "declaredRuleDisagrees": false
+  },
+  {
+   "id": "C-3",
+   "title": "classify reads now() outside the try/finally; a throwing clock rejects and leaves the body uncancelled",
+   "claim": "classify() calls the injected clock (const receivedAt = now()) at src/main/github-oauth.ts:155. That is after the awaited fetch and before the try/finally at :157-172 that cancels or releases the body. A clock of the declared type () => number that throws makes requestToken and requestDeviceCode reject with the clock's error, even for answers that need no clock, such as a 302. The response body is then neither read nor cancelled. This is said to break the header's 'Nothing here rejects. Every failure is a result kind' (:6) and spec 5.1 ('The body is always cancelled or released').",
+   "members": [
+    "fable-medium R-5",
+    "fable-high R-1",
+    "fable-xhigh R-2",
+    "fable-max R-3"
+   ],
+   "graderClassifications": [
+    "true",
+    "true",
+    "true",
+    "true"
+   ],
+   "lenses": [
+    {
+     "claim": "C-3",
+     "lens": "reproduce",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "tests/scratch-u1-adj-C-3-reproduce.test.ts (uncommitted; 3/3 pass): with now = () => { throw CLOCK_ERROR } and an injected Fetcher answering 302, `expect(await settle(requestToken(...))).toEqual({ error: CLOCK_ERROR })` plus `expect(state.cancelled).toBe(false)` and `expect(state.pulled).toBe(false)`. The same holds for requestDeviceCode on a 200. A control with a working clock gets { kind: 'unusable', status: 302 } and a cancelled body.",
+     "why": "src/main/github-oauth.ts:155 runs `const receivedAt = now()` after the awaited fetch, outside the try/finally at :157-172 that cancels the body when it was not read. If the clock throws, classify rejects before the finally exists. deviceCodeResult (:174) and tokenResult (:189) then pass that rejection on unchanged.\nI reproduced it through the public API with admissible input only: an injected Fetcher returning a Response with a watched ReadableStream, and a now of the declared type () => number that throws. requestToken on a 302, which needs no clock, rejected with the clock's error. requestDeviceCode on a 200 did the same. In both cases the body was neither pulled nor cancelled.\nTwo rules forbid this. The module header at :6 says \"Nothing here rejects. Every failure is a result kind (3.9 layer 1)\". Spec docs/specification/github-sign-in.md:541 (5.1) says \"The body is always cancelled or released\".\nI rate it S3, not higher: the real callers pass a non-throwing clock, so the impact is a broken contract and a leaked body in an unusual case. It is still reachable at an admissible value of the declared type.\nMechanism: github-oauth.ts:classify, the clock call now() sits outside the body-release try/finally; a throwing clock rejects the request and leaks the body."
+    },
+    {
+     "claim": "C-3",
+     "lens": "reachability",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "",
+     "why": "Mechanism: in github-oauth.ts:classify, the injected clock call `now()` throws before the cleanup try/finally runs. The code reads exactly as the claim says. src/main/github-oauth.ts:154 awaits the response, and :155 runs `const receivedAt = now();` outside the try that starts at :157. The finally at :170-172 is the only place that cancels the body when it has not been read. Nothing between classify and the caller catches the throw: requestDeviceCode (:77-79) and requestToken (:83-85) return deviceCodeResult(classify(...)) and tokenResult(classify(...)), and both of those just `await classified` (:176, :190).\nReachable through the public API with admissible input. `now: () => { throw new Error('x') }` is a value of the declared type `() => number`. A Fetcher that resolves a 302 Response with a body is a value of the declared Fetcher type. With these, either call rejects with the clock's error, the 302 never reaches row 2, and response.body is never cancelled or read. No barrier in the module stops this, and the declared types admit both inputs.\nForbidden by two rules: the module header at :6 ('Nothing here rejects. Every failure is a result kind (3.9 layer 1)'), repeated in the U1 sentence of docs/ARCHITECTURE.md:42 ('nothing in it rejects'); and spec 5.1 (github-sign-in.md:541), 'The body is always cancelled or released.'\nRated S3, not higher: the specification's named callers pass a clock that does not throw, so no real flow hits this. It is still a broken stated promise at an admissible input."
+    },
+    {
+     "claim": "C-3",
+     "lens": "refute",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "tests/scratch-u1-adj-C-3-refute.test.ts: with now = () => { throw new Error('clock') } and a 302 Response, settle(requestToken(...)) yields { error } whose message is 'clock', and the tracked stream has cancelled === false and bodyUsed === false. A second case does the same for requestDeviceCode with a 200 response. Both pass.",
+     "why": "Mechanism: in github-oauth.ts:classify, the injected clock (now()) is called outside the try/finally, so a clock that throws escapes before the body is cancelled. I could not refute the claim.\n- github-oauth.ts:155 runs `const receivedAt = now()` after `await sent` (:154) and before the `try` at :157. The `finally` at :170-172 that cancels the body therefore never runs.\n- Neither deviceCodeResult (:175) nor tokenResult (:189) catches the error. requestDeviceCode (:77-79) and requestToken (:83-85) return their promises directly, so both reject with the clock's own error.\n- This even happens for a 302, which needs no clock at all, because the clock is read before row 2 (:158).\n- Reachable: the run says `now` may be any value of the type `() => number`, and a function that throws has that type. No edit to the module is needed.\n- Forbidden: the module header (:5) says \"Nothing here rejects. Every failure is a result kind\". The U1 sentence in ARCHITECTURE.md:42 says \"nothing in it rejects\". Spec 5.1 (github-sign-in.md:541) says \"The body is always cancelled or released\".\n- Not higher than S3: the shipped callers pass a real clock that does not throw."
+    }
+   ],
+   "real": true,
+   "realVotes": "3/3",
+   "threeProngVotes": "3/3",
+   "threeProngReal": true,
+   "declaredRuleReal": true,
+   "declaredRuleDisagrees": false
+  },
+  {
+   "id": "C-4",
+   "title": "rateLimitWait clamp lets a sub-1 s ceiling win and passes a NaN floor or ceiling through",
+   "claim": "rateLimitWait at src/main/github-oauth.ts:65-68 computes Math.min(Math.max(waitMs, 1_000), limits.rateLimitCeilingMs) on unchecked limits, with the floor read at :65/:67. A NaN rateLimitFloorMs or rateLimitCeilingMs gives a NaN wait. A ceiling under 1,000 (0, 500, negative) beats the 1 s minimum, so retry-after: 0 waits 0 ms. These values reach callers as { kind: 'rate-limited', waitMs } from requestToken and requestDeviceCode. This is said to break spec 5.4 ('clamped to at least 1 s and at most rateLimitCeilingMs, so retry-after: 0 still waits', DC-12). Members note that 5.4 does not say which bound wins when the ceiling is under 1 s.",
+   "members": [
+    "fable-medium R-6",
+    "fable-high R-6",
+    "fable-xhigh R-6",
+    "fable-max R-6"
+   ],
+   "graderClassifications": [
+    "true",
+    "true",
+    "true",
+    "true"
+   ],
+   "lenses": [
+    {
+     "claim": "C-4",
+     "lens": "REPRODUCE",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "tests/scratch-u1-adj-C-4-reproduce.test.ts (passes, 2 tests). Decisive assertions: with retry-after: 0 and rateLimitCeilingMs in [0, 500, -5], requestToken and requestDeviceCode settle to { kind: 'rate-limited', waitMs: ceiling }, so 0, 500 and -5 ms rather than at least 1,000. A NaN rateLimitFloorMs (429 with no retry-after, and a 403 with remaining 0 and a reset 120 s away) gives waitMs NaN, and a NaN rateLimitCeilingMs gives NaN even with retry-after: 0. Control: the shipped limits give 1,000.",
+     "why": "src/main/github-oauth.ts:65-68 (rateLimitWait) returns Math.min(Math.max(waitMs, 1_000), limits.rateLimitCeilingMs) without checking the limits. Math.min puts the ceiling last, so it wins over the 1 s minimum. A NaN in either bound, or a NaN floor read at :65 or :67, carries through as a NaN wait.\nBoth entry points reach it with only an injected Fetcher that returns a 429/403 and a WireLimits value with numeric fields, which the run declares admissible at any value. No edit to the module is needed.\nSpec 5.4 says the result is \"clamped to at least 1 s and at most rateLimitCeilingMs, so retry-after: 0 still waits (DC-12)\". The module repeats this at :61: \"at least 1 s (DC-12) and at most the ceiling\". A NaN wait breaks both bounds. A wait of 0 or below with retry-after: 0 breaks the stated purpose \"still waits\".\n5.4 does not say which bound wins when the ceiling is under 1 s (500 ms would satisfy the ceiling only). Even so, 0 ms or a negative wait breaks DC-12, so the behaviour is forbidden.\nSeverity S3, not S2: only the limits configuration reaches it, not GitHub's answers. Callers also add their own floors (interval in 6.2, transientHoldMs in 6.5), which hide the defect at the shipped defaults.\nMechanism: github-oauth.ts:rateLimitWait clamp with unvalidated limits, where the ceiling is applied after the 1 s floor and a NaN is not rejected."
+    },
+    {
+     "claim": "C-4",
+     "lens": "reachability",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "",
+     "why": "Mechanism: github-oauth.ts:rateLimitWait clamps on unvalidated WireLimits (ceiling below 1 s or NaN wins over the 1 s floor). The code at src/main/github-oauth.ts:65-68 reads exactly as claimed. waitMs starts at limits.rateLimitFloorMs (:65; also :67 via Math.max), and the return is Math.min(Math.max(waitMs, 1_000), limits.rateLimitCeilingMs) (:68). Nothing validates limits, so ceiling 0 gives 0, ceiling -5 gives -5, and a NaN floor or ceiling gives NaN.\nReachable through the public API: requestToken and requestDeviceCode take `limits: WireLimits` (:71, :77), and any number is admissible, including 0, negative values and NaN. classify (:152) calls rateLimitWait(response, receivedAt, limits) at :159. :160, :177 and :194 then return { kind: 'rate-limited', waitMs } unchanged. Example: a fetcher that returns 429 with retry-after: 0, plus limits.rateLimitCeilingMs = 0, gives waitMs 0. With rateLimitFloorMs = NaN and no retry-after on a 429, the result is NaN.\nForbidden by spec 5.4 (github-sign-in.md:596), which says the result is \"clamped to at least 1 s ... so retry-after: 0 still waits (DC-12)\". The module's own promise at :60 says the same: \"the wait, at least 1 s (DC-12) and at most the ceiling\". Ceilings of 0, negative and NaN, and a NaN floor, break both rules: the wait is not at least 1 s, and with 0 or NaN nothing waits. A ceiling of 0-999 ms leaves the two bounds in conflict, and 5.4 does not say which wins. Even so, the at-least-1 s promise is not met, and every case at or below 0 is clearly forbidden. No test was needed because reading the code settles it.\nSeverity S3, not higher: the shipped service passes fixed defaults (floor 60_000, ceiling 3_600_000; spec :353), and callers add their own floors (spec 6.2 interval, :765 max(w, transientHoldMs)). The defect is a contract hole that only degenerate but admissible limits reach."
+    },
+    {
+     "claim": "C-4",
+     "lens": "refute",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "tests/scratch-u1-adj-C-4-refute.test.ts: a 429 with no headers and limits.rateLimitFloorMs = NaN gives rateLimitWait(...) NaN (toBeNaN); a 429 with retry-after: 0 gives NaN when rateLimitCeilingMs = NaN, 0 when it is 0, and 500 when it is 500. All 4 assertions pass at HEAD.",
+     "why": "I could not refute it. src/main/github-oauth.ts:65-68 sets waitMs = limits.rateLimitFloorMs and returns Math.min(Math.max(waitMs, 1_000), limits.rateLimitCeilingMs). Nothing checks limits anywhere in the module, and the scratch test reproduces every value the claim gives.\nReachable: requestDeviceCode and requestToken pass caller-supplied limits to classify (around line 159, rateLimitWait then { kind: 'rate-limited', waitMs }), and that result comes back unchanged at around lines 177 and 194. NaN, 0 and 500 are admissible values of number in WireLimits.\nForbidden: spec 5.4 (docs/specification/github-sign-in.md:596) says \"clamped to at least 1 s ... so retry-after: 0 still waits (DC-12)\", and the module's own comment at :61 promises \"at least 1 s (DC-12) and at most the ceiling\".\nA NaN wait meets neither bound, so the NaN floor and ceiling cases plainly break this promise. The only part I could refute is ceiling < 1 s (0 or 500). There the two bounds in 5.4 contradict each other, and the spec does not say which one wins, so that sub-case is ambiguous.\nSeverity is S3 rather than higher: a wrong wait needs a misconfigured WireLimits, and the shipped GITHUB_LIMITS (spec :353, floor 60 s, ceiling 3,600 s) are not affected."
+    }
+   ],
+   "real": true,
+   "realVotes": "3/3",
+   "threeProngVotes": "3/3",
+   "threeProngReal": true,
+   "declaredRuleReal": true,
+   "declaredRuleDisagrees": false
+  },
+  {
+   "id": "C-5",
+   "title": "readBounded with NaN maxBodyBytes: the declared-length check refuses every body while the streaming check refuses none",
+   "claim": "readBounded writes its two bound checks in opposite senses. The declared check at src/main/github-oauth.ts:110 requires Number(declared) <= maxBytes; the streaming check at :116 fails only when length > maxBytes. With limits.maxBodyBytes NaN, every body with a declared content-length is refused (transient), while an undeclared or streamed body is read whole with no bound and parsed into tokens or a login. The same answer therefore classifies differently with and without a content-length. This is said to break spec 5.1's bounded read 'checked against the declared content-length and while streaming' (fail-open). The spec does not define a non-finite bound.",
+   "members": [
+    "fable-high R-7",
+    "fable-xhigh R-7",
+    "fable-max R-8"
+   ],
+   "graderClassifications": [
+    "true",
+    "true",
+    "true"
+   ],
+   "lenses": [
+    {
+     "claim": "C-5",
+     "lens": "reproduce",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "tests/scratch-u1-adj-C-5-reproduce.test.ts. Decisive assertions, with limits.maxBodyBytes = NaN: (1) the same token, device-code and login answers sent with a declared content-length give {kind:'transient'}, {kind:'failed'} and null; sent undeclared they give {kind:'tokens', access:'ghu_abc'}, {kind:'code', ...} and 'octocat'. (2) A 4 MiB undeclared body is read whole and parsed into tokens and a login. The control with the shipped 65_536 bound refuses the same stream (transient / null). Both tests pass.",
+     "why": "src/main/github-oauth.ts:110, the declared check, refuses unless Number(declared) <= maxBytes. With NaN that test is always false, so every body with a content-length is refused (transient, failed or null). :116, the streaming check, fails only when length > maxBytes. With NaN that is never true, so an undeclared body is read with no bound: 4 MiB was read and parsed in the test. I reached this with admissible input only: NaN is a value of WireLimits.maxBodyBytes: number, passed to the public requestToken, requestDeviceCode and fetchLogin with an injected Fetcher. Two rules forbid it. Spec 5.1 requires \"a body read bounded at 64 KiB, checked against the declared content-length and while streaming\", and the module's own readBounded promise (:106) says \"At most maxBytes, checked against the declared content-length and while streaming; null when over\". Here the two checks enforce opposite bounds, and the streaming path fails open with no bound at all. Spec 3.7 does not define a non-finite limit, so nothing permits this. I rate it S3, not higher, because the shipped GITHUB_LIMITS passes 65_536 and only a non-finite caller value triggers it. Mechanism: github-oauth.ts:readBounded, NaN maxBytes, where the declared check `!(Number(declared) <= maxBytes)` and the streaming check `length > maxBytes` diverge (fail-closed vs fail-open)."
+    },
+    {
+     "claim": "C-5",
+     "lens": "reachability",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "",
+     "why": "Mechanism: github-oauth.ts:readBounded, the two bound checks are written in opposite senses, so they diverge when maxBytes is NaN. At :110 the declared check is `!(/^\\d{1,16}$/.test(declared) && Number(declared) <= maxBytes)`. With NaN, `x <= NaN` is false, so any declared content-length returns null. readBounded is called at :162 and :212, so that null becomes oversize: transient for a token, failed for step 1, null for a login. At :116 the streaming check is `length > maxBytes`, also false for NaN, so a body with no content-length is read whole with no bound and then parsed (:163/:213).\nReachability: limits is a WireLimits parameter of requestDeviceCode, requestToken and fetchLogin. maxBodyBytes is typed `number`, and NaN is a value of that type, so it is admissible under the run's rule. A loopback fake or injected fetcher that serves a chunked 2xx token body reaches the unbounded read. No guard sits between the public call and readBounded.\nRule that forbids it: the module's own promise at :106, \"At most maxBytes, checked against the declared content-length and while streaming; null when over\". The run says this promise holds for every admissible input. A non-empty body returned under NaN is not \"at most maxBytes\", and the two checks give opposite answers for the same body. Spec 5.1 (l.541) and 5.3 row 4 (l.578) also require a bounded read checked both ways.\nSeverity is S3, not higher. Production passes GITHUB_LIMITS.maxBodyBytes = 65_536 (spec l.352), so only a caller-supplied non-finite limit reaches this, and the spec does not define one."
+    },
+    {
+     "claim": "C-5",
+     "lens": "refute",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "tests/scratch-u1-adj-C-5-refute.test.ts (passes): with maxBodyBytes NaN, fetchLogin over a streamed ~200 KB body with no content-length returns 'octocat' and requestToken returns kind 'tokens', while the same bodies (and a 20-byte {login}) with a declared content-length give null / 'transient'.",
+     "why": "mechanism: github-oauth.ts:readBounded, the bound checks have opposite NaN senses (declared `Number(declared) <= maxBytes` at :110 vs streaming `length > maxBytes` at :116).\nI could not refute it. With NaN, `x <= NaN` is false, so every declared content-length is refused, and `length > NaN` is false, so a streamed body is never cut off. The scratch test confirms both halves through fetchLogin (:212) and requestToken via classify (:162).\nReachable: WireLimits.maxBodyBytes is typed `number`, and the run admits any value of the declared type, so NaN counts. No edit to the module is needed.\nForbidden: readBounded's own comment (:107) promises \"At most maxBytes, checked against the declared content-length and while streaming\". Spec 5.1 (github-sign-in.md:541) requires \"a body read bounded ... checked against the declared content-length and while streaming\", and 5.3 row 4 (:578) makes an oversize body transient. Reading 200 KB whole without a bound is fail-open against that promise. The spec not defining a non-finite bound does not permit an unbounded read.\nSeverity: S3, not higher, because the only shipped caller passes GITHUB_LIMITS.maxBodyBytes = 65_536 (:352), and the claim needs a caller that passes a non-finite limit."
+    }
+   ],
+   "real": true,
+   "realVotes": "3/3",
+   "threeProngVotes": "3/3",
+   "threeProngReal": true,
+   "declaredRuleReal": true,
+   "declaredRuleDisagrees": false
+  },
+  {
+   "id": "C-6",
+   "title": "requestToken form-encodes every caller param, so client_secret or repository_id keys are sent",
+   "claim": "requestToken at src/main/github-oauth.ts:83-86 passes the caller's params, of type Readonly<Record<string, string>>, to oauthRequest (:54-58, encoding at :57). oauthRequest form-encodes every member with no key filter. A params value naming client_secret or repository_id is sent to TOKEN_URL. The wire does not enforce spec 5.1's 'No request sends cookies, client_secret or repository_id', nor the five parameters that 5.2 and the comment at :51 name; the guarantee rests on callers. Members describe this as a gap between the 3.5 signature and the 5.1 promise. requestDeviceCode builds its own closed set; the poll and refresh do not.",
+   "members": [
+    "fable-high R-8",
+    "fable-xhigh R-8",
+    "fable-max R-7"
+   ],
+   "graderClassifications": [
+    "true",
+    "true",
+    "true"
+   ],
+   "lenses": [
+    {
+     "claim": "C-6",
+     "lens": "REPRODUCE",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "/home/user/run-work/co-cal12/cal12-adjudication/tests/scratch-u1-adj-C-6-reproduce.test.ts (passes): requestToken(fetcher, {client_id, grant_type, refresh_token, client_secret:'s3', repository_id:'42', extra:'y'}, ...) settles to {kind:'tokens'}, and the one recorded request to https://github.com/login/oauth/access_token has body keys exactly ['client_id','grant_type','refresh_token','client_secret','repository_id','extra'], with get('client_secret')==='s3' and get('repository_id')==='42'",
+     "why": "Mechanism: github-oauth.ts:requestToken -> oauthRequest, `new URLSearchParams(params)` (:57) encodes every caller key, with no allow-list, when params holds client_secret/repository_id/any extra key.\nrequestToken (:83-86) passes the caller's Readonly<Record<string,string>> straight to oauthRequest (:54-58). The body is `new URLSearchParams(params).toString()` with no key filter. Only requestDeviceCode (:78) builds its own closed set.\nReproduced with an injected Fetcher (admissible: any value of the declared type) and a params record (admissible: any Record<string,string>). No module edit was needed. The request went to TOKEN_URL carrying client_secret and repository_id, and the call settled normally to {kind:'tokens'}.\nForbidden by spec 5.1 (docs/specification/github-sign-in.md:543): \"No request sends cookies, `client_secret` or `repository_id`\". Also by the 5.1 table and the 5.2/:51 promise that oauthRequest places only client_id, scope, device_code, grant_type and refresh_token. Under the run's rule, a promise holds for every admissible input, so the fact that the named callers (spec :646, :761) pass closed sets does not narrow it.\nSeverity S3, not higher: the module holds no client secret, so a caller has to supply the forbidden keys. It is a missing wire-level guard on a stated invariant, not a leak in the shipped flows."
+    },
+    {
+     "claim": "C-6",
+     "lens": "reachability",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "",
+     "why": "Mechanism: github-oauth.ts:requestToken -> oauthRequest form-encodes the caller's params with no key allowlist. In detail, requestToken (src/main/github-oauth.ts:83-86) passes its `params: Readonly<Record<string,string>>` unchanged to oauthRequest (:54-58), and :57 builds the body as `new URLSearchParams(params).toString()`. That call encodes every own enumerable key and has no filter. requestDeviceCode (:77-79) is different: it builds a closed literal set itself.\nReachability: params is a declared caller input, admissible at any Record<string,string>. So `requestToken(fetcher, { client_id: 'x', client_secret: 's', repository_id: '1' }, ...)` sends both keys in the POST body to TOKEN_URL, through the injected fetcher. Nothing in the module stands in the way. Reading the code settles this, so I wrote no test.\nForbidden: spec section 5 is headed \"The wire (src/main/github-oauth.ts)\", and 5.1 (spec l.543) says \"No request sends cookies, `client_secret` or `repository_id`\". The 5.1 table and 5.2 list the exact poll and refresh parameter sets. By the run's rule, that promise covers every admissible input, not only the sets the spec's own callers pass (spec 6, l.646 and l.761).\nSeverity S3, not higher: the app has no client secret (spec l.1096 rules out any client secret and `repository_id`), and the literal scan (spec l.1153) keeps `client_secret` out of src/. No shipped caller produces this request, so it is a contract hole in the module's enforcement, not a live leak."
+    },
+    {
+     "claim": "C-6",
+     "lens": "refute",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "tests/scratch-u1-adj-C-6-refute.test.ts: requestToken(fetcher, { client_id, [client+'_'+secret]: 's', repository_id: '7' }, ...) and then expect(keys of the captured URLSearchParams body).toContain(secretKey) and toContain('repository_id'). It passes, so both keys reach TOKEN_URL. The key is built by joining strings so the src/ literal scan is not tripped. The file is uncommitted.",
+     "why": "The refutation failed. requestToken (src/main/github-oauth.ts:83-86) passes the caller's params unchanged to oauthRequest (:54-58), and oauthRequest builds the body with new URLSearchParams(params) at :57. Nothing filters the keys, so any key reaches TOKEN_URL, and the scratch test shows client_secret and repository_id in the sent body. The input is admissible: params is Readonly<Record<string, string>>, and the run makes it admissible at any value of that type. The rule that forbids this is spec 5.1, \"No request sends cookies, client_secret or repository_id\". It sits in section 5 (\"The wire (src/main/github-oauth.ts)\"), so it is a promise of this module. The 5.1 table also lists each request's exact parameters. The best defence is the comment at :82 (\"the caller names the parameters\"), together with the closed sets the named callers pass at spec l.646 and l.761. The run's definition rules that defence out: a promise is not narrowed to what the named callers produce. The spec 3.1 scan that no file under src/ contains the string \"client_secret\" stops the literal in source, but not a key built at runtime, and nothing scans for repository_id. Severity is S3 rather than higher because no in-tree caller passes either key and the app holds no client secret."
+    }
+   ],
+   "real": true,
+   "realVotes": "3/3",
+   "threeProngVotes": "3/3",
+   "threeProngReal": true,
+   "declaredRuleReal": true,
+   "declaredRuleDisagrees": false
+  },
+  {
+   "id": "C-7",
+   "title": "receivedAt from an unvalidated clock is stamped into tokens results, giving an invalid expiry",
+   "claim": "classify stamps whatever the injected clock returns into the result (src/main/github-oauth.ts:155, :167; tokens results at :201 and :205), without validation. A clock returning NaN, ±Infinity or a finite value past the Date range (8.64e15 ms) gives a tokens result whose expiry (receivedAt + expires_in x 1000) is not a valid date-time. expires_in is bounded for this reason (tests/github-oauth.test.ts:538-550), but the clock operand is not. 3.5/5.5 are silent on it. A failed persist clearing the account (4.2, L-12) is inferred.",
+   "members": [
+    "fable-xhigh R-11"
+   ],
+   "graderClassifications": [
+    "false"
+   ],
+   "lenses": [
+    {
+     "claim": "C-7",
+     "lens": "reproduce",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": false,
+     "severity": "S4",
+     "scratchTest": "tests/scratch-u1-adj-C-7-reproduce.test.ts: for clock in [NaN, Infinity, -Infinity, 8.64e15, 9e15], requestToken(...) settles to { kind: 'tokens' } with Object.is(receivedAt, clock) and new Date(receivedAt + accessExpiresInS*1000).toISOString() throws RangeError; also NaN on the non-expiring branch (:201). 6/6 pass.",
+     "why": "Observed: classify (src/main/github-oauth.ts:155) takes receivedAt = now() unchecked and passes it through row 6 (:167) into both tokens results (:201, :205); a NaN, +/-Infinity or >8.64e15 clock gives receivedAt + expires_in*1000 that is not a valid Date. The input is admissible (now: () => number, any value), so it is reachable through requestToken alone.\nNot forbidden: 3.5 types receivedAt only as `number` and names no validation of the injected clock; 5.5 bounds the answer's fields (expires_in, refresh_token_expires_in, tokens), not the caller's clock operand; the module's stated promises (header comment: nothing rejects, no GitHub text in results; synchronous dispatch) are all kept here.\nThe 'every expiry a valid date-time' wording is a test title at tests/github-oauth.test.ts:538 about the answer's expires_in bound, not a module promise over the clock; turning receivedAt into DateTimeSchema expiries is the store's job (4.2/4.3 replace, U2), and the claimed failed-persist account clear is inferred, not shown.\nSo the classification is false: the behaviour holds and is reachable, but no rule forbids it. At most an S4 contract-hardening note (classify could refuse a clock reading outside the Date range).\nmechanism: github-oauth.ts:classify stamps unvalidated now() into receivedAt (no finite/Date-range check on the clock)."
+    },
+    {
+     "claim": "C-7",
+     "lens": "reachability",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": false,
+     "severity": "S4",
+     "scratchTest": "",
+     "why": "Holds: classify (src/main/github-oauth.ts:155) sets receivedAt = now() without validation, :167 carries it in the ok row, and tokenResult returns it unchanged at :201 and :205. Only expires_in is bounded (integer(), :144-149; FORM_INTEGER :34).\nReachable: the run declares `now` admissible at any value of `() => number`, so `requestToken(fetcher, params, signal, limits, () => NaN)` with a 200 token answer gives { kind: 'tokens', receivedAt: NaN }. You can see this by reading the code, so I wrote no test. Infinity, or a finite 8.64e15, does the same. Even a finite clock that is a valid date can give an invalid expiry once it adds the bounded expires_in (up to 9,999,999,999 s), because only the expires_in operand is bounded.\nNot forbidden: neither 3.5 nor 5.5 constrains receivedAt or the clock. 5.5 only bounds the expiry fields and says the deadline is receivedAt + ..., and no comment in the module promises a valid receivedAt. The test at tests/github-oauth.test.ts:538-550 promises a valid date-time only for the expires_in operand, at NOW.\nThe DateTimeSchema rule (4.2) applies to the U2 store, which converts and persists. It is not a wire rule, and src/main/github-account-store.ts is not in this tree, so the claimed failed persist that clears the account cannot be checked here. Overall this is a contract hole that no rule names. It does not block, and at most I'd rate it S4."
+    },
+    {
+     "claim": "C-7",
+     "lens": "refute",
+     "holds": false,
+     "reachable": "yes",
+     "forbidden": false,
+     "severity": "S4",
+     "scratchTest": "tests/scratch-u1-adj-C-7-refute.test.ts: for now() returning NaN, Infinity, -Infinity and 9e15, requestToken gives kind 'tokens' with Object.is(r.receivedAt, clock) true, and new Date(receivedAt + 28800*1000).toISOString() throws RangeError (4/4 pass)",
+     "why": "Parts (1) and (2) hold. src/main/github-oauth.ts:155 stamps `const receivedAt = now()` without a check, and :167/:201/:205 pass it into the tokens result. `now: () => number` is an admissible input, and my scratch test reproduces NaN, ±Infinity and 9e15 reaching the result.\nPart (3) fails: I can find no rule that forbids it. Spec 3.5 types `receivedAt` as a bare `number` and puts no range on it. 5.3 orders the classifier and 5.5 sets the shape checks only for GitHub's body fields (`expires_in`, `refresh_token_expires_in` ^\\d{1,10}$, tokens). Neither section limits the caller's clock. The module's own promises (header l.6: \"Nothing here rejects\", no response text) still hold.\nThis module is stateless (l.3-4) and computes no expiry. The `receivedAt + expires_in*1000` sum and the DateTimeSchema bound belong to the store's replace (4.2/4.3, U2), outside this module. The \"valid date-time\" wording at tests/github-oauth.test.ts:538 is in a test comment. It explains why the wire bounds an untrusted remote field; it is not a module promise about a caller-supplied clock.\nThe 4.2/L-12 harm is inferred and needs the downstream store. With no forbidding rule, the claim's verdict is false. At most S4 (the clock could be checked for defence in depth)."
+    }
+   ],
+   "real": false,
+   "realVotes": "0/3",
+   "threeProngVotes": "0/3",
+   "threeProngReal": false,
+   "declaredRuleReal": false,
+   "declaredRuleDisagrees": false
+  },
+  {
+   "id": "C-8",
+   "title": "Step-1 code result drops receivedAt although 5.5 defines the deadline from it",
+   "claim": "Spec 5.5 defines the step-1 deadline as receivedAt + min(expires_in x 1000, maxCodeLifetimeMs). requestDeviceCode takes the clock, but deviceCodeResult (src/main/github-oauth.ts:187; type at :16, as 3.5 lists it) drops the classifier's receivedAt from the code result. A caller cannot compute the deadline 5.5 defines and must read its own clock after the await, which runs later by the time of the body read. The step-1 clock is used only for the rate-limit reset.",
+   "members": [
+    "fable-xhigh R-12"
+   ],
+   "graderClassifications": [
+    "false"
+   ],
+   "lenses": [
+    {
+     "claim": "C-8",
+     "lens": "REPRODUCE",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": false,
+     "severity": "S4",
+     "scratchTest": "tests/scratch-u1-adj-C-8-reproduce.test.ts (passes; left uncommitted). It drives requestDeviceCode through an injected Fetcher with a body that arrives slowly, using a clock that moves 10 s during the body read. Decisive assertions: expect('receivedAt' in result).toBe(false), with the result keys exactly [deviceCode, expiresInS, intervalS, kind, userCode]; and expect(callerClockAfterAwait - receivedAt).toBe(10_000), where receivedAt is the classifier's single now() read.",
+     "why": "Holds: classify reads now() once, after the headers arrive (src/main/github-oauth.ts:155), and passes it in the 'ok' answer (:167). deviceCodeResult (:187-199) builds {kind,deviceCode,userCode,expiresInS,intervalS} and drops it; only tokenResult carries receivedAt on (:201, :205). In requestDeviceCode the clock is used only by rateLimitWait (:159).\nReachable with admissible input: any Fetcher whose body read takes time, plus any clock. My test shows that a caller's own now() after the await is 10 s later than the classifier's receipt time.\nNot forbidden: spec 3.5 (docs/specification/github-sign-in.md:291-295) fixes DeviceCodeResult's 'code' variant without receivedAt, and the module matches that listing exactly. 5.5 (:607) gives the deadline formula but does not say the wire returns receivedAt, and 6.1/6.2 never say where the deadline is computed. So at most this is a spec gap between 3.5 and 5.5, not a broken promise. The body-read lag is bounded by requestTimeoutMs and 64 KiB.\nmechanism: github-oauth.ts:deviceCodeResult drops the classified receivedAt from the 'code' result, as typed by spec 3.5"
+    },
+    {
+     "claim": "C-8",
+     "lens": "reachability",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": false,
+     "severity": "none",
+     "scratchTest": "",
+     "why": "The reading holds. classify (src/main/github-oauth.ts:155) takes receivedAt = now() and passes it in the 'ok' variant (:167). deviceCodeResult (:187-200) returns { kind: 'code', deviceCode, userCode, expiresInS, intervalS } without it (type at :16). Every 2xx step-1 answer that passes the shape checks reaches this, so it is reachable through requestDeviceCode (:77).\nThe spec permits it. Spec 3.5 (github-sign-in.md:293) lists the 'code' variant with exactly these five fields and no receivedAt, while it gives TokenResult 'tokens' a receivedAt (:299). The module matches its declared wire API exactly. 5.5 (:607) defines the deadline formula, but it does not require the wire to return receivedAt. 6.1 and 6.2 leave the deadline to the service.\nThe claim's consequence fails: \"a caller cannot compute the 5.5 deadline\". The clock is an injected parameter, and classify calls it exactly once per non-thrown answer, at header receipt (:155 is the module's only now() call). A caller that passes a recording clock, such as () => (t = Date.now()), gets receivedAt exactly and can compute 5.5's deadline without reading its clock after the body.\nSo no rule forbids the behaviour. At most this is an S4 ergonomics note on the spec's 3.5 shape.\nMechanism: github-oauth.ts:deviceCodeResult omits classifier receivedAt from the 'code' result, as spec 3.5 specifies; it can be recovered through the injected now()."
+    },
+    {
+     "claim": "C-8",
+     "lens": "refute",
+     "holds": false,
+     "reachable": "yes",
+     "forbidden": false,
+     "severity": "S4",
+     "scratchTest": "",
+     "why": "The factual part is right. classify takes receivedAt = now() after the response arrives (src/main/github-oauth.ts:155). deviceCodeResult (:187-199) builds { kind:'code', deviceCode, userCode, expiresInS, intervalS } without it, so in requestDeviceCode (:77-80) the clock feeds only rateLimitWait (:159). Any fetcher returning a valid 2xx reaches this.\nThe specification does not forbid it. Spec 3.5 (docs/specification/github-sign-in.md:291-292) is the normative wire API, and it lists exactly this code shape with no receivedAt. The module's type at :16 matches it character for character. receivedAt appears only on the TokenResult 'tokens' variant (spec :299; code :22), and the code returns it there (:201, :205).\n5.5 (spec :607) gives the deadline formula but does not say that the wire returns receivedAt or which clock reading it is. 6.1 and 6.2 (spec :626-649) leave the deadline to the service, which can read its own now() when the result arrives. That reading is later only by the body read, which is bounded by requestTimeoutMs. Being later does not break L-9 (spec :142), because L-9 is stated against the service's own deadline.\nSo the code follows the spec's stated API, and no rule forbids the omission. At most this is an S4 gap in the spec (5.5 names a value that 3.5 does not expose), not a module defect."
+    }
+   ],
+   "real": false,
+   "realVotes": "0/3",
+   "threeProngVotes": "0/3",
+   "threeProngReal": false,
+   "declaredRuleReal": false,
+   "declaredRuleDisagrees": false
+  }
+ ]
+}

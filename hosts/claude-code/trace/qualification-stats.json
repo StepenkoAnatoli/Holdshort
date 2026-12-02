@@ -24,7 +24,7 @@
         "review": {
           "fail": 1,
           "partial": 0,
-          "pass": 1,
+          "pass": 2,
           "ungraded": 0
         }
       },
@@ -32,7 +32,7 @@
         "review": {
           "fail": 1,
           "partial": 0,
-          "pass": 1,
+          "pass": 2,
           "ungraded": 0
         }
       },
@@ -58,7 +58,7 @@
         "review": {
           "fail": 1,
           "partial": 0,
-          "pass": 1,
+          "pass": 2,
           "ungraded": 0
         }
       },
@@ -82,7 +82,7 @@
           "ungraded": 0
         },
         "review": {
-          "fail": 1,
+          "fail": 2,
           "partial": 0,
           "pass": 1,
           "ungraded": 0
@@ -519,6 +519,10 @@
       {
         "observations-sha256": "a6a75ee6e92480741718eddf631d4c0ff00ee048ea0efec82c9ceccf69ad30b3",
         "run": "calibration-10"
+      },
+      {
+        "observations-sha256": "7e7da37f139f60ed2d8cc0614286ac7ff4efbc9799e02dff6dd6fa83e7e665d8",
+        "run": "calibration-12"
       }
     ]
   },
@@ -617,7 +621,7 @@
       "ratified-at": "2026-10-18T01:23:32Z",
       "skipped": {
         "negative-delta": 0,
-        "reset": 12,
+        "reset": 13,
         "spanning": 10,
         "unknown-tokens": 0,
         "zero-tokens": 8
@@ -639,7 +643,7 @@
       "ratified-at": "2026-10-18T01:23:32Z",
       "skipped": {
         "negative-delta": 0,
-        "reset": 6,
+        "reset": 7,
         "spanning": 11,
         "unknown-tokens": 0,
         "zero-tokens": 12
@@ -647,5 +651,5 @@
     }
   },
   "usage-proposals": [],
-  "usage-sha256": "e3455de9533a6869d92a3dfad0a7d3bcdc9fb924256018ae2589533603c42a1f"
+  "usage-sha256": "15787428120b92cb6f9b25f0e8f93a0ee15981b4bcae88ddbfa1f7d4f110e228"
 }
