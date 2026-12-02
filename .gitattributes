@@ -20,3 +20,6 @@
 /tools/calibration/run.template.js text eol=lf
 # The pre-commit hook is a bash script without the .sh suffix: LF like every .sh file.
 /.githooks/pre-commit text eol=lf
+# The Claude Code host's policies, trace and README are hashed as raw bytes or matched line by line by
+# hosts/claude-code/route.mjs and route.test.mjs (a core.autocrlf=true checkout otherwise fails 16 of its tests).
+/hosts/claude-code/** text eol=lf
