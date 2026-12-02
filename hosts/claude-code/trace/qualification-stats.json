@@ -617,7 +617,7 @@
       "ratified-at": "2026-10-18T01:23:32Z",
       "skipped": {
         "negative-delta": 0,
-        "reset": 12,
+        "reset": 13,
         "spanning": 10,
         "unknown-tokens": 0,
         "zero-tokens": 8
@@ -639,7 +639,7 @@
       "ratified-at": "2026-10-18T01:23:32Z",
       "skipped": {
         "negative-delta": 0,
-        "reset": 6,
+        "reset": 7,
         "spanning": 11,
         "unknown-tokens": 0,
         "zero-tokens": 12
@@ -647,5 +647,5 @@
     }
   },
   "usage-proposals": [],
-  "usage-sha256": "e3455de9533a6869d92a3dfad0a7d3bcdc9fb924256018ae2589533603c42a1f"
+  "usage-sha256": "15787428120b92cb6f9b25f0e8f93a0ee15981b4bcae88ddbfa1f7d4f110e228"
 }
