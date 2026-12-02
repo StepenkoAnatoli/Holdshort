@@ -33,7 +33,11 @@ This folder moves to `docs/evidence/<date>/claude-code-calibration-12/` with the
   input in every review, grader and lens prompt, both are voted real 3 of 3. For C-7 and C-8 the reproduce and reachability
   lenses found the behaviour and the refute lens did not, and no lens found it forbidden by the specification for the
   declared input (the third prong).
-- **Install copies:** after the run, all five copies still seal as `seal-cal12.json`.
+- **Install copies (lead-reported; not recorded in this folder):** after the run ended (01:24Z) and before the results
+  commit, the lead ran `bash tools/calibration/grade.sh --seal node_modules=<copy>/node_modules` on each of the five
+  copies (the four review cells' and the adjudication checkout's) and compared each output with `seal-cal12.json`
+  (`cmp`): all five identical. `provenance.json` records the reference seal only, not these checks, and the copies are
+  session-local, so this is the lead's observation, not evidence a reader can re-check.
 - **Tokens:** 4,193,585 (33 agents): the four Fable review cells 1,008,662; judging on Opus 3,184,923 (graders 496,619,
   clustering 95,273, lenses 2,593,031). Above the plan's upper estimate of 3.98M: the 24 other findings made eight
   clusters (24 lenses) where the plan assumed six. Inside Gate 4's seven_day headroom of 6 Mtok at the launch.
