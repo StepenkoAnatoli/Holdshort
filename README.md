@@ -104,8 +104,9 @@ supported toolchain.
 On Windows, use Git for Windows with Git Bash available on `PATH`.
 Node is optional: without it the gate skips the tests that need Node (such as the workflow-template tests and the
 Node-dependent subject-pack tests a `MOONALIZA_CLONE` enables). CI has Node; there a missing Node fails the template tests.
-The gate's Node tests run on Node 22 or later (CI uses Node 24); a calibration launch that builds a MoonAliza subject
-needs Node 24, the subject's `.node-version`.
+CI runs the gate's Node tests on the runner image's own Node (22.23.5 in the images of 2026-11-22) and the Claude Code
+adapter tests on Node 24. No older Node has been tried, so no minimum is established. A calibration launch that builds a
+MoonAliza subject needs Node 24, the subject's `.node-version`.
 Clone with full history. A shallow clone (`--depth`) fails the calibration evidence check until it fetches
 the frozen runs' revisions, and the failure says what to fetch.
 The commands below assume `python` selects the intended interpreter; on systems
