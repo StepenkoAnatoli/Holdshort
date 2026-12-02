@@ -22,12 +22,15 @@ the [engineering review](docs/HOLDSHORT_USAGE_REVIEW_2026-10-13.md) records know
 
 ## Set up a fresh clone
 
-You need Git, Bash, and Python. GitHub CI uses Python 3.12. On Windows, install
-Git for Windows and make Git Bash available on `PATH`. Use `python3` in place of
+You need Git, Bash, and Python 3.10 or later. GitHub CI runs the gate on Python
+3.12, and on 3.10, the oldest supported toolchain. On Windows, install Git for
+Windows and make Git Bash available on `PATH`. Use `python3` in place of
 `python` below if that is your interpreter's command name. Node is optional: the
 gate skips the tests that need Node without it (such as the workflow-template
 tests and the Node-dependent subject-pack tests a `MOONALIZA_CLONE` enables); on
-CI a missing Node fails the template tests. Clone with full history: a shallow
+CI a missing Node fails the template tests. The gate's Node tests run on Node 22
+or later (CI uses Node 24); a calibration launch that builds a MoonAliza subject
+needs Node 24, the subject's `.node-version`. Clone with full history: a shallow
 clone fails the calibration evidence check until it fetches the frozen runs'
 revisions (the failure says what to fetch).
 

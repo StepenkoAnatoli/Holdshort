@@ -99,10 +99,13 @@ for the lifecycle and optional human gates.
 
 ### 1. Prepare your environment
 
-You need Git, Python, and Bash. The GitHub workflow uses **Python 3.12**.
+You need Git, Python 3.10 or later, and Bash. GitHub CI runs the gate on **Python 3.12**, and on 3.10, the oldest
+supported toolchain.
 On Windows, use Git for Windows with Git Bash available on `PATH`.
 Node is optional: without it the gate skips the tests that need Node (such as the workflow-template tests and the
 Node-dependent subject-pack tests a `MOONALIZA_CLONE` enables). CI has Node; there a missing Node fails the template tests.
+The gate's Node tests run on Node 22 or later (CI uses Node 24); a calibration launch that builds a MoonAliza subject
+needs Node 24, the subject's `.node-version`.
 Clone with full history. A shallow clone (`--depth`) fails the calibration evidence check until it fetches
 the frozen runs' revisions, and the failure says what to fetch.
 The commands below assume `python` selects the intended interpreter; on systems
