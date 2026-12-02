@@ -12,6 +12,8 @@ cc-opus-high under G-3.
 - **run.js:** filled from `tools/calibration/run.template.js` at the revision above, kept outside this folder; its sha256 is
   in `protocol.json` `sources`. Replayed under the kit test's stub harness before this commit: the launch step admitted the
   authorization and started the four review cells.
-- **Run id:** recorded at the launch.
+- **Run id:** `wf_1681bcc5-74d`, launched 2026-12-02T00:39:00Z with the Workflow tool (`args.launched_at` that time), 11 minutes
+  after the reading. The tool reads a script only from the session's own directories, so it loaded a byte-identical copy of
+  the filled run.js from the session scratchpad (sha256 `8c47f956...`, the hash in `sources`).
 
 This folder moves to `docs/evidence/<date>/claude-code-calibration-12/` with the results, the protocol's blob unchanged.

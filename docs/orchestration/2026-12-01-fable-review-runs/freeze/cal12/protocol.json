@@ -2,7 +2,7 @@
  "schema_version": 1,
  "kit_version": "1",
  "status": "frozen",
- "run_id": null,
+ "run_id": "wf_1681bcc5-74d",
  "frozen_at": "2026-12-02T00:33:27Z",
  "revision": "7ecc68b387c4a921737b7b239db40c5cf5224f7c",
  "host": "Claude Code (subscription), a cloud Linux session; calibration-12, the host pack moonaliza-t1-u1-wire, 4 graded review cells (fable-medium, fable-high, fable-xhigh and fable-max, review only): sub-agents launched by the workflow tool from the filled run.js, as many at a time as the harness schedules",
