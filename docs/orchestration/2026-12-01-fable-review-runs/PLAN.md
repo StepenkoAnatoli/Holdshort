@@ -1,7 +1,8 @@
 # Fable review runs under G-3: run plan (calibration-11 and calibration-12)
 
-Status: **plan and launch packet, not frozen, not run.** The owner approved preparing them (2026-12-01). The launch
-needs the owner's usage reading, under 30 minutes old, and the owner's go.
+Status: **calibration-12 ran on 2026-12-02** (its evidence is frozen in `docs/evidence/2026-12-02/claude-code-calibration-12/`).
+**Calibration-11: plan and launch packet, not frozen, not run.** The owner approved preparing them (2026-12-01). Its
+launch needs the owner's usage reading, under 30 minutes old, and the owner's go.
 
 ## 1. Why
 
@@ -41,11 +42,33 @@ definition".
 | profile | both runs PASS | one or none |
 |---|---|---|
 | `cc-fable-medium`, `cc-fable-high` | `review` (bare, T1): two later passes on two tasks | review stays blocked; a FAIL is one more fail |
-| `cc-fable-max` | `review`, and the hold lifted (qualified-at set, as qualifying did for medium and high in HP9; the lead's reading at ratification) | stays `[]` and held |
+| `cc-fable-max` | `review` recorded, the hold kept (`qualified-at` stays null): qualification does not authorize dispatch (amendment B below; until 2026-12-02 this cell read "and the hold lifted") | stays `[]` and held |
 | `cc-fable-xhigh` | the block lifted, so `review@T3` may be re-declared as the lead's own inline work (E3); the lead's call at ratification | no `review@T3` |
 
 The grade stays the preregistered rule's. A review whose grade turns on a lens vote about a disclosed real defect is
 reported beside its grade, as in calibration-10.
+
+**Amendment B (2026-12-02, decided with the owner and GPT; calibration-11 not frozen).** It is made after
+calibration-12 was graded, so its results were known when this was written: medium, high and max PASS, and xhigh FAIL.
+It changes what a PASS leads to, never how a cell is graded:
+- **cc-fable-max.** If both runs PASS, host-policy-10 records `review` for it and keeps the hold: `qualified-at` stays
+  null, as host-policy-8 held it with `review`, so Gate 2 and `dispatch` keep refusing it.
+  - **Why:** a review pass shows the capability. It does not show that max is worth its cost: its calibration-12 cell
+    used 374,156 tokens, about 2.6 times medium's 141,511.
+  - **What lifting the hold needs:** a separate decision by the owner, on comparative quality evidence against the
+    cheapest qualified profile and an owner-set cost ceiling. It may be narrowed to one category or tier.
+  - **The hold line** names that condition and a reassessment 30 days after host-policy-10 is ratified, so it does not
+    stay by default.
+- **No automatic retry.** If medium, high or max does not PASS calibration-11 (PARTIAL or FAIL), its review stays
+  blocked. Any later attempt, after a PARTIAL as after a FAIL, is only a new, independent task that the owner
+  authorizes, with its pass rule and judging frozen before it runs; never a rerun of these packs. cc-fable-xhigh already
+  failed calibration-12, so its row's right-hand column applies whatever calibration-11 shows. No third pack is planned
+  for it.
+- **What ratification records about G-3:**
+  - calibration-9 and -10 were judged before G-3, and calibration-11 and -12 under it;
+  - the decision rests on the two G-3 runs, never a pooled count of four;
+  - the grade changes between the two regimes are not attributed to model capability alone;
+  - the judge is cc-opus-high, host-declared and not independent (the protocols' `limits`).
 
 ## 3. Tokens and Gate 4
 
