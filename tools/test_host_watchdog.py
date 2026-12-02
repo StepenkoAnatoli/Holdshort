@@ -205,7 +205,7 @@ class Watchdog(unittest.TestCase):
                 state = Path(td) / "state.json"
                 err = io.StringIO()
 
-                def run(cmd, timeout, cleanup_on_exit=False, _result=result):
+                def run(cmd, timeout, cleanup_on_exit=False, _result=result, **_):
                     seen.append(cleanup_on_exit)
                     return _result
                 with patch.object(wd.host_execution, "run", run), redirect_stderr(err), redirect_stdout(io.StringIO()):

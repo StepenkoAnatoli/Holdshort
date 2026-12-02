@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **host_watchdog `--limit NAME=VALUE` (ADR-0007, decision E, first pass).** Opt-in resource limits whose names say their scope:
+  - POSIX `process_cpu_seconds` (RLIMIT_CPU) and `process_open_files` (RLIMIT_NOFILE);
+  - Linux `process_address_space_bytes` (RLIMIT_AS), refused on macOS;
+  - Windows Job Object `process_user_cpu_seconds`, `task_user_cpu_seconds`, `task_processes` and `task_commit_charge_bytes`.
+
+  The keeper sets the POSIX limits in the command's own process before exec, so the keeper and the supervisor are never limited. A limit the platform cannot enforce exits 3 before anything runs. `Result.limits` reports each limit, and calls it exceeded only on evidence: SIGXCPU, or the job's limit message through a completion port. Clearing kill-on-close after a normal exit keeps the job's limits. Tested by L1 to L9 in `tools/test_watchdog_containment.py` on the three CI platforms.
+
 - **host_watchdog `--cleanup-on-exit` (ADR-0006, decision C).** Off by default: a command that exits normally still leaves its background processes running (C5). With the flag, whatever it left is ended as a timeout ends the tree: the keeper's `reap` request on POSIX, and the Job Object terminated and checked on Windows. `host_execution.Result.exit_cleanup` says what was found: `none-left` or `verified` on Linux and Windows, always `not-verified` on macOS (a descendant that left the group cannot be seen), or `failed`. The watchdog prints it beside the outcome, and the exit code stays the command's. Tested by C9 to C11 in `tools/test_watchdog_crash.py` on the three CI platforms; two guard removals fail them. The README and ADR-0006 also record decision D: the frozen policy sentence on descendant cleanup stays as written.
 
 - **Calibration-12 (the first Fable review run under G-3).** Frozen at 7ecc68b from the owner's reading (weekly 0.71, Fable 0.38) and go, launched alone (Gate 4 refused the pair at 0.71), results in `docs/evidence/2026-12-02/claude-code-calibration-12/`, the trace in `hosts/claude-code/trace/calibration-12/`. Review only on `moonaliza-t1-u1-wire`: 3 of 4 PASS (fable-medium, fable-high, fable-max; fable-xhigh FAIL on two adjudicated false blocking findings). Every review found U1-R8 and U1-R11 with causes; the two disclosed defects calibration-10's lenses voted not real are voted real 3 of 3 under G-3. 4,193,585 tokens (eight clusters where the plan assumed six). The pinned tests name the new folder, and the review-runs packet test checks calibration-12's packet at its frozen revision. The after reading and host-policy-10 follow; calibration-11 waits for a reading.

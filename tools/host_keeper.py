@@ -26,7 +26,11 @@ LC_CTYPE is the supervisor's value as JSON (null when it is unset): Python may s
 (PEP 538 locale coercion), and the command gets the supervisor's value back. Any failure of the keeper itself after the
 command started is reported as {"crash": ...} before the tree is killed.
 
-usage: host_keeper.py REPORT_FD CONTROL_FD LC_CTYPE -- COMMAND...
+LIMITS, when given, is a JSON object of resource limits (ADR-0007, host_execution.LIMITS): the keeper sets them in the
+command's own process after fork and before exec (preexec_fn; the keeper has no thread), so neither the keeper nor
+the supervisor is limited. A limit that cannot be set is reported as {"error": "LimitError"}: nothing ran.
+
+usage: host_keeper.py REPORT_FD CONTROL_FD LC_CTYPE [LIMITS] -- COMMAND...
 """
 from __future__ import annotations
 
@@ -83,9 +87,13 @@ def _kill_all(proc: subprocess.Popen) -> None:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 5 or argv[3] != "--":
+    if len(argv) >= 5 and argv[3] == "--":
+        limits, cmd = {}, argv[4:]
+    elif len(argv) >= 6 and argv[4] == "--":
+        limits, cmd = json.loads(argv[3]), argv[5:]
+    else:
         return 2
-    report, control, lc_ctype, cmd = int(argv[0]), int(argv[1]), json.loads(argv[2]), argv[4:]
+    report, control, lc_ctype = int(argv[0]), int(argv[1]), json.loads(argv[2])
     env = dict(os.environ)
     if lc_ctype is None:
         env.pop("LC_CTYPE", None)
@@ -97,8 +105,14 @@ def main(argv: list[str]) -> int:
     signal.set_wakeup_fd(wake_w)
     signal.signal(signal.SIGCHLD, lambda signum, frame: None)  # a child's end wakes select() below
     he._become_subreaper()
+    triples = he._rlimits(limits) if limits else None
     try:
-        proc = subprocess.Popen(cmd, start_new_session=True, env=env)
+        proc = subprocess.Popen(cmd, start_new_session=True, env=env,
+                                preexec_fn=(lambda: he._apply_rlimits(triples)) if triples else None)
+    except subprocess.SubprocessError as e:  # the limits could not be set in the command's process: it never ran
+        _report(report, {"error": "LimitError", "errno": None, "filename": None,
+                         "strerror": f"the resource limits {sorted(limits)} could not be set in the command's process ({e})"})
+        return 0
     except OSError as e:
         _report(report, {"error": type(e).__name__, "errno": e.errno, "strerror": e.strerror,
                          "filename": e.filename if isinstance(e.filename, str) else None})

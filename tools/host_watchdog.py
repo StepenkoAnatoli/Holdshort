@@ -368,6 +368,9 @@ def parse_args(argv: list[str] | None = None):
     ap.add_argument("--nongoal-violation", default="")
     ap.add_argument("--high-risk", default="")
     ap.add_argument("--escalation-out", type=Path, default=None, help="where to write the terminal JSON package")
+    ap.add_argument("--limit", action="append", default=[], metavar="NAME=VALUE",
+                    help="a resource limit for the command (ADR-0007; repeatable; off by default): "
+                         + ", ".join(sorted(host_execution.LIMITS)) + "; one this platform cannot enforce is refused")
     ap.add_argument("--cleanup-on-exit", action="store_true",
                     help="after the command exits normally, end what it left running and report what was found and "
                          "verified (ADR-0006; off by default, so background processes it starts keep running)")
@@ -394,6 +397,19 @@ def main(argv: list[str] | None = None) -> int:
     if not _nonnegative_finite(args.cash_spent) or (
             args.cash_cap is not None and not _nonnegative_finite(args.cash_cap)):
         safe_print("host_watchdog: FAIL-CLOSED — cash values must be finite and nonnegative", file=sys.stderr)
+        return 3
+    limits = {}
+    for item in args.limit:  # ADR-0007: refused here, before the lock and the state, when this platform cannot enforce it
+        name, sep, value = item.partition("=")
+        if not sep or not value.strip().isdigit() or name.strip() in limits:
+            safe_print(f"host_watchdog: FAIL-CLOSED — --limit {item!r} must be NAME=POSITIVE_INTEGER, each name once",
+                       file=sys.stderr)
+            return 3
+        limits[name.strip()] = int(value)
+    try:
+        args.limits = host_execution.check_limits(limits)
+    except ValueError as e:
+        safe_print(f"host_watchdog: FAIL-CLOSED — {e}; nothing launched", file=sys.stderr)
         return 3
     if args.state.is_dir():  # refused before the lock, so nothing is created beside a directory
         safe_print(f"host_watchdog: FAIL-CLOSED — state file {args.state} invalid (it is a directory); "
@@ -469,7 +485,7 @@ def _run_locked(args, cmd: list[str]) -> int:
     # tools/host_execution.py runs the command: a hard deadline, the last TAIL_BYTES of each stream kept, and on
     # timeout the whole command tree terminated, with the cleanup it could verify reported (never assumed)
     try:
-        result = host_execution.run(cmd, args.timeout, cleanup_on_exit=args.cleanup_on_exit)
+        result = host_execution.run(cmd, args.timeout, cleanup_on_exit=args.cleanup_on_exit, limits=args.limits)
     except host_execution.OutcomeUnknown as e:  # it may have run: never "nothing ran", never run again
         state.pop("in_flight")
         return _escalate(args, state, f"outcome unknown: {e}")
@@ -485,6 +501,8 @@ def _run_locked(args, cmd: list[str]) -> int:
     state.pop("in_flight")
     if result.note:  # beside the outcome, never instead of it (Windows: kill-on-close could not be cleared)
         safe_print(f"host_watchdog: note — {result.note}", file=sys.stderr)
+    if result.limits:  # --limit: each limit, and whether the platform says it was exceeded (ADR-0007)
+        safe_print(f"host_watchdog: limits — {result.limits_summary()}", file=sys.stderr)
     if result.exit_cleanup:  # --cleanup-on-exit after a normal exit, beside the outcome (ADR-0006)
         safe_print(f"host_watchdog: after the command exited — {result.exit_cleanup_summary()}", file=sys.stderr)
     proc = subprocess.CompletedProcess(cmd, result.returncode, sanitize(result.stdout), sanitize(result.stderr))

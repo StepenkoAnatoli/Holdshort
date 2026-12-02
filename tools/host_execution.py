@@ -51,6 +51,12 @@ the result says what was found and what could be verified (exit_cleanup):
 The cleanup runs after the command exited and both output pipes closed, before the deadline: a run that ends normally
 returns at most five grace periods after its deadline with it (four for the keeper's cleanup and report, one for the
 keeper and the readers to finish), within the six above.
+
+Resource limits (ADR-0007, LIMITS, off by default): process_* limits are POSIX rlimits the keeper sets in the command's
+own process before exec, so they bind each process of the tree and never the keeper or this process; the Windows limits
+are the command's Job Object's, process_* or task_* as their names say. check_limits refuses what this platform cannot
+enforce before anything starts, and Result.limits calls a limit exceeded only on the platform's evidence (SIGXCPU, or
+the job's limit message).
 """
 from __future__ import annotations
 
@@ -101,6 +107,18 @@ class Result:
     note: str = ""  # something the caller should report beside the outcome (Windows: kill-on-close could not be cleared)
     exit_cleanup: str = ""  # cleanup_on_exit after a normal exit: NONE_LEFT, VERIFIED, NOT_VERIFIED or FAILED; else ""
     exit_cleanup_detail: str = ""
+    limits: list = None  # ADR-0007: one record per configured limit (_limit_records); [] when none was asked
+
+    def __post_init__(self):
+        if self.limits is None:
+            self.limits = []
+
+    def limits_summary(self) -> str:
+        parts = []
+        for r in self.limits:
+            state = "EXCEEDED" if r["exceeded"] else "not known to be exceeded"
+            parts.append(f"{r['name']}={r['value']} ({r['mechanism']}): {state}, {r['evidence']}")
+        return "; ".join(parts)
 
     def exit_cleanup_summary(self) -> str:
         if self.exit_cleanup == NONE_LEFT:
@@ -117,6 +135,104 @@ class Result:
         if self.cleanup == NOT_VERIFIED:
             return f"process group killed, cleanup not verified ({self.cleanup_detail})"
         return f"cleanup FAILED ({self.cleanup_detail})"
+
+
+# ------------------------------------------------------------------------------------------------- resource limits
+# ADR-0007 (decision E, 2026-12-02): opt-in, off by default. Each limit's name says its scope: process_* binds each
+# process of the tree separately (a child inherits its own copy), task_* binds the whole tree together. A limit this
+# platform cannot enforce is refused before anything starts, never ignored and never replaced by another.
+
+LIMITS = {  # name: (platforms, mechanism, what it bounds)
+    "process_cpu_seconds": ("posix", "RLIMIT_CPU", "CPU time (user and system) of each process, in seconds"),
+    "process_open_files": ("posix", "RLIMIT_NOFILE", "open file descriptors of each process"),
+    "process_address_space_bytes": ("linux", "RLIMIT_AS", "virtual address space of each process, in bytes; a runtime "
+                                    "such as Node or a JVM may reserve far more than it uses"),
+    "process_user_cpu_seconds": ("windows", "Job Object PerProcessUserTimeLimit",
+                                 "user-mode CPU time of each process, in seconds"),
+    "task_user_cpu_seconds": ("windows", "Job Object PerJobUserTimeLimit",
+                              "user-mode CPU time of the whole tree, in seconds"),
+    "task_processes": ("windows", "Job Object ActiveProcessLimit", "processes alive at once in the whole tree"),
+    "task_commit_charge_bytes": ("windows", "Job Object JobMemoryLimit",
+                                 "committed memory of the whole tree, in bytes (not resident memory)"),
+}
+_PLATFORM = "windows" if WINDOWS else "linux" if LINUX else "macos"
+
+
+def check_limits(limits: dict | None) -> dict[str, int]:
+    """The limits as {name: positive int}, or ValueError naming what this platform cannot enforce: an unknown name, a
+    limit of another platform (RLIMIT_AS on macOS, whose kernel does not apply it as Linux does), a value that is not a
+    positive integer, or a POSIX value above the current hard limit (an unprivileged process cannot raise it)."""
+    checked: dict[str, int] = {}
+    for name, value in (limits or {}).items():
+        if name not in LIMITS:
+            raise ValueError(f"unknown limit {name!r}; known: {', '.join(sorted(LIMITS))}")
+        where = LIMITS[name][0]
+        if not (where == _PLATFORM or (where == "posix" and not WINDOWS)):
+            raise ValueError(f"{name} cannot be enforced on {_PLATFORM} (it is {where} only: {LIMITS[name][1]})")
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"{name} must be a positive integer, not {value!r}")
+        if not WINDOWS:
+            import resource
+            hard = resource.getrlimit(getattr(resource, LIMITS[name][1]))[1]
+            if hard != resource.RLIM_INFINITY and value > hard:
+                raise ValueError(f"{name}={value} is above this process's hard limit {hard}, which it cannot raise")
+        checked[name] = value
+    return checked
+
+
+def _rlimits(limits: dict[str, int]):
+    """POSIX: the (resource, soft, hard) triples. RLIMIT_CPU's hard limit is one second above the soft one where the
+    current hard limit allows it, so SIGXCPU comes first and SIGKILL only to a process that ignores it."""
+    import resource
+    out = []
+    for name, value in limits.items():
+        res = getattr(resource, LIMITS[name][1])
+        hard = value
+        if name == "process_cpu_seconds":
+            current = resource.getrlimit(res)[1]
+            hard = value + 1 if current == resource.RLIM_INFINITY or current > value else value
+        out.append((res, value, hard))
+    return out
+
+
+def _apply_rlimits(triples) -> None:
+    """Runs in the command's own process, after fork and before exec (the keeper's preexec_fn), so the keeper and the
+    supervisor are never limited. A limit that does not read back as set stops the launch: nothing runs."""
+    import resource
+    for res, soft, hard in triples:
+        resource.setrlimit(res, (soft, hard))
+        if resource.getrlimit(res) != (soft, hard):
+            raise OSError(f"resource limit {res} reads back as {resource.getrlimit(res)}, not {(soft, hard)}")
+
+
+def _limit_records(limits: dict[str, int], returncode: int | None, messages: set[int] | None) -> list[dict]:
+    """One record per configured limit: name, value, mechanism, scope, and `exceeded` (True only on evidence the
+    platform gives: the command ended by SIGXCPU, or a Job Object limit message; else None, never False) with what that
+    evidence is."""
+    records = []
+    for name, value in limits.items():
+        rec = {"name": name, "value": value, "mechanism": LIMITS[name][1], "bounds": LIMITS[name][2],
+               "exceeded": None, "evidence": ""}
+        if WINDOWS:
+            msg = _JOB_MESSAGES[name]
+            if messages is None:
+                rec["evidence"] = "the Job Object's messages could not be read"
+            elif msg in messages:
+                rec["exceeded"], rec["evidence"] = True, f"the Job Object posted its limit message ({msg})"
+            else:
+                rec["evidence"] = "the Job Object posted no limit message for it"
+        elif name == "process_cpu_seconds" and returncode == -signal.SIGXCPU:
+            rec["exceeded"], rec["evidence"] = True, "the command was ended by SIGXCPU"
+        elif name == "process_cpu_seconds" and returncode == -signal.SIGKILL:
+            rec["evidence"] = "the command was ended by SIGKILL, which the CPU hard limit also sends"
+        elif name == "process_cpu_seconds":
+            rec["evidence"] = "the command was not ended by SIGXCPU; a child that reached it is not seen"
+        elif name == "process_open_files":
+            rec["evidence"] = "a process that reaches it gets EMFILE, which the supervisor does not see"
+        else:
+            rec["evidence"] = "a process that reaches it gets ENOMEM (an allocation fails), which the supervisor does not see"
+        records.append(rec)
+    return records
 
 
 def _text_encoding() -> str:
@@ -431,7 +547,8 @@ class _KeeperRun:
             _signal_group(self.keeper.pid, signal.SIGKILL)
 
 
-def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float, cleanup_on_exit: bool = False) -> Result:
+def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float, cleanup_on_exit: bool = False,
+               limits: dict[str, int] | None = None) -> Result:
     if not os.access(KEEPER, os.R_OK):
         raise LaunchError(f"the keeper {KEEPER} is missing or unreadable (an incomplete copy of tools/?); the command "
                           "was not run")
@@ -450,8 +567,10 @@ def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float
     # turning off): the keeper restores this process's value for the command, so the command sees the same environment
     lc_ctype = json.dumps(os.environ.get("LC_CTYPE"))
     try:
-        keeper = subprocess.Popen([sys.executable, "-E", "-s", KEEPER, str(report_w), str(control_r), lc_ctype, "--",
-                                   *cmd],
+        # the limits, when any, go to the keeper as one JSON argument: it sets them in the command's own process
+        extra = [json.dumps(limits, sort_keys=True)] if limits else []
+        keeper = subprocess.Popen([sys.executable, "-E", "-s", KEEPER, str(report_w), str(control_r), lc_ctype, *extra,
+                                   "--", *cmd],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
                                   pass_fds=(report_w, control_r))
     except OSError as e:
@@ -465,7 +584,7 @@ def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float
     run = _KeeperRun(keeper, control_w, _Reports(report_r), None, None, grace_s)
     try:
         run.out, run.err = _Tail(keeper.stdout.fileno(), tail_bytes), _Tail(keeper.stderr.fileno(), tail_bytes)
-        return _supervise(run, started, deadline, timeout_s, cleanup_on_exit)
+        return _supervise(run, started, deadline, timeout_s, cleanup_on_exit, limits or {})
     except OutcomeUnknown:
         raise
     except BaseException as e:
@@ -501,7 +620,8 @@ def _keeper_cleanup(run: _KeeperRun, request: str, pgid: int, returncode: int | 
                         "descendant that left it may still run"), returncode
 
 
-def _supervise(run: _KeeperRun, started: float, deadline: float, timeout_s: float, cleanup_on_exit: bool = False) -> Result:
+def _supervise(run: _KeeperRun, started: float, deadline: float, timeout_s: float, cleanup_on_exit: bool = False,
+               limits: dict[str, int] | None = None) -> Result:
     grace_s, reports, out, err = run.grace_s, run.reports, run.out, run.err
     first = reports.next(deadline + grace_s)
     if first and first.get("error"):  # the keeper could not start the command: nothing ran
@@ -510,6 +630,8 @@ def _supervise(run: _KeeperRun, started: float, deadline: float, timeout_s: floa
         e = OSError(first.get("errno"), first.get("strerror"), first.get("filename"))
         if first["error"] == "FileNotFoundError":
             raise FileNotFoundError(e.errno, e.strerror, e.filename)
+        if first["error"] == "LimitError":  # a resource limit could not be set in the command's process (ADR-0007)
+            raise LaunchError(str(first.get("strerror")))
         raise LaunchError(str(e))
     if not (first and type(first.get("pid")) is int):
         run.finish(done=False)
@@ -546,7 +668,8 @@ def _supervise(run: _KeeperRun, started: float, deadline: float, timeout_s: floa
         exit_cleanup, exit_detail, returncode = _keeper_cleanup(run, "reap", pgid, returncode)
     run.finish(done=True)
     return Result(returncode, out.text(), err.text(), elapsed, timed_out, cleanup, detail,
-                  exit_cleanup=exit_cleanup, exit_cleanup_detail=exit_detail)
+                  exit_cleanup=exit_cleanup, exit_cleanup_detail=exit_detail,
+                  limits=_limit_records(limits or {}, returncode, None))
 
 
 # ------------------------------------------------------------------------------------------------- Windows
@@ -573,6 +696,11 @@ def _win32():
     k32.CloseHandle.argtypes = [w.HANDLE]
     k32.SetInformationJobObject.restype = w.BOOL
     k32.SetInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
+    k32.CreateIoCompletionPort.restype = w.HANDLE
+    k32.CreateIoCompletionPort.argtypes = [w.HANDLE, w.HANDLE, ctypes.c_size_t, w.DWORD]
+    k32.GetQueuedCompletionStatus.restype = w.BOOL
+    k32.GetQueuedCompletionStatus.argtypes = [w.HANDLE, ctypes.POINTER(w.DWORD), ctypes.POINTER(ctypes.c_size_t),
+                                              ctypes.POINTER(ctypes.c_void_p), w.DWORD]
 
     class THREADENTRY32(ctypes.Structure):
         _fields_ = [("dwSize", w.DWORD), ("cntUsage", w.DWORD), ("th32ThreadID", w.DWORD),
@@ -623,10 +751,10 @@ def _active_processes(job) -> int:
     return info.ActiveProcesses
 
 
-def _kill_on_close(job, on: bool) -> bool:
-    """Set (or clear) JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, the job's only limit: with it, closing the last handle to the
-    job, as Windows does when this process dies, terminates every process in it."""
-    ctypes, k32, _, _ = _win32()
+def _extended_limit_info():
+    """JOBOBJECT_EXTENDED_LIMIT_INFORMATION (with its BASIC and IO_COUNTERS parts), for SetInformationJobObject and
+    QueryInformationJobObject, class 9."""
+    import ctypes
     from ctypes import wintypes as w
 
     class BASIC(ctypes.Structure):  # JOBOBJECT_BASIC_LIMIT_INFORMATION
@@ -644,37 +772,112 @@ def _kill_on_close(job, on: bool) -> bool:
                     ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
                     ("PeakJobMemoryUsed", ctypes.c_size_t)]
 
+    return EXTENDED
+
+
+_JOB_FLAGS = {"process_user_cpu_seconds": 0x2, "task_user_cpu_seconds": 0x4, "task_processes": 0x8,
+              "task_commit_charge_bytes": 0x200}  # JOB_OBJECT_LIMIT_PROCESS_TIME, _JOB_TIME, _ACTIVE_PROCESS, _JOB_MEMORY
+_JOB_MESSAGES = {"task_user_cpu_seconds": 1, "process_user_cpu_seconds": 2, "task_processes": 3,
+                 "task_commit_charge_bytes": 10}  # JOB_OBJECT_MSG_END_OF_JOB_TIME, _END_OF_PROCESS_TIME,
+#                                                   _ACTIVE_PROCESS_LIMIT, _JOB_MEMORY_LIMIT
+_PRESERVE_JOB_TIME = 0x40  # JOB_OBJECT_LIMIT_PRESERVE_JOB_TIME
+
+
+def _kill_on_close(job, on: bool, limits: dict[str, int] | None = None, *, preserve_job_time: bool = False) -> bool:
+    """Set (or clear) JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: with it, closing the last handle to the job, as Windows does
+    when this process dies, terminates every process in it. The call sets the job's whole limit record, so the resource
+    limits (ADR-0007) go in every call, kill-on-close or not: clearing kill-on-close after a normal exit keeps them.
+    preserve_job_time keeps the task's CPU time limit and the time already used, instead of setting it afresh."""
+    ctypes, k32, _, _ = _win32()
+    EXTENDED = _extended_limit_info()
+
     info = EXTENDED()
-    info.BasicLimitInformation.LimitFlags = 0x2000 if on else 0  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    flags = 0x2000 if on else 0  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    basic = info.BasicLimitInformation
+    for name, value in (limits or {}).items():
+        if name == "task_user_cpu_seconds" and preserve_job_time:
+            flags |= _PRESERVE_JOB_TIME  # not with JOB_TIME: the limit set before stays, with the time used
+            continue
+        flags |= _JOB_FLAGS[name]
+        if name == "process_user_cpu_seconds":
+            basic.PerProcessUserTimeLimit = value * 10_000_000  # 100-ns units
+        elif name == "task_user_cpu_seconds":
+            basic.PerJobUserTimeLimit = value * 10_000_000
+        elif name == "task_processes":
+            basic.ActiveProcessLimit = value
+        elif name == "task_commit_charge_bytes":
+            info.JobMemoryLimit = value
+    basic.LimitFlags = flags
     return bool(k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)))  # ExtendedLimitInformation
 
 
-def _spawn_windows(cmd: list[str]):
+def _job_port(job, k32):
+    """A completion port associated with the job, so its limit messages (JOB_OBJECT_MSG_*) can be read; None when it
+    cannot be made (the limits are then reported as not readable, never as not exceeded)."""
+    import ctypes
+    from ctypes import wintypes as w
+    port = k32.CreateIoCompletionPort(ctypes.c_void_p(-1).value, None, 0, 1)
+    if not port:
+        return None
+
+    class ASSOCIATE(ctypes.Structure):  # JOBOBJECT_ASSOCIATE_COMPLETION_PORT
+        _fields_ = [("CompletionKey", ctypes.c_void_p), ("CompletionPort", w.HANDLE)]
+
+    assoc = ASSOCIATE(None, port)
+    if not k32.SetInformationJobObject(job, 7, ctypes.byref(assoc), ctypes.sizeof(assoc)):  # AssociateCompletionPort
+        k32.CloseHandle(port)
+        return None
+    return port
+
+
+def _job_messages(port, k32, wait_s: float = 0.25) -> set[int] | None:
+    """Every message the job posted, read until the port stays empty for wait_s; None without a port."""
+    if port is None:
+        return None
+    import ctypes
+    from ctypes import wintypes as w
+    seen, n, key, overlapped = set(), w.DWORD(), ctypes.c_size_t(), ctypes.c_void_p()
+    while k32.GetQueuedCompletionStatus(port, ctypes.byref(n), ctypes.byref(key), ctypes.byref(overlapped),
+                                        int(wait_s * 1000)):
+        seen.add(n.value)
+    return seen
+
+
+def _spawn_windows(cmd: list[str], limits: dict[str, int] | None = None):
     ctypes, k32, _, _ = _win32()
     job = k32.CreateJobObjectW(None, None)  # no security attributes: the handle is not inheritable
     if not job:
         raise LaunchError(f"cannot create a Job Object (error {ctypes.get_last_error()})")
-    if not _kill_on_close(job, True):
+    port = _job_port(job, k32) if limits else None  # before any process is in the job, so no message is missed
+    if not _kill_on_close(job, True, limits):
         error = ctypes.get_last_error()
         k32.CloseHandle(job)
-        raise LaunchError(f"cannot make the Job Object kill its processes when this process dies (error {error}); not run")
+        if port:
+            k32.CloseHandle(port)
+        raise LaunchError(f"cannot make the Job Object kill its processes when this process dies, or set its limits "
+                          f"(error {error}); not run")
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x4)  # CREATE_SUSPENDED
-    except FileNotFoundError:
-        k32.CloseHandle(job)
-        raise  # the command does not exist: nothing ran
-    except OSError as e:  # any other failure to create it (not executable, no resources): nothing ran (GPT review of #164)
-        k32.CloseHandle(job)
-        raise LaunchError(f"cannot create the command ({e}); not run") from e
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x4)  # CREATE_SUSPENDED
+        except FileNotFoundError:
+            k32.CloseHandle(job)
+            raise  # the command does not exist: nothing ran
+        except OSError as e:  # any other failure to create it (not executable, no resources): nothing ran (GPT review of #164)
+            k32.CloseHandle(job)
+            raise LaunchError(f"cannot create the command ({e}); not run") from e
+        except BaseException:
+            k32.CloseHandle(job)
+            raise
+        if not k32.AssignProcessToJobObject(job, int(proc._handle)):
+            _abandon(proc, job, k32, f"cannot assign the command to a Job Object (error {ctypes.get_last_error()}); not run uncontained",
+                     in_job=False)
+        if _resume_threads(proc.pid) == 0:
+            _abandon(proc, job, k32, "cannot resume the suspended command; not run", in_job=True)
     except BaseException:
-        k32.CloseHandle(job)
+        if port:
+            k32.CloseHandle(port)
         raise
-    if not k32.AssignProcessToJobObject(job, int(proc._handle)):
-        _abandon(proc, job, k32, f"cannot assign the command to a Job Object (error {ctypes.get_last_error()}); not run uncontained",
-                 in_job=False)
-    if _resume_threads(proc.pid) == 0:
-        _abandon(proc, job, k32, "cannot resume the suspended command; not run", in_job=True)
-    return proc, job
+    return proc, job, port
 
 
 def _abandon(proc: subprocess.Popen, job, k32, why: str, *, in_job: bool, grace_s: float = GRACE_S):
@@ -728,10 +931,12 @@ def _terminate_windows(proc: subprocess.Popen, job, grace_s: float) -> tuple[str
 # ------------------------------------------------------------------------------------------------- run
 
 def run(cmd: list[str], timeout_s: float, *, tail_bytes: int = TAIL_BYTES, grace_s: float = GRACE_S,
-        cleanup_on_exit: bool = False) -> Result:
+        cleanup_on_exit: bool = False, limits: dict[str, int] | None = None) -> Result:
     """Run `cmd` (an argument list, never a shell string) until it exits or `timeout_s` passes (equality expires).
     With cleanup_on_exit (ADR-0006), whatever the command leaves running after a normal exit is ended too, and
     Result.exit_cleanup says what was found and verified; without it, as before, such processes are left alone.
+    With limits (ADR-0007, LIMITS), each is enforced as its name says, and Result.limits reports each one; a limit this
+    platform cannot enforce raises ValueError before anything starts (check_limits).
 
     Raises FileNotFoundError when the command does not exist, and LaunchError when it cannot be launched or contained;
     in both cases nothing ran, and these are the only OSErrors it raises. Raises OutcomeUnknown when the command may
@@ -739,14 +944,18 @@ def run(cmd: list[str], timeout_s: float, *, tail_bytes: int = TAIL_BYTES, grace
     the keeper started (POSIX) or the command was resumed (Windows); what could be found was killed first. Never returns
     before the readers are done or the bounded waits have passed.
     """
+    limits = check_limits(limits)
     if not WINDOWS:
-        return _run_posix(cmd, timeout_s, tail_bytes, grace_s, cleanup_on_exit)
+        return _run_posix(cmd, timeout_s, tail_bytes, grace_s, cleanup_on_exit, limits)
     started = time.monotonic()
     deadline = started + timeout_s
-    proc, job = _spawn_windows(cmd)  # LaunchError before the command's first instruction: nothing ran
+    proc, job, port = _spawn_windows(cmd, limits)  # LaunchError before the command's first instruction: nothing ran
     try:
-        result = _supervise_windows(proc, job, started, deadline, timeout_s, tail_bytes, grace_s, cleanup_on_exit)
+        result = _supervise_windows(proc, job, started, deadline, timeout_s, tail_bytes, grace_s, cleanup_on_exit,
+                                    limits, port)
     except BaseException as e:
+        if port:
+            _win32()[1].CloseHandle(port)
         # the command was resumed, so it may have run: end the job (every process in it), close it, and never report
         # "nothing ran" (GPT review of #164)
         k32 = _win32()[1]
@@ -757,11 +966,14 @@ def run(cmd: list[str], timeout_s: float, *, tail_bytes: int = TAIL_BYTES, grace
         raise OutcomeUnknown(f"an unexpected {type(e).__name__} after the command was resumed ({e}); the command may have "
                              "run: its Job Object was terminated and closed") from e
     _win32()[1].CloseHandle(job)  # this process's only handle; the limit was cleared above unless the result notes otherwise
+    if port:
+        _win32()[1].CloseHandle(port)
     return result
 
 
 def _supervise_windows(proc: subprocess.Popen, job, started: float, deadline: float, timeout_s: float, tail_bytes: int,
-                       grace_s: float, cleanup_on_exit: bool = False) -> Result:
+                       grace_s: float, cleanup_on_exit: bool = False, limits: dict[str, int] | None = None,
+                       port=None) -> Result:
     out, err = _Tail(proc.stdout.fileno(), tail_bytes), _Tail(proc.stderr.fileno(), tail_bytes)
     timed_out = False
     try:
@@ -782,11 +994,13 @@ def _supervise_windows(proc: subprocess.Popen, job, started: float, deadline: fl
         exit_cleanup, exit_detail = _cleanup_after_exit_windows(proc, job, grace_s)
     # a normal end leaves detached children running, as before: the kill-on-close limit is cleared before the job is
     # closed. When Windows refuses to clear it, closing the job ends them, and the result says so (GPT review of #164)
-    if not timed_out and not cleanup_on_exit and not _kill_on_close(job, False):
+    if not timed_out and not cleanup_on_exit and not _kill_on_close(job, False, limits, preserve_job_time=True):
         note = (f"the Job Object's kill-on-close limit could not be cleared (error {_win32()[0].get_last_error()}): closing "
                 "it ended any process the command left running")
     for stream, tail in ((proc.stdout, out), (proc.stderr, err)):
         if not tail.thread.is_alive():
             stream.close()  # a reader still blocked on a held pipe keeps its fd until this process exits
+    messages = _job_messages(port, _win32()[1]) if limits else None
     return Result(proc.poll(), out.text(), err.text(), elapsed, timed_out, cleanup, detail, note,
-                  exit_cleanup=exit_cleanup, exit_cleanup_detail=exit_detail)
+                  exit_cleanup=exit_cleanup, exit_cleanup_detail=exit_detail,
+                  limits=_limit_records(limits or {}, proc.poll(), messages))

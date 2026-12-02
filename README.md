@@ -211,6 +211,19 @@ and the watchdog prints `after the command exited — ...`:
 
 The exit code stays the command's. See
 [ADR-0006](docs/adr/0006-cleanup-after-a-normal-exit.md).
+
+Resource limits are opt-in too: `--limit NAME=VALUE`, repeatable. A `process_`
+limit binds each process separately (a child gets its own copy), and a `task_`
+limit binds the whole tree:
+- Linux and macOS: `process_cpu_seconds`, `process_open_files`;
+- Linux only: `process_address_space_bytes`;
+- Windows (Job Object): `process_user_cpu_seconds`, `task_user_cpu_seconds`,
+  `task_processes`, `task_commit_charge_bytes`.
+
+A limit the platform cannot enforce exits `3` before anything runs. The
+watchdog prints `limits — ...` beside the outcome, and says `EXCEEDED` only on
+evidence: the command ended by SIGXCPU, or the Job Object's limit message. See
+[ADR-0007](docs/adr/0007-resource-limits-for-supervised-commands.md).
 `tools/test_watchdog_containment.py` proves each row on Linux, macOS and
 Windows CI.
 

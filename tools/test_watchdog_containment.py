@@ -19,6 +19,21 @@ the escalation package, and how much memory it used. Written red first against t
   W8. a timeout in one watchdog does not touch a concurrent watchdog's command
   W9. a command that cannot be launched (not executable) fails closed with exit 3, never exit 1 (a repair grant)
 
+Resource limits (--limit, ADR-0007), each on the platforms that claim it:
+
+  L1. POSIX process_cpu_seconds: a busy command is ended by SIGXCPU long before its deadline, and the limit is reported
+      exceeded on that evidence; the attempt is a failed one (exit 1)
+  L2. POSIX process_open_files: the command gets EMFILE at the limit, a child it starts has the same limit, the keeper
+      (Linux, read from /proc) does not, and the limit is not claimed exceeded: the supervisor cannot see EMFILE
+  L3. Linux process_address_space_bytes: an allocation above it fails in the command (MemoryError)
+  L4. a limit this platform cannot enforce, and a malformed --limit, exit 3 before anything starts (no state written)
+  L5. Windows task_processes: the command cannot start more processes than the limit, and the Job Object's message
+      makes it reported exceeded
+  L6. Windows task_user_cpu_seconds: a busy command's job is ended at the limit, reported exceeded
+  L7. Windows task_commit_charge_bytes: an allocation above it fails, reported exceeded
+  L8. Windows process_user_cpu_seconds: a busy command is ended at the limit, reported exceeded
+  L9. Windows: clearing kill-on-close after a normal exit keeps the other limits on the job (its limit flags read back)
+
 Slower than test_host_watchdog.py (seconds, not milliseconds): each timeout case waits for a real deadline.
 """
 from __future__ import annotations
@@ -392,6 +407,140 @@ class Launch(unittest.TestCase):
             self.assertIn("FAIL-CLOSED", r.stderr)
             self.assertNotIn("Traceback", r.stderr)
             self.assertFalse(state.exists(), "nothing ran, so no attempt is recorded")
+
+
+def limited(td: Path, task: str, code: str, *limits: str, timeout: float = 60):
+    """The watchdog on `python -c code <td>/<task>.seen` with each NAME=VALUE in limits; (CompletedProcess, the line it
+    printed). The command writes what it saw to that file (sys.argv[1]): the watchdog does not print its output."""
+    state = td / f"{task}.json"
+    argv = [a for item in limits for a in ("--limit", item)]
+    r, _ = watchdog(state, task, timeout, [sys.executable, "-c", code, str(td / f"{task}.seen")], *argv)
+    assert r is not None, "the watchdog did not return"
+    lines = [x for x in r.stderr.splitlines() if x.startswith("host_watchdog: limits")]
+    return r, lines[0] if len(lines) == 1 else ""
+
+
+ALLOCATE = ("import sys\ntry:\n    b = bytearray(1 << 30)\n    said = 'allocated'\nexcept MemoryError:\n"
+            "    said = 'MemoryError'\nopen(sys.argv[1], 'w').write(said)\n")
+
+
+class Limits(unittest.TestCase):
+    def setUp(self):
+        self.td = Path(tempfile.mkdtemp(prefix="wd-limits-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.td, ignore_errors=True)
+
+    @unittest.skipIf(WINDOWS, "RLIMIT_CPU is POSIX")
+    def test_l1_process_cpu_seconds_ends_a_busy_command_by_sigxcpu(self):
+        started = time.monotonic()
+        r, line = limited(self.td, "cpu", "while True: pass", "process_cpu_seconds=1")
+        self.assertLess(time.monotonic() - started, 30, "the CPU limit did not end the command before its deadline")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)  # a failed attempt: one repair granted
+        self.assertIn("process_cpu_seconds=1 (RLIMIT_CPU): EXCEEDED, the command was ended by SIGXCPU", line, r.stderr)
+
+    @unittest.skipIf(WINDOWS, "RLIMIT_NOFILE is POSIX")
+    def test_l2_process_open_files_binds_the_command_and_its_child_and_not_the_keeper(self):
+        code = ("import errno, json, os, resource, subprocess, sys\n"
+                "keeper = None\n"
+                "if os.path.exists('/proc/%d/limits' % os.getppid()):\n"
+                "    keeper = [l for l in open('/proc/%d/limits' % os.getppid()) if l.startswith('Max open files')][0].split()[3]\n"
+                "child = subprocess.run([sys.executable, '-c', 'import resource; print(resource.getrlimit(resource.RLIMIT_NOFILE)[0])'],"
+                " capture_output=True, text=True).stdout.strip()\n"
+                "held, err = [], None\n"
+                "try:\n"
+                "    for _ in range(200):\n"
+                "        held.append(open(os.devnull))\n"
+                "except OSError as e:\n"
+                "    err = e.errno\n"
+                "for f in held:\n    f.close()\n"
+                "open(sys.argv[1], 'w').write(json.dumps({'own': resource.getrlimit(resource.RLIMIT_NOFILE)[0], 'child': child,"
+                " 'keeper': keeper, 'emfile': err == errno.EMFILE}))\n")
+        r, line = limited(self.td, "nofile", code, "process_open_files=32")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        seen = json.loads((self.td / "nofile.seen").read_text(encoding="utf-8"))
+        self.assertEqual((seen["own"], seen["child"], seen["emfile"]), (32, "32", True), seen)
+        if LINUX:
+            self.assertNotEqual(seen["keeper"], "32", "the keeper was limited too")
+        self.assertIn("process_open_files=32 (RLIMIT_NOFILE): not known to be exceeded", line, r.stderr)
+
+    @unittest.skipUnless(LINUX, "RLIMIT_AS is applied on Linux only")
+    def test_l3_process_address_space_bytes_makes_a_large_allocation_fail(self):
+        r, line = limited(self.td, "as", ALLOCATE, "process_address_space_bytes=536870912")
+        self.assertEqual((self.td / "as.seen").read_text(encoding="utf-8"), "MemoryError", r.stdout + r.stderr)
+        self.assertIn("process_address_space_bytes=536870912 (RLIMIT_AS)", line, r.stderr)
+
+    def test_l4_a_limit_this_platform_cannot_enforce_or_a_malformed_one_is_refused(self):
+        refused = ["task_processes=4"] if not WINDOWS else ["process_open_files=64", "process_cpu_seconds=5"]
+        if MACOS:
+            refused.append("process_address_space_bytes=1073741824")
+        refused += ["process_open_files=0", "process_open_files=abc", "no_such_limit=5", "noequals"]
+        for item in refused:
+            with self.subTest(item):
+                state = self.td / "refused.json"
+                r, _ = watchdog(state, "refused", 10, [sys.executable, "-c", "print('ran')"], "--limit", item)
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertIn("FAIL-CLOSED", r.stderr)
+                self.assertNotIn("ran", r.stdout)
+                self.assertFalse(state.exists(), "nothing ran, so no state is written")
+
+    def windows_case(self, task: str, code: str, limit: str, message: int):
+        r, line = limited(self.td, task, code, limit)
+        name = limit.split("=")[0]
+        self.assertIn(f"{limit} (", line, r.stdout + r.stderr)
+        self.assertIn(f"{name}=", line)
+        self.assertIn(f"EXCEEDED, the Job Object posted its limit message ({message})", line, r.stdout + r.stderr)
+        return r
+
+    @unittest.skipUnless(WINDOWS, "Job Objects are Windows")
+    def test_l5_task_processes_refuses_more_processes(self):
+        code = ("import subprocess, sys\nkids, said = [], 'none refused'\nfor i in range(3):\n    try:\n"
+                "        kids.append(subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)']))\n"
+                "    except OSError:\n        said = 'refused at %d' % i\n        break\nfor k in kids:\n    k.kill()\n"
+                "open(sys.argv[1], 'w').write(said)\n")
+        r = self.windows_case("procs", code, "task_processes=2", 3)
+        self.assertEqual((self.td / "procs.seen").read_text(encoding="utf-8"), "refused at 1", r.stdout + r.stderr)
+
+    @unittest.skipUnless(WINDOWS, "Job Objects are Windows")
+    def test_l6_task_user_cpu_seconds_ends_a_busy_job(self):
+        started = time.monotonic()
+        r = self.windows_case("jobcpu", "while True: pass", "task_user_cpu_seconds=1", 1)
+        self.assertLess(time.monotonic() - started, 40)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    @unittest.skipUnless(WINDOWS, "Job Objects are Windows")
+    def test_l7_task_commit_charge_bytes_makes_a_large_allocation_fail(self):
+        r = self.windows_case("commit", ALLOCATE, "task_commit_charge_bytes=268435456", 10)
+        self.assertEqual((self.td / "commit.seen").read_text(encoding="utf-8"), "MemoryError", r.stdout + r.stderr)
+
+    @unittest.skipUnless(WINDOWS, "Job Objects are Windows")
+    def test_l8_process_user_cpu_seconds_ends_a_busy_process(self):
+        started = time.monotonic()
+        r = self.windows_case("proccpu", "while True: pass", "process_user_cpu_seconds=1", 2)
+        self.assertLess(time.monotonic() - started, 40)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    @unittest.skipUnless(WINDOWS, "Job Objects are Windows")
+    def test_l9_clearing_kill_on_close_keeps_the_other_limits(self):
+        sys.path.insert(0, str(ROOT / "tools"))
+        import ctypes
+        import host_execution as he
+        _, k32, _, _ = he._win32()
+        job = k32.CreateJobObjectW(None, None)
+        self.assertTrue(job)
+        try:
+            limits = {"task_processes": 3, "task_commit_charge_bytes": 1 << 28, "task_user_cpu_seconds": 60}
+            self.assertTrue(he._kill_on_close(job, True, limits))
+            self.assertTrue(he._kill_on_close(job, False, limits, preserve_job_time=True))
+            info = he._extended_limit_info()()
+            self.assertTrue(k32.QueryInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info), None))
+            flags = info.BasicLimitInformation.LimitFlags
+            self.assertFalse(flags & 0x2000, "kill-on-close was not cleared")
+            self.assertEqual(flags & (0x8 | 0x200 | 0x4), 0x8 | 0x200 | 0x4, hex(flags))
+            self.assertEqual((info.BasicLimitInformation.ActiveProcessLimit, info.JobMemoryLimit), (3, 1 << 28))
+            self.assertEqual(info.BasicLimitInformation.PerJobUserTimeLimit, 60 * 10_000_000)
+        finally:
+            k32.CloseHandle(job)
 
 
 if __name__ == "__main__":
