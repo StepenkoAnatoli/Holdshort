@@ -929,6 +929,36 @@ class Provenance(unittest.TestCase):
         self.assertIsNone(links)
         self.assertIn("timed out", why)
 
+    def test_a_revision_missing_from_a_shallow_clone_still_fails_and_says_what_to_fetch(self):
+        """Break test F2 (2026-12-01): a --depth 1 clone lacks a frozen run's revision, and the gate failed with no remedy.
+        It still fails ("unknown", never a waiver); in a shallow clone the reason names the fetch, and in a full clone that
+        lacks the revision the reason is unchanged."""
+        check = load_check()
+        with tempfile.TemporaryDirectory() as tmp:
+            src, shallow = Path(tmp) / "src", Path(tmp) / "shallow"
+            src.mkdir()
+            def git(*args, cwd=src):
+                return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            for n in ("1", "2"):
+                (src / "f").write_text(n)
+                git("add", "f")
+                git("-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "-m", n)
+            first = git("rev-parse", "HEAD~1")
+            subprocess.run(["git", "clone", "-q", "--depth", "1", src.as_uri(), str(shallow)], check=True, capture_output=True)
+            self.assertEqual(git("rev-parse", "--is-shallow-repository", cwd=shallow), "true")
+            rel = "tools/calibration/subject-pack/host/x/manifest.json"
+            missing = f"the protocol's revision {first} is not a commit this checkout holds"
+            with mock.patch.object(check, "ROOT", shallow):
+                state, raw, why = check.manifest_at_revision(rel, first)
+            self.assertEqual((state, raw), ("unknown", None))
+            self.assertTrue(why.startswith(missing + "; this checkout is a shallow clone"), why)
+            self.assertIn("`git fetch --unshallow origin`", why)
+            with mock.patch.object(check, "ROOT", src):
+                self.assertEqual(check.manifest_at_revision(rel, "0" * 40),
+                                 ("unknown", None, f"the protocol's revision {'0' * 40} is not a commit this checkout holds"))
+                self.assertEqual(check.manifest_at_revision(rel, first), ("absent", None, None), "a full clone reads the revision")
+
     def test_the_fixture_pack_root_holds_the_kit_fixture_manifest(self):
         self.assertEqual((KIT_FIX / "packs" / "shared" / "fixture-pack" / "manifest.json").read_bytes(), (KIT_FIX / "manifest.json").read_bytes())
         self.assertEqual(read(KIT_FIX / "protocol.json")["subject_pack"]["manifest_sha256"], load_check().text_hash((KIT_FIX / "manifest.json").read_bytes()))
