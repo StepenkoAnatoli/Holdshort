@@ -83,8 +83,8 @@ Closed on 2026-11-30:
     before any merge, give the owner a GPT review prompt pinned to the head; a new head needs a new prompt). After
     GPT's fixes, if any, and before the merge, run the break-test skill on that head (the owner's rule, 2026-12-01).
     Codex also reviews on "ready for review", or on an `@codex review` comment.
-  - Ping the owner only for an approval the owner must give (spend, a live run, private task-set or private-data
-    access), a usage reading, a credential, or a GPT review prompt before a merge.
+  - Ping the owner only for a required owner approval or action (including spend, funding, billing, live runs,
+    private task-set or private-data access), a usage reading, a credential, or a GPT review prompt before a merge.
   - Record open items and close them when free.
 - **Live runs.**
   - The owner's explicit approval is required.
