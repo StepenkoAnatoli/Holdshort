@@ -3720,7 +3720,7 @@ class ReviewRunsLaunchPacket(unittest.TestCase):
                 self.assertEqual({c["id"]: sorted(c) for c in p["cases"]}, {c["id"]: sorted(c) for c in t["cases"] if c["id"] == "review"})
                 self.assertEqual(json_markers(p), REVIEW_RUN_MARKERS)
                 # the upper estimates are the plan's (PLAN.md section 3), fixed before the freeze: Gate 4 admits against them
-                self.assertEqual(p["launch_authorization"]["upper_mtok"], {"cal11": {"1": 2.8, "2": 6.78}, "cal12": {"1": 3.98, "2": 6.1}}[tag])
+                self.assertEqual(p["launch_authorization"]["upper_mtok"], {"cal11": {"1": 2.8}, "cal12": {"1": 3.98, "2": 6.1}}[tag])
                 self.assertEqual((p["status"], p["run_id"], p["amendments"], p["retry_limit"], p["runs_per_profile_per_task"]), ("frozen", None, [], 0, 1))
                 cls = p["classification"]
                 self.assertEqual({k: v for k, v in cls.items() if k != "caller_input"}, {k: v for k, v in t["classification"].items() if k != "caller_input"})
@@ -3811,6 +3811,37 @@ class ReviewRunsLaunchPacket(unittest.TestCase):
                 self.assertTrue(any(c["label"].startswith("lens:") for c in judged), "the canned run adjudicates a cluster")
                 for c in judged:
                     self.assertIn(text, c["prompt"], c["label"])
+
+    @NEEDS_NODE
+    def test_calibration_11_is_admitted_at_0758_refused_at_0759_and_never_as_a_pair(self):
+        """GPT review of #170: calibration-11's amended upper (2.8 Mtok) admits it at seven_day 0.758 and refuses it at
+        0.759 ((0.80 - u) / 0.015 against 2.8); its packet has no pair upper, so a launch count of 2 is refused. A refused
+        launch starts no agent."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        p = self.protocols()["cal11"]
+        rev = self.revision("cal11", p)
+        def launch(seven_day: float, launches: int = 1) -> dict:
+            filled = copy.deepcopy(p)
+            filled["frozen_at"] = "2026-12-02T00:00:00Z"
+            filled["revision"] = "0" * 40
+            message = f"Weekly (all models): {seven_day * 100:g}% used\nWeekly Fable: 20% used\ngo"
+            filled["relayed_operator_text"] = {"text": message, "statement": RECAL_STATEMENT}
+            filled["usage_window_readings"] = {"before": "test reading", "after": "taken after the run with nothing in flight; recorded by amendment"}
+            filled["launch_authorization"].update(owner_message=message, message_at="2026-12-01T23:58:00Z", five_hour=0, seven_day=seven_day,
+                                                  weekly_fable=0.2, launches_from_this_reading=launches)
+            return execute_template(self.launch_config(root, "cal11", filled, rev), root, launch_args={"launched_at": "2026-12-02T00:05:00Z"})
+        admitted = launch(0.758)
+        self.assertIsNone(admitted["error"], admitted["error"])
+        self.assertEqual(sorted(c["label"] for c in admitted["calls"] if c["label"].startswith("review:")),
+                         sorted(f"review:fable-{e}" for e in ("medium", "high", "xhigh", "max")))
+        for seven_day, launches, words in ((0.759, 1, "Gate 4: seven_day at 0.759"), (0.4, 2, "no upper estimate for 2 launch(es)")):
+            with self.subTest(seven_day=seven_day, launches=launches):
+                out = launch(seven_day, launches)
+                self.assertIn(words, out["error"] or "")
+                self.assertEqual(out["calls"], [])
+
 
 class NodeAbsent(unittest.TestCase):
     """Break test F3 (2026-12-01): with node off PATH, Item 3.6's tests errored (FileNotFoundError) instead of skipping like

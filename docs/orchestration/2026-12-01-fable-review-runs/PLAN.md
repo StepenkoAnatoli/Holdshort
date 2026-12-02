@@ -76,11 +76,13 @@ Gate 4 (run 4 LAUNCH section 3): the seven-day headroom is `(0.80 - u) / 0.015` 
 The owner's plan shows no five-hour window; it is recorded as 0.
 
 **Amendment (2026-12-02, after calibration-12; calibration-11 not yet frozen).** Calibration-11's lenses are re-estimated
-at up to five clusters, where three were assumed: calibration-9 made two clusters on the shared pack before G-3, and
-G-3 took the wire pack from five clusters (calibration-10) to eight (calibration-12), above that plan's six. A lens
+at up to five clusters, where three were assumed: calibration-9 made two clusters on the shared pack before G-3; on the
+wire pack, calibration-10 made five before G-3 and calibration-12 eight under it, above that plan's six (two runs: an
+observed difference, not an isolated effect of G-3). A lens
 cost 108k in calibration-12 (2,593,031 tokens over 24 lenses), so five clusters are 15 lenses, 1.62M. Calibration-11's
-upper is 2.80M (599k + 120k + 374k + 83k + 1,620k, rounded up), admitted at seven_day 0.758 or less. Its packet's pair
-entry is 6.78 (2.80 + 3.98), so that it matches its own upper; no pair can launch now that calibration-12 ran alone.
+upper is 2.80M (599k + 120k + 374k + 83k + 1,620k, rounded up), admitted at seven_day 0.758 or less. Its packet carries
+no pair entry: no pair can launch now that calibration-12 ran alone, and the launch step refuses a launch count with no
+upper estimate, so `launches_from_this_reading` 2 is refused (decision 4, superseded).
 Calibration-12's figures and packet are unchanged: they are frozen with its evidence.
 
 **Weekly Fable** (not modelled by the policy; the owner's reading reports it):
@@ -101,11 +103,14 @@ Gate 4 against these uppers and the weekly Fable limits, from the owner's record
 3. **cc-opus-high judges**, as in calibration-9 and -10, with the same two `limits` lines (host-declared; it was a
    candidate on the wire subject in calibration-3).
 4. **Both may freeze together and launch from one reading**, as calibration-9 and -10 did. Both run after
-   calibration-10, so a PASS in either is a later pass. Each is its own task.
+   calibration-10, so a PASS in either is a later pass. Each is its own task. **Superseded 2026-12-02:** calibration-12
+   launched alone (its reading admitted no pair), so calibration-11 launches alone, with `launches_from_this_reading`
+   1. Its packet carries no pair upper estimate, so the launch step refuses 2.
 
 ## 5. What waits on whom
 
 - **The lead:**
   - this packet's PR, review and merge;
   - then, at the owner's go, the setups, the freeze, the launch and the grading, per LAUNCH.md.
-- **The owner:** one usage-page reading, under 30 minutes old, per launch or pair, and the go.
+- **The owner:** one usage-page reading, under 30 minutes old, per launch (calibration-11 launches alone, decision 4), and
+  the go.
