@@ -1,4 +1,4 @@
-# Holdshort handoff (2026-11-29, end of session; owner decisions of 2026-11-30 added; state at a glance as of 2026-12-01, after #164)
+# Holdshort handoff (2026-11-29, end of session; owner decisions of 2026-11-30 added; state at a glance as of 2026-12-02, after #167)
 
 Start here in a new session. Main is the source of truth; this note says where things are and what is still open.
 
@@ -6,14 +6,15 @@ Start here in a new session. Main is the source of truth; this note says where t
 
 | Area | State |
 | --- | --- |
-| Main | `7ecc68b` when this table was last brought up to date (#164). Merged on 2026-12-01: #162 (watchdog test gaps), #163 (calibration-11 and -12 packet; kit Item 3.6), #164 (ADR-0005, the watchdog crash fix). |
+| Main | `cb0edb6` when this table was last brought up to date (#167). Merged on 2026-12-01: #162 (watchdog test gaps), #163 (calibration-11 and -12 packet; kit Item 3.6), #164 (ADR-0005, the watchdog crash fix). Merged on 2026-12-02: #165 (this table; the owner's merge rules), #166 (the host's files are LF on every checkout), #168 (a shallow clone's evidence failure says what to fetch; Node-dependent tests skip locally without Node, and a missing Node fails the workflow-template tests on CI), #167 (calibration-12's results). |
 | Model comparison, live | Claude Opus, Sonnet and Haiku 5.5, and Gemini 3.6 Flash, run on manifest-v2 (`docs/reports/model-comparison-live-1.md`). Arena router exhibit run (`docs/reports/arena-router-exhibit-1.md`). |
 | GPT and DeepSeek | **Not run. Route chosen by the owner (2026-11-30): OpenRouter.** The owner has no Arena direct credit (their $15 and expected $200 are Anthropic API credit). OpenRouter names each model's providers, lets a request pin one (`provider: {only: [...], allow_fallbacks: false, data_collection: "deny"}`), and reports `"provider"` in every response. Cheaper Inference was rejected (it hides the serving seller), and an unattributed "reseller" arm was declined (2026-11-29). |
 | Held-out set | 24 private cases and a sealed key in the owner's private repo `StepenkoAnatoli/probe-sandbox` (`holdshort/heldout-v1/`, branch `ccr-34873592-q1fd0r`, draft PR #2). Pinned by `tools/comparison/manifest-heldout-v1.json`. No run yet. |
 | Harness | User-Agent fix (#137); private task sets (#139); GPT-review fixes (#143): private egress approval, export redaction, aggregates only for private runs, output-limit check, response-level intervals. |
 | Host execution | Executor in Python (ADR-0004; #159, #161). #162: stderr alone, an invalid `--timeout` and a missing executable are tested; a usage error exits 3, not 2. #164 (ADR-0005): a killed watchdog's command tree is killed, by the POSIX keeper (`tools/host_keeper.py`: on Linux every descendant, a `setsid` escape included; on macOS the process group only, so a descendant that left it survives) or by the Windows Job Object's kill-on-close; one supervisor per task (`<state>.lock`); an `in_flight` marker stops an interrupted task (exit 2) and it is not run again. What is still open is in item 6. |
 | Fable re-bind | host-policy-9 (2026-12-01): Fable profiles on claude-fable-5-2; medium and high qualified for `fix` and `pin-tests`; review blocked for all four; max still held. |
-| Fable review runs | calibration-11 (shared pack) and -12 (wire pack): review only, the four Fable profiles, judged under G-3 (#160). Packet merged as #163 (`docs/orchestration/2026-12-01-fable-review-runs/`). **Not frozen, not run.** Upper estimates 2.12M and 3.98M tokens (6.1M for the pair). Gate 4 admits seven_day at most 0.768, 0.740, or 0.708 for the pair; no launch at weekly Fable 0.65 or above (0.55 for the pair). Before any agent starts, the launch step checks the owner's recorded reading and go (kit Item 3.6), from the protocol's `launch_authorization` (a supplementary run's own, given at or after the recorded freeze time, in `host.supplementary`). This is a summary, not the list: among other refusals, a message without a line that is only `go`, recorded percents that differ from the message's by more than the 0.0005 utilization tolerance, a reading over 30 minutes old at the launch, Gate 4 headroom below the launch's upper estimate, and weekly Fable at the limits above. The complete rules are `tools/calibration/run.template.js` (the Item 3.6 block), summarised in the kit README's "The run protocol", item 6. It checks what the lead records and cannot tell who wrote the message. host-policy-10 follows both runs. |
+| Fable review runs | calibration-11 (shared pack) and -12 (wire pack): review only, the four Fable profiles, judged under G-3 (#160). Packet merged as #163 (`docs/orchestration/2026-12-01-fable-review-runs/`). **calibration-12 ran on 2026-12-02** (#167, `wf_1681bcc5-74d`, `docs/evidence/2026-12-02/claude-code-calibration-12/`): review 3 of 4 PASS (fable-medium, fable-high, fable-max; fable-xhigh FAIL on two false blocking findings); 4.19M tokens, eight clusters where six were assumed; its after reading is still to be recorded by amendment. **calibration-11 is not frozen**: under its current upper estimate (2.12M, three clusters) it is admitted at seven_day 0.768 or less (weekly was 0.71 before calibration-12). Recheck that estimate against calibration-12's eight clusters first: a higher one lowers the threshold, so recompute Gate 4 and update PLAN.md, the launch packet's `upper_mtok` and the uppers `ReviewRunsLaunchPacket` pins, before the freeze. Upper estimates 2.12M and 3.98M tokens (6.1M for the pair). Gate 4 admits seven_day at most 0.768, 0.740, or 0.708 for the pair; no launch at weekly Fable 0.65 or above (0.55 for the pair). Before any agent starts, the launch step checks the owner's recorded reading and go (kit Item 3.6), from the protocol's `launch_authorization` (a supplementary run's own, given at or after the recorded freeze time, in `host.supplementary`). This is a summary, not the list: among other refusals, a message without a line that is only `go`, recorded percents that differ from the message's by more than the 0.0005 utilization tolerance, a reading over 30 minutes old at the launch, Gate 4 headroom below the launch's upper estimate, and weekly Fable at the limits above. The complete rules are `tools/calibration/run.template.js` (the Item 3.6 block), summarised in the kit README's "The run protocol", item 6. It checks what the lead records and cannot tell who wrote the message. host-policy-10 follows both runs. |
+| Break test (2026-12-01, the owner's rule) | Run on #165's head before its merge; the rule: after GPT's fixes, before any merge. F1: a `core.autocrlf=true` checkout failed 16 route tests (fixed, #166). F2: a shallow clone fails the calibration evidence check (still fails, now names the fetch; #168). F3: without Node the kit test errored (Node-dependent tests skip locally without Node; a missing Node fails the workflow-template tests on CI; #168). F4 (open, low): `pyproject.toml` declares Python >=3.12 while CI's gate-older-toolchain job runs 3.10, and no Node version is declared. |
 | Calibration run 4 | 4a re-run: `claude-code-calibration-4`, 12 of 12 PASS. T1: `claude-code-calibration-5..8`, 12 of 12 PASS. 4a's first run is invalid (D-1) and recorded in `freeze/4a/`. host-policy-8 is ratified (calibration-6..8 qualify haiku, sonnet and opus at high for build-tests, research-collect and docs-mechanical at T1; build-core and fix@T3 still need a second pass). Amendment A1 (2026-11-30, `41e6c50`) raises cc-opus-high's headroom to 2651000 from sr-pack-4a, as the owner approved. |
 
 ## Open items
@@ -48,13 +49,15 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
    (`classification.caller_input`, copied from `tools/calibration/caller-input.md`), and the reviewers, the grader and
    the lenses get the same text; prong 3's promises hold for every admissible input. It is a precondition of
    any later Fable review run (two later passes on two tasks), and later review grades are not like-for-like with
-   calibration-1..10. Merged as #160. The lead keeps the wire declaration at the declared types (a fetcher resolving
-   `undefined` or `null` is outside them); the owner can reverse that before the freeze.
+   calibration-1..10. Merged as #160. The lead kept the wire declaration at the declared types (a fetcher resolving
+   `undefined` or `null` is outside them); it is frozen with calibration-12 (PLAN decision 1).
 
-   **Next: calibration-11 and -12, the Fable review runs under G-3** (`docs/orchestration/2026-12-01-fable-review-runs/`,
-   PLAN.md and LAUNCH.md, packet checked by `ReviewRunsLaunchPacket`): review only, the four Fable profiles, the shared
-   pack and the wire pack, about 2.1M and 4.0M tokens. Ready to freeze; the launch needs the owner's reading and go,
-   which the launch step now enforces (kit Item 3.6, #163).
+   **The Fable review runs under G-3** (`docs/orchestration/2026-12-01-fable-review-runs/`, PLAN.md and LAUNCH.md, packets
+   checked by `ReviewRunsLaunchPacket`): review only, the four Fable profiles. **calibration-12** (the wire pack) ran on
+   2026-12-02 from the owner's reading (weekly 0.71, Fable 0.38; the pair was refused at 0.71) and go: review 3 of 4 PASS
+   (#167). Its after reading is still to be recorded by amendment. **Next: calibration-11** (the shared pack, about 2.1M
+   tokens under the current estimate, to be rechecked first; see the state table), from a new reading and go; then
+   host-policy-10 (PLAN section 2).
 6. **Reliability-first proposal (the owner's, 2026-12-01): executor adopted, mission change declined for now**
    (ADR-0004, accepted for the executor on 2026-12-01: "Do as you suggested earlier"). Tested first. `host_watchdog` killed only the direct child on a timeout ("session killed"), hung on Windows,
    held all output in memory, and exited 1 ("repair granted") on a launch error. Fixed in Python
@@ -101,11 +104,12 @@ Closed on 2026-11-30:
 - **Pushing.**
   - Push with `git push origin HEAD:<branch>`.
   - CI also runs `node --test hosts/claude-code/route.test.mjs`, which the local gate does not. Run it when the trace or the policy changes.
-- **Pinned tests.** New evidence folders change tests that pin the real folders: `test_check_calibration_evidence.py`, `test_qualification_table.py`, and `route.test.mjs`'s committed-trace lines.
+- **Pinned tests.** New evidence folders change tests that pin the real folders: `test_check_calibration_evidence.py`, `test_qualification_table.py`, and `route.test.mjs`'s committed-trace lines. When a planned review run becomes frozen evidence, `test_calibration_kit.py`'s `ReviewRunsLaunchPacket` also changes: add its tag to `FROZEN`, so its packet is checked at its frozen revision.
 - **Never** send the held-out cases or key to any model or chat that is not an approved contestant, and never to a free tier that trains on inputs.
 
 ## Where things are
 
-- Work directory for calibration: `/home/user/run4-work`. It is session-local and is lost when the container is reclaimed; everything reportable is committed.
+- Work directory for calibration: `/home/user/run-work` (calibration-11's shared pack and checkouts, which need no install; calibration-12's wire pack, checkouts and sealed `node_modules` copies; `run4-work` before). It is session-local and is lost when the container is reclaimed; everything reportable is committed. A new session rebuilds it with LAUNCH.md's setup steps.
+- A fresh cloud clone is shallow (`--depth 1`): fetch history before the first commit, or the pre-commit gate's evidence check fails (it says what to fetch; #168).
 - Private raw responses: `~/.holdshort-private/`, also session-local.
 - Keys in the environment: `Antropic_API` (sic), `GEMINI_API_KEY`, `Arena_AI_API` (router-only credit), `OmniRoute_API` (Cheaper Inference, $15, unused). Map them per command; never print them.
