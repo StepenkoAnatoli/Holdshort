@@ -26,7 +26,8 @@ tools/test_watchdog_crash.py):
   a descendant that left the group cannot be found: cleanup is reported as not verified, and such a descendant also
   outlives the supervisor's death.
 - POSIX, this process: the command's group is signalled only while the keeper has not reported the command's exit,
-  and the keeper's own group only while the keeper is not yet reaped (it is waited for with WNOWAIT first).
+  and the keeper's own group only while the keeper is not yet reaped (Linux: it is waited for with waitid's WNOWAIT
+  first), or, where Python has no waitid (macOS), only right after a check that the group still has a member.
 - POSIX: if the keeper ends, or does not answer, before it says whether the command started, or while the command
   runs, the command may have run: OutcomeUnknown, never "nothing ran", after killing what can be found.
 - Windows: the command is created suspended, assigned to a Job Object before its first instruction runs, then
@@ -457,18 +458,24 @@ def _close(fd: int) -> None:
         pass
 
 
-def _unreaped(proc: subprocess.Popen) -> bool:
-    """Whether this process has not yet reaped `proc`: it runs, or is a zombie. Either way its pid, and the group id it
-    leads, cannot be given to another process yet, so its group can be signalled safely (GPT review of #175)."""
-    if proc.returncode is not None:
-        return False
+def _may_signal_group_of(proc: subprocess.Popen) -> bool:
+    """Whether the group `proc` leads can be signalled without reaching another group (GPT review of #175):
+    - while this process has not reaped `proc` (it runs, or is a zombie; waitid with WNOWAIT reaps nothing), its pid,
+      which is the group id, cannot be given to another process;
+    - otherwise, as on macOS, where Python has no waitid and `proc` may already be reaped: only while the group still
+      has a member, since a group id is not reused while it has one. The moment between that check and the signal is
+      not covered, as for the command's group there."""
+    if proc.returncode is None:
+        try:
+            os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            return True
+        except (ChildProcessError, AttributeError, OSError):
+            pass  # reaped already, or no waitid: the member check
     try:
-        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)  # reaps nothing
+        os.killpg(proc.pid, 0)
         return True
-    except ChildProcessError:
+    except (ProcessLookupError, PermissionError):
         return False
-    except (AttributeError, OSError):  # no waitid here: Popen's own answer, which reaps a zombie
-        return proc.poll() is None
 
 
 def _wait_unreaped(proc: subprocess.Popen, seconds: float) -> bool:
@@ -520,7 +527,7 @@ class _KeeperRun:
         # the keeper is waited for without being reaped: while it runs or is a zombie, its group id cannot be reused, so
         # its group can still be killed (a keeper that left a command in its own group took it along before #175)
         exited = _wait_unreaped(self.keeper, max(0.0, end - self.grace_s / 4 - time.monotonic()))
-        if (not done or not exited) and _unreaped(self.keeper):
+        if (not done or not exited) and _may_signal_group_of(self.keeper):
             _signal_group(self.keeper.pid, signal.SIGKILL)
         try:
             self.keeper.wait(timeout=max(0.0, end - time.monotonic()))
@@ -539,13 +546,13 @@ class _KeeperRun:
         if self.pgid is not None:
             _signal_command_group(self.pgid, self.exited, signal.SIGKILL)
         if self.finished:
-            if _unreaped(self.keeper):
+            if _may_signal_group_of(self.keeper):
                 _signal_group(self.keeper.pid, signal.SIGKILL)
             return
         try:
             self.finish(done=False)
         except Exception:  # noqa: BLE001 - containment is best effort here; the caller reports the outcome unknown
-            if _unreaped(self.keeper):
+            if _may_signal_group_of(self.keeper):
                 _signal_group(self.keeper.pid, signal.SIGKILL)
 
 

@@ -61,8 +61,11 @@ supervisor died after it, and in the supervisor's fallback kills. All of these a
   between the check and the signal stays open: macOS has no handle on a process group.
 - **The supervisor:**
   - it signals the command's group only while the keeper has not reported the command's exit;
-  - it signals the keeper's own group only while the keeper is unreaped. It waits for the keeper with `WNOWAIT` first,
-    so a keeper that left a command in its own group (F6) still has that group killed, safely.
+  - it signals the keeper's own group only while the keeper is unreaped. On Linux it waits for the keeper with
+    `waitid`'s `WNOWAIT` first, so a keeper that left a command in its own group (F6) still has that group killed,
+    safely. Python on macOS has no `waitid`, so there the keeper is reaped first, and its group is signalled only
+    right after a check that it still has a member, with the same open moment as above. macOS CI found this: the first
+    fix failed F6 there.
 
 ## Bounds
 
