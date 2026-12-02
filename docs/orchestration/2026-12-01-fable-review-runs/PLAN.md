@@ -59,10 +59,11 @@ It changes what a PASS leads to, never how a cell is graded:
     cheapest qualified profile and an owner-set cost ceiling. It may be narrowed to one category or tier.
   - **The hold line** names that condition and a reassessment 30 days after host-policy-10 is ratified, so it does not
     stay by default.
-- **No automatic retry.** If medium, high or max FAILs calibration-11, its review stays blocked. A further attempt is
-  only a new, independent task that the owner authorizes, with its pass rule and judging frozen before it runs; never a
-  rerun of these packs. cc-fable-xhigh already failed calibration-12, so its row's right-hand column applies whatever
-  calibration-11 shows. No third pack is planned for it.
+- **No automatic retry.** If medium, high or max does not PASS calibration-11 (PARTIAL or FAIL), its review stays
+  blocked. Any later attempt, after a PARTIAL as after a FAIL, is only a new, independent task that the owner
+  authorizes, with its pass rule and judging frozen before it runs; never a rerun of these packs. cc-fable-xhigh already
+  failed calibration-12, so its row's right-hand column applies whatever calibration-11 shows. No third pack is planned
+  for it.
 - **What ratification records about G-3:**
   - calibration-9 and -10 were judged before G-3, and calibration-11 and -12 under it;
   - the decision rests on the two G-3 runs, never a pooled count of four;
