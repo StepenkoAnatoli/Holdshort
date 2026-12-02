@@ -25,9 +25,11 @@ enforces them from the protocol's `launch_authorization`, which the freeze fills
   and weekly Fable lines, and a line that is only `go`;
 - `message_at`: the message's own time, UTC (`YYYY-MM-DDTHH:MM:SSZ`), before `frozen_at`;
 - `five_hour` (0 when the page shows none), `seven_day`, `weekly_fable`: the message's percents divided by 100;
-- `launches_from_this_reading`: 1, or 2 when both runs are frozen together and launched from this reading.
+- `launches_from_this_reading`: 1. (2, both runs frozen together and launched from one reading, was the option until
+  calibration-12 launched alone on 2026-12-02; calibration-11's packet carries no pair upper, so the launch step refuses 2.)
 
-`upper_mtok` is already filled from PLAN.md section 3: 2.12 and 3.98 alone, 6.1 for the pair. The launch passes the
+`upper_mtok` is filled from PLAN.md section 3: calibration-11's 2.8 alone, with no pair entry (amended 2026-12-02 from
+2.12 and 6.1, after calibration-12's eight clusters); calibration-12's 3.98 and 6.1, frozen with it. The launch passes the
 Workflow's args `{"launched_at": "<UTC now>"}`. The script then refuses, before any agent starts, a missing `go` line, a
 recorded percent the message does not give, a reading over 30 minutes old at the launch, a Gate 4 window below the
 upper estimate, and weekly Fable at 0.65 or above alone or 0.55 or above for the pair. The check is of what the lead

@@ -156,10 +156,9 @@
   "five_hour": "{{BLANK launch_authorization.five_hour: the message's five-hour percent / 100, or 0 when the page shows none}}",
   "seven_day": "{{BLANK launch_authorization.seven_day: the message's weekly (all models) percent / 100}}",
   "weekly_fable": "{{BLANK launch_authorization.weekly_fable: the message's weekly Fable percent / 100}}",
-  "launches_from_this_reading": "{{BLANK launch_authorization.launches_from_this_reading: 1 alone, 2 when calibration-11 and -12 are frozen together and launched from this reading}}",
+  "launches_from_this_reading": "{{BLANK launch_authorization.launches_from_this_reading: 1 (calibration-12 launched alone on 2026-12-02, so calibration-11 launches alone; this packet has no pair upper, and the launch step refuses 2)}}",
   "upper_mtok": {
-   "1": 2.12,
-   "2": 6.1
+   "1": 2.8
   }
  },
  "amendments": []

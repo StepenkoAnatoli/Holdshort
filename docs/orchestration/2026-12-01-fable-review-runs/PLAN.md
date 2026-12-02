@@ -58,8 +58,8 @@ their `tokens-and-estimates.md`. A 20% margin is added to the Fable cells, and r
 | margin on the Fable cells, 20% | 120k | 236k |
 | 4 review graders (cc-opus-high) | 374k | 491k |
 | clustering | 83k | 89k |
-| lenses (105k-110k each) | up to 3 clusters: 945k (547k in calibration-9) | up to 6 clusters: 1.98M (1.65M in calibration-10) |
-| **upper** | **2.12M** | **3.98M** |
+| lenses (105k-110k each; 108k in calibration-12) | up to 5 clusters: 1.62M (547k in calibration-9; amended 2026-12-02 from 3 clusters, 945k) | up to 6 clusters: 1.98M (1.65M in calibration-10) |
+| **upper** | **2.80M** (amended 2026-12-02 from 2.12M) | **3.98M** |
 
 The uppers assume the cluster counts above; the kit does not cap them. Calibration-10 made five clusters where its
 plan allowed three. Each cluster past the assumed count adds three lenses, about 0.33M tokens and +0.005 on seven_day.
@@ -69,15 +69,26 @@ Gate 4 (run 4 LAUNCH section 3): the seven-day headroom is `(0.80 - u) / 0.015` 
 
 | launch | seven-day cost | admitted when seven_day is at most |
 |---|---|---|
-| calibration-11 alone | +0.032 | 0.768 |
+| calibration-11 alone | +0.042 (amended from +0.032) | 0.758 (amended from 0.768) |
 | calibration-12 alone | +0.060 | 0.740 |
-| both from one reading (6.1M) | +0.092 | 0.708 |
+| both from one reading (6.1M; moot since calibration-12 ran alone) | +0.092 | 0.708 |
 
 The owner's plan shows no five-hour window; it is recorded as 0.
 
+**Amendment (2026-12-02, after calibration-12; calibration-11 not yet frozen).** Calibration-11's lenses are re-estimated
+at up to five clusters, where three were assumed: calibration-9 made two clusters on the shared pack before G-3; on the
+wire pack, calibration-10 made five before G-3 and calibration-12 eight under it, above that plan's six (two runs: an
+observed difference, not an isolated effect of G-3). A lens
+cost 108k in calibration-12 (2,593,031 tokens over 24 lenses), so five clusters are 15 lenses, 1.62M. Calibration-11's
+upper is 2.80M (599k + 120k + 374k + 83k + 1,620k, rounded up), admitted at seven_day 0.758 or less. Its packet carries
+no pair entry: no pair can launch now that calibration-12 ran alone, and the launch step refuses a launch count with no
+upper estimate, so `launches_from_this_reading` 2 is refused (decision 4, superseded).
+Calibration-12's figures and packet are unchanged: they are frozen with its evidence.
+
 **Weekly Fable** (not modelled by the policy; the owner's reading reports it):
 - Calibration-9 and -10 moved it about 0.039 per Mtok of Fable tokens (amendment A-1, 2026-12-01).
-- These runs hold 0.72M (shared) and 1.42M (wire) Fable tokens with margin, about +0.03 and +0.06.
+- These runs hold 0.72M (shared) and 1.42M (wire) Fable tokens with margin, about +0.03 and +0.06. The amendment above
+  leaves calibration-11's figure as it was: the lenses run on Opus.
 - The limits stay the plan's: no launch at weekly Fable 0.65 or above, no pair from one reading at 0.55 or above.
 
 The standing rules apply: stop and save at seven_day 0.90, and no new launch past 0.85. The launch step itself enforces
@@ -92,11 +103,14 @@ Gate 4 against these uppers and the weekly Fable limits, from the owner's record
 3. **cc-opus-high judges**, as in calibration-9 and -10, with the same two `limits` lines (host-declared; it was a
    candidate on the wire subject in calibration-3).
 4. **Both may freeze together and launch from one reading**, as calibration-9 and -10 did. Both run after
-   calibration-10, so a PASS in either is a later pass. Each is its own task.
+   calibration-10, so a PASS in either is a later pass. Each is its own task. **Superseded 2026-12-02:** calibration-12
+   launched alone (its reading admitted no pair), so calibration-11 launches alone, with `launches_from_this_reading`
+   1. Its packet carries no pair upper estimate, so the launch step refuses 2.
 
 ## 5. What waits on whom
 
 - **The lead:**
   - this packet's PR, review and merge;
   - then, at the owner's go, the setups, the freeze, the launch and the grading, per LAUNCH.md.
-- **The owner:** one usage-page reading, under 30 minutes old, per launch or pair, and the go.
+- **The owner:** one usage-page reading, under 30 minutes old, per launch (calibration-11 launches alone, decision 4), and
+  the go.
