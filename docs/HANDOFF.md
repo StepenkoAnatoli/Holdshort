@@ -66,9 +66,16 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
    also makes a usage error exit 3 (invalid configuration), not argparse's 2 (this tool's terminal stop). A killed
    watchdog left its tree running and its task free to run again: closed by ADR-0005 within its platform limits (a
    POSIX keeper process, the Windows Job Object's kill-on-close limit, a `<state>.lock` per task, and `in_flight` in the
-   state; proved by `tools/test_watchdog_crash.py`). Still open: `skills/holdshort/references/host-hil-policy.md` (a
-   frozen comparison policy source) still assigns descendant cleanup to the host; a normal exit can leave descendants
-   running; on macOS a descendant that left the process group survives a timeout and a watchdog's death; if the keeper
+   state; proved by `tools/test_watchdog_crash.py`).
+
+   Decided on 2026-12-02:
+   - **D:** the frozen policy sentence in `skills/holdshort/references/host-hil-policy.md`, which assigns descendant
+     cleanup to the host, stays as written (README and ADR-0006 say why).
+   - **C:** a normal exit still leaves descendants running unless the host passes `--cleanup-on-exit` (opt-in,
+     ADR-0006, #175).
+   - **E:** resource limits follow as ADR-0007 (branch `claude/resource-limits`).
+
+   Still open: on macOS a descendant that left the process group survives a timeout and a watchdog's death; if the keeper
    itself is killed, a descendant that left the command's group may run on (the task stops as `outcome unknown`); no
    process, memory, CPU or file-descriptor limits; on Windows the state file's directory cannot be flushed, and NTFS's
    journal is relied on for the rename (ADR-0005, "Still open").
