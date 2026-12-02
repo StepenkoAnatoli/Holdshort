@@ -179,5 +179,13 @@
    "2": 6.1
   }
  },
- "amendments": []
+ "amendments": [
+  {
+   "id": "A-1",
+   "at": "2026-12-02T14:06:00Z",
+   "case": "usage_window_readings.after",
+   "change": "after reading 2026-12-02T14:06:00Z five_hour 0 (resets 2026-12-02T19:06:00Z) seven_day 0.80 (resets 2026-12-05T18:00:00Z); weekly Fable not given; source: owner chat message (deviation from usage-windows.source, RUN.md); nothing in flight. The owner's message, verbatim: \"usage is on 80%\". The lead reads it as the weekly (all models) window: the owner's plan shows no five-hour window, and the only other window is Fable's.",
+   "reason": "protocol rule 5: a reading with nothing in flight after the run. Against the before reading (2026-12-02T00:28:00Z: seven_day 0.71, weekly Fable 0.38), seven_day moved +0.09 in 13.6 hours. That includes the lead's own work after the run (the results, their reviews and break tests, pull requests #165 to #170), so the run's share is at most +0.09, against the +0.063 its 4,193,585 tokens give at the policy's 0.015 per Mtok. Weekly Fable was not given, so the Fable window's movement is not measured."
+  }
+ ]
 }

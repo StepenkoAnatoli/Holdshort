@@ -1473,16 +1473,27 @@ read only, for the subject trees the packs export.
   tools/calibration/classification.md, merged #160), then a shared-pack rerun and the wire pack under the amended
   definition, or a third review pack. Prepared 2026-12-01 as calibration-11 and -12, review only
   (docs/orchestration/2026-12-01-fable-review-runs/). Each launch needs the owner's reading and go.
+  **calibration-12** (the wire pack) ran on 2026-12-02: review 3 of 4 PASS (fable-medium, fable-high, fable-max; #167);
+  its after reading is amendment A-1 (weekly 0.80, Fable not given). **calibration-11** (the shared pack) is next, alone,
+  with its upper estimate raised to 2.80M (#170): admitted at seven_day 0.758 or less, so after the weekly reset of
+  2026-12-05T18:00Z. Then host-policy-10.
+- [ ] **Second passes for build-core and fix@T3** (host-policy-8's withheld categories: build-core has one pass, rule 2,
+  R4-6; every `fix@T3` one pass at T3, rule 5.3). The owner's go (2026-12-02: "if enough then go") is given; the reading
+  that day (weekly 0.80) leaves Gate 4 no seven_day headroom, so it runs after the reset and after calibration-11. It has
+  no run plan or launch packet yet: the lead writes them first.
 - [ ] Not run-4 items, tracked in the model-comparison reports:
   - **Router drift rerun: approved 2026-11-30**, for mid-December 2026. `tools/comparison/manifest-router-1.json`,
     about $1 of Arena router credit, smoke first, a new run id and fresh authorization records
-    (`docs/reports/arena-router-exhibit-1.md`, 'Next').
+    (`docs/reports/arena-router-exhibit-1.md`, 'Next'). The owner's condition (2026-12-02): only on the router-only
+    promotional credit, which paid the exhibit and the probe; it measures Arena's router, so it cannot move to
+    OpenRouter. If the smoke shows the credit gone, it is dropped.
   - **GPT and DeepSeek:** through OpenRouter (the owner's choice, 2026-11-30; no Arena direct-model credit). The
     provider and `manifest-v4.json` are built offline (PR #149). Waiting on the owner's OpenRouter credit and the key
     `OpenRouter_API`; then smoke, then full, with the owner's go at launch.
   - the held-out run (manifest-heldout-v1): it may run on OpenRouter only with `private_task_sets: "approved"` (zdr),
     the owner's call;
-  - Gemini 4, when Google billing is enabled.
+  - Gemini 4: through OpenRouter (the owner, 2026-12-02: Google billing is cancelled), once the OpenRouter credit is in;
+    it needs its own manifest cells and price rows.
 
 ## 2026-11-29T21:33:06Z: 4a re-run freeze (D-1)
 
