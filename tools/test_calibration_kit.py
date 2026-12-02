@@ -9381,13 +9381,10 @@ def t1_kit_clone() -> Path | None:
     return pin if pin and pin.is_dir() else None
 
 
-def t1_ready() -> bool:
-    """The clone is named and node is on PATH (as t1a_ready)."""
-    return bool(t1_clone() and shutil.which("node"))
-
-
-NEEDS_T1DM = unittest.skipUnless(t1_ready(), "UNSUPPORTED: MOONALIZA_CLONE is not set (a MoonAliza clone holding 18a6d21), or node is "
-                                 "missing; this test needs the subject, and node runs its tests")
+# docs-mechanical runs no node: make-repo.sh uses git, bash and python, and its gate is `python3 -I
+# calibration/check-report.py`; it needs the clone only (GPT review of #168, round 2). Its launch test reaches node through
+# execute_template, which skips without it (require_node).
+NEEDS_T1DM = unittest.skipUnless(t1_clone(), "UNSUPPORTED: MOONALIZA_CLONE is not set (a MoonAliza clone holding 18a6d21); this test needs the subject")
 NEEDS_T1RC = unittest.skipUnless(
     t1_clone() and t1_kit_clone() and shutil.which("node"),
     "UNSUPPORTED: MOONALIZA_CLONE (a MoonAliza clone holding 4b682ec and 01a8604), the Research Kit pin clone (RESEARCH_KIT_CLONE, or "
@@ -10116,7 +10113,7 @@ class HostPackT1DocsMechanical(unittest.TestCase):
         t1_launch(self, T1DM)
 
     def test_without_the_clone_the_subject_tests_report_unsupported(self):
-        if t1_ready():
+        if t1_clone():
             self.skipTest("the subject is here: the subject tests ran")
         self.assertTrue(getattr(HostPackT1DocsMechanical.test_every_wrong_answer_grades_fail, "__unittest_skip__", False))
 
