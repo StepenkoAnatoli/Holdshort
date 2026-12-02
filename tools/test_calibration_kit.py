@@ -3720,7 +3720,7 @@ class ReviewRunsLaunchPacket(unittest.TestCase):
                 self.assertEqual({c["id"]: sorted(c) for c in p["cases"]}, {c["id"]: sorted(c) for c in t["cases"] if c["id"] == "review"})
                 self.assertEqual(json_markers(p), REVIEW_RUN_MARKERS)
                 # the upper estimates are the plan's (PLAN.md section 3), fixed before the freeze: Gate 4 admits against them
-                self.assertEqual(p["launch_authorization"]["upper_mtok"], {"cal11": {"1": 2.12, "2": 6.1}, "cal12": {"1": 3.98, "2": 6.1}}[tag])
+                self.assertEqual(p["launch_authorization"]["upper_mtok"], {"cal11": {"1": 2.8, "2": 6.78}, "cal12": {"1": 3.98, "2": 6.1}}[tag])
                 self.assertEqual((p["status"], p["run_id"], p["amendments"], p["retry_limit"], p["runs_per_profile_per_task"]), ("frozen", None, [], 0, 1))
                 cls = p["classification"]
                 self.assertEqual({k: v for k, v in cls.items() if k != "caller_input"}, {k: v for k, v in t["classification"].items() if k != "caller_input"})

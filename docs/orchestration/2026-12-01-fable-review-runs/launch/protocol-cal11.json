@@ -158,8 +158,8 @@
   "weekly_fable": "{{BLANK launch_authorization.weekly_fable: the message's weekly Fable percent / 100}}",
   "launches_from_this_reading": "{{BLANK launch_authorization.launches_from_this_reading: 1 alone, 2 when calibration-11 and -12 are frozen together and launched from this reading}}",
   "upper_mtok": {
-   "1": 2.12,
-   "2": 6.1
+   "1": 2.8,
+   "2": 6.78
   }
  },
  "amendments": []
