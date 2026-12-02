@@ -29,5 +29,25 @@ class CheckoutCommands(unittest.TestCase):
             self.assertEqual(kwargs["cwd"], ROOT)
 
 
+class DeclaredPython(unittest.TestCase):
+    """Break test F4 (2026-12-01): pyproject.toml declared Python >=3.12 while CI's gate-older-toolchain job runs the whole
+    gate on 3.10. The floor the package declares is the oldest Python a CI job runs the gate on, so the two cannot drift
+    apart again (the workflow is read as text: the gate runs on 3.10, which has no tomllib, and PyYAML is not a dependency)."""
+
+    def test_requires_python_is_the_oldest_python_ci_runs_the_gate_on(self):
+        import re
+        declared = re.search(r'^requires-python = ">=(\d+)\.(\d+)"$', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)
+        self.assertIsNotNone(declared, "pyproject.toml declares requires-python as \">=X.Y\"")
+        workflow = (ROOT / ".github" / "workflows" / "regression-gate.yml").read_text(encoding="utf-8")
+        jobs = workflow.split("\njobs:\n", 1)[1]
+        versions = []
+        for block in re.split(r"\n(?=  [A-Za-z0-9_-]+:\n)", jobs):  # one block per job (two-space keys under jobs:)
+            if "tools/run_regression.py" in block:
+                versions += [tuple(int(n) for n in v) for v in re.findall(r'python-version: "(\d+)\.(\d+)"', block)]
+        self.assertGreaterEqual(len(versions), 2, "CI runs the gate on at least two Pythons")
+        self.assertEqual(tuple(int(n) for n in declared.groups()), min(versions),
+                         "requires-python is the oldest Python a CI job runs the gate on")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
