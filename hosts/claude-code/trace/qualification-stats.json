@@ -24,7 +24,7 @@
         "review": {
           "fail": 1,
           "partial": 0,
-          "pass": 1,
+          "pass": 2,
           "ungraded": 0
         }
       },
@@ -32,7 +32,7 @@
         "review": {
           "fail": 1,
           "partial": 0,
-          "pass": 1,
+          "pass": 2,
           "ungraded": 0
         }
       },
@@ -58,7 +58,7 @@
         "review": {
           "fail": 1,
           "partial": 0,
-          "pass": 1,
+          "pass": 2,
           "ungraded": 0
         }
       },
@@ -82,7 +82,7 @@
           "ungraded": 0
         },
         "review": {
-          "fail": 1,
+          "fail": 2,
           "partial": 0,
           "pass": 1,
           "ungraded": 0
@@ -519,6 +519,10 @@
       {
         "observations-sha256": "a6a75ee6e92480741718eddf631d4c0ff00ee048ea0efec82c9ceccf69ad30b3",
         "run": "calibration-10"
+      },
+      {
+        "observations-sha256": "7e7da37f139f60ed2d8cc0614286ac7ff4efbc9799e02dff6dd6fa83e7e665d8",
+        "run": "calibration-12"
       }
     ]
   },

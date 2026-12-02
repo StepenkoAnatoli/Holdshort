@@ -1005,13 +1005,13 @@ class LegacyRuns(unittest.TestCase):
         return lines(p.stdout, "FAIL")
 
     def test_the_real_folders_pass_with_exactly_these_limitations(self):
-        """The three legacy runs carry exactly LEGACY_LIMITS; run 4's five kit runs (4a re-run, T1) and the Fable
-        re-calibration's two (calibration-9 and -10) pass with none."""
+        """The three legacy runs carry exactly LEGACY_LIMITS; run 4's five kit runs (4a re-run, T1), the Fable
+        re-calibration's two (calibration-9 and -10) and the first Fable review run (calibration-12) pass with none."""
         p = run_check()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(lines(p.stdout, "FAIL"), [])
         self.assertEqual(lines(p.stdout, "LIMIT"), LEGACY_LIMITS)
-        self.assertEqual(p.stdout.splitlines()[-1], f"check_calibration_evidence: 10 folder(s), 0 failure(s), {len(LEGACY_LIMITS)} limitation(s)")
+        self.assertEqual(p.stdout.splitlines()[-1], f"check_calibration_evidence: 11 folder(s), 0 failure(s), {len(LEGACY_LIMITS)} limitation(s)")
 
     def test_the_report_classifies_each_real_folder(self):
         check = load_check()
@@ -1509,7 +1509,9 @@ class Discovery(unittest.TestCase):
                                  "docs/evidence/2026-11-29/claude-code-calibration-8",
                                  # the Fable re-calibration on claude-fable-5-2 (calibration-9 and -10)
                                  "docs/evidence/2026-11-30/claude-code-calibration-9",
-                                 "docs/evidence/2026-11-30/claude-code-calibration-10"])
+                                 "docs/evidence/2026-11-30/claude-code-calibration-10",
+                                 # the Fable review runs under G-3 (calibration-12; calibration-11 not yet run)
+                                 "docs/evidence/2026-12-02/claude-code-calibration-12"])
 
     def test_discovery_matches_both_patterns_once_each(self):
         check = load_check()

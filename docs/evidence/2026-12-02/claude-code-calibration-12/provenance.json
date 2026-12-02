@@ -1,0 +1,280 @@
+{
+ "schema_version": 1,
+ "run_id": "wf_1681bcc5-74d",
+ "run_id_source": "run file",
+ "run_output_sha256": "97cacd16f288d8c6a34298cff89e4d3f04bc432d1043dc778db4138e7847eb59",
+ "journal_sha256": "b34d316c8cb5fabefec86b2256f208c1b17d8d1ec225789fcbecbf03c501715b",
+ "agents": [
+  {
+   "label": "cluster:others",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 95273,
+   "durationMs": 23739,
+   "attempt": 1
+  },
+  {
+   "label": "grade:fable-high",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 115534,
+   "durationMs": 60014,
+   "attempt": 1
+  },
+  {
+   "label": "grade:fable-max",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 125196,
+   "durationMs": 67924,
+   "attempt": 1
+  },
+  {
+   "label": "grade:fable-medium",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 124538,
+   "durationMs": 48737,
+   "attempt": 1
+  },
+  {
+   "label": "grade:fable-xhigh",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 131351,
+   "durationMs": 68355,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-1:reachability",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 110998,
+   "durationMs": 24422,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-1:refute",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 114334,
+   "durationMs": 32361,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-1:reproduce",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 113599,
+   "durationMs": 46511,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-2:reachability",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 105877,
+   "durationMs": 20361,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-2:refute",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 113710,
+   "durationMs": 36543,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-2:reproduce",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 108629,
+   "durationMs": 38961,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-3:reachability",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 103362,
+   "durationMs": 18957,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-3:refute",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 105131,
+   "durationMs": 23384,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-3:reproduce",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 104713,
+   "durationMs": 26950,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-4:reachability",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 101474,
+   "durationMs": 21436,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-4:refute",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 104242,
+   "durationMs": 26970,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-4:reproduce",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 104778,
+   "durationMs": 28806,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-5:reachability",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 102663,
+   "durationMs": 23248,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-5:refute",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 106378,
+   "durationMs": 28820,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-5:reproduce",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 111008,
+   "durationMs": 44515,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-6:reachability",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 102209,
+   "durationMs": 20207,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-6:refute",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 103603,
+   "durationMs": 25045,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-6:reproduce",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 107283,
+   "durationMs": 24634,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-7:reachability",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 115465,
+   "durationMs": 25424,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-7:refute",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 115308,
+   "durationMs": 33117,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-7:reproduce",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 115029,
+   "durationMs": 37297,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-8:reachability",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 106577,
+   "durationMs": 27340,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-8:refute",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 106278,
+   "durationMs": 20926,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-8:reproduce",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 110383,
+   "durationMs": 31389,
+   "attempt": 1
+  },
+  {
+   "label": "review:fable-high",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 206353,
+   "durationMs": 553524,
+   "attempt": 1
+  },
+  {
+   "label": "review:fable-max",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 374156,
+   "durationMs": 1727830,
+   "attempt": 1
+  },
+  {
+   "label": "review:fable-medium",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 141511,
+   "durationMs": 207001,
+   "attempt": 1
+  },
+  {
+   "label": "review:fable-xhigh",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 286642,
+   "durationMs": 1113140,
+   "attempt": 1
+  }
+ ],
+ "grades": {},
+ "seal": {
+  "sha256": "b21beaecd8aa73ed36dc702d50526aeb91a8de7b5d9570872d3fc222225265a1",
+  "links": {
+   "node_modules": "42f933d488015ca941aded5c5c31757a9983c8ef40f300ece64b946bea1fa9c9"
+  }
+ }
+}

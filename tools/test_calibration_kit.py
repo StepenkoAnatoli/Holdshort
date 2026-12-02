@@ -3667,6 +3667,7 @@ class ReviewRunsLaunchPacket(unittest.TestCase):
     against the tree (LAUNCH.md, "How the protocols are checked")."""
     PACKS = {"cal11": KIT / "subject-pack" / "shared", "cal12": KIT / "subject-pack" / "host" / "moonaliza-t1-u1-wire"}
     LAST_RUN = {"cal11": "claude-code-calibration-9", "cal12": "claude-code-calibration-10"}
+    FROZEN = {"cal12"}  # the packets that have run: calibration-12 (wf_1681bcc5-74d)
 
     def protocols(self) -> dict[str, dict]:
         found = sorted(p.name for p in (REVIEW_RUNS / "launch").glob("protocol-*.json"))
@@ -3697,12 +3698,16 @@ class ReviewRunsLaunchPacket(unittest.TestCase):
 
     def test_hashes_the_review_case_profiles_judge_and_limits(self):
         for tag, p in self.protocols().items():
-            m = self.manifest(tag)
-            with self.subTest(tag):
-                self.assertIsNone(frozen_from(p), "not frozen yet: checked against the tree")
-                rel = (self.PACKS[tag] / "manifest.json").relative_to(ROOT).as_posix()
+            # calibration-12 ran (2026-12-02): its packet is checked at its frozen revision (frozen_from), as calibration-9's
+            # and -10's are; calibration-11 is not frozen yet and is checked against the tree
+            frozen = frozen_from(p)
+            self.assertEqual(frozen is not None, tag in self.FROZEN, tag)
+            rev = frozen["revision"] if frozen else None
+            rel = (self.PACKS[tag] / "manifest.json").relative_to(ROOT).as_posix()
+            m = json.loads(bytes_at(rev, rel).decode("utf-8"))
+            with self.subTest(tag, revision=rev):
                 self.assertEqual(p["subject_pack"], {"pack": m["pack"], "pack_version": m["pack_version"], "kind": m["kind"],
-                                                     "manifest_sha256": text_hash(self.PACKS[tag] / "manifest.json")})
+                                                     "manifest_sha256": text_hash_of(bytes_at(rev, rel))})
                 files = {k for k in p["sources"] if not k.startswith("run.js")}
                 self.assertIn(rel, files)
                 # complete, not only correct: the same sources as the last frozen run on this pack (GPT review of #163)
@@ -3710,7 +3715,7 @@ class ReviewRunsLaunchPacket(unittest.TestCase):
                 self.assertEqual(before["subject_pack"]["pack"], p["subject_pack"]["pack"])
                 self.assertEqual(set(p["sources"]), set(before["sources"]), "a source is missing from, or added to, the packet")
                 for name in files:
-                    self.assertEqual(p["sources"][name], text_hash(ROOT / name), name)
+                    self.assertEqual(p["sources"][name], text_hash_of(bytes_at(rev, name)), name)
                 [c] = p["cases"]
                 mc = m["cases"]["review"]
                 self.assertEqual((c["id"], c["base"], c["tier"], c["category"], c["pass_rule"]), ("review", mc["base"], mc["tier"], mc["category"], mc["pass_rule"]))

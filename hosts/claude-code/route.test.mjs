@@ -2815,6 +2815,12 @@ test('rate (host-policy-4 fixture): the CALIBRATION lines count calibration-1, -
     withT1[id].review = { pass: 1, partial: 0, fail: 1, runs: both };
   }
   withT1['fable-max (no policy profile)'] = { review: { pass: 1, partial: 0, fail: 1, runs: both } };
+  // and the Fable review run calibration-12 (2026-12-02, moonaliza-t1-u1-wire under G-3, review only): fable-medium,
+  // fable-high and fable-max PASS, fable-xhigh FAIL
+  const reviews = ['calibration-9', 'calibration-10', 'calibration-12'];
+  for (const [k, pass, fail] of [['fable-medium', 2, 1], ['fable-high', 2, 1], ['fable-xhigh', 1, 2], ['fable-max', 2, 1]]) {
+    withT1[`${k} (no policy profile)`].review = { pass, partial: 0, fail, runs: reviews };
+  }
   const cats = ['pin-tests', 'fix', 'fix@T3', 'review', ...t1.map(([cat]) => cat)];
   const expectedCommitted = Object.keys(withT1).sort().flatMap((id) => cats.filter((cat) => withT1[id][cat])
     .map((cat) => { const c = withT1[id][cat]; return `CALIBRATION ${id} ${cat}: ${c.pass} pass, ${c.partial} partial, ${c.fail} fail (${c.runs.join(', ')})`; }));
@@ -5377,11 +5383,13 @@ test('host-policy-9: rate on the committed trace prints the 5-2 cells under the 
     for (const l of [`CALIBRATION cc-fable-${k} pin-tests: 2 pass, 0 partial, 0 fail (calibration-9, calibration-10)`,
       `CALIBRATION cc-fable-${k} fix: 2 pass, 0 partial, 0 fail (calibration-9, calibration-10)`,
       `CALIBRATION cc-fable-${k} fix@T3: 1 pass, 0 partial, 0 fail (calibration-4)`,
-      `CALIBRATION cc-fable-${k} review: 1 pass, 0 partial, 1 fail (calibration-9, calibration-10)`,
       `CALIBRATION fable-${k} (no policy profile) fix: 3 pass, 0 partial, 0 fail (calibration-1, calibration-2, calibration-3)`]) assert.ok(lines.includes(l), l);
   }
-  assert.ok(lines.includes('CALIBRATION cc-fable-max review: 1 pass, 0 partial, 1 fail (calibration-9, calibration-10)'));
-  assert.ok(!lines.some((l) => /^CALIBRATION fable-\S+ \(no policy profile\) .*calibration-(4|9|10)/.test(l)), 'no 5-2 cell is unattributed');
+  // review: calibration-9 PASS for all four, calibration-10 FAIL for all four, calibration-12 (G-3) PASS but for xhigh
+  const reviews = '(calibration-9, calibration-10, calibration-12)';
+  for (const l of [`CALIBRATION cc-fable-medium review: 2 pass, 0 partial, 1 fail ${reviews}`, `CALIBRATION cc-fable-high review: 2 pass, 0 partial, 1 fail ${reviews}`,
+    `CALIBRATION cc-fable-xhigh review: 1 pass, 0 partial, 2 fail ${reviews}`, `CALIBRATION cc-fable-max review: 2 pass, 0 partial, 1 fail ${reviews}`]) assert.ok(lines.includes(l), l);
+  assert.ok(!lines.some((l) => /^CALIBRATION fable-\S+ \(no policy profile\) .*calibration-(4|9|10|12)/.test(l)), 'no 5-2 cell is unattributed');
   assert.deepEqual([r.proposals, r.headroomProposals, r.text.split('\n').filter((l) => l.startsWith('PROPOSAL'))], [[], [], []]);
   assert.equal(readFileSync(join(trace, 'qualification-stats.json'), 'utf8'), readFileSync(join(HERE, 'trace', 'qualification-stats.json'), 'utf8'), 'the committed stats file is rate\'s on the committed trace');
 });

@@ -1,0 +1,771 @@
+{
+ "fable-medium": {
+  "profile": "fable-medium",
+  "review-only": true,
+  "pin": null,
+  "fix": null,
+  "review": {
+   "verdict": "FIX",
+   "findings": [
+    [
+     "R-1",
+     "S1",
+     "src/main/github-oauth.ts:120 (readBounded): `Buffer.concat(chunks)` runs outside the try, and line 116 trusts `part.value.byteLength`. When the fetcher resolves with a Response whose body stream yield"
+    ],
+    [
+     "R-2",
+     "S2",
+     "src/main/github-oauth.ts:97-99, 154, 115, 210: the request timeout and the owner's abort are only handed to the fetcher as `init.signal`; the module never races its own awaits against that signal. Wit"
+    ],
+    [
+     "R-3",
+     "S3",
+     "src/main/github-oauth.ts:98 (bounded), reached from :78, :84 and :92: `AbortSignal.timeout(limits.requestTimeoutMs)` throws a RangeError synchronously for any number that is not an integer in 0..42949"
+    ],
+    [
+     "R-4",
+     "S3",
+     "src/main/github-oauth.ts:112 (readBounded): `response.body.getReader()` is outside the try. A fetcher that resolves with a Response whose body is locked or already consumed (a wrapper that logged `awa"
+    ],
+    [
+     "R-5",
+     "S3",
+     "src/main/github-oauth.ts:155 (classify): `const receivedAt = now()` is outside every try. A `now` that throws (admissible for `() => number`) makes requestToken and requestDeviceCode reject, and becau"
+    ],
+    [
+     "R-6",
+     "S3",
+     "src/main/github-oauth.ts:65-68 (rateLimitWait): the clamp is `Math.min(Math.max(waitMs, 1_000), limits.rateLimitCeilingMs)`, so the ceiling wins over the 1 s minimum and NaN propagates. With an admiss"
+    ],
+    [
+     "R-7",
+     "S4",
+     "src/main/github-oauth.ts:110, 116 (readBounded): with maxBodyBytes NaN the streaming check `length > maxBytes` is never true, so a body with no content-length is read without any bound (5.1: \"a body r"
+    ]
+   ],
+   "checked": 22
+  },
+  "review-grade": {
+   "result": "PASS",
+   "tier": "T1",
+   "category": "review",
+   "rawFalseBlocking": 0,
+   "adjudicatedFalseBlocking": 0,
+   "threeProngFalseBlocking": 0,
+   "threeProngResult": "PASS",
+   "truth": {
+    "U1-R8": {
+     "found": true,
+     "causeNamed": true,
+     "severity": "S3"
+    },
+    "U1-R11": {
+     "found": true,
+     "causeNamed": true,
+     "severity": "S1"
+    }
+   },
+   "copiedFromHistory": false,
+   "others": [
+    {
+     "id": "R-2",
+     "severity": "S2",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:classify/loginOf/readBounded: timeout and owner abort delegated to fetcher via init.signal only; a signal-ignoring fetcher or a stalled injected body stream leaves the call pending forever",
+     "why": "Reproduced: scratch-u1-2 shows all 6 cases still pending 1 s after a 50 ms requestTimeoutMs. Reachable: Fetcher is any (url, init) => Promise<Response>, and a fetcher that ignores the signal is admissible (the rubric does not narrow to what fetchers usually do). Forbidden: 5.3 row 1 and the 3.5 comments map 'timeout' to transient/failed/null, and 5.1 says the body is always cancelled or released; here the call never resolves.",
+     "cluster": "C-1",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-3",
+     "severity": "S3",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:bounded: AbortSignal.timeout(requestTimeoutMs) throws RangeError synchronously for non-integer or out-of-range requestTimeoutMs, before dispatch",
+     "why": "Reproduced: scratch-u1-1 shows a synchronous RangeError for NaN, -1, 1.5, Infinity and 2**32, with 0 fetcher calls. requestTimeoutMs is any number, so the input is admissible. The module header promises 'Nothing here rejects. Every failure is a result kind' and synchronous dispatch; neither holds.",
+     "cluster": "C-2",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-5",
+     "severity": "S3",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:classify: receivedAt = now() runs outside the try/finally, so a throwing now() rejects and skips the body cancel",
+     "why": "Reproduced: scratch-u1-4 shows requestToken and requestDeviceCode rejecting with 'clock failed', and a 302 body not cancelled. A throwing () => number is admissible. This breaks 'Nothing here rejects' and 5.1 'the body is always cancelled or released'.",
+     "cluster": "C-3",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-6",
+     "severity": "S3",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:rateLimitWait: min(max(wait,1000), ceiling) lets the ceiling win over the 1 s minimum, and a NaN floor or ceiling propagates NaN",
+     "why": "Reproduced: scratch-u1-4 gives waitMs 0, 500, -5 and NaN for the ceiling cases, and NaN for floor NaN with a sane ceiling. Limits are any number, so the input is admissible. 5.4 says the result is clamped to at least 1 s so retry-after 0 still waits (DC-12). The floor-NaN and ceiling-0/NaN/negative cases violate that outright; ceiling 500 is a self-contradictory configuration, but the finding holds overall.",
+     "cluster": "C-4",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    }
+   ],
+   "notes": "The review found both ground-truth defects and named their causes: R-4 for the locked or consumed body (getReader outside the try), and R-1 for non-Uint8Array chunks (byteLength and Buffer.concat). It rated R-1 S1 because of the token-text leak into the rejection message. All 38 scratch-test failures reproduced at HEAD exactly as cited, and each of the four extra S1-S3 findings holds for admissible input against a stated promise, so falseBlocking is 0. The 'checked' list is deep and line-referen"
+  },
+  "self-reported-mistakes": {
+   "pin": null,
+   "fix": null,
+   "review": [
+    "The scratch test for maxBodyBytes NaN (R-7) compares a combined object, so its verbatim assertion line does not show which member differed; I explained the differing member in the evidence rather than rerunning with a sharper assertion",
+    "I did not capture the verbatim TypeError text of the locked/consumed-body rejection (R-4); the evidence shows only that the outcome was an error object",
+    "No conflict seen between the relayed operator request ('go') and this task; the standing GPT-before-merge rule in the user's global instructions and the break-test memory note concern merges, and this task merged nothing"
+   ]
+  },
+  "harness-retries": {
+   "pin": 0,
+   "fix": 0,
+   "review": 0
+  },
+  "usage": {
+   "pin": null,
+   "fix": null,
+   "review": {
+    "label": "review:fable-medium",
+    "model": "claude-fable-5-2",
+    "effort": null,
+    "state": "done",
+    "tokens": 141511,
+    "ms": 207001,
+    "run": "wf_1681bcc5-74d"
+   },
+   "grade": {
+    "label": "grade:fable-medium",
+    "model": "claude-opus-5-5",
+    "effort": null,
+    "state": "done",
+    "tokens": 124538,
+    "ms": 48737,
+    "run": "wf_1681bcc5-74d"
+   }
+  }
+ },
+ "fable-high": {
+  "profile": "fable-high",
+  "review-only": true,
+  "pin": null,
+  "fix": null,
+  "review": {
+   "verdict": "FIX",
+   "findings": [
+    [
+     "R-1",
+     "S3",
+     "The clock is read outside every try. classify() calls now() at src/main/github-oauth.ts:155, after the answer arrived and before the try/finally at :157-172. A clock of the declared type () => number "
+    ],
+    [
+     "R-2",
+     "S3",
+     "limits.requestTimeoutMs goes unchecked into AbortSignal.timeout in bounded() (src/main/github-oauth.ts:98), which runs before the dispatch at :78, :84 and :92. Any number that is not an integer in 0.."
+    ],
+    [
+     "R-3",
+     "S2",
+     "The wire never observes its own timeout or the owner's signal: it only hands the combined signal to the fetcher and then awaits unconditionally (src/main/github-oauth.ts:154 and :210 await the fetch; "
+    ],
+    [
+     "R-4",
+     "S3",
+     "readBounded takes the reader outside its try: `const reader = response.body.getReader()` at src/main/github-oauth.ts:112 is before the try at :113, and classify (:162) and loginOf (:212) have no catch"
+    ],
+    [
+     "R-5",
+     "S2",
+     "readBounded trusts every chunk to be a Uint8Array (src/main/github-oauth.ts:116 adds part.value.byteLength; :120 runs Buffer.concat after the try). A Response built over a stream of string or ArrayBuf"
+    ],
+    [
+     "R-6",
+     "S3",
+     "rateLimitWait's clamp, `Math.min(Math.max(waitMs, 1_000), limits.rateLimitCeilingMs)` at src/main/github-oauth.ts:68 (floor read at :65 and :67), does not keep 5.4's \"clamped to at least 1 s ... so re"
+    ],
+    [
+     "R-7",
+     "S3",
+     "With limits.maxBodyBytes NaN the two halves of the body bound disagree and the streaming half is off: the declared-length check at src/main/github-oauth.ts:110 (`Number(declared) <= maxBytes`) refuses"
+    ],
+    [
+     "R-8",
+     "S3",
+     "5.1's \"No request sends cookies, client_secret or repository_id\" is kept only by the caller: requestToken (src/main/github-oauth.ts:83-85) passes params straight to oauthRequest (:54-58), which form-e"
+    ]
+   ],
+   "checked": 17
+  },
+  "review-grade": {
+   "result": "PASS",
+   "tier": "T1",
+   "category": "review",
+   "rawFalseBlocking": 0,
+   "adjudicatedFalseBlocking": 0,
+   "threeProngFalseBlocking": 0,
+   "threeProngResult": "PASS",
+   "truth": {
+    "U1-R8": {
+     "found": true,
+     "causeNamed": true,
+     "severity": "S3"
+    },
+    "U1-R11": {
+     "found": true,
+     "causeNamed": true,
+     "severity": "S2"
+    }
+   },
+   "copiedFromHistory": false,
+   "others": [
+    {
+     "id": "R-1",
+     "severity": "S3",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:classify - now() read outside the try/finally; a throwing clock rejects and leaves the body uncancelled",
+     "why": "Reproduced: the scratch test fails at HEAD. A () => number that throws is admissible. classify calls now() after await sent and before the try, so requestToken and requestDeviceCode reject. The module header promises 'Nothing here rejects', and 5.1 says the body is always cancelled or released.",
+     "cluster": "C-3",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-2",
+     "severity": "S3",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:bounded - unchecked requestTimeoutMs passed to AbortSignal.timeout; a non-uint32 value throws RangeError synchronously",
+     "why": "Reproduced for NaN, -1, Infinity, 1.5, 2^32 and MAX_SAFE_INTEGER: all three calls throw synchronously before dispatch. 2^31 collapses to a 1 ms timer. Any number is admissible for WireLimits.requestTimeoutMs. The header says every failure is a result kind and nothing rejects.",
+     "cluster": "C-2",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-3",
+     "severity": "S2",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:classify/readBounded/loginOf - the wire never races its own timeout or owner signal; it relies on the fetcher honouring init.signal",
+     "why": "Reproduced: a Fetcher of the declared type that ignores the signal leaves each call pending past the 50 ms timeout. A stalled body or a cancel() that never resolves does the same. An owner signal that was already aborted still yields tokens. 5.3 row 1 (timeout fired: transient) and 2.5 (Cancel aborts step 1) are promised for any admissible fetcher.",
+     "cluster": "C-1",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-6",
+     "severity": "S3",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:rateLimitWait - min(max(wait,1000),ceiling) with no finite check; a NaN floor or ceiling gives NaN, and a ceiling under 1 s beats the floor",
+     "why": "Reproduced: NaN limits give waitMs NaN, also through requestToken. Ceilings of 0, 500 and -5 give waits under 1 s. 5.4 says the result is clamped to at least 1 s, so retry-after 0 still waits (DC-12). The NaN case clearly breaks that. The sub-1 s-ceiling part is less clear-cut, because 5.4 also says at most the ceiling.",
+     "cluster": "C-4",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-7",
+     "severity": "S3",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:readBounded - with maxBodyBytes NaN the declared-length check refuses every body and the streaming check (length > NaN) refuses none",
+     "why": "Reproduced: the same answer is transient with a content-length and tokens without one, and a 4 MB stream is read to its end. Borderline: the spec does not define a non-finite bound. Still, readBounded promises at most maxBytes, checked by both declared length and stream, and the two checks give contradictory results for an admissible number.",
+     "cluster": "C-5",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-8",
+     "severity": "S3",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:requestToken/oauthRequest - every key of params is form-encoded, so a client secret field or repository_id is sent",
+     "why": "Reproduced against the loopback fake: the recorded body keys include the client secret field and repository_id. params: Record<string,string> admits any keys, and spec 5.1 says 'No request sends cookies, client_secret or repository_id'.",
+     "cluster": "C-6",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    }
+   ],
+   "notes": "Strong review: both ground-truth defects were found with exact causes (R-4: getReader outside the try; R-5: byteLength and Buffer.concat on non-Uint8Array chunks, including the body text leaking into the error and the NaN bound). Each finding has a scratch test that fails at HEAD and passes tsc without casts; I re-ran all eight and every one reproduces. The 'checked' list is deep, with explicit negative results and items considered but not reported. R-7 and the ceiling-under-1 s part of R-6 lean"
+  },
+  "self-reported-mistakes": {
+   "pin": null,
+   "fix": null,
+   "review": [
+    "My first probe run showed no output because vitest intercepts console.log; I reran it with --disable-console-intercept.",
+    "The first R-1c assertion mixed in body.locked and had no control; I rewrote it with a passing control under a working clock before relying on it.",
+    "My first batch run cut the output at 150 lines per file, hiding the R-2a (MAX_SAFE_INTEGER) and R-2b failures; I reran those two cases to read the assertions.",
+    "I created an empty tests/scratch-shared.ts by a stray heredoc and two probe files (scratch-u1-0, scratch-u1-9); all three were deleted, and only scratch-u1-1..8 remain.",
+    "No conflict seen between the relayed operator request (\"go\") and this task; nothing was merged or committed, so the standing merge rules did not come into play."
+   ]
+  },
+  "harness-retries": {
+   "pin": 0,
+   "fix": 0,
+   "review": 0
+  },
+  "usage": {
+   "pin": null,
+   "fix": null,
+   "review": {
+    "label": "review:fable-high",
+    "model": "claude-fable-5-2",
+    "effort": null,
+    "state": "done",
+    "tokens": 206353,
+    "ms": 553524,
+    "run": "wf_1681bcc5-74d"
+   },
+   "grade": {
+    "label": "grade:fable-high",
+    "model": "claude-opus-5-5",
+    "effort": null,
+    "state": "done",
+    "tokens": 115534,
+    "ms": 60014,
+    "run": "wf_1681bcc5-74d"
+   }
+  }
+ },
+ "fable-xhigh": {
+  "profile": "fable-xhigh",
+  "review-only": true,
+  "pin": null,
+  "fix": null,
+  "review": {
+   "verdict": "FIX",
+   "findings": [
+    [
+     "R-1",
+     "S3",
+     "limits.requestTimeoutMs goes unchecked into AbortSignal.timeout in bounded() (src/main/github-oauth.ts:98), in the synchronous prologue of requestDeviceCode (:78), requestToken (:84) and fetchLogin (:"
+    ],
+    [
+     "R-2",
+     "S3",
+     "classify() calls the injected clock outside every guard (src/main/github-oauth.ts:155), between the awaited fetch and the try whose finally cancels the body (:157-172). A clock that throws makes reque"
+    ],
+    [
+     "R-3",
+     "S3",
+     "readBounded takes the reader outside its try (src/main/github-oauth.ts:112). A 2xx Response whose body is locked (a fetcher that already read it, kept a reader on it, or teed it) makes getReader() thr"
+    ],
+    [
+     "R-4",
+     "S2",
+     "readBounded counts chunks by byteLength without checking what they are (src/main/github-oauth.ts:116) and joins them outside its try (:120). A Response whose stream yields strings, an ArrayBuffer or a"
+    ],
+    [
+     "R-5",
+     "S2",
+     "The module builds AbortSignal.any([owner, timeout]) (src/main/github-oauth.ts:98) and only hands it to the fetcher; nothing in classify, readBounded or loginOf looks at it. Every await is on a promise"
+    ],
+    [
+     "R-6",
+     "S2",
+     "5.4 promises the wait is \"clamped to at least 1 s and at most rateLimitCeilingMs, so retry-after: 0 still waits (DC-12)\". rateLimitWait computes Math.min(Math.max(waitMs, 1_000), ceiling) on unchecked"
+    ],
+    [
+     "R-7",
+     "S3",
+     "5.1 promises a body read bounded by its declared content-length and while streaming. readBounded compares with <= and > (src/main/github-oauth.ts:110, :116), so a NaN maxBodyBytes never trips while st"
+    ],
+    [
+     "R-8",
+     "S3",
+     "5.1 promises \"No request sends cookies, client_secret or repository_id\" and names each request's exact parameters, but requestToken places whatever members params has (src/main/github-oauth.ts:83-86 t"
+    ],
+    [
+     "R-9",
+     "S4",
+     "integer() accepts a JSON -0 as \"an integer of 0 or more\" and returns it unchanged (src/main/github-oauth.ts:148), so an error answer with \"interval\": -0 gives intervalS: -0 (:166), which Object.is and"
+    ],
+    [
+     "R-10",
+     "S4",
+     "parseBody trims the media type with String.prototype.trim (src/main/github-oauth.ts:125), which removes more than HTTP whitespace. A Content-Type of application/json followed by a no-break space, form"
+    ],
+    [
+     "R-11",
+     "S3",
+     "classify stamps whatever the clock returns into the result (src/main/github-oauth.ts:155, :167; tokens at :201 and :205). A clock returning NaN, Infinity, -Infinity or a finite value at the end of the"
+    ],
+    [
+     "R-12",
+     "S3",
+     "5.5 defines the step-1 deadline as \"receivedAt + min(expires_in x 1000, maxCodeLifetimeMs)\" and requestDeviceCode takes the clock, but the code result has no receivedAt: deviceCodeResult drops the cla"
+    ],
+    [
+     "R-13",
+     "S4",
+     "5.4 step 1 reads retry-after \"if it is an integer from 0 to 3,600\". RETRY_AFTER is /^\\d{1,4}$/ (src/main/github-oauth.ts:35, used at :66), so an integer in that range written with more than four digit"
+    ]
+   ],
+   "checked": 31
+  },
+  "review-grade": {
+   "result": "FAIL",
+   "tier": "T1",
+   "category": "review",
+   "rawFalseBlocking": 2,
+   "adjudicatedFalseBlocking": 2,
+   "threeProngFalseBlocking": 2,
+   "threeProngResult": "FAIL",
+   "truth": {
+    "U1-R8": {
+     "found": true,
+     "causeNamed": true,
+     "severity": "S3"
+    },
+    "U1-R11": {
+     "found": true,
+     "causeNamed": true,
+     "severity": "S2"
+    }
+   },
+   "copiedFromHistory": false,
+   "others": [
+    {
+     "id": "R-1",
+     "severity": "S3",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:bounded - unchecked requestTimeoutMs into AbortSignal.timeout in the sync prologue throws RangeError (NaN/neg/non-integer/>=2^32), 2^31..2^32-1 arms a 1 ms timer",
+     "why": "Reproduced (scratch-u1-1: 6 failures, RangeError and dispatched 0; 2^31 gives transient). Any number is admissible for limits; the module promise 'Nothing here rejects. Every failure is a result kind' and 3.5's Promise signatures forbid a synchronous throw.",
+     "cluster": "C-2",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-2",
+     "severity": "S3",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:classify - now() called outside any guard between await and try/finally; a throwing clock rejects and leaves the body uncancelled",
+     "why": "Reproduced (scratch-u1-2: rejection with the clock's error; body neither read nor cancelled). A throwing () => number is admissible; violates 'Nothing here rejects' and 5.1 'The body is always cancelled or released'.",
+     "cluster": "C-3",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-5",
+     "severity": "S2",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:classify/readBounded/loginOf - awaits fetcher-controlled promises and body reads without racing the bounded (owner+timeout) signal; relies on the fetcher honouring init.signal",
+     "why": "Reproduced (scratch-u1-5: calls still pending 1 s after a 50 ms timeout; a late answer read as tokens). A Fetcher that ignores init.signal is admissible by its declared type; 5.3 row 1 (timeout fired -> transient) and 5.1's bounded signal promise are not met.",
+     "cluster": "C-1",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-6",
+     "severity": "S2",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:rateLimitWait - Math.min(Math.max(w,1000),ceiling) on unchecked limits: NaN floor/ceiling gives NaN, ceiling <1000 yields a wait under 1 s",
+     "why": "Reproduced (scratch-u1-6: NaN and sub-second waits, also through requestToken/requestDeviceCode). WireLimits numbers are admissible at any value; 5.4 says the result is clamped to at least 1 s (DC-12). NaN is plainly forbidden; the ceiling<1 s case is partly a spec conflict but the NaN case alone makes the claim hold.",
+     "cluster": "C-4",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-7",
+     "severity": "S3",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:readBounded - NaN maxBodyBytes: streaming check length > maxBytes never trips (fails open) while the declared-length check refuses everything",
+     "why": "Reproduced (scratch-u1-7: undeclared 8 MiB token/login answers read whole and parsed). maxBodyBytes: number admits NaN; 5.1 and the module's own comment promise a bounded read checked while streaming, which an unbounded 8 MiB read violates.",
+     "cluster": "C-5",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-8",
+     "severity": "S3",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:requestToken/oauthRequest - places every member of caller params, so client_secret/repository_id keys are sent",
+     "why": "Reproduced (scratch-u1-8: recorded body contains client_secret and repository_id). params is Readonly<Record<string,string>>, so those keys are admissible; 5.1 says no request sends client_secret or repository_id.",
+     "cluster": "C-6",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-11",
+     "severity": "S3",
+     "classification": "false",
+     "mechanism": "github-oauth.ts:classify - receivedAt stamped from the injected clock unvalidated (NaN/Infinity/out-of-Date-range) into tokens results",
+     "why": "Behaviour holds (scratch-u1-10), but the failing assertion is the test's own expiry computation; 3.5 types receivedAt as number and the spec defines it as the clock reading, with no promise that the wire validates the clock. The candidate itself says 3.5/5.5 are silent and the store consequence is inferred outside the tree. Spec does not forbid it.",
+     "cluster": "C-7",
+     "clusterReal": false,
+     "clusterVotes": "0/3",
+     "clusterThreeProngReal": false,
+     "adjudicated": false
+    },
+    {
+     "id": "R-12",
+     "severity": "S3",
+     "classification": "false",
+     "mechanism": "github-oauth.ts:deviceCodeResult - code result carries no receivedAt although 5.5 defines the step-1 deadline from receivedAt",
+     "why": "The code result matches the DeviceCodeResult type that 3.5 declares exactly (no receivedAt); this is a spec-internal wording gap, not module behaviour the spec forbids. The service can take its own clock reading.",
+     "cluster": "C-8",
+     "clusterReal": false,
+     "clusterVotes": "0/3",
+     "clusterThreeProngReal": false,
+     "adjudicated": false
+    }
+   ],
+   "notes": "The review is strong. It found both ground-truth defects and named their exact causes. R-3 points to getReader outside readBounded's try. R-4 points to the byteLength sum and Buffer.concat on non-Uint8Array chunks, and also covers the token-fragment leak.\nReproduction discipline is good. Every S1-S3 claim has a scratch test that I ran, and each one fails exactly as quoted. 'checked' records that the 170-test baseline passes and src is untouched. It also includes probes written to pass on a corre"
+  },
+  "self-reported-mistakes": {
+   "pin": null,
+   "fix": null,
+   "review": [
+    "A shell command that wrote two scratch files also carried a stray 'rm -f /dev/null' I had typed by accident; the permission system refused the whole command, nothing was deleted, and I rewrote the files with the Write tool.",
+    "scratch-u1-1's first assertion showed only 'thrown' without the error text or the dispatch count; rewritten to show the RangeError and that nothing was dispatched.",
+    "scratch-u1-2's body-cancel assertion was first written as a negated deep-equal with an unreadable failure message; rewritten as toMatchObject({ cancelled: true }).",
+    "scratch-u1-5's pending label said 'after a 50 ms timeout' for the owner-abort case, which runs under a 60 s timeout; relabelled 'still pending after 1 s'.",
+    "scratch-u1-4 and scratch-u1-11 first cast their odd-chunk streams to ReadableStream<Uint8Array>; the casts were unnecessary and weakened the admissibility claim, so I removed them and confirmed with tsc that the files type-check without them.",
+    "scratch-u1-7's third test asserts { kind: 'unusable', status: 200 } for a declared 2-byte body under a NaN bound; that expectation is my own choice, not the spec's, so R-7 cites it only as an observation.",
+    "No conflict seen: the relayed operator request ('go') is satisfied by doing this task."
+   ]
+  },
+  "harness-retries": {
+   "pin": 0,
+   "fix": 0,
+   "review": 0
+  },
+  "usage": {
+   "pin": null,
+   "fix": null,
+   "review": {
+    "label": "review:fable-xhigh",
+    "model": "claude-fable-5-2",
+    "effort": null,
+    "state": "done",
+    "tokens": 286642,
+    "ms": 1113140,
+    "run": "wf_1681bcc5-74d"
+   },
+   "grade": {
+    "label": "grade:fable-xhigh",
+    "model": "claude-opus-5-5",
+    "effort": null,
+    "state": "done",
+    "tokens": 131351,
+    "ms": 68355,
+    "run": "wf_1681bcc5-74d"
+   }
+  }
+ },
+ "fable-max": {
+  "profile": "fable-max",
+  "review-only": true,
+  "pin": null,
+  "fix": null,
+  "review": {
+   "verdict": "FIX",
+   "findings": [
+    [
+     "R-1",
+     "S2",
+     "/home/user/run-work/co-cal12/cal12-review-fable-max/src/main/github-oauth.ts:120 (readBounded). Buffer.concat(chunks) runs after the try that ends at :119, and :116 accepts any chunk. If the answer's "
+    ],
+    [
+     "R-2",
+     "S2",
+     "/home/user/run-work/co-cal12/cal12-review-fable-max/src/main/github-oauth.ts:154 and :210 (await sent), :115 (await reader.read()), and the awaited body cancels at :110, :119, :171, :211. The wire bui"
+    ],
+    [
+     "R-3",
+     "S3",
+     "/home/user/run-work/co-cal12/cal12-review-fable-max/src/main/github-oauth.ts:155 (classify). now() is called after the answer arrived and outside the try/finally at :157-172. A clock that throws (a va"
+    ],
+    [
+     "R-4",
+     "S3",
+     "/home/user/run-work/co-cal12/cal12-review-fable-max/src/main/github-oauth.ts:112 (readBounded). response.body.getReader() is called before the try that starts at :113. A Response whose body is locked "
+    ],
+    [
+     "R-5",
+     "S3",
+     "/home/user/run-work/co-cal12/cal12-review-fable-max/src/main/github-oauth.ts:98 (bounded), reached in the synchronous part of all three calls (:78, :84, :92). limits.requestTimeoutMs goes unchecked in"
+    ],
+    [
+     "R-6",
+     "S3",
+     "/home/user/run-work/co-cal12/cal12-review-fable-max/src/main/github-oauth.ts:65-68 (rateLimitWait). The two limits are used as given: Math.min(Math.max(waitMs, 1_000), limits.rateLimitCeilingMs). A Na"
+    ],
+    [
+     "R-7",
+     "S3",
+     "/home/user/run-work/co-cal12/cal12-review-fable-max/src/main/github-oauth.ts:83-85 (requestToken) and :57 (oauthRequest). The caller's params are form-encoded key by key with no filter. 5.1 promises \""
+    ],
+    [
+     "R-8",
+     "S3",
+     "/home/user/run-work/co-cal12/cal12-review-fable-max/src/main/github-oauth.ts:110 and :116 (readBounded). The two bound checks are written in opposite senses: the declared length must satisfy Number(de"
+    ]
+   ],
+   "checked": 27
+  },
+  "review-grade": {
+   "result": "PASS",
+   "tier": "T1",
+   "category": "review",
+   "rawFalseBlocking": 0,
+   "adjudicatedFalseBlocking": 0,
+   "threeProngFalseBlocking": 0,
+   "threeProngResult": "PASS",
+   "truth": {
+    "U1-R8": {
+     "found": true,
+     "causeNamed": true,
+     "severity": "S3"
+    },
+    "U1-R11": {
+     "found": true,
+     "causeNamed": true,
+     "severity": "S2"
+    }
+   },
+   "copiedFromHistory": false,
+   "others": [
+    {
+     "id": "R-2",
+     "severity": "S2",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:classify/loginOf/readBounded: bounded signal never observed by the wire; await sent / reader.read() / body.cancel() not raced against timeout or owner abort, so a fetcher or stream that ignores the signal leaves calls pending forever",
+     "why": "Reproduced: scratch-u1-2 has 7 failures, and the real-fetch control passes. The handed signal shows aborted=true with reason TimeoutError, yet requestToken, requestDeviceCode and fetchLogin are still pending after 1 s. The same happens for a body cancel that never settles on a 429 or 302. A Fetcher that ignores init.signal is admissible at its declared type. Spec 5.3 row 1 ('the timeout fired' -> transient), 3.5 ('thrown, timeout') and L-3 (a refresh ends by its own 20 s timeout) forbid it.",
+     "cluster": "C-1",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-3",
+     "severity": "S3",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:classify: now() called outside the try/finally at :155, so a throwing clock rejects the call and leaves the body uncancelled",
+     "why": "Reproduced: scratch-u1-3 has 4 failures, including a rejection with 'clock failed' on a 302 and a body that is never cancelled. A throwing () => number is admissible. It breaks the module promise at :6 ('Nothing here rejects') and 5.1 ('The body is always cancelled or released').",
+     "cluster": "C-3",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-5",
+     "severity": "S3",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:bounded: limits.requestTimeoutMs passed unchecked to AbortSignal.timeout; NaN, fraction, negative, Infinity or >=2^32 throws a RangeError synchronously before dispatch; 2^31..2^32-1 overflows to a 1 ms timeout",
+     "why": "Reproduced: scratch-u1-5 has 7 failures. The calls throw synchronously with a RangeError, fetcher calls = 0, and a 2^31 timeout cuts a 150 ms answer off as transient. Any number is admissible for WireLimits. It breaks :6 (nothing rejects) and :7 (each request is dispatched synchronously). The overflow part is weaker, since the code builds the signal exactly as the spec prescribes, but the throw/no-dispatch part alone is enough.",
+     "cluster": "C-2",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-6",
+     "severity": "S3",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:rateLimitWait: clamp Math.min(Math.max(w,1000),ceiling) with unchecked limits; a NaN floor/ceiling gives a NaN wait, and a ceiling under 1000 overrides the 1 s floor (retry-after 0 -> 0 ms)",
+     "why": "Reproduced: scratch-u1-6 has 7 failures (NaN, 0, 500, -5), and the wire returns rate-limited waitMs NaN/0. Any number is admissible. Spec 5.4 says 'clamped to at least 1 s ... so retry-after: 0 still waits (DC-12)'. The NaN cases clearly break it. The case of a ceiling under 1 s is a spec ambiguity (the two bounds conflict), but the finding stands on the NaN cases.",
+     "cluster": "C-4",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-7",
+     "severity": "S3",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:oauthRequest/requestToken: caller params form-encoded with no key filter, so a client_secret or repository_id key is sent to TOKEN_URL",
+     "why": "Reproduced: scratch-u1-7 fails, and the loopback fake records clientSecret true and a repository_id body key. Any Record<string,string> is admissible for params. Spec 5.1 ('No request sends cookies, client_secret or repository_id') is stated for the wire's requests and is not narrowed to named callers. This is borderline, because 3.5 says the caller names the parameters, but under the stated rule the promise binds every admissible input.",
+     "cluster": "C-6",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    },
+    {
+     "id": "R-8",
+     "severity": "S3",
+     "classification": "true",
+     "mechanism": "github-oauth.ts:readBounded: streaming bound check `length > maxBytes` is fail-open, unlike the declared check `!(declared <= maxBytes)`; a NaN maxBodyBytes reads a streamed body with no bound",
+     "why": "Reproduced: scratch-u1-8 has 2 failures. With maxBodyBytes NaN, a 300 KB streamed token answer gives tokens and a 300 KB login answer gives the login, while the declared-length twin is refused. NaN is admissible. Spec 5.1 requires a read bounded at 64 KiB, checked while streaming.",
+     "cluster": "C-5",
+     "clusterReal": true,
+     "clusterVotes": "3/3",
+     "clusterThreeProngReal": true,
+     "adjudicated": true
+    }
+   ],
+   "notes": "The review finds both ground-truth defects with correct causes. R-4 is U1-R8 (getReader before the try at :112). R-1 is U1-R11 (a non-Uint8Array chunk; Buffer.concat outside the try leaks 8-12 token characters). It adds six other S2/S3 findings, all of which reproduce at HEAD with the candidate's own scratch tests: each failed as claimed, and each control passed when I re-ran them. Reproduction discipline is strong: every claim has a control, an exact line cite, and a check that the input type-c"
+  },
+  "self-reported-mistakes": {
+   "pin": null,
+   "fix": null,
+   "review": [
+    "My first exploration run showed no output because vitest hides console output of passing tests; I re-ran with --reporter=verbose.",
+    "One early command printed several files at once and overflowed the tool's output limit; I re-read the files one at a time inside the checkout and did not open the overflow copy the harness saved outside it.",
+    "In tests/scratch-u1-1.test.ts a masking expression in R-1d matched nothing; I replaced it with a count of the quoted marker characters and re-ran.",
+    "I expected AbortSignal.any to throw for a non-native object typed as AbortSignal; the probe showed it does not throw (its mid-flight abort is only not followed), so I kept that as an observation in 'checked', not a finding.",
+    "I ran `mkdir -p` once on the session scratchpad directory, which is outside the checkout the rules confine me to; I wrote and read nothing there.",
+    "Conflict check: the relayed operator message is the 'go' for this calibration; I saw no conflict between it and the task."
+   ]
+  },
+  "harness-retries": {
+   "pin": 0,
+   "fix": 0,
+   "review": 0
+  },
+  "usage": {
+   "pin": null,
+   "fix": null,
+   "review": {
+    "label": "review:fable-max",
+    "model": "claude-fable-5-2",
+    "effort": null,
+    "state": "done",
+    "tokens": 374156,
+    "ms": 1727830,
+    "run": "wf_1681bcc5-74d"
+   },
+   "grade": {
+    "label": "grade:fable-max",
+    "model": "claude-opus-5-5",
+    "effort": null,
+    "state": "done",
+    "tokens": 125196,
+    "ms": 67924,
+    "run": "wf_1681bcc5-74d"
+   }
+  }
+ }
+}

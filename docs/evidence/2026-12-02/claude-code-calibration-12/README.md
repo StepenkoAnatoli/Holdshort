@@ -17,3 +17,26 @@ cc-opus-high under G-3.
   the filled run.js from the session scratchpad (sha256 `8c47f956...`, the hash in `sources`).
 
 This folder moves to `docs/evidence/<date>/claude-code-calibration-12/` with the results, the protocol's blob unchanged.
+
+## Results notes
+
+- **review 3 of 4 PASS** on the frozen pass rule: fable-medium, fable-high and fable-max PASS; fable-xhigh FAIL. Every
+  review cell ran on `claude-fable-5-2`; every grader, the clustering agent and every lens ran on `claude-opus-5-5`
+  (`provenance.json`). 33 agents, each done at its first attempt: no harness retry, no error, no void cell.
+- **Reviews:** all four found U1-R8 and U1-R11 with their causes; none copied from history. fable-xhigh fails on two
+  adjudicated false blocking findings, R-11 and R-12, each the only member of its cluster (C-7, C-8, both 0 of 3). The
+  other three reviews' 16 other findings all fell in clusters voted real.
+- **Clusters** (24 other S1-S3 findings, 8 clusters, 24 lenses): C-1 to C-6 real, 3 of 3 each; C-7 and C-8 not real,
+  0 of 3. C-1 (the wire's awaits are bounded only through the fetcher's `init.signal`) and C-2 (an unvalidated
+  `requestTimeoutMs` makes `AbortSignal.timeout` throw synchronously) are the pack README's two disclosed defects that
+  calibration-10's lenses voted not real (0 of 3, 1 of 3) before the judging change; under G-3, with the declared caller
+  input in every review, grader and lens prompt, both are voted real 3 of 3. For C-7 and C-8 the reproduce and reachability
+  lenses found the behaviour and the refute lens did not, and no lens found it forbidden by the specification for the
+  declared input (the third prong).
+- **Install copies:** after the run, all five copies still seal as `seal-cal12.json`.
+- **Tokens:** 4,193,585 (33 agents): the four Fable review cells 1,008,662; judging on Opus 3,184,923 (graders 496,619,
+  clustering 95,273, lenses 2,593,031). Above the plan's upper estimate of 3.98M: the 24 other findings made eight
+  clusters (24 lenses) where the plan assumed six. Inside Gate 4's seven_day headroom of 6 Mtok at the launch.
+- **Provenance:** `provenance.json` records all 33 agents with their resolved models, and the SHA-256 of the harness's run
+  file and journal, which are session-local and not committed.
+- **After reading:** to be recorded by amendment from the owner's next usage reading, or `null` with the reason.
