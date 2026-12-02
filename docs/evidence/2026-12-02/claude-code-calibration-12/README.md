@@ -43,4 +43,6 @@ This folder moves to `docs/evidence/<date>/claude-code-calibration-12/` with the
   clusters (24 lenses) where the plan assumed six. Inside Gate 4's seven_day headroom of 6 Mtok at the launch.
 - **Provenance:** `provenance.json` records all 33 agents with their resolved models, and the SHA-256 of the harness's run
   file and journal, which are session-local and not committed.
-- **After reading:** to be recorded by amendment from the owner's next usage reading, or `null` with the reason.
+- **After reading** (amendment A-1, 2026-12-02T14:06Z, nothing in flight): weekly (all models) 0.80, from 0.71 before the
+  run; weekly Fable not given. The +0.09 includes the lead's work after the run (pull requests #165 to #170), so the
+  run's share is at most that, against the +0.063 its tokens give at 0.015 per Mtok.
