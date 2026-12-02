@@ -24,7 +24,10 @@ the [engineering review](docs/HOLDSHORT_USAGE_REVIEW_2026-10-13.md) records know
 
 You need Git, Bash, and Python. GitHub CI uses Python 3.12. On Windows, install
 Git for Windows and make Git Bash available on `PATH`. Use `python3` in place of
-`python` below if that is your interpreter's command name.
+`python` below if that is your interpreter's command name. Node is optional: the
+gate skips the tests that run Node without it, and CI runs them. Clone with full
+history: a shallow clone fails the calibration evidence check until it fetches
+the frozen runs' revisions (the failure says what to fetch).
 
 Fork the repository on GitHub, then clone your fork and create a branch:
 

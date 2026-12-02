@@ -605,16 +605,30 @@ def _git(*args: str) -> subprocess.CompletedProcess:
         raise GitTimeout(f"git {args[0]} timed out after {GIT_TIMEOUT_SECONDS} s") from e
 
 
+def shallow_hint() -> str:
+    """What to do when a revision is missing because this checkout is a shallow clone (break test F2, 2026-12-01): a cloud
+    session clones with --depth 1, and its pre-commit gate then fails here. The check still fails: provenance is never
+    waived for want of history. "" when the checkout is not shallow, or git cannot say."""
+    try:
+        p = _git("rev-parse", "--is-shallow-repository")
+    except GitTimeout:
+        return ""
+    if p.returncode != 0 or p.stdout.strip() != b"true":
+        return ""
+    return ("; this checkout is a shallow clone: fetch the history that holds the revision (`git fetch --unshallow origin`,"
+            " or `git fetch --depth=<n> origin main` deep enough to reach it) and run the check again")
+
+
 def manifest_at_revision(rel: str, revision) -> tuple[str, bytes | None, str | None]:
     """("found", bytes, None) | ("absent", None, None): the revision is a commit here and holds no such file |
     ("unknown", None, why): the revision is malformed, or this checkout cannot show it (no such commit, a shallow clone,
-    a git call that timed out)."""
+    a git call that timed out). In a shallow clone the reason says what to fetch."""
     if not (isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{7,40}", revision)):
         return "unknown", None, f"the protocol's revision {revision!r} is not a commit id"
     try:
         have = _git("cat-file", "-e", f"{revision}^{{commit}}")
         if have.returncode != 0:
-            return "unknown", None, f"the protocol's revision {revision} is not a commit this checkout holds"
+            return "unknown", None, f"the protocol's revision {revision} is not a commit this checkout holds{shallow_hint()}"
         p = _git("show", f"{revision}:{rel}")
         if p.returncode == 0:
             return "found", p.stdout, None

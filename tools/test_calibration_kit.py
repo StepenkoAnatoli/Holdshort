@@ -245,10 +245,28 @@ def after_freeze(frozen_at, minutes: int = 5):
     return (t + datetime.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# Node runs the workflow template. Without it a test that needs it is skipped where the gate runs locally (the README asks
+# for Git, Python and Bash only), and fails on GitHub Actions, where the template tests must run and never skip silently
+# (break test F3, 2026-12-01: Item 3.6's tests called execute_template unguarded and errored instead).
+ON_GITHUB_ACTIONS = os.environ.get("GITHUB_ACTIONS") == "true"
+NO_NODE = "node is not installed: the workflow template cannot be executed here"
+
+
+def require_node() -> None:
+    """Skip the calling test when node is missing locally; fail it on GitHub Actions."""
+    if shutil.which("node"):
+        return
+    if ON_GITHUB_ACTIONS:
+        raise AssertionError(f"{NO_NODE}, and this is GitHub Actions: the template tests must run here, never skip")
+    raise unittest.SkipTest(NO_NODE)
+
+
 def execute_template(cfg: dict, root: Path, canned: dict | None = None, template: str | None = None, prompts: dict | None = None,
                      launch_args: dict | None = None) -> dict:
     """Run the filled template under node with stub harness globals (the harness wraps a script body the same way). The
-    Workflow's args default to {"launched_at": five minutes after the protocol's frozen_at} (Item 3.6)."""
+    Workflow's args default to {"launched_at": five minutes after the protocol's frozen_at} (Item 3.6). Without node the
+    calling test is skipped, or fails on GitHub Actions (require_node)."""
+    require_node()
     body = fill_template(cfg, template, prompts).replace("export const meta", "const meta", 1)
     if launch_args is None:
         launch_args = {"launched_at": after_freeze((cfg.get("protocol") or {}).get("frozen_at"))}
@@ -3475,7 +3493,7 @@ class LaunchPacket(unittest.TestCase):
                     self.assertIn(f"`{case['base']}`", table)
 
 
-NEEDS_NODE =unittest.skipUnless(shutil.which("node"), "node is not installed: the workflow template cannot be executed here")
+NEEDS_NODE = unittest.skipUnless(shutil.which("node") or ON_GITHUB_ACTIONS, NO_NODE)  # on GitHub Actions it runs, and fails
 
 
 RECAL = ROOT / "docs" / "orchestration" / "2026-11-30-fable-recalibration"
@@ -3775,6 +3793,37 @@ class ReviewRunsLaunchPacket(unittest.TestCase):
                 self.assertTrue(any(c["label"].startswith("lens:") for c in judged), "the canned run adjudicates a cluster")
                 for c in judged:
                     self.assertIn(text, c["prompt"], c["label"])
+
+class NodeAbsent(unittest.TestCase):
+    """Break test F3 (2026-12-01): with node off PATH, Item 3.6's tests errored (FileNotFoundError) instead of skipping like
+    the other node tests, so a machine with only the README's Git, Python and Bash could not pass the pre-commit gate.
+    execute_template now skips without node locally and fails on GitHub Actions; checked here by running this file's
+    LaunchAuthorization class in a subprocess whose PATH holds git and no node."""
+
+    def run_class(self, github_actions: bool) -> subprocess.CompletedProcess:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        bin_dir = Path(tmp.name) / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "git").symlink_to(shutil.which("git"))
+        env = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}
+        env["PATH"] = str(bin_dir)
+        if github_actions:
+            env["GITHUB_ACTIONS"] = "true"
+        return subprocess.run([sys.executable, str(Path(__file__).resolve()), "LaunchAuthorization"], cwd=ROOT, env=env,
+                              capture_output=True, text=True, timeout=600)
+
+    @unittest.skipIf(sys.platform == "win32", "a symlinked git on a PATH of its own is a POSIX setup")
+    def test_without_node_the_template_tests_skip_locally_and_fail_on_github_actions(self):
+        local = self.run_class(github_actions=False)
+        self.assertEqual(local.returncode, 0, local.stderr[-3000:])
+        self.assertRegex(local.stderr, r"OK \(skipped=\d+\)")
+        self.assertNotIn("FileNotFoundError", local.stderr)
+        ci = self.run_class(github_actions=True)
+        self.assertNotEqual(ci.returncode, 0, "on GitHub Actions a missing node must fail, never skip")
+        self.assertIn("the template tests must run here, never skip", ci.stderr)
+        self.assertNotIn("skipped=", ci.stderr)
+
 
 class LaunchAuthorization(unittest.TestCase):
     """Item 3.6 (GPT review of #163): the launch step refuses, before any agent starts, a run whose owner's reading and go

@@ -101,6 +101,9 @@ for the lifecycle and optional human gates.
 
 You need Git, Python, and Bash. The GitHub workflow uses **Python 3.12**.
 On Windows, use Git for Windows with Git Bash available on `PATH`.
+Node is optional: without it the gate skips the tests that run Node, and CI runs them.
+Clone with full history. A shallow clone (`--depth`) fails the calibration evidence check until it fetches
+the frozen runs' revisions, and the failure says what to fetch.
 The commands below assume `python` selects the intended interpreter; on systems
 where it is named `python3`, substitute that command.
 
