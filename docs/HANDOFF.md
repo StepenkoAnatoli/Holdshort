@@ -80,10 +80,11 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
    process, memory, CPU or file-descriptor limits; on Windows the state file's directory cannot be flushed, and NTFS's
    journal is relied on for the rename (ADR-0005, "Still open").
 7. **Second passes for build-core and fix@T3** (host-policy-8 withholds build-core, one pass, rule 2, R4-6, and every `fix@T3`, one pass at T3, rule 5.3). The owner's go is given (2026-12-02: "if enough then go"), but that day's reading (weekly 0.80) leaves Gate 4 no seven_day headroom: after the reset of 2026-12-05T18:00Z and calibration-11. Its run plan is `docs/orchestration/2026-12-02-second-passes/PLAN.md` (#173):
-   - calibration-13 (`build-core`, T1, 3 profiles) on X2-2;
-   - calibration-14 (`fix@T3`, 11 profiles) on BRK-1.
+   - calibration-13 and -14 (`build-core` at T3, 3 profiles each) on X2-2 and U2-R8. The rubric's persistence clause
+     makes both T3, so calibration-5's T1 pass pairs with neither (the owner's decision, after GPT's review);
+   - calibration-15 (`fix@T3`, 11 profiles) on BRK-1.
 
-   Two new packs (`briefs/packs-builder.md`) and a launch packet come first.
+   Three new packs (`briefs/packs-builder.md`) and a launch packet come first.
 
 Closed on 2026-11-30:
 
