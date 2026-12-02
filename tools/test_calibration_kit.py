@@ -10246,8 +10246,11 @@ def caller_input_text(entries: list) -> str:
 
 
 def declarations(rev: str | None = None) -> dict:
-    """caller-input.md and subject-pack/host/caller-input.md at a revision (None: the tree's): {pack: its JSON list}."""
-    text = "\n".join(bytes_at(rev, f"tools/calibration/{n}").decode("utf-8") for n in ("caller-input.md", "subject-pack/host/caller-input.md"))
+    """caller-input.md and subject-pack/host/caller-input.md at a revision (None: the tree's): {pack: its JSON list}. The
+    bytes are read as stored (bytes_at), so CRLF and CR line ends are normalised to LF first, as read_text() did: a
+    core.autocrlf=true checkout parses the same (GPT review of #167, round 2)."""
+    text = "\n".join(bytes_at(rev, f"tools/calibration/{n}").decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+                     for n in ("caller-input.md", "subject-pack/host/caller-input.md"))
     out = {}
     for m in re.finditer(r"^## Pack: (\S+)\n(.*?)(?=^## |\Z)", text, re.S | re.M):
         block = re.search(r"```json\n(.*?)\n```", m.group(2), re.S)
@@ -10328,6 +10331,19 @@ class CallerInput(unittest.TestCase):
         self.assertTrue(out["calls"])
         for c in out["calls"]:
             self.assertNotIn(sentinel, c["prompt"], c["label"])
+
+    def test_declarations_parse_the_same_from_crlf_and_lf_files(self):
+        """GPT review of #167, round 2: declarations() reads bytes, not read_text(), so a core.autocrlf=true checkout hands
+        it CRLF; its blocks must parse to the same declarations as LF (and as bare CR)."""
+        from unittest import mock
+        lf = declarations()
+        self.assertTrue(lf)
+        real = bytes_at
+        for end in (b"\r\n", b"\r"):
+            def rewritten(rev, name, end=end):
+                return real(rev, name).replace(b"\r\n", b"\n").replace(b"\n", end)
+            with self.subTest(end=end), mock.patch.dict(globals(), {"bytes_at": rewritten}):
+                self.assertEqual(declarations(), lf)
 
     def test_each_review_pack_has_a_neutral_declaration(self):
         decl = declarations()
