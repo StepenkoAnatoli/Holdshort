@@ -19,7 +19,8 @@ writes, and CONTROL, which only the supervisor (the host_watchdog process) holds
    "none-left" when nothing was left (Linux); "done" ends the keeper and leaves alone whatever still runs (a detached
    background child after a normal exit, without cleanup_on_exit);
 5. when CONTROL reaches end of file without "done", the supervisor is gone (killed, crashed, interrupted): the keeper
-   kills the command's group and, on Linux, every descendant it can find, then exits. This holds at any point after
+   kills every descendant it can find (Linux, each by its identity) or the command's group while it still has a member
+   (macOS), then exits. No process group id is signalled once it may be another group's (ADR-0006). This holds at any point after
    the command started, also after the command exited while a descendant still holds the output pipes.
 
 LC_CTYPE is the supervisor's value as JSON (null when it is unset): Python may set LC_CTYPE while the keeper starts
@@ -63,22 +64,17 @@ def _reap(proc: subprocess.Popen) -> None:
 
 
 def _kill_all(proc: subprocess.Popen) -> None:
-    """The supervisor is gone: SIGKILL the command's group, then (Linux) every descendant of the keeper, until none is
-    left or 5 s pass."""
-    he._signal_group(proc.pid, signal.SIGKILL)
+    """The supervisor is gone: SIGKILL every descendant of the keeper (Linux, a subreaper: each by its identity, never
+    by a process group id the reaped command may have left to another group), until none is left or 5 s pass; or
+    (macOS) the command's group, only while it still has a member (GPT review of #175)."""
     if not (he.LINUX and he._subreaper):
+        he._signal_group_while_alive(proc, proc.pid, signal.SIGKILL)
         return
-    me, deadline = os.getpid(), time.monotonic() + 5
+    deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         _reap(proc)
-        live = he._descendants(he._proc_table(), me, set())
-        if not live:
+        if not he._signal_descendants(signal.SIGKILL, proc):
             return
-        for pid in live:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
         time.sleep(0.02)
 
 

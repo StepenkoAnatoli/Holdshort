@@ -75,7 +75,8 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
      ADR-0006, #175).
    - **E:** resource limits follow as ADR-0007 (branch `claude/resource-limits`).
 
-   Still open: on macOS a descendant that left the process group survives a timeout and a watchdog's death; if the keeper
+   Still open: on macOS a descendant that left the process group survives a timeout, a watchdog's death and
+   `--cleanup-on-exit`; if the keeper
    itself is killed, a descendant that left the command's group may run on (the task stops as `outcome unknown`); no
    process, memory, CPU or file-descriptor limits; on Windows the state file's directory cannot be flushed, and NTFS's
    journal is relied on for the rename (ADR-0005, "Still open").

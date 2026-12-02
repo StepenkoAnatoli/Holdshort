@@ -42,6 +42,17 @@ Added with --cleanup-on-exit (ADR-0006, decision C of 2026-12-02; C5 above is th
        verified; macOS cannot see it, and must say "not verified", never "verified" or "nothing was left"
   C11. a command that leaves nothing: "nothing was left running, verified" on Linux and Windows, "not verified" on
        macOS; and the exit code is the command's outcome either way
+
+Added after GPT's review of #175 (a process group id may be reused once its leader is reaped and its group is empty;
+written red first against ff1ebfa, where R1 and R3 failed):
+
+  R1. Linux: once the command is reaped and only a setsid descendant is left, the keeper's cleanup (after a normal exit
+      and on a timeout) signals no process group id; the descendant is killed by its own identity, verified
+  R2. Linux: a process found by a scan is signalled only while it is still that process (its start time), so a pid
+      taken by another process is left alone
+  R3. POSIX: when the keeper does not report its cleanup after the command's exit was reported, the supervisor
+      signals no process group (the id may be another group's), and says so
+  R4. POSIX, no subreaper (macOS; Linux forced): a group seen empty is never signalled, only probed
 """
 from __future__ import annotations
 
@@ -318,6 +329,104 @@ class Crash(unittest.TestCase):
         state = json.loads(self.state.read_text(encoding="utf-8"))
         self.assertIn("outcome unknown", state["terminal_reason"])
         self.assertNotIn("in_flight", state)
+
+
+REUSE = r'''
+import json, os, signal, subprocess, sys, time
+sys.path.insert(0, sys.argv[1])
+import host_execution as he
+d, tree, case = sys.argv[2], sys.argv[3], sys.argv[4]
+calls = []
+real_killpg = he.os.killpg
+def killpg(pgid, sig):
+    calls.append([pgid, int(sig)])
+    return real_killpg(pgid, sig)
+he.os.killpg = killpg
+out = {}
+if case in ("exit", "timeout", "nosubreaper"):
+    if case != "nosubreaper":
+        he._become_subreaper()
+    proc = subprocess.Popen([sys.executable, tree, d, "detach-setsid"], start_new_session=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    while not os.path.exists(os.path.join(d, "grandchild.pid")):
+        time.sleep(0.02)
+    proc.wait()  # the leader is reaped: its pid, which is its group id, may be reused from here
+    if case == "nosubreaper":
+        he._subreaper = False
+    fn = he._terminate_posix if case == "timeout" else he._cleanup_after_exit
+    out["cleanup"], out["detail"] = fn(proc, 1.0)
+    out["leader"] = proc.pid
+elif case == "identity":
+    he._become_subreaper()
+    child = subprocess.Popen(["sleep", "30"])
+    start = he._proc_stat(child.pid)[3]
+    he._signal_process(child.pid, start + 1, signal.SIGKILL)  # another process's start time: must not be signalled
+    time.sleep(0.3)
+    out["after_wrong"] = child.poll()
+    he._signal_process(child.pid, start, signal.SIGKILL)
+    out["after_right"] = child.wait(timeout=10)
+elif case == "unreported":
+    r, w = os.pipe()
+    os.close(w)  # the keeper's report pipe at end of file: it says nothing more
+    cr, cw = os.pipe()
+    class Keeper:
+        pid = 0
+    run = he._KeeperRun(Keeper(), cw, he._Reports(r), None, None, 0.2)
+    out["cleanup"], out["detail"], out["rc"] = he._keeper_cleanup(run, "reap", 424242, 0)
+out["killpg"] = calls
+print(json.dumps(out))
+'''
+
+
+@unittest.skipIf(WINDOWS, "process groups are POSIX")
+class GroupIdReuse(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="wd-reuse-"))
+        (self.dir / "tree.py").write_text(TREE, encoding="utf-8")
+        (self.dir / "reuse.py").write_text(REUSE, encoding="utf-8")
+        self.pids: list[int] = []
+
+    def tearDown(self):
+        for pid in self.pids:
+            kill_quietly(pid)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def case(self, name: str) -> dict:
+        done = subprocess.run([sys.executable, str(self.dir / "reuse.py"), str(ROOT / "tools"), str(self.dir),
+                               str(self.dir / "tree.py"), name], capture_output=True, text=True, timeout=120)
+        grand = self.dir / "grandchild.pid"
+        if grand.exists():
+            self.pids.append(int(grand.read_text()))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return json.loads(done.stdout.strip().splitlines()[-1])
+
+    @unittest.skipUnless(LINUX, "the subreaper is Linux")
+    def test_r1_linux_cleanup_signals_no_group_id_after_the_leader_is_reaped(self):
+        for name in ("exit", "timeout"):
+            with self.subTest(name):
+                for f in ("child.pid", "grandchild.pid"):
+                    (self.dir / f).unlink(missing_ok=True)
+                r = self.case(name)
+                self.assertEqual(r["cleanup"], "verified", r)
+                self.assertEqual([c for c in r["killpg"] if c[1] != 0], [], f"a process group id was signalled: {r}")
+                self.assertTrue(gone_within(self.pids[-1], 10), "the setsid descendant survived the cleanup")
+
+    @unittest.skipUnless(LINUX, "start times are read from /proc")
+    def test_r2_a_pid_taken_by_another_process_is_not_signalled(self):
+        r = self.case("identity")
+        self.assertIsNone(r["after_wrong"], "a process with another start time was signalled")
+        self.assertEqual(r["after_right"], -9, r)
+
+    def test_r3_no_group_signal_when_the_keeper_is_silent_after_the_commands_exit(self):
+        r = self.case("unreported")
+        self.assertEqual(r["cleanup"], "failed", r)
+        self.assertEqual(r["killpg"], [], f"the supervisor signalled a process group after the command had exited: {r}")
+        self.assertIn("nothing was signalled", r["detail"])
+
+    def test_r4_without_a_subreaper_a_group_seen_empty_is_never_signalled(self):
+        r = self.case("nosubreaper")
+        self.assertEqual(r["cleanup"], "not-verified", r)
+        self.assertEqual([c for c in r["killpg"] if c[1] != 0], [], f"an empty group's id was signalled: {r}")
 
 
 if __name__ == "__main__":
