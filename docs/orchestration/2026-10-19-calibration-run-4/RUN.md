@@ -1479,8 +1479,14 @@ read only, for the subject trees the packs export.
   2026-12-05T18:00Z. Then host-policy-10.
 - [ ] **Second passes for build-core and fix@T3** (host-policy-8's withheld categories: build-core has one pass, rule 2,
   R4-6; every `fix@T3` one pass at T3, rule 5.3). The owner's go (2026-12-02: "if enough then go") is given; the reading
-  that day (weekly 0.80) leaves Gate 4 no seven_day headroom, so it runs after the reset and after calibration-11. It has
-  no run plan or launch packet yet: the lead writes them first.
+  that day (weekly 0.80) leaves Gate 4 no seven_day headroom, so it runs after the reset and after calibration-11. Its
+  run plan is `docs/orchestration/2026-12-02-second-passes/PLAN.md`, with the pack builder brief beside it:
+  - calibration-13 and -14 (`build-core` at T3, 3 profiles each) on X2-2, the vault's failed staging, and U2-R8, a
+    failed removal the vault index never recorded. Both are persistence code, so both are T3, and calibration-5's T1
+    pass pairs with neither (the owner's decision, 2026-12-02, after GPT's review);
+  - calibration-15 (`fix@T3`, 11 profiles) on BRK-1, a refused policy update that still stops a live run.
+
+  Three new packs and a launch packet come first, after the reset and calibration-11.
 - [ ] Not run-4 items, tracked in the model-comparison reports:
   - **Router drift rerun: approved 2026-11-30**, for mid-December 2026. `tools/comparison/manifest-router-1.json`,
     about $1 of Arena router credit, smoke first, a new run id and fresh authorization records
