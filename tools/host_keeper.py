@@ -14,8 +14,10 @@ writes, and CONTROL, which only the supervisor (the host_watchdog process) holds
    and reaps every child it adopted as a subreaper;
 4. obeys CONTROL: "terminate <grace>" runs host_execution's timeout cleanup on the command's tree (SIGTERM, the grace
    period, SIGKILL, and on Linux the /proc sweep and the kernel's "no child left" check) and reports {"cleanup",
-   "detail", "exit"}; "done" ends the keeper and leaves alone whatever still runs (a detached background child after a
-   normal exit);
+   "detail", "exit"}; "reap <grace>", sent only after the command exited normally with cleanup_on_exit (ADR-0006),
+   ends what the command left running the same way and reports {"cleanup", "detail", "exit"}, with cleanup
+   "none-left" when nothing was left (Linux); "done" ends the keeper and leaves alone whatever still runs (a detached
+   background child after a normal exit, without cleanup_on_exit);
 5. when CONTROL reaches end of file without "done", the supervisor is gone (killed, crashed, interrupted): the keeper
    kills the command's group and, on Linux, every descendant it can find, then exits. This holds at any point after
    the command started, also after the command exited while a descendant still holds the output pipes.
@@ -134,6 +136,9 @@ def main(argv: list[str]) -> int:
                 if len(words) == 2 and words[0] == "terminate":
                     cleanup, detail = he._terminate_posix(proc, float(words[1]))
                     running = False
+                    _report(report, {"cleanup": cleanup, "detail": detail, "exit": proc.poll()})
+                elif len(words) == 2 and words[0] == "reap":
+                    cleanup, detail = he._cleanup_after_exit(proc, float(words[1]))
                     _report(report, {"cleanup": cleanup, "detail": detail, "exit": proc.poll()})
     except Exception as e:  # noqa: BLE001 - a keeper that cannot keep watch takes the command's tree with it
         _report(report, {"crash": repr(e)[:500]})

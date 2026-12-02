@@ -39,7 +39,18 @@ it) and four on Windows (the job, the process, the readers), and a descendant th
 cleanup is reported, not waited for.
 
 After a command that exits normally, descendants it left running are not killed (as before this module): only a
-timeout, or the death of this process, terminates the tree.
+timeout, or the death of this process, terminates the tree. A caller may ask for more with cleanup_on_exit=True
+(ADR-0006, off by default): after a normal exit, whatever the command left running is ended as a timeout ends it, and
+the result says what was found and what could be verified (exit_cleanup):
+- NONE_LEFT: nothing was left, and that is verified (Linux: the keeper, a subreaper, has no child; Windows: the job is
+  empty);
+- VERIFIED: something was left; it was killed, and the tree is verified empty;
+- NOT_VERIFIED: macOS (or Linux without a subreaper): the command's group was checked, and killed if anything in it was
+  left, but a descendant that left the group cannot be seen;
+- FAILED: something is still running after the cleanup.
+The cleanup runs after the command exited and both output pipes closed, before the deadline: a run that ends normally
+returns at most five grace periods after its deadline with it (four for the keeper's cleanup and report, one for the
+keeper and the readers to finish), within the six above.
 """
 from __future__ import annotations
 
@@ -65,6 +76,7 @@ KEEPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "host_keeper.p
 VERIFIED = "verified"
 NOT_VERIFIED = "not-verified"
 FAILED = "failed"
+NONE_LEFT = "none-left"  # cleanup_on_exit only: nothing was left running after a normal exit, verified
 
 
 class LaunchError(OSError):
@@ -87,6 +99,17 @@ class Result:
     cleanup: str = ""  # "" when nothing had to be terminated; else VERIFIED, NOT_VERIFIED or FAILED
     cleanup_detail: str = ""
     note: str = ""  # something the caller should report beside the outcome (Windows: kill-on-close could not be cleared)
+    exit_cleanup: str = ""  # cleanup_on_exit after a normal exit: NONE_LEFT, VERIFIED, NOT_VERIFIED or FAILED; else ""
+    exit_cleanup_detail: str = ""
+
+    def exit_cleanup_summary(self) -> str:
+        if self.exit_cleanup == NONE_LEFT:
+            return "nothing was left running, verified"
+        if self.exit_cleanup == VERIFIED:
+            return f"processes left running were killed, cleanup verified ({self.exit_cleanup_detail})"
+        if self.exit_cleanup == NOT_VERIFIED:
+            return f"cleanup not verified ({self.exit_cleanup_detail})"
+        return f"cleanup FAILED ({self.exit_cleanup_detail})"
 
     def cleanup_summary(self) -> str:
         if self.cleanup == VERIFIED:
@@ -283,6 +306,32 @@ def _terminate_posix(proc: subprocess.Popen, grace_s: float) -> tuple[str, str]:
                     f"{', '.join(map(str, left[:10])) or 'none (one it cannot see)'}")
 
 
+def _cleanup_after_exit(proc: subprocess.Popen, grace_s: float) -> tuple[str, str]:
+    """cleanup_on_exit, run by the keeper after the command exited normally and both output pipes closed: anything
+    still running is a background descendant the command left. It is ended as a timeout ends the tree
+    (_terminate_posix), and the result says whether anything was found."""
+    proc.poll()
+    if LINUX and _subreaper:
+        me = os.getpid()
+        table = _proc_table()
+        _reap_children(table, {proc.pid})
+        live = _descendants(table, me, set())
+        if not live and not _has_children():
+            return NONE_LEFT, ""
+        cleanup, detail = _terminate_posix(proc, grace_s)
+        if cleanup == VERIFIED:
+            detail = f"{len(live)} descendant(s) were left running" if live else "a descendant was ending as the check ran"
+        return cleanup, detail
+    why = "macOS has no subreaper" if sys.platform == "darwin" else "the keeper could not become a subreaper"
+    if not _group_alive(proc, proc.pid):
+        return NOT_VERIFIED, ("no member of the command's process group was left; a descendant that left the group "
+                              f"cannot be seen: {why}")
+    cleanup, detail = _terminate_posix(proc, grace_s)
+    if cleanup == NOT_VERIFIED:
+        detail = f"members of the command's process group were left and killed; a descendant that left it cannot be seen: {why}"
+    return cleanup, detail
+
+
 class _Reports:
     """The keeper's report pipe: one JSON object per line."""
 
@@ -382,7 +431,7 @@ class _KeeperRun:
             _signal_group(self.keeper.pid, signal.SIGKILL)
 
 
-def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float) -> Result:
+def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float, cleanup_on_exit: bool = False) -> Result:
     if not os.access(KEEPER, os.R_OK):
         raise LaunchError(f"the keeper {KEEPER} is missing or unreadable (an incomplete copy of tools/?); the command "
                           "was not run")
@@ -416,7 +465,7 @@ def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float
     run = _KeeperRun(keeper, control_w, _Reports(report_r), None, None, grace_s)
     try:
         run.out, run.err = _Tail(keeper.stdout.fileno(), tail_bytes), _Tail(keeper.stderr.fileno(), tail_bytes)
-        return _supervise(run, started, deadline, timeout_s)
+        return _supervise(run, started, deadline, timeout_s, cleanup_on_exit)
     except OutcomeUnknown:
         raise
     except BaseException as e:
@@ -430,7 +479,29 @@ def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float
                              + (f", and the command's process group {run.pgid} was killed" if run.pgid else "")) from e
 
 
-def _supervise(run: _KeeperRun, started: float, deadline: float, timeout_s: float) -> Result:
+def _keeper_cleanup(run: _KeeperRun, request: str, pgid: int, returncode: int | None) -> tuple[str, str, int | None]:
+    """Ask the keeper to clean up the command's tree ("terminate" on a timeout, "reap" after a normal exit with
+    cleanup_on_exit) and wait four grace periods at most for its report: its SIGTERM, SIGKILL and sweep, and the report.
+    Returns (cleanup, detail, returncode); a keeper that does not report is a failed cleanup, after its group is killed."""
+    grace_s, reports = run.grace_s, run.reports
+    _tell(run.control, f"{request} {grace_s!r}")
+    until = time.monotonic() + 4 * grace_s
+    while True:
+        report = reports.next(until)
+        if report and report.get("cleanup") in (VERIFIED, NOT_VERIFIED, FAILED, NONE_LEFT):
+            if type(report.get("exit")) is int:
+                returncode = report["exit"]
+            return report["cleanup"], str(report.get("detail", "")), returncode
+        if report and type(report.get("exit")) is int and "crash" not in report:  # it ended just before the request
+            returncode = report["exit"]
+            continue
+        _signal_group(pgid, signal.SIGKILL)
+        crash = f" ({report['crash']})" if report and isinstance(report.get("crash"), str) else ""
+        return FAILED, (f"the keeper did not report its cleanup{crash}; the command's process group was killed, and a "
+                        "descendant that left it may still run"), returncode
+
+
+def _supervise(run: _KeeperRun, started: float, deadline: float, timeout_s: float, cleanup_on_exit: bool = False) -> Result:
     grace_s, reports, out, err = run.grace_s, run.reports, run.out, run.err
     first = reports.next(deadline + grace_s)
     if first and first.get("error"):  # the keeper could not start the command: nothing ran
@@ -468,28 +539,14 @@ def _supervise(run: _KeeperRun, started: float, deadline: float, timeout_s: floa
     elapsed = time.monotonic() - started
     if elapsed >= timeout_s:
         timed_out = True
-    cleanup, detail = "", ""
+    cleanup, detail, exit_cleanup, exit_detail = "", "", "", ""
     if timed_out:
-        _tell(run.control, f"terminate {grace_s!r}")
-        until = time.monotonic() + 4 * grace_s  # the keeper's SIGTERM, SIGKILL and sweep, and its report
-        while True:
-            report = reports.next(until)
-            if report and report.get("cleanup") in (VERIFIED, NOT_VERIFIED, FAILED):
-                cleanup, detail = report["cleanup"], str(report.get("detail", ""))
-                if type(report.get("exit")) is int:
-                    returncode = report["exit"]
-                break
-            if report and type(report.get("exit")) is int and "crash" not in report:  # it ended just before the request
-                returncode = report["exit"]
-                continue
-            _signal_group(pgid, signal.SIGKILL)
-            crash = f" ({report['crash']})" if report and isinstance(report.get("crash"), str) else ""
-            cleanup = FAILED
-            detail = (f"the keeper did not report its cleanup{crash}; the command's process group was killed, and a "
-                      "descendant that left it may still run")
-            break
+        cleanup, detail, returncode = _keeper_cleanup(run, "terminate", pgid, returncode)
+    elif cleanup_on_exit:  # ADR-0006: what the command left running after a normal exit
+        exit_cleanup, exit_detail, returncode = _keeper_cleanup(run, "reap", pgid, returncode)
     run.finish(done=True)
-    return Result(returncode, out.text(), err.text(), elapsed, timed_out, cleanup, detail)
+    return Result(returncode, out.text(), err.text(), elapsed, timed_out, cleanup, detail,
+                  exit_cleanup=exit_cleanup, exit_cleanup_detail=exit_detail)
 
 
 # ------------------------------------------------------------------------------------------------- Windows
@@ -640,6 +697,21 @@ def _abandon(proc: subprocess.Popen, job, k32, why: str, *, in_job: bool, grace_
     raise LaunchError(why + left)
 
 
+def _cleanup_after_exit_windows(proc: subprocess.Popen, job, grace_s: float) -> tuple[str, str]:
+    """cleanup_on_exit after a normal exit: an empty job is NONE_LEFT; otherwise the job is terminated and checked empty,
+    as on a timeout. The kill-on-close limit stays set, so closing the handle also ends anything still in the job."""
+    n = _active_processes(job)
+    if n == 0:
+        return NONE_LEFT, ""
+    cleanup, detail = _terminate_windows(proc, job, grace_s)
+    if cleanup == VERIFIED:
+        detail = (f"{n} process(es) were left running in the Job Object" if n > 0
+                  else "the Job Object could not be queried; it was terminated and is now empty")
+    else:
+        detail += "; the job is closed with kill-on-close still set"
+    return cleanup, detail
+
+
 def _terminate_windows(proc: subprocess.Popen, job, grace_s: float) -> tuple[str, str]:
     _, k32, _, _ = _win32()
     k32.TerminateJobObject(job, 1)
@@ -655,8 +727,11 @@ def _terminate_windows(proc: subprocess.Popen, job, grace_s: float) -> tuple[str
 
 # ------------------------------------------------------------------------------------------------- run
 
-def run(cmd: list[str], timeout_s: float, *, tail_bytes: int = TAIL_BYTES, grace_s: float = GRACE_S) -> Result:
+def run(cmd: list[str], timeout_s: float, *, tail_bytes: int = TAIL_BYTES, grace_s: float = GRACE_S,
+        cleanup_on_exit: bool = False) -> Result:
     """Run `cmd` (an argument list, never a shell string) until it exits or `timeout_s` passes (equality expires).
+    With cleanup_on_exit (ADR-0006), whatever the command leaves running after a normal exit is ended too, and
+    Result.exit_cleanup says what was found and verified; without it, as before, such processes are left alone.
 
     Raises FileNotFoundError when the command does not exist, and LaunchError when it cannot be launched or contained;
     in both cases nothing ran, and these are the only OSErrors it raises. Raises OutcomeUnknown when the command may
@@ -665,12 +740,12 @@ def run(cmd: list[str], timeout_s: float, *, tail_bytes: int = TAIL_BYTES, grace
     before the readers are done or the bounded waits have passed.
     """
     if not WINDOWS:
-        return _run_posix(cmd, timeout_s, tail_bytes, grace_s)
+        return _run_posix(cmd, timeout_s, tail_bytes, grace_s, cleanup_on_exit)
     started = time.monotonic()
     deadline = started + timeout_s
     proc, job = _spawn_windows(cmd)  # LaunchError before the command's first instruction: nothing ran
     try:
-        result = _supervise_windows(proc, job, started, deadline, timeout_s, tail_bytes, grace_s)
+        result = _supervise_windows(proc, job, started, deadline, timeout_s, tail_bytes, grace_s, cleanup_on_exit)
     except BaseException as e:
         # the command was resumed, so it may have run: end the job (every process in it), close it, and never report
         # "nothing ran" (GPT review of #164)
@@ -686,7 +761,7 @@ def run(cmd: list[str], timeout_s: float, *, tail_bytes: int = TAIL_BYTES, grace
 
 
 def _supervise_windows(proc: subprocess.Popen, job, started: float, deadline: float, timeout_s: float, tail_bytes: int,
-                       grace_s: float) -> Result:
+                       grace_s: float, cleanup_on_exit: bool = False) -> Result:
     out, err = _Tail(proc.stdout.fileno(), tail_bytes), _Tail(proc.stderr.fileno(), tail_bytes)
     timed_out = False
     try:
@@ -698,17 +773,20 @@ def _supervise_windows(proc: subprocess.Popen, job, started: float, deadline: fl
     elapsed = time.monotonic() - started
     if elapsed >= timeout_s:
         timed_out = True
-    cleanup, detail, note = "", "", ""
+    cleanup, detail, note, exit_cleanup, exit_detail = "", "", "", "", ""
     if timed_out:
         cleanup, detail = _terminate_windows(proc, job, grace_s)
         out.join(grace_s)
         err.join(grace_s)
+    elif cleanup_on_exit:  # ADR-0006: what the command left running after a normal exit is ended, and checked
+        exit_cleanup, exit_detail = _cleanup_after_exit_windows(proc, job, grace_s)
     # a normal end leaves detached children running, as before: the kill-on-close limit is cleared before the job is
     # closed. When Windows refuses to clear it, closing the job ends them, and the result says so (GPT review of #164)
-    if not timed_out and not _kill_on_close(job, False):
+    if not timed_out and not cleanup_on_exit and not _kill_on_close(job, False):
         note = (f"the Job Object's kill-on-close limit could not be cleared (error {_win32()[0].get_last_error()}): closing "
                 "it ended any process the command left running")
     for stream, tail in ((proc.stdout, out), (proc.stderr, err)):
         if not tail.thread.is_alive():
             stream.close()  # a reader still blocked on a held pipe keeps its fd until this process exits
-    return Result(proc.poll(), out.text(), err.text(), elapsed, timed_out, cleanup, detail, note)
+    return Result(proc.poll(), out.text(), err.text(), elapsed, timed_out, cleanup, detail, note,
+                  exit_cleanup=exit_cleanup, exit_cleanup_detail=exit_detail)

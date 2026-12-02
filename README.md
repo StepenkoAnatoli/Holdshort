@@ -197,7 +197,17 @@ A tree that survives is reported as `cleanup FAILED (...)`. Captured output is
 bounded: the last 1 MiB of each stream is kept. A command that cannot be
 launched (missing, not executable, or not containable) exits `3` and records no
 attempt. Descendants left running by a command that exits normally are not
-killed. `tools/test_watchdog_containment.py` proves each row on Linux, macOS and
+killed, unless the host passes `--cleanup-on-exit` (pass it on every invocation
+of the task). Then whatever the command left running is ended as on a timeout,
+and the watchdog prints `after the command exited — ...`:
+- Linux and Windows: `nothing was left running, verified`, or `processes left
+  running were killed, cleanup verified`;
+- macOS: `cleanup not verified (...)`;
+- any platform: `cleanup FAILED (...)`.
+
+The exit code stays the command's. See
+[ADR-0006](docs/adr/0006-cleanup-after-a-normal-exit.md).
+`tools/test_watchdog_containment.py` proves each row on Linux, macOS and
 Windows CI.
 
 If the supervisor itself dies (killed, Ctrl-C, a lost session), the command
@@ -226,7 +236,15 @@ current budget counters and enforce model dispatch and reservations. The
 supervisor ends the command's process tree on a timeout and on its own death,
 within the platform limits above (on macOS, a descendant that leaves the process
 group survives; descendants left by a command that exits normally are not
-killed). The example is a local supervision demonstration.
+killed without `--cleanup-on-exit`). The example is a local supervision
+demonstration.
+
+The skill's host policy (`skills/holdshort/references/host-hil-policy.md`)
+still says that descendant cleanup remains a host responsibility. That sentence
+is kept as written, because every model comparison sends the file verbatim and
+the gate checks each comparison manifest against it. It is conservative rather
+than false: a host meets the responsibility by running this supervisor within
+the limits this section and ADR-0004 to ADR-0006 state.
 
 ## Use Holdshort in a coding-agent host
 

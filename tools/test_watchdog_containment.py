@@ -70,7 +70,7 @@ import os, signal, sys, time
 d, mode = sys.argv[1], sys.argv[2]
 if mode == "ignore-term":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-if mode in ("setsid", "storm"):
+if mode in ("setsid", "storm", "detach-setsid"):
     os.setsid()
 if mode == "storm":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -97,14 +97,14 @@ if mode == "breakaway":  # Windows: ask to leave the supervisor's Job Object
     except OSError:
         open(os.path.join(d, "breakaway-refused"), "w").close()
         g = subprocess.Popen(argv)
-elif mode == "detach":  # a background child that lets go of the output pipes; the command then exits normally
+elif mode in ("detach", "detach-setsid"):  # a background child that lets go of the output pipes; the command exits
     g = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 else:
     g = subprocess.Popen(argv)
 while not os.path.exists(os.path.join(d, "grandchild.pid")):
     time.sleep(0.02)
 print("tree ready", flush=True)
-if mode in ("orphan", "detach"):
+if mode in ("orphan", "detach", "detach-setsid"):
     sys.exit(0)
 while True:
     time.sleep(0.2)

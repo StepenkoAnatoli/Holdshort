@@ -32,6 +32,16 @@ Added after the second review:
      if started directly (the keeper's own start set it to C.UTF-8)
   C8. POSIX: the keeper is killed while the command runs: the watchdog stops the task as "outcome unknown" (exit 2) and
       the command and its grandchild are dead within 10 s
+
+Added with --cleanup-on-exit (ADR-0006, decision C of 2026-12-02; C5 above is the default and does not change):
+
+  C9.  a command that exits normally leaving a background child in its group: with the flag the child is dead within
+       10 s and the watchdog says so, verified on Linux and Windows; on macOS the group is killed and the cleanup is
+       reported not verified
+  C10. POSIX: the background child left the group (setsid) first. Linux finds it through the subreaper and kills it,
+       verified; macOS cannot see it, and must say "not verified", never "verified" or "nothing was left"
+  C11. a command that leaves nothing: "nothing was left running, verified" on Linux and Windows, "not verified" on
+       macOS; and the exit code is the command's outcome either way
 """
 from __future__ import annotations
 
@@ -192,6 +202,60 @@ class Crash(unittest.TestCase):
         state = json.loads(self.state.read_text(encoding="utf-8"))
         self.assertEqual([h["outcome"] for h in state["history"]], ["success"])
         self.assertNotIn("in_flight", state)
+
+    def run_flagged(self, task: str, cmd: list[str], name: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(TOOL), "--task-id", task, "--state", str(self.state), "--timeout", "60",
+                               "--cleanup-on-exit", "--escalation-out", str(self.dir / f"{name}.esc.json"), "--", *cmd],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+
+    def after_exit_line(self, r: subprocess.CompletedProcess) -> str:
+        lines = [x for x in r.stderr.splitlines() if "after the command exited" in x]
+        self.assertEqual(len(lines), 1, r.stdout + r.stderr)
+        return lines[0]
+
+    def test_c9_cleanup_on_exit_ends_a_background_child_left_in_the_group(self):
+        r = self.run_flagged("reap", self.tree("detach"), "first")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        _, grand = self.pids_of_tree()
+        self.assertTrue(gone_within(grand, 10), f"--cleanup-on-exit left the background child {grand} running")
+        line = self.after_exit_line(r)
+        if sys.platform == "darwin":
+            self.assertIn("cleanup not verified (members of the command's process group were left and killed", line)
+        else:
+            self.assertIn("processes left running were killed, cleanup verified", line)
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual([h["outcome"] for h in state["history"]], ["success"])
+        self.assertNotIn("in_flight", state)
+
+    @unittest.skipIf(WINDOWS, "setsid is POSIX")
+    def test_c10_cleanup_on_exit_and_a_background_child_that_left_the_group(self):
+        r = self.run_flagged("reap", self.tree("detach-setsid"), "first")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        _, grand = self.pids_of_tree()
+        line = self.after_exit_line(r)
+        if LINUX:
+            self.assertTrue(gone_within(grand, 10), f"the setsid background child {grand} survived --cleanup-on-exit")
+            self.assertIn("processes left running were killed, cleanup verified", line)
+        else:  # macOS cannot see it: the report must not claim it
+            self.assertIn("cleanup not verified (no member of the command's process group was left", line)
+            self.assertNotIn("verified,", line.replace("not verified", ""))
+
+    def test_c11_cleanup_on_exit_when_nothing_is_left(self):
+        for code, rc, name in (("print('done')", 0, "ok"), ("import sys; sys.exit(1)", 1, "failed")):
+            with self.subTest(name):
+                self.state.unlink(missing_ok=True)
+                r = self.run_flagged(f"reap-{name}", [sys.executable, "-c", code], name)
+                self.assertEqual(r.returncode, rc, r.stdout + r.stderr)  # the command's outcome, as without the flag
+                line = self.after_exit_line(r)
+                if sys.platform == "darwin":
+                    self.assertIn("cleanup not verified (no member of the command's process group was left", line)
+                else:
+                    self.assertIn("nothing was left running, verified", line)
+
+    def test_c5_has_no_cleanup_line_without_the_flag(self):
+        r = self.run_once("plain", [sys.executable, "-c", "print('done')"], "plain")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("after the command exited", r.stderr)
 
     def run_direct(self, code: str) -> dict:
         """host_execution.run on `python -c code`, in a child process (the run makes its caller a subreaper)."""

@@ -368,6 +368,9 @@ def parse_args(argv: list[str] | None = None):
     ap.add_argument("--nongoal-violation", default="")
     ap.add_argument("--high-risk", default="")
     ap.add_argument("--escalation-out", type=Path, default=None, help="where to write the terminal JSON package")
+    ap.add_argument("--cleanup-on-exit", action="store_true",
+                    help="after the command exits normally, end what it left running and report what was found and "
+                         "verified (ADR-0006; off by default, so background processes it starts keep running)")
     ap.add_argument("command", nargs=argparse.REMAINDER, help="command to run after -- (or without --)")
     return ap.parse_args(argv)
 
@@ -466,7 +469,7 @@ def _run_locked(args, cmd: list[str]) -> int:
     # tools/host_execution.py runs the command: a hard deadline, the last TAIL_BYTES of each stream kept, and on
     # timeout the whole command tree terminated, with the cleanup it could verify reported (never assumed)
     try:
-        result = host_execution.run(cmd, args.timeout)
+        result = host_execution.run(cmd, args.timeout, cleanup_on_exit=args.cleanup_on_exit)
     except host_execution.OutcomeUnknown as e:  # it may have run: never "nothing ran", never run again
         state.pop("in_flight")
         return _escalate(args, state, f"outcome unknown: {e}")
@@ -482,6 +485,8 @@ def _run_locked(args, cmd: list[str]) -> int:
     state.pop("in_flight")
     if result.note:  # beside the outcome, never instead of it (Windows: kill-on-close could not be cleared)
         safe_print(f"host_watchdog: note — {result.note}", file=sys.stderr)
+    if result.exit_cleanup:  # --cleanup-on-exit after a normal exit, beside the outcome (ADR-0006)
+        safe_print(f"host_watchdog: after the command exited — {result.exit_cleanup_summary()}", file=sys.stderr)
     proc = subprocess.CompletedProcess(cmd, result.returncode, sanitize(result.stdout), sanitize(result.stderr))
     elapsed = result.elapsed
 
