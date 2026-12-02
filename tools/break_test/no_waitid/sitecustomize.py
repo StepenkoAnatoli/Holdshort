@@ -5,9 +5,17 @@ there, and a Linux run with os.waitid deleted reproduced it. A process started w
 watchdog's keeper uses -E) does not load this file and keeps these APIs, and this file shadows any other sitecustomize
 later on the path; run.sh checks that it loaded and runs neutral/ as the control. This is not a macOS run: only these
 three APIs differ."""
+import json
 import os
 import signal
 
-for module, name in ((os, "waitid"), (os, "pidfd_open"), (signal, "pidfd_send_signal")):
+REMOVE = ((os, "waitid"), (os, "pidfd_open"), (signal, "pidfd_send_signal"))
+for module, name in REMOVE:
     if hasattr(module, name):
         delattr(module, name)
+# run.sh checks the run itself: each process that loads this file logs it, and the process run.sh started is marked by
+# SHIM_ROOT, dropped here so that its children do not inherit the mark
+if os.environ.get("SHIM_LOG"):
+    with open(os.environ["SHIM_LOG"], "a") as log:
+        log.write(json.dumps({"pid": os.getpid(), "root": os.environ.pop("SHIM_ROOT", None) == "1",
+                              "still_present": [n for m, n in REMOVE if hasattr(m, n)]}) + "\n")

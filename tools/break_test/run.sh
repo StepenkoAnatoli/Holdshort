@@ -2,16 +2,18 @@
 # The owner's break test before a merge (docs/HANDOFF.md, "Rules learned"): run on the exact head of a pull request,
 # after GPT's fixes, before it merges. See tools/break_test/README.md for what each step shows and what it cannot.
 #
-# usage: setsid tools/break_test/run.sh PR_NUMBER [WORK_DIR]
-#        (setsid: the run and everything it starts form one process group; stop it with kill -- -<pgid>, then check
-#        that no process of that group is left before the next run starts)
+# usage: setsid -w tools/break_test/run.sh PR_NUMBER [WORK_DIR]
+#        (Linux: the run and what it starts form one process group; stop it with kill -- -<pgid> and check that no
+#        process of that group is left before the next run. A descendant that starts its own session leaves the group;
+#        only a cgroup or container contains those.)
 # env:   PY_MAIN   the Python CI's main gate job uses (default: python3.12)
 #        PY_OLDEST the oldest Python a CI job runs the gate on (default: `uv python find 3.10`; skipped if none;
-#                  install one under the work directory with UV_PYTHON_INSTALL_DIR=<dir> uv python install 3.10)
+#                  install one with UV_PYTHON_INSTALL_DIR=<dir>/py UV_CACHE_DIR=<dir>/uv-cache uv python install 3.10)
 #        NODE      the Node for the route suite (default: node on PATH)
 #        REPO      owner/name (default: StepenkoAnatoli/Holdshort)
 # Needs gh (authenticated) and network access to GitHub. Writes only under WORK_DIR.
 set -u
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR
 PR=${1:?usage: run.sh PR_NUMBER [WORK_DIR]}
 WORK=${2:-${TMPDIR:-/tmp}/holdshort-break-test}
 REPO=${REPO:-StepenkoAnatoli/Holdshort}
@@ -21,11 +23,10 @@ NODE=${NODE:-node}
 EXPECTED="00-hook_wiring"  # fails on every unwired clone by design (CONTRIBUTING.md); anything else is a finding
 HERE=$(cd "$(dirname "$0")" && pwd)
 
-pr_head() { gh api "repos/$REPO/pulls/$PR" --jq .head.sha; }
-pr_base() { gh api "repos/$REPO/pulls/$PR" --jq .base.sha; }
-# a result belongs to one commit: the head is read from the pull request, never typed, and read again at the end
-HEAD_SHA=$(pr_head) && [ -n "$HEAD_SHA" ] || { echo "cannot read pull request #$PR"; exit 2; }
-BASE_SHA=$(pr_base) || BASE_SHA="unknown"
+# head and base from one response; a result belongs to one commit: read from the pull request, never typed, and read
+# again at the end
+pr_state() { gh api "repos/$REPO/pulls/$PR" --jq '"\(.head.sha) \(.base.sha)"'; }
+read -r HEAD_SHA BASE_SHA < <(pr_state) && [ -n "${BASE_SHA:-}" ] || { echo "cannot read pull request #$PR"; exit 2; }
 D="$WORK/pr$PR-${HEAD_SHA:0:12}"
 rm -rf "$D" && mkdir -p "$D" || exit 2
 LOG="$D/results.txt"
@@ -35,8 +36,12 @@ verdict() {  # name, failing set as printed by allchecks.py
   if [ "$got" = "$EXPECTED" ]; then say "$1: OK (only the expected $EXPECTED)"; else say "$1: FINDING, failing: $got"; fi
 }
 
-git clone -q "https://github.com/$REPO" "$D/clone" && cd "$D/clone" \
-  && git fetch -q origin "pull/$PR/head" && git checkout -q --detach "$HEAD_SHA" || { say "clone or checkout failed"; exit 2; }
+git clone -q "https://github.com/$REPO" "$D/clone" || { say "clone failed"; exit 2; }
+cd "$D/clone" || exit 2
+[ "$(git rev-parse --show-toplevel)" = "$(pwd -P)" ] || { say "git does not work in the clone"; exit 2; }
+git fetch -q origin "refs/pull/$PR/head" || { say "fetch failed"; exit 2; }
+[ "$(git rev-parse FETCH_HEAD)" = "$HEAD_SHA" ] || { say "VOID: the head moved before the checkout"; exit 1; }
+git checkout -q --detach "$HEAD_SHA" || { say "checkout failed"; exit 2; }
 [ "$(git rev-parse HEAD)" = "$HEAD_SHA" ] || { say "checkout is not the pull request's head"; exit 2; }
 say "full clone at head $HEAD_SHA (the pull request's base when the run started: $BASE_SHA), shallow=$(git rev-parse --is-shallow-repository)"
 
@@ -51,25 +56,29 @@ say "route suite ($($NODE --version)): $($NODE --test hosts/claude-code/route.te
 say "files left behind by the runs: $(git status --porcelain | wc -l)"
 
 # 2. macOS-like: the watchdog suites with the process APIs Python lacks on macOS removed (no_waitid/sitecustomize.py),
-# the shim first on PYTHONPATH and the existing path kept. The step counts only if the shim is seen loaded, in this
-# Python and in a child; a suite that fails with it is run again with the neutral shim (neutral/), and is a finding only
-# if it passes there (otherwise the failure is the startup change's, not the fallback path's).
+# first on PYTHONPATH with the existing path kept. Each process that loads the shim logs it; a suite's result counts
+# only if its own process (marked by SHIM_ROOT, which the shim then drops) loaded it. A suite that fails is run again
+# with neutral/ (the same start-up change, nothing removed). A failure only without the APIs is not a finding by itself:
+# a Linux-only test or branch that calls them fails too, and Linux always has them (2026-12-02: R1 on #175). Its log
+# says which; only a failure in a branch macOS takes is a finding.
 SHIM_PATH="$HERE/no_waitid${PYTHONPATH:+:$PYTHONPATH}"
 NEUTRAL_PATH="$HERE/neutral${PYTHONPATH:+:$PYTHONPATH}"
-loaded=$(PYTHONPATH="$SHIM_PATH" "$PY_MAIN" -c 'import os, subprocess, sys; child = subprocess.run([sys.executable, "-c", "import os; print(hasattr(os, \"waitid\"))"], capture_output=True, text=True).stdout.strip(); print("yes" if not hasattr(os, "waitid") and child == "False" else "no")' 2>&1)
-if [ "$loaded" != "yes" ]; then
-  say "macOS-like step: NOT RUN (the shim did not load in this Python or its child: $loaded)"
-else
-  for t in test_watchdog_crash test_host_execution_failures test_watchdog_containment; do
-    out=$(PYTHONPATH="$SHIM_PATH" "$PY_MAIN" "tools/$t.py" 2>&1 | tail -1)
-    if [ "${out#OK}" != "$out" ]; then
-      say "macOS-like $t: $out"
+for t in test_watchdog_crash test_host_execution_failures test_watchdog_containment; do
+  : > "$D/shim-$t.jsonl"
+  out=$(SHIM_LOG="$D/shim-$t.jsonl" SHIM_ROOT=1 PYTHONPATH="$SHIM_PATH" "$PY_MAIN" "tools/$t.py" > "$D/macos-like-$t.log" 2>&1; tail -1 "$D/macos-like-$t.log")
+  if ! grep -q '"root": true, "still_present": \[\]' "$D/shim-$t.jsonl"; then
+    say "macOS-like $t: NOT PERFORMED (the suite's own process did not load the shim, or kept an API; $D/shim-$t.jsonl)"
+  elif [ "${out#OK}" != "$out" ]; then
+    say "macOS-like $t: $out"
+  else
+    control=$(PYTHONPATH="$NEUTRAL_PATH" "$PY_MAIN" "tools/$t.py" 2>&1 | tail -1)
+    if [ "${control#OK}" != "$control" ]; then
+      say "macOS-like $t: $out; with the neutral shim: $control => fails only without the APIs: read $D/macos-like-$t.log (a Linux-only test or branch is a probe defect; a branch macOS takes is a finding)"
     else
-      control=$(PYTHONPATH="$NEUTRAL_PATH" "$PY_MAIN" "tools/$t.py" 2>&1 | tail -1)
-      say "macOS-like $t: $out; with the neutral shim: $control$([ "${control#OK}" != "$control" ] && echo ' => FINDING (fallback path)' || echo ' => probe defect or a failure without the shim too')"
+      say "macOS-like $t: $out; with the neutral shim: $control => a failure without the removed APIs too"
     fi
-  done
-fi
+  fi
+done
 
 # 3. a core.autocrlf=true clone (a Windows checkout's line endings): the suites that hash or compare committed bytes
 cd "$D" && git clone -q -c core.autocrlf=true --no-checkout "file://$D/clone" crlf && cd crlf \
@@ -78,8 +87,7 @@ say "autocrlf route suite: $($NODE --test hosts/claude-code/route.test.mjs 2>&1 
 say "autocrlf kit packet and caller-input classes: $($PY_MAIN tools/test_calibration_kit.py ReviewRunsLaunchPacket CallerInput 2>&1 | tail -1)"
 
 # the result is void if the pull request moved while it ran; a failed read is not taken for "unchanged"
-if ! END_SHA=$(pr_head) || [ -z "$END_SHA" ]; then say "UNVERIFIED: the pull request's head could not be read again at the end"; exit 3; fi
-END_BASE=$(pr_base) || END_BASE="unknown"
+read -r END_SHA END_BASE < <(pr_state) && [ -n "${END_BASE:-}" ] || { say "UNVERIFIED: the pull request could not be read again at the end"; exit 3; }
 if [ "$END_SHA" != "$HEAD_SHA" ]; then say "VOID: the pull request's head moved to $END_SHA during the run"; exit 1; fi
 [ "$END_BASE" = "$BASE_SHA" ] || say "NOTE: the base moved to $END_BASE during the run; the result is for head $HEAD_SHA, not for its merge with the new base"
 say "DONE: the pull request's head is still $HEAD_SHA"
