@@ -167,7 +167,7 @@ class Watchdog(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             state = Path(td) / "state.json"
 
-            def run(cmd, timeout):
+            def run(cmd, timeout, **_):
                 events.append(("run", json.loads(state.read_text(encoding="utf-8")).get("in_flight") is not None))
                 return wd.host_execution.Result(0, "ran\n", "", 0.1, False)
 
@@ -186,11 +186,37 @@ class Watchdog(unittest.TestCase):
             note = "the Job Object's kill-on-close limit could not be cleared (error 5): closing it ended any process"
             result = wd.host_execution.Result(0, "ran\n", "", 0.1, False, note=note)
             err = io.StringIO()
-            with patch.object(wd.host_execution, "run", lambda cmd, timeout: result), redirect_stderr(err), \
+            with patch.object(wd.host_execution, "run", lambda cmd, timeout, **_: result), redirect_stderr(err), \
                     redirect_stdout(io.StringIO()):
                 self.assertEqual(wd.main(["--task-id", "noted", "--state", str(state), "--timeout", "10", "--", "cmd"]), 0)
             self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["history"][0]["outcome"], "success")
         self.assertIn(f"host_watchdog: note — {note}", err.getvalue())
+
+    def test_cleanup_on_exit_is_off_by_default_and_its_result_is_printed_beside_the_outcome(self):
+        """ADR-0006: --cleanup-on-exit reaches the executor only when given, and what it found is printed; the exit code
+        stays the command's outcome, including when the cleanup failed."""
+        seen = []
+        for flag, result, code in (
+                ([], wd.host_execution.Result(0, "", "", 0.1, False), 0),
+                (["--cleanup-on-exit"], wd.host_execution.Result(0, "", "", 0.1, False, exit_cleanup="none-left"), 0),
+                (["--cleanup-on-exit"], wd.host_execution.Result(1, "", "", 0.1, False, exit_cleanup="failed",
+                                                                 exit_cleanup_detail="1 process(es) still in the Job Object"), 1)):
+            with tempfile.TemporaryDirectory() as td:
+                state = Path(td) / "state.json"
+                err = io.StringIO()
+
+                def run(cmd, timeout, cleanup_on_exit=False, _result=result):
+                    seen.append(cleanup_on_exit)
+                    return _result
+                with patch.object(wd.host_execution, "run", run), redirect_stderr(err), redirect_stdout(io.StringIO()):
+                    self.assertEqual(wd.main(["--task-id", "reap", "--state", str(state), "--timeout", "10", *flag, "--",
+                                              "cmd"]), code)
+            lines = [x for x in err.getvalue().splitlines() if "after the command exited" in x]
+            self.assertEqual(lines, [f"host_watchdog: after the command exited — {result.exit_cleanup_summary()}"]
+                             if result.exit_cleanup else [])
+        self.assertEqual(seen, [False, True, True])
+        self.assertEqual(wd.host_execution.Result(0, "", "", 0, False, exit_cleanup="failed", exit_cleanup_detail="x")
+                         .exit_cleanup_summary(), "cleanup FAILED (x)")
 
     def test_a_lock_file_this_user_cannot_write_still_serves(self):
         """A lock file left by another user (here: read-only) must not block the task: it is locked through a read-only

@@ -23,6 +23,7 @@ Slower than test_host_watchdog.py (seconds, not milliseconds): each timeout case
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -70,7 +71,7 @@ import os, signal, sys, time
 d, mode = sys.argv[1], sys.argv[2]
 if mode == "ignore-term":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-if mode in ("setsid", "storm"):
+if mode in ("setsid", "storm", "detach-setsid"):
     os.setsid()
 if mode == "storm":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -97,14 +98,14 @@ if mode == "breakaway":  # Windows: ask to leave the supervisor's Job Object
     except OSError:
         open(os.path.join(d, "breakaway-refused"), "w").close()
         g = subprocess.Popen(argv)
-elif mode == "detach":  # a background child that lets go of the output pipes; the command then exits normally
+elif mode in ("detach", "detach-setsid"):  # a background child that lets go of the output pipes; the command exits
     g = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 else:
     g = subprocess.Popen(argv)
 while not os.path.exists(os.path.join(d, "grandchild.pid")):
     time.sleep(0.02)
 print("tree ready", flush=True)
-if mode in ("orphan", "detach"):
+if mode in ("orphan", "detach", "detach-setsid"):
     sys.exit(0)
 while True:
     time.sleep(0.2)
@@ -162,6 +163,31 @@ def gone_within(pid: int, seconds: float) -> bool:
             return True
         time.sleep(0.05)
     return not alive(pid)
+
+
+def pidfd_kill_reach() -> str:
+    """Linux: what host_execution's last-resort kill through the command's pidfd reaches on this kernel (ADR-0006,
+    _signal_command_group): "group" from Linux 6.9, which signals the process group a pidfd's process leads
+    (PIDFD_SIGNAL_PROCESS_GROUP); "command" on an older kernel, which refuses that flag, so the command alone is killed;
+    "none" without pidfds, when nothing is sent. Probed on a group leader, as the command is one. Only EINVAL, which a
+    kernel before 6.9 gives for the flag, means "command"; any other error is raised as it came, so that a broken probe
+    fails the test that asked instead of passing as an older kernel (GPT's fourth review of #175)."""
+    import host_execution as he
+    if not he._pidfds():
+        return "none"
+    leader = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    fd = os.pidfd_open(leader.pid)
+    try:
+        signal.pidfd_send_signal(fd, 0, None, he.PIDFD_SIGNAL_PROCESS_GROUP)
+        return "group"
+    except OSError as e:
+        if e.errno == errno.EINVAL:
+            return "command"
+        raise
+    finally:
+        os.close(fd)
+        leader.kill()
+        leader.wait()
 
 
 def watchdog(state: Path, task: str, timeout: float, cmd: list[str], *extra: str, wait: float | None = None):

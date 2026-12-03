@@ -30,8 +30,136 @@ Added after the second review:
        and the task then stops as interrupted
   C6 also checks the environment: with PYTHONCOERCECLOCALE=0 under the C locale, the command sees LC_CTYPE as it would
      if started directly (the keeper's own start set it to C.UTF-8)
-  C8. POSIX: the keeper is killed while the command runs: the watchdog stops the task as "outcome unknown" (exit 2) and
-      the command and its grandchild are dead within 10 s
+  C8. POSIX: the keeper is killed while the command runs: the watchdog stops the task as "outcome unknown" (exit 2). On
+      Linux 6.9 or later the command and its grandchild are dead within 10 s, and the reason says SIGKILL was sent to
+      the group, not checked to have killed every member; on an older kernel the command is, and its grandchild, in
+      its group, still runs and the reason says so (the kernel probed, pidfd_kill_reach; see R6 and R9); on macOS
+      nothing is signalled, see below
+
+Added with --cleanup-on-exit (ADR-0006, decision C of 2026-12-02; C5 above is the default and does not change):
+
+  C9.  a command that exits normally leaving a background child in its group: with the flag the child is dead within
+       10 s and the watchdog says so, verified on Linux and Windows; on macOS the group is killed and the cleanup is
+       reported not verified
+  C10. POSIX: the background child left the group (setsid) first. Linux finds it through the subreaper and kills it,
+       verified; macOS cannot see it, and must say "not verified", never "verified" or "nothing was left"
+  C11. a command that leaves nothing: "nothing was left running, verified" on Linux and Windows, "not verified" on
+       macOS; and the exit code is the command's outcome either way
+
+Added after GPT's review of #175 (a process group id may be reused once its leader is reaped and its group is empty;
+written red first against ff1ebfa, where R1 and R3 failed):
+
+  R1. Linux: once the command is reaped and only a setsid descendant is left, the keeper's cleanup (after a normal exit
+      and on a timeout) signals no process group id; the descendant is killed by its own identity, verified
+  R2. Linux: a process the scan lists in the keeper's tree is signalled only when it is shown to be there (rewritten
+      after GPT's third review, below)
+  R3. POSIX: when the keeper does not report its cleanup after the command's exit was reported, the supervisor
+      signals no process group (the id may be another group's), and says so
+  R4. POSIX, no subreaper (macOS; Linux forced): no group id is signalled after the command is reaped (rewritten
+      after GPT's third review, below)
+
+Added after GPT's second review of #175 (the keeper reaps the command before it reports the exit, so a keeper that dies
+in between leaves the supervisor no proof that the group id is still the command's). Their scenarios run against
+d301f9d's supervisor code: its fallback probed the reaped command's group id (R5), and in a pid namespace killed the
+unrelated group that had taken that id (R7: killpg [[2, 0], [2, 9]], the other group dead):
+
+  R5. POSIX: the keeper reaped the command and ended without reporting it: the supervisor's fallback signals no process
+      group by its id, and says nothing was signalled (on Linux 6.9 or later, the command's group had no member left;
+      on an older kernel, the command had exited; on macOS, nothing can be shown to be the command's); the setsid
+      descendant, which is in no group of the command's, is not touched
+  R6. Linux: the fallback kills through the command's pidfd and never signals a group id: on 6.9 or later the command's
+      group, also a member left after the command was reaped; on an older kernel (simulated: the process-group flag
+      refused with EINVAL) the command alone, its group's member left running and named in the reason
+  R7. Linux, in a pid namespace of the test's own: the reaped command's id is taken by a new, unrelated group leader
+      before the fallback runs; the fallback leaves that group alive, though a numeric probe of the id finds it.
+      Skipped only where a pid namespace cannot be made, or the next pid cannot be chosen in one (both probed first,
+      after GPT's fourth review); once both are shown, a case that does not give the old id again fails
+  R8. Linux without pidfds (pidfd_open made to fail): only the keeper's own children are signalled by pid, a deeper
+      descendant is not; a timeout's cleanup still ends a setsid descendant, through the repeated sweep, verified
+  C8 on macOS: a killed keeper's command is not signalled (no pidfd there shows the group id is still the command's):
+     the command and its grandchild still run when the watchdog returns, the task still stops as "outcome unknown",
+     and the reason says nothing was signalled
+
+Added after GPT's third review of #175 (a start time counts clock ticks, so a reused pid can show the same one; the
+supervisor opened its pidfd by pid; before Linux 6.9 a check then a signal to the group id left a moment for reuse; a
+group seen to have a member may be another group that took the id; one empty scan ended the death sweep). Run against
+da8ec95's code, R2, R4, R6 (older kernel), R9 and R10 failed as noted, and R4b and R11 errored (the exit watch is new):
+
+  R2. Linux: the scan lists an unrelated process (with its own row, a start time included where a row had one) as a
+      descendant's child, then as the keeper's: it is not signalled either time; identity comes from the parent its
+      /proc entry names while pidfds show both unreaped. On da8ec95 it was signalled both times
+  R4. POSIX, no subreaper: the keeper had to reap the command; neither cleanup probes or signals its group id, though a
+      probe would answer as another group's would, and both say nothing was signalled. On da8ec95 the member check
+      "found" the group and signalled it
+  R4b. POSIX, no subreaper: the command exited and the keeper learned it without reaping it (_ExitWatch, kqueue on
+      macOS); the cleanup kills the member left in its group, by the group id, which is still the command's. The
+      command exits only once the test releases it, after the watch is registered (GPT's fourth review: macOS CI had
+      registered it as the command exited, and XNU refused it)
+  R9. POSIX, end to end: the command kills its keeper; the supervisor never opens a pidfd by pid for another process
+      than itself or its own child, the keeper (any other is made to fail), and kills through the keeper's: the group
+      on 6.9 or later, the command alone before; on macOS nothing, and both still run. On da8ec95 it opened one by pid
+  R10. Linux: the supervisor's death, with the first scan missing a child the kernel still reports: the sweep goes on
+      until the kernel says the keeper has no child, and the child dies. On da8ec95 it stopped at the empty scan
+  R11. POSIX: the exit watch reads an exit status (7) and a signal (-9) without reaping (the children's own waits
+      still return them); a watch begun after the exit says so, and still reaps nothing
+
+Added after GPT's fourth review of #175 (Popen's returncode does not show that the keeper is unreaped; a /proc of
+another pid namespace makes its parent links prove nothing). Run against dc4eeeb's code, R12 failed in all four
+subtests (killpg [[keeper, 9]]), and R13's scenarios killed the unrelated process and left the timeout's command tree
+running (R13 itself stops there at the missing _proc_is_ours):
+
+  R12b. POSIX: while the keeper still runs, the kernel is set to reap this process's children at exit (SIGCHLD set to
+      SIG_IGN from Python, or natively, which signal.getsignal does not show; on Linux also SA_NOCLDWAIT, checked to
+      be in force): the keeper is not taken as held, and no killpg reaches its group id (the fresh-context review)
+  R12. POSIX: something other than its Popen reaps the keeper, and the supervisor sends nothing to the keeper's group
+      id (killpg recorded, never sent): with SIGCHLD ignored, end to end (GPT's repro); and on Linux, a waitpid behind
+      Popen's back before the supervisor's abort (_owns_unreaped then answers no, and the watch records the loss).
+      On Linux both on this kernel and with the process-group flag refused as before 6.9
+  R13. Linux, in pid namespaces of the test's own: /proc is taken for this process's own on the host and in a namespace
+      that mounts its own, and not in one that sees its parent's. There, with a host process K whose child is X, the
+      keeper's stand-in given pid K and an unrelated process pid X, the descendant sweep leaves X alive; and a
+      timeout's cleanup ends the command's group, not verified, saying that nothing could be checked. Skipped only
+      where a pid namespace cannot be made, or the next pid cannot be chosen in one (both probed first); with
+      HOLDSHORT_REQUIRE_PIDNS=1 (CI's Linux watchdog job), R7 and R13 fail there instead
+
+Added after GPT's fifth review of #175 (a check at the time of the signal cannot show that the keeper was held without
+a break; a pidfd the supervisor opens by pid may name whatever took a reaped keeper's pid; a refused signal was
+swallowed). Run against 01384eb's code: R9 failed (it opened the keeper's pidfd by pid), R12b failed for every way
+(the child seen while the kernel reaped at exit was taken as held again), R14 signalled the reaped keeper's group id
+without waitid (killpg [[keeper, 9]]: GPT's macOS scenario), R15 killed the child that took the keeper's pid on both
+kernels (through the pidfd it opened, and before 6.9 by the id), and R16 errored (the outcomes are new):
+
+  R9 now: the supervisor opens no pidfd by pid but for itself; on Linux the keeper's group is killed through the pidfd
+      the keeper sent for itself in its first report
+  R12b now: each way is shown to make the kernel reap a child at its exit (SA_NOCLDWAIT on macOS too); a child that
+      still runs, checked while that lasts, is not taken as held after the reset, and a child started after the reset
+      is; on an ABI whose struct sigaction is not verified (a machine made to read "mips") the kernel is taken to reap
+      at exit, so nothing is signalled by id
+  R14. POSIX: the keeper starts while the kernel reaps children at exit (each way of R12b), exits and is reaped, and
+      the disposition is restored before the supervisor kills its group: nothing is signalled by its id, also without
+      waitid (as on macOS, whose Python has none)
+  R15. Linux, in a pid namespace of the test's own (probed as R7): the keeper starts with SIGCHLD ignored, sends its own
+      pidfd, is reaped at its exit, and another child of the supervisor takes its pid before its group is killed: that
+      child is never signalled, on this kernel and with the process-group flag refused as before 6.9
+  R16. POSIX: each group signal says what it did: EPERM is "denied" and ESRCH "empty", a plain Popen (not held from its
+      start) is "not-held" and nothing is sent; the keeper's cleanup without a subreaper fails on EPERM, with or
+      without a membership check, reports ESRCH where no member can be checked, and fails when the hold is lost
+      between SIGTERM and SIGKILL; the keeper's group and, on Linux, both pidfd signals report EPERM as "denied"
+
+Added after a fresh-context review of the fifth round's fixes (a reaped child stays unlisted to waitid, so macOS's
+libc waitid catches what its Python cannot; two outcome-unknown reasons did not name what was done to the keeper's
+group; EPERM is a failure only on Linux; a hold lost after SIGTERM said that nothing was signalled). Run against
+3f2101d's code: R14's mid-run keeper was signalled by its id without Python's waitid (killpg [[keeper, 9]] for every
+way), R9 and F10 found no word on the keeper's group, R16's lost hold said "nothing was signalled", and R12b errored
+(the libc waitid is new):
+
+  R14 now also: a keeper held from its start, reaped by the kernel mid-run, the disposition then restored: not taken as
+      held, with Python's waitid and with libc's (as on macOS), while a child still running beside it is
+  R12 now runs "reaped behind Popen's back" on macOS too; R12b checks that libc's waitid loads only on a verified ABI
+  R9 now: the outcome-unknown reason names what was done to the keeper's group (F10 too, after an unexpected error)
+  R16 now: on macOS a refusal is followed by a refused probe, as on XNU, and ends not-verified (no member the keeper can
+      signal is left); on Linux it fails. A hold lost after SIGTERM, with and without a membership check, says that
+      SIGTERM was sent and SIGKILL was not
 """
 from __future__ import annotations
 
@@ -49,7 +177,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TOOL = ROOT / "tools" / "host_watchdog.py"
 sys.path.insert(0, str(ROOT / "tools"))
-from test_watchdog_containment import LINUX, TREE, WINDOWS, alive, gone_within, kill_quietly  # noqa: E402
+from test_watchdog_containment import LINUX, TREE, WINDOWS, alive, gone_within, kill_quietly, pidfd_kill_reach  # noqa: E402
 
 
 def wait_for(path: Path, seconds: float) -> bool:
@@ -193,6 +321,60 @@ class Crash(unittest.TestCase):
         self.assertEqual([h["outcome"] for h in state["history"]], ["success"])
         self.assertNotIn("in_flight", state)
 
+    def run_flagged(self, task: str, cmd: list[str], name: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(TOOL), "--task-id", task, "--state", str(self.state), "--timeout", "60",
+                               "--cleanup-on-exit", "--escalation-out", str(self.dir / f"{name}.esc.json"), "--", *cmd],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+
+    def after_exit_line(self, r: subprocess.CompletedProcess) -> str:
+        lines = [x for x in r.stderr.splitlines() if "after the command exited" in x]
+        self.assertEqual(len(lines), 1, r.stdout + r.stderr)
+        return lines[0]
+
+    def test_c9_cleanup_on_exit_ends_a_background_child_left_in_the_group(self):
+        r = self.run_flagged("reap", self.tree("detach"), "first")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        _, grand = self.pids_of_tree()
+        self.assertTrue(gone_within(grand, 10), f"--cleanup-on-exit left the background child {grand} running")
+        line = self.after_exit_line(r)
+        if sys.platform == "darwin":
+            self.assertIn("cleanup not verified (members of the command's process group were left and killed", line)
+        else:
+            self.assertIn("processes left running were killed, cleanup verified", line)
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual([h["outcome"] for h in state["history"]], ["success"])
+        self.assertNotIn("in_flight", state)
+
+    @unittest.skipIf(WINDOWS, "setsid is POSIX")
+    def test_c10_cleanup_on_exit_and_a_background_child_that_left_the_group(self):
+        r = self.run_flagged("reap", self.tree("detach-setsid"), "first")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        _, grand = self.pids_of_tree()
+        line = self.after_exit_line(r)
+        if LINUX:
+            self.assertTrue(gone_within(grand, 10), f"the setsid background child {grand} survived --cleanup-on-exit")
+            self.assertIn("processes left running were killed, cleanup verified", line)
+        else:  # macOS cannot see it: the report must not claim it
+            self.assertIn("cleanup not verified (no member of the command's process group that the keeper can signal was left", line)
+            self.assertNotIn("verified,", line.replace("not verified", ""))
+
+    def test_c11_cleanup_on_exit_when_nothing_is_left(self):
+        for code, rc, name in (("print('done')", 0, "ok"), ("import sys; sys.exit(1)", 1, "failed")):
+            with self.subTest(name):
+                self.state.unlink(missing_ok=True)
+                r = self.run_flagged(f"reap-{name}", [sys.executable, "-c", code], name)
+                self.assertEqual(r.returncode, rc, r.stdout + r.stderr)  # the command's outcome, as without the flag
+                line = self.after_exit_line(r)
+                if sys.platform == "darwin":
+                    self.assertIn("cleanup not verified (no member of the command's process group that the keeper can signal was left", line)
+                else:
+                    self.assertIn("nothing was left running, verified", line)
+
+    def test_c5_has_no_cleanup_line_without_the_flag(self):
+        r = self.run_once("plain", [sys.executable, "-c", "print('done')"], "plain")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("after the command exited", r.stderr)
+
     def run_direct(self, code: str) -> dict:
         """host_execution.run on `python -c code`, in a child process (the run makes its caller a subreaper)."""
         probe = ("import json, sys; sys.path.insert(0, sys.argv[1]); import host_execution as he; "
@@ -242,18 +424,931 @@ class Crash(unittest.TestCase):
         self.assertTrue(gone_within(grand, 10), f"the grandchild {grand} holding the pipes survived its supervisor")
 
     @unittest.skipIf(WINDOWS, "the keeper is POSIX")
-    def test_c8_a_killed_keeper_stops_the_task_as_outcome_unknown_and_kills_the_command(self):
+    def test_c8_a_killed_keeper_stops_the_task_as_outcome_unknown_and_kills_the_command_on_linux(self):
         p = self.start("keeper", 120, self.tree("plain"))
         child, grand = self.pids_of_tree()
         keepers = subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()
         self.assertEqual(len(keepers), 1, f"the watchdog should have one child, its keeper: {keepers}")
         os.kill(int(keepers[0]), signal.SIGKILL)
         self.assertEqual(p.wait(timeout=60), 2, (self.dir / "first.out").read_text(errors="replace"))
-        self.assertTrue(gone_within(child, 10), f"the command {child} survived its keeper")
-        self.assertTrue(gone_within(grand, 10), f"the grandchild {grand} survived its keeper")
         state = json.loads(self.state.read_text(encoding="utf-8"))
         self.assertIn("outcome unknown", state["terminal_reason"])
         self.assertNotIn("in_flight", state)
+        if not LINUX:  # macOS: no pidfd shows that the group id is still the command's, so nothing is sent
+            self.assertIn("nothing was signalled", state["terminal_reason"])
+            self.assertTrue(alive(child) and alive(grand), "on macOS the supervisor signalled the command's group")
+            return
+        reach = pidfd_kill_reach()
+        if reach == "none":  # Linux without pidfds: nothing holds the command's id, so nothing is sent
+            self.assertIn("nothing was signalled", state["terminal_reason"])
+            return
+        self.assertTrue(gone_within(child, 10), f"the command {child} survived its keeper")
+        if reach == "group":  # Linux 6.9 or later: the command's group, through its pidfd
+            self.assertIn("SIGKILL was sent to the command's process group", state["terminal_reason"])
+            self.assertIn("that every member died was not checked", state["terminal_reason"])
+            self.assertTrue(gone_within(grand, 10), f"the grandchild {grand} survived its keeper")
+        else:  # an older kernel: the command alone, never its group id; the grandchild in its group is left, and named
+            self.assertIn("SIGKILL was sent to the command itself", state["terminal_reason"])
+            time.sleep(0.5)
+            self.assertTrue(alive(grand), "before Linux 6.9 the supervisor reached the command's group")
+
+
+REUSE = r'''
+import errno, json, os, signal, socket, subprocess, sys, time, types
+sys.path.insert(0, sys.argv[1])
+import host_execution as he
+d, tree, case = sys.argv[2], sys.argv[3], sys.argv[4]
+if os.environ.get("OLD_KERNEL") == "1":  # a kernel before 6.9 refuses pidfd_send_signal's flags with EINVAL
+    real_send = he.signal.pidfd_send_signal
+    def send(fd, sig, info=None, flags=0):
+        if flags:
+            raise OSError(errno.EINVAL, "flags (simulated kernel before 6.9)")
+        return real_send(fd, sig, info, flags)
+    he.signal.pidfd_send_signal = send
+def alive(pid):
+    if he.LINUX:
+        try:
+            st = open(f"/proc/{pid}/stat").read()
+            return st[st.rindex(")") + 2] != "Z"
+        except OSError:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+def wait_file(name):
+    path = os.path.join(d, name)
+    while not (os.path.exists(path) and open(path).read().strip()):
+        time.sleep(0.02)
+    return int(open(path).read())
+def start_tree(mode):
+    proc = subprocess.Popen([sys.executable, tree, d, mode], start_new_session=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return proc, wait_file("grandchild.pid")
+def pidfd_as_the_keeper(proc):  # opened while proc is this process's unreaped child, as the keeper opens it
+    return os.pidfd_open(proc.pid) if hasattr(os, "pidfd_open") else None
+Child = getattr(he, "_Child", subprocess.Popen)  # a child held from its start; a plain Popen before GPT's fifth review
+def own_pidfd(proc):  # stands in for the pidfd the keeper sends for itself before anything else (Linux)
+    return os.pidfd_open(proc.pid) if he._pidfds() else None
+def reaped_by_kernel(pid, seconds=5.0):  # whether the kernel reaped this child at its exit: waitpid then finds no child
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            if os.waitpid(pid, os.WNOHANG)[0]:
+                return False  # a zombie, now reaped here: the kernel did not reap it
+        except ChildProcessError:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+def disposition_ways():  # each way to make the kernel reap this process's children at their exit
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.signal.restype, libc.signal.argtypes = ctypes.c_void_p, [ctypes.c_int, ctypes.c_void_p]
+    class Act(ctypes.Structure):  # struct sigaction: Linux (glibc, musl) on x86_64 and aarch64; macOS
+        _fields_ = ([("handler", ctypes.c_void_p), ("mask", ctypes.c_ubyte * 128), ("flags", ctypes.c_int),
+                     ("restorer", ctypes.c_void_p)] if he.LINUX else
+                    [("handler", ctypes.c_void_p), ("mask", ctypes.c_uint32), ("flags", ctypes.c_int)])
+    libc.sigaction.restype = ctypes.c_int
+    libc.sigaction.argtypes = [ctypes.c_int, ctypes.POINTER(Act), ctypes.POINTER(Act)]
+    def nocldwait():  # SA_NOCLDWAIT with the default handler; reaped_by_kernel shows whether the kernel took it
+        act = Act()
+        act.flags = 0x2 if he.LINUX else 0x20
+        if libc.sigaction(signal.SIGCHLD, act, None) != 0:
+            raise OSError(ctypes.get_errno(), "sigaction")
+    return {"python": lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN),
+            "native": lambda: libc.signal(signal.SIGCHLD, 1),  # SIG_IGN where Python's signal module does not see it
+            "nocldwait": nocldwait}
+class NoWaitid:  # host_execution's os as on macOS, whose Python has no waitid
+    def __getattr__(self, name):
+        if name == "waitid":
+            raise AttributeError(name)
+        return getattr(os, name)
+class Keeper:
+    pid = 0
+    returncode = None
+def fake_run(pidfd, pgid):  # the supervisor's side of a keeper that has ended: its report socket at end of file
+    mine, theirs = socket.socketpair()
+    theirs.close()
+    cr, cw = os.pipe()
+    run = he._KeeperRun(Keeper(), cw, he._Reports(mine), None, None, 0.2)
+    run.pgid, run.pidfd = pgid, pidfd
+    return run
+def group_flag():  # whether this kernel (or the simulated one) signals the group a pidfd's process leads
+    leader = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    fd = os.pidfd_open(leader.pid)
+    try:
+        he.signal.pidfd_send_signal(fd, 0, None, he.PIDFD_SIGNAL_PROCESS_GROUP)
+        return True
+    except OSError as e:  # only EINVAL is an older kernel; anything else is raised, and fails the case
+        if e.errno == errno.EINVAL:
+            return False
+        raise
+    finally:
+        os.close(fd)
+        leader.kill()
+        leader.wait()
+calls = []
+real_killpg = he.os.killpg
+def killpg(pgid, sig):
+    calls.append([pgid, int(sig)])
+    if case in ("nosubreaper-reaped", "keeper-autoreaped", "keeper-reaped-elsewhere", "sigchld-ignored",
+                "autoreaped-at-start", "group-outcomes"):
+        return None  # the id answers as a group would once another group has taken it; nothing is really sent
+    return real_killpg(pgid, sig)
+he.os.killpg = killpg
+out = {}
+if he.LINUX and hasattr(os, "pidfd_open"):
+    out["group_flag"] = group_flag()
+if case in ("exit", "timeout"):
+    he._become_subreaper()
+    proc = subprocess.Popen([sys.executable, tree, d, "detach-setsid"], start_new_session=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    wait_file("grandchild.pid")
+    proc.wait()  # the leader is reaped: its pid, which is its group id, may be reused from here
+    fn = he._terminate_posix if case == "timeout" else he._cleanup_after_exit
+    out["cleanup"], out["detail"] = fn(proc, 1.0)
+elif case == "nosubreaper-reaped":  # no subreaper (macOS; Linux forced), and the keeper had to reap the command
+    proc, grand = start_tree("detach")
+    proc.wait()
+    he._subreaper = False
+    out["exit"] = he._cleanup_after_exit(proc, 1.0)
+    out["timeout"] = he._terminate_posix(proc, 1.0)
+    out["grand_alive"] = alive(grand)
+elif case == "nosubreaper-unreaped":  # no subreaper: the command exited, and the keeper learned it without a reap
+    # The command starts a member of its group, then exits only once released, after the watch is registered: a watch
+    # begun as the command exits is refused by XNU with ESRCH, and its status is then unknown (macOS CI hit that twice
+    # here). The order is explicit, never left to timing (GPT's fourth review of #175).
+    release = os.path.join(d, "release")
+    code = ("import os, subprocess, sys, time; d = sys.argv[1]\n"
+            "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdin=subprocess.DEVNULL,\n"
+            "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "open(os.path.join(d, 'grandchild.pid.tmp'), 'w').write(str(g.pid))\n"
+            "os.replace(os.path.join(d, 'grandchild.pid.tmp'), os.path.join(d, 'grandchild.pid'))\n"
+            "while not os.path.exists(os.path.join(d, 'release')):\n"
+            "    time.sleep(0.02)\n")
+    if os.path.exists(release):
+        os.unlink(release)
+    proc = Child([sys.executable, "-c", code, d], start_new_session=True,  # as the keeper starts it
+                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    grand = wait_file("grandchild.pid")
+    watch = he._ExitWatch(proc)  # the command cannot exit yet: it waits for the release
+    out["watch_began_before_exit"] = watch.available and not watch.exited and not watch.poll()
+    open(release, "w").close()
+    deadline = time.monotonic() + 30
+    while not watch.poll() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    out["exited"], out["status"], out["unreaped"] = watch.exited, watch.status, proc.returncode is None
+    he._subreaper = False
+    out["cleanup"], out["detail"] = he._cleanup_after_exit(proc, 1.0)
+    time.sleep(0.3)
+    out["grand_alive"], out["pgid"] = alive(grand), proc.pid
+    out["rc"] = proc.wait(timeout=10)
+elif case == "misplaced":  # the scan lists a process under the keeper's tree that is not in it, with its real row
+    sh = subprocess.Popen(["sh", "-c", "sleep 30 & echo $! > " + os.path.join(d, "unrelated.pid")])
+    sh.wait()  # the sleep is orphaned before this process is a subreaper: its parent is now outside the keeper's tree
+    unrelated = wait_file("unrelated.pid")
+    he._become_subreaper()
+    child = subprocess.Popen(["sleep", "30"])
+    real_table = he._proc_table
+    for parent, key in ((child.pid, "under_descendant"), (os.getpid(), "under_keeper")):
+        def table(parent=parent):
+            t = real_table()
+            row = list(t[unrelated])
+            row[1] = parent  # every other field, a start time included where a row has one, is the process's own
+            t[unrelated] = tuple(row)
+            return t
+        he._proc_table = table
+        he._signal_descendants(signal.SIGTERM, child)
+        time.sleep(0.3)
+        out[key] = alive(unrelated)
+    out["child_rc"] = child.wait(timeout=10)
+    os.kill(unrelated, signal.SIGKILL)
+elif case == "unreported":
+    out["cleanup"], out["detail"], out["rc"] = he._keeper_cleanup(fake_run(None, 424242), "reap", 424242, 0)
+elif case == "reaped-unreported":  # the keeper reaped the command, then ended before reporting the exit
+    proc, grand = start_tree("detach-setsid")
+    run = fake_run(pidfd_as_the_keeper(proc), proc.pid)
+    proc.wait()
+    out["cleanup"], out["detail"], out["rc"] = he._keeper_cleanup(run, "reap", proc.pid, None)
+    out["outcome"] = run.group_signal
+    time.sleep(0.3)
+    out["descendant_alive"] = alive(grand)
+elif case in ("alive", "member-after-reap"):
+    proc, grand = start_tree("plain" if case == "alive" else "detach")
+    run = types.SimpleNamespace(pidfd=pidfd_as_the_keeper(proc), pgid=proc.pid)
+    if case == "member-after-reap":
+        proc.wait()  # the command exited and is reaped; its grandchild is still in its group
+    out["outcome"] = he._signal_command_group(run, signal.SIGKILL)
+    if case == "alive":
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+    time.sleep(0.5)
+    out["command_rc"], out["member_alive"] = proc.returncode, alive(grand)
+    if proc.returncode is None:
+        proc.kill()
+elif case == "reuse":  # run as PID 1 of a pid namespace of its own, so that the test can choose the next pid
+    leader = subprocess.Popen(["sleep", "0.2"], start_new_session=True)
+    run = types.SimpleNamespace(pidfd=pidfd_as_the_keeper(leader), pgid=leader.pid)
+    leader.wait()
+    while True:  # an empty group: no member, no zombie
+        try:
+            if os.waitpid(-1, os.WNOHANG)[0] == 0:
+                break
+        except ChildProcessError:
+            break
+    with open("/proc/sys/kernel/ns_last_pid", "w") as f:
+        f.write(str(leader.pid - 1))
+    other = subprocess.Popen(["sleep", "30"], start_new_session=True)  # an unrelated group, with the old id
+    out["reused"] = other.pid == leader.pid
+    try:
+        real_killpg(leader.pid, 0)
+        out["probe_finds_a_group"] = True
+    except ProcessLookupError:
+        out["probe_finds_a_group"] = False
+    out["outcome"] = he._signal_command_group(run, signal.SIGKILL)
+    time.sleep(0.3)
+    out["other_alive"] = other.poll() is None
+    other.kill()
+    other.wait()
+elif case == "nopidfd":
+    def refuse(pid, flags=0):
+        raise OSError(errno.ENOSYS, "pidfd_open made to fail")
+    he.os.pidfd_open = refuse
+    he._become_subreaper()
+    child = subprocess.Popen(["bash", "-c", "sleep 300 & echo $! > " + os.path.join(d, "deep.pid") + "; wait"])
+    deep = wait_file("deep.pid")
+    out["pidfds"] = he._pidfds()
+    he._signal_descendants(signal.SIGKILL, child)  # one sweep: the keeper's child, by pid, and not the child's child
+    out["child_rc"] = child.wait(timeout=10)
+    time.sleep(0.3)
+    out["deep_alive"] = alive(deep)
+    out["cleanup_deep"] = he._terminate_posix(child, 1.0)[0]  # deep is the keeper's child now: the sweep reaches it
+    out["deep_alive_after_sweep"] = alive(deep)
+    proc, grand = start_tree("detach-setsid")
+    proc.wait()
+    out["cleanup"], out["detail"] = he._terminate_posix(proc, 1.0)
+    out["setsid_alive"] = alive(grand)
+elif case == "keeper-killed":  # end to end: the command kills its keeper, and the supervisor's fallback runs
+    opened, keeper_fds = [], []
+    real_open, real_kill_keeper = getattr(he.os, "pidfd_open", None), he._kill_keeper_group
+    def record(pid, flags=0):  # only for itself (_pidfds' probe): the keeper sends its own pidfd, and the command's
+        opened.append(pid)
+        if pid != os.getpid():
+            raise OSError(errno.EPERM, "the supervisor must not open a pidfd by pid but for itself")
+        return real_open(pid, flags)
+    def kill_keeper(keeper, watch, keeper_fd):
+        keeper_fds.append(keeper_fd is not None)
+        return real_kill_keeper(keeper, watch, keeper_fd)
+    he.os.pidfd_open, he._kill_keeper_group = record, kill_keeper  # this process only
+    code = ("import os, signal, subprocess, sys, time; d = sys.argv[1]\n"
+            "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "open(os.path.join(d, 'grandchild.pid'), 'w').write(str(g.pid))\n"
+            "open(os.path.join(d, 'child.pid'), 'w').write(str(os.getpid()))\n"
+            "os.kill(os.getppid(), signal.SIGKILL)\n"
+            "time.sleep(60)\n")
+    try:
+        he.run([sys.executable, "-c", code, d], 30, grace_s=1.0)
+        out["error"] = None
+    except he.OutcomeUnknown as e:
+        out["error"] = str(e)
+    time.sleep(0.5)
+    out["opened_by_pid"] = [pid for pid in opened if pid != os.getpid()]
+    out["keeper_fd_used"] = keeper_fds
+    tail = (out["error"] or "").partition("; the keeper: ")[2]  # what was done to the keeper's own group
+    out["keeper_kill_named"] = tail in getattr(he, "KEEPER_KILL_TEXT", {}).values()
+    out["child"] = wait_file("child.pid")
+    out["command_alive"], out["member_alive"] = alive(out["child"]), alive(wait_file("grandchild.pid"))
+elif case == "keeper-autoreaped":  # GPT's fourth review: the supervisor ignores SIGCHLD, so the kernel reaps the keeper
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # at its death, and Popen's returncode still says None
+    code = ("import os, signal, subprocess, sys, time; d = sys.argv[1]\n"
+            "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "open(os.path.join(d, 'grandchild.pid'), 'w').write(str(g.pid))\n"
+            "open(os.path.join(d, 'keeper.pid'), 'w').write(str(os.getppid()))\n"
+            "open(os.path.join(d, 'child.pid'), 'w').write(str(os.getpid()))\n"
+            "os.kill(os.getppid(), signal.SIGKILL)\n"
+            "time.sleep(60)\n")
+    try:
+        he.run([sys.executable, "-c", code, d], 30, grace_s=1.0)
+        out["error"] = None
+    except he.OutcomeUnknown as e:
+        out["error"] = str(e)
+    time.sleep(0.5)
+    out["keeper"], out["child"] = wait_file("keeper.pid"), wait_file("child.pid")
+    out["command_alive"], out["member_alive"] = alive(out["child"]), alive(wait_file("grandchild.pid"))
+elif case == "keeper-reaped-elsewhere":  # GPT's fourth review: the keeper is reaped behind its Popen's back
+    keeper = Child(["sleep", "30"], start_new_session=True)
+    mine, theirs = socket.socketpair()
+    theirs.close()
+    cr, cw = os.pipe()
+    run = he._KeeperRun(keeper, cw, he._Reports(mine), None, None, 0.2)
+    run.watch = he._ExitWatch(keeper)
+    run.keeper_fd = own_pidfd(keeper)
+    os.kill(keeper.pid, signal.SIGKILL)
+    os.waitpid(keeper.pid, 0)  # another reaper takes it; its id is free, and Popen's returncode still says None
+    out["keeper"], out["returncode"] = keeper.pid, keeper.returncode
+    run.finished = True  # as after finish: abort then kills only the keeper's own group, as it may
+    run.abort()
+    if hasattr(he, "_owns_unreaped"):
+        out["owns"], out["lost"] = he._owns_unreaped(keeper, run.watch), run.watch.lost
+        out["kill"] = he._kill_keeper_group(keeper, run.watch, run.keeper_fd)
+elif case == "sigchld-ignored":  # the keeper still runs when the kernel is set to reap this process's children at exit
+    for how, set_it in disposition_ways().items():
+        keeper = Child(["sleep", "30"], start_new_session=True)
+        seen = Child(["sleep", "30"], start_new_session=True)  # checked while the kernel reaps at exit, never signalled
+        fd = own_pidfd(keeper)
+        set_it()
+        before = len(calls)
+        res = {"getsignal_says_ignored": signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN,
+               "owns": he._owns_unreaped(keeper), "seen_owns": he._owns_unreaped(seen),
+               "kill_without_pidfd": he._kill_keeper_group(keeper, None, None),
+               "kill": he._kill_keeper_group(keeper, None, fd)}
+        res["killpg"] = calls[before:]
+        res["kernel_reaped_at_exit"] = reaped_by_kernel(Child(["true"]).pid)  # the way took effect in the kernel
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)  # the real disposition too, whichever way it was set
+        # GPT's fifth review: a check that can pass with nothing held proves nothing. A child that still runs, seen
+        # while the kernel reaped children at exit, is not held again; one started after the reset is, while it runs.
+        res["seen_owned_after_reset"], res["seen_running"] = he._owns_unreaped(seen), seen.poll() is None
+        seen.kill()
+        seen.wait()
+        probe = Child(["sleep", "30"])
+        res["probe_owned"] = he._owns_unreaped(probe)
+        res["probe_running"] = probe.poll() is None
+        probe.kill()
+        probe.wait()
+        keeper.kill()  # poll()s first: a keeper the kernel reaped is not signalled
+        keeper.wait()
+        if fd is not None:
+            os.close(fd)
+        out[how] = res
+    if hasattr(he, "_sigaction"):  # GPT's fifth review: an ABI whose struct sigaction is not verified reads as auto-reaped
+        import platform
+        real_machine, platform.machine = platform.machine, lambda: "mips"
+        he._SIGACTION = None
+        out["unknown_abi_auto_reaped"] = he._children_auto_reaped()
+        if hasattr(he, "_libc_waitid"):
+            he._WAITID = None
+            out["unknown_abi_waitid"] = bool(he._libc_waitid())
+        platform.machine = real_machine
+        he._SIGACTION = None
+        out["known_abi_auto_reaped"] = he._children_auto_reaped()
+        if hasattr(he, "_libc_waitid"):
+            he._WAITID = None
+            out["known_abi_waitid"] = bool(he._libc_waitid())
+elif case == "autoreaped-at-start":  # GPT's fifth review: the keeper starts while the kernel reaps children at exit,
+    # exits and is reaped, then the disposition is restored before the supervisor kills its group; with this process's
+    # waitid, and without it as on macOS (whose Python has none)
+    variants = [("as-is", he.os)] + ([("no-waitid", NoWaitid())] if hasattr(os, "waitid") else [])
+    out["ways"] = {}
+    for how, set_it in disposition_ways().items():
+        for variant, he_os in variants:
+            he.os = he_os
+            set_it()
+            keeper = Child(["true"], start_new_session=True)
+            watch = he._ExitWatch(keeper)
+            res = {"kernel_reaped": reaped_by_kernel(keeper.pid)}
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)  # restored, SA_NOCLDWAIT cleared with it
+            before = len(calls)
+            res["owns"] = he._owns_unreaped(keeper, watch)
+            res["kill"] = he._kill_keeper_group(keeper, watch, None)
+            res["killpg"] = calls[before:]
+            watch.close()
+            # The fresh-context review of the fifth-round fixes: a keeper held from its start, reaped by the kernel
+            # while the disposition is changed mid-run, then restored. A reaped child stays unlisted to waitid, also
+            # to libc's (macOS, whose Python has none; here without os.waitid). `live` shows the check is not vacuous.
+            keeper, live = Child(["sleep", "0.3"], start_new_session=True), Child(["sleep", "30"], start_new_session=True)
+            mid = {"held_at_start": getattr(keeper, "held", None)}
+            set_it()
+            mid["kernel_reaped"] = reaped_by_kernel(keeper.pid)
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            before = len(calls)
+            mid["owns"] = he._owns_unreaped(keeper)
+            mid["kill"] = he._kill_keeper_group(keeper, None, None)
+            mid["killpg"] = calls[before:]
+            mid["live_owned"] = he._owns_unreaped(live)
+            live.kill()
+            live.wait()
+            he.os = os
+            out["ways"][f"{how}/{variant}"] = res
+            out.setdefault("mid_run", {})[f"{how}/{variant}"] = mid
+elif case == "replaced":  # GPT's fifth review, as PID 1 of a pid namespace of its own: the keeper starts while SIGCHLD
+    # is ignored, sends its own pidfd, and the kernel reaps it at its exit; another child of this process takes its pid
+    # before the supervisor kills the keeper's group. 01384eb opened the keeper's pidfd by pid after starting it
+    # (_child_pidfd): a reap in that window is made to happen first here.
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    mine, theirs = socket.socketpair()
+    hello = ("import json, os, socket, sys\n"
+             "fd = os.pidfd_open(os.getpid())\n"
+             "line = (json.dumps({'keeper': os.getpid(), 'fds': 1}) + '\\n').encode()\n"
+             "socket.send_fds(socket.socket(fileno=int(sys.argv[1])), [line], [fd])\n")
+    keeper = Child([sys.executable, "-c", hello, str(theirs.fileno())], start_new_session=True,
+                   pass_fds=(theirs.fileno(),))
+    theirs.close()
+    watch = he._ExitWatch(keeper)
+    reports = he._Reports(mine)
+    out["hello"] = (reports.next(time.monotonic() + 30) or {}).get("keeper") == keeper.pid
+    sent_fd = reports.take_fd() if hasattr(reports, "take_fd") else None
+    out["kernel_reaped"] = reaped_by_kernel(keeper.pid)
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    with open("/proc/sys/kernel/ns_last_pid", "w") as f:
+        f.write(str(keeper.pid - 1))
+    other = subprocess.Popen(["sleep", "30"], start_new_session=True)  # this process's child, with the keeper's pid
+    out["reused"] = other.pid == keeper.pid
+    keeper_fd = he._child_pidfd(keeper) if hasattr(he, "_child_pidfd") else sent_fd
+    out["owns"] = he._owns_unreaped(keeper, watch)
+    out["kill"] = he._kill_keeper_group(keeper, watch, keeper_fd)
+    time.sleep(0.3)
+    out["other_alive"] = other.poll() is None
+    other.kill()
+    other.wait()
+elif case == "group-outcomes":  # GPT's fifth review: what a group signal did is returned, and a refusal is not swallowed
+    def fake_killpg(error, xnu=False):  # records; a probe (0) is real, any other signal raises `error` or is not sent
+        refused = []  # xnu: once a signal is refused, the probe is too, as XNU answers both alike (killpg1)
+        def f(pgid, sig):
+            calls.append([pgid, int(sig)])
+            if sig == 0 and not refused:
+                return real_killpg(pgid, sig)
+            if error is not None:
+                if xnu:
+                    refused.append(sig)
+                raise error
+        return f
+    eperm, esrch = PermissionError(errno.EPERM, "injected"), ProcessLookupError(errno.ESRCH, "injected")
+    he.os.killpg = fake_killpg(eperm)
+    out["denied"] = he._signal_group(424242, signal.SIGKILL)
+    he.os.killpg = fake_killpg(esrch)
+    out["empty"] = he._signal_group(424242, signal.SIGKILL)
+    he.os.killpg = killpg
+    plain = subprocess.Popen(["sleep", "30"], start_new_session=True)  # not a _Child: never held
+    before = len(calls)
+    out["plain"] = he._signal_group_unreaped(plain, signal.SIGKILL)
+    out["plain_killpg"] = calls[before:]
+    plain.kill()
+    plain.wait()
+    he._subreaper = False  # the keeper without a subreaper (macOS; Linux forced)
+    proc = Child(["sleep", "30"], start_new_session=True)  # the command, which leads its group
+    out["pid"] = proc.pid
+    he.os.killpg = fake_killpg(eperm, xnu=not he.LINUX)  # Linux's probe is /proc; macOS's is killpg(0)
+    out["refused"] = he._terminate_posix(proc, 0.3)
+    out["refused_killpg"] = [c for c in calls if c[0] == proc.pid]
+    real_members = he._group_has_members
+    he._group_has_members = lambda pgid: None  # as where /proc is another pid namespace's
+    out["refused_unchecked"] = he._terminate_posix(proc, 0.3)
+    he.os.killpg = fake_killpg(esrch)
+    out["empty_unchecked"] = he._terminate_posix(proc, 0.3)
+    he.os.killpg = fake_killpg(None)
+    real_owns = he._owns_unreaped
+    def losing():  # held at the start and at SIGTERM, lost before SIGKILL
+        checks = []
+        def owns(proc, watch=None, pidfd=None):
+            checks.append(1)
+            return len(checks) <= 2 and real_owns(proc, watch, pidfd)
+        return owns
+    he._owns_unreaped = losing()
+    out["lost"] = he._terminate_posix(proc, 0.3)  # no member can be checked
+    he._group_has_members = real_members
+    he._owns_unreaped = losing()
+    out["lost_checked"] = he._terminate_posix(proc, 0.3)  # members checked: the group still has one after SIGTERM
+    he._owns_unreaped = real_owns
+    he.os.killpg = fake_killpg(eperm)
+    out["keeper_denied"] = he._kill_keeper_group(proc, None, None)
+    he.os.killpg = killpg
+    if he._pidfds():
+        fd = os.pidfd_open(proc.pid)
+        real_send = he.signal.pidfd_send_signal
+        def refuse(fd, sig, info=None, flags=0):
+            raise PermissionError(errno.EPERM, "injected")
+        he.signal.pidfd_send_signal = refuse
+        out["keeper_pidfd_denied"] = he._kill_keeper_group(proc, None, fd)
+        out["command_denied"] = he._signal_command_group(types.SimpleNamespace(pidfd=fd, pgid=proc.pid), signal.SIGKILL)
+        he.signal.pidfd_send_signal = real_send
+        os.close(fd)
+    proc.kill()
+    proc.wait()
+elif case == "proc-ours":  # whether host_execution takes this process's /proc for its own pid namespace's
+    out["ours"] = he._proc_is_ours() if hasattr(he, "_proc_is_ours") else None
+elif case == "proc-namespace":  # GPT's fourth review: PID 1 of a pid namespace whose /proc is its parent namespace's
+    # The test gives host pids K and X, X a child of K there. Here the keeper's stand-in gets pid K, and an unrelated
+    # process, this process's child, gets pid X: a scan of the parent's /proc lists X as the stand-in's child.
+    k, x = map(int, open(os.path.join(d, "hostpids")).read().split())
+    out["ours"] = he._proc_is_ours() if hasattr(he, "_proc_is_ours") else None
+    def spawn_at(pid, argv, **kw):
+        with open("/proc/sys/kernel/ns_last_pid", "w") as f:  # this namespace's, through the parent's /proc
+            f.write(str(pid - 1))
+        return subprocess.Popen(argv, **kw)
+    other = spawn_at(x, ["sleep", "30"])
+    stand_in = ("import json, signal, sys, types; sys.path.insert(0, sys.argv[1]); import host_execution as he\n"
+                "sub = he._become_subreaper()\n"
+                "found = he._signal_descendants(signal.SIGKILL, types.SimpleNamespace(pid=-1))\n"
+                "print(json.dumps({'subreaper': bool(sub), 'found': found}))\n")
+    keeper = spawn_at(k, [sys.executable, "-c", stand_in, sys.argv[1]], stdout=subprocess.PIPE, text=True)
+    out["placed"] = [keeper.pid, other.pid] == [k, x]
+    out["keeper"] = json.loads(keeper.communicate(timeout=60)[0])
+    time.sleep(0.3)
+    out["other_alive"] = other.poll() is None
+    other.kill()
+    other.wait()
+elif case == "proc-namespace-run":  # the same namespace, end to end: a timeout's cleanup without a scan
+    r = he.run([sys.executable, tree, d, "plain"], 3.0, grace_s=1.0)
+    out["timed_out"], out["cleanup"], out["detail"] = r.timed_out, r.cleanup, r.cleanup_detail
+    pids = [wait_file("child.pid"), wait_file("grandchild.pid")]
+    time.sleep(0.5)
+    while True:  # this process is the namespace's init: what was killed and orphaned is its zombie to reap
+        try:
+            if os.waitpid(-1, os.WNOHANG)[0] == 0:
+                break
+        except ChildProcessError:
+            break
+    left = []
+    for pid in pids:
+        try:
+            os.kill(pid, 0)
+            left.append(pid)
+        except ProcessLookupError:
+            pass
+    out["left"] = left
+elif case == "killall-empty-scan":  # the supervisor's death: one scan misses a child the kernel still reports
+    import host_keeper
+    he._become_subreaper()
+    child = subprocess.Popen(["sleep", "30"])
+    real_sweep, sweeps = he._signal_descendants, []
+    def sweep(sig, command):
+        sweeps.append(1)
+        return [] if len(sweeps) == 1 else real_sweep(sig, command)
+    he._signal_descendants = sweep
+    host_keeper._kill_all(child)
+    out["sweeps"], out["child_rc"] = len(sweeps), child.poll()
+    if child.returncode is None:
+        child.kill()
+elif case == "watch":  # the exit watch learns an exit and its status, and reaps nothing
+    late = subprocess.Popen([sys.executable, "-c", "raise SystemExit(5)"])
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.5); raise SystemExit(7)"])
+    k = subprocess.Popen(["sleep", "30"])
+    wp, wk = he._ExitWatch(p), he._ExitWatch(k)
+    out["available"], out["running"] = wp.available and wk.available, wp.poll()
+    os.kill(k.pid, signal.SIGKILL)
+    deadline = time.monotonic() + 30
+    while not (wp.poll() and wk.poll()) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    out["status"], out["killed_status"] = wp.status, wk.status
+    out["unreaped"] = p.returncode is None and k.returncode is None
+    out["rc"], out["killed_rc"] = p.wait(timeout=10), k.wait(timeout=10)
+    time.sleep(1.0)  # `late` exited long ago: its watch begins after its exit
+    wl = he._ExitWatch(late)
+    out["late_exited"], out["late_status"] = wl.poll(), wl.status
+    out["late_rc"] = late.wait(timeout=10)
+out["killpg"] = calls
+print(json.dumps(out))
+'''
+
+
+# Run as PID 1 of a new pid namespace: whether the next pid can be chosen there (/proc/sys/kernel/ns_last_pid), as R7
+# and R13 need. Prints the pid the kernel gave after 99 was written.
+CHOOSE_PID = r'''
+import subprocess
+with open("/proc/sys/kernel/ns_last_pid", "w") as f:
+    f.write("99")
+p = subprocess.Popen(["true"])
+p.wait()
+print(p.pid)
+'''
+
+
+@unittest.skipIf(WINDOWS, "process groups are POSIX")
+class GroupIdReuse(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="wd-reuse-"))
+        (self.dir / "tree.py").write_text(TREE, encoding="utf-8")
+        (self.dir / "reuse.py").write_text(REUSE, encoding="utf-8")
+        self.pids: list[int] = []
+
+    def tearDown(self):
+        for pid in self.pids:
+            kill_quietly(pid)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def no_pid_namespace(self, why: str) -> None:
+        """R7, R13 and R15 skip where a pid namespace cannot be made or used, unless HOLDSHORT_REQUIRE_PIDNS=1 says that
+        it can here (CI's Linux watchdog job, which allows unprivileged user namespaces): then that is a failure. A
+        missing unshare goes through here too (GPT's fifth review of #175: a decorator skipped it before)."""
+        if os.environ.get("HOLDSHORT_REQUIRE_PIDNS") == "1":
+            self.fail(f"HOLDSHORT_REQUIRE_PIDNS=1, but {why}")
+        self.skipTest(why)
+
+    def need_unshare(self) -> None:
+        if not shutil.which("unshare"):
+            self.no_pid_namespace("unshare is not installed")
+
+    def need_chosen_pids(self, prefix: tuple[str, ...]) -> None:
+        """Two capabilities are probed before a case that reuses pids, and only their absence skips (GPT's fourth review
+        of #175): a pid namespace of the test's own, and choosing the next pid in it. Once both are shown, a case that
+        does not give the chosen pid fails."""
+        self.need_unshare()
+        probe = subprocess.run([*prefix, sys.executable, "-c", "pass"], capture_output=True, text=True, timeout=60)
+        if probe.returncode != 0:
+            self.no_pid_namespace(f"no pid namespace here: {probe.stderr.strip()[-200:]}")
+        probe = subprocess.run([*prefix, sys.executable, "-c", CHOOSE_PID], capture_output=True, text=True, timeout=60)
+        if probe.returncode != 0 or probe.stdout.split() != ["100"]:
+            self.no_pid_namespace(f"the next pid cannot be chosen in a pid namespace here: {(probe.stdout + probe.stderr)[-300:]}")
+
+    def case(self, name: str, old_kernel: bool = False, prefix: tuple[str, ...] = ()) -> dict:
+        env = dict(os.environ, OLD_KERNEL="1" if old_kernel else "0")
+        for f in ("child.pid", "grandchild.pid", "deep.pid", "unrelated.pid", "keeper.pid"):
+            (self.dir / f).unlink(missing_ok=True)
+        done = subprocess.run([*prefix, sys.executable, str(self.dir / "reuse.py"), str(ROOT / "tools"), str(self.dir),
+                               str(self.dir / "tree.py"), name], capture_output=True, text=True, timeout=120, env=env)
+        # a case in a pid namespace of its own (a prefix) writes that namespace's pids, which name other processes here;
+        # whatever it started ends with the namespace's first process
+        for f in () if prefix else ("child.pid", "grandchild.pid", "deep.pid", "unrelated.pid"):
+            try:
+                self.pids.append(int((self.dir / f).read_text()))
+            except (OSError, ValueError):
+                pass
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return json.loads(done.stdout.strip().splitlines()[-1])
+
+    @unittest.skipUnless(LINUX, "the subreaper is Linux")
+    def test_r1_linux_cleanup_signals_no_group_id_after_the_leader_is_reaped(self):
+        for name in ("exit", "timeout"):
+            with self.subTest(name):
+                r = self.case(name)
+                self.assertEqual(r["cleanup"], "verified", r)
+                self.assertEqual([c for c in r["killpg"] if c[1] != 0], [], f"a process group id was signalled: {r}")
+                self.assertTrue(gone_within(self.pids[-1], 10), "the setsid descendant survived the cleanup")
+
+    @unittest.skipUnless(LINUX, "the subreaper and /proc are Linux")
+    def test_r2_linux_a_process_the_scan_misplaces_is_not_signalled(self):
+        r = self.case("misplaced")
+        self.assertTrue(r["under_descendant"], f"a process listed under a descendant, but not its child, was signalled: {r}")
+        self.assertTrue(r["under_keeper"], f"a process listed as the keeper's child, but not its child, was signalled: {r}")
+        self.assertEqual(r["child_rc"], -15, r)
+
+    def test_r3_no_group_signal_when_the_keeper_is_silent_after_the_commands_exit(self):
+        r = self.case("unreported")
+        self.assertEqual(r["cleanup"], "failed", r)
+        self.assertEqual(r["killpg"], [], f"the supervisor signalled a process group after the command had exited: {r}")
+        self.assertIn("nothing was signalled", r["detail"])
+
+    def test_r4_without_a_subreaper_a_reaped_commands_group_id_is_never_used(self):
+        r = self.case("nosubreaper-reaped")
+        for key in ("exit", "timeout"):
+            cleanup, detail = r[key]
+            self.assertEqual(cleanup, "failed", r)
+            self.assertIn("nothing was signalled", detail)
+        self.assertEqual(r["killpg"], [], f"the reaped command's group id was probed or signalled: {r}")
+        self.assertTrue(r["grand_alive"], r)  # what the reason says may still run
+
+    def test_r4b_without_a_subreaper_an_unreaped_commands_group_is_cleaned(self):
+        r = self.case("nosubreaper-unreaped")
+        self.assertTrue(r["watch_began_before_exit"], f"the exit watch began after the command's exit: {r}")
+        self.assertTrue(r["exited"] and r["unreaped"], f"the exit watch did not see the exit, or reaped: {r}")
+        self.assertEqual(r["status"], 0, r)
+        self.assertEqual(r["cleanup"], "not-verified", r)
+        self.assertIn("were left and killed", r["detail"])
+        self.assertFalse(r["grand_alive"], f"the member left in the command's group survived: {r}")
+        self.assertEqual(r["rc"], 0, r)
+        self.assertTrue(r["killpg"] and all(c[0] == r["pgid"] for c in r["killpg"]), r)
+
+    def test_r5_no_group_signal_when_the_keeper_reaped_the_command_and_ended_unreported(self):
+        for old in ((False, True) if LINUX else (False,)):
+            with self.subTest(old_kernel=old):
+                r = self.case("reaped-unreported", old)
+                self.assertEqual(r["cleanup"], "failed", r)
+                self.assertEqual(r["killpg"], [], f"the supervisor signalled the reaped command's group id: {r}")
+                expected = ("exited" if old else ("empty", "exited")) if LINUX else ("unavailable",)
+                self.assertIn(r["outcome"], expected, r)
+                self.assertTrue(r["descendant_alive"], f"the setsid descendant was signalled: {r}")
+                self.assertTrue("nothing was signalled" in r["detail"] or "had no member left" in r["detail"], r)
+
+    @unittest.skipUnless(LINUX, "pidfds are Linux")
+    def test_r6_linux_the_fallback_kills_through_the_pidfd_and_never_by_group_id(self):
+        for old in (False, True):
+            with self.subTest(old_kernel=old):
+                r = self.case("alive", old)
+                self.assertEqual(r["killpg"], [], f"a process group id was signalled: {r}")
+                self.assertEqual(r["command_rc"], -9, r)
+                if old:
+                    self.assertFalse(r["group_flag"], r)
+                if r["group_flag"]:  # Linux 6.9 or later: the command's own group, through its pidfd
+                    self.assertEqual(r["outcome"], "sent", r)
+                    self.assertFalse(r["member_alive"], f"the command's group survived: {r}")
+                else:  # an older kernel (simulated when old): the command alone; the reason says its group may run
+                    self.assertEqual(r["outcome"], "command", r)
+                    self.assertTrue(r["member_alive"], r)
+                r = self.case("member-after-reap", old)
+                self.assertEqual(r["killpg"], [], f"a process group id was signalled: {r}")
+                if r["group_flag"]:  # reached after the command was reaped
+                    self.assertEqual(r["outcome"], "sent", r)
+                    self.assertFalse(r["member_alive"], r)
+                else:
+                    self.assertEqual(r["outcome"], "exited", r)
+                    self.assertTrue(r["member_alive"], r)
+
+    @unittest.skipUnless(LINUX, "pid namespaces are Linux")
+    def test_r7_linux_a_group_that_took_the_reaped_commands_id_is_left_alone(self):
+        prefix = ("unshare", "-rpf", "--mount-proc")
+        self.need_chosen_pids(prefix)
+        for old in (False, True):
+            with self.subTest(old_kernel=old):
+                r = self.case("reuse", old, prefix)
+                self.assertTrue(r["reused"], f"the kernel did not give the old id again, though it gave a chosen pid: {r}")
+                self.assertTrue(r["probe_finds_a_group"], r)  # what a numeric check would have found
+                self.assertTrue(r["other_alive"], f"the unrelated group that took the id was killed: {r}")
+                self.assertIn(r["outcome"], ("empty", "exited"), r)
+                self.assertEqual(r["killpg"], [], r)
+
+    @unittest.skipUnless(LINUX, "the subreaper and /proc are Linux")
+    def test_r8_linux_without_pidfds_only_the_keepers_children_are_signalled_by_pid(self):
+        r = self.case("nopidfd")
+        self.assertFalse(r["pidfds"], r)
+        self.assertEqual(r["child_rc"], -9, r)
+        self.assertTrue(r["deep_alive"], f"a descendant that is not the keeper's child was signalled by pid: {r}")
+        self.assertEqual(r["cleanup_deep"], "verified", r)
+        self.assertFalse(r["deep_alive_after_sweep"], f"the sweep did not reach the re-parented descendant: {r}")
+        self.assertEqual(r["cleanup"], "verified", r)
+        self.assertFalse(r["setsid_alive"], r)
+
+    def test_r9_the_supervisor_kills_only_through_the_pidfd_the_keeper_sent(self):
+        for old in ((False, True) if LINUX else (False,)):
+            with self.subTest(old_kernel=old):
+                r = self.case("keeper-killed", old)
+                self.assertEqual(r["opened_by_pid"], [], f"the supervisor opened a pidfd by pid for another process: {r}")
+                if LINUX:  # the keeper's group is killed through the pidfd the keeper sent for itself (GPT's fifth review)
+                    self.assertTrue(r["keeper_fd_used"] and all(r["keeper_fd_used"]), r)
+                self.assertIn("the keeper ended while the command ran", r["error"] or "", r)
+                self.assertTrue(r["keeper_kill_named"], f"the reason does not say what was done to the keeper's group: {r}")
+                self.assertEqual([c for c in r["killpg"] if c[0] == r["child"]], [], f"the command's group id was signalled: {r}")
+                if not LINUX:  # no pidfd: nothing is sent, and the reason says so
+                    self.assertIn("nothing was signalled", r["error"])
+                    self.assertTrue(r["command_alive"] and r["member_alive"], f"something was signalled: {r}")
+                elif r["group_flag"]:
+                    self.assertIn("SIGKILL was sent to the command's process group", r["error"])
+                    self.assertIn("that every member died was not checked", r["error"])
+                    self.assertFalse(r["command_alive"] or r["member_alive"], f"the command's group survived: {r}")
+                else:
+                    self.assertIn("SIGKILL was sent to the command itself", r["error"])
+                    self.assertFalse(r["command_alive"], r)
+                    self.assertTrue(r["member_alive"], r)
+
+    @unittest.skipUnless(LINUX, "the subreaper is Linux")
+    def test_r10_linux_the_supervisor_death_sweep_does_not_stop_at_an_empty_scan(self):
+        r = self.case("killall-empty-scan")
+        self.assertEqual(r["child_rc"], -9, f"the sweep stopped at a scan that missed a child: {r}")
+        self.assertGreaterEqual(r["sweeps"], 2, r)
+
+    def test_r11_the_exit_watch_learns_an_exit_without_reaping(self):
+        r = self.case("watch")
+        self.assertTrue(r["available"], r)
+        self.assertFalse(r["running"], r)
+        self.assertEqual((r["status"], r["killed_status"]), (7, -9), r)
+        self.assertTrue(r["unreaped"], r)
+        self.assertEqual((r["rc"], r["killed_rc"]), (7, -9), f"the watch reaped a child: {r}")
+        self.assertTrue(r["late_exited"], r)
+        # Linux reads a zombie's status; macOS's kqueue cannot attach to a process already exiting, so it says so
+        self.assertIn(r["late_status"], (5,) if LINUX else (5, None), r)
+        self.assertEqual(r["late_rc"], 5, f"the watch reaped a child that had exited before it began: {r}")
+
+    def test_r12_the_supervisor_signals_no_keeper_group_id_once_something_else_reaped_the_keeper(self):
+        for old in ((False, True) if LINUX else (False,)):
+            with self.subTest("SIGCHLD ignored, end to end", old_kernel=old):
+                r = self.case("keeper-autoreaped", old)
+                self.assertIn("the keeper ended while the command ran", r["error"] or "", r)
+                self.assertEqual([c for c in r["killpg"] if c[0] == r["keeper"]], [],
+                                 f"the keeper's group id was signalled after the kernel reaped the keeper: {r}")
+                self.assertEqual([c for c in r["killpg"] if c[0] == r["child"]], [], f"the command's group id was signalled: {r}")
+                if LINUX and pidfd_kill_reach() != "none":  # the command is still killed through the keeper's pidfd
+                    self.assertFalse(r["command_alive"], r)
+            # macOS too, whose Python has no waitid: libc's shows the reap (the fresh-context review of the
+            # fifth-round fixes; 3f2101d skipped this there, as it did not look)
+            with self.subTest("reaped behind Popen's back", old_kernel=old):
+                r = self.case("keeper-reaped-elsewhere", old)
+                self.assertIsNone(r["returncode"], r)  # what the supervisor used to trust
+                self.assertEqual(r["killpg"], [], f"the reaped keeper's group id was signalled: {r}")
+                self.assertFalse(r["owns"], r)
+                self.assertTrue(r["lost"], r)
+                self.assertIn(r["kill"], ("empty", "nothing"), r)
+
+    def test_r12b_no_keeper_group_id_while_the_kernel_reaps_children_at_exit(self):
+        for old in ((False, True) if LINUX else (False,)):
+            with self.subTest(old_kernel=old):
+                r = self.case("sigchld-ignored", old)
+                self.assertTrue(r["python"]["getsignal_says_ignored"], r)
+                self.assertFalse(r["native"]["getsignal_says_ignored"], r)  # what signal.getsignal alone would miss
+                for how in ("python", "native", "nocldwait"):
+                    got = r[how]
+                    self.assertTrue(got["kernel_reaped_at_exit"], f"{how}: the kernel did not reap a child at exit: {r}")
+                    self.assertFalse(got["owns"], f"{how}: a keeper the kernel will reap at exit was taken as held: {r}")
+                    self.assertEqual(got["killpg"], [], f"{how}: the keeper's group id was signalled: {r}")
+                    self.assertEqual(got["kill_without_pidfd"], "nothing", r)
+                    if LINUX:  # through the keeper's pidfd: its group from 6.9, else the keeper alone
+                        self.assertEqual(got["kill"], "keeper" if old or pidfd_kill_reach() == "command" else "pidfd-group", r)
+                    self.assertFalse(got["seen_owns"], r)
+                    self.assertTrue(got["seen_running"], r)
+                    self.assertFalse(got["seen_owned_after_reset"], f"{how}: a child seen while the kernel reaped at exit "
+                                     f"was taken as held again: {r}")
+                    self.assertTrue(got["probe_running"] and got["probe_owned"],
+                                    f"{how}: a child started after the reset was not taken as held: {r}")
+                self.assertTrue(r["unknown_abi_auto_reaped"], f"an unverified struct sigaction was read: {r}")
+                self.assertFalse(r["known_abi_auto_reaped"], r)
+                self.assertFalse(r["unknown_abi_waitid"], f"libc's waitid was loaded on an unverified ABI: {r}")
+                self.assertTrue(r["known_abi_waitid"], r)
+
+    def test_r14_a_keeper_started_while_children_are_reaped_at_exit_is_never_signalled_by_its_id(self):
+        r = self.case("autoreaped-at-start")
+        variants = ("as-is", "no-waitid") if LINUX else ("as-is",)
+        self.assertEqual(sorted(r["ways"]), sorted(f"{how}/{v}" for how in ("python", "native", "nocldwait") for v in variants), r)
+        for key, got in r["ways"].items():
+            self.assertTrue(got["kernel_reaped"], f"{key}: the kernel did not reap the keeper at its exit: {r}")
+            self.assertFalse(got["owns"], f"{key}: a keeper reaped at its exit was taken as held after the reset: {r}")
+            self.assertEqual(got["killpg"], [], f"{key}: the reaped keeper's group id was signalled: {r}")
+            self.assertEqual(got["kill"], "nothing", r)
+        self.assertEqual(sorted(r["mid_run"]), sorted(r["ways"]), r)
+        for key, got in r["mid_run"].items():  # held from its start, reaped by the kernel mid-run, then restored
+            self.assertTrue(got["held_at_start"] and got["kernel_reaped"], f"{key}: {r}")
+            self.assertTrue(got["live_owned"], f"{key}: a child still held and running was not taken as held: {r}")
+            self.assertFalse(got["owns"], f"{key}: a keeper the kernel reaped mid-run was taken as held after the reset: {r}")
+            self.assertEqual(got["killpg"], [], f"{key}: the reaped keeper's group id was signalled: {r}")
+            self.assertEqual(got["kill"], "nothing", r)
+
+    @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
+    def test_r15_linux_a_child_that_took_an_autoreaped_keepers_pid_is_never_signalled(self):
+        prefix = ("unshare", "-rpf", "--mount-proc")
+        self.need_chosen_pids(prefix)
+        for old in (False, True):
+            with self.subTest(old_kernel=old):
+                r = self.case("replaced", old, prefix)
+                self.assertTrue(r["hello"] and r["kernel_reaped"], r)
+                self.assertTrue(r["reused"], f"the kernel did not give the keeper's pid again, though it gave a chosen pid: {r}")
+                self.assertTrue(r["other_alive"], f"the child that took the keeper's pid was killed: {r}")
+                self.assertFalse(r["owns"], r)
+                self.assertIn(r["kill"], ("empty", "nothing"), r)
+                self.assertEqual(r["killpg"], [], r)
+
+    def test_r16_a_group_signal_says_what_it_did_and_a_refusal_is_never_success(self):
+        r = self.case("group-outcomes")
+        self.assertEqual((r["denied"], r["empty"], r["plain"]), ("denied", "empty", "not-held"), r)
+        self.assertEqual(r["plain_killpg"], [], f"a child not held from its start was signalled by its group id: {r}")
+        if LINUX:  # a member this process may not signal is there: a failure
+            self.assertEqual(r["refused"][0], "failed", r)
+            self.assertIn("the kernel refused the signal to them (EPERM)", r["refused"][1])
+        else:  # XNU then answers the probe alike: no member that the keeper can signal is left
+            self.assertEqual(r["refused"][0], "not-verified", r)
+            self.assertIn("no member of the command's process group that the keeper can signal is left", r["refused"][1])
+            self.assertIn([r["pid"], int(signal.SIGTERM)], r["refused_killpg"], r)
+        # the namespace path (Linux only), here on both
+        self.assertEqual(r["refused_unchecked"][0], "failed", r)
+        self.assertIn("the kernel refused SIGTERM to the command's process group", r["refused_unchecked"][1])
+        self.assertEqual(r["empty_unchecked"][0], "not-verified", r)
+        self.assertIn("found no process left in the command's process group", r["empty_unchecked"][1])
+        for key in ("lost", "lost_checked"):  # SIGTERM was sent: not "nothing was signalled"
+            self.assertEqual(r[key][0], "failed", r)
+            self.assertIn(f"SIGTERM was sent to the command's process group {r['pid']}, then SIGKILL was not sent: the "
+                          "keeper could no longer show that it held the command unreaped", r[key][1])
+            self.assertNotIn("nothing was signalled", r[key][1])
+        self.assertEqual(r["keeper_denied"], "denied", r)
+        if LINUX and pidfd_kill_reach() != "none":
+            self.assertEqual((r["keeper_pidfd_denied"], r["command_denied"]), ("denied", "denied"), r)
+
+    @unittest.skipUnless(LINUX, "pid namespaces and /proc are Linux")
+    def test_r13_linux_nothing_a_scan_of_another_pid_namespaces_proc_finds_is_signalled(self):
+        self.assertTrue(self.case("proc-ours")["ours"], "this process's /proc was not taken for its own")
+        self.need_unshare()
+        mounted = ("unshare", "-rpf", "--mount-proc")
+        inherited = ("unshare", "-rpf")  # no /proc of its own: the parent namespace's is the one mounted
+        probe = subprocess.run([*inherited, sys.executable, "-c", "pass"], capture_output=True, text=True, timeout=60)
+        if probe.returncode != 0:
+            self.no_pid_namespace(f"no pid namespace here: {probe.stderr.strip()[-200:]}")
+        self.assertTrue(self.case("proc-ours", prefix=mounted)["ours"], "a namespace's own /proc was not taken for its own")
+        self.assertFalse(self.case("proc-ours", prefix=inherited)["ours"], "the parent namespace's /proc was taken for its own")
+        probe = subprocess.run([*inherited, sys.executable, "-c", CHOOSE_PID], capture_output=True, text=True, timeout=60)
+        if probe.returncode != 0 or probe.stdout.split() != ["100"]:
+            self.no_pid_namespace(f"the next pid cannot be chosen in a pid namespace here: {(probe.stdout + probe.stderr)[-300:]}")
+        helper = subprocess.Popen([sys.executable, "-c", "import subprocess, time\n"
+                                   "c = subprocess.Popen(['sleep', '60'])\nprint(c.pid, flush=True)\ntime.sleep(60)"],
+                                  stdout=subprocess.PIPE, text=True)
+        x = None
+        try:
+            x = int(helper.stdout.readline())
+            (self.dir / "hostpids").write_text(f"{helper.pid} {x}")
+            r = self.case("proc-namespace", prefix=inherited)
+        finally:  # each pid only while it is held: X is the helper's unreaped child until the helper is reaped
+            if x is not None:
+                kill_quietly(x)
+            helper.kill()
+            helper.wait()
+            helper.stdout.close()
+        self.assertTrue(r["placed"], f"the namespace did not give the chosen pids: {r}")
+        self.assertTrue(r["other_alive"], f"a process that another namespace's /proc listed as the keeper's child was killed: {r}")
+        self.assertEqual(r["keeper"], {"subreaper": False, "found": []}, r)
+        r = self.case("proc-namespace-run", prefix=inherited)
+        self.assertTrue(r["timed_out"], r)
+        self.assertEqual(r["cleanup"], "not-verified", r)
+        self.assertIn("whether a member is left cannot be checked", r["detail"])
+        self.assertIn("/proc shows another pid namespace's processes", r["detail"])
+        self.assertEqual(r["left"], [], f"the command's group outlived the cleanup: {r}")
 
 
 if __name__ == "__main__":

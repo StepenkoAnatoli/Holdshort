@@ -33,12 +33,17 @@ Added after GPT's review of #164:
        task as "outcome unknown" (exit 2), kills the command, and a second invocation does not start it again. Before,
        the watchdog took any OSError for "nothing ran": exit 3, the in-flight mark cleared, and the task free to run.
   F11. POSIX: a keeper that reports late (after the deadline) and then never answers: the run still returns within
-       six grace periods of the deadline, reports the cleanup failed, and the command's group is killed.
+       six grace periods of the deadline, and reports the cleanup failed. On Linux the kill goes through the pidfd the
+       keeper sent with the pid, as the real keeper does: from 6.9 SIGKILL is sent to the command's group, and the
+       detail says that every member's death was not checked (GPT's fourth review); on an older kernel
+       the command alone, and its grandchild still runs and the detail says so (the kernel probed, pidfd_kill_reach).
+       On macOS there is no pidfd, so nothing is sent: the command and its grandchild still run when the run returns,
+       and the detail says so (GPT's second and third reviews of #175).
   F12. Windows: the kill-on-close limit cannot be cleared after a normal exit: the result says so in its note, and the
        detached child the job then ends is indeed gone; through the watchdog, the note is printed (third review).
   F13. Before anything runs, every failure is LaunchError (or FileNotFoundError), never another OSError (third review):
-       POSIX, the keeper's second pipe cannot be made (the first one is closed, no descriptor leaks); Windows, the
-       suspended command cannot be created (PermissionError).
+       POSIX, the keeper's control pipe cannot be made (the report socketpair made before it is closed, no descriptor
+       leaks); Windows, the suspended command cannot be created (PermissionError).
 """
 from __future__ import annotations
 
@@ -49,6 +54,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -57,7 +63,7 @@ TOOLS = ROOT / "tools"
 WINDOWS = os.name == "nt"
 LINUX = sys.platform.startswith("linux")
 sys.path.insert(0, str(TOOLS))
-from test_watchdog_containment import TREE, alive, gone_within, kill_quietly  # noqa: E402
+from test_watchdog_containment import TREE, alive, gone_within, kill_quietly, pidfd_kill_reach  # noqa: E402
 
 # runs in a child process: host_execution with the injection the case names, then prints the result as JSON
 HARNESS = r'''
@@ -97,19 +103,21 @@ if case == "missing-keeper":
 if case == "late-keeper":  # starts the command in its own session, reports half a grace period after the deadline, then
     fake = os.path.join(d, "late_keeper.py")  # ignores SIGTERM and never reads its control pipe
     with open(fake, "w") as f:
-        f.write("import json, os, signal, subprocess, sys, time\n"
+        f.write("import json, os, signal, socket, subprocess, sys, time\n"
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
                 "p = subprocess.Popen(sys.argv[5:], start_new_session=True)\n"
+                "fds = [os.pidfd_open(p.pid)] if hasattr(os, 'pidfd_open') else []\n"  # sent with the pid, as the real keeper
                 "time.sleep(3.5)\n"
-                "os.write(int(sys.argv[1]), (json.dumps({'pid': p.pid}) + '\\n').encode())\n"
+                "line = (json.dumps({'pid': p.pid, 'fds': len(fds)}) + '\\n').encode()\n"  # as he._Reports reads it
+                "socket.send_fds(socket.socket(fileno=int(sys.argv[1])), [line], fds) if fds else os.write(int(sys.argv[1]), line)\n"
                 "while True:\n"
                 "    time.sleep(1)\n")
     he.KEEPER = fake
-if case == "no-pipes":  # the second os.pipe() fails (EMFILE)
+if case == "no-pipes":  # the control pipe, made after the report socketpair, fails (EMFILE)
     real_pipe, pipes = os.pipe, []
     def pipe():
         pipes.append(1)
-        if len(pipes) == 2:
+        if len(pipes) == 1:
             raise OSError(24, "Too many open files (injected)")
         return real_pipe()
     he.os.pipe = pipe
@@ -169,8 +177,9 @@ if case == "busy":
 print(json.dumps(out))
 '''
 
-# runs in a child process: host_watchdog twice on one task; the first run's second read of the keeper's report raises
-# an OSError once the command has written its pid (an I/O error after the launch)
+# runs in a child process: host_watchdog twice on one task; the first run's third read of the keeper's report (after
+# its first line and the command's pid) raises an OSError once the command has written its pid (an I/O error after the
+# launch)
 POSTLAUNCH = r'''
 import json, os, sys, time
 sys.path.insert(0, sys.argv[1])
@@ -181,7 +190,7 @@ real = he._Reports.next
 calls = {"n": 0}
 def next_(self, until):
     calls["n"] += 1
-    if calls["n"] == 2:
+    if calls["n"] == 3:
         for _ in range(500):
             if os.path.exists(os.path.join(d, "cmd.pid")):
                 break
@@ -358,6 +367,7 @@ class Failures(unittest.TestCase):
         state = json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
         self.assertIn("outcome unknown", state["terminal_reason"])
         self.assertIn("OSError", state["terminal_reason"])
+        self.assertIn("; the keeper: ", state["terminal_reason"])  # what was done to the keeper's own group
         self.assertEqual(state["history"], [])
         self.assertNotIn("in_flight", state)
 
@@ -371,7 +381,23 @@ class Failures(unittest.TestCase):
         self.assertLessEqual(r["seconds"], 3.0 + 6 * 1.0 + 0.5, r)  # the harness: a 3 s deadline, 1 s grace periods
         child, grand = int((self.dir / "child.pid").read_text()), self.grandchild()
         self.pids.append(child)
-        self.assertTrue(gone_within(child, 10) and gone_within(grand, 10), "the command's group outlived the run")
+        if not LINUX:  # macOS: no pidfd shows that the group id is still the command's, so nothing is sent
+            self.assertIn("nothing was signalled", r["detail"])
+            self.assertTrue(alive(child) and alive(grand), "on macOS the supervisor signalled the command's group")
+            return
+        reach = pidfd_kill_reach()
+        if reach == "none":  # Linux without pidfds: nothing holds the command's id, so nothing is sent
+            self.assertIn("nothing was signalled", r["detail"])
+            return
+        self.assertTrue(gone_within(child, 10), "the command outlived the run")
+        if reach == "group":  # Linux 6.9 or later: the command's group, through its pidfd
+            self.assertIn("SIGKILL was sent to the command's process group", r["detail"])
+            self.assertIn("that every member died was not checked", r["detail"])
+            self.assertTrue(gone_within(grand, 10), "the command's group outlived the run")
+        else:  # an older kernel: the command alone, never its group id; the grandchild in its group is left, and named
+            self.assertIn("SIGKILL was sent to the command itself", r["detail"])
+            time.sleep(0.5)
+            self.assertTrue(alive(grand), "before Linux 6.9 the supervisor reached the command's group")
 
     @unittest.skipUnless(WINDOWS, "Job Objects are Windows")
     def test_f12_a_kill_on_close_limit_that_cannot_be_cleared_is_noted(self):
@@ -397,7 +423,7 @@ class Failures(unittest.TestCase):
         self.assertIsNotNone(r, "the run did not return")
         self.assertEqual(r.get("error"), "LaunchError", r)
         self.assertIn("cannot create the keeper's pipes", r["message"])
-        self.assertEqual(r["fds_leaked"], 0, "the first pipe's descriptors were left open")
+        self.assertEqual(r["fds_leaked"], 0, "the report socketpair's descriptors were left open")
         self.assertIsNone(self.grandchild(), "the command ran")
 
     @unittest.skipUnless(WINDOWS, "Job Objects are Windows")

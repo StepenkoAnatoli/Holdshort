@@ -73,12 +73,30 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
    also makes a usage error exit 3 (invalid configuration), not argparse's 2 (this tool's terminal stop). A killed
    watchdog left its tree running and its task free to run again: closed by ADR-0005 within its platform limits (a
    POSIX keeper process, the Windows Job Object's kill-on-close limit, a `<state>.lock` per task, and `in_flight` in the
-   state; proved by `tools/test_watchdog_crash.py`). Still open: `skills/holdshort/references/host-hil-policy.md` (a
-   frozen comparison policy source) still assigns descendant cleanup to the host; a normal exit can leave descendants
-   running; on macOS a descendant that left the process group survives a timeout and a watchdog's death; if the keeper
-   itself is killed, a descendant that left the command's group may run on (the task stops as `outcome unknown`); no
-   process, memory, CPU or file-descriptor limits; on Windows the state file's directory cannot be flushed, and NTFS's
-   journal is relied on for the rename (ADR-0005, "Still open").
+   state; proved by `tools/test_watchdog_crash.py`).
+
+   Decided on 2026-12-02:
+   - **D:** the frozen policy sentence in `skills/holdshort/references/host-hil-policy.md`, which assigns descendant
+     cleanup to the host, stays as written (README and ADR-0006 say why).
+   - **C:** a normal exit still leaves descendants running unless the host passes `--cleanup-on-exit` (opt-in,
+     ADR-0006, #175).
+   - **E:** resource limits follow as ADR-0007 (branch `claude/resource-limits`).
+
+   Still open: on macOS a descendant that left the process group survives a timeout, a watchdog's death and
+   `--cleanup-on-exit`. If the keeper itself is killed, a descendant that left the command's group may run on; so
+   does the command itself on macOS, and the rest of its group on Linux before 6.9. The task stops as
+   `outcome unknown`, and its reason says so. ADR-0006's rule since #175: a pid or group id is signalled only while a
+   pidfd or an unreaped process holds it, and otherwise nothing is signalled. "Unreaped" is not taken from Popen's
+   `returncode`. A hold must run without a break from before the child starts (GPT's fifth review). It also needs a
+   kernel that does not reap children at exit, both when the child starts and at each check. On Linux it also needs
+   `waitid` with `WNOWAIT`, or the keeper's own pidfd, which the keeper sends first. macOS's Python has no `waitid`,
+   so libc's is called there through ctypes. A reaped keeper stays unlisted, so a reap at any time before the check is
+   seen. Not seen: a reap between the last check and the signal, and on macOS a later child that took the keeper's
+   pid. `host_execution.run`'s contract forbids reaping others' children, and an auto-reaping disposition, during a
+   run. A `/proc` of another pid namespace is never scanned (GPT's fourth
+   review). Also open: no process, memory, CPU or
+   file-descriptor limits; on Windows the state file's directory cannot be flushed, and NTFS's journal is relied on
+   for the rename (ADR-0005, "Still open").
 7. **Second passes for build-core and fix@T3** (host-policy-8 withholds build-core, one pass, rule 2, R4-6, and every `fix@T3`, one pass at T3, rule 5.3). The owner's go is given (2026-12-02: "if enough then go"), but that day's reading (weekly 0.80) leaves Gate 4 no seven_day headroom: after the reset of 2026-12-05T18:00Z and calibration-11. Its run plan is `docs/orchestration/2026-12-02-second-passes/PLAN.md` (#173):
    - calibration-13 and -14 (`build-core` at T3, 3 profiles each) on X2-2 and U2-R8. The rubric's persistence clause
      makes both T3, so calibration-5's T1 pass pairs with neither (the owner's decision, after GPT's review);

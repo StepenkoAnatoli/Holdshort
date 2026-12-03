@@ -7,3 +7,4 @@
 | [0003](0003-rename-to-holdshort.md) | The project is renamed Holdshort; frozen records and other projects' names keep the old spelling | accepted | 2026-10-20 |
 | [0004](0004-bounded-execution-in-python.md) | Command execution is bounded and contained in Python; the reliability-first direction is the owner's to adopt | accepted for the executor; the mission change declined for now | 2026-12-01 |
 | [0005](0005-supervisor-death-and-one-supervisor-per-task.md) | A supervisor's death leaves no command running and the task stopped; one supervisor per task | accepted | 2026-12-01 |
+| [0006](0006-cleanup-after-a-normal-exit.md) | Ending what a command leaves running after a normal exit is opt-in, and its result says what was verified | accepted | 2026-12-02 |
