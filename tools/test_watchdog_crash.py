@@ -30,8 +30,10 @@ Added after the second review:
        and the task then stops as interrupted
   C6 also checks the environment: with PYTHONCOERCECLOCALE=0 under the C locale, the command sees LC_CTYPE as it would
      if started directly (the keeper's own start set it to C.UTF-8)
-  C8. POSIX: the keeper is killed while the command runs: the watchdog stops the task as "outcome unknown" (exit 2); on
-      Linux the command and its grandchild are dead within 10 s (on macOS nothing is signalled, see below)
+  C8. POSIX: the keeper is killed while the command runs: the watchdog stops the task as "outcome unknown" (exit 2). On
+      Linux 6.9 or later the command and its grandchild are dead within 10 s; on an older kernel the command is, and
+      its grandchild, in its group, still runs and the reason says so (the kernel probed, pidfd_kill_reach; see R6 and
+      R9); on macOS nothing is signalled, see below
 
 Added with --cleanup-on-exit (ADR-0006, decision C of 2026-12-02; C5 above is the default and does not change):
 
@@ -113,7 +115,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TOOL = ROOT / "tools" / "host_watchdog.py"
 sys.path.insert(0, str(ROOT / "tools"))
-from test_watchdog_containment import LINUX, TREE, WINDOWS, alive, gone_within, kill_quietly  # noqa: E402
+from test_watchdog_containment import LINUX, TREE, WINDOWS, alive, gone_within, kill_quietly, pidfd_kill_reach  # noqa: E402
 
 
 def wait_for(path: Path, seconds: float) -> bool:
@@ -374,8 +376,18 @@ class Crash(unittest.TestCase):
             self.assertIn("nothing was signalled", state["terminal_reason"])
             self.assertTrue(alive(child) and alive(grand), "on macOS the supervisor signalled the command's group")
             return
+        reach = pidfd_kill_reach()
+        if reach == "none":  # Linux without pidfds: nothing holds the command's id, so nothing is sent
+            self.assertIn("nothing was signalled", state["terminal_reason"])
+            return
         self.assertTrue(gone_within(child, 10), f"the command {child} survived its keeper")
-        self.assertTrue(gone_within(grand, 10), f"the grandchild {grand} survived its keeper")
+        if reach == "group":  # Linux 6.9 or later: the command's group, through its pidfd
+            self.assertIn("was killed through the command's pidfd", state["terminal_reason"])
+            self.assertTrue(gone_within(grand, 10), f"the grandchild {grand} survived its keeper")
+        else:  # an older kernel: the command alone, never its group id; the grandchild in its group is left, and named
+            self.assertIn("SIGKILL was sent to the command itself", state["terminal_reason"])
+            time.sleep(0.5)
+            self.assertTrue(alive(grand), "before Linux 6.9 the supervisor reached the command's group")
 
 
 REUSE = r'''

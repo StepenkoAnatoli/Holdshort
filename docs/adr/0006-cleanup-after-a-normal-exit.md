@@ -180,6 +180,14 @@ fix), each failed as noted:
   no exit watch.
 - **C8 and F11 on macOS:** the supervisor sends nothing to the command's group and says so, and the command and its
   grandchild are checked to be still running when the watchdog returns.
+- **C8 and F11 on Linux** follow what the kernel's pidfd kill reaches (`pidfd_kill_reach`, probed on a group leader):
+  - from 6.9, the command and its grandchild die;
+  - on an older kernel, the command dies, and the grandchild in its group is checked to be still running and named
+    in the reason.
+
+  CI's older-toolchain job runs on Ubuntu 22.04, a kernel before 6.9, and failed F11 at `152f933`, whose F11 expected
+  the group killed on every Linux. Under a simulated older kernel, `970e9b4`'s F11 and C8 fail the same way, and the
+  current ones pass.
 
 The kernel behaviour these rest on was read in the sources:
 - **Linux v6.9:** `kernel/signal.c`, `pidfd_send_signal`: with `PIDFD_SIGNAL_PROCESS_GROUP`, `kill_pgrp_info` on the

@@ -164,6 +164,27 @@ def gone_within(pid: int, seconds: float) -> bool:
     return not alive(pid)
 
 
+def pidfd_kill_reach() -> str:
+    """Linux: what host_execution's last-resort kill through the command's pidfd reaches on this kernel (ADR-0006,
+    _signal_command_group): "group" from Linux 6.9, which signals the process group a pidfd's process leads
+    (PIDFD_SIGNAL_PROCESS_GROUP); "command" on an older kernel, which refuses that flag, so the command alone is killed;
+    "none" without pidfds, when nothing is sent. Probed on a group leader, as the command is one."""
+    import host_execution as he
+    if not he._pidfds():
+        return "none"
+    leader = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    fd = os.pidfd_open(leader.pid)
+    try:
+        signal.pidfd_send_signal(fd, 0, None, he.PIDFD_SIGNAL_PROCESS_GROUP)
+        return "group"
+    except OSError:
+        return "command"
+    finally:
+        os.close(fd)
+        leader.kill()
+        leader.wait()
+
+
 def watchdog(state: Path, task: str, timeout: float, cmd: list[str], *extra: str, wait: float | None = None):
     """Run the watchdog; returns (CompletedProcess or None when it did not return in time, seconds taken)."""
     argv = [sys.executable, str(TOOL), "--task-id", task, "--state", str(state), "--timeout", str(timeout), *extra, "--", *cmd]

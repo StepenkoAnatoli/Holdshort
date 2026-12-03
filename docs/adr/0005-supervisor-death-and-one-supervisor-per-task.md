@@ -146,8 +146,9 @@ can fail on that version do (run against it):
 `test_a_lock_file_this_user_cannot_write_still_serves` checks the read-only lock; it cannot fail as root, so CI's
 runners carry it. Three more close gaps in the tests rather than bugs, and pass on both versions:
 - C1b: SIGTERM or SIGINT to the watchdog;
-- C8: the keeper killed while the command runs (exit 2, `outcome unknown`, the command and grandchild dead; on macOS,
-  since ADR-0006, nothing is signalled and the reason says so);
+- C8: the keeper killed while the command runs (exit 2, `outcome unknown`, the command and grandchild dead). Since
+  ADR-0006, on Linux before 6.9 only the command is killed and the grandchild in its group still runs; on macOS
+  nothing is signalled. Either way the reason says so;
 - C4 now holds the first command until the second invocation has returned, instead of a fixed 4 s that Windows' lock
   retry window could have overlapped.
 

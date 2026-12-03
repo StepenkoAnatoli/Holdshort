@@ -33,10 +33,11 @@ Added after GPT's review of #164:
        task as "outcome unknown" (exit 2), kills the command, and a second invocation does not start it again. Before,
        the watchdog took any OSError for "nothing ran": exit 3, the in-flight mark cleared, and the task free to run.
   F11. POSIX: a keeper that reports late (after the deadline) and then never answers: the run still returns within
-       six grace periods of the deadline, reports the cleanup failed, and the command's group is killed (Linux, through
-       the pidfd the keeper sent with the pid, as the real keeper does; on macOS there is none, so nothing is sent: the
-       command and its grandchild still run when the run returns, and the detail says so: GPT's second and third
-       reviews of #175).
+       six grace periods of the deadline, and reports the cleanup failed. On Linux the kill goes through the pidfd the
+       keeper sent with the pid, as the real keeper does: from 6.9 the command's group is killed; on an older kernel
+       the command alone, and its grandchild still runs and the detail says so (the kernel probed, pidfd_kill_reach).
+       On macOS there is no pidfd, so nothing is sent: the command and its grandchild still run when the run returns,
+       and the detail says so (GPT's second and third reviews of #175).
   F12. Windows: the kill-on-close limit cannot be cleared after a normal exit: the result says so in its note, and the
        detached child the job then ends is indeed gone; through the watchdog, the note is printed (third review).
   F13. Before anything runs, every failure is LaunchError (or FileNotFoundError), never another OSError (third review):
@@ -52,6 +53,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -60,7 +62,7 @@ TOOLS = ROOT / "tools"
 WINDOWS = os.name == "nt"
 LINUX = sys.platform.startswith("linux")
 sys.path.insert(0, str(TOOLS))
-from test_watchdog_containment import TREE, alive, gone_within, kill_quietly  # noqa: E402
+from test_watchdog_containment import TREE, alive, gone_within, kill_quietly, pidfd_kill_reach  # noqa: E402
 
 # runs in a child process: host_execution with the injection the case names, then prints the result as JSON
 HARNESS = r'''
@@ -380,7 +382,18 @@ class Failures(unittest.TestCase):
             self.assertIn("nothing was signalled", r["detail"])
             self.assertTrue(alive(child) and alive(grand), "on macOS the supervisor signalled the command's group")
             return
-        self.assertTrue(gone_within(child, 10) and gone_within(grand, 10), "the command's group outlived the run")
+        reach = pidfd_kill_reach()
+        if reach == "none":  # Linux without pidfds: nothing holds the command's id, so nothing is sent
+            self.assertIn("nothing was signalled", r["detail"])
+            return
+        self.assertTrue(gone_within(child, 10), "the command outlived the run")
+        if reach == "group":  # Linux 6.9 or later: the command's group, through its pidfd
+            self.assertIn("was killed through the command's pidfd", r["detail"])
+            self.assertTrue(gone_within(grand, 10), "the command's group outlived the run")
+        else:  # an older kernel: the command alone, never its group id; the grandchild in its group is left, and named
+            self.assertIn("SIGKILL was sent to the command itself", r["detail"])
+            time.sleep(0.5)
+            self.assertTrue(alive(grand), "before Linux 6.9 the supervisor reached the command's group")
 
     @unittest.skipUnless(WINDOWS, "Job Objects are Windows")
     def test_f12_a_kill_on_close_limit_that_cannot_be_cleared_is_noted(self):
