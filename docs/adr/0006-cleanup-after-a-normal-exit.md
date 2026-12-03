@@ -439,9 +439,13 @@ old heads of #175, and the code was unchanged on `b3d108e`:
   itself is then reported as killed.
 - **B3.** The break test of this change at `273bba3` found that the new probe made a `pidfd_send_signal` call on every
   sweep. A policy that traps that call (SIGSYS) instead of failing it then ended the keeper where nothing was left to
-  signal; `b3d108e` verified there. `_signal_descendants` now makes no pidfd call when its scan finds nothing to
-  signal, so such a sweep is verified again. Where something is left, the signal itself ends the keeper under such a
-  policy, as before this change. Written red first against `273bba3` (the case ended by SIGSYS, -31).
+  signal; `b3d108e` verified there. `_signal_descendants` now makes no pidfd call when its scan finds no live
+  descendant, so such a sweep is verified again. That is the whole guarantee. Under a trapping policy, a sweep whose
+  scan finds a live descendant can still end the keeper: at the probe, if the descendant ends before it, or if the
+  policy traps only signal 0; or at the signal itself, as before this change. Written red first against `273bba3` (the
+  case ended by SIGSYS, -31). B1's case now runs in a pid namespace of its own, so no id of its processes reaches the
+  tests' tearDown, which SIGKILLs the ids it collected and could reach a process that took a freed id (this break
+  test's H3; older cases keep that pattern).
 - **B2.** Once the command was reaped, its pid stayed excluded from `_reap_children`. In a pid namespace of the test's
   own, a child of the keeper that took that pid was never reaped: the keeper's own child that ended, or a descendant's
   child that the keeper adopted and the cleanup then ended. The kernel kept answering that a child was left, and the

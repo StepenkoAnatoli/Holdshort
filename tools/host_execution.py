@@ -384,8 +384,9 @@ def _pidfds() -> bool:
     It is a probe of availability, not of authority: a selective policy may pass it while refusing other signals,
     targets or flags. A signal refused later is not retried by pid; the cleanup's result still comes from its checks
     of what is left, so a descendant that ended by itself is reported as killed. A policy that traps the call
-    (SIGSYS) instead of failing it ends this process at the probe; the probe runs only when a sweep has something to
-    signal, where the signal itself would end it too."""
+    (SIGSYS) instead of failing it ends this process at the probe. The probe runs only when a sweep's scan finds a
+    live descendant, so a sweep with nothing left makes no pidfd call; that is all it restores. A descendant that ends
+    between the scan and the probe, or a policy that traps only signal 0, can still end this process here."""
     if not (LINUX and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
         return False
     try:

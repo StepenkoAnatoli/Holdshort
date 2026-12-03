@@ -174,8 +174,9 @@ Added after the break-test skill's seven-head benchmark of 2026-12-03 (two defec
 benchmark's key, unchanged on main). Written red first against b3d108e, where every B1 subtest and B2's four reuse
 subtests failed (B2's two status subtests pass there, as said below):
 
-  B1. Linux: a sandbox that refuses every pidfd_send_signal (ENOSYS or EPERM) and allows pidfd_open, injected and
-      through a real seccomp filter (x86_64, aarch64): pidfds are not taken as usable, and a timeout and
+  B1. Linux, in a pid namespace of the test's own: a sandbox that refuses every pidfd_send_signal (ENOSYS or EPERM)
+      and allows pidfd_open, injected and through a real seccomp filter (x86_64, aarch64): pidfds are not taken as
+      usable, and a timeout and
       --cleanup-on-exit end the tree through the keeper's children, by pid, verified. On b3d108e every signal failed
       and the tree ran on. The case first shows that both calls work, then that the refusal is in force (pidfd_open
       works, pidfd_send_signal fails with the errno), and that _pidfds() itself reached the refused call (recorded,
@@ -192,8 +193,9 @@ on every sweep, so a policy that traps that call, SIGSYS, now ended the keeper w
 b3d108e verified). Written red first against 273bba3, where the case process ended by SIGSYS (-31):
 
   B3. Linux, a real seccomp filter that traps pidfd_send_signal (x86_64, aarch64): a timeout's cleanup with nothing
-      left is verified and makes no pidfd call, and --cleanup-on-exit reports none-left. B1's case also ends what it
-      started and removes its pid files, so tearDown signals no id that is free by then (the break test's H3)
+      left is verified and makes no pidfd call, and --cleanup-on-exit reports none-left. B1's case now runs as pid 1 of
+      a pid namespace of its own: it sends no signal by pid, what is left ends with the namespace, and no id of its
+      processes reaches tearDown, which would SIGKILL an id that may be free by then (the break test's H3)
 """
 from __future__ import annotations
 
@@ -1185,12 +1187,7 @@ elif case.startswith("send-refused-"):  # B1: a sandbox refuses pidfd_send_signa
     proc, grand = start_tree("detach-setsid")  # the command exited and left a setsid descendant
     proc.wait()
     out["exit"] = he._cleanup_after_exit(proc, 1.0)
-    out["grand_alive"] = alive(grand)
-    if out["grand_alive"]:  # what the defect leaves: this process's child now (a subreaper), so the pid is still its own
-        os.kill(grand, signal.SIGKILL)
-        os.waitpid(grand, 0)
-    for name in ("child.pid", "grandchild.pid"):  # both ended and reaped here: tearDown must not signal their free ids
-        os.unlink(os.path.join(d, name))
+    out["grand_alive"] = alive(grand)  # read only: whatever is left ends with this pid namespace, never by its pid
 elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSYS), and nothing left to signal
     import resource
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -1198,8 +1195,12 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     if out["filter"]:
         print(json.dumps(out))
         sys.exit(0)
-    probe = subprocess.Popen([sys.executable, "-c", "import os, signal; signal.pidfd_send_signal(os.pidfd_open(os.getpid()), 0)"])
-    out["trap_works"] = probe.wait(timeout=30) == -signal.SIGSYS  # the filter is in force: the call ends the caller
+    probe = subprocess.Popen([sys.executable, "-c", "import os, signal; fd = os.pidfd_open(os.getpid()); "
+                              "print('opened', flush=True); signal.pidfd_send_signal(fd, 0)"], stdout=subprocess.PIPE, text=True)
+    opened = probe.stdout.read().strip()
+    probe.stdout.close()
+    # the filter is in force: pidfd_open works, and the pidfd_send_signal after it ends the caller by SIGSYS
+    out["trap_works"] = opened == "opened" and probe.wait(timeout=30) == -signal.SIGSYS
     he._become_subreaper()
     proc = subprocess.Popen(["true"], start_new_session=True)
     proc.wait()  # the tree is empty when the cleanup runs
@@ -1621,10 +1622,18 @@ class GroupIdReuse(unittest.TestCase):
             self.skipTest(why)
         if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
             cannot("this Python has no pidfds")
+        # The case runs as pid 1 of a pid namespace of its own: what it starts, and anything a failed cleanup leaves,
+        # ends with it, and no id of its processes reaches tearDown (the #179 break test's H3; GPT's fourth review).
+        prefix = ("unshare", "-rpf", "--mount-proc")
+        probe = None if not shutil.which("unshare") else subprocess.run(
+            [*prefix, sys.executable, "-c", "pass"], capture_output=True, text=True, timeout=60)
+        if probe is None or probe.returncode != 0:
+            cannot(f"no pid namespace here: {(probe.stderr.strip()[-200:] if probe else 'unshare is not installed')}")
         for how in ("inject", "seccomp"):
             for err in ("enosys", "eperm"):
                 with self.subTest(how=how, err=err):
-                    r = self.case(f"send-refused-{how}-{err}")
+                    r = self.case(f"send-refused-{how}-{err}", prefix=prefix)
+                    self.assertEqual(self.pids, [], "an id of B1's processes was left for tearDown to signal")
                     if r.get("unusable"):  # nothing to refuse: the code takes the fallback either way
                         cannot(r["unusable"])
                     if r.get("filter"):
