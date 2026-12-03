@@ -1130,6 +1130,11 @@ elif case == "watch":  # the exit watch learns an exit and its status, and reaps
     out["late_exited"], out["late_status"] = wl.poll(), wl.status
     out["late_rc"] = late.wait(timeout=10)
 elif case.startswith("send-refused-"):  # B1: a sandbox refuses pidfd_send_signal and allows pidfd_open
+    # SIGTERM's disposition is inherited across exec: a launcher that leaves it ignored (seen on CI's Ubuntu 22.04 job,
+    # where the timeout's command then ended only by the SIGKILL after the grace period) would make every child here
+    # ignore the cleanup's SIGTERM. Recorded, then set to the default, so the case tests the cleanup and not its launcher.
+    out["sigterm_at_start"] = "ignored" if signal.getsignal(signal.SIGTERM) == signal.SIG_IGN else "not ignored"
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
     how, err = case.split("-")[2:]
     err = errno.ENOSYS if err == "enosys" else errno.EPERM
     def own_pidfd_calls():  # what this process can do through its own pidfd: (open works, send's errno or None)
@@ -1149,7 +1154,7 @@ elif case.startswith("send-refused-"):  # B1: a sandbox refuses pidfd_send_signa
         out["unusable"] = f"pidfds are not usable here before any refusal: {out['before']}"
         print(json.dumps(out))
         sys.exit(0)
-    calls = []  # every call that reaches pidfd_send_signal: [signal, the errno it failed with, or None]
+    send_calls = []  # every call that reaches pidfd_send_signal: [signal, the errno it failed with, or None]
     if how == "seccomp":
         out["filter"] = deny_pidfd_send_signal(err)  # why no filter could be installed here, or None
         if out["filter"]:
@@ -1160,21 +1165,21 @@ elif case.startswith("send-refused-"):  # B1: a sandbox refuses pidfd_send_signa
             try:
                 done = real_send(fd, sig, info, flags)
             except OSError as e:
-                calls.append([int(sig), e.errno])
+                send_calls.append([int(sig), e.errno])
                 raise
-            calls.append([int(sig), None])
+            send_calls.append([int(sig), None])
             return done
         he.signal.pidfd_send_signal = record
     else:
         def refuse(fd, sig, info=None, flags=0):
-            calls.append([int(sig), err])
+            send_calls.append([int(sig), err])
             raise OSError(err, os.strerror(err) + " (injected)")
         he.signal.pidfd_send_signal = refuse
     out["after"] = own_pidfd_calls()  # the refusal is in force: open still works, send fails with err
     he._become_subreaper()
-    calls.clear()  # from here, only _pidfds() itself
+    send_calls.clear()  # from here, only _pidfds() itself
     out["pidfds"] = he._pidfds()
-    out["probe_calls"] = list(calls)  # what _pidfds() sent, and how each call ended
+    out["probe_calls"] = list(send_calls)  # what _pidfds() sent, and how each call ended
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],  # a timeout's command, running
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     out["timeout"] = he._terminate_posix(child, 1.0)
