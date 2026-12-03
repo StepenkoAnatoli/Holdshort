@@ -173,15 +173,22 @@ Written red first against 2028db8, where each case left it running (T4: the scan
 Added after the break-test skill's seven-head benchmark of 2026-12-03 (two defects its probes reproduced outside the
 benchmark's key, unchanged on main). Written red first against b3d108e, where every subtest failed:
 
-  B1. Linux: a sandbox that refuses pidfd_send_signal (ENOSYS or EPERM) and allows pidfd_open, injected and through a
-      real seccomp filter (x86_64, aarch64): pidfds are not taken as usable, and a timeout and --cleanup-on-exit end the
-      tree through the keeper's children, by pid, verified. On b3d108e every signal failed and the tree ran on
+  B1. Linux: a sandbox that refuses every pidfd_send_signal (ENOSYS or EPERM) and allows pidfd_open, injected and
+      through a real seccomp filter (x86_64, aarch64): pidfds are not taken as usable, and a timeout and
+      --cleanup-on-exit end the tree through the keeper's children, by pid, verified. On b3d108e every signal failed
+      and the tree ran on. The case first shows that both calls work, then that the refusal is in force (pidfd_open
+      works, pidfd_send_signal fails with the errno), and that an injected refusal was reached. Where pidfds are not
+      usable it skips; where no filter can be installed it skips, or fails with HOLDSHORT_REQUIRE_SECCOMP=1 (CI's
+      Linux watchdog job)
   B2. Linux, in a pid namespace of the test's own (probed as R7): once the command is reaped, a child of the keeper that
       took its pid (its own child, ended; or a descendant's, adopted and ended by the cleanup) is reaped, and the
-      cleanup is verified. On b3d108e the pid stayed excluded from reaping, and the cleanup reported FAILED
+      cleanup is verified. On b3d108e the pid stayed excluded from reaping, and the cleanup reported FAILED. Also: the
+      keeper's own reaper (host_keeper._reap, and _kill_all) keeps the command's status (42) when a child that took its
+      pid ends with another (7); that guard predates this change, and the case passes on b3d108e too
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -565,6 +572,12 @@ def wait_file(name):
     while not (os.path.exists(path) and open(path).read().strip()):
         time.sleep(0.02)
     return int(open(path).read())
+def wait_until(predicate, what, seconds=30):  # a bounded wait: a setup that never happens fails the case
+    deadline = time.monotonic() + seconds
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise SystemExit(f"timed out waiting for {what}")
+        time.sleep(0.01)
 def start_tree(mode):
     proc = subprocess.Popen([sys.executable, tree, d, mode], start_new_session=True,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -635,8 +648,10 @@ def group_flag():  # whether this kernel (or the simulated one) signals the grou
 def deny_pidfd_send_signal(err):  # B1: a real seccomp filter on this process and its children; returns why not, or None
     import ctypes, platform, struct
     arch = {"x86_64": 0xC000003E, "aarch64": 0xC00000B7}.get(platform.machine())  # AUDIT_ARCH_*
-    if arch is None:
-        return f"no filter written for {platform.machine()}"
+    if arch is None or ctypes.sizeof(ctypes.c_void_p) != 8:  # the native 64-bit ABIs, where pidfd_send_signal is 424
+        return f"no filter written for {platform.machine()} with {8 * ctypes.sizeof(ctypes.c_void_p)}-bit pointers"
+    class SockFprog(ctypes.Structure):  # struct sock_fprog
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
     ins = [(0x20, 0, 0, 4),                    # A = seccomp_data.arch
            (0x15, 0, 3, arch),                 # another ABI: allow
            (0x20, 0, 0, 0),                    # A = seccomp_data.nr
@@ -644,7 +659,7 @@ def deny_pidfd_send_signal(err):  # B1: a real seccomp filter on this process an
            (0x06, 0, 0, 0x00050000 | err),     # SECCOMP_RET_ERRNO | err
            (0x06, 0, 0, 0x7FFF0000)]           # SECCOMP_RET_ALLOW
     code = ctypes.create_string_buffer(b"".join(struct.pack("HBBI", *i) for i in ins))
-    prog = ctypes.create_string_buffer(struct.pack("HxxxxxxQ", len(ins), ctypes.addressof(code)))
+    prog = SockFprog(len(ins), ctypes.addressof(code))
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
         return f"PR_SET_NO_NEW_PRIVS: {os.strerror(ctypes.get_errno())}"
@@ -1105,6 +1120,24 @@ elif case == "watch":  # the exit watch learns an exit and its status, and reaps
 elif case.startswith("send-refused-"):  # B1: a sandbox refuses pidfd_send_signal and allows pidfd_open
     how, err = case.split("-")[2:]
     err = errno.ENOSYS if err == "enosys" else errno.EPERM
+    def own_pidfd_calls():  # what this process can do through its own pidfd: (open works, send's errno or None)
+        try:
+            fd = os.pidfd_open(os.getpid())
+        except OSError:
+            return False, None
+        try:
+            he.signal.pidfd_send_signal(fd, 0)
+            return True, None
+        except OSError as e:
+            return True, e.errno
+        finally:
+            os.close(fd)
+    out["before"] = own_pidfd_calls()  # the positive control: both calls work before the refusal
+    if out["before"] != (True, None):
+        out["unusable"] = f"pidfds are not usable here before any refusal: {out['before']}"
+        print(json.dumps(out))
+        sys.exit(0)
+    refused = []
     if how == "seccomp":
         out["filter"] = deny_pidfd_send_signal(err)  # why no filter could be installed here, or None
         if out["filter"]:
@@ -1112,10 +1145,14 @@ elif case.startswith("send-refused-"):  # B1: a sandbox refuses pidfd_send_signa
             sys.exit(0)
     else:
         def refuse(fd, sig, info=None, flags=0):
+            refused.append(int(sig))
             raise OSError(err, os.strerror(err) + " (injected)")
         he.signal.pidfd_send_signal = refuse
+    out["after"] = own_pidfd_calls()  # the refusal is in force: open still works, send fails with err
+    refused.clear()  # from here, only the code under test reaches the injection
     he._become_subreaper()
     out["pidfds"] = he._pidfds()
+    out["refused_calls"] = len(refused) if how == "inject" else None  # _pidfds' own probe reached the injection
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],  # a timeout's command, running
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     out["timeout"] = he._terminate_posix(child, 1.0)
@@ -1141,8 +1178,7 @@ elif case.startswith("pid-reused-"):  # B2, as PID 1 of a pid namespace of its o
             "x = subprocess.Popen(['sleep', '300'])\n"
             "open(sys.argv[3] + '.tmp', 'w').write(str(x.pid)); os.replace(sys.argv[3] + '.tmp', sys.argv[3])\n"
             "os._exit(0)\n"), go, ready, xfile])
-        while not os.path.exists(ready):
-            time.sleep(0.01)
+        wait_until(lambda: os.path.exists(ready), "the helper to start")
     proc = subprocess.Popen(["true"], start_new_session=True)
     proc.wait()  # the command is reaped: its pid is free from here
     with open("/proc/sys/kernel/ns_last_pid", "w") as f:
@@ -1151,18 +1187,38 @@ elif case.startswith("pid-reused-"):  # B2, as PID 1 of a pid namespace of its o
         pid = os.fork()
         if pid == 0:
             os._exit(0)
-        while open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z":
-            time.sleep(0.01)
+        wait_until(lambda: open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z", "the child's exit")
     else:
         open(go, "w").close()
-        while not os.path.exists(xfile):
-            time.sleep(0.01)
+        wait_until(lambda: os.path.exists(xfile), "the helper's fork")
         pid = int(open(xfile).read())
         helper.wait()  # X's parent has ended: X is this process's child now, running
     out["reused"] = pid == proc.pid
     fn = he._terminate_posix if fn_name == "terminate" else he._cleanup_after_exit
     out["cleanup"], out["detail"] = fn(proc, 0.5)
     out["pid_left"] = os.path.exists(f"/proc/{pid}")  # a zombie still has its entry; a reaped process has none
+    out["has_children"] = he._has_children()
+elif case.startswith("status-kept-"):  # B2, as PID 1 of a pid namespace of its own: the keeper's reaper keeps the status
+    import host_keeper
+    how = case.split("-")[2]
+    he._become_subreaper()
+    proc = subprocess.Popen(["sh", "-c", "exit 42"], start_new_session=True)
+    wait_until(lambda: open(f"/proc/{proc.pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z", "the command's exit")
+    host_keeper._reap(proc)  # the keeper's reaper collects the command's status, as in its run loop
+    out["first"] = proc.returncode
+    with open("/proc/sys/kernel/ns_last_pid", "w") as f:
+        f.write(str(proc.pid - 1))
+    pid = os.fork()
+    if pid == 0:
+        os._exit(7)  # another child takes the command's pid and ends with another status
+    wait_until(lambda: open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z", "the child's exit")
+    out["reused"] = pid == proc.pid
+    if how == "reap":
+        host_keeper._reap(proc)
+    else:
+        host_keeper._kill_all(proc)
+    out["returncode"], out["poll"] = proc.returncode, proc.poll()
+    out["pid_left"] = os.path.exists(f"/proc/{pid}")
     out["has_children"] = he._has_children()
 out["killpg"] = calls
 print(json.dumps(out))
@@ -1523,9 +1579,17 @@ class GroupIdReuse(unittest.TestCase):
             for err in ("enosys", "eperm"):
                 with self.subTest(how=how, err=err):
                     r = self.case(f"send-refused-{how}-{err}")
+                    if r.get("unusable"):  # nothing to refuse: the code takes the fallback either way
+                        self.skipTest(r["unusable"])
                     if r.get("filter"):
+                        if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
+                            self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but no seccomp filter here: {r['filter']}")
                         self.skipTest(f"no seccomp filter here: {r['filter']}")
+                    code = errno.ENOSYS if err == "enosys" else errno.EPERM
+                    self.assertEqual(r["after"], [True, code], f"the refusal is not what the case needs: {r}")
                     self.assertFalse(r["pidfds"], f"pidfds were taken as usable while pidfd_send_signal is refused: {r}")
+                    if how == "inject":  # the answer came from the refusal, not from another failure
+                        self.assertGreater(r["refused_calls"], 0, f"_pidfds() never reached the injected refusal: {r}")
                     self.assertEqual(r["timeout"][0], "verified", r)
                     self.assertEqual(r["child_rc"], -15, f"the timeout's command was not ended by its SIGTERM: {r}")
                     self.assertEqual(r["exit"][0], "verified", r)
@@ -1543,6 +1607,13 @@ class GroupIdReuse(unittest.TestCase):
                     self.assertEqual(r["cleanup"], "none-left" if (shape, fn) == ("direct", "exit") else "verified", r)
                     self.assertFalse(r["pid_left"], f"the child that took the command's pid was never reaped: {r}")
                     self.assertFalse(r["has_children"], r)
+        for how in ("reap", "kill_all"):  # the keeper's own reaper: the command's status is not overwritten
+            with self.subTest(keeper=how):
+                r = self.case(f"status-kept-{how.replace('_', '')}", prefix=prefix)
+                self.assertTrue(r["reused"], f"the kernel did not give the old id again, though it gave a chosen pid: {r}")
+                self.assertEqual((r["first"], r["returncode"], r["poll"]), (42, 42, 42), r)
+                self.assertFalse(r["pid_left"], f"the child that took the command's pid was never reaped: {r}")
+                self.assertFalse(r["has_children"], r)
 
 
 if __name__ == "__main__":

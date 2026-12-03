@@ -432,7 +432,9 @@ old heads of #175, and the code was unchanged on `b3d108e`:
   `pidfd_send_signal` (a real seccomp filter, ENOSYS or EPERM, and the same refusal injected), the keeper took pidfds
   as usable. Every signal of a timeout and of `--cleanup-on-exit` then failed, the command and a `setsid` descendant
   ran on, and the cleanup was `failed`. `_pidfds()` now also sends signal 0 through this process's own pidfd. A refusal
-  there makes the keeper signal its own children by pid, as without pidfds (R8), and both cleanups end `verified`.
+  there makes the keeper signal its own children by pid, as without pidfds (R8), and both cleanups end `verified`. The
+  probe detects a refusal of the whole call. A policy that refuses only some signals, targets or flags passes it; a
+  signal refused later is not taken as sent, and the cleanup reports what is left.
 - **B2.** Once the command was reaped, its pid stayed excluded from `_reap_children`. In a pid namespace of the test's
   own, a child of the keeper that took that pid was never reaped: the keeper's own child that ended, or a descendant's
   child that the keeper adopted and the cleanup then ended. The kernel kept answering that a child was left, and the

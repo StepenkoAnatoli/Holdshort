@@ -368,18 +368,21 @@ def _has_children() -> bool:
 
 
 def _left_to_popen(command: subprocess.Popen) -> set[int]:
-    """The pid _reap_children leaves alone: the command's, until its Popen has collected its status. After that the pid
-    is free, and a child of the keeper that takes it (one the keeper adopted, or its own) is another process, reaped
-    like any other; left unreaped, it kept the kernel's answer at "a child is left", and the cleanup reported FAILED for
-    a tree that was gone (the break-test skill's seven-head benchmark, 2026-12-03)."""
+    """The pid _reap_children leaves alone: the command's, until its status has been collected and recorded in its Popen
+    (by the Popen itself, or by the keeper's own reaper, host_keeper._reap, which records it only while returncode is
+    None). After that the pid is free, and a child of the keeper that takes it (one the keeper adopted, or its own) is
+    another process, reaped like any other; left unreaped, it kept the kernel's answer at "a child is left", and the
+    cleanup reported FAILED for a tree that was gone (the break-test skill's seven-head benchmark, 2026-12-03)."""
     return {command.pid} if command.returncode is None else set()
 
 
 def _pidfds() -> bool:
-    """Whether this process can use pidfds: Linux 5.3 or later, Python 3.9 or later, and no sandbox refusing them. Both
-    calls the cleanup needs are tried, on this process's own pidfd: a sandbox may allow pidfd_open and refuse
-    pidfd_send_signal (ENOSYS or EPERM), and then every signal through a pidfd fails, while signals by pid to this
-    process's own children still work (the break-test skill's seven-head benchmark, 2026-12-03)."""
+    """Whether this process can use pidfds: Linux 5.3 or later, Python 3.9 or later, and no sandbox refusing either call
+    outright. Both calls the cleanup needs are tried, on this process's own pidfd with signal 0: a sandbox may allow
+    pidfd_open and refuse every pidfd_send_signal (ENOSYS or EPERM), and then every signal through a pidfd fails, while
+    signals by pid to this process's own children still work (the break-test skill's seven-head benchmark, 2026-12-03).
+    It is a probe of availability, not of authority: a policy that refuses only some signals, targets or flags passes
+    it. A signal refused later is not taken as sent; the cleanup's own checks then report what is left."""
     if not (LINUX and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
         return False
     try:
