@@ -435,7 +435,13 @@ old heads of #175, and the code was unchanged on `b3d108e`:
   there makes the keeper signal its own children by pid, as without pidfds (R8), and both cleanups end `verified`. The
   probe detects a refusal of the whole call. A selective policy may pass it while refusing other signals, targets or
   flags: it shows that the tested call is available, not a general authority to signal. A signal refused later is not
-  taken as sent, and the cleanup reports what is left.
+  retried by pid, and the result still comes from the cleanup's checks of what is left, so a descendant that ended by
+  itself is then reported as killed.
+- **B3.** The break test of this change at `273bba3` found that the new probe made a `pidfd_send_signal` call on every
+  sweep. A policy that traps that call (SIGSYS) instead of failing it then ended the keeper where nothing was left to
+  signal; `b3d108e` verified there. `_signal_descendants` now makes no pidfd call when its scan finds nothing to
+  signal, so such a sweep is verified again. Where something is left, the signal itself ends the keeper under such a
+  policy, as before this change. Written red first against `273bba3` (the case ended by SIGSYS, -31).
 - **B2.** Once the command was reaped, its pid stayed excluded from `_reap_children`. In a pid namespace of the test's
   own, a child of the keeper that took that pid was never reaped: the keeper's own child that ended, or a descendant's
   child that the keeper adopted and the cleanup then ended. The kernel kept answering that a child was left, and the

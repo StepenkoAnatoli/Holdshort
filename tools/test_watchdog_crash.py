@@ -186,6 +186,14 @@ subtests failed (B2's two status subtests pass there, as said below):
       cleanup is verified. On b3d108e the pid stayed excluded from reaping, and the cleanup reported FAILED. Also: the
       keeper's own reaper (host_keeper._reap, and _kill_all) keeps the command's status (42) when a child that took its
       pid ends with another (7); that guard predates this change, and the case passes on b3d108e too
+
+Added after the break test of #179 at 273bba3 (its contract probe H6: the probe B1 added made a pidfd_send_signal call
+on every sweep, so a policy that traps that call, SIGSYS, now ended the keeper where nothing was left to signal, which
+b3d108e verified). Written red first against 273bba3, where the case process ended by SIGSYS (-31):
+
+  B3. Linux, a real seccomp filter that traps pidfd_send_signal (x86_64, aarch64): a timeout's cleanup with nothing
+      left is verified and makes no pidfd call, and --cleanup-on-exit reports none-left. B1's case also ends what it
+      started and removes its pid files, so tearDown signals no id that is free by then (the break test's H3)
 """
 from __future__ import annotations
 
@@ -646,7 +654,8 @@ def group_flag():  # whether this kernel (or the simulated one) signals the grou
         os.close(fd)
         leader.kill()
         leader.wait()
-def deny_pidfd_send_signal(err):  # B1: a real seccomp filter on this process and its children; returns why not, or None
+def deny_pidfd_send_signal(err, trap=False):  # B1, B3: a real seccomp filter on this process and its children; why not
+    # it could not be installed, or None. With trap, the call raises SIGSYS (SECCOMP_RET_TRAP) instead of failing with err
     import ctypes, platform, struct
     arch = {"x86_64": 0xC000003E, "aarch64": 0xC00000B7}.get(platform.machine())  # AUDIT_ARCH_*
     if arch is None or ctypes.sizeof(ctypes.c_void_p) != 8:  # the native 64-bit ABIs, where pidfd_send_signal is 424
@@ -657,7 +666,7 @@ def deny_pidfd_send_signal(err):  # B1: a real seccomp filter on this process an
            (0x15, 0, 3, arch),                 # another ABI: allow
            (0x20, 0, 0, 0),                    # A = seccomp_data.nr
            (0x15, 0, 1, 424),                  # not pidfd_send_signal (424 on both): allow
-           (0x06, 0, 0, 0x00050000 | err),     # SECCOMP_RET_ERRNO | err
+           (0x06, 0, 0, 0x00030000 if trap else 0x00050000 | err),  # SECCOMP_RET_TRAP, or SECCOMP_RET_ERRNO | err
            (0x06, 0, 0, 0x7FFF0000)]           # SECCOMP_RET_ALLOW
     code = ctypes.create_string_buffer(b"".join(struct.pack("HBBI", *i) for i in ins))
     prog = SockFprog(len(ins), ctypes.addressof(code))
@@ -1176,7 +1185,28 @@ elif case.startswith("send-refused-"):  # B1: a sandbox refuses pidfd_send_signa
     proc, grand = start_tree("detach-setsid")  # the command exited and left a setsid descendant
     proc.wait()
     out["exit"] = he._cleanup_after_exit(proc, 1.0)
-    out["grand_alive"] = alive(grand)  # the test's tearDown ends it if it is
+    out["grand_alive"] = alive(grand)
+    if out["grand_alive"]:  # what the defect leaves: this process's child now (a subreaper), so the pid is still its own
+        os.kill(grand, signal.SIGKILL)
+        os.waitpid(grand, 0)
+    for name in ("child.pid", "grandchild.pid"):  # both ended and reaped here: tearDown must not signal their free ids
+        os.unlink(os.path.join(d, name))
+elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSYS), and nothing left to signal
+    import resource
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    out["filter"] = deny_pidfd_send_signal(0, trap=True)
+    if out["filter"]:
+        print(json.dumps(out))
+        sys.exit(0)
+    probe = subprocess.Popen([sys.executable, "-c", "import os, signal; signal.pidfd_send_signal(os.pidfd_open(os.getpid()), 0)"])
+    out["trap_works"] = probe.wait(timeout=30) == -signal.SIGSYS  # the filter is in force: the call ends the caller
+    he._become_subreaper()
+    proc = subprocess.Popen(["true"], start_new_session=True)
+    proc.wait()  # the tree is empty when the cleanup runs
+    out["timeout"] = he._terminate_posix(proc, 0.5)
+    proc = subprocess.Popen(["true"], start_new_session=True)
+    proc.wait()
+    out["exit"] = he._cleanup_after_exit(proc, 0.5)
 elif case.startswith("pid-reused-"):  # B2, as PID 1 of a pid namespace of its own: a child takes the reaped command's pid
     shape, fn_name = case.split("-")[2:]
     he._become_subreaper()
@@ -1609,6 +1639,17 @@ class GroupIdReuse(unittest.TestCase):
                     self.assertEqual(r["child_rc"], -15, f"the timeout's command was not ended by its SIGTERM: {r}")
                     self.assertEqual(r["exit"][0], "verified", r)
                     self.assertFalse(r["grand_alive"], f"the setsid descendant survived --cleanup-on-exit: {r}")
+
+    @unittest.skipUnless(LINUX, "seccomp and the subreaper are Linux")
+    def test_b3_linux_a_policy_that_traps_pidfd_send_signal_is_not_reached_when_nothing_is_left(self):
+        r = self.case("send-trapped")
+        if r.get("filter"):
+            if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
+                self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but no seccomp filter here: {r['filter']}")
+            self.skipTest(f"no seccomp filter here: {r['filter']}")
+        self.assertTrue(r["trap_works"], f"the trapping filter is not in force: {r}")
+        self.assertEqual(r["timeout"], ["verified", ""], r)
+        self.assertEqual(r["exit"], ["none-left", ""], r)
 
     @unittest.skipUnless(LINUX, "pid namespaces are Linux")
     def test_b2_linux_a_child_that_took_the_reaped_commands_pid_is_reaped(self):

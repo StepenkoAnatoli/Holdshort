@@ -382,8 +382,10 @@ def _pidfds() -> bool:
     pidfd_open and refuse every pidfd_send_signal (ENOSYS or EPERM), and then every signal through a pidfd fails, while
     signals by pid to this process's own children still work (the break-test skill's seven-head benchmark, 2026-12-03).
     It is a probe of availability, not of authority: a selective policy may pass it while refusing other signals,
-    targets or flags. A signal refused later is not taken as sent; the cleanup's own checks then report what is
-    left."""
+    targets or flags. A signal refused later is not retried by pid; the cleanup's result still comes from its checks
+    of what is left, so a descendant that ended by itself is reported as killed. A policy that traps the call
+    (SIGSYS) instead of failing it ends this process at the probe; the probe runs only when a sweep has something to
+    signal, where the signal itself would end it too."""
     if not (LINUX and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
         return False
     try:
@@ -429,7 +431,9 @@ def _signal_descendants(sig: int, command: subprocess.Popen) -> list[int]:
     me = os.getpid()
     live = _descendants(table, me, set())
     children = _children(table)
-    if _pidfds():
+    if not live:  # the scan found nothing to signal: no pidfd call at all (a sweep with nothing left costs nothing,
+        pass      # also under a policy that traps pidfd_send_signal; the #179 break test, H6)
+    elif _pidfds():
         _signal_shown(sig, children, me)
     else:
         for pid in children.get(me, []):
