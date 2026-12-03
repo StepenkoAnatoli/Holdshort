@@ -345,8 +345,8 @@ def _descendants(table, root: int, exclude: set[int]) -> list[int]:
 
 
 def _reap_children(table, exclude: set[int]) -> None:
-    """Linux: reap the zombie children of this process (the keeper), by pid, except `exclude` (the command, whose
-    status its Popen collects)."""
+    """Linux: reap the zombie children of this process (the keeper), by pid, except `exclude` (the command while its
+    Popen has not collected its status: _left_to_popen)."""
     me = os.getpid()
     for pid, row in table.items():
         if row[1] == me and row[0] == "Z" and pid not in exclude:
@@ -367,14 +367,31 @@ def _has_children() -> bool:
     return True
 
 
+def _left_to_popen(command: subprocess.Popen) -> set[int]:
+    """The pid _reap_children leaves alone: the command's, until its Popen has collected its status. After that the pid
+    is free, and a child of the keeper that takes it (one the keeper adopted, or its own) is another process, reaped
+    like any other; left unreaped, it kept the kernel's answer at "a child is left", and the cleanup reported FAILED for
+    a tree that was gone (the break-test skill's seven-head benchmark, 2026-12-03)."""
+    return {command.pid} if command.returncode is None else set()
+
+
 def _pidfds() -> bool:
-    """Whether this process can use pidfds: Linux 5.3 or later, Python 3.9 or later, and no sandbox refusing them."""
+    """Whether this process can use pidfds: Linux 5.3 or later, Python 3.9 or later, and no sandbox refusing them. Both
+    calls the cleanup needs are tried, on this process's own pidfd: a sandbox may allow pidfd_open and refuse
+    pidfd_send_signal (ENOSYS or EPERM), and then every signal through a pidfd fails, while signals by pid to this
+    process's own children still work (the break-test skill's seven-head benchmark, 2026-12-03)."""
     if not (LINUX and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
         return False
     try:
-        os.close(os.pidfd_open(os.getpid()))
+        fd = os.pidfd_open(os.getpid())
     except OSError:
         return False
+    try:
+        signal.pidfd_send_signal(fd, 0)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
     return True
 
 
@@ -393,9 +410,9 @@ def _unreaped(pidfd: int) -> bool:
 
 def _signal_descendants(sig: int, command: subprocess.Popen) -> list[int]:
     """Linux, the keeper a subreaper: signal every live descendant, each by its identity, then reap this process's
-    zombie children but the command, whose status its Popen collects. Every member of the command's group is such a
-    descendant, so no process group id is signalled: after the command is reaped, its id may belong to another group
-    (GPT review of #175). Returns the live descendants the scan found.
+    zombie children but the command while its Popen has not collected its status. Every member of the command's group
+    is such a descendant, so no process group id is signalled: after the command is reaped, its id may belong to another
+    group (GPT review of #175). Returns the live descendants the scan found.
 
     Identity is shown from this process down, through pidfds (_signal_shown). Start times are not used: they count
     clock ticks, so a reused pid can show the same one (GPT's third review).
@@ -417,7 +434,7 @@ def _signal_descendants(sig: int, command: subprocess.Popen) -> list[int]:
                     os.kill(pid, sig)
                 except OSError:
                     pass
-    _reap_children(table, {command.pid})
+    _reap_children(table, _left_to_popen(command))
     return live
 
 
@@ -842,7 +859,7 @@ def _terminate_posix(proc: subprocess.Popen, grace_s: float) -> tuple[str, str]:
         def none_left() -> bool:
             proc.poll()
             table = _proc_table()
-            _reap_children(table, {proc.pid})
+            _reap_children(table, _left_to_popen(proc))
             return not _descendants(table, me, set())
 
         _signal_descendants(signal.SIGTERM, proc)
@@ -913,7 +930,7 @@ def _cleanup_after_exit(proc: subprocess.Popen, grace_s: float) -> tuple[str, st
         proc.poll()
         me = os.getpid()
         table = _proc_table()
-        _reap_children(table, {proc.pid})
+        _reap_children(table, _left_to_popen(proc))
         live = _descendants(table, me, set())
         if not live and not _has_children():
             return NONE_LEFT, ""

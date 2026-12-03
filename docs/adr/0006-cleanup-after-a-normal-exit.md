@@ -425,6 +425,20 @@ it. So its pid stays its own while it runs, and signalling it is as safe as sign
 still `Z` (T4). The tests' own `alive()` reads the threads the same way, so a gone check cannot pass on such a
 process.
 
+After the break-test skill's seven-head benchmark of 2026-12-03, written red first against `b3d108e` (B1 and B2 in
+`tools/test_watchdog_crash.py`, Linux), where all eight subtests failed. The benchmark's probes found both defects on
+old heads of #175, and the code was unchanged on `b3d108e`:
+- **B1.** `_pidfds()` tried only `pidfd_open`. Under a sandbox that allows `pidfd_open` and refuses
+  `pidfd_send_signal` (a real seccomp filter, ENOSYS or EPERM, and the same refusal injected), the keeper took pidfds
+  as usable. Every signal of a timeout and of `--cleanup-on-exit` then failed, the command and a `setsid` descendant
+  ran on, and the cleanup was `failed`. `_pidfds()` now also sends signal 0 through this process's own pidfd. A refusal
+  there makes the keeper signal its own children by pid, as without pidfds (R8), and both cleanups end `verified`.
+- **B2.** Once the command was reaped, its pid stayed excluded from `_reap_children`. In a pid namespace of the test's
+  own, a child of the keeper that took that pid was never reaped: the keeper's own child that ended, or a descendant's
+  child that the keeper adopted and the cleanup then ended. The kernel kept answering that a child was left, and the
+  cleanup reported `failed` for a tree that was gone. The pid is now left alone only while the command's Popen has not
+  collected its status (`_left_to_popen`), so both cleanups end `verified` (`none-left` when nothing ran).
+
 ## Consequences
 
 - A host can make a task leave nothing running, and learn whether that was verified. On macOS it cannot be.
