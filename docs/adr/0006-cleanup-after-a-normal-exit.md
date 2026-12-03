@@ -59,8 +59,20 @@ supervisor died after it, and in the supervisor's fallback kills. All of these a
 - **macOS, or Linux without a subreaper:** the group is signalled only right after a check that it still has a
   member, since a group id is not reused while it has one. A group already seen empty is never signalled. The moment
   between the check and the signal stays open: macOS has no handle on a process group.
-- **The supervisor:**
-  - it signals the command's group only while the keeper has not reported the command's exit;
+- **Without a pidfd (Linux):** a pid checked and then signalled may be reused in between, so only the keeper's own
+  children are signalled by pid (a child's pid is not given away before the keeper reaps it, and the keeper reaps in
+  one thread); a deeper descendant is reached once its parent's end makes it the keeper's child, which the repeated
+  sweep sees (GPT's second review).
+- **The supervisor** (amended after GPT's second review: the first fix signalled the command's group while the keeper
+  had not reported the exit, but the keeper reaps the command before it reports, and may die in between):
+  - it signals the command's group only through a pidfd for the command, which it opens when the keeper reports the
+    command's pid and start time, and keeps only if `/proc` then shows that start time. On Linux 6.9 or later the
+    signal goes to the pidfd's own process group (`PIDFD_SIGNAL_PROCESS_GROUP`): it reaches that group's members, also
+    after the command was reaped, and never a group that took its id. On an older kernel, which refuses the flag, the
+    group is signalled only while the pidfd shows that the command has not exited (a process not yet reaped keeps its
+    id); the moment between that check and the signal is not covered, as on macOS above. On macOS nothing is sent: no
+    handle there shows that the id is still the command's. So a keeper killed while the command runs now leaves the
+    command running on macOS, and the task's `outcome unknown` reason says so (C8);
   - it signals the keeper's own group only while the keeper is unreaped. On Linux it waits for the keeper with
     `waitid`'s `WNOWAIT` first, so a keeper that left a command in its own group (F6) still has that group killed,
     safely. Python on macOS has no `waitid`, so there the keeper is reaped first, and its group is signalled only
@@ -94,6 +106,24 @@ to finish. That is within ADR-0005's six. Its time is not counted in the attempt
   On `ff1ebfa` the supervisor sent SIGKILL to that id.
 - **R4 (no subreaper):** a group seen empty is only probed, never signalled.
 
+After GPT's second review (R5 to R8; their scenarios run against `d301f9d`'s supervisor code):
+- **R5:** the keeper reaped the command and ended without reporting it. The supervisor signals no group by its id and
+  says so. On `d301f9d` the fallback probed the reaped command's id.
+- **R6 (Linux):** the fallback still kills a running command's group, on this kernel (6.9 or later) and with the
+  process-group flag refused as an older kernel refuses it. On 6.9 or later it also reaches a member left in the group
+  after the command was reaped; the older-kernel path reports the command exited and sends nothing.
+- **R7 (Linux, in a pid namespace of the test's own, skipped where none can be made):** the reaped command's id is
+  given to a new, unrelated group leader before the fallback runs. That group survives, though a numeric probe of the
+  id finds it. On `d301f9d` the fallback probed the id, found that group and killed it (`killpg [[2, 0], [2, 9]]`).
+- **R8 (Linux, pidfd_open made to fail):** a descendant that is not the keeper's child is not signalled by pid; the
+  keeper's child is; a timeout's cleanup still ends a setsid descendant, verified.
+- **C8 and F11 on macOS:** the supervisor sends nothing to the command's group and says so.
+
+The kernel behaviour R6 and R7 rely on was read in Linux v6.9's `kernel/signal.c` (`pidfd_send_signal`: with
+`PIDFD_SIGNAL_PROCESS_GROUP`, `kill_pgrp_info` on the pidfd's own `struct pid`, `-ESRCH` when no task is attached) and
+the flag's value in `include/uapi/linux/pidfd.h` (`1UL << 2`); the man page `pidfd_send_signal(2)` dates the flag to
+Linux 6.9. R7 checks it on the kernel the test runs on.
+
 Two guard removals on Linux, each run and then restored byte for byte, fail these tests:
 - reporting "nothing left" without killing fails C9 and C10;
 - skipping the empty-tree check fails C11, which then reads "verified".
@@ -109,6 +139,8 @@ that the exit code stays the command's when the cleanup failed.
 - **Still open, from ADR-0005:**
   - on macOS a descendant that left the process group survives, now also with the flag, and the moment between a
     group's member check and its signal is not covered;
+  - on macOS a keeper killed while the command runs leaves the command running (above); on Linux before 6.9 the
+    supervisor's fallback has the same uncovered moment between its check and its signal;
   - process count, memory, CPU and file-descriptor limits (decision E, a later ADR).
 - **The frozen policy sentence.** `skills/holdshort/references/host-hil-policy.md` still says that descendant
   process-tree cleanup remains a host responsibility. It stays as written (decision D, 2026-12-02): every model

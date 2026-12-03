@@ -16,7 +16,9 @@ tools/test_watchdog_crash.py):
   a double fork) is re-parented to it when its parent dies. On timeout: SIGTERM to every live descendant of the keeper
   (read from /proc), a grace period, SIGKILL, and the sweep repeats, reaping the keeper's zombie children by pid.
   Each process is signalled by its identity: through a pidfd, after a check that it still has the start time the scan
-  read, so a pid reused by another process is never signalled. No process group id is signalled on Linux, since once
+  read, so a pid reused by another process is never signalled; without a pidfd, only the keeper's own children are
+  signalled by pid (a child's pid is not reused before the keeper reaps it) and deeper descendants once their parents'
+  end makes them its children. No process group id is signalled on Linux, since once
   the command is reaped and its group is empty its id may belong to another group (ADR-0006, GPT review of #175).
   Cleanup is verified only when the kernel reports that the keeper has no child at all (waitid with WNOWAIT), never on
   an empty /proc scan, which is not atomic: as a subreaper, no child means no descendant. The keeper has no child but
@@ -25,9 +27,13 @@ tools/test_watchdog_crash.py):
   not reused while it has one; the moment between the check and the signal is not covered). macOS has no subreaper, so
   a descendant that left the group cannot be found: cleanup is reported as not verified, and such a descendant also
   outlives the supervisor's death.
-- POSIX, this process: the command's group is signalled only while the keeper has not reported the command's exit,
-  and the keeper's own group only while the keeper is not yet reaped (Linux: it is waited for with waitid's WNOWAIT
-  first), or, where Python has no waitid (macOS), only right after a check that the group still has a member.
+- POSIX, this process: when the keeper cannot clean up, the command's group is signalled only in a way that cannot
+  reach another group (the keeper reaps the command, and may die before reporting it, so no report proves nothing):
+  through a pidfd for the command, shown to be the command's by the start time the keeper reports (Linux 6.9 or later:
+  PIDFD_SIGNAL_PROCESS_GROUP, exact; an older Linux: only while the pidfd shows the command has not exited). On macOS
+  nothing is sent, and the result says what may still run. The keeper's own group is signalled only while the keeper is
+  not yet reaped (Linux: it is waited for with waitid's WNOWAIT first), or, where Python has no waitid (macOS), only
+  right after a check that the group still has a member.
 - POSIX: if the keeper ends, or does not answer, before it says whether the command started, or while the command
   runs, the command may have run: OutcomeUnknown, never "nothing ran", after killing what can be found.
 - Windows: the command is created suspended, assigned to a Job Object before its first instruction runs, then
@@ -63,6 +69,7 @@ keeper and the readers to finish), within the six above.
 """
 from __future__ import annotations
 
+import errno
 import json
 import locale
 import os
@@ -76,6 +83,7 @@ from dataclasses import dataclass
 
 WINDOWS = os.name == "nt"
 LINUX = sys.platform.startswith("linux")
+PIDFD_SIGNAL_PROCESS_GROUP = 1 << 2  # include/uapi/linux/pidfd.h, Linux 6.9; Python's signal module does not name it
 TAIL_BYTES = 1 << 20  # per stream; the watchdog keeps at most the last 2000 characters
 CHUNK = 64 * 1024
 GRACE_S = 2.0  # SIGTERM -> SIGKILL, and each later wait for the tree to be gone
@@ -252,27 +260,35 @@ def _has_children() -> bool:
     return True
 
 
-def _signal_process(pid: int, start: int, sig: int) -> None:
-    """Linux: signal one process a /proc scan found, only while it is still that process (the same start time), and
-    through a pidfd where the kernel has them, so the signal cannot reach a process that took the pid after the check
-    (GPT review of #175). The pidfd is opened before the check: if the start time still matches after it, the process
-    held the pid throughout, so the pidfd names it."""
+def _signal_process(pid: int, start: int, sig: int) -> bool:
+    """Linux, run by the keeper: signal one process a /proc scan found, only while it is still that process (the same
+    start time), so the signal cannot reach a process that took the pid (GPT review of #175). Whether it was sent.
+    - With a pidfd: it is opened before the check, so if the start time still matches after it, the process held the
+      pid throughout and the pidfd names it; the signal goes through the pidfd.
+    - Without one (no pidfd_open, or it failed, for whatever reason): a pid checked and then signalled may have been
+      reused in between, unless the process is this process's own child, whose pid is not given to another process
+      before this process reaps it (and the keeper reaps only in its one thread). So only a child of this process is
+      signalled by pid; a deeper descendant is reached once its parent's end makes it this process's child, which a
+      subreaper's sweep, repeated, sees (GPT review of #175, round 2)."""
     pidfd = None
+    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+        try:
+            pidfd = os.pidfd_open(pid)
+        except OSError:
+            pidfd = None
     try:
-        if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
-            try:
-                pidfd = os.pidfd_open(pid)
-            except OSError:
-                pidfd = None  # gone (the check below then fails), or a kernel without pidfds: the check alone
         row = _proc_stat(pid)
         if row is None or row[3] != start:
-            return
+            return False
         if pidfd is not None:
             signal.pidfd_send_signal(pidfd, sig)
-        else:
-            os.kill(pid, sig)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
+            return True
+        if row[1] != os.getpid():
+            return False
+        os.kill(pid, sig)
+        return True
+    except OSError:
+        return False
     finally:
         if pidfd is not None:
             os.close(pidfd)
@@ -324,18 +340,67 @@ def _signal_group(pgid: int, sig: int) -> None:
         pass
 
 
-def _signal_command_group(pgid: int, exited: bool, sig: int) -> bool:
-    """The supervisor's last resort, when the keeper cannot do the cleanup: signal the command's group, but only while
-    the command has not been reported exited (a live leader keeps its group id from being reused) and the group still
-    has a member. Once the command exited, its id may belong to another group, so nothing is sent (GPT review of #175)."""
-    if exited:
-        return False
+def _command_pidfd(pid: int, start) -> int | None:
+    """Linux: a pidfd for the command, opened when the keeper reports the command's pid and its start time, or None when
+    it cannot be shown to be the command's. The keeper reads the start time before it can reap the command, so a pidfd
+    opened here, then found with that start time, names the command whatever happens to its pid later."""
+    if not (LINUX and type(start) is int and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+        return None
     try:
-        os.killpg(pgid, 0)
-    except (ProcessLookupError, PermissionError):
-        return False
-    _signal_group(pgid, sig)
-    return True
+        fd = os.pidfd_open(pid)
+    except OSError:
+        return None
+    row = _proc_stat(pid)
+    if row is None or row[3] != start:
+        os.close(fd)
+        return None
+    return fd
+
+
+GROUP_SIGNAL_TEXT = {
+    "sent": "the command's process group {pgid} was killed, and a descendant that left it may still run",
+    "empty": "the command's process group {pgid} had no member left, and a descendant that left it may still run",
+    "exited": ("nothing was signalled: the command had exited, and on this kernel its process group id may by then be "
+               "another group's, so what it left may still run"),
+    "unavailable": ("nothing was signalled: without a pidfd shown to be the command's (macOS, or Linux unable to "
+                    "confirm it) its process group cannot be told from another group that took its id, so what it "
+                    "started may still run"),
+}
+
+
+def _signal_command_group(run, sig: int) -> str:
+    """The supervisor's last resort when the keeper cannot clean up (it ended, crashed or does not report): signal the
+    command's process group only in a way that cannot reach another group. The keeper reaps the command and may die
+    before it reports the exit, so the absence of an exit report proves nothing about the group id (GPT review of #175,
+    round 2). Returns "sent", or why nothing was sent (GROUP_SIGNAL_TEXT):
+    - Linux 6.9 or later: through the command's pidfd (run.pidfd, _command_pidfd) with PIDFD_SIGNAL_PROCESS_GROUP,
+      which reaches the members of the command's own group only, also after the command was reaped, and never a group
+      that later took its id; "empty" when that group has no member left;
+    - an older Linux kernel (the flag is refused with EINVAL): only while the pidfd shows that the command has not
+      exited, since a process not yet reaped keeps its pid, which is its group's id. The moment between that check and
+      the signal is not covered, as for macOS's member check in the keeper; "exited" when it had exited;
+    - no pidfd shown to be the command's (macOS; Linux without pidfds, or unable to confirm the start time):
+      "unavailable", and nothing is sent."""
+    fd = run.pidfd
+    if fd is None:
+        return "unavailable"
+    try:
+        signal.pidfd_send_signal(fd, sig, None, PIDFD_SIGNAL_PROCESS_GROUP)
+        return "sent"
+    except ProcessLookupError:
+        return "empty"
+    except OSError as e:
+        if e.errno != errno.EINVAL:
+            return "unavailable"
+    if select.select([fd], [], [], 0)[0]:  # a pidfd is readable once its process has exited
+        return "exited"
+    try:
+        os.killpg(run.pgid, sig)
+    except ProcessLookupError:
+        return "empty"
+    except PermissionError:
+        return "unavailable"
+    return "sent"
 
 
 def _signal_group_while_alive(proc: subprocess.Popen, pgid: int, sig: int) -> bool:
@@ -505,7 +570,8 @@ class _KeeperRun:
     def __init__(self, keeper: subprocess.Popen, control: int, reports: _Reports, out: _Tail, err: _Tail, grace_s: float):
         self.keeper, self.control, self.reports, self.out, self.err, self.grace_s = keeper, control, reports, out, err, grace_s
         self.pgid: int | None = None  # the command's process group, once the keeper reports it
-        self.exited = False  # the keeper reported the command's exit: its group id may be reused from then on
+        self.pidfd: int | None = None  # Linux: a pidfd shown to be the command's (_command_pidfd), closed by finish
+        self.group_signal = ""  # the last outcome of _signal_command_group, for the caller's message
         self.finished = False
         self.nothing_ran = False  # set only on the keeper's explicit report that the command could not start
 
@@ -536,6 +602,9 @@ class _KeeperRun:
         self.out.join(end - time.monotonic())
         self.err.join(end - time.monotonic())
         _close(self.reports.fd)
+        if self.pidfd is not None:
+            _close(self.pidfd)
+            self.pidfd = None
         for stream, tail in ((self.keeper.stdout, self.out), (self.keeper.stderr, self.err)):
             if not tail.thread.is_alive():
                 stream.close()  # a reader still blocked on a held pipe keeps its fd until this process exits
@@ -544,7 +613,7 @@ class _KeeperRun:
         """Containment after an unexpected failure: kill the command's group if it is known, and end the run without
         "done", so the keeper kills the tree; if the run had already begun to finish, kill the keeper's group too."""
         if self.pgid is not None:
-            _signal_command_group(self.pgid, self.exited, signal.SIGKILL)
+            self.group_signal = _signal_command_group(self, signal.SIGKILL)
         if self.finished:
             if _may_signal_group_of(self.keeper):
                 _signal_group(self.keeper.pid, signal.SIGKILL)
@@ -601,7 +670,8 @@ def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float
             raise  # KeyboardInterrupt and the like: the caller stops, and its in_flight mark says the run was cut
         raise OutcomeUnknown(f"an unexpected {type(e).__name__} after the keeper started ({e}); the command may have run: "
                              "the keeper was told to kill what it started"
-                             + (f", and the command's process group {run.pgid} was killed" if run.pgid else "")) from e
+                             + (f"; {GROUP_SIGNAL_TEXT[run.group_signal].format(pgid=run.pgid)}"
+                                if run.group_signal else "")) from e
 
 
 def _keeper_cleanup(run: _KeeperRun, request: str, pgid: int, returncode: int | None) -> tuple[str, str, int | None]:
@@ -621,11 +691,9 @@ def _keeper_cleanup(run: _KeeperRun, request: str, pgid: int, returncode: int | 
             returncode = report["exit"]
             continue
         crash = f" ({report['crash']})" if report and isinstance(report.get("crash"), str) else ""
-        if _signal_command_group(pgid, returncode is not None, signal.SIGKILL):
-            return FAILED, (f"the keeper did not report its cleanup{crash}; the command's process group was killed, "
-                            "and a descendant that left it may still run"), returncode
-        return FAILED, (f"the keeper did not report its cleanup{crash}; nothing was signalled, because the command had "
-                        "exited and its process group id may now be another group's, so what it left may still run"), returncode
+        run.group_signal = _signal_command_group(run, signal.SIGKILL)
+        return FAILED, (f"the keeper did not report its cleanup{crash}; "
+                        + GROUP_SIGNAL_TEXT[run.group_signal].format(pgid=pgid)), returncode
 
 
 def _supervise(run: _KeeperRun, started: float, deadline: float, timeout_s: float, cleanup_on_exit: bool = False) -> Result:
@@ -646,6 +714,7 @@ def _supervise(run: _KeeperRun, started: float, deadline: float, timeout_s: floa
                              "started and its own process group was killed, but a command it started may still run"
                              + (f"; the keeper's stderr: {said}" if said else ""))
     run.pgid = pgid = first["pid"]
+    run.pidfd = _command_pidfd(pgid, first.get("start"))
 
     returncode, timed_out = None, False
     report = reports.next(deadline)
@@ -653,13 +722,12 @@ def _supervise(run: _KeeperRun, started: float, deadline: float, timeout_s: floa
         timed_out = True
     elif type(report.get("exit")) is int:
         returncode = report["exit"]
-        run.exited = True
     else:  # the keeper failed or ended while the command ran: nothing will now kill the tree but this
-        _signal_command_group(pgid, False, signal.SIGKILL)
+        run.group_signal = _signal_command_group(run, signal.SIGKILL)
         run.finish(done=False)
         crash = f" ({report['crash']})" if isinstance(report.get("crash"), str) else ""
-        raise OutcomeUnknown(f"the keeper ended while the command ran{crash}; the command's process group {pgid} was "
-                             "killed, and a descendant that left it may still run")
+        raise OutcomeUnknown(f"the keeper ended while the command ran{crash}; "
+                             + GROUP_SIGNAL_TEXT[run.group_signal].format(pgid=pgid))
     # the command is done when it has exited and both pipes reached EOF: a descendant still holding a pipe at the
     # deadline makes it a timeout, as subprocess.run's communicate(timeout) did
     if not timed_out and not (out.join(deadline - time.monotonic()) and err.join(deadline - time.monotonic())):

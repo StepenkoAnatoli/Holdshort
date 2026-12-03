@@ -33,7 +33,9 @@ Added after GPT's review of #164:
        task as "outcome unknown" (exit 2), kills the command, and a second invocation does not start it again. Before,
        the watchdog took any OSError for "nothing ran": exit 3, the in-flight mark cleared, and the task free to run.
   F11. POSIX: a keeper that reports late (after the deadline) and then never answers: the run still returns within
-       six grace periods of the deadline, reports the cleanup failed, and the command's group is killed.
+       six grace periods of the deadline, reports the cleanup failed, and the command's group is killed (Linux, through
+       the command's pidfd; on macOS nothing can show the group id is still the command's, so nothing is sent, and the
+       detail says so: GPT's second review of #175).
   F12. Windows: the kill-on-close limit cannot be cleared after a normal exit: the result says so in its note, and the
        detached child the job then ends is indeed gone; through the watchdog, the note is printed (third review).
   F13. Before anything runs, every failure is LaunchError (or FileNotFoundError), never another OSError (third review):
@@ -100,8 +102,14 @@ if case == "late-keeper":  # starts the command in its own session, reports half
         f.write("import json, os, signal, subprocess, sys, time\n"
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
                 "p = subprocess.Popen(sys.argv[5:], start_new_session=True)\n"
+                "start = None\n"  # the command's start time, as the real keeper reports it (Linux)
+                "try:\n"
+                "    st = open(f'/proc/{p.pid}/stat').read()\n"
+                "    start = int(st[st.rindex(')') + 2:].split()[19])\n"
+                "except OSError:\n"
+                "    pass\n"
                 "time.sleep(3.5)\n"
-                "os.write(int(sys.argv[1]), (json.dumps({'pid': p.pid}) + '\\n').encode())\n"
+                "os.write(int(sys.argv[1]), (json.dumps({'pid': p.pid, 'start': start}) + '\\n').encode())\n"
                 "while True:\n"
                 "    time.sleep(1)\n")
     he.KEEPER = fake
@@ -371,6 +379,9 @@ class Failures(unittest.TestCase):
         self.assertLessEqual(r["seconds"], 3.0 + 6 * 1.0 + 0.5, r)  # the harness: a 3 s deadline, 1 s grace periods
         child, grand = int((self.dir / "child.pid").read_text()), self.grandchild()
         self.pids.append(child)
+        if not LINUX:  # macOS: nothing can show that the group id is still the command's, so nothing is sent
+            self.assertIn("nothing was signalled", r["detail"])
+            return
         self.assertTrue(gone_within(child, 10) and gone_within(grand, 10), "the command's group outlived the run")
 
     @unittest.skipUnless(WINDOWS, "Job Objects are Windows")

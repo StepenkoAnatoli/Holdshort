@@ -7,8 +7,9 @@ writes, and CONTROL, which only the supervisor (the host_watchdog process) holds
 1. becomes a child subreaper (Linux), then starts the command in a new session, so the command leads its own process
    group exactly as it did when the supervisor started it directly: a signal the command sends to its own group never
    reaches the keeper;
-2. reports {"pid": ...}, or {"error": ...} with the OSError's errno, strerror and filename when the command could not
-   start (nothing ran), then points its own stdin, stdout and stderr at /dev/null, so that only the command's tree
+2. reports {"pid": ..., "start": ...} (start: the command's start time from /proc on Linux, read before the keeper can
+   reap it, so that the supervisor can open a pidfd and show it is the command's; null elsewhere), or {"error": ...}
+   with the OSError's errno, strerror and filename when the command could not start (nothing ran), then points its own stdin, stdout and stderr at /dev/null, so that only the command's tree
    holds the supervisor's output pipes;
 3. reports {"exit": status} when the command ends (a negative status is the signal that killed it, as Popen gives it),
    and reaps every child it adopted as a subreaper;
@@ -99,7 +100,8 @@ def main(argv: list[str]) -> int:
         _report(report, {"error": type(e).__name__, "errno": e.errno, "strerror": e.strerror,
                          "filename": e.filename if isinstance(e.filename, str) else None})
         return 0
-    _report(report, {"pid": proc.pid})
+    row = he._proc_stat(proc.pid) if he.LINUX else None  # not yet reaped: this pid is still the command's
+    _report(report, {"pid": proc.pid, "start": row[3] if row else None})
     null = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
         os.dup2(null, fd)

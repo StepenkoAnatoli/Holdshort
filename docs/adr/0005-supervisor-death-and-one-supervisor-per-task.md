@@ -32,24 +32,36 @@ ended. Nothing stopped two watchdogs from reading the same state.
    holds open for writing.
    - The keeper starts the command in a new session, so the command leads its own session and process group, as it
      did when the supervisor started it directly. A signal the command sends to its own group never reaches the keeper.
-   - It reports `{"pid"}`, or the `OSError` that `Popen` raised (so a missing executable is still `FileNotFoundError`,
+   - It reports `{"pid"}` (since ADR-0006, with the command's start time on Linux, read before the keeper can reap
+     it), or the `OSError` that `Popen` raised (so a missing executable is still `FileNotFoundError`,
      exit 3, nothing ran). Then it points its own stdin, stdout and stderr at `/dev/null`: only the command's tree holds
      the output pipes. It reports `{"exit"}` with the status `Popen` gives (a negative number for a signal), and stays
      alive.
-   - On a timeout the supervisor writes `terminate`, and the keeper runs ADR-0004's cleanup on the command's group:
-     SIGTERM, the grace period, SIGKILL, and on Linux the `/proc` sweep and the kernel's "no child left" check. The
-     keeper is the child subreaper now, and its only children are the command's tree, so a supervisor's other children
-     no longer make the check impossible. It reports the cleanup.
+   - On a timeout the supervisor writes `terminate`, and the keeper runs the cleanup and reports it. The keeper is the
+     child subreaper now, and its only children are the command's tree, so a supervisor's other children no longer
+     make the kernel's "no child left" check impossible. Amended by ADR-0006 (#175), which keeps every signal off a
+     process group id that may have become another group's:
+     - Linux: no process group id is signalled. Every live descendant of the keeper is signalled by its own identity
+       (a pidfd, after a check of the start time the `/proc` scan read): SIGTERM, the grace period, SIGKILL, and the
+       sweep repeats until the kernel says the keeper has no child. A descendant that left the group now gets SIGTERM
+       too, where ADR-0004 sent it only the final sweep's SIGKILL.
+     - macOS: the command's group gets SIGTERM, then SIGKILL, each only right after a check that it still has a
+       member; the moment between the check and the signal is not covered.
    - The supervisor writes `done` when the run is over, and the keeper exits, leaving alone whatever still runs (a
      detached background child after a normal exit, C5).
    - **When the supervisor dies**, however it dies, the kernel closes its end of the control pipe. The keeper reads end
-     of file without `done` and kills the command's group, and on Linux every descendant it finds (a `setsid` escape
-     included), then exits. This needs no parent-death signal, and holds at any point of the run: also after the
+     of file without `done` and kills, on Linux, every descendant it finds, each by its identity (a `setsid` escape
+     included), and on macOS the command's group while it still has a member (amended by ADR-0006), then exits. This needs no parent-death signal, and holds at any point of the run: also after the
      command exited while a descendant still holds the output pipes (C7). On macOS a descendant that left the group
      survives, the limit ADR-0004 already reports for a macOS timeout.
    - **The command may have run** when the keeper ends, or does not answer within the deadline and one grace period,
      before it reports that the command started, or while the command runs. Then `host_execution` raises
-     `OutcomeUnknown`, not an `OSError`, after killing what it can find, and the watchdog stops the task with the
+     `OutcomeUnknown`, not an `OSError`, after killing what it can find. What the supervisor can kill itself is
+     amended by ADR-0006 (GPT's second review of #175):
+     the keeper reaps the command and may die before reporting it, so the supervisor signals the command's group only
+     through a pidfd for the command, shown to be the command's by the start time the keeper reports (Linux 6.9 or
+     later: the pidfd's own process group, exactly; an older Linux: only while the pidfd shows that the command has not
+     exited). On macOS it sends nothing, and the reason says what may still run. The watchdog stops the task with the
      terminal reason `outcome unknown: ...` (exit 2). Only an explicit `{"error"}` report means that nothing ran. The
      reason says why when it can: the keeper's own stderr before it started the command, or the exception it reports
      (`{"crash"}`) after. A keeper file that is missing or unreadable is found before anything starts: exit 3.
@@ -172,8 +184,8 @@ on a saved state.
 - **Still open:** a command that exits normally can leave descendants running (C5 keeps this deliberately: killing
   them changes behaviour hosts rely on, and needs its own decision); process count, memory, CPU and file descriptors
   are not bounded; on macOS a descendant that left the process group survives a timeout and a supervisor's death; if
-  the keeper itself is killed while the command runs, a descendant that left the command's group may run on (the task
-  stops as `outcome unknown`); on Windows the directory of the state file cannot be flushed, and NTFS's journal is
+  the keeper itself is killed while the command runs, a descendant that left the command's group may run on, and on
+  macOS since ADR-0006 the command itself too (the task stops as `outcome unknown`, and its reason says so); on Windows the directory of the state file cannot be flushed, and NTFS's journal is
   relied on for the rename.
 - **Noticed, not changed:** a launch failure after a repair grant still consumes the grant (`repair_pending` is
   cleared before the launch, as before this ADR).
