@@ -160,6 +160,15 @@ way), R9 and F10 found no word on the keeper's group, R16's lost hold said "noth
   R16 now: on macOS a refusal is followed by a refused probe, as on XNU, and ends not-verified (no member the keeper can
       signal is left); on Linux it fails. A hold lost after SIGTERM, with and without a membership check, says that
       SIGTERM was sent and SIGKILL was not
+
+Added after the contract-probe pilot of 2026-12-03 (a process whose main thread has ended while another of its threads
+runs, as after pthread_exit in main, shows Z in /proc/<pid>/stat, so every scan took it for a zombie and skipped it).
+Written red first against 2028db8, where each case left it running (T4: the scan reported it Z):
+
+  T1. Linux: a timeout ends such a process, in the command's group and after setsid
+  T2. Linux: --cleanup-on-exit ends such a background process, in the group and after setsid, verified
+  T3. Linux: a killed watchdog leaves no such process running, in the group and after setsid
+  T4. Linux: the scan counts such a process as live, and a real zombie is still skipped
 """
 from __future__ import annotations
 
@@ -452,6 +461,70 @@ class Crash(unittest.TestCase):
             time.sleep(0.5)
             self.assertTrue(alive(grand), "before Linux 6.9 the supervisor reached the command's group")
 
+
+    # T1 to T4: a process whose main thread ended while another of its threads runs (see the module docstring)
+    def thread_exit_ok(self) -> None:
+        if not LINUX or os.uname().machine not in ("x86_64", "aarch64"):
+            self.skipTest("the main thread is ended alone through the Linux exit system call (x86_64, aarch64)")
+
+    def fresh_tree_files(self) -> None:
+        self.state.unlink(missing_ok=True)
+        for name in ("child.pid", "grandchild.pid"):
+            (self.dir / name).unlink(missing_ok=True)
+
+    def test_t1_a_timeout_ends_a_process_whose_main_thread_ended(self):
+        self.thread_exit_ok()
+        for mode in ("plain-thread-exit", "setsid-thread-exit"):
+            with self.subTest(mode):
+                self.fresh_tree_files()
+                r = subprocess.run([sys.executable, str(TOOL), "--task-id", f"t1-{mode}", "--state", str(self.state),
+                                    "--timeout", "3", "--escalation-out", str(self.dir / f"t1-{mode}.esc.json"), "--",
+                                    *self.tree(mode)],
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+                child, grand = self.pids_of_tree()
+                self.assertTrue(gone_within(grand, 10), f"the timeout left {grand}, whose main thread had ended, running")
+                self.assertTrue(gone_within(child, 10), f"the timeout left the command {child} running")
+                self.assertNotIn("cleanup FAILED", r.stdout + r.stderr)
+
+    def test_t2_cleanup_on_exit_ends_a_process_whose_main_thread_ended(self):
+        self.thread_exit_ok()
+        for mode in ("detach-thread-exit", "detach-setsid-thread-exit"):
+            with self.subTest(mode):
+                self.fresh_tree_files()
+                r = self.run_flagged(f"t2-{mode}", self.tree(mode), mode)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                _, grand = self.pids_of_tree()
+                self.assertTrue(gone_within(grand, 10), f"--cleanup-on-exit left {grand}, whose main thread had ended")
+                self.assertIn("processes left running were killed, cleanup verified", self.after_exit_line(r))
+
+    def test_t3_a_killed_watchdog_ends_a_process_whose_main_thread_ended(self):
+        self.thread_exit_ok()
+        for mode in ("plain-thread-exit", "setsid-thread-exit"):
+            with self.subTest(mode):
+                self.fresh_tree_files()
+                child, grand = self.crash(mode)
+                self.assertTrue(gone_within(grand, 10), f"{grand}, whose main thread had ended, survived its supervisor")
+                self.assertTrue(gone_within(child, 10), f"the command {child} survived its supervisor")
+
+    def test_t4_the_scan_counts_a_process_whose_main_thread_ended_and_still_skips_a_zombie(self):
+        self.thread_exit_ok()
+        import host_execution as he
+        p = subprocess.Popen(self.tree("plain-thread-exit"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.procs.append(p)
+        _, grand = self.pids_of_tree()
+        stat = Path(f"/proc/{grand}/stat").read_text()
+        self.assertEqual(stat[stat.rindex(")") + 2], "Z")  # what /proc/<pid>/stat shows of it
+        self.assertTrue(alive(grand))
+        self.assertNotEqual(he._proc_stat(grand)[0], "Z")
+        self.assertIn(grand, he._descendants(he._proc_table(), p.pid, set()))
+        z = subprocess.Popen([sys.executable, "-c", "pass"])  # a real zombie until it is waited for
+        self.procs.append(z)
+        deadline = time.monotonic() + 10
+        while (he._proc_stat(z.pid) or ("?",))[0] != "Z" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(he._proc_stat(z.pid)[0], "Z", "a real zombie is still a zombie")
+        self.assertFalse(alive(z.pid))
+        z.wait()
 
 REUSE = r'''
 import errno, json, os, signal, socket, subprocess, sys, time, types
