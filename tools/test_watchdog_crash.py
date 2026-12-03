@@ -474,8 +474,13 @@ elif case == "nosubreaper-reaped":  # no subreaper (macOS; Linux forced), and th
     out["timeout"] = he._terminate_posix(proc, 1.0)
     out["grand_alive"] = alive(grand)
 elif case == "nosubreaper-unreaped":  # no subreaper: the command exited, and the keeper learned it without a reap
-    proc, grand = start_tree("detach")
+    proc = subprocess.Popen([sys.executable, tree, d, "detach"], start_new_session=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # registered right after Popen, as the keeper registers it, so before the command can exit: a watch begun later
+    # may find it exiting, which XNU refuses with ESRCH, and its status is then unknown (macOS CI hit that once here)
     watch = he._ExitWatch(proc)
+    out["watch_began_before_exit"] = watch.available and not watch.exited
+    grand = wait_file("grandchild.pid")
     deadline = time.monotonic() + 30
     while not watch.poll() and time.monotonic() < deadline:
         time.sleep(0.02)
@@ -688,6 +693,7 @@ class GroupIdReuse(unittest.TestCase):
 
     def test_r4b_without_a_subreaper_an_unreaped_commands_group_is_cleaned(self):
         r = self.case("nosubreaper-unreaped")
+        self.assertTrue(r["watch_began_before_exit"], f"the exit watch began after the command's exit: {r}")
         self.assertTrue(r["exited"] and r["unreaped"], f"the exit watch did not see the exit, or reaped: {r}")
         self.assertEqual(r["status"], 0, r)
         self.assertEqual(r["cleanup"], "not-verified", r)
