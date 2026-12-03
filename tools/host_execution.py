@@ -381,8 +381,9 @@ def _pidfds() -> bool:
     outright. Both calls the cleanup needs are tried, on this process's own pidfd with signal 0: a sandbox may allow
     pidfd_open and refuse every pidfd_send_signal (ENOSYS or EPERM), and then every signal through a pidfd fails, while
     signals by pid to this process's own children still work (the break-test skill's seven-head benchmark, 2026-12-03).
-    It is a probe of availability, not of authority: a policy that refuses only some signals, targets or flags passes
-    it. A signal refused later is not taken as sent; the cleanup's own checks then report what is left."""
+    It is a probe of availability, not of authority: a selective policy may pass it while refusing other signals,
+    targets or flags. A signal refused later is not taken as sent; the cleanup's own checks then report what is
+    left."""
     if not (LINUX and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
         return False
     try:

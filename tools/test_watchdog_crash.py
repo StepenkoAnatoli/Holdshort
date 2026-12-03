@@ -171,15 +171,16 @@ Written red first against 2028db8, where each case left it running (T4: the scan
   T4. Linux: the scan counts such a process as live, and a real zombie is still skipped
 
 Added after the break-test skill's seven-head benchmark of 2026-12-03 (two defects its probes reproduced outside the
-benchmark's key, unchanged on main). Written red first against b3d108e, where every subtest failed:
+benchmark's key, unchanged on main). Written red first against b3d108e, where every B1 subtest and B2's four reuse
+subtests failed (B2's two status subtests pass there, as said below):
 
   B1. Linux: a sandbox that refuses every pidfd_send_signal (ENOSYS or EPERM) and allows pidfd_open, injected and
       through a real seccomp filter (x86_64, aarch64): pidfds are not taken as usable, and a timeout and
       --cleanup-on-exit end the tree through the keeper's children, by pid, verified. On b3d108e every signal failed
       and the tree ran on. The case first shows that both calls work, then that the refusal is in force (pidfd_open
-      works, pidfd_send_signal fails with the errno), and that an injected refusal was reached. Where pidfds are not
-      usable it skips; where no filter can be installed it skips, or fails with HOLDSHORT_REQUIRE_SECCOMP=1 (CI's
-      Linux watchdog job)
+      works, pidfd_send_signal fails with the errno), and that _pidfds() itself reached the refused call (recorded,
+      and passed on to the kernel under the real filter). Where pidfds are not usable, or no filter can be installed,
+      it skips, or fails with HOLDSHORT_REQUIRE_SECCOMP=1 (CI's Linux watchdog job)
   B2. Linux, in a pid namespace of the test's own (probed as R7): once the command is reaped, a child of the keeper that
       took its pid (its own child, ended; or a descendant's, adopted and ended by the cleanup) is reaped, and the
       cleanup is verified. On b3d108e the pid stayed excluded from reaping, and the cleanup reported FAILED. Also: the
@@ -1137,22 +1138,32 @@ elif case.startswith("send-refused-"):  # B1: a sandbox refuses pidfd_send_signa
         out["unusable"] = f"pidfds are not usable here before any refusal: {out['before']}"
         print(json.dumps(out))
         sys.exit(0)
-    refused = []
+    calls = []  # every call that reaches pidfd_send_signal: [signal, the errno it failed with, or None]
     if how == "seccomp":
         out["filter"] = deny_pidfd_send_signal(err)  # why no filter could be installed here, or None
         if out["filter"]:
             print(json.dumps(out))
             sys.exit(0)
+        real_send = he.signal.pidfd_send_signal
+        def record(fd, sig, info=None, flags=0):  # passes every call to the kernel, and records how it ended
+            try:
+                done = real_send(fd, sig, info, flags)
+            except OSError as e:
+                calls.append([int(sig), e.errno])
+                raise
+            calls.append([int(sig), None])
+            return done
+        he.signal.pidfd_send_signal = record
     else:
         def refuse(fd, sig, info=None, flags=0):
-            refused.append(int(sig))
+            calls.append([int(sig), err])
             raise OSError(err, os.strerror(err) + " (injected)")
         he.signal.pidfd_send_signal = refuse
     out["after"] = own_pidfd_calls()  # the refusal is in force: open still works, send fails with err
-    refused.clear()  # from here, only the code under test reaches the injection
     he._become_subreaper()
+    calls.clear()  # from here, only _pidfds() itself
     out["pidfds"] = he._pidfds()
-    out["refused_calls"] = len(refused) if how == "inject" else None  # _pidfds' own probe reached the injection
+    out["probe_calls"] = list(calls)  # what _pidfds() sent, and how each call ended
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],  # a timeout's command, running
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     out["timeout"] = he._terminate_posix(child, 1.0)
@@ -1573,23 +1584,27 @@ class GroupIdReuse(unittest.TestCase):
     # B1 and B2: found by the break-test skill's seven-head benchmark (see the module docstring)
     @unittest.skipUnless(LINUX, "pidfds and the subreaper are Linux")
     def test_b1_linux_a_refused_pidfd_send_signal_leaves_the_cleanup_to_signals_by_pid(self):
+        required = os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1"  # CI's Linux watchdog job: never skip B1
+        def cannot(why: str) -> None:
+            if required:
+                self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
+            self.skipTest(why)
         if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
-            self.skipTest("this Python has no pidfds")
+            cannot("this Python has no pidfds")
         for how in ("inject", "seccomp"):
             for err in ("enosys", "eperm"):
                 with self.subTest(how=how, err=err):
                     r = self.case(f"send-refused-{how}-{err}")
                     if r.get("unusable"):  # nothing to refuse: the code takes the fallback either way
-                        self.skipTest(r["unusable"])
+                        cannot(r["unusable"])
                     if r.get("filter"):
-                        if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
-                            self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but no seccomp filter here: {r['filter']}")
-                        self.skipTest(f"no seccomp filter here: {r['filter']}")
+                        cannot(f"no seccomp filter here: {r['filter']}")
                     code = errno.ENOSYS if err == "enosys" else errno.EPERM
                     self.assertEqual(r["after"], [True, code], f"the refusal is not what the case needs: {r}")
                     self.assertFalse(r["pidfds"], f"pidfds were taken as usable while pidfd_send_signal is refused: {r}")
-                    if how == "inject":  # the answer came from the refusal, not from another failure
-                        self.assertGreater(r["refused_calls"], 0, f"_pidfds() never reached the injected refusal: {r}")
+                    # the answer came from the refusal, reached by _pidfds() itself, not from another failure
+                    self.assertTrue(r["probe_calls"] and all(c[1] == code for c in r["probe_calls"]),
+                                    f"_pidfds() did not reach the refused pidfd_send_signal: {r}")
                     self.assertEqual(r["timeout"][0], "verified", r)
                     self.assertEqual(r["child_rc"], -15, f"the timeout's command was not ended by its SIGTERM: {r}")
                     self.assertEqual(r["exit"][0], "verified", r)
