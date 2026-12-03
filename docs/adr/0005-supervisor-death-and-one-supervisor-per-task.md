@@ -148,7 +148,8 @@ runners carry it. Three more close gaps in the tests rather than bugs, and pass 
 - C1b: SIGTERM or SIGINT to the watchdog;
 - C8: the keeper killed while the command runs (exit 2, `outcome unknown`, the command and grandchild dead). Since
   ADR-0006, on Linux before 6.9 only the command is killed and the grandchild in its group still runs; on macOS
-  nothing is signalled. Either way the reason says so;
+  nothing is signalled. Either way the reason says so. From 6.9 the reason says that SIGKILL was sent to the group,
+  not that every member died, which is not checked (GPT's fourth review of #175);
 - C4 now holds the first command until the second invocation has returned, instead of a fixed 4 s that Windows' lock
   retry window could have overlapped.
 
@@ -160,7 +161,8 @@ GPT's review of the pull request found three more, now closed:
   after the command was resumed (Windows), kills what can be found and becomes `OutcomeUnknown`. F10 injects an
   `OSError` after the launch: exit 2, the command dead, no second launch. It failed on the reviewed head with exit 3.
 - **The six-grace-period bound.** The end of a run could take two grace periods (wait for the keeper, kill it, wait
-  again), seven in all. It now takes one in all: three quarters for the keeper to exit, then its group is killed. F11
+  again), seven in all. It now takes one in all: three quarters for the keeper to exit, then its group gets SIGKILL,
+  only in a way that cannot reach another group (ADR-0006, `_kill_keeper_group`). F11
   (a keeper that reports after the deadline and never answers) checks the bound. The seventh period needed a killed
   keeper that did not die, so F11 guards the bound rather than reproducing a breach.
 - **Windows: kill-on-close not cleared.** When the limit cannot be cleared after a normal exit, closing the job ends

@@ -81,6 +81,13 @@ The paths:
   there), and an empty scan does not end it: the scan is not atomic (GPT's third review). This replaces ADR-0004's
   "SIGTERM to the group" on Linux, for timeouts, this cleanup and the supervisor's death alike. A descendant outside the
   group now gets SIGTERM before SIGKILL too.
+
+  This path needs `/proc` to number processes as the keeper's own pid namespace does (`_proc_is_ours`). A keeper
+  started in a new pid namespace without a `/proc` of its own reads its parent namespace's. There, pid K's child X
+  may be a different process from this namespace's X, so a parent link read from it proves nothing (GPT's fourth
+  review). `/proc/self/status`'s `NSpid` lists this process's pid in each namespace from `/proc`'s down to its own.
+  One entry, equal to `getpid()`, means the same namespace. Anything else, or no `NSpid`, counts as another's. Then
+  no scan is read, the keeper does not become a subreaper, and it takes the next path.
 - **Linux without pidfds (still verified by the kernel's answer).** Only the keeper's own children are signalled, by
   pid: a child's pid is not given away before the keeper reaps it, and the keeper reaps in one thread. A deeper
   descendant is reached once its parent's end makes it the keeper's child, which the repeated sweep sees (GPT's second
@@ -98,6 +105,10 @@ The paths:
   saying why. That happens when no exit watch could be set up, or when one began as the command was already exiting,
   which XNU refuses with `ESRCH`. A descendant that left the group cannot be seen, so the best this path reports is
   `not-verified`.
+
+  On Linux, `/proc` may be another pid namespace's. Then whether a member is left cannot be checked: `kill(2)` counts
+  the command's own zombie as one. So the group gets SIGTERM, the grace period, then SIGKILL, while the command is
+  still unreaped. The result is `not-verified`, saying that nothing was checked.
 - **The supervisor** (`_signal_command_group`, its fallback when the keeper cannot clean up: abort, a keeper that does
   not report its cleanup, a keeper that ends while the command runs). It signals the command's group only through the
   command's pidfd. The keeper opens that pidfd while the command is its unreaped child, and sends it with the pid
@@ -105,18 +116,35 @@ The paths:
   report, the command may be reaped and its pid taken.
   - **Linux 6.9 or later (best effort).** `PIDFD_SIGNAL_PROCESS_GROUP` signals the pidfd's own process group. It
     reaches the group's members, also after the command was reaped, and never a group that took the id; a descendant
-    that left the group is not reached.
+    that left the group is not reached. The reason says that SIGKILL was sent, and that no check was made that every
+    member died (GPT's fourth review: it had said the group "was killed").
   - **An older Linux** refuses the flag (`EINVAL`), and no group id is signalled. A check that the command still runs
     followed by `killpg` would leave a moment in which it exits, is reaped and has its id taken (GPT's third review).
     SIGKILL goes to the command alone, through its pidfd (best effort). The reason says that the other members of its
     group, and a descendant that left it, may still run. Once the command is reaped, nothing is sent (unavailable).
   - **macOS** has no pidfd, so nothing is sent (unavailable). A keeper killed while the command runs therefore leaves
     the command running, and the task's `outcome unknown` reason says so (C8). GPT's third review accepted this trade.
-  - **The keeper's own group** is signalled only while the keeper is unreaped. The supervisor waits for the keeper
-    without reaping it: `waitid` with `WNOWAIT` on Linux, the same kqueue watch on macOS. So a keeper that left a
-    command in its own group (F6) still has that group killed, safely. Where neither can be set up, it reaps the keeper
-    and signals nothing after. macOS CI found the first fix's gap (it failed F6 there); that fix signalled the group
-    after a member check, which GPT's third review showed proves nothing.
+  - **The keeper's own group** (`_kill_keeper_group`). The supervisor waits for the keeper without reaping it:
+    `waitid` with `WNOWAIT` on Linux, the same kqueue watch on macOS. So a keeper that left a command in its own
+    group (F6) can still have that group killed. macOS CI found the first fix's gap (it failed F6 there). That fix
+    signalled the group after a member check, which GPT's third review showed proves nothing.
+
+    GPT's fourth review showed that Popen's `returncode` does not prove the keeper unreaped either. With `SIGCHLD`
+    set to `SIG_IGN`, the kernel reaps every child at its exit, and Popen never learns it. Another waiter can take
+    one too. The group is now signalled one of three ways, in this order:
+    1. **Through a pidfd for the keeper** (Linux 6.9 or later, with `PIDFD_SIGNAL_PROCESS_GROUP`). The supervisor
+       opens it right after starting the keeper (`_child_pidfd`). It keeps it only after `waitid` (`WNOWAIT`) shows
+       the pid to be its own unreaped child, and the pidfd still names an unreaped process. This reaches the
+       keeper's group whatever has reaped the keeper since.
+    2. **By the id**, only while the supervisor demonstrably still holds the keeper unreaped (`_owns_unreaped`).
+       That means `returncode` is unset, `SIGCHLD` is not ignored, and, on Linux, `waitid` (`WNOWAIT`) still finds
+       the child. An `ECHILD` there is recorded in the exit watch (`lost`), and nothing is signalled by number after.
+    3. **Otherwise, the keeper alone** through its pidfd (Linux), or nothing (macOS).
+
+    The supervisor must be the only reaper of the children it starts, as `subprocess` itself requires. macOS's
+    Python has no `waitid`, so there a reap by another waiter in the same process is not detected; an ignored
+    `SIGCHLD` is. The keeper installs its own `SIGCHLD` handler, so an ignored `SIGCHLD` the supervisor inherited
+    does not reach it, and the command starts with `SIGCHLD` at its default.
 
 ## Bounds
 
@@ -189,6 +217,41 @@ fix), each failed as noted:
   the group killed on every Linux. Under a simulated older kernel, `970e9b4`'s F11 and C8 fail the same way, and the
   current ones pass.
 
+After GPT's fourth review, run against `dc4eeeb`'s code (the head GPT reviewed):
+- **R12 (POSIX; Linux on this kernel and a simulated older one):** something other than the keeper's Popen reaps the
+  keeper, and no `killpg` reaches the keeper's group id. The tests record `killpg` and send nothing, as when another
+  group has taken the id. There are two subtests:
+  - the supervisor ignores `SIGCHLD`, and the command kills its keeper, end to end through `host_execution.run`
+    (GPT's repro);
+  - on Linux only, the keeper is reaped by a `waitpid` behind its Popen's back, then the supervisor's abort runs.
+    `_owns_unreaped` answers no, the watch records the loss, and the kill reports `empty` or `nothing`.
+
+  On `dc4eeeb` all four subtests signalled the reaped keeper's id (`killpg [[pid, 9]]`).
+- **R13 (Linux, in pid namespaces of the test's own):**
+  - `_proc_is_ours` is true on the host and in a namespace with its own `/proc`, and false in one that sees its
+    parent's.
+  - In GPT's scenario, a host helper K has a child X. Inside a namespace that sees the host's `/proc`, the keeper's
+    stand-in is given pid K, and an unrelated process is given pid X. The stand-in's descendant sweep leaves X
+    alive. On `dc4eeeb` it became a subreaper and killed X.
+  - A timeout's cleanup there ends the command's group and reports `not-verified`, saying nothing could be checked.
+    On `dc4eeeb` it was `failed` ("the keeper still has children after SIGKILL; the scan sees 0 live"), and the
+    command and its grandchild were left running.
+
+  Both namespace capabilities are probed first, and only their absence skips: a pid namespace, and choosing the next
+  pid in one.
+- **R7:** the second skip is gone. The test probes, first, that the next pid can be chosen in its namespace. After
+  that, a case that does not give the old id again fails.
+- **R4b:** the command exits only once the test releases it, after the watch is registered. Before, the test relied
+  on timing, and macOS CI failed it twice: XNU refused the registration of a command already exiting, and the status
+  was unknown. GPT asked for the explicit order, not a looser assertion.
+- **R9:** the supervisor now opens a pidfd for its own child, the keeper. The test lets that call through (and
+  `_pidfds`' probe of the supervisor's own pid). It still fails any `pidfd_open` for another pid.
+- **C8, F11 and R9** expect "SIGKILL was sent to the command's process group" and "that every member died was not
+  checked".
+- **The capability probes** (`pidfd_kill_reach`; `group_flag` in `GroupIdReuse`) take only `EINVAL` for an older
+  kernel. Any other error is raised. On `dc4eeeb`, a simulated `EPERM` made `pidfd_kill_reach` answer "command", and
+  a test would have checked the wrong thing.
+
 The kernel behaviour these rest on was read in the sources:
 - **Linux v6.9:** `kernel/signal.c`, `pidfd_send_signal`: with `PIDFD_SIGNAL_PROCESS_GROUP`, `kill_pgrp_info` on the
   pidfd's own `struct pid`, and `-ESRCH` when no task is attached. `include/uapi/linux/pidfd.h` gives the flag's value
@@ -223,6 +286,10 @@ that the exit code stays the command's when the cleanup failed.
     `outcome unknown` reason;
   - on macOS, or Linux without a subreaper, a command the keeper had to reap before its cleanup has nothing signalled,
     and the cleanup is `failed`. That is a command whose exit watch could not be set up, or began as it was exiting.
+  - a keeper started in a pid namespace whose `/proc` is another namespace's cannot verify its cleanup. It signals
+    the command's group by its held id, and reports `not-verified`.
+  - a supervisor that ignores `SIGCHLD` signals the keeper's group only through the keeper's pidfd: Linux 6.9 or
+    later. Elsewhere it signals the keeper alone, or nothing.
 - **Still open, from ADR-0005:**
   - on macOS a descendant that left the process group survives, now also with the flag;
   - the two cases above;

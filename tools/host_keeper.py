@@ -5,16 +5,17 @@ host_execution starts this process in a new session of its own, with two private
 socketpair, which the keeper writes, and CONTROL, a pipe which only the supervisor (the host_watchdog process) holds open
 for writing. The keeper:
 
-1. becomes a child subreaper (Linux), then starts the command in a new session, so the command leads its own process
-   group exactly as it did when the supervisor started it directly: a signal the command sends to its own group never
-   reaches the keeper;
+1. becomes a child subreaper (Linux, where /proc is its own pid namespace's: he._proc_is_ours), then starts the command
+   in a new session, so the command leads its own process group exactly as it did when the supervisor started it
+   directly: a signal the command sends to its own group never reaches the keeper;
 2. reports {"pid": ...}, with the command's pidfd attached (SCM_RIGHTS) where the system has pidfds: it is opened
    while the command is this process's unreaped child, so it names the command, and the supervisor never opens one by
    pid (GPT's third review of #175). Or it reports {"error": ...} with the OSError's errno, strerror and filename when
    the command could not start (nothing ran). Then it points its own stdin, stdout and stderr at /dev/null, so that
    only the command's tree holds the supervisor's output pipes;
 3. reports {"exit": status} when the command ends (a negative status is the signal that killed it, as Popen gives it).
-   As a subreaper (Linux) it reaps every child that exits, the command included. Without one (macOS) it learns the
+   As a subreaper (Linux) it reaps every child that exits, the command included. Without one (macOS, or Linux where
+   /proc is another pid namespace's or prctl failed) it learns the
    exit without reaping the command (he._ExitWatch), so that the command's pid, which is its group id, stays reserved
    until the keeper is done with that group: the cleanups below and the supervisor's death;
 4. obeys CONTROL: "terminate <grace>" runs host_execution's timeout cleanup on the command's tree (SIGTERM, the grace

@@ -34,7 +34,8 @@ Added after GPT's review of #164:
        the watchdog took any OSError for "nothing ran": exit 3, the in-flight mark cleared, and the task free to run.
   F11. POSIX: a keeper that reports late (after the deadline) and then never answers: the run still returns within
        six grace periods of the deadline, and reports the cleanup failed. On Linux the kill goes through the pidfd the
-       keeper sent with the pid, as the real keeper does: from 6.9 the command's group is killed; on an older kernel
+       keeper sent with the pid, as the real keeper does: from 6.9 SIGKILL is sent to the command's group, and the
+       detail says that every member's death was not checked (GPT's fourth review); on an older kernel
        the command alone, and its grandchild still runs and the detail says so (the kernel probed, pidfd_kill_reach).
        On macOS there is no pidfd, so nothing is sent: the command and its grandchild still run when the run returns,
        and the detail says so (GPT's second and third reviews of #175).
@@ -388,7 +389,8 @@ class Failures(unittest.TestCase):
             return
         self.assertTrue(gone_within(child, 10), "the command outlived the run")
         if reach == "group":  # Linux 6.9 or later: the command's group, through its pidfd
-            self.assertIn("was killed through the command's pidfd", r["detail"])
+            self.assertIn("SIGKILL was sent to the command's process group", r["detail"])
+            self.assertIn("that every member died was not checked", r["detail"])
             self.assertTrue(gone_within(grand, 10), "the command's group outlived the run")
         else:  # an older kernel: the command alone, never its group id; the grandchild in its group is left, and named
             self.assertIn("SIGKILL was sent to the command itself", r["detail"])

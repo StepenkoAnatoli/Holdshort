@@ -23,6 +23,7 @@ Slower than test_host_watchdog.py (seconds, not milliseconds): each timeout case
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -168,7 +169,9 @@ def pidfd_kill_reach() -> str:
     """Linux: what host_execution's last-resort kill through the command's pidfd reaches on this kernel (ADR-0006,
     _signal_command_group): "group" from Linux 6.9, which signals the process group a pidfd's process leads
     (PIDFD_SIGNAL_PROCESS_GROUP); "command" on an older kernel, which refuses that flag, so the command alone is killed;
-    "none" without pidfds, when nothing is sent. Probed on a group leader, as the command is one."""
+    "none" without pidfds, when nothing is sent. Probed on a group leader, as the command is one. Only EINVAL, which a
+    kernel before 6.9 gives for the flag, means "command"; any other error is raised as it came, so that a broken probe
+    fails the test that asked instead of passing as an older kernel (GPT's fourth review of #175)."""
     import host_execution as he
     if not he._pidfds():
         return "none"
@@ -177,8 +180,10 @@ def pidfd_kill_reach() -> str:
     try:
         signal.pidfd_send_signal(fd, 0, None, he.PIDFD_SIGNAL_PROCESS_GROUP)
         return "group"
-    except OSError:
-        return "command"
+    except OSError as e:
+        if e.errno == errno.EINVAL:
+            return "command"
+        raise
     finally:
         os.close(fd)
         leader.kill()
