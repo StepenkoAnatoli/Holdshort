@@ -89,9 +89,11 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
    pidfd or an unreaped process holds it, and otherwise nothing is signalled. "Unreaped" is not taken from Popen's
    `returncode`. A hold must run without a break from before the child starts (GPT's fifth review). It also needs a
    kernel that does not reap children at exit, both when the child starts and at each check. On Linux it also needs
-   `waitid` with `WNOWAIT`, or the keeper's own pidfd, which the keeper sends first. macOS has no `waitid`, so there a
-   reap by another waiter in the same process is not seen. `host_execution.run`'s contract forbids that, and an
-   auto-reaping disposition, during a run. A `/proc` of another pid namespace is never scanned (GPT's fourth
+   `waitid` with `WNOWAIT`, or the keeper's own pidfd, which the keeper sends first. macOS's Python has no `waitid`,
+   so libc's is called there through ctypes. A reaped keeper stays unlisted, so a reap at any time before the check is
+   seen. Not seen: a reap between the last check and the signal, and on macOS a later child that took the keeper's
+   pid. `host_execution.run`'s contract forbids reaping others' children, and an auto-reaping disposition, during a
+   run. A `/proc` of another pid namespace is never scanned (GPT's fourth
    review). Also open: no process, memory, CPU or
    file-descriptor limits; on Windows the state file's directory cannot be flushed, and NTFS's journal is relied on
    for the rename (ADR-0005, "Still open").

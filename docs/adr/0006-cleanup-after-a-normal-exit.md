@@ -110,14 +110,18 @@ The paths:
   allows one. If the keeper had to reap the command first, no group id is signalled, and the cleanup is `failed`,
   saying why. That happens when no exit watch could be set up, or when one began as the command was already exiting,
   which XNU refuses with `ESRCH`. A descendant that left the group cannot be seen, so the best this path reports is
-  `not-verified`. A signal the kernel refuses (`EPERM`) is reported, not swallowed (GPT's fifth review): members left
-  after it make the cleanup `failed`, and the detail names the refusal.
+  `not-verified`. A signal the kernel refuses (`EPERM`) is reported, not swallowed (GPT's fifth review). On Linux,
+  `EPERM` means that a member the keeper may not signal is there: the cleanup is `failed`, and the detail names the
+  refusal. XNU answers `EPERM` when it finds no member it may signal, which a group with only zombies left gives too,
+  and its membership probe answers the same. So on macOS a refusal ends as `not-verified`, saying that no member the
+  keeper can signal is left (the fresh-context review of the fifth round's fixes: this said `failed` on both).
 
   On Linux, `/proc` may be another pid namespace's. Then whether a member is left cannot be checked: `kill(2)` counts
   the command's own zombie as one. So the group gets SIGTERM, the grace period, then SIGKILL, while the command is
   still unreaped. The result is `not-verified`, saying that nothing was checked. If the kernel refuses either signal
   (`EPERM`), or the command is no longer held when SIGKILL is due, the result is `failed`, saying which; `ESRCH`
-  reports that no process was left in the group.
+  reports that no process was left in the group. On either path, a hold lost after SIGTERM says that SIGTERM was sent
+  and SIGKILL was not; it said "nothing was signalled" before the fresh-context review of the fifth round's fixes.
 - **The supervisor** (`_signal_command_group`, its fallback when the keeper cannot clean up: abort, a keeper that does
   not report its cleanup, a keeper that ends while the command runs). It signals the command's group only through the
   command's pidfd. The keeper opens that pidfd while the command is its unreaped child, and sends it with the pid
@@ -157,7 +161,9 @@ The paths:
        - the kernel does not reap this process's children at their exit now (`_children_auto_reaped`);
        - where the keeper sent its pidfd, that pidfd still names an unreaped process: its pid is still its own,
          whatever happened before;
-       - on Linux, `waitid` (`WNOWAIT`) still finds the child.
+       - `waitid` (`WNOWAIT`) still finds the child (`_waitid_finds`): Python's on Linux; on macOS, whose Python
+         has none, libc's through ctypes, on the ABIs below. A reaped child stays unlisted, so this catches a reap
+         at any time before the check. Where no `waitid` can be called, the keeper is not taken as held.
 
        A failed check ends the hold for good: `held` turns false, and an `ECHILD` is also recorded in the exit watch
        (`lost`).
@@ -172,20 +178,27 @@ The paths:
     3. **Otherwise, the keeper alone** through its pidfd (Linux before 6.9), or nothing.
 
     `keeper_kill` says which way was taken: `pidfd-group`, `group`, `empty`, `keeper`, `denied` (the kernel refused,
-    `EPERM`) or `nothing`. The `outcome unknown` reason quotes it.
+    `EPERM`) or `nothing`. Each `outcome unknown` reason quotes it: before the keeper said whether the command
+    started, while the command ran, and after an unexpected error. Before the fresh-context review of the fifth
+    round's fixes only the first did.
 
-    These checks catch a breach that is still in force when they run. One that comes and goes between two checks is
-    not seen: `SIGCHLD` ignored while the keeper exits and restored before the next check, or another waiter reaping
-    it. The contract of `host_execution.run` (in its docstring) covers that. From the call until it returns, the
+    These checks catch a breach that reaped the keeper at any time before the last of them: a reaped child stays
+    unlisted to `waitid`, whether a disposition since restored or another waiter reaped it. Two things are not seen:
+    a reap between the last check and the signal, and, without a pidfd (macOS), a later child of the supervisor that
+    took a reaped keeper's pid, which `waitid` lists in its place. The contract of `host_execution.run` (in its
+    docstring) covers those. From the call until it returns, the
     caller's process holds the children it starts without a break, as `subprocess` itself requires. No code in it
     reaps a child it did not start (`os.wait()`, `waitpid(-1)`, `waitid(P_ALL)`), and none sets `SIGCHLD` to `SIG_IGN`
     or `SA_NOCLDWAIT`. GPT's fifth review accepted the sole-reaper contract only if extended to that disposition; the
     start-of-run check is what enforces it where a check can.
 
-    macOS's Python has no `waitid`, so there a reap by another waiter in the same process is not detected. A kernel
-    that reaps children at exit is detected there too, at the start and at each check. Darwin's own `waitid` was
-    considered and not used: it would show only the moment of the check, which the start-of-run record and the
-    contract already cover.
+    macOS's Python has no `waitid`, so libc's is called through ctypes, with Darwin's `P_PID` (1) and `WEXITED |
+    WNOHANG | WNOWAIT` (`0x4 | 0x1 | 0x20`, `sys/wait.h`; `id_t` is 32 bits). XNU's `waitid` answers `ECHILD` when no
+    child of the caller has the pid (`bsd/kern/kern_exit.c`, `waitid_nocancel`). This text used to say that Darwin's
+    `waitid` would show only the moment of the check, and so was not used. That was wrong (the fresh-context review
+    of the fifth round's fixes): `ECHILD` persists after a reap, so it catches a reap mid-run as Linux's does. The
+    same call is made on Linux where Python's is missing, with Linux's `WNOWAIT` (`0x01000000`), which is how the
+    tests run it there.
 
     The keeper itself is a process of its own, and its hold on the command is not a contract. It installs its own
     `SIGCHLD` handler before it starts the command (a handler, with `SA_NOCLDWAIT` cleared), runs no other code
@@ -357,6 +370,22 @@ After GPT's fifth review, run against `01384eb`'s code (the head GPT reviewed):
 - **F10 and F11** follow the new protocol: F11's stand-in keeper says how many descriptors its line carries, and
   F10's injected read error comes after the keeper's first line and the command's pid, as before.
 
+After a fresh-context review of the fifth round's fixes, run against `3f2101d`'s code:
+- **R14** adds the keeper held from its start, reaped by the kernel mid-run (each way of R12b), the disposition then
+  restored. With Python's `waitid` and without it (libc's, as on macOS), it is not taken as held, no `killpg`
+  reaches its id and the kill reports `nothing`; a child still running beside it is taken as held, so the check is
+  not vacuous. On `3f2101d` the run without Python's `waitid` signalled the reaped keeper's id for every way
+  (`killpg [[pid, 9]]`).
+- **R12** checks a keeper reaped by another waiter on macOS too; `3f2101d` skipped that subtest there. **R12b** checks
+  that libc's `waitid` is loaded on a verified ABI and not with the machine made to read `mips`.
+- **R9 and F10:** the `outcome unknown` reason names what was done to the keeper's group, when the keeper ended while
+  the command ran and after an unexpected error. Both failed on `3f2101d`.
+- **R16:** on macOS a refusal is followed by a refused probe, as on XNU, and ends `not-verified`, saying that no
+  member the keeper can signal is left; on Linux it stays `failed`. A hold lost after SIGTERM, with and without a
+  membership check, says "SIGTERM was sent ..., then SIGKILL was not sent", not "nothing was signalled". On `3f2101d`
+  the macOS case passed only because the fake let the probe through while refusing the signal, which XNU does not
+  do, and the lost-hold detail said "nothing was signalled".
+
 The kernel behaviour these rest on was read in the sources:
 - **Linux v6.9:** `kernel/signal.c`, `pidfd_send_signal`: with `PIDFD_SIGNAL_PROCESS_GROUP`, `kill_pgrp_info` on the
   pidfd's own `struct pid`, and `-ESRCH` when no task is attached. `include/uapi/linux/pidfd.h` gives the flag's value
@@ -398,10 +427,8 @@ that the exit code stays the command's when the cleanup failed.
     or later. Elsewhere it signals the keeper alone, or nothing, and the `outcome unknown` reason says which. The
     same holds on an ABI whose `struct sigaction` layout is not verified (other than Linux x86_64 or aarch64, and
     macOS x86_64 or arm64).
-  - a breach of `run`'s contract that comes and goes between two checks is not seen: `SIGCHLD` ignored while the
-    keeper exits and restored before the next check, or another waiter in the caller's process reaping the keeper.
-  - on macOS, a reap of the keeper by another waiter in the supervisor's own process is not detected (no `waitid`),
-    as `subprocess` itself does not detect it.
+  - a breach of `run`'s contract that reaps the keeper between the last check and the signal is not seen, nor, on
+    macOS (no pidfd), a later child of the caller's process that then took the reaped keeper's pid.
 - **Still open, from ADR-0005:**
   - on macOS a descendant that left the process group survives, now also with the flag;
   - a killed keeper's command on macOS, and the rest of its group on Linux before 6.9 (the first case above);

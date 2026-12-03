@@ -54,19 +54,24 @@ tools/test_watchdog_crash.py):
     taken (GPT's fifth review of #175).
   - Otherwise: by the id, only while this process has held the keeper unreaped since it started (_owns_unreaped).
     Popen's returncode alone does not show that (GPT's fourth review): with SIGCHLD set to SIG_IGN, or SA_NOCLDWAIT, the
-    kernel reaps children at their exit, and another reaper may take one. A check at the time of the signal cannot
-    show what happened before it (GPT's fifth review): a keeper reaped while SIGCHLD was ignored keeps nothing once
-    the disposition is restored. So the hold begins only if the kernel was not reaping this process's children when
+    kernel reaps children at their exit, and another reaper may take one. The disposition read at the time of the
+    signal does not show what happened before it (GPT's fifth review), and a later child of this process may have
+    taken a reaped keeper's pid. So the hold begins only if the kernel was not reaping this process's children when
     the keeper started (_Child), and ends for good when any check finds them reaped at exit now (read from the kernel
-    where the struct's layout is verified, else taken as yes), waitid answers ECHILD, or the keeper's own pidfd shows
-    it reaped. macOS's Python has no waitid: there a reap by another waiter in this process is not seen.
+    where the struct's layout is verified, else taken as yes), waitid answers ECHILD (Python's on Linux; libc's on
+    macOS, whose Python has none), or the keeper's own pidfd shows it reaped.
   - Else, before 6.9, SIGKILL to the keeper alone through its pidfd; or nothing.
   Every group signal says what it did ("sent", "empty", "denied", or "not-held" and nothing sent), and a refusal
-  (EPERM) is reported, never taken for success.
+  (EPERM) is reported, never taken for success. On Linux EPERM means that a member this process may not signal is
+  there, and the cleanup fails. XNU answers EPERM when it finds no member it may signal, which a group with only
+  zombies left also gives, and its membership probe answers the same: on macOS the cleanup then says that no member
+  the keeper can signal is left (not verified).
   This process waits for the keeper without reaping it, as the keeper waits for the command. The contract with the
   caller (run's docstring): from before the keeper starts until run returns, this process holds its children without
-  a break. No code in it reaps a child it did not start, and none sets SIGCHLD to SIG_IGN or SA_NOCLDWAIT. The checks
-  above catch a breach that lasts until they run; one that comes and goes between two checks is not seen.
+  a break. No code in it reaps a child it did not start, and none sets SIGCHLD to SIG_IGN or SA_NOCLDWAIT. A reaped
+  child stays unlisted, so waitid catches a breach that reaped the keeper at any time before the last check. Not seen:
+  a reap between the last check and the signal, and, without a pidfd (macOS), a later child of this process that took
+  the reaped keeper's pid.
 - POSIX: if the keeper ends, or does not answer, before it says whether the command started, or while the command
   runs, the command may have run: OutcomeUnknown, never "nothing ran", after killing what can be found.
 - Windows: the command is created suspended, assigned to a Job Object before its first instruction runs, then
@@ -531,7 +536,19 @@ def _signal_command_group(run, sig: int) -> str:
 
 
 _SIGACTION = None  # (libc's sigaction, its struct, SA_NOCLDWAIT) once loaded; False where the layout is not verified
-SIGACTION_ABIS = {"linux": ("x86_64", "aarch64"), "darwin": ("x86_64", "arm64")}  # where the layout below is verified
+_WAITID = None  # (libc's waitid, ctypes, P_PID, WEXITED | WNOHANG | WNOWAIT) once loaded; False where not verified
+SIGACTION_ABIS = {"linux": ("x86_64", "aarch64"), "darwin": ("x86_64", "arm64")}  # where the layouts below are verified
+WAITID_ABIS = {"linux": (1, 0x4 | 0x1 | 0x01000000), "darwin": (1, 0x4 | 0x1 | 0x20)}  # P_PID, WEXITED|WNOHANG|WNOWAIT
+
+
+def _verified_system() -> str | None:
+    """"linux" or "darwin" on the ABIs in SIGACTION_ABIS with 64-bit pointers, else None."""
+    import platform
+    import struct
+    system = "linux" if LINUX else sys.platform
+    if struct.calcsize("P") == 8 and platform.machine() in SIGACTION_ABIS.get(system, ()):
+        return system
+    return None
 
 
 def _sigaction():
@@ -544,10 +561,7 @@ def _sigaction():
     global _SIGACTION
     if _SIGACTION is None:
         _SIGACTION = False
-        import platform
-        import struct
-        system = "linux" if LINUX else sys.platform
-        if struct.calcsize("P") == 8 and platform.machine() in SIGACTION_ABIS.get(system, ()):
+        if _verified_system():
             try:
                 import ctypes
 
@@ -563,6 +577,50 @@ def _sigaction():
             except (OSError, AttributeError, ImportError):
                 pass
     return _SIGACTION
+
+
+def _libc_waitid():
+    """libc's waitid(2) on the systems _verified_system names, the only ones where a child is ever held (_Child), with
+    P_PID and WEXITED | WNOHANG | WNOWAIT as each defines them (Linux: include/uapi/linux/wait.h; macOS: sys/wait.h).
+    macOS's Python has no os.waitid; XNU's waitid answers ECHILD when no child of the caller has the pid
+    (bsd/kern/kern_exit.c, waitid_nocancel), as Linux does (the fresh-context review of GPT's fifth-round fixes)."""
+    global _WAITID
+    if _WAITID is None:
+        _WAITID = False
+        system = _verified_system()
+        if system:
+            try:
+                import ctypes
+                call = ctypes.CDLL(None, use_errno=True).waitid
+                call.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+                call.restype = ctypes.c_int
+                _WAITID = (call, ctypes, *WAITID_ABIS[system])
+            except (OSError, AttributeError, ImportError):
+                pass
+    return _WAITID
+
+
+def _waitid_finds(pid: int) -> bool:
+    """Whether the kernel still lists `pid` as a child of this process, unreaped: waitid(P_PID, pid, WEXITED | WNOHANG
+    | WNOWAIT), which reaps nothing. ECHILD shows it reaped by something else, also long before the check: a reaped
+    child stays unlisted. Python's os.waitid where it has one (Linux), else libc's (macOS, _libc_waitid). Any other
+    failure, or no waitid to call, is taken as not listed: a hold is never taken on the contract alone."""
+    if hasattr(os, "waitid"):
+        try:
+            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except OSError:
+            return False
+        return True
+    abi = _libc_waitid()
+    if not abi:
+        return False
+    call, ctypes, p_pid, options = abi
+    info = ctypes.create_string_buffer(256)  # siginfo_t: 128 bytes on Linux, 104 on macOS; not read
+    while True:
+        if call(p_pid, pid, info, options) == 0:
+            return True
+        if ctypes.get_errno() != errno.EINTR:
+            return False
 
 
 def _children_auto_reaped() -> bool:
@@ -613,10 +671,12 @@ def _owns_unreaped(proc: subprocess.Popen, watch: "_ExitWatch | None" = None, pi
     - the exit watch has not found the child gone (_ExitWatch.lost, from ECHILD);
     - where a pidfd for it is known (the keeper's own, which it sends; Linux): it still names an unreaped process, which
       shows its pid to be its own whatever happened before;
-    - where waitid exists (Linux; macOS's Python has none): the kernel still lists it as a child of this process
-      (waitid with WNOWAIT, which reaps nothing).
-    Any sign of a reap elsewhere ends the hold for good. The checks cannot see a reap between two of them, nor between
-    the last and the signal: that is the contract of host_execution.run, under which this process holds its children
+    - the kernel still lists it as a child of this process (_waitid_finds: waitid with WNOWAIT, which reaps nothing;
+      libc's on macOS, whose Python has none). A reaped child stays unlisted, so this also catches a reap long before
+      the check, by any waiter, once SIGCHLD's disposition has been restored.
+    Any sign of a reap elsewhere ends the hold for good. The checks cannot see a reap between the last of them and the
+    signal, nor, without a pidfd (macOS), a child this process started after the reap that took the same pid, which
+    waitid lists in its place: that is the contract of host_execution.run, under which this process holds its children
     without a break during a run, as subprocess requires. No code in it reaps a child it did not start (os.wait(),
     waitpid(-1), waitid(P_ALL)), and none sets SIGCHLD to SIG_IGN or SA_NOCLDWAIT."""
     if not getattr(proc, "held", False) or proc.returncode is not None:
@@ -624,15 +684,10 @@ def _owns_unreaped(proc: subprocess.Popen, watch: "_ExitWatch | None" = None, pi
     if watch is not None and watch.lost:
         proc.held = False
         return False
-    if _children_auto_reaped():  # it may exit and be reaped while that lasts, and nothing would show it after: for good
+    if _children_auto_reaped():  # it may exit and be reaped while that lasts, and its pid be taken after: for good
         proc.held = False
         return False
-    lost = pidfd is not None and not _unreaped(pidfd)
-    if not lost and hasattr(os, "waitid"):
-        try:
-            os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-        except ChildProcessError:
-            lost = True
+    lost = (pidfd is not None and not _unreaped(pidfd)) or not _waitid_finds(proc.pid)
     if lost:
         proc.held = False
         if watch is not None:
@@ -701,11 +756,26 @@ KEEPER_KILL_TEXT = {
 }
 
 
+def _keeper_kill_text(run) -> str:
+    """What was done to the keeper's own process group (run.keeper_kill), for an OutcomeUnknown reason."""
+    return "; the keeper: " + KEEPER_KILL_TEXT.get(run.keeper_kill, run.keeper_kill)
+
+
 REAPED_TEXT = ("nothing was signalled: the keeper had to reap the command to learn its exit, so its process group id "
                "{pgid} may now be another group's, and what the command left may still run")
 NOT_HELD_TEXT = ("nothing was signalled: the keeper cannot show that it has held the command unreaped since it started "
                  "(the kernel may reap its children at their exit, or its disposition cannot be read on this system), "
                  "so its process group id {pgid} may be another group's, and what the command left may still run")
+
+
+LOST_BEFORE_SIGKILL_TEXT = ("SIGKILL was not sent: the keeper could no longer show that it held the command unreaped, "
+                            "so its process group id {pgid} may now be another group's, and what the command left may "
+                            "still run")
+SIGTERM_TEXT = {  # what SIGTERM did, before a SIGKILL that was not sent
+    "sent": "SIGTERM was sent to the command's process group {pgid}",
+    "empty": "SIGTERM found no process in the command's process group {pgid} (ESRCH)",
+    "denied": "the kernel refused SIGTERM to the command's process group {pgid} (EPERM)",
+}
 
 
 def _not_held_text(proc: subprocess.Popen) -> str:
@@ -736,8 +806,10 @@ def _terminate_posix(proc: subprocess.Popen, grace_s: float) -> tuple[str, str]:
       its exit (its exit watch was unavailable, or began as the command was exiting), or cannot show that it holds it
       (_Child.held), nothing is signalled: FAILED. Where /proc is another pid namespace's, whether a member is left
       cannot be checked: the group gets SIGTERM, the grace period and SIGKILL, and the result says that nothing was
-      checked (NOT_VERIFIED). A signal the kernel refuses (EPERM), or a hold lost before SIGKILL, is a failure, and the
-      detail says which (GPT's fifth review of #175)."""
+      checked (NOT_VERIFIED). A hold lost before SIGKILL is a failure, and so is, on Linux, a signal the kernel
+      refuses (EPERM): a member this process may not signal is there. The detail says which (GPT's fifth review of
+      #175). XNU answers EPERM when it finds no member it may signal, and its membership probe (_group_has_members)
+      answers the same, so on macOS a refusal ends as no member that the keeper can signal left (NOT_VERIFIED)."""
     if LINUX and _subreaper:
         me = os.getpid()
 
@@ -767,7 +839,7 @@ def _terminate_posix(proc: subprocess.Popen, grace_s: float) -> tuple[str, str]:
         sent = _signal_group_unreaped(proc, signal.SIGKILL)
         if sent != "sent":
             cleanup, detail = _unsent(sent, "SIGKILL", proc)
-            return cleanup, f"SIGTERM was sent to the command's process group {pgid}, then {detail}"
+            return cleanup, SIGTERM_TEXT["sent"].format(pgid=pgid) + ", then " + detail
         return NOT_VERIFIED, (f"SIGTERM, then SIGKILL, was sent to the command's process group {pgid}; whether a member "
                               f"is left cannot be checked, and a descendant that left the group cannot be seen: "
                               f"{_why_no_subreaper()}")
@@ -776,9 +848,10 @@ def _terminate_posix(proc: subprocess.Popen, grace_s: float) -> tuple[str, str]:
     if not gone():
         last = _signal_group_unreaped(proc, signal.SIGTERM)
         if last != "not-held" and not _until(gone, grace_s):
-            last = _signal_group_unreaped(proc, signal.SIGKILL)
-            if last != "not-held":
-                _until(gone, grace_s)
+            term, last = last, _signal_group_unreaped(proc, signal.SIGKILL)
+            if last == "not-held":  # SIGTERM was tried: not "nothing was signalled"
+                return FAILED, (SIGTERM_TEXT[term] + ", then " + LOST_BEFORE_SIGKILL_TEXT).format(pgid=pgid)
+            _until(gone, grace_s)
     if last == "not-held":
         return FAILED, _not_held_text(proc)
     if not gone():
@@ -790,14 +863,18 @@ def _terminate_posix(proc: subprocess.Popen, grace_s: float) -> tuple[str, str]:
 
 def _unsent(outcome: str, sig_name: str, proc: subprocess.Popen) -> tuple[str, str]:
     """The cleanup's result when `sig_name` did not reach the command's group (_signal_group_unreaped's outcome), where
-    no member can be checked: EPERM and a lost hold are failures; ESRCH says that no process was left in the group."""
+    no member can be checked (Linux, /proc another pid namespace's): EPERM and a lost hold are failures; ESRCH says
+    that no process was left in the group. A hold lost before SIGKILL, after SIGTERM was sent, is not "nothing was
+    signalled" (the fresh-context review of GPT's fifth-round fixes)."""
     if outcome == "empty":
         return NOT_VERIFIED, (f"{sig_name} found no process left in the command's process group {proc.pid} (ESRCH); a "
                               f"descendant that left the group cannot be seen: {_why_no_subreaper()}")
     if outcome == "denied":
         return FAILED, (f"the kernel refused {sig_name} to the command's process group {proc.pid} (EPERM), so a member "
                         "may still run")
-    return FAILED, f"{sig_name} was not sent; " + _not_held_text(proc)
+    if sig_name == "SIGKILL":
+        return FAILED, LOST_BEFORE_SIGKILL_TEXT.format(pgid=proc.pid)
+    return FAILED, _not_held_text(proc)
 
 
 def _cleanup_after_exit(proc: subprocess.Popen, grace_s: float) -> tuple[str, str]:
@@ -1103,7 +1180,7 @@ def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float
         raise OutcomeUnknown(f"an unexpected {type(e).__name__} after the keeper started ({e}); the command may have run: "
                              "the keeper was told to kill what it started"
                              + (f"; {GROUP_SIGNAL_TEXT[run.group_signal].format(pgid=run.pgid)}"
-                                if run.group_signal else "")) from e
+                                if run.group_signal else "") + _keeper_kill_text(run)) from e
 
 
 def _keeper_cleanup(run: _KeeperRun, request: str, pgid: int, returncode: int | None) -> tuple[str, str, int | None]:
@@ -1169,7 +1246,7 @@ def _supervise(run: _KeeperRun, started: float, deadline: float, timeout_s: floa
         run.finish(done=False)
         crash = f" ({report['crash']})" if isinstance(report.get("crash"), str) else ""
         raise OutcomeUnknown(f"the keeper ended while the command ran{crash}; "
-                             + GROUP_SIGNAL_TEXT[run.group_signal].format(pgid=pgid))
+                             + GROUP_SIGNAL_TEXT[run.group_signal].format(pgid=pgid) + _keeper_kill_text(run))
     # the command is done when it has exited and both pipes reached EOF: a descendant still holding a pipe at the
     # deadline makes it a timeout, as subprocess.run's communicate(timeout) did
     if not timed_out and not (out.join(deadline - time.monotonic()) and err.join(deadline - time.monotonic())):
@@ -1381,7 +1458,9 @@ def run(cmd: list[str], timeout_s: float, *, tail_bytes: int = TAIL_BYTES, grace
     requires: no code in it may reap a child it did not start (os.wait(), waitpid(-1), waitid(P_ALL)), and none may set
     SIGCHLD to SIG_IGN or SA_NOCLDWAIT. Where SIGCHLD is so set when the call starts the keeper, the keeper's process
     group is never signalled by its id in that run; where a check finds it so set later, or finds the keeper reaped by
-    something else, from then on. A breach between two checks is not seen (GPT's fifth review of #175).
+    something else, from then on. A reaped keeper stays unlisted to waitid, so a breach that reaped it is caught at any
+    later check; not seen are a reap between the last check and the signal and, without a pidfd (macOS), a later child
+    of the calling process that took the reaped keeper's pid (GPT's fifth review of #175).
     """
     if not WINDOWS:
         return _run_posix(cmd, timeout_s, tail_bytes, grace_s, cleanup_on_exit)

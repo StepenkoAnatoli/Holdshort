@@ -145,6 +145,21 @@ kernels (through the pidfd it opened, and before 6.9 by the id), and R16 errored
       start) is "not-held" and nothing is sent; the keeper's cleanup without a subreaper fails on EPERM, with or
       without a membership check, reports ESRCH where no member can be checked, and fails when the hold is lost
       between SIGTERM and SIGKILL; the keeper's group and, on Linux, both pidfd signals report EPERM as "denied"
+
+Added after a fresh-context review of the fifth round's fixes (a reaped child stays unlisted to waitid, so macOS's
+libc waitid catches what its Python cannot; two outcome-unknown reasons did not name what was done to the keeper's
+group; EPERM is a failure only on Linux; a hold lost after SIGTERM said that nothing was signalled). Run against
+3f2101d's code: R14's mid-run keeper was signalled by its id without Python's waitid (killpg [[keeper, 9]] for every
+way), R9 and F10 found no word on the keeper's group, R16's lost hold said "nothing was signalled", and R12b errored
+(the libc waitid is new):
+
+  R14 now also: a keeper held from its start, reaped by the kernel mid-run, the disposition then restored: not taken as
+      held, with Python's waitid and with libc's (as on macOS), while a child still running beside it is
+  R12 now runs "reaped behind Popen's back" on macOS too; R12b checks that libc's waitid loads only on a verified ABI
+  R9 now: the outcome-unknown reason names what was done to the keeper's group (F10 too, after an unexpected error)
+  R16 now: on macOS a refusal is followed by a refused probe, as on XNU, and ends not-verified (no member the keeper can
+      signal is left); on Linux it fails. A hold lost after SIGTERM, with and without a membership check, says that
+      SIGTERM was sent and SIGKILL was not
 """
 from __future__ import annotations
 
@@ -703,6 +718,8 @@ elif case == "keeper-killed":  # end to end: the command kills its keeper, and t
     time.sleep(0.5)
     out["opened_by_pid"] = [pid for pid in opened if pid != os.getpid()]
     out["keeper_fd_used"] = keeper_fds
+    tail = (out["error"] or "").partition("; the keeper: ")[2]  # what was done to the keeper's own group
+    out["keeper_kill_named"] = tail in getattr(he, "KEEPER_KILL_TEXT", {}).values()
     out["child"] = wait_file("child.pid")
     out["command_alive"], out["member_alive"] = alive(out["child"]), alive(wait_file("grandchild.pid"))
 elif case == "keeper-autoreaped":  # GPT's fourth review: the supervisor ignores SIGCHLD, so the kernel reaps the keeper
@@ -772,9 +789,15 @@ elif case == "sigchld-ignored":  # the keeper still runs when the kernel is set 
         real_machine, platform.machine = platform.machine, lambda: "mips"
         he._SIGACTION = None
         out["unknown_abi_auto_reaped"] = he._children_auto_reaped()
+        if hasattr(he, "_libc_waitid"):
+            he._WAITID = None
+            out["unknown_abi_waitid"] = bool(he._libc_waitid())
         platform.machine = real_machine
         he._SIGACTION = None
         out["known_abi_auto_reaped"] = he._children_auto_reaped()
+        if hasattr(he, "_libc_waitid"):
+            he._WAITID = None
+            out["known_abi_waitid"] = bool(he._libc_waitid())
 elif case == "autoreaped-at-start":  # GPT's fifth review: the keeper starts while the kernel reaps children at exit,
     # exits and is reaped, then the disposition is restored before the supervisor kills its group; with this process's
     # waitid, and without it as on macOS (whose Python has none)
@@ -793,8 +816,24 @@ elif case == "autoreaped-at-start":  # GPT's fifth review: the keeper starts whi
             res["kill"] = he._kill_keeper_group(keeper, watch, None)
             res["killpg"] = calls[before:]
             watch.close()
+            # The fresh-context review of the fifth-round fixes: a keeper held from its start, reaped by the kernel
+            # while the disposition is changed mid-run, then restored. A reaped child stays unlisted to waitid, also
+            # to libc's (macOS, whose Python has none; here without os.waitid). `live` shows the check is not vacuous.
+            keeper, live = Child(["sleep", "0.3"], start_new_session=True), Child(["sleep", "30"], start_new_session=True)
+            mid = {"held_at_start": getattr(keeper, "held", None)}
+            set_it()
+            mid["kernel_reaped"] = reaped_by_kernel(keeper.pid)
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            before = len(calls)
+            mid["owns"] = he._owns_unreaped(keeper)
+            mid["kill"] = he._kill_keeper_group(keeper, None, None)
+            mid["killpg"] = calls[before:]
+            mid["live_owned"] = he._owns_unreaped(live)
+            live.kill()
+            live.wait()
             he.os = os
             out["ways"][f"{how}/{variant}"] = res
+            out.setdefault("mid_run", {})[f"{how}/{variant}"] = mid
 elif case == "replaced":  # GPT's fifth review, as PID 1 of a pid namespace of its own: the keeper starts while SIGCHLD
     # is ignored, sends its own pidfd, and the kernel reaps it at its exit; another child of this process takes its pid
     # before the supervisor kills the keeper's group. 01384eb opened the keeper's pidfd by pid after starting it
@@ -826,12 +865,15 @@ elif case == "replaced":  # GPT's fifth review, as PID 1 of a pid namespace of i
     other.kill()
     other.wait()
 elif case == "group-outcomes":  # GPT's fifth review: what a group signal did is returned, and a refusal is not swallowed
-    def fake_killpg(error):  # records; a probe (0) is real, any other signal raises `error` or is not sent
+    def fake_killpg(error, xnu=False):  # records; a probe (0) is real, any other signal raises `error` or is not sent
+        refused = []  # xnu: once a signal is refused, the probe is too, as XNU answers both alike (killpg1)
         def f(pgid, sig):
             calls.append([pgid, int(sig)])
-            if sig == 0:
+            if sig == 0 and not refused:
                 return real_killpg(pgid, sig)
             if error is not None:
+                if xnu:
+                    refused.append(sig)
                 raise error
         return f
     eperm, esrch = PermissionError(errno.EPERM, "injected"), ProcessLookupError(errno.ESRCH, "injected")
@@ -848,21 +890,29 @@ elif case == "group-outcomes":  # GPT's fifth review: what a group signal did is
     plain.wait()
     he._subreaper = False  # the keeper without a subreaper (macOS; Linux forced)
     proc = Child(["sleep", "30"], start_new_session=True)  # the command, which leads its group
-    he.os.killpg = fake_killpg(eperm)
+    out["pid"] = proc.pid
+    he.os.killpg = fake_killpg(eperm, xnu=not he.LINUX)  # Linux's probe is /proc; macOS's is killpg(0)
     out["refused"] = he._terminate_posix(proc, 0.3)
+    out["refused_killpg"] = [c for c in calls if c[0] == proc.pid]
     real_members = he._group_has_members
     he._group_has_members = lambda pgid: None  # as where /proc is another pid namespace's
     out["refused_unchecked"] = he._terminate_posix(proc, 0.3)
     he.os.killpg = fake_killpg(esrch)
     out["empty_unchecked"] = he._terminate_posix(proc, 0.3)
     he.os.killpg = fake_killpg(None)
-    real_owns, checks = he._owns_unreaped, []
-    def owns(proc, watch=None, pidfd=None):  # held at the start and at SIGTERM, lost before SIGKILL
-        checks.append(1)
-        return len(checks) <= 2 and real_owns(proc, watch, pidfd)
-    he._owns_unreaped = owns
-    out["lost"] = he._terminate_posix(proc, 0.3)
-    he._owns_unreaped, he._group_has_members = real_owns, real_members
+    real_owns = he._owns_unreaped
+    def losing():  # held at the start and at SIGTERM, lost before SIGKILL
+        checks = []
+        def owns(proc, watch=None, pidfd=None):
+            checks.append(1)
+            return len(checks) <= 2 and real_owns(proc, watch, pidfd)
+        return owns
+    he._owns_unreaped = losing()
+    out["lost"] = he._terminate_posix(proc, 0.3)  # no member can be checked
+    he._group_has_members = real_members
+    he._owns_unreaped = losing()
+    out["lost_checked"] = he._terminate_posix(proc, 0.3)  # members checked: the group still has one after SIGTERM
+    he._owns_unreaped = real_owns
     he.os.killpg = fake_killpg(eperm)
     out["keeper_denied"] = he._kill_keeper_group(proc, None, None)
     he.os.killpg = killpg
@@ -1129,6 +1179,7 @@ class GroupIdReuse(unittest.TestCase):
                 if LINUX:  # the keeper's group is killed through the pidfd the keeper sent for itself (GPT's fifth review)
                     self.assertTrue(r["keeper_fd_used"] and all(r["keeper_fd_used"]), r)
                 self.assertIn("the keeper ended while the command ran", r["error"] or "", r)
+                self.assertTrue(r["keeper_kill_named"], f"the reason does not say what was done to the keeper's group: {r}")
                 self.assertEqual([c for c in r["killpg"] if c[0] == r["child"]], [], f"the command's group id was signalled: {r}")
                 if not LINUX:  # no pidfd: nothing is sent, and the reason says so
                     self.assertIn("nothing was signalled", r["error"])
@@ -1170,8 +1221,8 @@ class GroupIdReuse(unittest.TestCase):
                 self.assertEqual([c for c in r["killpg"] if c[0] == r["child"]], [], f"the command's group id was signalled: {r}")
                 if LINUX and pidfd_kill_reach() != "none":  # the command is still killed through the keeper's pidfd
                     self.assertFalse(r["command_alive"], r)
-            if not LINUX:
-                continue  # macOS's Python has no waitid: a reap by another waiter in this process is not detected there
+            # macOS too, whose Python has no waitid: libc's shows the reap (the fresh-context review of the
+            # fifth-round fixes; 3f2101d skipped this there, as it did not look)
             with self.subTest("reaped behind Popen's back", old_kernel=old):
                 r = self.case("keeper-reaped-elsewhere", old)
                 self.assertIsNone(r["returncode"], r)  # what the supervisor used to trust
@@ -1202,6 +1253,8 @@ class GroupIdReuse(unittest.TestCase):
                                     f"{how}: a child started after the reset was not taken as held: {r}")
                 self.assertTrue(r["unknown_abi_auto_reaped"], f"an unverified struct sigaction was read: {r}")
                 self.assertFalse(r["known_abi_auto_reaped"], r)
+                self.assertFalse(r["unknown_abi_waitid"], f"libc's waitid was loaded on an unverified ABI: {r}")
+                self.assertTrue(r["known_abi_waitid"], r)
 
     def test_r14_a_keeper_started_while_children_are_reaped_at_exit_is_never_signalled_by_its_id(self):
         r = self.case("autoreaped-at-start")
@@ -1210,6 +1263,13 @@ class GroupIdReuse(unittest.TestCase):
         for key, got in r["ways"].items():
             self.assertTrue(got["kernel_reaped"], f"{key}: the kernel did not reap the keeper at its exit: {r}")
             self.assertFalse(got["owns"], f"{key}: a keeper reaped at its exit was taken as held after the reset: {r}")
+            self.assertEqual(got["killpg"], [], f"{key}: the reaped keeper's group id was signalled: {r}")
+            self.assertEqual(got["kill"], "nothing", r)
+        self.assertEqual(sorted(r["mid_run"]), sorted(r["ways"]), r)
+        for key, got in r["mid_run"].items():  # held from its start, reaped by the kernel mid-run, then restored
+            self.assertTrue(got["held_at_start"] and got["kernel_reaped"], f"{key}: {r}")
+            self.assertTrue(got["live_owned"], f"{key}: a child still held and running was not taken as held: {r}")
+            self.assertFalse(got["owns"], f"{key}: a keeper the kernel reaped mid-run was taken as held after the reset: {r}")
             self.assertEqual(got["killpg"], [], f"{key}: the reaped keeper's group id was signalled: {r}")
             self.assertEqual(got["kill"], "nothing", r)
 
@@ -1227,18 +1287,27 @@ class GroupIdReuse(unittest.TestCase):
                 self.assertIn(r["kill"], ("empty", "nothing"), r)
                 self.assertEqual(r["killpg"], [], r)
 
-    def test_r16_a_group_signal_says_what_it_did_and_a_refusal_is_a_failure(self):
+    def test_r16_a_group_signal_says_what_it_did_and_a_refusal_is_never_success(self):
         r = self.case("group-outcomes")
         self.assertEqual((r["denied"], r["empty"], r["plain"]), ("denied", "empty", "not-held"), r)
         self.assertEqual(r["plain_killpg"], [], f"a child not held from its start was signalled by its group id: {r}")
-        self.assertEqual(r["refused"][0], "failed", r)
-        self.assertIn("the kernel refused the signal to them (EPERM)", r["refused"][1])
+        if LINUX:  # a member this process may not signal is there: a failure
+            self.assertEqual(r["refused"][0], "failed", r)
+            self.assertIn("the kernel refused the signal to them (EPERM)", r["refused"][1])
+        else:  # XNU then answers the probe alike: no member that the keeper can signal is left
+            self.assertEqual(r["refused"][0], "not-verified", r)
+            self.assertIn("no member of the command's process group that the keeper can signal is left", r["refused"][1])
+            self.assertIn([r["pid"], int(signal.SIGTERM)], r["refused_killpg"], r)
+        # the namespace path (Linux only), here on both
         self.assertEqual(r["refused_unchecked"][0], "failed", r)
         self.assertIn("the kernel refused SIGTERM to the command's process group", r["refused_unchecked"][1])
         self.assertEqual(r["empty_unchecked"][0], "not-verified", r)
         self.assertIn("found no process left in the command's process group", r["empty_unchecked"][1])
-        self.assertEqual(r["lost"][0], "failed", r)
-        self.assertIn("then SIGKILL was not sent; nothing was signalled", r["lost"][1])
+        for key in ("lost", "lost_checked"):  # SIGTERM was sent: not "nothing was signalled"
+            self.assertEqual(r[key][0], "failed", r)
+            self.assertIn(f"SIGTERM was sent to the command's process group {r['pid']}, then SIGKILL was not sent: the "
+                          "keeper could no longer show that it held the command unreaped", r[key][1])
+            self.assertNotIn("nothing was signalled", r[key][1])
         self.assertEqual(r["keeper_denied"], "denied", r)
         if LINUX and pidfd_kill_reach() != "none":
             self.assertEqual((r["keeper_pidfd_denied"], r["command_denied"]), ("denied", "denied"), r)

@@ -367,6 +367,7 @@ class Failures(unittest.TestCase):
         state = json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
         self.assertIn("outcome unknown", state["terminal_reason"])
         self.assertIn("OSError", state["terminal_reason"])
+        self.assertIn("; the keeper: ", state["terminal_reason"])  # what was done to the keeper's own group
         self.assertEqual(state["history"], [])
         self.assertNotIn("in_flight", state)
 
