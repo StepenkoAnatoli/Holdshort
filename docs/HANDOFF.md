@@ -83,11 +83,12 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
    - **E:** resource limits follow as ADR-0007 (branch `claude/resource-limits`).
 
    Still open: on macOS a descendant that left the process group survives a timeout, a watchdog's death and
-   `--cleanup-on-exit`; if the keeper
-   itself is killed, a descendant that left the command's group may run on, and on macOS the command itself too
-   (ADR-0006; the task stops as `outcome unknown`, and its reason says so); no
-   process, memory, CPU or file-descriptor limits; on Windows the state file's directory cannot be flushed, and NTFS's
-   journal is relied on for the rename (ADR-0005, "Still open").
+   `--cleanup-on-exit`. If the keeper itself is killed, a descendant that left the command's group may run on; so
+   does the command itself on macOS, and the rest of its group on Linux before 6.9. The task stops as
+   `outcome unknown`, and its reason says so. ADR-0006's rule since #175: a pid or group id is signalled only while a
+   pidfd or an unreaped process holds it, and otherwise nothing is signalled. Also open: no process, memory, CPU or
+   file-descriptor limits; on Windows the state file's directory cannot be flushed, and NTFS's journal is relied on
+   for the rename (ADR-0005, "Still open").
 7. **Second passes for build-core and fix@T3** (host-policy-8 withholds build-core, one pass, rule 2, R4-6, and every `fix@T3`, one pass at T3, rule 5.3). The owner's go is given (2026-12-02: "if enough then go"), but that day's reading (weekly 0.80) leaves Gate 4 no seven_day headroom: after the reset of 2026-12-05T18:00Z and calibration-11. Its run plan is `docs/orchestration/2026-12-02-second-passes/PLAN.md` (#173):
    - calibration-13 and -14 (`build-core` at T3, 3 profiles each) on X2-2 and U2-R8. The rubric's persistence clause
      makes both T3, so calibration-5's T1 pass pairs with neither (the owner's decision, after GPT's review);

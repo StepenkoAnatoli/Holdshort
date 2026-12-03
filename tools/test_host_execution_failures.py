@@ -34,13 +34,14 @@ Added after GPT's review of #164:
        the watchdog took any OSError for "nothing ran": exit 3, the in-flight mark cleared, and the task free to run.
   F11. POSIX: a keeper that reports late (after the deadline) and then never answers: the run still returns within
        six grace periods of the deadline, reports the cleanup failed, and the command's group is killed (Linux, through
-       the command's pidfd; on macOS nothing can show the group id is still the command's, so nothing is sent, and the
-       detail says so: GPT's second review of #175).
+       the pidfd the keeper sent with the pid, as the real keeper does; on macOS there is none, so nothing is sent: the
+       command and its grandchild still run when the run returns, and the detail says so: GPT's second and third
+       reviews of #175).
   F12. Windows: the kill-on-close limit cannot be cleared after a normal exit: the result says so in its note, and the
        detached child the job then ends is indeed gone; through the watchdog, the note is printed (third review).
   F13. Before anything runs, every failure is LaunchError (or FileNotFoundError), never another OSError (third review):
-       POSIX, the keeper's second pipe cannot be made (the first one is closed, no descriptor leaks); Windows, the
-       suspended command cannot be created (PermissionError).
+       POSIX, the keeper's control pipe cannot be made (the report socketpair made before it is closed, no descriptor
+       leaks); Windows, the suspended command cannot be created (PermissionError).
 """
 from __future__ import annotations
 
@@ -99,25 +100,21 @@ if case == "missing-keeper":
 if case == "late-keeper":  # starts the command in its own session, reports half a grace period after the deadline, then
     fake = os.path.join(d, "late_keeper.py")  # ignores SIGTERM and never reads its control pipe
     with open(fake, "w") as f:
-        f.write("import json, os, signal, subprocess, sys, time\n"
+        f.write("import json, os, signal, socket, subprocess, sys, time\n"
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
                 "p = subprocess.Popen(sys.argv[5:], start_new_session=True)\n"
-                "start = None\n"  # the command's start time, as the real keeper reports it (Linux)
-                "try:\n"
-                "    st = open(f'/proc/{p.pid}/stat').read()\n"
-                "    start = int(st[st.rindex(')') + 2:].split()[19])\n"
-                "except OSError:\n"
-                "    pass\n"
+                "fds = [os.pidfd_open(p.pid)] if hasattr(os, 'pidfd_open') else []\n"  # sent with the pid, as the real keeper
                 "time.sleep(3.5)\n"
-                "os.write(int(sys.argv[1]), (json.dumps({'pid': p.pid, 'start': start}) + '\\n').encode())\n"
+                "line = (json.dumps({'pid': p.pid}) + '\\n').encode()\n"
+                "socket.send_fds(socket.socket(fileno=int(sys.argv[1])), [line], fds) if fds else os.write(int(sys.argv[1]), line)\n"
                 "while True:\n"
                 "    time.sleep(1)\n")
     he.KEEPER = fake
-if case == "no-pipes":  # the second os.pipe() fails (EMFILE)
+if case == "no-pipes":  # the control pipe, made after the report socketpair, fails (EMFILE)
     real_pipe, pipes = os.pipe, []
     def pipe():
         pipes.append(1)
-        if len(pipes) == 2:
+        if len(pipes) == 1:
             raise OSError(24, "Too many open files (injected)")
         return real_pipe()
     he.os.pipe = pipe
@@ -379,8 +376,9 @@ class Failures(unittest.TestCase):
         self.assertLessEqual(r["seconds"], 3.0 + 6 * 1.0 + 0.5, r)  # the harness: a 3 s deadline, 1 s grace periods
         child, grand = int((self.dir / "child.pid").read_text()), self.grandchild()
         self.pids.append(child)
-        if not LINUX:  # macOS: nothing can show that the group id is still the command's, so nothing is sent
+        if not LINUX:  # macOS: no pidfd shows that the group id is still the command's, so nothing is sent
             self.assertIn("nothing was signalled", r["detail"])
+            self.assertTrue(alive(child) and alive(grand), "on macOS the supervisor signalled the command's group")
             return
         self.assertTrue(gone_within(child, 10) and gone_within(grand, 10), "the command's group outlived the run")
 
@@ -408,7 +406,7 @@ class Failures(unittest.TestCase):
         self.assertIsNotNone(r, "the run did not return")
         self.assertEqual(r.get("error"), "LaunchError", r)
         self.assertIn("cannot create the keeper's pipes", r["message"])
-        self.assertEqual(r["fds_leaked"], 0, "the first pipe's descriptors were left open")
+        self.assertEqual(r["fds_leaked"], 0, "the report socketpair's descriptors were left open")
         self.assertIsNone(self.grandchild(), "the command ran")
 
     @unittest.skipUnless(WINDOWS, "Job Objects are Windows")

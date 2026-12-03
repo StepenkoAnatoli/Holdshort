@@ -226,9 +226,11 @@ state file exits `3` while the first holds `<state>.lock`. See
 `tools/test_watchdog_crash.py` tests it on the same three platforms in CI. If
 the supervisor cannot tell whether the command started or how it ended (its
 keeper process ended early), the task stops with `outcome unknown: ...`
-(exit `2`), never as "nothing ran". On macOS a command whose keeper was killed
-is left running, and the reason says so: nothing there can show that its
-process group id still belongs to it
+(exit `2`), never as "nothing ran". If the keeper was killed while the command
+ran, the command is left running on macOS, and the rest of its process group on
+Linux before 6.9 (the command alone is killed there). The reason says so. A
+process or group id is signalled only while a pidfd or an unreaped process
+holds it, never one that may now be another task's
 ([ADR-0006](docs/adr/0006-cleanup-after-a-normal-exit.md)).
 
 | Exit code | Meaning |
