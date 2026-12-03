@@ -87,7 +87,9 @@ The paths:
   may be a different process from this namespace's X, so a parent link read from it proves nothing (GPT's fourth
   review). `/proc/self/status`'s `NSpid` lists this process's pid in each namespace from `/proc`'s down to its own.
   One entry, equal to `getpid()`, means the same namespace. Anything else, or no `NSpid`, counts as another's. Then
-  no scan is read, the keeper does not become a subreaper, and it takes the next path.
+  no scan is read, the keeper does not become a subreaper, and it takes the path for macOS, or Linux when the keeper
+  cannot become a subreaper (below). Its detail names the reason: another namespace's `/proc`, no `NSpid`, or a
+  `/proc/self/status` that cannot be read.
 - **Linux without pidfds (still verified by the kernel's answer).** Only the keeper's own children are signalled, by
   pid: a child's pid is not given away before the keeper reaps it, and the keeper reaps in one thread. A deeper
   descendant is reached once its parent's end makes it the keeper's child, which the repeated sweep sees (GPT's second
@@ -137,13 +139,23 @@ The paths:
        the pid to be its own unreaped child, and the pidfd still names an unreaped process. This reaches the
        keeper's group whatever has reaped the keeper since.
     2. **By the id**, only while the supervisor demonstrably still holds the keeper unreaped (`_owns_unreaped`).
-       That means `returncode` is unset, `SIGCHLD` is not ignored, and, on Linux, `waitid` (`WNOWAIT`) still finds
-       the child. An `ECHILD` there is recorded in the exit watch (`lost`), and nothing is signalled by number after.
+       That means three things:
+       - `returncode` is unset;
+       - the kernel does not reap this process's children at their exit (`_children_auto_reaped`);
+       - on Linux, `waitid` (`WNOWAIT`) still finds the child. An `ECHILD` there is recorded in the exit watch
+         (`lost`), and nothing is signalled by number after.
+
+       `_children_auto_reaped` reads the kernel's own disposition with `sigaction(2)` (through ctypes, in the Linux
+       and macOS layouts): `SIG_IGN`, or `SA_NOCLDWAIT`. `signal.getsignal` alone would miss both a `SIG_IGN` that
+       native code set after Python started and `SA_NOCLDWAIT`. The fresh-context review of this round's fixes found
+       that gap, and R12b covers it. Where the disposition cannot be read, the answer is yes, so nothing is
+       signalled by number.
     3. **Otherwise, the keeper alone** through its pidfd (Linux), or nothing (macOS).
 
     The supervisor must be the only reaper of the children it starts, as `subprocess` itself requires. macOS's
-    Python has no `waitid`, so there a reap by another waiter in the same process is not detected; an ignored
-    `SIGCHLD` is. The keeper installs its own `SIGCHLD` handler, so an ignored `SIGCHLD` the supervisor inherited
+    Python has no `waitid`, so there a reap by another waiter in the same process is not detected. A kernel that
+    reaps children at exit is detected there too. The keeper installs its own `SIGCHLD` handler, so an ignored
+    `SIGCHLD` the supervisor inherited
     does not reach it, and the command starts with `SIGCHLD` at its default.
 
 ## Bounds
@@ -227,6 +239,16 @@ After GPT's fourth review, run against `dc4eeeb`'s code (the head GPT reviewed):
     `_owns_unreaped` answers no, the watch records the loss, and the kill reports `empty` or `nothing`.
 
   On `dc4eeeb` all four subtests signalled the reaped keeper's id (`killpg [[pid, 9]]`).
+- **R12b (POSIX; Linux on both kernel paths):** the keeper still runs, and the kernel is set to reap this process's
+  children at their exit. There are three ways:
+  - `SIG_IGN` set from Python;
+  - `SIG_IGN` set natively, which `signal.getsignal` does not show;
+  - on Linux, `SA_NOCLDWAIT`. The test checks the flag is in force by seeing a child reaped at its exit.
+
+  The keeper is not taken as held, and no `killpg` reaches its group id. Without a pidfd the kill reports `nothing`;
+  through the keeper's pidfd, the keeper's group from 6.9 and the keeper alone before. It was added after the
+  fresh-context review of `767abc6`: with `signal.getsignal` as the only check, as at `767abc6`, the native subtests
+  fail. Removing the `SIG_IGN` check at `767abc6` had failed no test.
 - **R13 (Linux, in pid namespaces of the test's own):**
   - `_proc_is_ours` is true on the host and in a namespace with its own `/proc`, and false in one that sees its
     parent's.
@@ -239,6 +261,15 @@ After GPT's fourth review, run against `dc4eeeb`'s code (the head GPT reviewed):
 
   Both namespace capabilities are probed first, and only their absence skips: a pid namespace, and choosing the next
   pid in one.
+
+  R7 and R13 run in CI on two jobs:
+  - gate-older-toolchain (Ubuntu 22.04, a kernel before 6.9);
+  - the Linux watchdog-containment job (Ubuntu 24.04).
+
+  Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor. The job lifts that on its runner
+  (`kernel.apparmor_restrict_unprivileged_userns=0`). It also sets `HOLDSHORT_REQUIRE_PIDNS=1`, which turns their
+  skips into failures. The regression-gate job on 24.04 still skips them. The fresh-context review found the skip in
+  the logs.
 - **R7:** the second skip is gone. The test probes, first, that the next pid can be chosen in its namespace. After
   that, a case that does not give the old id again fails.
 - **R4b:** the command exits only once the test releases it, after the watch is registered. Before, the test relied
@@ -288,8 +319,11 @@ that the exit code stays the command's when the cleanup failed.
     and the cleanup is `failed`. That is a command whose exit watch could not be set up, or began as it was exiting.
   - a keeper started in a pid namespace whose `/proc` is another namespace's cannot verify its cleanup. It signals
     the command's group by its held id, and reports `not-verified`.
-  - a supervisor that ignores `SIGCHLD` signals the keeper's group only through the keeper's pidfd: Linux 6.9 or
-    later. Elsewhere it signals the keeper alone, or nothing.
+  - a supervisor whose children the kernel reaps at their exit (`SIGCHLD` ignored, or `SA_NOCLDWAIT`) signals the
+    keeper's group only through the keeper's pidfd: Linux 6.9 or later. Elsewhere it signals the keeper alone, or
+    nothing, and the `outcome unknown` reason says which.
+  - on macOS, a reap of the keeper by another waiter in the supervisor's own process is not detected (no `waitid`),
+    as `subprocess` itself does not detect it.
 - **Still open, from ADR-0005:**
   - on macOS a descendant that left the process group survives, now also with the flag;
   - the two cases above;

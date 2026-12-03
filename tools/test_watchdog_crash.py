@@ -108,6 +108,9 @@ another pid namespace makes its parent links prove nothing). Run against dc4eeeb
 subtests (killpg [[keeper, 9]]), and R13's scenarios killed the unrelated process and left the timeout's command tree
 running (R13 itself stops there at the missing _proc_is_ours):
 
+  R12b. POSIX: while the keeper still runs, the kernel is set to reap this process's children at exit (SIGCHLD set to
+      SIG_IGN from Python, or natively, which signal.getsignal does not show; on Linux also SA_NOCLDWAIT, checked to
+      be in force): the keeper is not taken as held, and no killpg reaches its group id (the fresh-context review)
   R12. POSIX: something other than its Popen reaps the keeper, and the supervisor sends nothing to the keeper's group
       id (killpg recorded, never sent): with SIGCHLD ignored, end to end (GPT's repro); and on Linux, a waitpid behind
       Popen's back before the supervisor's abort (_owns_unreaped then answers no, and the watch records the loss).
@@ -116,7 +119,8 @@ running (R13 itself stops there at the missing _proc_is_ours):
       that mounts its own, and not in one that sees its parent's. There, with a host process K whose child is X, the
       keeper's stand-in given pid K and an unrelated process pid X, the descendant sweep leaves X alive; and a
       timeout's cleanup ends the command's group, not verified, saying that nothing could be checked. Skipped only
-      where a pid namespace cannot be made, or the next pid cannot be chosen in one (both probed first)
+      where a pid namespace cannot be made, or the next pid cannot be chosen in one (both probed first); with
+      HOLDSHORT_REQUIRE_PIDNS=1 (CI's Linux watchdog job), R7 and R13 fail there instead
 """
 from __future__ import annotations
 
@@ -473,7 +477,7 @@ calls = []
 real_killpg = he.os.killpg
 def killpg(pgid, sig):
     calls.append([pgid, int(sig)])
-    if case in ("nosubreaper-reaped", "keeper-autoreaped", "keeper-reaped-elsewhere"):
+    if case in ("nosubreaper-reaped", "keeper-autoreaped", "keeper-reaped-elsewhere", "sigchld-ignored"):
         return None  # the id answers as a group would once another group has taken it; nothing is really sent
     return real_killpg(pgid, sig)
 he.os.killpg = killpg
@@ -672,6 +676,45 @@ elif case == "keeper-reaped-elsewhere":  # GPT's fourth review: the keeper is re
     if hasattr(he, "_owns_unreaped"):
         out["owns"], out["lost"] = he._owns_unreaped(keeper, run.watch), run.watch.lost
         out["kill"] = he._kill_keeper_group(keeper, run.watch, run.keeper_fd)
+elif case == "sigchld-ignored":  # the keeper still runs when the kernel is set to reap this process's children at exit
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.signal.restype, libc.signal.argtypes = ctypes.c_void_p, [ctypes.c_int, ctypes.c_void_p]
+    def nocldwait():  # Linux: SA_NOCLDWAIT with the default handler, in glibc's and musl's struct sigaction
+        act = ctypes.create_string_buffer(256)
+        ptr = ctypes.sizeof(ctypes.c_void_p)
+        act[ptr + 128:ptr + 132] = (2).to_bytes(4, sys.byteorder)
+        if libc.sigaction(signal.SIGCHLD, act, None) != 0:
+            raise OSError(ctypes.get_errno(), "sigaction")
+    ways = {"python": lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN),
+            "native": lambda: libc.signal(signal.SIGCHLD, 1)}  # SIG_IGN where Python's signal module does not see it
+    if he.LINUX:
+        ways["nocldwait"] = nocldwait
+    for how, set_it in ways.items():
+        keeper = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        fd = he._child_pidfd(keeper)  # opened before, as _run_posix opens it right after starting the keeper
+        set_it()
+        before = len(calls)
+        res = {"getsignal_says_ignored": signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN,
+               "owns": he._owns_unreaped(keeper),
+               "kill_without_pidfd": he._kill_keeper_group(keeper, None, None),
+               "kill": he._kill_keeper_group(keeper, None, fd)}
+        res["killpg"] = calls[before:]
+        if how == "nocldwait":  # the layout is right only if the kernel took the flag: a child is then reaped at exit
+            probe = subprocess.Popen(["true"])
+            time.sleep(0.5)
+            try:
+                os.waitid(os.P_PID, probe.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                res["kernel_reaped_at_exit"] = False
+            except ChildProcessError:
+                res["kernel_reaped_at_exit"] = True
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)  # the real disposition too, whichever way it was set
+        res["owns_after_reset"] = keeper.returncode is not None or he._owns_unreaped(keeper) or not alive(keeper.pid)
+        keeper.kill()  # poll()s first: a keeper the kernel reaped is not signalled
+        keeper.wait()
+        if fd is not None:
+            os.close(fd)
+        out[how] = res
 elif case == "proc-ours":  # whether host_execution takes this process's /proc for its own pid namespace's
     out["ours"] = he._proc_is_ours() if hasattr(he, "_proc_is_ours") else None
 elif case == "proc-namespace":  # GPT's fourth review: PID 1 of a pid namespace whose /proc is its parent namespace's
@@ -774,6 +817,13 @@ class GroupIdReuse(unittest.TestCase):
             kill_quietly(pid)
         shutil.rmtree(self.dir, ignore_errors=True)
 
+    def no_pid_namespace(self, why: str) -> None:
+        """R7 and R13 skip where a pid namespace cannot be made or used, unless HOLDSHORT_REQUIRE_PIDNS=1 says that it
+        can here (CI's Linux watchdog job, which allows unprivileged user namespaces): then that is a failure."""
+        if os.environ.get("HOLDSHORT_REQUIRE_PIDNS") == "1":
+            self.fail(f"HOLDSHORT_REQUIRE_PIDNS=1, but {why}")
+        self.skipTest(why)
+
     def case(self, name: str, old_kernel: bool = False, prefix: tuple[str, ...] = ()) -> dict:
         env = dict(os.environ, OLD_KERNEL="1" if old_kernel else "0")
         for f in ("child.pid", "grandchild.pid", "deep.pid", "unrelated.pid", "keeper.pid"):
@@ -875,10 +925,10 @@ class GroupIdReuse(unittest.TestCase):
         # give the old id again fails.
         probe = subprocess.run([*prefix, sys.executable, "-c", "pass"], capture_output=True, text=True, timeout=60)
         if probe.returncode != 0:
-            self.skipTest(f"no pid namespace here: {probe.stderr.strip()[-200:]}")
+            self.no_pid_namespace(f"no pid namespace here: {probe.stderr.strip()[-200:]}")
         probe = subprocess.run([*prefix, sys.executable, "-c", CHOOSE_PID], capture_output=True, text=True, timeout=60)
         if probe.returncode != 0 or probe.stdout.split() != ["100"]:
-            self.skipTest(f"the next pid cannot be chosen in a pid namespace here: {(probe.stdout + probe.stderr)[-300:]}")
+            self.no_pid_namespace(f"the next pid cannot be chosen in a pid namespace here: {(probe.stdout + probe.stderr)[-300:]}")
         for old in (False, True):
             with self.subTest(old_kernel=old):
                 r = self.case("reuse", old, prefix)
@@ -958,6 +1008,23 @@ class GroupIdReuse(unittest.TestCase):
                 self.assertTrue(r["lost"], r)
                 self.assertIn(r["kill"], ("empty", "nothing"), r)
 
+    def test_r12b_no_keeper_group_id_while_the_kernel_reaps_children_at_exit(self):
+        for old in ((False, True) if LINUX else (False,)):
+            with self.subTest(old_kernel=old):
+                r = self.case("sigchld-ignored", old)
+                self.assertTrue(r["python"]["getsignal_says_ignored"], r)
+                self.assertFalse(r["native"]["getsignal_says_ignored"], r)  # what signal.getsignal alone would miss
+                for how in ("python", "native", "nocldwait") if LINUX else ("python", "native"):
+                    got = r[how]
+                    self.assertFalse(got["owns"], f"{how}: a keeper the kernel will reap at exit was taken as held: {r}")
+                    self.assertEqual(got["killpg"], [], f"{how}: the keeper's group id was signalled: {r}")
+                    self.assertEqual(got["kill_without_pidfd"], "nothing", r)
+                    if LINUX:  # through the keeper's pidfd: its group from 6.9, else the keeper alone
+                        self.assertEqual(got["kill"], "keeper" if old or pidfd_kill_reach() == "command" else "pidfd-group", r)
+                    self.assertTrue(got["owns_after_reset"], f"{how}: the default disposition was not seen again: {r}")
+                if LINUX:
+                    self.assertTrue(r["nocldwait"]["kernel_reaped_at_exit"], f"SA_NOCLDWAIT was not set as read: {r}")
+
     @unittest.skipUnless(LINUX and shutil.which("unshare"), "pid namespaces and /proc are Linux")
     def test_r13_linux_nothing_a_scan_of_another_pid_namespaces_proc_finds_is_signalled(self):
         self.assertTrue(self.case("proc-ours")["ours"], "this process's /proc was not taken for its own")
@@ -965,22 +1032,23 @@ class GroupIdReuse(unittest.TestCase):
         inherited = ("unshare", "-rpf")  # no /proc of its own: the parent namespace's is the one mounted
         probe = subprocess.run([*inherited, sys.executable, "-c", "pass"], capture_output=True, text=True, timeout=60)
         if probe.returncode != 0:
-            self.skipTest(f"no pid namespace here: {probe.stderr.strip()[-200:]}")
+            self.no_pid_namespace(f"no pid namespace here: {probe.stderr.strip()[-200:]}")
         self.assertTrue(self.case("proc-ours", prefix=mounted)["ours"], "a namespace's own /proc was not taken for its own")
         self.assertFalse(self.case("proc-ours", prefix=inherited)["ours"], "the parent namespace's /proc was taken for its own")
         probe = subprocess.run([*inherited, sys.executable, "-c", CHOOSE_PID], capture_output=True, text=True, timeout=60)
         if probe.returncode != 0 or probe.stdout.split() != ["100"]:
-            self.skipTest(f"the next pid cannot be chosen in a pid namespace here: {(probe.stdout + probe.stderr)[-300:]}")
+            self.no_pid_namespace(f"the next pid cannot be chosen in a pid namespace here: {(probe.stdout + probe.stderr)[-300:]}")
         helper = subprocess.Popen([sys.executable, "-c", "import subprocess, time\n"
                                    "c = subprocess.Popen(['sleep', '60'])\nprint(c.pid, flush=True)\ntime.sleep(60)"],
                                   stdout=subprocess.PIPE, text=True)
-        self.pids.append(helper.pid)
+        x = None
         try:
             x = int(helper.stdout.readline())
-            self.pids.append(x)
             (self.dir / "hostpids").write_text(f"{helper.pid} {x}")
             r = self.case("proc-namespace", prefix=inherited)
-        finally:
+        finally:  # each pid only while it is held: X is the helper's unreaped child until the helper is reaped
+            if x is not None:
+                kill_quietly(x)
             helper.kill()
             helper.wait()
             helper.stdout.close()

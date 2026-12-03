@@ -53,8 +53,9 @@ tools/test_watchdog_crash.py):
     keeps it only once waitid shows it names an unreaped child of this process.
   - Otherwise: by the id, only while this process demonstrably still holds the keeper unreaped (_owns_unreaped).
     Popen's returncode alone does not show that (GPT's fourth review): SIGCHLD set to SIG_IGN makes the kernel reap
-    children at once, and another reaper may take one. So the id is not signalled while SIGCHLD is ignored, or once
-    waitid answers ECHILD (recorded as lost). macOS's Python has no waitid: there only an ignored SIGCHLD is seen.
+    children at once, and another reaper may take one. So the id is not signalled while the kernel reaps children
+    at their exit (SIGCHLD ignored, or SA_NOCLDWAIT, read from the kernel), or once waitid answers ECHILD (recorded as
+    lost). macOS's Python has no waitid: there a reap by another waiter in this process is not seen.
   This process waits for the keeper without reaping it, as the keeper waits for the command. It must be the only
   reaper of the children it starts, as subprocess requires.
 - POSIX: if the keeper ends, or does not answer, before it says whether the command started, or while the command
@@ -83,7 +84,8 @@ the result says what was found and what could be verified (exit_cleanup):
   empty);
 - VERIFIED: something was left; it was killed, and the tree is verified empty;
 - NOT_VERIFIED: macOS (or Linux without a subreaper): the command's group was checked, and killed if anything in it was
-  left, but a descendant that left the group cannot be seen;
+  left, but a descendant that left the group cannot be seen. Where /proc is another pid namespace's, nothing is
+  checked: the group gets SIGTERM, then SIGKILL, and the detail says so;
 - FAILED: the cleanup failed or its outcome is not known (a process is seen after SIGKILL, the keeper did not report,
   the keeper had to reap the command before it could signal its group, or the Job Object cannot be queried): processes
   may still be running.
@@ -211,6 +213,7 @@ class _Tail:
 
 _subreaper = False
 _proc_ours: bool | None = None
+_proc_why = ""  # why /proc is not taken for this namespace's, once _proc_is_ours has answered no
 
 
 def _proc_is_ours() -> bool:
@@ -221,17 +224,18 @@ def _proc_is_ours() -> bool:
     NSpid lists this process's pid in each namespace from the one that /proc belongs to down to its own (Linux 4.1): one
     entry, equal to getpid(), means the same namespace. Anything else, or no NSpid, counts as not ours, and nothing a
     /proc scan finds is then signalled (_proc_table is empty, and the keeper does not become a subreaper)."""
-    global _proc_ours
+    global _proc_ours, _proc_why
     if _proc_ours is None:
-        _proc_ours = False
+        _proc_ours, _proc_why = False, "/proc does not show this process's pid namespace (no NSpid in /proc/self/status)"
         try:
             with open("/proc/self/status", encoding="ascii", errors="replace") as f:
                 for line in f:
                     if line.startswith("NSpid:"):
                         _proc_ours = line.split()[1:] == [str(os.getpid())]
+                        _proc_why = "/proc shows another pid namespace's processes"
                         break
         except OSError:
-            pass
+            _proc_why = "/proc/self/status cannot be read"
     return _proc_ours
 
 
@@ -501,18 +505,50 @@ def _signal_command_group(run, sig: int) -> str:
         return "unavailable"
 
 
+_libc = None
+
+
+def _children_auto_reaped() -> bool:
+    """Whether the kernel reaps this process's children at their exit, so that none is held unreaped and Popen's
+    returncode proves nothing: SIGCHLD set to SIG_IGN, or SA_NOCLDWAIT. signal.getsignal shows a SIG_IGN set from
+    Python or inherited at start, but not one native code set later, nor SA_NOCLDWAIT (the fresh-context review of
+    GPT's fourth-round fixes). So the kernel's own disposition is read too, with sigaction(2) through ctypes, in the
+    layouts of Linux (glibc and musl: the handler, a 128-byte mask, then the flags) and macOS (the handler, a 4-byte
+    mask, then the flags). Where it cannot be read, the answer is yes: no group id is signalled on Popen's word alone."""
+    global _libc
+    if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+        return True
+    nocldwait, mask = (0x2, 128) if LINUX else (0x20, 4) if sys.platform == "darwin" else (None, 0)
+    if nocldwait is None:
+        return True
+    try:
+        import ctypes
+        if _libc is None:
+            _libc = ctypes.CDLL(None, use_errno=True)
+        old = ctypes.create_string_buffer(256)
+        if _libc.sigaction(signal.SIGCHLD, None, old) != 0:
+            return True
+        ptr = ctypes.sizeof(ctypes.c_void_p)
+        handler = int.from_bytes(old.raw[:ptr], sys.byteorder)
+        flags = int.from_bytes(old.raw[ptr + mask:ptr + mask + 4], sys.byteorder)
+    except (OSError, AttributeError):
+        return True
+    return handler == 1 or bool(flags & nocldwait)  # SIG_IGN is (void (*)(int))1 on both
+
+
 def _owns_unreaped(proc: subprocess.Popen, watch: "_ExitWatch | None" = None) -> bool:
     """Whether `proc`, a child of this process, is still unreaped, and so still holds its pid, which is the id of the
     group it leads. Popen's returncode alone does not show it (GPT's fourth review of #175): a child can be reaped
     behind Popen's back. So, also:
-    - SIGCHLD is not ignored here: with SIG_IGN the kernel reaps every child at once, and Popen never learns it;
+    - the kernel does not reap this process's children at their exit (_children_auto_reaped: SIGCHLD ignored, or
+      SA_NOCLDWAIT), which Popen never learns;
     - the exit watch has not found the child gone (_ExitWatch.lost, from ECHILD);
     - where waitid exists (Linux; macOS's Python has none): the kernel still lists it as a child of this process
       (waitid with WNOWAIT, which reaps nothing). ECHILD means something else reaped it, and is recorded in the
       watch, so that nothing is signalled by number after.
     This process must be the only reaper of the children it starts, as subprocess requires: another thread that reaps
     children it did not start (os.wait(), waitpid(-1)) between this check and a signal is not detected."""
-    if proc.returncode is not None or signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+    if proc.returncode is not None or _children_auto_reaped():
         return False
     if watch is not None and watch.lost:
         return False
@@ -588,6 +624,16 @@ def _kill_keeper_group(keeper: subprocess.Popen, watch: "_ExitWatch | None", kee
     return "nothing"
 
 
+KEEPER_KILL_TEXT = {
+    "pidfd-group": "SIGKILL was sent to its own process group through its pidfd",
+    "empty": "its own process group had no member left",
+    "group": "SIGKILL was sent to its own process group",
+    "keeper": "SIGKILL was sent to the keeper alone, as its process group could not be signalled safely",
+    "nothing": "nothing was sent to its own process group, which could not be signalled safely",
+    "": "it was not signalled",
+}
+
+
 REAPED_TEXT = ("nothing was signalled: the keeper had to reap the command to learn its exit, so its process group id "
                "{pgid} may now be another group's, and what the command left may still run")
 
@@ -595,8 +641,10 @@ REAPED_TEXT = ("nothing was signalled: the keeper had to reap the command to lea
 def _why_no_subreaper() -> str:
     if sys.platform == "darwin":
         return "macOS has no subreaper"
+    if not LINUX:
+        return "this system has no subreaper the keeper can use"
     if not _proc_is_ours():
-        return "/proc shows another pid namespace's processes, so the keeper does not scan it"
+        return f"{_proc_why}, so the keeper does not scan it"
     return "the keeper could not become a subreaper"
 
 
@@ -838,6 +886,7 @@ class _KeeperRun:
         self.pidfd: int | None = None  # Linux: the command's pidfd, which the keeper sent with its pid; closed by finish
         self.watch: _ExitWatch | None = None  # the keeper's exit, learned without reaping it (set by _run_posix)
         self.keeper_fd: int | None = None  # Linux: the keeper's pidfd (_child_pidfd, set by _run_posix); closed by finish
+        self.keeper_kill = ""  # what _kill_keeper_group last did, for the caller's message ("" when it was not needed)
         self.group_signal = ""  # the last outcome of _signal_command_group, for the caller's message
         self.finished = False
         self.nothing_ran = False  # set only on the keeper's explicit report that the command could not start
@@ -863,7 +912,7 @@ class _KeeperRun:
         # its group can still be killed (a keeper that left a command in its own group took it along before #175)
         exited = _wait_unreaped(self.keeper, self.watch, max(0.0, end - self.grace_s / 4 - time.monotonic()))
         if not done or not exited:
-            _kill_keeper_group(self.keeper, self.watch, self.keeper_fd)
+            self.keeper_kill = _kill_keeper_group(self.keeper, self.watch, self.keeper_fd)
         try:
             self.keeper.wait(timeout=max(0.0, end - time.monotonic()))
         except subprocess.TimeoutExpired:
@@ -887,12 +936,12 @@ class _KeeperRun:
         if self.pgid is not None:
             self.group_signal = _signal_command_group(self, signal.SIGKILL)
         if self.finished:
-            _kill_keeper_group(self.keeper, self.watch, self.keeper_fd)
+            self.keeper_kill = _kill_keeper_group(self.keeper, self.watch, self.keeper_fd)
             return
         try:
             self.finish(done=False)
         except Exception:  # noqa: BLE001 - containment is best effort here; the caller reports the outcome unknown
-            _kill_keeper_group(self.keeper, self.watch, self.keeper_fd)
+            self.keeper_kill = _kill_keeper_group(self.keeper, self.watch, self.keeper_fd)
 
 
 def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float, cleanup_on_exit: bool = False) -> Result:
@@ -983,7 +1032,8 @@ def _supervise(run: _KeeperRun, started: float, deadline: float, timeout_s: floa
         why = "ended" if first == {} else "did not answer within the deadline and one grace period"
         said = err.text().strip()[-500:]  # before the command starts, the keeper's stderr is its own
         raise OutcomeUnknown(f"the keeper {why} before saying whether the command started; it was told to kill what it "
-                             "started and its own process group was killed, but a command it started may still run"
+                             f"started, and {KEEPER_KILL_TEXT.get(run.keeper_kill, run.keeper_kill)}, but a command it "
+                             "started may still run"
                              + (f"; the keeper's stderr: {said}" if said else ""))
     run.pgid = pgid = first["pid"]
     run.pidfd = reports.take_pidfd()
