@@ -291,7 +291,7 @@ class Crash(unittest.TestCase):
             self.assertTrue(gone_within(grand, 10), f"the setsid background child {grand} survived --cleanup-on-exit")
             self.assertIn("processes left running were killed, cleanup verified", line)
         else:  # macOS cannot see it: the report must not claim it
-            self.assertIn("cleanup not verified (no member of the command's process group was left", line)
+            self.assertIn("cleanup not verified (no member of the command's process group that the keeper can signal was left", line)
             self.assertNotIn("verified,", line.replace("not verified", ""))
 
     def test_c11_cleanup_on_exit_when_nothing_is_left(self):
@@ -302,7 +302,7 @@ class Crash(unittest.TestCase):
                 self.assertEqual(r.returncode, rc, r.stdout + r.stderr)  # the command's outcome, as without the flag
                 line = self.after_exit_line(r)
                 if sys.platform == "darwin":
-                    self.assertIn("cleanup not verified (no member of the command's process group was left", line)
+                    self.assertIn("cleanup not verified (no member of the command's process group that the keeper can signal was left", line)
                 else:
                     self.assertIn("nothing was left running, verified", line)
 
