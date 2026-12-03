@@ -30,8 +30,8 @@ Added after the second review:
        and the task then stops as interrupted
   C6 also checks the environment: with PYTHONCOERCECLOCALE=0 under the C locale, the command sees LC_CTYPE as it would
      if started directly (the keeper's own start set it to C.UTF-8)
-  C8. POSIX: the keeper is killed while the command runs: the watchdog stops the task as "outcome unknown" (exit 2) and
-      the command and its grandchild are dead within 10 s
+  C8. POSIX: the keeper is killed while the command runs: the watchdog stops the task as "outcome unknown" (exit 2); on
+      Linux the command and its grandchild are dead within 10 s (on macOS nothing is signalled, see below)
 
 Added with --cleanup-on-exit (ADR-0006, decision C of 2026-12-02; C5 above is the default and does not change):
 
@@ -337,7 +337,7 @@ class Crash(unittest.TestCase):
         self.assertTrue(gone_within(grand, 10), f"the grandchild {grand} holding the pipes survived its supervisor")
 
     @unittest.skipIf(WINDOWS, "the keeper is POSIX")
-    def test_c8_a_killed_keeper_stops_the_task_as_outcome_unknown_and_kills_the_command(self):
+    def test_c8_a_killed_keeper_stops_the_task_as_outcome_unknown_and_kills_the_command_on_linux(self):
         p = self.start("keeper", 120, self.tree("plain"))
         child, grand = self.pids_of_tree()
         keepers = subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()
