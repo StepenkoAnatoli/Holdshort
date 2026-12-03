@@ -30,7 +30,8 @@ ended. Nothing stopped two watchdogs from reading the same state.
 1. **A keeper process on POSIX** (`tools/host_keeper.py`). `host_execution` starts the keeper in a session of its
    own, with two private channels: a report channel, which the keeper writes, and a control pipe, which only the
    supervisor holds open for writing. The report channel was a pipe; since ADR-0006 it is one end of a socketpair, so
-   that the keeper can send the command's pidfd with its report.
+   that the keeper can send pidfds: its own in its first report (`{"keeper"}`, since GPT's fifth review of #175), and
+   the command's with its pid report. A line that carries descriptors says how many (`"fds"`).
    - The keeper starts the command in a new session, so the command leads its own session and process group, as it
      did when the supervisor started it directly. A signal the command sends to its own group never reaches the keeper.
    - It reports `{"pid"}`, or the `OSError` that `Popen` raised (so a missing executable is still

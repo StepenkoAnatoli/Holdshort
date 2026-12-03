@@ -102,15 +102,22 @@ The paths:
   - **macOS**, whose Python has no `waitid`: a kqueue `EVFILT_PROC` watch with `NOTE_EXIT | NOTE_EXITSTATUS`,
     registered while the command is the keeper's unreaped child.
 
+  The keeper holds the command from its start: it sets its own `SIGCHLD` handler before starting it, which also
+  clears `SA_NOCLDWAIT`, so the kernel does not reap it at its exit, and nothing in the keeper reaps it but its own
+  code. The command is a `_Child`, which records that before it exists (below).
+
   A member check (`killpg(id, 0)` on macOS, `/proc` on Linux) only decides whether a signal is still needed; it never
   allows one. If the keeper had to reap the command first, no group id is signalled, and the cleanup is `failed`,
   saying why. That happens when no exit watch could be set up, or when one began as the command was already exiting,
   which XNU refuses with `ESRCH`. A descendant that left the group cannot be seen, so the best this path reports is
-  `not-verified`.
+  `not-verified`. A signal the kernel refuses (`EPERM`) is reported, not swallowed (GPT's fifth review): members left
+  after it make the cleanup `failed`, and the detail names the refusal.
 
   On Linux, `/proc` may be another pid namespace's. Then whether a member is left cannot be checked: `kill(2)` counts
   the command's own zombie as one. So the group gets SIGTERM, the grace period, then SIGKILL, while the command is
-  still unreaped. The result is `not-verified`, saying that nothing was checked.
+  still unreaped. The result is `not-verified`, saying that nothing was checked. If the kernel refuses either signal
+  (`EPERM`), or the command is no longer held when SIGKILL is due, the result is `failed`, saying which; `ESRCH`
+  reports that no process was left in the group.
 - **The supervisor** (`_signal_command_group`, its fallback when the keeper cannot clean up: abort, a keeper that does
   not report its cleanup, a keeper that ends while the command runs). It signals the command's group only through the
   command's pidfd. The keeper opens that pidfd while the command is its unreaped child, and sends it with the pid
@@ -124,6 +131,8 @@ The paths:
     followed by `killpg` would leave a moment in which it exits, is reaped and has its id taken (GPT's third review).
     SIGKILL goes to the command alone, through its pidfd (best effort). The reason says that the other members of its
     group, and a descendant that left it, may still run. Once the command is reaped, nothing is sent (unavailable).
+  - **A refusal** (`EPERM`) is reported as such (`denied`), and any other failure as one (`error`); the reason says
+    what may still run. Before GPT's fifth review an `EPERM` read as "no pidfd".
   - **macOS** has no pidfd, so nothing is sent (unavailable). A keeper killed while the command runs therefore leaves
     the command running, and the task's `outcome unknown` reason says so (C8). GPT's third review accepted this trade.
   - **The keeper's own group** (`_kill_keeper_group`). The supervisor waits for the keeper without reaping it:
@@ -133,30 +142,55 @@ The paths:
 
     GPT's fourth review showed that Popen's `returncode` does not prove the keeper unreaped either. With `SIGCHLD`
     set to `SIG_IGN`, the kernel reaps every child at its exit, and Popen never learns it. Another waiter can take
-    one too. The group is now signalled one of three ways, in this order:
-    1. **Through a pidfd for the keeper** (Linux 6.9 or later, with `PIDFD_SIGNAL_PROCESS_GROUP`). The supervisor
-       opens it right after starting the keeper (`_child_pidfd`). It keeps it only after `waitid` (`WNOWAIT`) shows
-       the pid to be its own unreaped child, and the pidfd still names an unreaped process. This reaches the
-       keeper's group whatever has reaped the keeper since.
-    2. **By the id**, only while the supervisor demonstrably still holds the keeper unreaped (`_owns_unreaped`).
-       That means three things:
+    one too. GPT's fifth review showed that a check at the time of the signal cannot prove it either. A keeper reaped
+    while `SIGCHLD` was ignored leaves nothing behind once the disposition is restored, and on macOS nothing then tells
+    the supervisor (GPT's scenario). A pidfd the supervisor opened by pid after starting the keeper could name another
+    child of its own that took a reaped keeper's pid. The group is now signalled one of these ways, in this order:
+    1. **Through the keeper's own pidfd** (Linux 6.9 or later, with `PIDFD_SIGNAL_PROCESS_GROUP`). The keeper opens it
+       for itself and sends it before anything else: its first report, `{"keeper": pid, "fds": 1}`. The supervisor
+       never opens a pidfd by pid. This reaches the keeper's group whatever has reaped the keeper since.
+    2. **By the id**, only while the supervisor has held the keeper unreaped since it started (`_owns_unreaped`):
+       - the keeper is a `_Child`, held only if the kernel was not reaping this process's children at their exit
+         just before it started. A keeper started while `SIGCHLD` was ignored, or `SA_NOCLDWAIT` set, is never
+         held, whatever the disposition is later;
        - `returncode` is unset;
-       - the kernel does not reap this process's children at their exit (`_children_auto_reaped`);
-       - on Linux, `waitid` (`WNOWAIT`) still finds the child. An `ECHILD` there is recorded in the exit watch
-         (`lost`), and nothing is signalled by number after.
+       - the kernel does not reap this process's children at their exit now (`_children_auto_reaped`);
+       - where the keeper sent its pidfd, that pidfd still names an unreaped process: its pid is still its own,
+         whatever happened before;
+       - on Linux, `waitid` (`WNOWAIT`) still finds the child.
 
-       `_children_auto_reaped` reads the kernel's own disposition with `sigaction(2)` (through ctypes, in the Linux
-       and macOS layouts): `SIG_IGN`, or `SA_NOCLDWAIT`. `signal.getsignal` alone would miss both a `SIG_IGN` that
-       native code set after Python started and `SA_NOCLDWAIT`. The fresh-context review of this round's fixes found
-       that gap, and R12b covers it. Where the disposition cannot be read, the answer is yes, so nothing is
-       signalled by number.
-    3. **Otherwise, the keeper alone** through its pidfd (Linux), or nothing (macOS).
+       A failed check ends the hold for good: `held` turns false, and an `ECHILD` is also recorded in the exit watch
+       (`lost`).
 
-    The supervisor must be the only reaper of the children it starts, as `subprocess` itself requires. macOS's
-    Python has no `waitid`, so there a reap by another waiter in the same process is not detected. A kernel that
-    reaps children at exit is detected there too. The keeper installs its own `SIGCHLD` handler, so an ignored
-    `SIGCHLD` the supervisor inherited
-    does not reach it, and the command starts with `SIGCHLD` at its default.
+       `_children_auto_reaped` reads the kernel's own disposition with `sigaction(2)`: `SIG_IGN`, or `SA_NOCLDWAIT`.
+       `signal.getsignal` alone would miss both a `SIG_IGN` that native code set after Python started and
+       `SA_NOCLDWAIT` (the fresh-context review of the fourth round's fixes; R12b). The call is declared through
+       ctypes (argument types, return type and the struct), and is made only on the ABIs whose layout is verified:
+       Linux on x86_64 and aarch64 (glibc and musl), and macOS on x86_64 and arm64, with 64-bit pointers. The struct
+       and `SA_NOCLDWAIT` differ elsewhere (MIPS, SPARC, Alpha: GPT's fifth review). On any other ABI, or where the
+       call fails, the answer is yes, so nothing is signalled by number.
+    3. **Otherwise, the keeper alone** through its pidfd (Linux before 6.9), or nothing.
+
+    `keeper_kill` says which way was taken: `pidfd-group`, `group`, `empty`, `keeper`, `denied` (the kernel refused,
+    `EPERM`) or `nothing`. The `outcome unknown` reason quotes it.
+
+    These checks catch a breach that is still in force when they run. One that comes and goes between two checks is
+    not seen: `SIGCHLD` ignored while the keeper exits and restored before the next check, or another waiter reaping
+    it. The contract of `host_execution.run` (in its docstring) covers that. From the call until it returns, the
+    caller's process holds the children it starts without a break, as `subprocess` itself requires. No code in it
+    reaps a child it did not start (`os.wait()`, `waitpid(-1)`, `waitid(P_ALL)`), and none sets `SIGCHLD` to `SIG_IGN`
+    or `SA_NOCLDWAIT`. GPT's fifth review accepted the sole-reaper contract only if extended to that disposition; the
+    start-of-run check is what enforces it where a check can.
+
+    macOS's Python has no `waitid`, so there a reap by another waiter in the same process is not detected. A kernel
+    that reaps children at exit is detected there too, at the start and at each check. Darwin's own `waitid` was
+    considered and not used: it would show only the moment of the check, which the start-of-run record and the
+    contract already cover.
+
+    The keeper itself is a process of its own, and its hold on the command is not a contract. It installs its own
+    `SIGCHLD` handler before it starts the command (a handler, with `SA_NOCLDWAIT` cleared), runs no other code
+    that reaps, and is single-threaded. So an ignored `SIGCHLD` the supervisor inherited does not reach it, and the
+    command starts with `SIGCHLD` at its default.
 
 ## Bounds
 
@@ -208,10 +242,11 @@ fix), each failed as noted:
   through the pidfd, also a member left after the command was reaped. With the process-group flag refused as an older
   kernel refuses it, it kills the command alone, its group's member is left running, and the reason names it. On
   `da8ec95` that path called `killpg` (`[[pid, 9]]`).
-- **R9 (POSIX, end to end through `host_execution.run`):** the command kills its keeper. The supervisor's own
-  `pidfd_open` is made to fail and is never called; the kill goes through the keeper's pidfd: the group on 6.9 or
-  later, the command alone before. On macOS nothing is sent, and the command and its grandchild still run. On
-  `da8ec95` the supervisor opened a pidfd by pid.
+- **R9 (POSIX, end to end through `host_execution.run`):** the command kills its keeper. The kill goes through the
+  command's pidfd, which the keeper sent: the group on 6.9 or later, the command alone before. On macOS nothing is
+  sent, and the command and its grandchild still run. On `da8ec95` the supervisor opened a pidfd by pid. Its check of
+  the supervisor's own `pidfd_open` changed in later rounds (below); it now fails any call but for the supervisor
+  itself.
 - **R10 (Linux):** the supervisor dies, and the first scan misses a child the kernel still reports. The sweep goes on
   until the kernel says the keeper has no child, and the child dies. On `da8ec95` it stopped after one empty scan and
   the child lived.
@@ -275,13 +310,52 @@ After GPT's fourth review, run against `dc4eeeb`'s code (the head GPT reviewed):
 - **R4b:** the command exits only once the test releases it, after the watch is registered. Before, the test relied
   on timing, and macOS CI failed it twice: XNU refused the registration of a command already exiting, and the status
   was unknown. GPT asked for the explicit order, not a looser assertion.
-- **R9:** the supervisor now opens a pidfd for its own child, the keeper. The test lets that call through (and
-  `_pidfds`' probe of the supervisor's own pid). It still fails any `pidfd_open` for another pid.
+- **R9:** the supervisor then opened a pidfd for its own child, the keeper, and the test let that call through.
+  After GPT's fifth review it opens none (below).
 - **C8, F11 and R9** expect "SIGKILL was sent to the command's process group" and "that every member died was not
   checked".
 - **The capability probes** (`pidfd_kill_reach`; `group_flag` in `GroupIdReuse`) take only `EINVAL` for an older
   kernel. Any other error is raised. On `dc4eeeb`, a simulated `EPERM` made `pidfd_kill_reach` answer "command", and
   a test would have checked the wrong thing.
+
+After GPT's fifth review, run against `01384eb`'s code (the head GPT reviewed):
+- **R9:** the supervisor opens no pidfd by pid, except for itself (`_pidfds`' probe); every other call is made to
+  fail. On Linux the keeper's group is killed through the pidfd the keeper sent for itself. On `01384eb` it opened the
+  keeper's by pid.
+- **R12b:** each way of making the kernel reap at exit is checked to work: a child is reaped at its exit, and on
+  macOS too for `SA_NOCLDWAIT`. Then:
+  - a child that still runs, checked while that lasts, is not taken as held after the reset; one started after the
+    reset is (GPT: the old check could pass with nothing held);
+  - with the machine made to read `mips`, the kernel is taken to reap at exit.
+
+  On `01384eb` the child checked during the auto-reap was taken as held again, for every way.
+- **R14 (POSIX):** GPT's required regression. The keeper starts while the kernel reaps children at exit, by each way
+  of R12b; it exits and is reaped; the disposition is restored; then the supervisor kills its group. No `killpg`
+  reaches the keeper's id, and the kill reports `nothing`. It runs with this process's `waitid`, and, on Linux, also
+  without it, as on macOS. On `01384eb` the run without `waitid` signalled the reaped keeper's id
+  (`killpg [[pid, 9]]`): GPT's macOS scenario.
+- **R15 (Linux, in a pid namespace of the test's own, probed as R7):** GPT's second required regression.
+  1. The keeper starts with `SIGCHLD` ignored and sends its own pidfd.
+  2. The kernel reaps it at its exit.
+  3. Another child of the supervisor is given its pid.
+  4. Then the supervisor kills the keeper's group.
+
+  That child is never signalled, on this kernel and with the process-group flag refused as before 6.9. On `01384eb`
+  it was killed both ways: through the pidfd `_child_pidfd` opened by pid, and before 6.9 by the id
+  (`killpg [[3, 9]]`).
+- **R16 (POSIX):** every group signal says what it did:
+  - an injected `EPERM` is `denied` and an `ESRCH` is `empty`;
+  - a plain `Popen`, not held from its start, is `not-held` and nothing is sent;
+  - without a subreaper, the keeper's cleanup is `failed` on `EPERM`, with and without a membership check; it
+    reports `ESRCH` where no member can be checked; and it is `failed` when the hold is lost between SIGTERM and
+    SIGKILL;
+  - the keeper's group and, on Linux, both pidfd signals report `EPERM` as `denied`.
+
+  It errored on `01384eb`, which had none of these outcomes.
+- **R7 and R13** no longer skip in a decorator when `unshare` is missing. That goes through the same check as a
+  missing namespace, which `HOLDSHORT_REQUIRE_PIDNS=1` turns into a failure.
+- **F10 and F11** follow the new protocol: F11's stand-in keeper says how many descriptors its line carries, and
+  F10's injected read error comes after the keeper's first line and the command's pid, as before.
 
 The kernel behaviour these rest on was read in the sources:
 - **Linux v6.9:** `kernel/signal.c`, `pidfd_send_signal`: with `PIDFD_SIGNAL_PROCESS_GROUP`, `kill_pgrp_info` on the
@@ -319,14 +393,18 @@ that the exit code stays the command's when the cleanup failed.
     and the cleanup is `failed`. That is a command whose exit watch could not be set up, or began as it was exiting.
   - a keeper started in a pid namespace whose `/proc` is another namespace's cannot verify its cleanup. It signals
     the command's group by its held id, and reports `not-verified`.
-  - a supervisor whose children the kernel reaps at their exit (`SIGCHLD` ignored, or `SA_NOCLDWAIT`) signals the
-    keeper's group only through the keeper's pidfd: Linux 6.9 or later. Elsewhere it signals the keeper alone, or
-    nothing, and the `outcome unknown` reason says which.
+  - a supervisor whose children the kernel reaps at their exit (`SIGCHLD` ignored, or `SA_NOCLDWAIT`), when the
+    keeper starts or at any check after, signals the keeper's group only through the keeper's own pidfd: Linux 6.9
+    or later. Elsewhere it signals the keeper alone, or nothing, and the `outcome unknown` reason says which. The
+    same holds on an ABI whose `struct sigaction` layout is not verified (other than Linux x86_64 or aarch64, and
+    macOS x86_64 or arm64).
+  - a breach of `run`'s contract that comes and goes between two checks is not seen: `SIGCHLD` ignored while the
+    keeper exits and restored before the next check, or another waiter in the caller's process reaping the keeper.
   - on macOS, a reap of the keeper by another waiter in the supervisor's own process is not detected (no `waitid`),
     as `subprocess` itself does not detect it.
 - **Still open, from ADR-0005:**
   - on macOS a descendant that left the process group survives, now also with the flag;
-  - the two cases above;
+  - a killed keeper's command on macOS, and the rest of its group on Linux before 6.9 (the first case above);
   - process count, memory, CPU and file-descriptor limits (decision E, a later ADR).
 - **The frozen policy sentence.** `skills/holdshort/references/host-hil-policy.md` still says that descendant
   process-tree cleanup remains a host responsibility. It stays as written (decision D, 2026-12-02): every model

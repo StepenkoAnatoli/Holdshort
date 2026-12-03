@@ -108,7 +108,7 @@ if case == "late-keeper":  # starts the command in its own session, reports half
                 "p = subprocess.Popen(sys.argv[5:], start_new_session=True)\n"
                 "fds = [os.pidfd_open(p.pid)] if hasattr(os, 'pidfd_open') else []\n"  # sent with the pid, as the real keeper
                 "time.sleep(3.5)\n"
-                "line = (json.dumps({'pid': p.pid}) + '\\n').encode()\n"
+                "line = (json.dumps({'pid': p.pid, 'fds': len(fds)}) + '\\n').encode()\n"  # as he._Reports reads it
                 "socket.send_fds(socket.socket(fileno=int(sys.argv[1])), [line], fds) if fds else os.write(int(sys.argv[1]), line)\n"
                 "while True:\n"
                 "    time.sleep(1)\n")
@@ -177,8 +177,9 @@ if case == "busy":
 print(json.dumps(out))
 '''
 
-# runs in a child process: host_watchdog twice on one task; the first run's second read of the keeper's report raises
-# an OSError once the command has written its pid (an I/O error after the launch)
+# runs in a child process: host_watchdog twice on one task; the first run's third read of the keeper's report (after
+# its first line and the command's pid) raises an OSError once the command has written its pid (an I/O error after the
+# launch)
 POSTLAUNCH = r'''
 import json, os, sys, time
 sys.path.insert(0, sys.argv[1])
@@ -189,7 +190,7 @@ real = he._Reports.next
 calls = {"n": 0}
 def next_(self, until):
     calls["n"] += 1
-    if calls["n"] == 2:
+    if calls["n"] == 3:
         for _ in range(500):
             if os.path.exists(os.path.join(d, "cmd.pid")):
                 break

@@ -48,16 +48,25 @@ tools/test_watchdog_crash.py):
   goes to the command itself through its pidfd, and the result says that members of its group may still run. On macOS
   there is no pidfd and nothing is sent, and the result says what may still run. A signal through the pidfd is sent,
   not confirmed: the result says that every member's death was not checked.
-  The keeper's own group (_kill_keeper_group) is signalled in one of two ways:
-  - Linux 6.9 or later: through a pidfd for the keeper. This process opens it right after starting the keeper, and
-    keeps it only once waitid shows it names an unreaped child of this process.
-  - Otherwise: by the id, only while this process demonstrably still holds the keeper unreaped (_owns_unreaped).
-    Popen's returncode alone does not show that (GPT's fourth review): SIGCHLD set to SIG_IGN makes the kernel reap
-    children at once, and another reaper may take one. So the id is not signalled while the kernel reaps children
-    at their exit (SIGCHLD ignored, or SA_NOCLDWAIT, read from the kernel), or once waitid answers ECHILD (recorded as
-    lost). macOS's Python has no waitid: there a reap by another waiter in this process is not seen.
-  This process waits for the keeper without reaping it, as the keeper waits for the command. It must be the only
-  reaper of the children it starts, as subprocess requires.
+  The keeper's own group (_kill_keeper_group) is signalled in one of these ways, and keeper_kill says which:
+  - Linux 6.9 or later: through the keeper's own pidfd. The keeper opens it for itself and sends it before anything
+    else (its first report); this process never opens a pidfd by pid, which a reaped keeper's successor could have
+    taken (GPT's fifth review of #175).
+  - Otherwise: by the id, only while this process has held the keeper unreaped since it started (_owns_unreaped).
+    Popen's returncode alone does not show that (GPT's fourth review): with SIGCHLD set to SIG_IGN, or SA_NOCLDWAIT, the
+    kernel reaps children at their exit, and another reaper may take one. A check at the time of the signal cannot
+    show what happened before it (GPT's fifth review): a keeper reaped while SIGCHLD was ignored keeps nothing once
+    the disposition is restored. So the hold begins only if the kernel was not reaping this process's children when
+    the keeper started (_Child), and ends for good when any check finds them reaped at exit now (read from the kernel
+    where the struct's layout is verified, else taken as yes), waitid answers ECHILD, or the keeper's own pidfd shows
+    it reaped. macOS's Python has no waitid: there a reap by another waiter in this process is not seen.
+  - Else, before 6.9, SIGKILL to the keeper alone through its pidfd; or nothing.
+  Every group signal says what it did ("sent", "empty", "denied", or "not-held" and nothing sent), and a refusal
+  (EPERM) is reported, never taken for success.
+  This process waits for the keeper without reaping it, as the keeper waits for the command. The contract with the
+  caller (run's docstring): from before the keeper starts until run returns, this process holds its children without
+  a break. No code in it reaps a child it did not start, and none sets SIGCHLD to SIG_IGN or SA_NOCLDWAIT. The checks
+  above catch a breach that lasts until they run; one that comes and goes between two checks is not seen.
 - POSIX: if the keeper ends, or does not answer, before it says whether the command started, or while the command
   runs, the command may have run: OutcomeUnknown, never "nothing ran", after killing what can be found.
 - Windows: the command is created suspended, assigned to a Job Object before its first instruction runs, then
@@ -449,11 +458,18 @@ def _until(predicate, seconds: float) -> bool:
         time.sleep(0.02)
 
 
-def _signal_group(pgid: int, sig: int) -> None:
+def _signal_group(pgid: int, sig: int) -> str:
+    """killpg, with what happened (GPT's fifth review of #175): "sent"; "empty" (ESRCH: no process in the group);
+    "denied" (EPERM). On Linux EPERM means that a member this process may not signal is there. XNU answers EPERM when it
+    finds no member it may signal, which is also what a group with only zombies left gives (bsd/kern/kern_sig.c,
+    killpg1), so on macOS it does not show that a member still runs: the callers that check membership after decide."""
     try:
         os.killpg(pgid, sig)
-    except (ProcessLookupError, PermissionError):
-        pass
+    except ProcessLookupError:
+        return "empty"
+    except PermissionError:
+        return "denied"
+    return "sent"
 
 
 GROUP_SIGNAL_TEXT = {
@@ -468,6 +484,9 @@ GROUP_SIGNAL_TEXT = {
     "unavailable": ("nothing was signalled: without a pidfd for the command, which the keeper sends with its pid where "
                     "the system has pidfds (macOS has none), its process group cannot be told from another group that "
                     "took its id, so what it started may still run"),
+    "denied": ("the kernel refused SIGKILL through the command's pidfd (EPERM), so the command or a member of its process "
+               "group {pgid} may still run"),
+    "error": "SIGKILL through the command's pidfd failed, so the command or a member of its process group {pgid} may still run",
 }
 
 
@@ -475,7 +494,7 @@ def _signal_command_group(run, sig: int) -> str:
     """The supervisor's last resort when the keeper cannot clean up (it ended, crashed or does not report): signal the
     command's process group only in a way that cannot reach another group. The keeper reaps the command and may die
     before it reports the exit, so no report proves nothing about the group id (GPT's second review of #175). The pidfd
-    is the keeper's (run.pidfd, from _Reports.take_pidfd): it opened it while the command was its unreaped child, so
+    is the keeper's (run.pidfd, from _Reports.take_fd): it opened it while the command was its unreaped child, so
     it names the command. This process never opens one by pid, which another process may have taken by then (GPT's
     third review). Returns "sent", or what was done instead (GROUP_SIGNAL_TEXT):
     - Linux 6.9 or later: PIDFD_SIGNAL_PROCESS_GROUP, which reaches the members of the command's own group only, also
@@ -484,7 +503,9 @@ def _signal_command_group(run, sig: int) -> str:
       group id would leave a moment in which the command can exit, be reaped and have its id taken (GPT's third
       review), so no group id is signalled: SIGKILL goes to the command itself through its pidfd ("command"), or
       nowhere once it is reaped ("exited"), and the reason says that its group's members may still run;
-    - no pidfd (macOS; Linux without pidfds): "unavailable", and nothing is sent."""
+    - no pidfd (macOS; Linux without pidfds): "unavailable", and nothing is sent;
+    - the kernel refuses the signal: "denied" (EPERM), or "error" (any other failure), and the reason says what may
+      still run."""
     fd = run.pidfd
     if fd is None:
         return "unavailable"
@@ -493,132 +514,176 @@ def _signal_command_group(run, sig: int) -> str:
         return "sent"
     except ProcessLookupError:
         return "empty"
+    except PermissionError:
+        return "denied"
     except OSError as e:
         if e.errno != errno.EINVAL:
-            return "unavailable"
+            return "error"
     try:
         signal.pidfd_send_signal(fd, sig)
         return "command"
     except ProcessLookupError:
         return "exited"
+    except PermissionError:
+        return "denied"
     except OSError:
-        return "unavailable"
+        return "error"
 
 
-_libc = None
+_SIGACTION = None  # (libc's sigaction, its struct, SA_NOCLDWAIT) once loaded; False where the layout is not verified
+SIGACTION_ABIS = {"linux": ("x86_64", "aarch64"), "darwin": ("x86_64", "arm64")}  # where the layout below is verified
+
+
+def _sigaction():
+    """libc's sigaction(2), with its argument types and struct declared, for the ABIs whose layout is verified, else
+    False (GPT's fifth review of #175: the layout and SA_NOCLDWAIT differ elsewhere, as on MIPS, SPARC and Alpha):
+    - Linux on x86_64 and aarch64 (glibc and musl: the handler, a 128-byte mask, int flags, the restorer;
+      SA_NOCLDWAIT 2);
+    - macOS on x86_64 and arm64 (the handler, a 32-bit mask, int flags; SA_NOCLDWAIT 0x20).
+    Both with 64-bit pointers, as a 32-bit build's would differ."""
+    global _SIGACTION
+    if _SIGACTION is None:
+        _SIGACTION = False
+        import platform
+        import struct
+        system = "linux" if LINUX else sys.platform
+        if struct.calcsize("P") == 8 and platform.machine() in SIGACTION_ABIS.get(system, ()):
+            try:
+                import ctypes
+
+                class Sigaction(ctypes.Structure):
+                    _fields_ = ([("handler", ctypes.c_void_p), ("mask", ctypes.c_ubyte * 128), ("flags", ctypes.c_int),
+                                 ("restorer", ctypes.c_void_p)] if LINUX else
+                                [("handler", ctypes.c_void_p), ("mask", ctypes.c_uint32), ("flags", ctypes.c_int)])
+
+                call = ctypes.CDLL(None, use_errno=True).sigaction
+                call.argtypes = [ctypes.c_int, ctypes.POINTER(Sigaction), ctypes.POINTER(Sigaction)]
+                call.restype = ctypes.c_int
+                _SIGACTION = (call, Sigaction, 0x2 if LINUX else 0x20)
+            except (OSError, AttributeError, ImportError):
+                pass
+    return _SIGACTION
 
 
 def _children_auto_reaped() -> bool:
     """Whether the kernel reaps this process's children at their exit, so that none is held unreaped and Popen's
     returncode proves nothing: SIGCHLD set to SIG_IGN, or SA_NOCLDWAIT. signal.getsignal shows a SIG_IGN set from
     Python or inherited at start, but not one native code set later, nor SA_NOCLDWAIT (the fresh-context review of
-    GPT's fourth-round fixes). So the kernel's own disposition is read too, with sigaction(2) through ctypes, in the
-    layouts of Linux (glibc and musl: the handler, a 128-byte mask, then the flags) and macOS (the handler, a 4-byte
-    mask, then the flags). Where it cannot be read, the answer is yes: no group id is signalled on Popen's word alone."""
-    global _libc
+    GPT's fourth-round fixes), so the kernel's own disposition is read too, with sigaction(2) (_sigaction). Where it
+    cannot be read, on an ABI whose layout is not verified among them, the answer is yes: no group id is signalled on
+    Popen's word alone."""
     if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
         return True
-    nocldwait, mask = (0x2, 128) if LINUX else (0x20, 4) if sys.platform == "darwin" else (None, 0)
-    if nocldwait is None:
+    abi = _sigaction()
+    if not abi:
         return True
+    call, struct_type, nocldwait = abi
+    old = struct_type()
     try:
-        import ctypes
-        if _libc is None:
-            _libc = ctypes.CDLL(None, use_errno=True)
-        old = ctypes.create_string_buffer(256)
-        if _libc.sigaction(signal.SIGCHLD, None, old) != 0:
+        if call(signal.SIGCHLD, None, old) != 0:
             return True
-        ptr = ctypes.sizeof(ctypes.c_void_p)
-        handler = int.from_bytes(old.raw[:ptr], sys.byteorder)
-        flags = int.from_bytes(old.raw[ptr + mask:ptr + mask + 4], sys.byteorder)
-    except (OSError, AttributeError):
+    except OSError:
         return True
-    return handler == 1 or bool(flags & nocldwait)  # SIG_IGN is (void (*)(int))1 on both
+    return old.handler == 1 or bool(old.flags & nocldwait)  # SIG_IGN is (void (*)(int))1 on both
 
 
-def _owns_unreaped(proc: subprocess.Popen, watch: "_ExitWatch | None" = None) -> bool:
-    """Whether `proc`, a child of this process, is still unreaped, and so still holds its pid, which is the id of the
-    group it leads. Popen's returncode alone does not show it (GPT's fourth review of #175): a child can be reaped
-    behind Popen's back. So, also:
-    - the kernel does not reap this process's children at their exit (_children_auto_reaped: SIGCHLD ignored, or
-      SA_NOCLDWAIT), which Popen never learns;
+class _Child(subprocess.Popen):
+    """A child that this process starts, and holds unreaped until it reaps it through this object: until then its pid,
+    which is the id of the process group it leads, cannot be given to another process (GPT's fifth review of #175).
+    `held` is decided before the child exists: only when the kernel does not reap this process's children at their
+    exit (_children_auto_reaped). A child started while SIGCHLD is ignored, or SA_NOCLDWAIT is set, may be reaped at its
+    exit whatever the disposition is by the time it is checked, and its pid then given to another process, so it is
+    never held: its group is never signalled by the id. `held` turns False for good once anything shows the child
+    reaped by something else (_owns_unreaped)."""
+
+    def __init__(self, *args, **kwargs):
+        self.held = not _children_auto_reaped()
+        super().__init__(*args, **kwargs)
+
+
+def _owns_unreaped(proc: subprocess.Popen, watch: "_ExitWatch | None" = None, pidfd: int | None = None) -> bool:
+    """Whether `proc`, a child of this process, is still held unreaped, and so still holds its pid, which is the id of
+    the group it leads. Ownership has to run without a break from before the child starts to the signal (GPT's fifth
+    review of #175); a check at the time of the signal alone cannot show what happened before it. So:
+    - `proc` is a _Child that was held when it started (the kernel did not reap children at exit then), and nothing has
+      shown it lost since; a plain Popen never counts;
+    - Popen's returncode is unset: this process has not reaped it;
+    - the kernel does not reap this process's children at their exit now (_children_auto_reaped): a child it may have
+      reaped while that lasted is never held again;
     - the exit watch has not found the child gone (_ExitWatch.lost, from ECHILD);
+    - where a pidfd for it is known (the keeper's own, which it sends; Linux): it still names an unreaped process, which
+      shows its pid to be its own whatever happened before;
     - where waitid exists (Linux; macOS's Python has none): the kernel still lists it as a child of this process
-      (waitid with WNOWAIT, which reaps nothing). ECHILD means something else reaped it, and is recorded in the
-      watch, so that nothing is signalled by number after.
-    This process must be the only reaper of the children it starts, as subprocess requires: another thread that reaps
-    children it did not start (os.wait(), waitpid(-1)) between this check and a signal is not detected."""
-    if proc.returncode is not None or _children_auto_reaped():
+      (waitid with WNOWAIT, which reaps nothing).
+    Any sign of a reap elsewhere ends the hold for good. The checks cannot see a reap between two of them, nor between
+    the last and the signal: that is the contract of host_execution.run, under which this process holds its children
+    without a break during a run, as subprocess requires. No code in it reaps a child it did not start (os.wait(),
+    waitpid(-1), waitid(P_ALL)), and none sets SIGCHLD to SIG_IGN or SA_NOCLDWAIT."""
+    if not getattr(proc, "held", False) or proc.returncode is not None:
         return False
     if watch is not None and watch.lost:
+        proc.held = False
         return False
-    if hasattr(os, "waitid"):
+    if _children_auto_reaped():  # it may exit and be reaped while that lasts, and nothing would show it after: for good
+        proc.held = False
+        return False
+    lost = pidfd is not None and not _unreaped(pidfd)
+    if not lost and hasattr(os, "waitid"):
         try:
             os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
         except ChildProcessError:
-            if watch is not None:
-                watch.lost = True
-            return False
-    return True
-
-
-def _signal_group_unreaped(proc: subprocess.Popen, sig: int, watch: "_ExitWatch | None" = None) -> bool:
-    """macOS, or Linux without a subreaper: signal the group the command leads only while the keeper, its parent and
-    only reaper, has not reaped it (_owns_unreaped). Until then its pid, which is the group id, cannot be given to
-    another process, so the id is the command's own group's whether the command runs or is a zombie. A group seen to
-    have a member proves nothing once the command is reaped: another group may have taken the id, and it has members
-    too (GPT's third review). After the reap nothing is sent."""
-    if not _owns_unreaped(proc, watch):
+            lost = True
+    if lost:
+        proc.held = False
+        if watch is not None:
+            watch.lost = True
         return False
-    _signal_group(proc.pid, sig)
     return True
 
 
-def _child_pidfd(proc: subprocess.Popen) -> int | None:
-    """Linux: a pidfd for `proc`, a child this process has just started (the keeper), kept only if it is shown to name a
-    child of this process: it is opened, then waitid (WNOWAIT) shows the pid to be an unreaped child of this process,
-    then the pidfd still names an unreaped process, so the pid named the pidfd's process throughout. It names the
-    keeper unless the keeper was reaped by something else and its pid taken by another child of this process, all
-    since Popen returned. None without pidfds, or when it cannot be shown (GPT's fourth review of #175)."""
-    if not _pidfds():
-        return None
-    try:
-        fd = os.pidfd_open(proc.pid)
-    except OSError:
-        return None
-    try:
-        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-        if _unreaped(fd):
-            return fd
-    except OSError:  # ECHILD: not a child of this process (any more); anything else shows nothing either
-        pass
-    os.close(fd)
-    return None
+def _signal_group_unreaped(proc: subprocess.Popen, sig: int, watch: "_ExitWatch | None" = None,
+                           pidfd: int | None = None) -> str:
+    """Signal the group that `proc` leads by its id only while this process holds `proc` unreaped (_owns_unreaped).
+    Until it is reaped its pid, which is the group id, cannot be given to another process, so the id is its own group's
+    whether it runs or is a zombie. A group seen to have a member proves nothing once it is reaped: another group may
+    have taken the id, and it has members too (GPT's third review). Returns _signal_group's outcome ("sent", "empty",
+    "denied"), or "not-held", and then nothing was sent."""
+    if not _owns_unreaped(proc, watch, pidfd):
+        return "not-held"
+    return _signal_group(proc.pid, sig)
 
 
 def _kill_keeper_group(keeper: subprocess.Popen, watch: "_ExitWatch | None", keeper_fd: int | None) -> str:
     """The supervisor kills the keeper's own process group: the keeper leads it, and the command, in a session of its
     own, is not in it unless a broken keeper left it there (F6). Only in a way that cannot reach another group (GPT's
-    fourth review of #175). Returns what was done:
-    - "pidfd-group": Linux 6.9 or later, through the keeper's pidfd (_child_pidfd), whatever has reaped the keeper since;
-      "empty" (ESRCH) when its group has no member left;
-    - "group": by the group id, only while this process still holds the keeper unreaped (_owns_unreaped);
+    fourth and fifth reviews of #175). `keeper_fd` is the keeper's own pidfd, which the keeper sends before anything
+    else (Linux; this process never opens one by pid). Returns what was done:
+    - "pidfd-group": Linux 6.9 or later, through the keeper's pidfd, whatever has reaped the keeper since; "empty"
+      (ESRCH) when its group has no member left;
+    - "group": by the group id, only while this process holds the keeper unreaped (_owns_unreaped, with the keeper's
+      pidfd where it has one); "empty" when the kernel found no process in the group;
     - "keeper": otherwise on Linux, SIGKILL to the keeper alone through its pidfd;
-    - "nothing": otherwise (macOS, once the keeper may have been reaped)."""
+    - "denied": the kernel refused the signal (EPERM; on macOS also what a group with only zombies left gives);
+    - "nothing": otherwise (no pidfd from the keeper, and it is not held)."""
     if keeper_fd is not None:
         try:
             signal.pidfd_send_signal(keeper_fd, signal.SIGKILL, None, PIDFD_SIGNAL_PROCESS_GROUP)
             return "pidfd-group"
         except ProcessLookupError:
             return "empty"
+        except PermissionError:
+            return "denied"
         except OSError:
             pass  # an older kernel (EINVAL): by the id while it is held, else the keeper alone
-    if _signal_group_unreaped(keeper, signal.SIGKILL, watch):
-        return "group"
+    sent = _signal_group_unreaped(keeper, signal.SIGKILL, watch, keeper_fd)
+    if sent != "not-held":
+        return "group" if sent == "sent" else sent
     if keeper_fd is not None:
         try:
             signal.pidfd_send_signal(keeper_fd, signal.SIGKILL)
             return "keeper"
+        except PermissionError:
+            return "denied"
         except OSError:
             pass
     return "nothing"
@@ -629,6 +694,8 @@ KEEPER_KILL_TEXT = {
     "empty": "its own process group had no member left",
     "group": "SIGKILL was sent to its own process group",
     "keeper": "SIGKILL was sent to the keeper alone, as its process group could not be signalled safely",
+    "denied": ("the kernel refused SIGKILL to its own process group (EPERM), so a member may still run (macOS also "
+               "answers so for a group with only zombies left)"),
     "nothing": "nothing was sent to its own process group, which could not be signalled safely",
     "": "it was not signalled",
 }
@@ -636,6 +703,13 @@ KEEPER_KILL_TEXT = {
 
 REAPED_TEXT = ("nothing was signalled: the keeper had to reap the command to learn its exit, so its process group id "
                "{pgid} may now be another group's, and what the command left may still run")
+NOT_HELD_TEXT = ("nothing was signalled: the keeper cannot show that it has held the command unreaped since it started "
+                 "(the kernel may reap its children at their exit, or its disposition cannot be read on this system), "
+                 "so its process group id {pgid} may be another group's, and what the command left may still run")
+
+
+def _not_held_text(proc: subprocess.Popen) -> str:
+    return (REAPED_TEXT if proc.returncode is not None else NOT_HELD_TEXT).format(pgid=proc.pid)
 
 
 def _why_no_subreaper() -> str:
@@ -655,12 +729,15 @@ def _terminate_posix(proc: subprocess.Popen, grace_s: float) -> tuple[str, str]:
       then after the grace period SIGKILL, and the sweep repeats until the kernel says the keeper has no child left:
       the keeper has no other child than the command's tree, so no child proves an empty tree. No process group id is
       signalled, since the command may already be reaped and its id reused.
-    - Otherwise (macOS): the group gets SIGTERM, then SIGKILL, only while the keeper has not reaped the command
-      (_signal_group_unreaped); the keeper reaps it only after this cleanup. A descendant that left the group cannot be
-      seen, so the result is NOT_VERIFIED at best. If the keeper had to reap the command to learn its exit (its exit
-      watch was unavailable, or began as the command was exiting), nothing is signalled: FAILED. Where /proc is another
-      pid namespace's, whether a member is left cannot be checked: the group gets SIGTERM, the grace period and
-      SIGKILL, and the result says that nothing was checked (NOT_VERIFIED)."""
+    - Otherwise (macOS): the group gets SIGTERM, then SIGKILL, only while the keeper holds the command unreaped
+      (_signal_group_unreaped). The keeper set its own SIGCHLD handler before it started the command, which clears
+      SA_NOCLDWAIT, and reaps it only after this cleanup, so it holds the command from its start. A descendant that left
+      the group cannot be seen, so the result is NOT_VERIFIED at best. If the keeper had to reap the command to learn
+      its exit (its exit watch was unavailable, or began as the command was exiting), or cannot show that it holds it
+      (_Child.held), nothing is signalled: FAILED. Where /proc is another pid namespace's, whether a member is left
+      cannot be checked: the group gets SIGTERM, the grace period and SIGKILL, and the result says that nothing was
+      checked (NOT_VERIFIED). A signal the kernel refuses (EPERM), or a hold lost before SIGKILL, is a failure, and the
+      detail says which (GPT's fifth review of #175)."""
     if LINUX and _subreaper:
         me = os.getpid()
 
@@ -681,24 +758,46 @@ def _terminate_posix(proc: subprocess.Popen, grace_s: float) -> tuple[str, str]:
                         f"{', '.join(map(str, left[:10])) or 'none (one it cannot see)'}")
     pgid = proc.pid
     if not _owns_unreaped(proc):
-        return FAILED, REAPED_TEXT.format(pgid=pgid)
+        return FAILED, _not_held_text(proc)
     if _group_has_members(pgid) is None:  # /proc is another pid namespace's: no member can be checked
-        _signal_group_unreaped(proc, signal.SIGTERM)
+        sent = _signal_group_unreaped(proc, signal.SIGTERM)
+        if sent != "sent":
+            return _unsent(sent, "SIGTERM", proc)
         time.sleep(grace_s)
-        _signal_group_unreaped(proc, signal.SIGKILL)
+        sent = _signal_group_unreaped(proc, signal.SIGKILL)
+        if sent != "sent":
+            cleanup, detail = _unsent(sent, "SIGKILL", proc)
+            return cleanup, f"SIGTERM was sent to the command's process group {pgid}, then {detail}"
         return NOT_VERIFIED, (f"SIGTERM, then SIGKILL, was sent to the command's process group {pgid}; whether a member "
                               f"is left cannot be checked, and a descendant that left the group cannot be seen: "
                               f"{_why_no_subreaper()}")
     gone = lambda: not _group_has_members(pgid)  # noqa: E731
+    last = ""
     if not gone():
-        _signal_group_unreaped(proc, signal.SIGTERM)
-        if not _until(gone, grace_s):
-            _signal_group_unreaped(proc, signal.SIGKILL)
-            _until(gone, grace_s)
+        last = _signal_group_unreaped(proc, signal.SIGTERM)
+        if last != "not-held" and not _until(gone, grace_s):
+            last = _signal_group_unreaped(proc, signal.SIGKILL)
+            if last != "not-held":
+                _until(gone, grace_s)
+    if last == "not-held":
+        return FAILED, _not_held_text(proc)
     if not gone():
-        return FAILED, f"process group {pgid} still has live members after SIGKILL"
+        return FAILED, (f"process group {pgid} still has live members after SIGKILL"
+                        + ("; the kernel refused the signal to them (EPERM)" if last == "denied" else ""))
     return NOT_VERIFIED, ("no member of the command's process group that the keeper can signal is left; a descendant "
                           f"that left the group cannot be seen: {_why_no_subreaper()}")
+
+
+def _unsent(outcome: str, sig_name: str, proc: subprocess.Popen) -> tuple[str, str]:
+    """The cleanup's result when `sig_name` did not reach the command's group (_signal_group_unreaped's outcome), where
+    no member can be checked: EPERM and a lost hold are failures; ESRCH says that no process was left in the group."""
+    if outcome == "empty":
+        return NOT_VERIFIED, (f"{sig_name} found no process left in the command's process group {proc.pid} (ESRCH); a "
+                              f"descendant that left the group cannot be seen: {_why_no_subreaper()}")
+    if outcome == "denied":
+        return FAILED, (f"the kernel refused {sig_name} to the command's process group {proc.pid} (EPERM), so a member "
+                        "may still run")
+    return FAILED, f"{sig_name} was not sent; " + _not_held_text(proc)
 
 
 def _cleanup_after_exit(proc: subprocess.Popen, grace_s: float) -> tuple[str, str]:
@@ -721,7 +820,7 @@ def _cleanup_after_exit(proc: subprocess.Popen, grace_s: float) -> tuple[str, st
         return cleanup, detail
     why = _why_no_subreaper()
     if not _owns_unreaped(proc):
-        return FAILED, REAPED_TEXT.format(pgid=proc.pid)
+        return FAILED, _not_held_text(proc)
     members = _group_has_members(proc.pid)
     if members is False:
         return NOT_VERIFIED, ("no member of the command's process group that the keeper can signal was left; a "
@@ -733,14 +832,18 @@ def _cleanup_after_exit(proc: subprocess.Popen, grace_s: float) -> tuple[str, st
 
 
 class _Reports:
-    """The keeper's report socket (this process's end of a socketpair): one JSON object per line. The report of the
-    command's pid carries the command's pidfd where the keeper has one (SCM_RIGHTS); take_pidfd gives it to the caller."""
+    """The keeper's report socket (this process's end of a socketpair): one JSON object per line. A line that carries
+    descriptors (SCM_RIGHTS, sent with its first byte) says how many ("fds": n): the keeper's first line, its own pidfd,
+    and its report of the command's pid, the command's pidfd (Linux). The count, not the read that brought them, ties
+    descriptors to their line: Linux may join a line without descriptors and the next one's in one read. take_fd gives
+    the caller the last line's descriptor; one left untaken is closed when the next line is read."""
 
     def __init__(self, sock: socket.socket):
         self.sock = sock
         self._buf = b""
         self._eof = False
-        self._fds: list[int] = []
+        self._fds: list[int] = []  # received and not yet claimed by a line, in the order sent
+        self._line_fds: list[int] = []  # the last line's, until take_fd or the next line
 
     def next(self, until: float) -> dict | None:
         """The next report; {} once the keeper has closed its end (it ended) or wrote something unreadable; None when
@@ -760,23 +863,31 @@ class _Reports:
             else:
                 self._eof = True
         line, _, self._buf = self._buf.partition(b"\n")
+        for fd in self._line_fds:
+            _close(fd)
+        self._line_fds = []
         try:
             report = json.loads(line.decode("utf-8"))
         except ValueError:
             return {}
-        return report if isinstance(report, dict) and report else {}
+        if not (isinstance(report, dict) and report):
+            return {}
+        n = report.pop("fds", 0)
+        if type(n) is int and 0 < n <= len(self._fds):  # fewer than it says: they were lost (MSG_CTRUNC); none is its
+            self._line_fds, self._fds = self._fds[:n], self._fds[n:]
+        return report
 
-    def take_pidfd(self) -> int | None:
-        """The pidfd the keeper sent with its pid report, or None; any other descriptor received is closed."""
-        fds, self._fds = self._fds, []
+    def take_fd(self) -> int | None:
+        """The descriptor the last report carried, or None; any other it carried is closed."""
+        fds, self._line_fds = self._line_fds, []
         for fd in fds[1:]:
             _close(fd)
         return fds[0] if fds else None
 
     def close(self) -> None:
-        for fd in self._fds:
+        for fd in self._fds + self._line_fds:
             _close(fd)
-        self._fds = []
+        self._fds, self._line_fds = [], []
         self.sock.close()
 
 
@@ -885,7 +996,7 @@ class _KeeperRun:
         self.pgid: int | None = None  # the command's process group, once the keeper reports it
         self.pidfd: int | None = None  # Linux: the command's pidfd, which the keeper sent with its pid; closed by finish
         self.watch: _ExitWatch | None = None  # the keeper's exit, learned without reaping it (set by _run_posix)
-        self.keeper_fd: int | None = None  # Linux: the keeper's pidfd (_child_pidfd, set by _run_posix); closed by finish
+        self.keeper_fd: int | None = None  # Linux: the keeper's own pidfd, from its first report; closed by finish
         self.keeper_kill = ""  # what _kill_keeper_group last did, for the caller's message ("" when it was not needed)
         self.group_signal = ""  # the last outcome of _signal_command_group, for the caller's message
         self.finished = False
@@ -895,10 +1006,10 @@ class _KeeperRun:
         """End the run with the keeper, in one grace period at most. done=True: the run is over, and "done" lets the
         keeper exit and leave alone whatever still runs. done=False: the control pipe closes without "done", and the
         keeper kills what it started, as it would if this process died. The keeper gets three quarters of the grace
-        period to exit; then its own process group is killed (the command, in a session of its own, is not in it), only
-        in a way that cannot reach another group (_kill_keeper_group: through the keeper's pidfd, or by the id only while
-        this process still holds the keeper unreaped; GPT's third and fourth reviews of #175). The rest of the period
-        goes to the keeper's exit and the readers."""
+        period to exit; then SIGKILL goes to its own process group (the command, in a session of its own, is not in it),
+        only in a way that cannot reach another group (_kill_keeper_group: through the keeper's own pidfd, or by the id
+        only while this process has held the keeper unreaped since it started; GPT's third, fourth and fifth reviews of
+        #175), and keeper_kill says what was done. The rest of the period goes to the keeper's exit and the readers."""
         if self.finished:
             return
         self.finished = True
@@ -963,10 +1074,11 @@ def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float
     # turning off): the keeper restores this process's value for the command, so the command sees the same environment
     lc_ctype = json.dumps(os.environ.get("LC_CTYPE"))
     try:
-        keeper = subprocess.Popen([sys.executable, "-E", "-s", KEEPER, str(report_keeper.fileno()), str(control_r),
-                                   lc_ctype, "--", *cmd],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-                                  pass_fds=(report_keeper.fileno(), control_r))
+        # a _Child: whether this process may hold the keeper unreaped is decided before it exists (GPT's fifth review)
+        keeper = _Child([sys.executable, "-E", "-s", KEEPER, str(report_keeper.fileno()), str(control_r),
+                         lc_ctype, "--", *cmd],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                        pass_fds=(report_keeper.fileno(), control_r))
     except OSError as e:
         report_sock.close()
         os.close(control_w)
@@ -977,7 +1089,6 @@ def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float
     # From here the keeper runs, and the command may: an unexpected failure is never "nothing ran" (GPT review of #164)
     run = _KeeperRun(keeper, control_w, _Reports(report_sock), None, None, grace_s)
     try:
-        run.keeper_fd = _child_pidfd(keeper)  # before anything else, while nothing can have reaped the keeper
         run.watch = _ExitWatch(keeper)
         run.out, run.err = _Tail(keeper.stdout.fileno(), tail_bytes), _Tail(keeper.stderr.fileno(), tail_bytes)
         return _supervise(run, started, deadline, timeout_s, cleanup_on_exit)
@@ -998,7 +1109,9 @@ def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float
 def _keeper_cleanup(run: _KeeperRun, request: str, pgid: int, returncode: int | None) -> tuple[str, str, int | None]:
     """Ask the keeper to clean up the command's tree ("terminate" on a timeout, "reap" after a normal exit with
     cleanup_on_exit) and wait four grace periods at most for its report: its SIGTERM, SIGKILL and sweep, and the report.
-    Returns (cleanup, detail, returncode); a keeper that does not report is a failed cleanup, after its group is killed."""
+    Returns (cleanup, detail, returncode). A keeper that does not report is a failed cleanup: the command's group is
+    then signalled only through the command's pidfd (_signal_command_group), never by its id, and the detail says what
+    was sent, and what may still run (GPT's fifth review of #175: this said that its group was killed)."""
     grace_s, reports = run.grace_s, run.reports
     _tell(run.control, f"{request} {grace_s!r}")
     until = time.monotonic() + 4 * grace_s
@@ -1020,6 +1133,13 @@ def _keeper_cleanup(run: _KeeperRun, request: str, pgid: int, returncode: int | 
 def _supervise(run: _KeeperRun, started: float, deadline: float, timeout_s: float, cleanup_on_exit: bool = False) -> Result:
     grace_s, reports, out, err = run.grace_s, run.reports, run.out, run.err
     first = reports.next(deadline + grace_s)
+    if first and type(first.get("keeper")) is int:  # the keeper's first line: its pid, and its own pidfd (Linux)
+        fd = reports.take_fd()
+        if fd is not None and first["keeper"] == run.keeper.pid:
+            run.keeper_fd = fd
+        elif fd is not None:
+            _close(fd)
+        first = reports.next(deadline + grace_s)
     if first and first.get("error"):  # the keeper could not start the command: nothing ran
         run.nothing_ran = True
         run.finish(done=True)
@@ -1036,7 +1156,7 @@ def _supervise(run: _KeeperRun, started: float, deadline: float, timeout_s: floa
                              "started may still run"
                              + (f"; the keeper's stderr: {said}" if said else ""))
     run.pgid = pgid = first["pid"]
-    run.pidfd = reports.take_pidfd()
+    run.pidfd = reports.take_fd()
 
     returncode, timed_out = None, False
     report = reports.next(deadline)
@@ -1256,6 +1376,12 @@ def run(cmd: list[str], timeout_s: float, *, tail_bytes: int = TAIL_BYTES, grace
     have run and its outcome is not known: the keeper ended or stopped answering, or any unexpected error came after
     the keeper started (POSIX) or the command was resumed (Windows); what could be found was killed first. Never returns
     before the readers are done or the bounded waits have passed.
+
+    POSIX: from the call until it returns, the calling process must hold the children it starts unreaped, as subprocess
+    requires: no code in it may reap a child it did not start (os.wait(), waitpid(-1), waitid(P_ALL)), and none may set
+    SIGCHLD to SIG_IGN or SA_NOCLDWAIT. Where SIGCHLD is so set when the call starts the keeper, the keeper's process
+    group is never signalled by its id in that run; where a check finds it so set later, or finds the keeper reaped by
+    something else, from then on. A breach between two checks is not seen (GPT's fifth review of #175).
     """
     if not WINDOWS:
         return _run_posix(cmd, timeout_s, tail_bytes, grace_s, cleanup_on_exit)

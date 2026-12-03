@@ -5,9 +5,14 @@ host_execution starts this process in a new session of its own, with two private
 socketpair, which the keeper writes, and CONTROL, a pipe which only the supervisor (the host_watchdog process) holds open
 for writing. The keeper:
 
-1. becomes a child subreaper (Linux, where /proc is its own pid namespace's: he._proc_is_ours), then starts the command
-   in a new session, so the command leads its own process group exactly as it did when the supervisor started it
-   directly: a signal the command sends to its own group never reaches the keeper;
+0. reports {"keeper": its pid} before anything else, with its own pidfd attached where the system has pidfds, so that
+   the supervisor can signal it, and on Linux 6.9 or later its process group, without opening a pidfd by pid (GPT's
+   fifth review of #175);
+1. sets its own SIGCHLD handler, which also clears SA_NOCLDWAIT, so that the kernel reaps none of its children at exit
+   and it holds the command unreaped from its start (he._Child); becomes a child subreaper (Linux, where /proc is its
+   own pid namespace's: he._proc_is_ours); then starts the command in a new session, so the command leads its own
+   process group exactly as it did when the supervisor started it directly: a signal the command sends to its own
+   group never reaches the keeper;
 2. reports {"pid": ...}, with the command's pidfd attached (SCM_RIGHTS) where the system has pidfds: it is opened
    while the command is this process's unreaped child, so it names the command, and the supervisor never opens one by
    pid (GPT's third review of #175). Or it reports {"error": ...} with the OSError's errno, strerror and filename when
@@ -15,9 +20,9 @@ for writing. The keeper:
    only the command's tree holds the supervisor's output pipes;
 3. reports {"exit": status} when the command ends (a negative status is the signal that killed it, as Popen gives it).
    As a subreaper (Linux) it reaps every child that exits, the command included. Without one (macOS, or Linux where
-   /proc is another pid namespace's or prctl failed) it learns the
-   exit without reaping the command (he._ExitWatch), so that the command's pid, which is its group id, stays reserved
-   until the keeper is done with that group: the cleanups below and the supervisor's death;
+   /proc is another pid namespace's or prctl failed) it learns the exit without reaping the command (he._ExitWatch),
+   so that the command's pid, which is its group id, stays reserved until the keeper is done with that group: the
+   cleanups below and the supervisor's death;
 4. obeys CONTROL: "terminate <grace>" runs host_execution's timeout cleanup on the command's tree (SIGTERM, the grace
    period, SIGKILL, and on Linux the /proc sweep and the kernel's "no child left" check) and reports {"cleanup",
    "detail", "exit"}; "reap <grace>", sent only after the command exited normally with cleanup_on_exit (ADR-0006),
@@ -51,29 +56,42 @@ import host_execution as he
 
 
 def _report(fd: int, record: dict, fds: list[int] | None = None) -> None:
-    """Write one report line; `fds` go with its first byte (SCM_RIGHTS) when REPORT is a socket."""
+    """Write one report line; `fds` go with its first byte (SCM_RIGHTS) when REPORT is a socket, and the line says how
+    many it carries ("fds": n), which is how the supervisor ties them to it (he._Reports)."""
     data = (json.dumps(record) + "\n").encode("utf-8")
     try:
         if fds:
+            line = (json.dumps({**record, "fds": len(fds)}) + "\n").encode("utf-8")
             try:
                 with socket.socket(fileno=os.dup(fd)) as sock:
-                    data = data[socket.send_fds(sock, [data], fds):]
+                    data = line[socket.send_fds(sock, [line], fds):]
             except OSError:
-                pass  # not a socket, or the descriptor was refused: the line goes without it
+                pass  # not a socket, or the descriptor was refused: nothing was sent, and the line goes without it
         while data:
             data = data[os.write(fd, data):]
     except OSError:  # the supervisor is gone; CONTROL's end of file says so too
         pass
 
 
-def _pidfd(proc: subprocess.Popen) -> int | None:
-    """A pidfd for the command, opened while it is this process's unreaped child (so its pid is its own), or None."""
+def _pidfd(pid: int) -> int | None:
+    """A pidfd for this process itself, or for the command while it is this process's unreaped child (so its pid is its
+    own), or None."""
     if not hasattr(os, "pidfd_open"):
         return None
     try:
-        return os.pidfd_open(proc.pid)
+        return os.pidfd_open(pid)
     except OSError:
         return None
+
+
+def _hello(report: int) -> None:
+    """The first report: this process's pid, with its own pidfd where the system has pidfds (GPT's fifth review of #175).
+    The supervisor never opens a pidfd for the keeper by pid: the keeper could have been reaped and its pid given to
+    another process first. This one names the keeper whatever happens to it after."""
+    own = _pidfd(os.getpid())
+    _report(report, {"keeper": os.getpid()}, [own] if own is not None else None)
+    if own is not None:
+        os.close(own)
 
 
 def _exit_status(proc: subprocess.Popen, watch) -> int | None:
@@ -129,6 +147,7 @@ def main(argv: list[str]) -> int:
     if len(argv) < 5 or argv[3] != "--":
         return 2
     report, control, lc_ctype, cmd = int(argv[0]), int(argv[1]), json.loads(argv[2]), argv[4:]
+    _hello(report)
     env = dict(os.environ)
     if lc_ctype is None:
         env.pop("LC_CTYPE", None)
@@ -138,10 +157,13 @@ def main(argv: list[str]) -> int:
     os.set_blocking(wake_r, False)
     os.set_blocking(wake_w, False)
     signal.set_wakeup_fd(wake_w)
-    signal.signal(signal.SIGCHLD, lambda signum, frame: None)  # a child's end wakes select() below
+    # A child's end wakes select() below. This also sets SIGCHLD's disposition before the command starts, a handler
+    # with SA_NOCLDWAIT cleared: the kernel does not reap the command at its exit, and nothing in this process but its
+    # own code below reaps it, so the keeper holds it unreaped from its start (he._Child.held).
+    signal.signal(signal.SIGCHLD, lambda signum, frame: None)
     he._become_subreaper()
     try:
-        proc = subprocess.Popen(cmd, start_new_session=True, env=env)
+        proc = he._Child(cmd, start_new_session=True, env=env)
     except OSError as e:
         _report(report, {"error": type(e).__name__, "errno": e.errno, "strerror": e.strerror,
                          "filename": e.filename if isinstance(e.filename, str) else None})
@@ -150,7 +172,7 @@ def main(argv: list[str]) -> int:
     watch = None if he._subreaper else he._ExitWatch(proc)
     if watch is not None and not watch.available:
         watch = None  # nothing learns the exit without a reap: it is reaped, and no group is signalled after
-    pidfd = _pidfd(proc)
+    pidfd = _pidfd(proc.pid)
     _report(report, {"pid": proc.pid}, [pidfd] if pidfd is not None else None)
     if pidfd is not None:
         os.close(pidfd)

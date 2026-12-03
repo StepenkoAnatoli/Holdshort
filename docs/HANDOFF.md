@@ -87,9 +87,12 @@ The authoritative list is in `docs/orchestration/2026-10-19-calibration-run-4/RU
    does the command itself on macOS, and the rest of its group on Linux before 6.9. The task stops as
    `outcome unknown`, and its reason says so. ADR-0006's rule since #175: a pid or group id is signalled only while a
    pidfd or an unreaped process holds it, and otherwise nothing is signalled. "Unreaped" is not taken from Popen's
-   `returncode`. It also needs a kernel that does not reap children at exit, and on Linux `waitid` with `WNOWAIT`.
-   macOS has no `waitid`, so there a reap by another waiter in the same process is not seen. A `/proc` of another
-   pid namespace is never scanned (GPT's fourth review). Also open: no process, memory, CPU or
+   `returncode`. A hold must run without a break from before the child starts (GPT's fifth review). It also needs a
+   kernel that does not reap children at exit, both when the child starts and at each check. On Linux it also needs
+   `waitid` with `WNOWAIT`, or the keeper's own pidfd, which the keeper sends first. macOS has no `waitid`, so there a
+   reap by another waiter in the same process is not seen. `host_execution.run`'s contract forbids that, and an
+   auto-reaping disposition, during a run. A `/proc` of another pid namespace is never scanned (GPT's fourth
+   review). Also open: no process, memory, CPU or
    file-descriptor limits; on Windows the state file's directory cannot be flushed, and NTFS's journal is relied on
    for the rename (ADR-0005, "Still open").
 7. **Second passes for build-core and fix@T3** (host-policy-8 withholds build-core, one pass, rule 2, R4-6, and every `fix@T3`, one pass at T3, rule 5.3). The owner's go is given (2026-12-02: "if enough then go"), but that day's reading (weekly 0.80) leaves Gate 4 no seven_day headroom: after the reset of 2026-12-05T18:00Z and calibration-11. Its run plan is `docs/orchestration/2026-12-02-second-passes/PLAN.md` (#173):
