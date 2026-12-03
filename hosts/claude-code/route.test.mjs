@@ -1,7 +1,7 @@
 // Tests for the Holdshort host adapter (route.mjs). Each test is named after the Holdshort
 // fixture it mirrors (tests/smart_router_decisions.py and references/gates.md at fbe7bca).
 // Node built-ins only: node --test docs/orchestration/smartrouter/route.test.mjs
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -58,7 +58,10 @@ const HP8_POLICY = existsSync(HP8_POLICY_PATH) ? JSON.parse(readFileSync(HP8_POL
 const USAGE_POLICY_PATH = HP2_POLICY_PATH;
 const USAGE_POLICY = JSON.parse(readFileSync(USAGE_POLICY_PATH, 'utf8'));
 const BASE_POLICY = JSON.parse(readFileSync(join(HERE, 'trace', 'policies', 'host-policy-1.json'), 'utf8'));
-const POLICY_PATH = join(mkdtempSync(join(tmpdir(), 'sr-host-fixture-')), 'host-policy.json');
+// Every scratch directory of this run lives under one root, removed when the file's tests end.
+const TMP_ROOT = mkdtempSync(join(tmpdir(), 'sr-host-run-'));
+after(() => rmSync(TMP_ROOT, { recursive: true, force: true }));
+const POLICY_PATH = join(mkdtempSync(join(TMP_ROOT, 'sr-host-fixture-')), 'host-policy.json');
 writeFileSync(POLICY_PATH, `${JSON.stringify(Object.fromEntries(Object.entries(BASE_POLICY).filter(([k]) => k !== 'usage-windows')), null, 2)}\n`);
 const POLICY_TEXT = readFileSync(POLICY_PATH, 'utf8');
 const POLICY = JSON.parse(POLICY_TEXT);
@@ -67,7 +70,7 @@ const DEADLINE = '2026-10-18T06:00:00Z';
 const OPUS = POLICY.profiles.find((x) => x.id === 'cc-opus-high');
 const OPUS_TUPLE = `(${OPUS.id}, ${POLICY.harness.id}, anthropic, ${OPUS.model}, ${OPUS.effort}, ${OPUS.config})`;
 
-function tmp() { return mkdtempSync(join(tmpdir(), 'sr-host-test-')); }
+function tmp() { return mkdtempSync(join(TMP_ROOT, 'sr-host-test-')); }
 
 // the current project-stop state every dispatch must carry (N4): nothing stopped
 const CLEAR = { redSuite: false, gateOff: false, researchGateFailing: false };

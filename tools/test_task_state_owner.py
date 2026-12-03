@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -61,6 +62,7 @@ class OwnerCase(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="owner-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.clock = [1760000000.0]
         self.d = ld.LiveDispatcher(
             PRICES, self.tmp / "ledger.jsonl",
