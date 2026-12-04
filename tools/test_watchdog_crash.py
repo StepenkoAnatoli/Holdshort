@@ -200,6 +200,12 @@ b3d108e verified). Written red first against 273bba3, where the case process end
       it): with --kill-child, the namespace's pid 1 and a descendant it started both end (GPT's fifth review of #179).
       Its reads and waits are bounded, and its cleanup is an ExitStack: every pidfd is closed, and the launcher killed,
       waited for and its pipe closed, even when an earlier cleanup step raises (GPT's seventh review)
+
+After the break test of #179 at 24488a6 (each written red first against it; test code only):
+  - B1 and B3 reach their own checks of whether pidfds are usable: the cases' common setup no longer asks for the group
+    flag in their cases (group_flag() needs working pidfds and fails the case otherwise), so under a sandbox that
+    refuses pidfd_send_signal for the whole run B1 skips instead of failing (contract probe H4). group_flag() also
+    ends its sleep leader when pidfd_open itself fails, where it left it running for 30 s
 """
 from __future__ import annotations
 
@@ -648,7 +654,12 @@ def fake_run(pidfd, pgid):  # the supervisor's side of a keeper that has ended: 
     return run
 def group_flag():  # whether this kernel (or the simulated one) signals the group a pidfd's process leads
     leader = subprocess.Popen(["sleep", "30"], start_new_session=True)
-    fd = os.pidfd_open(leader.pid)
+    try:
+        fd = os.pidfd_open(leader.pid)
+    except BaseException:  # the leader is this process's own child, unreaped: ended and reaped before the error goes on
+        leader.kill()
+        leader.wait()
+        raise
     try:
         he.signal.pidfd_send_signal(fd, 0, None, he.PIDFD_SIGNAL_PROCESS_GROUP)
         return True
@@ -692,8 +703,8 @@ def killpg(pgid, sig):
     return real_killpg(pgid, sig)
 he.os.killpg = killpg
 out = {}
-if he.LINUX and hasattr(os, "pidfd_open"):
-    out["group_flag"] = group_flag()
+if he.LINUX and hasattr(os, "pidfd_open") and not case.startswith(("send-refused-", "send-trapped")):
+    out["group_flag"] = group_flag()  # B1 and B3 read no flag: they check themselves whether pidfds are usable
 if case in ("exit", "timeout"):
     he._become_subreaper()
     proc = subprocess.Popen([sys.executable, tree, d, "detach-setsid"], start_new_session=True,
