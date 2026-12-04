@@ -209,6 +209,9 @@ After the break test of #179 at 24488a6 (each written red first against it; test
   - B1's case also unblocks SIGTERM, as it already set its disposition to the default: a launcher that blocks it (the
     mask is inherited across fork and exec) made the timeout's command end only by the SIGKILL after the grace
     period, and B1 failed (-9, not -15) for its launcher's sake (contract probe H5)
+  - B3 first shows that pidfds work (this process's own pidfd opens and takes signal 0) and otherwise skips, or fails
+    with HOLDSHORT_REQUIRE_SECCOMP=1, as B1 does: without pidfds (Python without the calls, or pidfd_open refused with
+    ENOSYS, as on a kernel before 5.3) its check of the filter could not pass, and it failed
 """
 from __future__ import annotations
 
@@ -1217,6 +1220,16 @@ elif case.startswith("send-refused-"):  # B1: a sandbox refuses pidfd_send_signa
 elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSYS), and nothing left to signal
     import resource
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    try:  # the positive control the filter's check needs: this process's own pidfd opens and takes signal 0
+        own = os.pidfd_open(os.getpid())
+        try:
+            he.signal.pidfd_send_signal(own, 0)
+        finally:
+            os.close(own)
+    except (AttributeError, OSError) as e:  # no pidfd calls in this Python, or a kernel or sandbox without them
+        out["unusable"] = f"pidfds are not usable here before any filter: {e!r}"
+        print(json.dumps(out))
+        sys.exit(0)
     out["filter"] = deny_pidfd_send_signal(0, trap=True)
     if out["filter"]:
         print(json.dumps(out))
@@ -1687,10 +1700,11 @@ class GroupIdReuse(unittest.TestCase):
     @unittest.skipUnless(LINUX, "seccomp and the subreaper are Linux")
     def test_b3_linux_a_policy_that_traps_pidfd_send_signal_is_not_reached_when_nothing_is_left(self):
         r = self.case("send-trapped")
-        if r.get("filter"):
+        why = r.get("unusable") or (r.get("filter") and f"no seccomp filter here: {r['filter']}")
+        if why:  # the filter's check needs pidfds that work before it, and a filter
             if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
-                self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but no seccomp filter here: {r['filter']}")
-            self.skipTest(f"no seccomp filter here: {r['filter']}")
+                self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
+            self.skipTest(why)
         self.assertTrue(r["trap_works"], f"the trapping filter is not in force: {r}")
         self.assertEqual(r["timeout"], ["verified", ""], r)
         self.assertEqual(r["exit"], ["none-left", ""], r)
