@@ -196,6 +196,8 @@ b3d108e verified). Written red first against 273bba3, where the case process end
       left is verified and makes no pidfd call, and --cleanup-on-exit reports none-left. B1's case now runs as pid 1 of
       a pid namespace of its own: it sends no signal by pid, what is left ends with the namespace, and no id of its
       processes reaches tearDown, which would SIGKILL an id that may be free by then (the break test's H3)
+  B4. Linux: the pid namespace B1 and B2 run their cases in ends when its launcher is killed (as case()'s timeout kills
+      it): with --kill-child, the namespace's pid 1 and a descendant it started both end (GPT's fifth review of #179)
 """
 from __future__ import annotations
 
@@ -1202,10 +1204,14 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         sys.exit(0)
     probe = subprocess.Popen([sys.executable, "-c", "import os, signal; fd = os.pidfd_open(os.getpid()); "
                               "print('opened', flush=True); signal.pidfd_send_signal(fd, 0)"], stdout=subprocess.PIPE, text=True)
-    opened = probe.stdout.read().strip()
-    probe.stdout.close()
+    try:
+        opened, _ = probe.communicate(timeout=30)  # the marker, and the child reaped, in one bounded call
+    except subprocess.TimeoutExpired:
+        probe.kill()  # this process's own child, not yet reaped
+        probe.communicate()
+        raise
     # the filter is in force: pidfd_open works, and the pidfd_send_signal after it ends the caller by SIGSYS
-    out["trap_works"] = opened == "opened" and probe.wait(timeout=30) == -signal.SIGSYS
+    out["trap_works"] = opened.strip() == "opened" and probe.returncode == -signal.SIGSYS
     he._become_subreaper()
     proc = subprocess.Popen(["true"], start_new_session=True)
     proc.wait()  # the tree is empty when the cleanup runs
@@ -1274,6 +1280,11 @@ print(json.dumps(out))
 
 # Run as PID 1 of a new pid namespace: whether the next pid can be chosen there (/proc/sys/kernel/ns_last_pid), as R7
 # and R13 need. Prints the pid the kernel gave after 99 was written.
+# B1 and B2: a pid namespace of the case's own that ends with its launcher. unshare forks the namespace's pid 1; if
+# unshare is killed (case()'s timeout kills it), --kill-child makes the kernel SIGKILL that pid 1, and every process in
+# the namespace ends with it (GPT's fifth review of #179; B4 shows it). R7, R13 and R15 keep the older prefix.
+CASE_NS = ("unshare", "-rpf", "--mount-proc", "--kill-child=SIGKILL")
+
 CHOOSE_PID = r'''
 import subprocess
 with open("/proc/sys/kernel/ns_last_pid", "w") as f:
@@ -1629,7 +1640,7 @@ class GroupIdReuse(unittest.TestCase):
             cannot("this Python has no pidfds")
         # The case runs as pid 1 of a pid namespace of its own: what it starts, and anything a failed cleanup leaves,
         # ends with it, and no id of its processes reaches tearDown (the #179 break test's H3; GPT's fourth review).
-        prefix = ("unshare", "-rpf", "--mount-proc")
+        prefix = CASE_NS
         probe = None if not shutil.which("unshare") else subprocess.run(
             [*prefix, sys.executable, "-c", "pass"], capture_output=True, text=True, timeout=60)
         if probe is None or probe.returncode != 0:
@@ -1665,9 +1676,68 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual(r["timeout"], ["verified", ""], r)
         self.assertEqual(r["exit"], ["none-left", ""], r)
 
+    @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
+    def test_b4_linux_a_case_namespace_ends_when_its_launcher_is_killed(self):
+        import select
+        import host_execution as he
+        if not hasattr(os, "pidfd_open"):
+            self.skipTest("this Python has no pidfds")
+        self.need_unshare()
+        probe = subprocess.run([*CASE_NS, sys.executable, "-c", "pass"], capture_output=True, text=True, timeout=60)
+        if probe.returncode != 0:
+            self.no_pid_namespace(f"no pid namespace here: {probe.stderr.strip()[-200:]}")
+        # the namespace's pid 1 starts a descendant, says so, and hangs, as a stuck case would
+        code = "import subprocess, time\nsubprocess.Popen(['sleep', '300'])\nprint('ready', flush=True)\ntime.sleep(300)\n"
+        launcher = subprocess.Popen([*CASE_NS, sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+        held: list[int] = []  # pidfds: the namespace's pid 1, then its descendant
+        try:
+            self.assertEqual(launcher.stdout.readline().strip(), "ready", "the namespace's pid 1 did not start")
+
+            def child_of(parent: int, parent_fd: int | None) -> int:
+                """A pidfd for the one child of `parent`, shown to be its child while `parent` is unreaped: the scan
+                proposes the pid, the pidfd binds it, and the parent link is read again after the open."""
+                for name in os.listdir("/proc"):
+                    if name.isdigit() and (he._proc_stat(int(name)) or ("?", -1))[1] == parent:
+                        fd = os.pidfd_open(int(name))
+                        unreaped = launcher.poll() is None if parent_fd is None else he._unreaped(parent_fd)
+                        if (he._proc_stat(int(name)) or ("?", -1))[1] == parent and unreaped:
+                            return fd
+                        os.close(fd)
+                self.fail(f"no child of {parent} found")
+
+            deadline = time.monotonic() + 10
+            while True:  # the descendant may not be listed the moment pid 1 says ready
+                try:
+                    held.append(child_of(launcher.pid, None))
+                    break
+                except AssertionError:
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.05)
+            ns_init = int(Path(f"/proc/self/fdinfo/{held[0]}").read_text().split("Pid:")[1].split()[0])
+            held.append(child_of(ns_init, held[0]))
+            launcher.kill()  # this process's own child, unreaped: the launcher dies, as when case() times out
+            launcher.wait(timeout=30)
+            ended = set()
+            deadline = time.monotonic() + 10
+            while len(ended) < len(held) and time.monotonic() < deadline:  # a pidfd is readable once its process ended
+                ended |= set(select.select(held, [], [], 0.2)[0])
+            self.assertEqual(ended, set(held), "the namespace's pid 1 or its descendant outlived the killed launcher")
+        finally:
+            for fd in held:  # through pidfds only: never a pid that may have been reused
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                except OSError:
+                    pass
+                os.close(fd)
+            if launcher.poll() is None:
+                launcher.kill()
+            launcher.wait(timeout=30)
+            launcher.stdout.close()
+
     @unittest.skipUnless(LINUX, "pid namespaces are Linux")
     def test_b2_linux_a_child_that_took_the_reaped_commands_pid_is_reaped(self):
-        prefix = ("unshare", "-rpf", "--mount-proc")
+        prefix = CASE_NS
         self.need_chosen_pids(prefix)
         for shape in ("direct", "adopted"):
             for fn in ("terminate", "exit"):
