@@ -197,7 +197,9 @@ b3d108e verified). Written red first against 273bba3, where the case process end
       a pid namespace of its own: it sends no signal by pid, what is left ends with the namespace, and no id of its
       processes reaches tearDown, which would SIGKILL an id that may be free by then (the break test's H3)
   B4. Linux: the pid namespace B1 and B2 run their cases in ends when its launcher is killed (as case()'s timeout kills
-      it): with --kill-child, the namespace's pid 1 and a descendant it started both end (GPT's fifth review of #179)
+      it): with --kill-child, the namespace's pid 1 and a descendant it started both end (GPT's fifth review of #179).
+      Its reads and waits are bounded, and its cleanup is an ExitStack: every pidfd is closed, and the launcher killed,
+      waited for and its pipe closed, even when an earlier cleanup step raises (GPT's seventh review)
 """
 from __future__ import annotations
 
@@ -1678,6 +1680,7 @@ class GroupIdReuse(unittest.TestCase):
 
     @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
     def test_b4_linux_a_case_namespace_ends_when_its_launcher_is_killed(self):
+        import contextlib
         import select
         import host_execution as he
         # prerequisites, each shown at run time: a pid namespace, and pidfds that open and signal (signal 0 to this
@@ -1698,9 +1701,26 @@ class GroupIdReuse(unittest.TestCase):
             self.no_pid_namespace(f"no pid namespace here: {probe.stderr.strip()[-200:]}")
         # the namespace's pid 1 starts a descendant, says so, and hangs, as a stuck case would
         code = "import subprocess, time\nsubprocess.Popen(['sleep', '300'])\nprint('ready', flush=True)\ntime.sleep(300)\n"
-        launcher = subprocess.Popen([*CASE_NS, sys.executable, "-c", code], stdout=subprocess.PIPE)
+
+        def end_by_pidfd(fd: int) -> None:
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # ended already (ESRCH); any other error is raised
+
+        def end_launcher(launcher: subprocess.Popen) -> None:
+            if launcher.poll() is None:  # this process's own child, unreaped: its pid is still its own
+                launcher.kill()
+
         held: list[int] = []  # pidfds: the namespace's pid 1, then its descendant
-        try:
+        # Every cleanup step is an ExitStack callback, registered as soon as its resource exists; the steps run in
+        # reverse order, each one even if a step after it raised, and every error raised stays visible (chained):
+        # each pidfd is signalled, then closed; then the launcher is killed, waited for (bounded) and its pipe closed.
+        with contextlib.ExitStack() as cleanup:
+            launcher = subprocess.Popen([*CASE_NS, sys.executable, "-c", code], stdout=subprocess.PIPE)
+            cleanup.callback(launcher.stdout.close)
+            cleanup.callback(launcher.wait, timeout=30)
+            cleanup.callback(end_launcher, launcher)
             out = launcher.stdout.fileno()  # the marker, read with a deadline: never a blocking read
             os.set_blocking(out, False)
             ready = select.poll()
@@ -1729,6 +1749,7 @@ class GroupIdReuse(unittest.TestCase):
                         try:
                             unreaped = launcher.poll() is None if parent_fd is None else he._unreaped(parent_fd)
                             if (he._proc_stat(int(name)) or ("?", -1))[1] == parent and unreaped:
+                                cleanup.callback(os.close, fd)  # from here on the ExitStack closes it
                                 return fd
                         except BaseException:
                             os.close(fd)
@@ -1736,17 +1757,21 @@ class GroupIdReuse(unittest.TestCase):
                         os.close(fd)
                 self.fail(f"no child of {parent} found")
 
+            def hold(fd: int) -> None:
+                cleanup.callback(end_by_pidfd, fd)  # runs before the close registered in child_of
+                held.append(fd)
+
             deadline = time.monotonic() + 10
             while True:  # the descendant may not be listed the moment pid 1 says ready
                 try:
-                    held.append(child_of(launcher.pid, None))
+                    hold(child_of(launcher.pid, None))
                     break
                 except AssertionError:
                     if time.monotonic() > deadline:
                         raise
                     time.sleep(0.05)
             ns_init = int(Path(f"/proc/self/fdinfo/{held[0]}").read_text().split("Pid:")[1].split()[0])
-            held.append(child_of(ns_init, held[0]))
+            hold(child_of(ns_init, held[0]))
             launcher.kill()  # this process's own child, unreaped: the launcher dies, as when case() times out
             launcher.wait(timeout=30)
             ended = select.poll()  # a pidfd is readable once its process has ended
@@ -1755,19 +1780,10 @@ class GroupIdReuse(unittest.TestCase):
             gone: set[int] = set()
             deadline = time.monotonic() + 10
             while len(gone) < len(held) and time.monotonic() < deadline:
-                gone |= {fd for fd, _ in ended.poll(200)}
+                for fd, _ in ended.poll(200):
+                    gone.add(fd)
+                    ended.unregister(fd)  # an ended pidfd stays readable: polled again, it would spin
             self.assertEqual(gone, set(held), "the namespace's pid 1 or its descendant outlived the killed launcher")
-        finally:
-            for fd in held:  # through pidfds only: never a pid that may have been reused
-                try:
-                    signal.pidfd_send_signal(fd, signal.SIGKILL)
-                except OSError:
-                    pass
-                os.close(fd)
-            if launcher.poll() is None:
-                launcher.kill()
-            launcher.wait(timeout=30)
-            launcher.stdout.close()
 
     @unittest.skipUnless(LINUX, "pid namespaces are Linux")
     def test_b2_linux_a_child_that_took_the_reaped_commands_pid_is_reaped(self):
