@@ -206,6 +206,9 @@ After the break test of #179 at 24488a6 (each written red first against it; test
     flag in their cases (group_flag() needs working pidfds and fails the case otherwise), so under a sandbox that
     refuses pidfd_send_signal for the whole run B1 skips instead of failing (contract probe H4). group_flag() also
     ends its sleep leader when pidfd_open itself fails, where it left it running for 30 s
+  - B1's case also unblocks SIGTERM, as it already set its disposition to the default: a launcher that blocks it (the
+    mask is inherited across fork and exec) made the timeout's command end only by the SIGKILL after the grace
+    period, and B1 failed (-9, not -15) for its launcher's sake (contract probe H5)
 """
 from __future__ import annotations
 
@@ -1147,9 +1150,12 @@ elif case == "watch":  # the exit watch learns an exit and its status, and reaps
 elif case.startswith("send-refused-"):  # B1: a sandbox refuses pidfd_send_signal and allows pidfd_open
     # SIGTERM's disposition is inherited across exec: a launcher that leaves it ignored (seen on CI's Ubuntu 22.04 job,
     # where the timeout's command then ended only by the SIGKILL after the grace period) would make every child here
-    # ignore the cleanup's SIGTERM. Recorded, then set to the default, so the case tests the cleanup and not its launcher.
+    # ignore the cleanup's SIGTERM; one that leaves it blocked (the mask is inherited too) would leave it pending. Both
+    # recorded, then the default disposition set and SIGTERM unblocked, so the case tests the cleanup and not its launcher.
     out["sigterm_at_start"] = "ignored" if signal.getsignal(signal.SIGTERM) == signal.SIG_IGN else "not ignored"
+    out["sigterm_blocked_at_start"] = signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
     how, err = case.split("-")[2:]
     err = errno.ENOSYS if err == "enosys" else errno.EPERM
     def own_pidfd_calls():  # what this process can do through its own pidfd: (open works, send's errno or None)
