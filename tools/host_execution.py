@@ -368,13 +368,35 @@ def _has_children() -> bool:
 
 
 def _pidfds() -> bool:
-    """Whether this process can use pidfds: Linux 5.3 or later, Python 3.9 or later, and no sandbox refusing them."""
+    """Whether this process can use pidfds: Linux 5.3 or later, Python 3.9 or later, and no sandbox refusing them.
+
+    Also probes pidfd_send_signal with signal 0 on this process's own pidfd. A sandbox that allows
+    pidfd_open but refuses pidfd_send_signal (ENOSYS or EPERM) is treated as unusable so the keeper
+    falls back to signalling its own children by pid (issue #179 B1).
+    """
     if not (LINUX and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
         return False
     try:
-        os.close(os.pidfd_open(os.getpid()))
+        fd = os.pidfd_open(os.getpid())
     except OSError:
         return False
+    try:
+        # Signal 0 is a no-op probe. ENOSYS / EPERM mean the sandbox refuses the send.
+        signal.pidfd_send_signal(fd, 0)
+    except PermissionError:
+        # Found the process but may not signal it — still usable for identity checks.
+        pass
+    except OSError as e:
+        # ENOSYS or other hard refusal: pidfds cannot be used for signalling.
+        if e.errno in (getattr(OSError, "ENOSYS", 38), 1):  # 1 = EPERM on some systems
+            os.close(fd)
+            return False
+        # Other errors (ESRCH etc.) do not invalidate the capability.
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     return True
 
 
@@ -417,7 +439,11 @@ def _signal_descendants(sig: int, command: subprocess.Popen) -> list[int]:
                     os.kill(pid, sig)
                 except OSError:
                     pass
-    _reap_children(table, {command.pid})
+    # Exclude the command's pid only while its Popen has not yet collected the status
+    # (returncode is None). After it is reaped the pid may be reused by another child
+    # of the keeper; that child must still be reaped (issue #179 B2).
+    exclude = {command.pid} if command.returncode is None else set()
+    _reap_children(table, exclude)
     return live
 
 
