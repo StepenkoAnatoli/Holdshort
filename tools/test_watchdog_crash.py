@@ -214,7 +214,8 @@ After the break test of #179 at 24488a6 (each written red first against it; test
     of the filter could not pass, and it failed
 
 After the break test of #179 at 3666d19 (its contract probe H1 on that delta; test code only):
-  - B3's positive control asks only that pidfd_open works, not that signal 0 succeeds: under an outer policy that
+  - B3's positive control asks only that both pidfd calls exist and pidfd_open works, not that signal 0 succeeds
+    (and a Python without pidfd_send_signal skips, GPT's tenth review): under an outer policy that
     refuses pidfd_send_signal (ERRNO), B3's own trapping filter still takes precedence, so B3 can run there, and it now
     does; with the stricter control it skipped, and missed the regression it exists to catch (273bba3's probe on every
     sweep, reinjected: -31 without the outer policy, a skip with it). Under a policy that traps the call for the whole
@@ -1227,11 +1228,14 @@ elif case.startswith("send-refused-"):  # B1: a sandbox refuses pidfd_send_signa
 elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSYS), and nothing left to signal
     import resource
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    # The positive control the filter's check needs: this process's own pidfd opens. Only that: the check's own
-    # pidfd_send_signal has to reach the filter, and an outer policy that refuses the call (ERRNO) does not stop it,
-    # since the filter's TRAP takes precedence. A control that also needed signal 0 to succeed skipped there, and
-    # missed a regression B3 exists to catch (the break test of 3666d19, contract probe H1 on the delta).
+    # The positive control the filter's check needs: both pidfd calls exist, and this process's own pidfd opens. The
+    # signal call is not made: the check's own pidfd_send_signal has to reach the filter, and an outer policy that
+    # refuses the call (ERRNO) does not stop it, since the filter's TRAP takes precedence. A control that also needed
+    # signal 0 to succeed skipped there, and missed a regression B3 exists to catch (the break test of 3666d19,
+    # contract probe H1 on the delta). Without the signal call in this Python, the check could not pass: skip (GPT's
+    # tenth review).
     try:
+        he.signal.pidfd_send_signal  # exists; not called
         own = os.pidfd_open(os.getpid())
     except (AttributeError, OSError) as e:  # no pidfd calls in this Python, or a kernel or sandbox without pidfd_open
         out["unusable"] = f"pidfds are not usable here before any filter: {e!r}"
