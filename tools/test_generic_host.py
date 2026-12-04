@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Smoke test for hosts/generic/route.py."""
+"""Smoke test for hosts/generic/route.py, and for the Cursor and Grok host skeletons' routes."""
 from __future__ import annotations
 
+import json
 import subprocess
 import importlib.util
 import sys
@@ -11,13 +12,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ROUTE = ROOT / "hosts" / "generic" / "route.py"
+GROK_ROUTE = ROOT / "hosts" / "grok" / "route.py"
 
 
 class GenericHostSmoke(unittest.TestCase):
     def test_templates_and_qualification_helper_import_without_running(self):
         paths = ("hosts/generic/route.py", "hosts/generic/full_loop.py",
                  "hosts/generic/production_adapter.py", "hosts/cursor/route.py",
-                 "tools/qualify_billing.py")
+                 "hosts/grok/route.py", "tools/qualify_billing.py")
         for path in paths:
             with self.subTest(path=path):
                 spec = importlib.util.spec_from_file_location("host_template", ROOT / path)
@@ -47,6 +49,16 @@ class GenericHostSmoke(unittest.TestCase):
         proc = subprocess.run([sys.executable, str(ROUTE)], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("Generic host adapter skeleton", proc.stdout)
+
+    def test_grok_route_runs(self):
+        proc = subprocess.run([sys.executable, str(GROK_ROUTE)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Grok / xAI host adapter skeleton", proc.stdout)
+        self.assertIn("skill(s) validated", proc.stdout)  # it runs the policy check, as the generic one does
+
+    def test_grok_host_policy_is_json_naming_its_host(self):
+        policy = json.loads((ROOT / "hosts" / "grok" / "host-policy.json").read_text(encoding="utf-8"))
+        self.assertEqual(policy["host"], "grok")
 
 
 if __name__ == "__main__":
