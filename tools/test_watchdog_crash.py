@@ -1680,28 +1680,59 @@ class GroupIdReuse(unittest.TestCase):
     def test_b4_linux_a_case_namespace_ends_when_its_launcher_is_killed(self):
         import select
         import host_execution as he
-        if not hasattr(os, "pidfd_open"):
-            self.skipTest("this Python has no pidfds")
+        # prerequisites, each shown at run time: a pid namespace, and pidfds that open and signal (signal 0 to this
+        # process's own); a missing one skips, or fails with HOLDSHORT_REQUIRE_PIDNS=1 (CI's Linux watchdog job)
+        if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+            self.no_pid_namespace("this Python has no pidfds")
+        try:
+            own = os.pidfd_open(os.getpid())
+            try:
+                signal.pidfd_send_signal(own, 0)
+            finally:
+                os.close(own)
+        except OSError as e:
+            self.no_pid_namespace(f"pidfds are not usable here: {e}")
         self.need_unshare()
         probe = subprocess.run([*CASE_NS, sys.executable, "-c", "pass"], capture_output=True, text=True, timeout=60)
         if probe.returncode != 0:
             self.no_pid_namespace(f"no pid namespace here: {probe.stderr.strip()[-200:]}")
         # the namespace's pid 1 starts a descendant, says so, and hangs, as a stuck case would
         code = "import subprocess, time\nsubprocess.Popen(['sleep', '300'])\nprint('ready', flush=True)\ntime.sleep(300)\n"
-        launcher = subprocess.Popen([*CASE_NS, sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+        launcher = subprocess.Popen([*CASE_NS, sys.executable, "-c", code], stdout=subprocess.PIPE)
         held: list[int] = []  # pidfds: the namespace's pid 1, then its descendant
         try:
-            self.assertEqual(launcher.stdout.readline().strip(), "ready", "the namespace's pid 1 did not start")
+            out = launcher.stdout.fileno()  # the marker, read with a deadline: never a blocking read
+            os.set_blocking(out, False)
+            ready = select.poll()
+            ready.register(out, select.POLLIN)
+            line, deadline = b"", time.monotonic() + 30
+            while b"\n" not in line:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    self.fail(f"the namespace's pid 1 did not say ready within 30 s: {line!r}")
+                if ready.poll(left * 1000):
+                    chunk = os.read(out, 64)
+                    if not chunk:
+                        self.fail(f"the namespace's pid 1 ended before it said ready: {line!r}")
+                    line += chunk
+            self.assertEqual(line.split(b"\n")[0], b"ready")
 
             def child_of(parent: int, parent_fd: int | None) -> int:
                 """A pidfd for the one child of `parent`, shown to be its child while `parent` is unreaped: the scan
                 proposes the pid, the pidfd binds it, and the parent link is read again after the open."""
                 for name in os.listdir("/proc"):
                     if name.isdigit() and (he._proc_stat(int(name)) or ("?", -1))[1] == parent:
-                        fd = os.pidfd_open(int(name))
-                        unreaped = launcher.poll() is None if parent_fd is None else he._unreaped(parent_fd)
-                        if (he._proc_stat(int(name)) or ("?", -1))[1] == parent and unreaped:
-                            return fd
+                        try:
+                            fd = os.pidfd_open(int(name))
+                        except OSError:
+                            continue  # gone already
+                        try:
+                            unreaped = launcher.poll() is None if parent_fd is None else he._unreaped(parent_fd)
+                            if (he._proc_stat(int(name)) or ("?", -1))[1] == parent and unreaped:
+                                return fd
+                        except BaseException:
+                            os.close(fd)
+                            raise
                         os.close(fd)
                 self.fail(f"no child of {parent} found")
 
@@ -1718,11 +1749,14 @@ class GroupIdReuse(unittest.TestCase):
             held.append(child_of(ns_init, held[0]))
             launcher.kill()  # this process's own child, unreaped: the launcher dies, as when case() times out
             launcher.wait(timeout=30)
-            ended = set()
+            ended = select.poll()  # a pidfd is readable once its process has ended
+            for fd in held:
+                ended.register(fd, select.POLLIN)
+            gone: set[int] = set()
             deadline = time.monotonic() + 10
-            while len(ended) < len(held) and time.monotonic() < deadline:  # a pidfd is readable once its process ended
-                ended |= set(select.select(held, [], [], 0.2)[0])
-            self.assertEqual(ended, set(held), "the namespace's pid 1 or its descendant outlived the killed launcher")
+            while len(gone) < len(held) and time.monotonic() < deadline:
+                gone |= {fd for fd, _ in ended.poll(200)}
+            self.assertEqual(gone, set(held), "the namespace's pid 1 or its descendant outlived the killed launcher")
         finally:
             for fd in held:  # through pidfds only: never a pid that may have been reused
                 try:
