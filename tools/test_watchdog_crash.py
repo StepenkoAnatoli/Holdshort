@@ -220,6 +220,13 @@ After the break test of #179 at 3666d19 (its contract probe H1 on that delta; te
     does; with the stricter control it skipped, and missed the regression it exists to catch (273bba3's probe on every
     sweep, reinjected: -31 without the outer policy, a skip with it). Under a policy that traps the call for the whole
     run, B3 no longer makes the call itself before its filter, and runs too
+
+After the break test of #179 at c9d5db0 (its contract probes on that delta; test code only):
+  - B3's positive control runs in a child, so a policy that traps or kills on pidfd_open ends the child and B3 skips;
+    the case process died by SIGSYS there, before and after the earlier changes (H2)
+  - a trapping filter that cannot be shown in force (its probe child does not end by SIGSYS) is an unmet prerequisite,
+    like the others: skip, or fail with HOLDSHORT_REQUIRE_SECCOMP=1. With a refusal made before seccomp (a shim that
+    makes pidfd_send_signal raise EPERM) B3 failed where 3666d19 skipped (H1)
 """
 from __future__ import annotations
 
@@ -1228,20 +1235,19 @@ elif case.startswith("send-refused-"):  # B1: a sandbox refuses pidfd_send_signa
 elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSYS), and nothing left to signal
     import resource
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    # The positive control the filter's check needs: both pidfd calls exist, and this process's own pidfd opens. The
-    # signal call is not made: the check's own pidfd_send_signal has to reach the filter, and an outer policy that
-    # refuses the call (ERRNO) does not stop it, since the filter's TRAP takes precedence. A control that also needed
-    # signal 0 to succeed skipped there, and missed a regression B3 exists to catch (the break test of 3666d19,
-    # contract probe H1 on the delta). Without the signal call in this Python, the check could not pass: skip (GPT's
-    # tenth review).
-    try:
-        he.signal.pidfd_send_signal  # exists; not called
-        own = os.pidfd_open(os.getpid())
-    except (AttributeError, OSError) as e:  # no pidfd calls in this Python, or a kernel or sandbox without pidfd_open
-        out["unusable"] = f"pidfds are not usable here before any filter: {e!r}"
+    # The positive control the filter's check needs: both pidfd calls exist, and pidfd_open works. The signal call is
+    # not made: the check's own pidfd_send_signal has to reach the filter, and an outer policy that refuses the call
+    # (ERRNO) does not stop it, since the filter's TRAP takes precedence. A control that also needed signal 0 to
+    # succeed skipped there, and missed a regression B3 exists to catch (the break test of 3666d19, contract probe H1
+    # on the delta). Without the signal call in this Python, the check could not pass: skip (GPT's tenth review). The
+    # control runs in a child, so a policy that traps or kills on pidfd_open ends the child, not this case (the break
+    # test of c9d5db0, H2 on the delta).
+    ctl = subprocess.run([sys.executable, "-c", "import os, signal; signal.pidfd_send_signal; "
+                          "os.close(os.pidfd_open(os.getpid()))"], capture_output=True, text=True, timeout=30)
+    if ctl.returncode != 0:  # no pidfd calls in this Python, or a kernel or sandbox without (or trapping) pidfd_open
+        out["unusable"] = f"pidfds are not usable here before any filter (rc {ctl.returncode}): {ctl.stderr.strip()[-200:]}"
         print(json.dumps(out))
         sys.exit(0)
-    os.close(own)
     out["filter"] = deny_pidfd_send_signal(0, trap=True)
     if out["filter"]:
         print(json.dumps(out))
@@ -1712,12 +1718,17 @@ class GroupIdReuse(unittest.TestCase):
     @unittest.skipUnless(LINUX, "seccomp and the subreaper are Linux")
     def test_b3_linux_a_policy_that_traps_pidfd_send_signal_is_not_reached_when_nothing_is_left(self):
         r = self.case("send-trapped")
-        why = r.get("unusable") or (r.get("filter") and f"no seccomp filter here: {r['filter']}")
-        if why:  # the filter's check needs pidfds that work before it, and a filter
+        # B3's prerequisites: pidfds that work before the filter, a filter, and the filter shown in force (its probe child
+        # ends by SIGSYS). The last says nothing of the code under test, which has not run yet: where something refuses
+        # or handles the call before seccomp does (a shim, ptrace), the filter cannot be shown in force and B3 cannot
+        # test anything (the break test of c9d5db0, H1 on the delta). Each skips, or fails with HOLDSHORT_REQUIRE_SECCOMP=1
+        # (CI's Linux watchdog job), as B1's do.
+        why = (r.get("unusable") or (r.get("filter") and f"no seccomp filter here: {r['filter']}")
+               or (not r.get("trap_works") and f"the trapping filter cannot be shown in force here: {r}"))
+        if why:
             if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
                 self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
             self.skipTest(why)
-        self.assertTrue(r["trap_works"], f"the trapping filter is not in force: {r}")
         self.assertEqual(r["timeout"], ["verified", ""], r)
         self.assertEqual(r["exit"], ["none-left", ""], r)
 
