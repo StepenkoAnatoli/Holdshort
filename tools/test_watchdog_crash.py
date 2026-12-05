@@ -257,6 +257,9 @@ After the break test of #179 at c6aead8 (its contract probes on that delta; test
   - B3's case sets SIGCHLD to its default before it starts a child, and records whether it was ignored: inherited
     as ignored, the kernel reaped the probe itself and Popen reported 0, so a probe ended by SIGSYS read as one whose
     call went through the filter, and B3 failed blaming its own filter (H1; 5753185 skipped there)
+  - B3's children write their output to temporary files, and run_bounded waits for the child's own exit: a
+    descendant that kept the probe's pipes open made a probe ended by SIGSYS run into its timeout, and B3 failed
+    although the trap worked (H6; 5753185 failed the same way)
 """
 from __future__ import annotations
 
@@ -1272,29 +1275,38 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     out["sigchld_ignored_at_start"] = signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     def run_bounded(argv, seconds):
-        """B3's children (the control and the probe): both outputs captured through pipes of this case's own, the child
-        waited for at most SECONDS, then killed and waited for at most 10 s more, so this case never waits without
+        """B3's children (the control and the probe): both outputs written to temporary files of this case's own, the
+        child waited for at most SECONDS, then killed and waited for at most 10 s more, so this case never waits without
         limit, also after a refused kill (GPT's thirteenth review; the break test of 5753185, H1 and H3 on the delta).
-        Returns (returncode, stdout, stderr, None), or, when the child ran past SECONDS, (None, "", "", (its
-        TimeoutExpired, the kill's error or None)). A kill that raises ProcessLookupError (the child ended) is no
-        error; a child whose kill was refused may run on."""
-        child = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        try:
-            child_out, child_err = child.communicate(timeout=seconds)
-            return child.returncode, child_out, child_err, None
-        except subprocess.TimeoutExpired as timed_out:
-            refused = None
+        What is waited for is the child's own exit, not the end of its output: a descendant that keeps the output open
+        cannot make a child that ended look like one that did not (the break test of c6aead8, H6 on the delta), and no
+        pipe of case()'s is inherited. Returns (returncode, stdout, stderr, None), or, when the child ran past SECONDS,
+        (None, stdout, stderr, (its TimeoutExpired, the kill's error or None)). A kill that raises ProcessLookupError
+        (the child ended) is no error; a child whose kill was refused may run on."""
+        import tempfile
+        with tempfile.TemporaryFile() as child_out, tempfile.TemporaryFile() as child_err:
+            child = subprocess.Popen(argv, stdout=child_out, stderr=child_err)
+            stalled = None
             try:
-                child.kill()  # this process's own child, not yet reaped
-            except ProcessLookupError:
-                pass  # it ended meanwhile: the wait below reaps it
-            except OSError as e:
-                refused = e
-            try:
-                child.communicate(timeout=10)  # bounded: after a refused kill the child may never end
-            except subprocess.TimeoutExpired:
-                pass
-            return None, "", "", (timed_out, refused)
+                child.wait(timeout=seconds)
+            except subprocess.TimeoutExpired as timed_out:
+                refused = None
+                try:
+                    child.kill()  # this process's own child, not yet reaped
+                except ProcessLookupError:
+                    pass  # it ended meanwhile: the wait below reaps it
+                except OSError as e:
+                    refused = e
+                try:
+                    child.wait(timeout=10)  # bounded: after a refused kill the child may never end
+                except subprocess.TimeoutExpired:
+                    pass
+                stalled = (timed_out, refused)
+            texts = []
+            for f in (child_out, child_err):
+                f.seek(0)
+                texts.append(f.read().decode(errors="replace"))
+            return (None if stalled else child.returncode), texts[0], texts[1], stalled
 
     # The positive control the filter's check needs. It shows only that this Python exposes pidfd_send_signal (the
     # attribute is read, the call is not made) and that pidfd_open works; whether pidfd_send_signal reaches seccomp is
