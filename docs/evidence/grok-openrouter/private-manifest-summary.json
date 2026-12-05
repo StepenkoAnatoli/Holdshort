@@ -1,0 +1,17 @@
+{
+ "private-folder": "/workspace/holdshort-private/calibration (chmod 700) on the operator machine; not in git",
+ "manifest-sha256": "1c00026ad31def05fb534196da68d6cc9fcdd9cdff4002474fb627635e9b0e2a",
+ "artifacts": 176,
+ "hidden-test-files": 66,
+ "reference-files": 66,
+ "overlay-files": 38,
+ "originals": [
+  "originals/gpt20.json",
+  "originals/original6.json",
+  "originals/v2-part1.json",
+  "originals/v2-part2.json",
+  "originals/v2-part3.json",
+  "originals/v2-part4.json"
+ ],
+ "protocol-66-sha256": "5d6225697fe0c5ab48db0335478b33f4cf42fcc4dac63a4ce00ac979fb527770"
+}

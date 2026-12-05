@@ -1,0 +1,495 @@
+Worked for 24s
+
+### PR #186 — adversarial review
+
+Do not merge yet
+
+Scope: I could open the actual GitHub PR page and verify its description, commit identities, reported test results, and run evidence. I have not yet verified the implementation line by line, so this is an evidence-based security/spec review, not a completed source-code audit. GitHub
+
+The central distinction: the run demonstrates that several safety controls worked in the tested scenarios. It does not establish that the dispatch boundary is unbypassable.
+
+My preliminary verdict:
+
+* The successful transaction task demonstrates one bounded real dispatch.
+
+* The negative tests demonstrate rejection of several specific invalid requests.
+
+* The calibration demonstrates limited task competence, not general coding reliability.
+
+* The spend reconciliation is useful evidence, but does not independently prove a hard upper bound under every failure mode.
+
+* The category-wide authorization bug is a meaningful policy-design warning, not merely a cosmetic mistake.
+
+### 1\. Did Holdshort do what it was supposed to?
+
+Partially. The demonstrated execution path worked; the full security contract is not proven.
+
+| Claim                            | Evidence                                    | Assessment                                                                                |
+| -------------------------------- | ------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Gate 1 blocks secrets            | risky-wipe refused                          | Demonstrated for this input                                                               |
+| Gate 1 blocks unauthorized tasks | csv-summary refused after policy correction | Demonstrated for this policy                                                              |
+| Gate 2 qualification             | Both models passed six prompts              | Limited smoke evidence                                                                    |
+| Gate 3 verification              | Two unit tests passed                       | Weak acceptance coverage                                                                  |
+| Gate 4 affordability             | Reservation fitted to $0.08                 | Demonstrated for one call                                                                 |
+| Gate 5 economics                 | Cheapest eligible profile selected          | Demonstrated for one comparison                                                           |
+| Decision binding                 | Tampering and substitution refused          | Specific cases tested                                                                     |
+| Replay protection                | Used decision refused                       | Specific sequential replay tested                                                         |
+| Watchdog                         | No remaining process reported               | Does not establish remote cancellation                                                    |
+| Provider restriction             | xAI-only request configuration              | Request configuration demonstrated; independent provider identity verification incomplete |
+
+### What the evidence does not prove
+
+* That blocked tasks can never execute through another invocation path.
+
+* That two concurrent dispatches cannot exceed the spend ceiling.
+
+* That the spend ledger cannot be altered or replaced.
+
+* That policy and price data remain trustworthy between planning and sending.
+
+* That provider identity is enforced rather than merely reported.
+
+* That the output-file boundary survives filesystem races.
+
+* That every actual provider charge is bounded by the reservation.
+
+There is also an important distinction between the route decision and the actual result: a `delegate` decision is not evidence that the delegated task was successfully completed or verified.
+
+### 2\. Security findings, ranked
+
+### F-01 — Direct child invocation bypasses the decision chain
+
+Confirmed implementation weakness.
+
+In `dispatch.py`, `main()` immediately delegates to `send_child()` when arguments start with:
+
+```python
+if argv[:1] == ["--send-child"]:
+    return send_child(argv)
+```
+
+The real child accepts:
+
+* A caller-supplied payload.
+
+* A caller-supplied price file.
+
+* A caller-supplied stop-at value.
+
+* A spend ledger and request log.
+
+It does not independently validate the original brief, policy, decision hash, authorization scope, or replay ledger.
+
+`openrouter.py` checks the key and budget, but does not establish that the caller is authorized to dispatch that task.
+
+This means the parent decision/replay/re-decide chain is not an independent security boundary. Anyone able to invoke the child with the inherited API key can potentially bypass it.
+
+Fix:
+
+* Make the send worker an internal-only execution mechanism.
+
+* Bind its payload to an authenticated, parent-created dispatch authorization.
+
+* Validate that authorization inside the child.
+
+* Do not trust caller-provided prices or spending limits.
+
+* Restrict access to the worker's IPC and temporary files.
+
+Required test: Invoke the child directly with a fabricated payload, valid key, manipulated price file and arbitrary stop-at. It must refuse before transmission.
+
+### F-02 — Concurrent spending can exceed the hard cap
+
+Confirmed implementation weakness.
+
+In `openrouter.py`:
+
+```python
+prob = budget_problem(ledger, worst, stop_at)
+if prob:
+    raise BudgetError(prob)
+
+_append(ledger, reserve)
+```
+
+The budget check and reservation append are separate operations.
+
+Two concurrent processes can both read the same remaining budget, both pass, and both reserve.
+
+The individual ledger append is protected against partial writes using append mode and `fsync`, but that does not make the check-and-reserve transaction atomic.
+
+Example:
+
+* Stop-at: $4.50
+
+* Existing spending: $4.45
+
+* Dispatch A worst case: $0.04
+
+* Dispatch B worst case: $0.04
+
+Both can independently pass the check. Combined exposure becomes $4.53.
+
+Fix: Lock the entire read-check-reserve operation, using a cross-process lock, and perform it as one transaction. Hold the lock until the reservation is durably recorded.
+
+Required test: Start at least 20 simultaneous dispatch attempts against a nearly exhausted ledger. Assert that accepted reservations never exceed the remaining allowance.
+
+### F-03 — The child trusts mutable price and payload files
+
+`dispatch_real()` writes `payload.json` and `price.json`, then launches a separate process that reads them.
+
+There is no cryptographic binding between those files and the verified parent decision.
+
+An actor able to modify the state directory during dispatch could potentially replace the price or payload after verification.
+
+This is especially serious because the child trusts the price file when calculating its reservation.
+
+Fix:
+
+* Use a private directory with restrictive permissions.
+
+* Create immutable, securely opened temporary files.
+
+* Bind payload and price hashes to a parent authorization.
+
+* Validate those hashes inside the child.
+
+* Avoid following symlinks when opening sensitive files.
+
+Required test: Race the child launch against replacement of the payload and price files. Every modified input must be rejected.
+
+### F-04 — Missing `FAKE` field is accepted
+
+In `real_policy_problem()`:
+
+```python
+if policy.get("FAKE") is not False and policy.get("FAKE") is not None:
+    return "a FAKE policy cannot authorize a real dispatch"
+```
+
+This rejects `FAKE: true`, but also accepts a missing field and `FAKE: null`.
+
+The stated requirement is a non-FAKE policy.
+
+Fix:
+
+Require an explicit Boolean:
+
+```python
+if policy.get("FAKE") is not False:
+    return "real mode requires FAKE: false"
+```
+
+Required test: Policies with missing, null, true, string `"false"` and false values. Only actual Boolean `false` passes.
+
+### F-05 — Price changes and untrusted cost reconciliation
+
+The price snapshot is fetched before dispatch. It is not locked to the actual provider endpoint's billing rate at execution time.
+
+The code also trusts `usage.cost` when supplied.
+
+Potential problems:
+
+* Provider pricing changes after the snapshot.
+
+* Endpoint pricing changes or a more expensive billing mode becomes available.
+
+* Provider-reported cost differs from actual account billing.
+
+* An incomplete response leaves an unsettled reservation.
+
+* A process killed during the request cannot reconcile the actual charge.
+
+The $4.50 ceiling is therefore a ceiling on the locally estimated and reserved exposure, not a demonstrated guarantee on actual account billing.
+
+Fix:
+
+* Add a conservative price-change margin.
+
+* Reconcile against authoritative account usage after each run.
+
+* Treat unknown costs as worst-case exposure.
+
+* Stop dispatch when price freshness or provider billing cannot be established.
+
+* Preserve unsettled reservations until reconciliation.
+
+Required test: Change the provider price between calibration, policy generation and dispatch. Simulate missing usage, misleading usage, HTTP errors and a killed child. No subsequent call may exceed the conservative remaining budget.
+
+### F-06 — Provider identity is not enforced on the response
+
+The outgoing request includes:
+
+```python
+"provider": {
+    "only": ["xai"],
+    "allow_fallbacks": False
+}
+```
+
+This is good request-side enforcement.
+
+However, `chat()` records the returned model and provider without refusing a successful HTTP response when they differ from the authorized model/provider.
+
+A successful HTTP 200 is not sufficient evidence of an authorized execution.
+
+Fix:
+
+* Compare returned model and provider against the exact authorized values.
+
+* Treat missing or mismatched identity as an invalid execution.
+
+* Preserve the reservation at worst case until independently reconciled.
+
+Required test: Return HTTP 200 with the wrong model, wrong provider, missing provider and missing model. None may be reported as a successful authorized dispatch.
+
+### F-07 — Filesystem containment has a race
+
+`apply_files.py` checks symlinks and workspace containment before writing. But checking a path and subsequently opening it are separate filesystem operations.
+
+A concurrent process could replace a checked directory with a symlink between those operations.
+
+The same general concern applies to source-file reading.
+
+Fix: Use directory file descriptors and no-follow operations, with component-by-component safe opening. Do not rely on `resolve()` followed by ordinary `write_text()` for security-sensitive containment.
+
+Required test: Repeatedly swap an allowed directory with a symlink to an outside directory while applying files. No outside write may succeed.
+
+### F-08 — Token estimation is not a proven upper bound
+
+`prompt_tokens_estimate()` uses:
+
+```python
+math.ceil(len(text) / 3) + 64
+```
+
+This is a heuristic, not a tokenizer-backed upper bound.
+
+It may be conservative for the tested English prompts, but the implementation has not demonstrated that it bounds every supported message format and model tokenizer.
+
+There is also a subtle accounting issue: `max_tokens` must actually constrain all billable completion tokens, including reasoning tokens.
+
+The run reported 3,956 reasoning tokens. That demonstrates why reasoning must be included in the accounting model, not ignored.
+
+Fix:
+
+* Use the actual model tokenizer where available.
+
+* Otherwise use a validated worst-case estimator with a substantial safety margin.
+
+* Explicitly verify provider semantics for reasoning-token limits.
+
+* Reject unsupported request parameters and formats.
+
+Required test: Adversarially constructed prompts, Unicode, large source attachments, and reasoning-heavy completions. Compare estimates against actual provider token accounting.
+
+### F-09 — Category authorization remains a broad permission mechanism
+
+The underlying Gate 1 logic allows:
+
+```python
+taskId in authorized_tasks
+OR
+category in authorized_categories
+```
+
+This is intentional functionality, but it creates a broad authorization capability.
+
+The reported bug, where `general-coding` unintentionally authorized `csv-summary`, is evidence of the danger.
+
+The correction to per-task grants fixes the particular policy, not the underlying permission model.
+
+Fix:
+
+* Make exact task grants the default for real dispatch.
+
+* Require a separate explicit authorization flag for category-wide grants.
+
+* Show all tasks covered by a category grant before policy activation.
+
+* Never silently expand authorization when a new task is assigned a category.
+
+Required test: Add a new task to an already authorized category. It must remain blocked unless category-wide authorization was explicitly granted.
+
+### 3\. Is six prompts plus a 23k probe sufficient?
+
+No. It is sufficient for a smoke qualification, not a meaningful general-coding qualification.
+
+The distinction in the PR description is correct: this is not the full calibration-kit protocol. GitHub
+
+Six prompts have several weaknesses:
+
+* Small sample size.
+
+* Limited task diversity.
+
+* Possible ceiling effects.
+
+* No demonstrated resistance to adversarial instructions.
+
+* No demonstrated multi-file regression capability.
+
+* No demonstrated behavior under ambiguous requirements.
+
+* No demonstrated reliability across repeated runs.
+
+A 23k context probe establishes one successful context-retrieval observation. It does not establish a reliable context limit.
+
+### Minimum qualification I would require
+
+| Dimension                | Minimum evidence              |
+| ------------------------ | ----------------------------- |
+| Basic coding             | 20 independent tasks          |
+| Multi-file changes       | 10 tasks                      |
+| Debugging                | 10 tasks                      |
+| Adversarial instructions | 10 tasks                      |
+| Regression prevention    | 10 tasks                      |
+| Context retrieval        | 3 sizes, repeated             |
+| Reproducibility          | 3 runs per critical task      |
+| Output compliance        | 100% path-contract compliance |
+| Provider identity        | Verified on every execution   |
+
+These should use hidden tests, independent reference solutions, and pre-registered pass criteria.
+
+I would also require separate qualifications for:
+
+* General coding.
+
+* Security-sensitive coding.
+
+* Repository-scale changes.
+
+* Refactoring and regression-sensitive work.
+
+A model passing general coding must not automatically qualify for security-sensitive work.
+
+Important: The existing six-prompt result should remain labelled `smoke-qualified`, not be promoted to full capability qualification.
+
+### 4\. Budget safety
+
+The reservation design is directionally sensible, but the claim of a hard real-money ceiling is too strong.
+
+### Specific problems
+
+| Risk                | Assessment                                                                    |
+| ------------------- | ----------------------------------------------------------------------------- |
+| Retries             | No automatic retry loop demonstrated; manual retries require new reservations |
+| Streaming           | Current implementation is non-streaming                                       |
+| Reasoning tokens    | Must be confirmed as included in the provider's completion limit              |
+| Price changes       | Snapshot can become stale                                                     |
+| Concurrent calls    | Reservation race confirmed                                                    |
+| Missing usage       | Unsettled reservation is conservatively retained                              |
+| Process termination | Reservation remains, but actual billing requires reconciliation               |
+| Ledger corruption   | No demonstrated integrity protection                                          |
+| Ledger tampering    | No demonstrated protection against replacement or truncation                  |
+
+One additional issue: `spent_usd()` calculates its result from JSONL entries without validating the ledger as an authenticated, append-only accounting record.
+
+A modified ledger can understate spending.
+
+Also, `budget_problem()` rounds and compares floating-point amounts. Financial accounting should use integer microdollars or `Decimal`, with conservative rounding upward.
+
+### Required accounting architecture
+
+I would separate three values:
+
+* Reserved: Maximum permitted exposure before transmission.
+
+* Observed: Cost reported by the provider.
+
+* Reconciled: Actual account-level cost.
+
+Never release an uncertain reservation merely because a process exited.
+
+The hard-cap invariant should be:
+
+\\text{Reconciled spend}+
+\\text{Outstanding reservations}
+\\leq \\$4.50
+
+This invariant must hold across concurrent processes and restarts.
+
+The $5 limit should remain an independent external account-level backstop, not the primary protection.
+
+### 5\. Was the policy bug a one-off?
+
+No. It exposed a structural risk in the authorization design.
+
+The underlying system has multiple permission dimensions:
+
+* Task identity.
+
+* Task category.
+
+* Workspace.
+
+* Data classes.
+
+* Destination.
+
+* Actor and provenance.
+
+* Isolation.
+
+A policy can be individually valid while authorizing more work than its creator intended.
+
+The distinction is important:
+
+* Default-deny validation can be correct.
+
+* An overly broad but syntactically valid authorization can still defeat the operator's intended restriction.
+
+I would add a policy compilation stage that produces an explicit effective-permissions document.
+
+For example:
+
+```text
+Authorized task: txn-report
+Category: general-coding
+Workspace: /workspace/txn-report
+Data classes: public, internal
+Destination: openrouter -> xai
+Max calls: 3
+Max exposure: $0.08
+```
+
+The dispatcher should enforce that compiled authorization, not reinterpret broad policy fields independently.
+
+Test requirement: Mutation testing of every permission dimension. Remove, broaden, substitute and corrupt each authorization field independently. Every unauthorized expansion must fail closed.
+
+### 6\. Final priority list
+
+| ID   | Priority | Finding                                         | Merge requirement |
+| ---- | -------- | ----------------------------------------------- | ----------------- |
+| F-01 | P1       | Child invocation bypass                         | Fix               |
+| F-02 | P1       | Concurrent budget race                          | Fix               |
+| F-03 | P1       | Mutable child inputs                            | Fix               |
+| F-04 | P1       | Missing FAKE accepted                           | Fix               |
+| F-05 | P1       | Price and billing uncertainty                   | Fix               |
+| F-06 | P1       | Provider identity not enforced                  | Fix               |
+| F-07 | P1       | Filesystem TOCTOU                               | Fix               |
+| F-08 | P2       | Token estimator not proven conservative         | Harden            |
+| F-09 | P2       | Category-wide authorization                     | Harden            |
+| F-10 | P2       | Calibration too small for general qualification | Improve           |
+
+### Final verdict
+
+Do not merge yet
+
+The real transaction-report experiment is evidence that the intended path can work. It is not evidence that Holdshort has established an unbypassable execution boundary.
+
+My three most important blockers:
+
+* F-01: A separately invocable child can bypass the decision chain.
+
+* F-02: Concurrent reservations can violate the budget invariant.
+
+* F-03: The child trusts mutable execution inputs.
+
+F-04 and F-06 should also be corrected before treating real dispatch as security-enforced.
+
+I would not spend more real money on broader task testing until those boundaries are fixed and tested offline.
+
+One final distinction: This review does not establish that the reported $0.13590855 was incorrectly charged. The reported account reconciliation is useful evidence. It establishes neither the correctness of every future reservation nor the impossibility of bypassing the controls.
+
+Source: [Holdshort PR #186 and its recorded experiment](https://github.com/StepenkoAnatoli/Holdshort/pull/186?utm_source=chatgpt.com). The implementation findings above are based on inspection of the PR's actual source files at the supplied head, not just the run summary.
