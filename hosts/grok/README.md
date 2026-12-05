@@ -14,7 +14,8 @@ opt-in OpenRouter real mode described below.
 - **Real mode (opt-in, OpenRouter only).** `dispatch.py --real-openrouter` sends one
   chat completion to `https://openrouter.ai/api/v1` (no other real host is
   accepted), routed to xAI's own endpoints only (`provider.only: ["xai"]`, no
-  fallbacks). It needs a non-FAKE policy whose authorization names destinations
+  fallbacks). It needs a policy with `"FAKE": false` exactly (missing, null,
+  true or a string is refused) whose authorization names destinations
   `openrouter` and `xai`, `OPENROUTER_API_KEY` in the environment (read in
   Python only, never printed or logged; request logs say `Bearer [REDACTED]`),
   a spend ledger and a request log. Every mock-mode check still applies. In
@@ -22,17 +23,57 @@ opt-in OpenRouter real mode described below.
   reservation, and the call is refused when that worst case plus the spend
   ledger would pass `allowances.stop-at-usd`. That limit can never exceed
   `openrouter.py` `STOP_AT_USD` ($4.50) under `HARD_CAP_USD` ($5.00). The
-  regression tests for real mode are offline (`tools/test_grok_openrouter.py`
-  patches the transport or is refused first).
+  regression tests for real mode are offline: `tools/test_grok_openrouter.py`
+  and `tools/test_grok_review_fixes.py` patch the transport, or the case is
+  refused before any request is built.
+- **Hardening after the PR #186 review:**
+  - **Child authorization.** The send child accepts only
+    `--send-child <auth.json>` issued by a dispatching parent. The parent
+    writes the payload, the price and the authorization into a private 0700
+    directory (files `O_EXCL`, 0600) and records the authorization in
+    `<ledger>.auth`. The child opens everything with no-follow, consumes the
+    authorization once (it expires after 10 min), and then re-verifies
+    everything itself:
+    - it reloads brief, policy and decision and checks their file hashes;
+    - it rebuilds the payload and requires it to match the authorized sha256;
+    - it takes the price and stop-at from the policy, never from arguments.
+  - **Money.** Amounts are integer microdollars (Decimal, rounded up).
+    - Worst cases assume prices 25% above the bound.
+    - The policy's price snapshot must be under 24 h old, and a live price
+      fetched just before dispatch must not exceed it. If either cannot be
+      established, the dispatch is refused.
+    - The prompt estimate is an upper bound: one token per UTF-8 byte, plus
+      32 per message, plus 2048 of provider framing. Only plain-text
+      `system`/`user`/`assistant` messages are accepted.
+  - **Spend ledger.** Entries are hash-chained, with a `.head` file. Truncation,
+    edits or deletion make every reader fail closed (deleting both the ledger
+    and its head is not detectable). Each reservation is checked and appended
+    in one transaction under `fcntl.flock`; with no flock, real mode refuses.
+  - **Settlement.**
+    - Unsettled reservations count at their worst case.
+    - Missing, invalid or contradictory usage, any HTTP or transport error,
+      or a reply whose model or provider is not exactly the requested one,
+      settles at the worst case.
+    - Otherwise the cost is the larger of `usage.cost` and tokens × price,
+      with reasoning tokens beyond `completion_tokens` added.
+    - A wrong-identity HTTP 200 is not a successful dispatch; its content goes
+      to `response-content.UNVERIFIED.txt`.
+  - **Exact task grants.** A policy grants specific tasks by default. A
+    category-wide grant counts only with `"allow-category-grants": true` in
+    the authorization scope.
+  - **File writes.** `apply_files.py` writes through directory descriptors with
+    `O_NOFOLLOW` at every component, so a symlink swapped in after the check
+    cannot redirect a write outside the workspace.
 - **Real-run helpers (operator tools, not run by the regression gate):**
   - `openrouter_calibrate.py`: a small measured calibration. Six coding prompts
     are graded by hidden local unit tests, plus one context-headroom probe. The
     pass rule is fixed in the script and hashed into `protocol.json` before the
-    first call. This is a smoke qualification, not the `tools/calibration` kit
-    protocol.
+    first call. Its result is labelled `smoke-qualified` (or `not-qualified`),
+    not a full qualification under the `tools/calibration` kit protocol.
   - `openrouter_run_policy.py`: writes an untracked run policy outside the
     repo. It holds live prices (the dearest xAI endpoint as the bound, with a
-    fetched-at stamp), profiles qualified only when that calibration passed,
+    fetched-at stamp), profiles that get the category only when that
+    calibration says `smoke-qualified` (`qualification-level` records it),
     authorization text supplied by the operator, and the remaining budget as
     the allowance.
   - `apply_files.py`: writes returned files only inside permitted effects.
@@ -78,7 +119,9 @@ opt-in OpenRouter real mode described below.
   and `dispatch.py`).
 - `dispatch.py` — refuses unless a fresh decision on the current brief and
   policy is not blocked and equals the given decision, the hash is unused, and
-  the base URL is loopback; then one POST under `host_watchdog.py`.
+  the base URL is loopback (or OpenRouter in real mode); then hands a
+  single-use authorization to a child under `host_watchdog.py`. The child
+  re-verifies everything and sends one POST.
 - `mock_xai.py` — loopback-only OpenAI-compatible
   `POST /v1/chat/completions` that answers a canned reply marked `"mock": true`
   and logs every request (never the Authorization value) as JSON lines.

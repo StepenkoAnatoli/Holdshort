@@ -177,6 +177,7 @@ CHECKS = [
     ("test_generic_host", [sys.executable, "tools/test_generic_host.py"]),
     ("test_grok_host", [sys.executable, "tools/test_grok_host.py"]),
     ("test_grok_openrouter", [sys.executable, "tools/test_grok_openrouter.py"]),
+    ("test_grok_review_fixes", [sys.executable, "tools/test_grok_review_fixes.py"]),
     ("test_package_cli", [sys.executable, "tools/test_package_cli.py"]),
 ]
 
