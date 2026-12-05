@@ -145,6 +145,52 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertTrue(assessment["advisory"])
         self.assertEqual([c["eligible"] for c in assessment["candidates"]], [False])
 
+    def _run_grok_route_with_policy(self, policy: dict):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "policy.json"
+            path.write_text(json.dumps(policy), encoding="utf-8")
+            return subprocess.run(
+                [sys.executable, str(GROK_ROUTE), "--policy", str(path)],
+                capture_output=True, text=True, timeout=60)
+
+    def _template_policy(self) -> dict:
+        return json.loads((ROOT / "hosts" / "grok" / "host-policy.json").read_text(encoding="utf-8"))
+
+    def test_grok_route_unhashable_human_gate_is_blocked(self):
+        policy = self._template_policy()
+        policy["human_gate"] = ["x"]
+        proc = self._run_grok_route_with_policy(policy)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+        self.assertNotIn("TypeError", proc.stdout + proc.stderr)
+        self.assertIn("Route:             blocked", proc.stdout)
+        self.assertIn("Advisory: recommendation only — no dispatch performed or claimed", proc.stdout)
+        self.assertIn("HumanGate:         none", proc.stdout)
+        self.assertIn("No dispatch.", proc.stdout)
+
+    def test_grok_route_unhashable_isolation_is_blocked(self):
+        policy = self._template_policy()
+        policy["isolation_lower_bound"] = {"a": 1}
+        proc = self._run_grok_route_with_policy(policy)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+        self.assertNotIn("TypeError", proc.stdout + proc.stderr)
+        self.assertIn("Route:             blocked", proc.stdout)
+        self.assertIn("Advisory: recommendation only — no dispatch performed or claimed", proc.stdout)
+        self.assertIn("Isolation:         none", proc.stdout)
+        self.assertIn("No dispatch.", proc.stdout)
+
+    def test_grok_assessment_coerces_unhashable_enums_to_none(self):
+        grok = _load(GROK_ROUTE, "grok_route")
+        policy = self._template_policy()
+        policy["human_gate"] = ["x"]
+        policy["isolation_lower_bound"] = {"a": 1}
+        assessment = grok.assess_policy(policy)
+        self.assertEqual(assessment["human_gate"], "none")
+        self.assertEqual(assessment["isolation_lower_bound"], "none")
+        self.assertEqual(assessment["route"], "blocked")
+        self.assertTrue(assessment["advisory"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
