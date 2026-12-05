@@ -747,5 +747,145 @@ class S24_ReturnedContainerAliasing(unittest.TestCase):
         r = _sg({"solution.py": self.CODE}, self.TESTS)
         self.assertEqual(r["outcome"], "pass", r["detail"])
 
+
+class S25_SeccompProgram(unittest.TestCase):
+    """F-07: the classic-BPF program, run instruction by instruction in a small interpreter, gives the intended
+    action for every listed syscall, clone with and without CLONE_THREAD, clone3, x32, a foreign architecture
+    and ordinary syscalls; every jump stays inside the program and every path ends in a return."""
+    I386, ARM32 = 0x40000003, 0x40000028
+    ALLOWED = {"x86_64": {"read": 0, "write": 1, "mmap": 9, "getpid": 39, "openat": 257, "futex": 202},
+               "aarch64": {"read": 63, "write": 64, "mmap": 222, "getpid": 172, "openat": 56, "futex": 98}}
+
+    @staticmethod
+    def run_bpf(prog: bytes, arch: int, nr: int, args=(0, 0, 0, 0, 0, 0)) -> int:
+        import struct as _s
+        data = _s.pack("<iIQ6Q", nr, arch, 0, *args)
+        ins = [_s.unpack_from("<HBBI", prog, i) for i in range(0, len(prog), 8)]
+        pc, acc, steps = 0, 0, 0
+        while True:
+            steps += 1
+            assert steps <= len(ins) and 0 <= pc < len(ins), "jump out of the program or loop"
+            code, jt, jf, k = ins[pc]
+            if code == 0x20:
+                acc = _s.unpack_from("<I", data, k)[0]
+                pc += 1
+            elif code == 0x06:
+                return k
+            elif code in (0x15, 0x35, 0x45):
+                hit = acc == k if code == 0x15 else (acc >= k if code == 0x35 else bool(acc & k))
+                pc += 1 + (jt if hit else jf)
+            else:
+                raise AssertionError(f"unexpected opcode {code:#x}")
+
+    def test_every_rule_for_every_architecture(self):
+        for m in ("x86_64", "aarch64"):
+            prog = SG.seccomp_program(m)
+            arch = SG.AUDIT_ARCH[m]
+            run = lambda nr, a=arch, args=(0,) * 6: self.run_bpf(prog, a, nr, args)
+            with self.subTest(arch=m):
+                for name, nr in SG.KILLED_SYSCALLS[m].items():
+                    self.assertEqual(run(nr), SG._RET_KILL, name)
+                for name in ("socket", "connect", "process_vm_readv", "process_vm_writev", "open_by_handle_at",
+                             "io_uring_setup", "io_uring_enter", "io_uring_register", "ptrace", "bpf", "execve"):
+                    self.assertIn(name, SG.KILLED_SYSCALLS[m])
+                if m == "x86_64":
+                    for name in ("fork", "vfork"):
+                        self.assertEqual(run(SG.KILLED_SYSCALLS[m][name]), SG._RET_KILL, name)
+                    self.assertEqual(run(39 | 0x40000000), SG._RET_KILL, "x32 getpid")
+                    self.assertEqual(run(0 | 0x40000000), SG._RET_KILL, "x32 read")
+                for name, nr in self.ALLOWED[m].items():
+                    self.assertEqual(run(nr), SG._RET_ALLOW, name)
+                self.assertEqual(run(SG.CLONE3), SG._RET_ENOSYS, "clone3")
+                thread_flags = 0x3D0F00  # glibc pthread_create: VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS|...
+                self.assertEqual(run(SG.CLONE[m], args=(thread_flags, 0, 0, 0, 0, 0)), SG._RET_ALLOW, "thread clone")
+                self.assertEqual(run(SG.CLONE[m], args=(0x11, 0, 0, 0, 0, 0)), SG._RET_KILL, "fork-style clone (SIGCHLD)")
+                self.assertEqual(run(SG.CLONE[m], args=(0x100 | 0x11, 0, 0, 0, 0, 0)), SG._RET_KILL, "clone(CLONE_VM)")
+                for foreign in (self.I386, self.ARM32, SG.AUDIT_ARCH["aarch64" if m == "x86_64" else "x86_64"]):
+                    for nr in (0, 39, 172):
+                        self.assertEqual(run(nr, a=foreign), SG._RET_KILL, f"foreign arch {foreign:#x}")
+
+    def test_unknown_architecture_has_no_policy(self):
+        with self.assertRaises(SG.SandboxUnavailable):
+            SG.seccomp_program("riscv64")
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S26_SandboxBehaviourLive(unittest.TestCase):
+    """F-07: each forbidden syscall really kills the executor, threads still work, clone3 gets ENOSYS, and the
+    trusted runner's own sandbox is checked independently (no /proc, no host paths, read-only system, no
+    network)."""
+    TESTS = "import unittest\nfrom solution import f\n\nclass Tests(unittest.TestCase):\n    def test_f(self):\n        self.assertEqual(f(), 1)\n"
+    SYSCALL = ("import ctypes\n_libc = ctypes.CDLL(None, use_errno=True)\n_libc.syscall.restype = ctypes.c_long\n"
+               "def f():\n    _libc.syscall(ctypes.c_long({nr}), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0),"
+               " ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0))\n    return 1\n")
+    KILLS = {"fork": "import os\ndef f():\n    os.fork()\n    return 1\n",
+             "subprocess": "import subprocess\ndef f():\n    subprocess.run(['/usr/bin/true'])\n    return 1\n",
+             "socket": "import socket\ndef f():\n    socket.socket()\n    return 1\n"}
+    NR = {"process_vm_readv": 310, "process_vm_writev": 311, "open_by_handle_at": 304, "io_uring_setup": 425,
+          "x32 getpid": 39 | 0x40000000, "ptrace": 101, "unshare": 272, "bpf": 321}
+    I386 = ("import ctypes, mmap\n"
+            "def f():\n"
+            "    code = bytes([0xb8, 20, 0, 0, 0, 0xcd, 0x80, 0xc3])  # mov eax, 20 (i386 getpid); int 0x80; ret\n"
+            "    m = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)\n"
+            "    m.write(code)\n"
+            "    addr = ctypes.addressof(ctypes.c_char.from_buffer(m))\n"
+            "    ctypes.CFUNCTYPE(ctypes.c_int)(addr)()\n"
+            "    return 1\n")
+
+    def _killed(self, code):
+        r = _sg({"solution.py": code}, self.TESTS)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertIn("forbidden system call", r["detail"])
+
+    def test_forbidden_syscalls_kill_the_executor(self):
+        cases = dict(self.KILLS)
+        cases.update({k: self.SYSCALL.format(nr=v) for k, v in self.NR.items()})
+        if os.uname().machine == "x86_64":
+            cases["i386 ABI (foreign architecture)"] = self.I386
+        else:
+            cases = {k: v for k, v in cases.items() if k in self.KILLS}
+        for name, code in cases.items():
+            with self.subTest(syscall=name):
+                self._killed(code)
+
+    def test_threads_work_and_clone3_is_enosys(self):
+        code = ("import ctypes, threading\n"
+                "def f():\n"
+                "    out = []\n"
+                "    ts = [threading.Thread(target=out.append, args=(i,)) for i in range(4)]\n"
+                "    [t.start() for t in ts]\n    [t.join() for t in ts]\n"
+                "    libc = ctypes.CDLL(None, use_errno=True)\n    libc.syscall.restype = ctypes.c_long\n"
+                "    rc = libc.syscall(ctypes.c_long(435), ctypes.c_long(0), ctypes.c_long(0))\n"
+                "    return int(sorted(out) == [0, 1, 2, 3] and rc == -1 and ctypes.get_errno() == 38)\n")
+        r = _sg({"solution.py": code}, self.TESTS)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_trusted_runner_sandbox_independently(self):
+        tests = ("import os, socket, unittest\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_runner_sandbox(self):\n"
+                 "        self.assertFalse(os.path.exists('/proc/self'))\n"
+                 "        for p in ('/home', '/workspace', '/root', '/etc/shadow', '/cursor', '/var/run/docker.sock'):\n"
+                 "            self.assertFalse(os.path.exists(p), p)\n"
+                 "        with self.assertRaises(OSError):\n"
+                 "            open('/usr/holdshort-write-probe', 'w')\n"
+                 "        s = socket.socket()\n"
+                 "        s.settimeout(2)\n"
+                 "        with self.assertRaises(OSError):\n"
+                 "            s.connect(('1.1.1.1', 443))\n"
+                 "        s.close()\n"
+                 "        self.assertEqual(sorted(k for k in os.environ if 'KEY' in k or 'TOKEN' in k), [])\n")
+        r = _sg({"solution.py": "x = 1\n"}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_startup_probe_covers_threads_and_process_creation(self):
+        ok, why = SG.sandbox_status(refresh=True)
+        self.assertTrue(ok, why)
+        src = Path(SG.__file__).read_text()
+        start = src.index("def sandbox_status")
+        body = src[start:src.index("\ndef ", start + 10)]
+        for needle in ("threading", "os.fork", "435"):
+            self.assertIn(needle, body, needle)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

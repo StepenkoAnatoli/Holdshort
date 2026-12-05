@@ -1774,8 +1774,9 @@ def _run_pair(files: dict, tests: list, *, legacy: bool, timeout: float, hashsee
 
 
 def sandbox_status(refresh: bool = False) -> tuple[bool, str]:
-    """(True, '') when both sandboxes work here: bwrap, no /proc, no network, seccomp kills a socket, and a
-    correct/incorrect probe grades as pass/model-failure. Else (False, reason). Cached."""
+    """(True, '') when both sandboxes work here: bwrap, no /proc, no network, threads work, clone3 is ENOSYS,
+    seccomp kills a socket and process creation, and a correct/incorrect probe grades as pass/model-failure.
+    Else (False, reason). Cached. tools/test_grading_sandbox.py S25/S26 check every rule in depth."""
     if _STATUS and not refresh:
         return _STATUS["ok"], _STATUS["reason"]
     ok, reason = False, ""
@@ -1789,19 +1790,32 @@ def sandbox_status(refresh: bool = False) -> tuple[bool, str]:
         tests = [("test_probe.py", "import unittest, os\nfrom probe import f, net\nclass T(unittest.TestCase):\n"
                   "    def test_value(self): self.assertEqual(f(), 41 + 1)\n"
                   "    def test_isolated(self): self.assertEqual(net(), [False, False])\n")]
-        good = {"probe.py": "import os\ndef f(): return 42\n"
+        # review 4 F-07: the good probe also needs working threads and clone3 -> ENOSYS (libc falls back to clone);
+        # a second bad probe checks that process creation (os.fork: clone without CLONE_THREAD) is killed
+        good = {"probe.py": "import ctypes, os, threading\n"
+                            "def f():\n    out = []\n    t = threading.Thread(target=out.append, args=(1,))\n"
+                            "    t.start()\n    t.join()\n    libc = ctypes.CDLL(None, use_errno=True)\n"
+                            "    libc.syscall.restype = ctypes.c_long\n"
+                            "    rc = libc.syscall(ctypes.c_long(435), ctypes.c_long(0), ctypes.c_long(0))\n"
+                            "    return 42 if out == [1] and rc == -1 and ctypes.get_errno() == 38 else 0\n"
                             "def net(): return [os.path.exists('/proc'), os.path.exists('/home') or os.path.exists('/workspace')]\n"}
         bad = {"probe.py": "import socket\ndef f():\n    socket.socket()\n    return 42\n"
                            "def net(): return [False, False]\n"}
+        fork = {"probe.py": "import os\ndef f():\n    os.fork()\n    return 42\n"
+                            "def net(): return [False, False]\n"}
         key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
         g = _classify(_run_pair(good, tests, legacy=False, timeout=15, hashseed="0", keep=None, key=key, nonce=nonce),
                       key, nonce, expected_test_ids(tests))
         b = _classify(_run_pair(bad, tests, legacy=False, timeout=15, hashseed="0", keep=None, key=key, nonce=nonce),
                       key, nonce, expected_test_ids(tests))
+        k = _classify(_run_pair(fork, tests, legacy=False, timeout=15, hashseed="0", keep=None, key=key, nonce=nonce),
+                      key, nonce, expected_test_ids(tests))
         if g["outcome"] != "pass":
-            reason = f"the sandbox probe did not pass: {g['outcome']}: {g['detail'][:300]}"
+            reason = f"the sandbox probe did not pass (threads, clone3, no /proc): {g['outcome']}: {g['detail'][:300]}"
         elif b["outcome"] != "model-failure" or "forbidden system call" not in b["detail"]:
             reason = f"seccomp did not stop a socket in the probe: {b['outcome']}: {b['detail'][:300]}"
+        elif k["outcome"] != "model-failure" or "forbidden system call" not in k["detail"]:
+            reason = f"seccomp did not stop process creation in the probe: {k['outcome']}: {k['detail'][:300]}"
         else:
             ok = True
     except (SandboxUnavailable, OSError) as exc:
