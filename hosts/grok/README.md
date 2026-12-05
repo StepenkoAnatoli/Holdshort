@@ -72,10 +72,18 @@ opt-in OpenRouter real mode described below.
     (`PROTOCOL_66_SHA256`): per-category thresholds, a 12-task repeat panel, the
     outcome classes and no silent retries. Raw replies are saved under the run's
     `--out` directory so they can be re-graded later.
-  - `sandbox_grade.py`: every candidate runs in bubblewrap (no network, one
-    disposable workspace, hidden tests over stdin, rlimits, process-tree kill)
-    and is graded from an HMAC-authenticated per-test record, never the exit
-    code. No sandbox means `invalid-run`.
+  - `sandbox_grade.py`: two sandboxed processes. Candidate code runs only in
+    an executor (bubblewrap: no network, no `/proc`, read-only system, a
+    seccomp filter that kills network / process-creation / tracing syscalls,
+    rlimits, process-tree kill) that holds no test, expected value, key or
+    verdict. A separate trusted runner receives the hidden tests over stdin,
+    never imports candidate code, and evaluates every assertion on
+    observations returned over a size-limited, schema-checked JSON channel.
+    The grade comes from one HMAC-authenticated final record (a dict of
+    per-test outcomes) written by the runner, never from an exit code. No
+    sandbox means `invalid-run`. Its sha256 (with `calibration_store.py`) is
+    pinned in `PROTOCOL-66.json` (`grader-sha256`) and checked before any
+    request.
   - `calibration-tasks/` + `calibration_store.py`: the repo keeps prompts,
     starting files, visible tests and `MANIFEST.json` (sha256 of every public
     file and every private artifact). Hidden tests, references and injection

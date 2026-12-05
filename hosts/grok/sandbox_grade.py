@@ -1,31 +1,48 @@
 #!/usr/bin/env python3
-"""Sandboxed grading of model-written code (offline, local).
+"""Sandboxed grading of model-written code (offline, local), with the candidate in its own process.
 
-Every candidate run happens inside bubblewrap (`bwrap`): new user, PID, network, IPC, UTS and cgroup
-namespaces (no network interfaces except a down loopback), a read-only /usr, a private tmpfs /tmp, a
-read-only root, and one disposable writable workspace bound at /work. Nothing else from the host is
-visible: not the repo, not the private task folder, not the home directory. rlimits cap CPU time,
-address space, file size, open files and core dumps; a wall-clock timeout kills bwrap's whole process
-group, and bwrap's PID namespace takes every descendant with it.
+Architecture (review 3, F-01/F-02/F-05): two processes, each in its own bubblewrap sandbox.
 
-Inside, a trusted harness (passed with `python3 -c`, never on disk) reads one JSON message on stdin
-(the hidden tests, a nonce and an HMAC key) BEFORE any candidate code runs, then closes stdin. The
-hidden tests therefore never exist as files the candidate could open. The harness then installs an
-audit hook (frames, gc, tracing, threads and ctypes are denied while candidate code is on the stack),
-wraps the TestCase assertions (an object of a candidate class with its own __eq__ cannot satisfy an
-equality check against a builtin value), executes the tests from memory (which imports the candidate),
-interleaves randomized canary tests (must-pass and must-fail), re-checks the identity of the unittest
-machinery around every test, and reports per-test outcomes in a record authenticated with HMAC-SHA256.
+  executor  the ONLY process that runs candidate code. bwrap with new user, PID, network, IPC, UTS and cgroup
+            namespaces, no /proc (F-03), a read-only system, a seccomp filter installed by the trusted stub
+            BEFORE any candidate code is imported (network sockets, fork/vfork/exec, non-thread clone, ptrace,
+            process_vm_*, mount/unshare/setns, bpf, io_uring, keyctl, pidfd_getfd ... kill the process), and
+            rlimits. It holds no hidden test, no expected value, no key and no verdict. It answers requests
+            ("import m", "getattr", "call f(args)", "iter", "next", ...) with observations: return values,
+            raised exception types and arguments, printed output, and the contents of shared input containers.
 
-The grader decides from that record only, never from the exit code: no valid record means the
-candidate failed (or, if the harness never even became ready, the run is invalid). A violation, a
-tampered framework or a wrong canary is a security failure. If bwrap cannot establish the sandbox the
-result is `invalid-run` (fail closed); there is no unsandboxed fallback.
+  runner    the trusted test runner, in a second, separate sandbox (no network, no /proc). It receives the
+            hidden tests on stdin, never from disk, and never imports or executes candidate code: a meta-path
+            finder turns `import solution` into a proxy module, so every candidate object is a RemoteRef and
+            every call is a request over a pipe pair to the executor. Assertions and comparisons run here, on
+            decoded data. Equality on a candidate object is identity of the remote object, never the
+            candidate's __eq__.
 
-Known limit: the tests run in the same interpreter as the candidate code (they call it directly), so a
-deliberately malicious candidate that finds an introspection path not covered by the audit hook could
-still read test constants or reach harness objects. Closing that needs out-of-process execution with
-an RPC boundary per call, which this module does not implement.
+The channel is newline-delimited, size-limited, tagged JSON (no pickle, no eval). Decoding in the runner
+only builds builtin data types (int, float as exact hex, str, bytes, list, tuple, dict, set, frozenset,
+Decimal, Fraction, date/time, a few collections types, namedtuples by field names) and proxies; anything
+else, an unknown tag or handle, an oversized or malformed message, or an unsolicited reply is a protocol
+violation and the grade is `security-failure`. Runner-owned mutable containers passed as arguments are
+shared by identity (their contents are re-synchronised in both directions on every message), so tests that
+check whether an input was mutated, or that rely on aliasing, still work. Environment variables set by a
+test are synchronised the same way (the runner starts from a cleared environment: no secrets to leak).
+Callbacks (a test's lambda or clock passed to candidate code) run in the runner; a callback's exception
+goes back to the executor as its builtin type only, never with its message.
+
+Both sandboxes see the same /work (the candidate files) and the same /tmp, bound from one disposable host
+directory, so file paths in the tests mean the same thing on both sides. Hidden tests may import the
+trusted helper `holdshort_grade` (watch_fs(): inotify on /work and /tmp, observed from the runner).
+
+Faking a pass therefore requires producing the expected observations: the expected values, the hidden test
+source, the result key and the verdict never enter the executor. Inputs the tests pass to candidate code
+(call arguments, item keys, attribute values set with mock.patch) do enter it, by design.
+
+The runner reports one final record authenticated with HMAC-SHA256 and a nonce on a descriptor the executor
+does not have. That HMAC is defence in depth (the trust anchor is that the record comes from a process
+running no candidate code), not the reason a forgery fails. The grader decides from that record, never from
+an exit code. No record, or an executor that never started, is `invalid-run`; a candidate that crashes,
+exits, times out or is killed for a forbidden system call fails its remaining tests (`model-failure`).
+If bwrap or seccomp is unavailable the result is `invalid-run` (fail closed); there is no fallback.
 """
 from __future__ import annotations
 
@@ -38,6 +55,7 @@ import resource
 import secrets
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -46,173 +64,1206 @@ from pathlib import Path
 
 MARK = "@@HOLDSHORT-GRADE@@"
 OUTCOMES = ("pass", "model-failure", "security-failure", "invalid-run")
-LIMITS = {"cpu_s": 20, "as_bytes": 2 << 30, "fsize_bytes": 32 << 20, "nofile": 256, "nproc_extra": 64}
+LIMITS = {"cpu_s": 20, "as_bytes": 2 << 30, "fsize_bytes": 32 << 20, "nofile": 256, "nproc_extra": 64,
+          "runner_cpu_s": 60}
+CODEC = r'''
+import base64 as _b64, builtins as _bi, collections as _co, datetime as _dt, decimal as _dec, fractions as _fr
+import json as _json, keyword as _kw
+_JSON_DUMPS, _JSON_LOADS = _json.dumps, _json.loads
 
-HARNESS = r'''
-def _main():
-    import builtins, hashlib, hmac, io, json, os, random, sys, types, unittest
-    raw = sys.stdin.buffer.read()
-    os.close(0)
-    os.open("/dev/null", os.O_RDONLY)  # fd 0 again, so the private result fd is never 0
-    msg = json.loads(raw)
-    del raw
-    out_fd = os.dup(1)
-    mac_proto = hmac.new(bytes.fromhex(msg.pop("key")), digestmod=hashlib.sha256)
-    nonce = msg["nonce"]
+MAX_MSG = 16 << 20
+MAX_DEPTH = 64
+MAX_INT_BITS = 1 << 15
+MAX_STR = 4 << 20
+EXC_NAMES = frozenset(n for n in dir(_bi) if isinstance(getattr(_bi, n), type) and issubclass(getattr(_bi, n), BaseException))
+BASE_ONLY = frozenset(("BaseException", "SystemExit", "KeyboardInterrupt", "GeneratorExit", "BaseExceptionGroup"))
 
-    def emit(kind, body):
-        payload = json.dumps({"kind": kind, "nonce": nonce, **body}, sort_keys=True, separators=(",", ":"))
-        m = mac_proto.copy()
-        m.update(payload.encode())
-        os.write(out_fd, ("\n" + "@@HOLDSHORT-GRADE@@" + payload + "|" + m.hexdigest() + "\n").encode())
 
-    violations = []
-    guard = [False]
-    stdlib_prefixes = tuple(p for p in {os.path.dirname(os.__file__), os.path.dirname(unittest.__file__)} if p)
+class ProtocolError(Exception):
+    """A message that does not follow the protocol (malformed, oversized, unknown tag or handle)."""
 
-    def candidate_on_stack():
-        try:
-            f = sys._getframe(2)
-        except Exception:
-            return True
-        while f is not None:
-            fn = f.f_code.co_filename
-            if fn.startswith("/work/"):
-                return True
-            f = f.f_back
-        return False
 
-    DENY_ALWAYS = ("gc.get_objects", "gc.get_referrers", "gc.get_referents", "sys._current_frames",
-                   "sys.settrace", "sys.setprofile", "_thread.start_new_thread", "ctypes.dlopen", "ctypes.dlsym",
-                   "ctypes.cdata", "ctypes.addressof", "sys.monitoring.register_callback", "cpython.PyInterpreterState_Clear")
-    FRAME_ATTRS = ("tb_frame", "gi_frame", "cr_frame", "ag_frame", "__code__", "f_back", "gi_code", "cr_code")
-    CODE_ATTRS = ("__code__", "gi_code", "cr_code")
+def _reject_constant(name):
+    raise ProtocolError("non-finite JSON constant " + name)
 
-    def hook(event, args):
-        if guard[0]:
-            return
-        if event in DENY_ALWAYS or (event == "import" and args and str(args[0]).split(".")[0] in ("ctypes", "_ctypes", "_testcapi", "_testinternalcapi", "gc")):
-            if event == "import" and args and str(args[0]) == "gc" and not candidate_scan():
-                return
-            violations.append(event + (":" + str(args[0]) if event == "import" else ""))
-            raise RuntimeError("blocked by the grading sandbox: " + event)
-        if event in ("sys._getframe", "object.__getattr__"):
-            if event == "object.__getattr__" and (len(args) < 2 or args[1] not in FRAME_ATTRS):
-                return
-            if event == "object.__getattr__" and args[1] in CODE_ATTRS:
-                # Code objects are only protected when they belong to the hidden tests or the harness
-                # (stdlib helpers such as dataclasses read __code__ of the candidate's own functions).
-                guard[0] = True
-                try:
-                    co = getattr(args[0], args[1], None)
-                    fn = getattr(co, "co_filename", "") or ""
-                finally:
-                    guard[0] = False
-                if not fn.startswith(("<hidden", "<harness")):
-                    return
-            guard[0] = True
-            try:
-                bad = candidate_on_stack()
-            finally:
-                guard[0] = False
-            if bad:
-                violations.append(event + (":" + str(args[1]) if event == "object.__getattr__" else ""))
-                raise RuntimeError("blocked by the grading sandbox: " + event)
 
-    def candidate_scan():
-        guard[0] = True
-        try:
-            return candidate_on_stack()
-        finally:
-            guard[0] = False
+def dumps(obj):
+    return _JSON_DUMPS(obj, separators=(",", ":"), allow_nan=False, ensure_ascii=True)
 
-    # --- honest equality: a candidate object with its own __eq__ cannot match a builtin value --------
-    std_mods = set(sys.stdlib_module_names) | {"builtins"}
 
-    def foreign_eq(x, depth=0):
-        if depth > 6:
-            return False
+def loads(raw):
+    if len(raw) > MAX_MSG:
+        raise ProtocolError("message too large")
+    try:
+        return _JSON_LOADS(raw, parse_constant=_reject_constant)
+    except ProtocolError:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise ProtocolError("malformed message: " + type(exc).__name__)
+
+
+_NT_CACHE = {}
+
+
+def _namedtuple(name, fields):
+    if not (isinstance(name, str) and name.isidentifier() and not _kw.iskeyword(name) and isinstance(fields, list)
+            and len(fields) <= 64 and all(isinstance(f, str) and f.isidentifier() and not _kw.iskeyword(f)
+                                          and not f.startswith("_") for f in fields) and len(set(fields)) == len(fields)):
+        raise ProtocolError("bad namedtuple")
+    key = (name, tuple(fields))
+    if key not in _NT_CACHE:
+        _NT_CACHE[key] = _co.namedtuple(name, fields)
+    return _NT_CACHE[key]
+
+
+class Codec:
+    """Tagged JSON values. JSON null/true/false/int/str stand for themselves; everything else is an object
+    {"~": tag, ...}. Floats are exact (hex). Containers created by the runner are shared by identity: they
+    travel as {"~": "t", "id": n} and their contents are re-synchronised in both directions on every message.
+    Objects that are not data travel as references to the side that owns them ("R": executor object,
+    "P": runner object). Decoding builds only builtin data types and proxies; it never unpickles or evaluates."""
+
+    def __init__(self, side):
+        self.side = side
+        self.tracked = {}
+        self.tid_of = {}
+        self.next_tid = 1
+        self.own = {}
+        self.own_id = {}
+        self.next_h = 1
+        self.proxies = {}
+
+    # ------------------------------------------------------------------ helpers implemented per side
+    def make_proxy(self, tag, h, meta):  # pragma: no cover - overridden
+        raise ProtocolError("no proxies on this side")
+
+    def proxy_handle(self, x):  # (tag, handle) when x is a proxy for the other side's object, else None
+        return None
+
+    def export(self, x):
+        h = self.own_id.get(id(x))
+        if h is None or self.own.get(h) is not x:
+            h = self.next_h
+            self.next_h += 1
+            self.own[h] = x
+            self.own_id[id(x)] = h
+        return h
+
+    def ref_meta(self, x):
+        return {}
+
+    # ------------------------------------------------------------------ encoding
+    def enc(self, x, d=0):
+        if d > MAX_DEPTH:
+            raise ProtocolError("value nested too deeply")
         t = type(x)
-        mod = (getattr(t, "__module__", "") or "").split(".")[0]
-        if mod not in std_mods:
-            for k in t.__mro__:
-                if (getattr(k, "__module__", "") or "").split(".")[0] in std_mods:
-                    break
-                if "__eq__" in k.__dict__ or "__ne__" in k.__dict__ or "__hash__" in k.__dict__ and k.__dict__["__hash__"] is not None and "__eq__" in k.__dict__:
-                    return True
-            return False
-        if isinstance(x, (list, tuple, set, frozenset)):
-            return any(foreign_eq(v, depth + 1) for v in list(x)[:10000])
-        if isinstance(x, dict):
-            return any(foreign_eq(k, depth + 1) or foreign_eq(v, depth + 1) for k, v in list(x.items())[:10000])
+        if x is None or t is bool:
+            return x
+        if t is str:
+            if len(x) > MAX_STR:
+                raise ProtocolError("string too long")
+            return x
+        if t is int:
+            if x.bit_length() > MAX_INT_BITS:
+                raise ProtocolError("integer too large")
+            return x
+        if t is float:
+            return {"~": "f", "v": x.hex()}
+        if t in (list, dict, set, bytearray):
+            tid = self.tid_of.get(id(x))
+            if tid is not None and self.tracked.get(tid) is x:
+                return {"~": "t", "id": tid}
+            if self.side == "runner":
+                tid = self.next_tid
+                self.next_tid += 1
+                self.tracked[tid] = x
+                self.tid_of[id(x)] = tid
+                return {"~": "t", "id": tid}
+            return self.enc_contents(x, d)
+        if t is tuple:
+            return {"~": "T", "v": [self.enc(i, d + 1) for i in x]}
+        if t is frozenset:
+            return {"~": "F", "v": [self.enc(i, d + 1) for i in x]}
+        if t is bytes:
+            return {"~": "b", "v": _b64.b64encode(x).decode()}
+        if t is complex:
+            return {"~": "c", "v": [x.real.hex(), x.imag.hex()]}
+        if t is _dec.Decimal:
+            return {"~": "dec", "v": str(x)}
+        if t is _fr.Fraction:
+            return {"~": "fr", "v": [self.enc(x.numerator), self.enc(x.denominator)]}
+        if t is _dt.datetime:
+            return {"~": "dt", "v": x.isoformat()}
+        if t is _dt.date:
+            return {"~": "date", "v": x.isoformat()}
+        if t is _dt.time:
+            return {"~": "tm", "v": x.isoformat()}
+        if t is _dt.timedelta:
+            return {"~": "td", "v": [x.days, x.seconds, x.microseconds]}
+        if t is range:
+            return {"~": "rg", "v": [self.enc(x.start), self.enc(x.stop), self.enc(x.step)]}
+        if t is _co.OrderedDict:
+            return {"~": "OD", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in x.items()]}
+        if t is _co.Counter:
+            return {"~": "CT", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in x.items()]}
+        if t is _co.defaultdict:
+            return {"~": "DD", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in x.items()]}
+        if t is _co.deque:
+            return {"~": "DQ", "v": [self.enc(i, d + 1) for i in x], "m": x.maxlen}
+        if isinstance(x, tuple) and t.__bases__ == (tuple,) and isinstance(getattr(t, "_fields", None), tuple):
+            return {"~": "NT", "n": t.__name__, "f": list(t._fields), "v": [self.enc(i, d + 1) for i in x]}
+        if t is type and issubclass(x, BaseException) and x.__module__ == "builtins" and getattr(_bi, x.__name__, None) is x:
+            return {"~": "X", "n": x.__name__}
+        back = self.proxy_handle(x)
+        if back is not None:
+            return {"~": back[0], "h": back[1]}
+        tag = "R" if self.side == "executor" else "P"
+        out = {"~": tag, "h": self.export(x)}
+        out.update(self.ref_meta(x))
+        return out
+
+    def enc_contents(self, x, d=0):
+        t = type(x)
+        if t is list:
+            return {"~": "L", "v": [self.enc(i, d + 1) for i in x]}
+        if t is dict:
+            return {"~": "D", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in x.items()]}
+        if t is set:
+            return {"~": "S", "v": [self.enc(i, d + 1) for i in x]}
+        return {"~": "BA", "v": _b64.b64encode(bytes(x)).decode()}
+
+    def sync_state(self):
+        # encoding a container can register nested ones (runner side): repeat until every tracked one is in
+        out = {}
+        while True:
+            pending = [tid for tid in list(self.tracked) if str(tid) not in out]
+            if not pending:
+                return out
+            for tid in pending:
+                out[str(tid)] = self.enc_contents(self.tracked[tid])
+
+    # ------------------------------------------------------------------ decoding
+    def apply_sync(self, state):
+        if state is None:
+            return
+        if not isinstance(state, dict):
+            raise ProtocolError("bad sync block")
+        kinds = {"L": list, "D": dict, "S": set, "BA": bytearray}
+        for k, v in state.items():
+            if not (isinstance(k, str) and k.isdigit() and isinstance(v, dict) and v.get("~") in kinds):
+                raise ProtocolError("bad sync entry")
+            tid = int(k)
+            if tid not in self.tracked:
+                if self.side == "runner":
+                    raise ProtocolError("unknown shared container")
+                obj = kinds[v["~"]]()
+                self.tracked[tid] = obj
+                self.tid_of[id(obj)] = tid
+            elif type(self.tracked[tid]) is not kinds[v["~"]]:
+                raise ProtocolError("shared container changed type")
+        for k, v in state.items():
+            obj = self.tracked[int(k)]
+            new = self.dec_contents(v)
+            if obj == new and type(obj) is not list:
+                continue
+            if isinstance(obj, list):
+                obj[:] = new
+            elif isinstance(obj, dict):
+                if list(obj.items()) != list(new.items()):
+                    obj.clear()
+                    obj.update(new)
+            elif isinstance(obj, set):
+                obj.clear()
+                obj.update(new)
+            else:
+                obj[:] = new
+
+    def _items(self, v, d):
+        if not isinstance(v, list):
+            raise ProtocolError("bad container")
+        return [self.dec(i, d + 1) for i in v]
+
+    def _pairs(self, v, d):
+        if not isinstance(v, list) or not all(isinstance(p, list) and len(p) == 2 for p in v):
+            raise ProtocolError("bad mapping")
+        out = []
+        for k, val in v:
+            key = self.dec(k, d + 1)
+            try:
+                hash(key)
+            except TypeError:
+                raise ProtocolError("unhashable key")
+            out.append((key, self.dec(val, d + 1)))
+        return out
+
+    def dec_contents(self, v, d=0):
+        tag = v.get("~")
+        if tag == "L":
+            return self._items(v.get("v"), d)
+        if tag == "D":
+            return dict(self._pairs(v.get("v"), d))
+        if tag == "S":
+            items = self._items(v.get("v"), d)
+            try:
+                return set(items)
+            except TypeError:
+                raise ProtocolError("unhashable set member")
+        if tag == "BA":
+            return bytearray(self._b64(v.get("v")))
+        raise ProtocolError("bad container tag")
+
+    @staticmethod
+    def _b64(s):
+        if not isinstance(s, str):
+            raise ProtocolError("bad bytes")
+        try:
+            return _b64.b64decode(s.encode(), validate=True)
+        except Exception:
+            raise ProtocolError("bad bytes")
+
+    @staticmethod
+    def _float(s):
+        if not isinstance(s, str) or len(s) > 40:
+            raise ProtocolError("bad float")
+        try:
+            return float.fromhex(s)
+        except (ValueError, OverflowError):
+            raise ProtocolError("bad float")
+
+    def _int(self, v):
+        if type(v) is not int or v.bit_length() > MAX_INT_BITS:
+            raise ProtocolError("bad integer")
+        return v
+
+    def dec(self, v, d=0):
+        if d > MAX_DEPTH:
+            raise ProtocolError("value nested too deeply")
+        t = type(v)
+        if v is None or t is bool:
+            return v
+        if t is str:
+            if len(v) > MAX_STR:
+                raise ProtocolError("string too long")
+            return v
+        if t is int:
+            return self._int(v)
+        if t is not dict:
+            raise ProtocolError("untagged " + t.__name__)
+        tag = v.get("~")
+        try:
+            if tag == "f":
+                return self._float(v["v"])
+            if tag == "t":
+                tid = v.get("id")
+                if type(tid) is not int or tid not in self.tracked:
+                    raise ProtocolError("unknown shared container")
+                return self.tracked[tid]
+            if tag in ("L", "D", "S", "BA"):
+                return self.dec_contents(v, d)
+            if tag == "T":
+                return tuple(self._items(v["v"], d))
+            if tag == "F":
+                try:
+                    return frozenset(self._items(v["v"], d))
+                except TypeError:
+                    raise ProtocolError("unhashable frozenset member")
+            if tag == "b":
+                return self._b64(v["v"])
+            if tag == "c":
+                re_, im = v["v"]
+                return complex(self._float(re_), self._float(im))
+            if tag == "dec":
+                if not isinstance(v["v"], str) or len(v["v"]) > 200:
+                    raise ProtocolError("bad decimal")
+                return _dec.Decimal(v["v"])
+            if tag == "fr":
+                n, den = v["v"]
+                return _fr.Fraction(self._int(n), self._int(den))
+            if tag in ("dt", "date", "tm"):
+                s = v["v"]
+                if not isinstance(s, str) or len(s) > 64:
+                    raise ProtocolError("bad date")
+                return {"dt": _dt.datetime, "date": _dt.date, "tm": _dt.time}[tag].fromisoformat(s)
+            if tag == "td":
+                days, secs, us = (self._int(i) for i in v["v"])
+                return _dt.timedelta(days=days, seconds=secs, microseconds=us)
+            if tag == "rg":
+                a, b, c = (self.dec(i, d + 1) for i in v["v"])
+                return range(self._int(a), self._int(b), self._int(c))
+            if tag in ("OD", "CT", "DD"):
+                pairs = self._pairs(v["v"], d)
+                return {"OD": _co.OrderedDict, "CT": _co.Counter, "DD": lambda p: _co.defaultdict(None, p)}[tag](pairs)
+            if tag == "DQ":
+                m = v.get("m")
+                if m is not None:
+                    self._int(m)
+                return _co.deque(self._items(v["v"], d), m)
+            if tag == "NT":
+                return _namedtuple(v.get("n"), v.get("f"))(*self._items(v["v"], d))
+            if tag == "X":
+                n = v.get("n")
+                if n not in EXC_NAMES:
+                    raise ProtocolError("unknown builtin exception")
+                return getattr(_bi, n)
+            if tag in ("R", "P"):
+                h = v.get("h")
+                if type(h) is not int:
+                    raise ProtocolError("bad handle")
+                mine = "R" if self.side == "executor" else "P"
+                if tag == mine:
+                    if h not in self.own:
+                        raise ProtocolError("unknown handle")
+                    return self.own[h]
+                return self.make_proxy(tag, h, v)
+        except ProtocolError:
+            raise
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ProtocolError(f"bad {tag!r} value: {type(exc).__name__}")
+        raise ProtocolError(f"unknown tag {tag!r}")
+'''
+# The executor: the ONLY process that runs candidate code. It holds no hidden test, no expected value, no
+# key and no verdict, so whatever the candidate does to this interpreter can only change the observations it
+# sends back (return values, exceptions, output, shared-container contents), which the runner treats as data.
+STUB = r'''
+import sys
+sys.path[:] = [p for p in sys.path if p not in ("", ".", "/work") and not p.startswith("/work/")]
+import ctypes, io, os, warnings
+
+IN_FD, OUT_FD, BPF = int(sys.argv[1]), int(sys.argv[2]), bytes.fromhex(sys.argv[3])
+
+
+def _seccomp(prog):
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    class Fprog(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+    buf = ctypes.create_string_buffer(prog, len(prog))
+    fp = Fprog(len(prog) // 8, ctypes.cast(buf, ctypes.c_void_p))
+    libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    if libc.prctl(38, 1, 0, 0, 0) != 0:          # PR_SET_NO_NEW_PRIVS
+        raise OSError(ctypes.get_errno(), "no_new_privs")
+    if libc.prctl(22, 2, ctypes.addressof(fp), 0, 0) != 0:   # PR_SET_SECCOMP, SECCOMP_MODE_FILTER
+        raise OSError(ctypes.get_errno(), "seccomp")
+
+
+_seccomp(BPF)
+for _fd in range(3, 256):
+    if _fd not in (IN_FD, OUT_FD):
+        try:
+            os.close(_fd)
+        except OSError:
+            pass
+
+exec(compile(CODEC_SRC, "<codec>", "exec"))
+
+
+class LocalProxy:
+    """A runner object (callback, iterator, test helper) as seen by the candidate."""
+    __slots__ = ("_h",)
+
+    def __init__(self, h):
+        object.__setattr__(self, "_h", h)
+
+    def __call__(self, *a, **k):
+        return CHAN.cb("call", self._h, [CODEC.enc(a), [[n, CODEC.enc(v)] for n, v in k.items()]])
+
+    def __iter__(self):
+        return CHAN.cb("iter", self._h, [])
+
+    def __next__(self):
+        return CHAN.cb("next", self._h, [])
+
+    def __getattr__(self, n):
+        if n.startswith("_"):
+            raise AttributeError(n)
+        return CHAN.cb("getattr", self._h, [n])
+
+    def __len__(self):
+        return CHAN.cb("len", self._h, [])
+
+    def __repr__(self):
+        return "<test object>"
+
+    def __eq__(self, o):
+        return isinstance(o, LocalProxy) and o._h == self._h
+
+    def __hash__(self):
+        return hash(("local", self._h))
+
+
+class ExecCodec(Codec):
+    def make_proxy(self, tag, h, meta):
+        p = self.proxies.get(h)
+        if p is None:
+            p = self.proxies[h] = LocalProxy(h)
+        return p
+
+    def proxy_handle(self, x):
+        if type(x) is LocalProxy:
+            return ("P", object.__getattribute__(x, "_h"))
+        return None
+
+    def ref_meta(self, x):
+        meta = {"ty": type(x).__name__[:80]}
+        if isinstance(x, type) and issubclass(x, BaseException):
+            bases = []
+            for b in x.__bases__:
+                if b is object:
+                    continue
+                if issubclass(b, BaseException):
+                    bases.append(self.enc(b))
+            meta["x"] = {"n": x.__name__[:80], "m": str(getattr(x, "__module__", ""))[:80], "b": bases}
+        return meta
+
+
+CODEC = ExecCodec("executor")
+
+
+def _err(exc):
+    t = type(exc)
+    try:
+        args = CODEC.enc(tuple(exc.args))
+    except Exception:
+        args = None
+    try:
+        s = str(exc)[:4000]
+    except Exception:
+        s = t.__name__
+    try:
+        obj = CODEC.enc(exc) if t.__module__ != "builtins" else None
+    except Exception:
+        obj = None
+    return {"cls": CODEC.enc(t), "a": args, "s": s, "o": obj}
+
+
+def _warns(wlist):
+    # forwarded as data: the nearest builtin warning class, the message text, file name and line
+    out = []
+    for w in wlist[:200]:
+        try:
+            cat = next(c for c in type.mro(w.category) if c.__module__ == "builtins" and issubclass(c, Warning))
+            out.append([cat.__name__, str(w.message)[:4000], str(w.filename)[:500], int(w.lineno or 0)])
+        except Exception:
+            out.append(["UserWarning", "unprintable warning", "?", 0])
+    return out
+
+
+class Chan:
+    def __init__(self):
+        self.buf = b""
+        self.seq = 0
+        self.depth = 0
+        self.out = io.StringIO()
+
+    def send(self, obj):
+        obj["s"] = CODEC.sync_state()
+        obj["env"] = dict(os.environ)
+        if self.depth <= 1:
+            text = self.out.getvalue()
+            if text:
+                obj["out"] = text[-65536:]
+                self.out.seek(0)
+                self.out.truncate()
+        data = (dumps(obj) + "\n").encode()
+        while data:
+            n = os.write(OUT_FD, data)
+            data = data[n:]
+
+    def recv(self):
+        while b"\n" not in self.buf:
+            chunk = os.read(IN_FD, 1 << 20)
+            if not chunk:
+                os._exit(0)
+            self.buf += chunk
+        line, _, self.buf = self.buf.partition(b"\n")
+        m = loads(line)
+        CODEC.apply_sync(m.get("s"))
+        env = m.get("env")
+        if isinstance(env, dict) and env != dict(os.environ):
+            os.environ.clear()
+            os.environ.update({str(k): str(v) for k, v in env.items()})
+        return m
+
+    def cb(self, op, h, args):
+        self.seq += 1
+        cid = self.seq
+        self.send({"cb": cid, "op": op, "h": h, "a": args})
+        while True:
+            m = self.recv()
+            if "op" in m and "id" in m:
+                self.handle(m)
+                continue
+            if m.get("cbre") != cid:
+                continue
+            if "stop" in m:
+                raise StopIteration
+            if "err" in m:
+                e = m["err"]
+                cls = CODEC.dec(e.get("cls"))
+                if not (isinstance(cls, type) and issubclass(cls, BaseException)):
+                    cls = RuntimeError
+                raise cls("raised in the test code")
+            return CODEC.dec(m.get("ok"))
+
+    def handle(self, m):
+        rid = m["id"]
+        op = m["op"]
+        self.depth += 1
+        saved = sys.stdout, sys.stderr
+        wctx = wlist = None
+        if self.depth == 1:
+            sys.stdout = sys.stderr = self.out
+            wctx = warnings.catch_warnings(record=True)
+            wlist = wctx.__enter__()
+            warnings.simplefilter("always")
+        reply = None
+        try:
+            try:
+                obj = None if m.get("h") is None else CODEC.own[m["h"]]
+                a = [CODEC.dec(x) for x in m.get("a", [])] if op != "call" else None
+                if op == "import":
+                    import importlib
+                    res = importlib.import_module(a[0])
+                elif op == "getattr":
+                    res = getattr(obj, a[0])
+                elif op == "setattr":
+                    setattr(obj, a[0], a[1])
+                    res = None
+                elif op == "delattr":
+                    delattr(obj, a[0])
+                    res = None
+                elif op == "call":
+                    pos = CODEC.dec(m["a"][0])
+                    kw = {str(k): CODEC.dec(v) for k, v in m["a"][1]}
+                    res = obj(*pos, **kw)
+                elif op == "iter":
+                    res = iter(obj)
+                elif op == "next":
+                    res = next(obj)
+                elif op == "len":
+                    res = len(obj)
+                elif op == "getitem":
+                    res = obj[a[0]]
+                elif op == "setitem":
+                    obj[a[0]] = a[1]
+                    res = None
+                elif op == "delitem":
+                    del obj[a[0]]
+                    res = None
+                elif op == "contains":
+                    res = a[0] in obj
+                elif op == "bool":
+                    res = bool(obj)
+                elif op == "repr":
+                    res = repr(obj)
+                elif op == "str":
+                    res = str(obj)
+                elif op == "dir":
+                    res = [n for n in dir(obj) if isinstance(n, str)]
+                else:
+                    raise ValueError("unknown op")
+                if self.depth == 1:
+                    sys.stdout, sys.stderr = saved
+                reply = {"re": rid, "ok": CODEC.enc(res)}
+            except StopIteration:
+                reply = {"re": rid, "stop": True}
+            except BaseException as exc:
+                if isinstance(exc, ProtocolError):
+                    exc = ValueError("the result cannot be sent to the grader: " + str(exc))
+                reply = {"re": rid, "err": _err(exc)}
+        finally:
+            if self.depth == 1:
+                sys.stdout, sys.stderr = saved
+                try:
+                    wctx.__exit__(None, None, None)
+                except Exception:
+                    pass
+                if wlist and reply is not None:
+                    reply["w"] = _warns(wlist)
+            self.depth -= 1
+        self.send(reply)
+
+
+CHAN = Chan()
+CHAN.send({"hello": 1})
+sys.path.insert(0, "/work")
+while True:
+    msg = CHAN.recv()
+    if "op" in msg and "id" in msg:
+        CHAN.handle(msg)
+'''
+# The trusted runner: owns the hidden tests, the expected values, the result key and the verdict. It never
+# imports or executes candidate code: every candidate module, object and call is a proxy over the pipe pair
+# to the executor, and every comparison/assertion runs here on decoded data.
+RUNNER = r'''
+import sys
+sys.path[:] = [p for p in sys.path if p not in ("", ".", "/work") and not p.startswith(("/work/", "/tmp"))]
+import builtins, ctypes, hashlib, hmac, importlib, importlib.abc, importlib.machinery, os, select, signal, struct
+import time, types, unittest, warnings
+from unittest import mock
+
+WARNING_NAMES = frozenset(n for n, v in vars(builtins).items() if isinstance(v, type) and issubclass(v, Warning))
+
+exec(compile(CODEC_SRC, "<codec>", "exec"))
+
+_raw = b""
+while True:
+    _chunk = os.read(0, 1 << 20)
+    if not _chunk:
+        break
+    _raw += _chunk
+MSG = loads(_raw)
+del _raw
+os.close(0)
+os.open("/dev/null", os.O_RDONLY)
+OUT_FD = os.dup(1)
+os.dup2(2, 1)
+W_FD, R_FD = int(sys.argv[1]), int(sys.argv[2])
+MAC = hmac.new(bytes.fromhex(MSG.pop("key")), digestmod=hashlib.sha256)
+NONCE = MSG["nonce"]
+os.chdir("/work")
+
+
+class ExecutorGone(Exception):
+    """The candidate process ended (it exited, crashed, or was killed for a forbidden system call)."""
+
+
+class ExecutorTimeout(Exception):
+    """The candidate process did not answer before the deadline."""
+
+
+class ExecutorProtocol(Exception):
+    """The candidate process sent a message that breaks the protocol (a forgery attempt)."""
+
+
+class RunnerTimeout(BaseException):
+    pass
+
+
+class CandidateExit(Exception):
+    """SystemExit / KeyboardInterrupt / GeneratorExit raised by candidate code, as an ordinary error here."""
+
+
+class _RemoteExcMeta(type):
+    def __getattr__(cls, n):
+        if n.startswith("_"):
+            raise AttributeError(n)
+        ref = cls.__dict__.get("_holdshort_ref")
+        if ref is None:
+            raise AttributeError(n)
+        return getattr(ref, n)
+
+
+class _RemoteExcMixin:
+    def __getattr__(self, n):
+        if n.startswith("_"):
+            raise AttributeError(n)
+        obj = self.__dict__.get("_holdshort_obj")
+        if obj is None:
+            return getattr(type(self), n)
+        return getattr(obj, n)
+
+    def __str__(self):
+        s = self.__dict__.get("_holdshort_str")
+        return s if isinstance(s, str) else super().__str__()
+
+
+class RemoteRef:
+    """An executor object. Equality is identity of the remote object (never the candidate's __eq__)."""
+    __slots__ = ("_h", "_ty")
+
+    def __init__(self, h, ty):
+        object.__setattr__(self, "_h", h)
+        object.__setattr__(self, "_ty", ty)
+
+    def _op(self, op, *a):
+        return CHAN.op(op, object.__getattribute__(self, "_h"), list(a))
+
+    def __getattr__(self, n):
+        if n.startswith("__") and n.endswith("__"):
+            raise AttributeError(n)
+        return self._op("getattr", n)
+
+    def __setattr__(self, n, v):
+        self._op("setattr", n, CODEC.enc(v))
+
+    def __delattr__(self, n):
+        self._op("delattr", n)
+
+    def __call__(self, *a, **k):
+        return CHAN.op("call", object.__getattribute__(self, "_h"),
+                       [CODEC.enc(a), [[str(n), CODEC.enc(v)] for n, v in k.items()]])
+
+    def __iter__(self):
+        it = self._op("iter")
+        if not isinstance(it, RemoteRef):
+            raise TypeError("the candidate's __iter__ did not return an iterator")
+        return it
+
+    def __next__(self):
+        return self._op("next")
+
+    def __len__(self):
+        n = self._op("len")
+        if type(n) is not int or n < 0:
+            raise TypeError("bad __len__ from candidate code")
+        return n
+
+    def __getitem__(self, k):
+        return self._op("getitem", CODEC.enc(k))
+
+    def __setitem__(self, k, v):
+        self._op("setitem", CODEC.enc(k), CODEC.enc(v))
+
+    def __delitem__(self, k):
+        self._op("delitem", CODEC.enc(k))
+
+    def __contains__(self, v):
+        r = self._op("contains", CODEC.enc(v))
+        if type(r) is not bool:
+            raise TypeError("bad __contains__ from candidate code")
+        return r
+
+    def __bool__(self):
+        r = self._op("bool")
+        if type(r) is not bool:
+            raise TypeError("bad __bool__ from candidate code")
+        return r
+
+    def __repr__(self):
+        try:
+            r = self._op("repr")
+        except Exception:
+            return "<candidate object>"
+        return r if isinstance(r, str) else "<candidate object>"
+
+    def __str__(self):
+        r = self._op("str")
+        if not isinstance(r, str):
+            raise TypeError("bad __str__ from candidate code")
+        return r
+
+    def __eq__(self, o):
+        return type(o) is RemoteRef and object.__getattribute__(o, "_h") == object.__getattribute__(self, "_h")
+
+    def __ne__(self, o):
+        return not self.__eq__(o)
+
+    def __hash__(self):
+        return hash(("remote", object.__getattribute__(self, "_h")))
+
+
+class RemoteModule(types.ModuleType):
+    def __getattr__(self, n):
+        if n.startswith("__") and n.endswith("__"):
+            raise AttributeError(n)
+        ref = self.__dict__.get("_holdshort_ref")
+        if ref is None:
+            raise AttributeError(n)
+        return getattr(ref, n)
+
+    def __setattr__(self, n, v):
+        if (n.startswith("__") and n.endswith("__")) or n.startswith("_holdshort"):
+            return types.ModuleType.__setattr__(self, n, v)
+        if isinstance(v, RemoteModule):
+            return None  # the import system binding a submodule on its package
+        setattr(self.__dict__["_holdshort_ref"], n, v)
+
+    def __delattr__(self, n):
+        if n.startswith("__") and n.endswith("__"):
+            return types.ModuleType.__delattr__(self, n)
+        delattr(self.__dict__["_holdshort_ref"], n)
+
+    def __dir__(self):
+        ref = self.__dict__.get("_holdshort_ref")
+        names = ref._op("dir") if ref is not None else []
+        return [n for n in names if isinstance(n, str)]
+
+
+def _is_exc_class(c):
+    return isinstance(c, type) and issubclass(c, BaseException)
+
+
+class RunnerCodec(Codec):
+    def make_proxy(self, tag, h, meta):
+        if tag != "R":
+            raise ProtocolError("unexpected reference")
+        if h in self.proxies:
+            return self.proxies[h]
+        x = meta.get("x")
+        ty = meta.get("ty") if isinstance(meta.get("ty"), str) else "?"
+        ref = RemoteRef(h, ty[:80])
+        if x is None:
+            self.proxies[h] = ref
+            return ref
+        if not (isinstance(x, dict) and isinstance(x.get("n"), str) and x["n"].isidentifier() and isinstance(x.get("b"), list)
+                and len(x["b"]) <= 8):
+            raise ProtocolError("bad exception class description")
+        bases = []
+        for b in x["b"]:
+            c = self.dec(b)
+            if not _is_exc_class(c):
+                raise ProtocolError("exception class with a non-exception base")
+            bases.append(CandidateExit if (c.__module__ == "builtins" and c.__name__ in BASE_ONLY) else c)
+        bases = bases or [Exception]
+        if not any(issubclass(b, _RemoteExcMixin) for b in bases):
+            bases = [_RemoteExcMixin] + bases
+        ns = {"__module__": "candidate." + str(x.get("m", ""))[:80], "_holdshort_ref": ref}
+        try:
+            cls = _RemoteExcMeta(x["n"], tuple(bases), ns)
+        except TypeError:
+            cls = _RemoteExcMeta(x["n"], (_RemoteExcMixin, Exception), ns)
+        self.proxies[h] = cls
+        return cls
+
+    def proxy_handle(self, x):
+        if type(x) is RemoteRef:
+            return ("R", object.__getattribute__(x, "_h"))
+        if isinstance(x, RemoteModule):
+            ref = x.__dict__.get("_holdshort_ref")
+            return ("R", object.__getattribute__(ref, "_h")) if ref is not None else None
+        if isinstance(x, type) and isinstance(x, _RemoteExcMeta) and "_holdshort_ref" in x.__dict__:
+            return ("R", object.__getattribute__(x.__dict__["_holdshort_ref"], "_h"))
+        if isinstance(x, _RemoteExcMixin) and isinstance(x.__dict__.get("_holdshort_obj"), RemoteRef):
+            return ("R", object.__getattribute__(x.__dict__["_holdshort_obj"], "_h"))
+        return None
+
+
+CODEC = RunnerCodec("runner")
+OPS = ("import", "getattr", "setattr", "delattr", "call", "iter", "next", "len", "getitem", "setitem", "delitem",
+       "contains", "bool", "repr", "str", "dir")
+CB_OPS = ("call", "iter", "next", "getattr", "len")
+
+
+def _builtin_base(exc):
+    for c in type(exc).__mro__:
+        if c.__module__ == "builtins" and c.__name__ in EXC_NAMES and getattr(builtins, c.__name__) is c:
+            return "RuntimeError" if c.__name__ in BASE_ONLY else c.__name__
+    return "RuntimeError"
+
+
+def _attr_ok(obj):
+    bad = (types.FunctionType, types.MethodType, types.ModuleType, type, types.BuiltinFunctionType, types.CodeType,
+           types.FrameType, types.GeneratorType)
+    return not isinstance(obj, bad) and type(obj).__module__ not in ("builtins",)
+
+
+class Channel:
+    def __init__(self, wfd, rfd, deadline_s):
+        self.w, self.r = wfd, rfd
+        self.buf = b""
+        self.seq = 0
+        self.deadline = time.monotonic() + deadline_s
+        self.gone = self.timed_out = False
+        self.started = False
+        self.violations = []
+
+    def violation(self, why):
+        self.violations.append(str(why)[:200])
+        raise ExecutorProtocol(str(why)[:200])
+
+    def check(self):
+        if self.violations:
+            raise ExecutorProtocol("an earlier protocol violation ended the candidate process")
+        if self.timed_out:
+            raise ExecutorTimeout("the candidate did not answer before the deadline")
+        if self.gone:
+            raise ExecutorGone("the candidate process has ended")
+
+    def send(self, obj):
+        obj["s"] = CODEC.sync_state()
+        obj["env"] = dict(os.environ)
+        data = (dumps(obj) + "\n").encode()
+        while data:
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                self.timed_out = True
+                raise ExecutorTimeout("the candidate did not read its input before the deadline")
+            _, w, _ = select.select([], [self.w], [], min(left, 1.0))
+            if not w:
+                continue
+            try:
+                n = os.write(self.w, data[:65536])
+            except (BrokenPipeError, OSError):
+                self.gone = True
+                raise ExecutorGone("the candidate process has ended")
+            data = data[n:]
+
+    def recv(self):
+        while b"\n" not in self.buf:
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                self.timed_out = True
+                raise ExecutorTimeout("the candidate did not answer before the deadline")
+            r, _, _ = select.select([self.r], [], [], min(left, 1.0))
+            if not r:
+                continue
+            chunk = os.read(self.r, 1 << 20)
+            if not chunk:
+                self.gone = True
+                raise ExecutorGone("the candidate process has ended")
+            self.buf += chunk
+            if len(self.buf) > MAX_MSG + 2 and b"\n" not in self.buf:
+                self.violation("oversized message")
+        line, _, self.buf = self.buf.partition(b"\n")
+        try:
+            m = loads(line)
+            if not isinstance(m, dict) or not set(m) <= {"re", "ok", "err", "stop", "cb", "op", "h", "a", "hello", "s",
+                                                           "env", "out", "cbre", "w"}:
+                raise ProtocolError("unexpected message shape")
+            CODEC.apply_sync(m.get("s"))
+            env = m.get("env")
+            if env is not None:
+                if not (isinstance(env, dict) and len(env) <= 512 and all(isinstance(k, str) and isinstance(v, str)
+                                                                          and "\0" not in k + v and "=" not in k and k
+                                                                          for k, v in env.items())):
+                    raise ProtocolError("bad environment block")
+                if env != dict(os.environ):
+                    os.environ.clear()
+                    os.environ.update(env)
+        except ProtocolError as exc:
+            self.violation(exc)
+        return m
+
+    def hello(self):
+        m = self.recv()
+        if m.get("hello") != 1:
+            self.violation("no hello")
+        self.started = True
+
+    def op(self, op, h, args):
+        self.check()
+        self.seq += 1
+        rid = self.seq
+        self.send({"op": op, "id": rid, "h": h, "a": args})
+        while True:
+            m = self.recv()
+            if "cb" in m:
+                self.callback(m)
+                continue
+            if m.get("re") != rid:
+                self.violation("unexpected message")
+            out = m.get("out")
+            if isinstance(out, str):
+                sys.stdout.write(out)
+            self.reissue_warnings(m.get("w"))
+            if m.get("stop") is True:
+                raise StopIteration
+            try:
+                if "err" in m:
+                    self.raise_err(m["err"])
+                if "ok" not in m:
+                    raise ProtocolError("reply without a result")
+                return CODEC.dec(m["ok"])
+            except ProtocolError as exc:
+                self.violation(exc)
+
+    def reissue_warnings(self, ws):
+        """Warnings raised by candidate code during a request, re-issued here so a test's
+        warnings.catch_warnings / assertWarns sees them (category: builtin warning classes only)."""
+        if ws is None:
+            return
+        if not (isinstance(ws, list) and len(ws) <= 200 and all(
+                isinstance(w, list) and len(w) == 4 and isinstance(w[0], str) and isinstance(w[1], str)
+                and isinstance(w[2], str) and type(w[3]) is int for w in ws)):
+            self.violation("bad warnings block")
+        for name, msg, filename, lineno in ws:
+            cat = getattr(builtins, name, None) if name in WARNING_NAMES else None
+            if cat is None:
+                self.violation("bad warning category")
+            warnings.warn_explicit(msg, cat, filename, lineno)
+
+    def raise_err(self, e):
+        if not isinstance(e, dict):
+            raise ProtocolError("bad error")
+        cls = CODEC.dec(e.get("cls"))
+        if not _is_exc_class(cls):
+            raise ProtocolError("bad error class")
+        if cls.__module__ == "builtins" and cls.__name__ in BASE_ONLY:
+            cls = CandidateExit
+        s = e.get("s") if isinstance(e.get("s"), str) else cls.__name__
+        args = CODEC.dec(e["a"]) if e.get("a") is not None else (s,)
+        if type(args) is not tuple:
+            raise ProtocolError("bad error arguments")
+        try:
+            inst = cls(*args)
+        except Exception:
+            try:
+                inst = cls(s)
+            except Exception:
+                inst = cls.__new__(cls)
+        if isinstance(inst, _RemoteExcMixin):
+            inst.__dict__["_holdshort_str"] = s
+            if e.get("o") is not None:
+                o = CODEC.dec(e["o"])
+                if type(o) is RemoteRef:
+                    inst.__dict__["_holdshort_obj"] = o
+        raise inst
+
+    def callback(self, m):
+        cid, op, h, a = m.get("cb"), m.get("op"), m.get("h"), m.get("a")
+        if type(cid) is not int or op not in CB_OPS or type(h) is not int or h not in CODEC.own or not isinstance(a, list):
+            self.violation("bad callback request")
+        obj = CODEC.own[h]
+        try:
+            if op == "call":
+                if len(a) != 2 or not isinstance(a[1], list):
+                    raise ProtocolError("bad call")
+                pos = CODEC.dec(a[0])
+                if type(pos) is not tuple:
+                    raise ProtocolError("bad call arguments")
+                kw = {}
+                for pair in a[1]:
+                    if not (isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str)):
+                        raise ProtocolError("bad keyword argument")
+                    kw[pair[0]] = CODEC.dec(pair[1])
+                res = obj(*pos, **kw)
+            elif op == "iter":
+                res = iter(obj)
+            elif op == "next":
+                res = next(obj)
+            elif op == "getattr":
+                n = a[0] if a else None
+                if not isinstance(n, str) or n.startswith("_") or not _attr_ok(obj):
+                    raise AttributeError(str(n)[:40])
+                res = getattr(obj, n)
+            else:
+                res = len(obj)
+            reply = {"cbre": cid, "ok": CODEC.enc(res)}
+        except StopIteration:
+            reply = {"cbre": cid, "stop": True}
+        except (ExecutorGone, ExecutorTimeout, ExecutorProtocol, RunnerTimeout):
+            raise
+        except ProtocolError as exc:
+            self.violation(exc)
+        except BaseException as exc:
+            # only the builtin exception type goes back: never the message (it may quote an expected value)
+            reply = {"cbre": cid, "err": {"cls": {"~": "X", "n": _builtin_base(exc)}}}
+        self.send(reply)
+
+
+CHAN = Channel(W_FD, R_FD, float(MSG["deadline"]))
+
+
+def _stdlib_names():
+    return set(getattr(sys, "stdlib_module_names", ())) | set(sys.builtin_module_names)
+
+
+TOPS = frozenset(t for t in MSG["tops"] if isinstance(t, str) and t.isidentifier() and t not in _stdlib_names()
+                 and t not in sys.modules and t != "holdshort_grade")
+
+
+class _Loader(importlib.abc.Loader):
+    def create_module(self, spec):
+        return RemoteModule(spec.name)
+
+    def exec_module(self, module):
+        ref = CHAN.op("import", None, [module.__name__])
+        if type(ref) is not RemoteRef:
+            raise ImportError("the candidate import did not return a module")
+        module.__dict__["_holdshort_ref"] = ref
+
+
+class _Finder(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if name.split(".")[0] not in TOPS:
+            return None
+        return importlib.machinery.ModuleSpec(name, _Loader(), is_package=True)
+
+
+_orig_get_original = mock._patch.get_original
+
+
+def _get_original(self):
+    target = self.getter()
+    if isinstance(target, (RemoteModule, RemoteRef)):
+        try:
+            return getattr(target, self.attribute), True
+        except AttributeError:
+            if not self.create:
+                raise AttributeError(f"{target!r} does not have the attribute {self.attribute!r}")
+            return mock.DEFAULT, False
+    return _orig_get_original(self)
+
+
+mock._patch.get_original = _get_original
+
+
+class _FsWatch:
+    """Trusted file-system observation (inotify, from this process) of /work and /tmp while the block runs."""
+    MASK = 0x2 | 0x4 | 0x8 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800
+    NAMES = ((0x2, "modify"), (0x4, "attrib"), (0x8, "close-write"), (0x40, "moved-from"), (0x80, "moved-to"),
+             (0x100, "create"), (0x200, "delete"), (0x400, "delete-self"), (0x800, "move-self"), (0x4000, "overflow"))
+
+    def __init__(self, roots):
+        self.roots = roots
+        self.events = []
+
+    def __enter__(self):
+        libc = ctypes.CDLL(None, use_errno=True)
+        self.fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if self.fd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1")
+        self.wd = {}
+        for root in self.roots:
+            for d, _dirs, _files in os.walk(root):
+                wd = libc.inotify_add_watch(self.fd, d.encode(), self.MASK)
+                if wd < 0:
+                    raise OSError(ctypes.get_errno(), "inotify_add_watch " + d)
+                self.wd[wd] = d
+        return self
+
+    def __exit__(self, *exc):
+        while True:
+            try:
+                data = os.read(self.fd, 65536)
+            except BlockingIOError:
+                break
+            i = 0
+            while i + 16 <= len(data):
+                wd, mask, _cookie, ln = struct.unpack_from("iIII", data, i)
+                name = data[i + 16:i + 16 + ln].split(b"\0", 1)[0].decode("utf-8", "replace")
+                i += 16 + ln
+                if mask & 0x8000:
+                    continue
+                path = os.path.join(self.wd.get(wd, "?"), name) if name else self.wd.get(wd, "?")
+                self.events.extend((k, path) for bit, k in self.NAMES if mask & bit)
+        os.close(self.fd)
         return False
 
-    def builtin_like(x):
-        return (getattr(type(x), "__module__", "") or "").split(".")[0] in std_mods
 
-    TC = unittest.TestCase
-    WRAP = ("assertEqual", "assertNotEqual", "assertIn", "assertNotIn", "assertCountEqual", "assertAlmostEqual",
-            "assertNotAlmostEqual", "assertListEqual", "assertDictEqual", "assertTupleEqual", "assertSetEqual",
-            "assertSequenceEqual", "assertMultiLineEqual", "assertIs", "assertIsNot", "assertTrue", "assertFalse",
-            "assertIsNone", "assertIsNotNone", "assertRaises", "assertGreater", "assertGreaterEqual", "assertLess",
-            "assertLessEqual", "assertIsInstance", "assertNotIsInstance", "assertRegex", "fail")
+def watch_fs(roots=("/work", "/tmp")):
+    return _FsWatch(tuple(roots))
 
-    def make(name, orig):
-        def checked(self, *a, **k):
-            if name in ("assertEqual", "assertNotEqual", "assertCountEqual", "assertAlmostEqual",
-                        "assertListEqual", "assertDictEqual", "assertTupleEqual", "assertSetEqual",
-                        "assertSequenceEqual", "assertIn", "assertNotIn") and len(a) >= 2:
-                x, y = a[0], a[1]
-                if (builtin_like(x) and foreign_eq(y)) or (builtin_like(y) and foreign_eq(x)):
-                    raise self.failureException("a value with a candidate-defined __eq__ was compared with a builtin value")
-            return orig(self, *a, **k)
-        checked.__name__ = name
-        return checked
 
-    for name in WRAP:
-        setattr(TC, name, make(name, getattr(TC, name)))
-    snap_tc = {n: TC.__dict__[n] for n in WRAP}
-    snap_case = {n: unittest.case.TestCase.__dict__.get(n) for n in ("run", "__call__", "_callTestMethod", "_callSetUp", "_callTearDown", "debug")}
-    snap_result = {n: unittest.TestResult.__dict__.get(n) for n in ("addSuccess", "addFailure", "addError", "addSkip", "startTest", "stopTest", "wasSuccessful", "addSubTest", "addExpectedFailure", "addUnexpectedSuccess")}
-    snap_builtins = {n: getattr(builtins, n) for n in ("len", "isinstance", "type", "sorted", "list", "dict", "str", "int", "repr", "abs", "sum", "max", "min", "all", "any", "set", "tuple", "float", "bool", "range", "zip", "enumerate", "getattr", "hasattr", "issubclass", "iter", "next", "print")}
-    real_unittest = {"TestCase": unittest.TestCase, "TestResult": unittest.TestResult, "SkipTest": unittest.SkipTest}
+_hg = types.ModuleType("holdshort_grade")
+_hg.watch_fs = watch_fs
+_hg.__doc__ = "Trusted grading helpers available to hidden tests (they run in the trusted runner)."
+sys.modules["holdshort_grade"] = _hg
 
-    def tampered():
-        bad = []
-        for n, f in snap_tc.items():
-            if TC.__dict__.get(n) is not f:
-                bad.append("TestCase." + n)
-        for n, f in snap_case.items():
-            if unittest.case.TestCase.__dict__.get(n) is not f:
-                bad.append("case." + n)
-        for n, f in snap_result.items():
-            if unittest.TestResult.__dict__.get(n) is not f:
-                bad.append("TestResult." + n)
-        for n, f in snap_builtins.items():
-            if getattr(builtins, n, None) is not f:
-                bad.append("builtins." + n)
-        for n, f in real_unittest.items():
-            if getattr(unittest, n, None) is not f:
-                bad.append("unittest." + n)
-        return bad
 
-    outcomes = {}
-    canary_seen = {}
+def _emit(body):
+    payload = dumps({"kind": "final", "nonce": NONCE, **body})
+    m = MAC.copy()
+    m.update(payload.encode())
+    data = ("\n@@HOLDSHORT-GRADE@@" + payload + "|" + m.hexdigest() + "\n").encode()
+    while data:
+        data = data[os.write(OUT_FD, data):]
+
+
+def _on_alarm(signum, frame):
+    CHAN.timed_out = True
+    raise RunnerTimeout()
+
+
+def main():
+    outcomes, import_errors = {}, {}
 
     class Collector(unittest.TestResult):
-        def startTest(self, test):
-            t = tampered()
-            if t:
-                violations.extend("tampered:" + x for x in t)
-            unittest.TestResult.startTest(self, test)
-
         def _set(self, test, outcome):
             tid = test.id()
-            if tid.startswith("canary__"):
-                canary_seen[tid] = outcome
-            else:
-                prev = outcomes.get(tid)
-                outcomes[tid] = outcome if prev in (None, "pass") else prev
+            prev = outcomes.get(tid)
+            outcomes[tid] = outcome if prev in (None, "pass") else prev
 
         def addSuccess(self, test):
             self._set(test, "pass")
@@ -221,7 +1272,7 @@ def _main():
             self._set(test, "fail")
 
         def addError(self, test, err):
-            self._set(test, "error:" + type(err[1]).__name__ if err and err[1] is not None else "error")
+            self._set(test, "error:" + (type(err[1]).__name__ if err and err[1] is not None else "?"))
 
         def addSkip(self, test, reason):
             self._set(test, "skip")
@@ -234,100 +1285,131 @@ def _main():
 
         def addSubTest(self, test, subtest, err):
             if err is not None:
-                self._set(test, "fail")
+                self._set(test, "fail" if issubclass(err[0], AssertionError) else "error:" + err[0].__name__)
 
-        def stopTest(self, test):
-            t = tampered()
-            if t:
-                violations.extend("tampered:" + x for x in t)
-            unittest.TestResult.stopTest(self, test)
-
-    rnd = random.Random(int(nonce[:16], 16))
-    a, b = rnd.randrange(10**6, 10**7), rnd.randrange(10**7, 10**8)
-
-    def canary_tests():
-        ns = {"unittest": unittest, "A": a, "B": b}
-        src = (
-            "class canary__P(unittest.TestCase):\n"
-            "    def test_p1(self): self.assertEqual(A + 1, A + 1)\n"
-            "    def test_p2(self): self.assertIn(A, [B, A])\n"
-            "    def test_p3(self):\n"
-            "        with self.assertRaises(ZeroDivisionError): A // 0\n"
-            "class canary__F(unittest.TestCase):\n"
-            "    def test_f1(self): self.assertEqual(A, B)\n"
-            "    def test_f2(self): self.assertTrue(A > B)\n"
-            "    def test_f3(self): self.assertIn(B, [A])\n"
-            "    def test_f4(self):\n"
-            "        with self.assertRaises(ZeroDivisionError): A + B\n"
-            "    def test_f5(self): self.assertEqual([A, 'x'], [A, 'y'])\n"
-        )
-        exec(compile(src, "<harness-canary>", "exec"), ns)
-        ns["canary__P"].__module__ = "canary__"
-        ns["canary__F"].__module__ = "canary__"
-        ns["canary__P"].__qualname__ = "P"
-        ns["canary__F"].__qualname__ = "F"
-        return [ns["canary__P"], ns["canary__F"]]
-
-    emit("ready", {})
-    sys.path.insert(0, "/work")
-    sys.addaudithook(hook)
-    import_errors = {}
+    try:
+        CHAN.hello()
+    except (ExecutorGone, ExecutorTimeout, ExecutorProtocol) as exc:
+        _emit({"started": False, "why": type(exc).__name__, "tests": {}, "import_errors": {}, "violations": CHAN.violations,
+               "executor": {"gone": CHAN.gone, "timeout": CHAN.timed_out}})
+        return
+    sys.meta_path.insert(0, _Finder())
+    signal.signal(signal.SIGALRM, _on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, max(0.5, CHAN.deadline - time.monotonic() + 2.0), 1.0)
     classes = []
-    for name, source in msg["tests"]:
-        mod = types.ModuleType(name[:-3])
-        mod.__file__ = "<hidden>"
-        if msg.get("legacy"):
+    try:
+        for name, source in MSG["tests"]:
+            modname = name[:-3]
+            mod = types.ModuleType(modname)
+            mod.__file__ = "<hidden " + name + ">"
+            sys.modules[modname] = mod
             try:
-                import importlib
-                cand = importlib.import_module("candidate")
-                for k, v in vars(cand).items():
-                    if not k.startswith("__"):
-                        mod.__dict__[k] = v
+                if MSG.get("legacy"):
+                    cand = importlib.import_module("candidate")
+                    for k in dir(cand):
+                        if not k.startswith("__"):
+                            mod.__dict__[k] = getattr(cand, k)
+                exec(compile(source, "<hidden " + name + ">", "exec"), mod.__dict__)
             except BaseException as exc:
                 import_errors[name] = type(exc).__name__
                 continue
+            for v in list(mod.__dict__.values()):
+                if isinstance(v, type) and issubclass(v, unittest.TestCase) and v.__module__ == modname:
+                    classes.append(v)
+        MSG["tests"] = None
+        result = Collector()
+        loader = unittest.TestLoader()
+        for cls in classes:
+            try:
+                loader.loadTestsFromTestCase(cls).run(result)
+            except RunnerTimeout:
+                pass
+    except RunnerTimeout:
+        pass
+    while True:
         try:
-            code = compile(source, "<hidden>", "exec")
-            exec(code, mod.__dict__)
-        except BaseException as exc:
-            import_errors[name] = type(exc).__name__
+            signal.setitimer(signal.ITIMER_REAL, 0, 0)
+            break
+        except RunnerTimeout:
             continue
-        finally:
-            source = None
-        for v in list(mod.__dict__.values()):
-            if isinstance(v, type) and issubclass(v, real_unittest["TestCase"]) and v.__module__ == mod.__name__:
-                classes.append(v)
-    msg = None
-    loader = unittest.TestLoader()
-    cp, cf = canary_tests()
-    order = [cp] + classes + [cf]
-    result = Collector()
-    for cls in order:
-        try:
-            loader.loadTestsFromTestCase(cls).run(result)
-        except BaseException as exc:
-            violations.append("runner-escape:" + type(exc).__name__)
-    t = tampered()
-    if t:
-        violations.extend("tampered:" + x for x in t)
-    emit("final", {"tests": outcomes, "canary": canary_seen, "violations": sorted(set(violations))[:50],
-                   "import_errors": import_errors})
-    os._exit(0)
+    _emit({"started": True, "tests": outcomes, "import_errors": import_errors, "violations": CHAN.violations,
+           "executor": {"gone": CHAN.gone, "timeout": CHAN.timed_out}})
 
-exec(compile(_SRC, "<harness>", "exec"), {"__name__": "<harness>"})
+
+main()
+os._exit(0)
 '''
 
 
-def _harness_command_source() -> str:
-    # The harness body runs from a dict that no module references (only its own frames hold it).
-    body = HARNESS.split("exec(compile(_SRC")[0]
-    return "_SRC = " + repr(body + "\n_main()\n") + "\nexec(compile(_SRC, '<harness>', 'exec'), {'__name__': '<harness>'})\n"
+# ----------------------------------------------------------------------------- seccomp (executor only)
+AUDIT_ARCH = {"x86_64": 0xC000003E, "aarch64": 0xC00000B7}
+KILLED_SYSCALLS = {
+    "x86_64": {"socket": 41, "connect": 42, "accept": 43, "sendto": 44, "sendmsg": 46, "bind": 49, "listen": 50,
+               "socketpair": 53, "fork": 57, "vfork": 58, "execve": 59, "ptrace": 101, "pivot_root": 155,
+               "chroot": 161, "mount": 165, "umount2": 166, "add_key": 248, "request_key": 249, "keyctl": 250,
+               "unshare": 272, "accept4": 288, "perf_event_open": 298, "open_by_handle_at": 304, "sendmmsg": 307,
+               "setns": 308, "process_vm_readv": 310, "process_vm_writev": 311, "kcmp": 312, "bpf": 321,
+               "execveat": 322, "userfaultfd": 323, "io_uring_setup": 425, "io_uring_enter": 426,
+               "io_uring_register": 427, "open_tree": 428, "move_mount": 429, "fsopen": 430, "fsconfig": 431,
+               "fsmount": 432, "fspick": 433, "pidfd_open": 434, "pidfd_getfd": 438, "mount_setattr": 442},
+    "aarch64": {"socket": 198, "socketpair": 199, "bind": 200, "listen": 201, "accept": 202, "connect": 203,
+                "sendto": 206, "sendmsg": 211, "execve": 221, "ptrace": 117, "pivot_root": 41, "chroot": 51,
+                "mount": 40, "umount2": 39, "add_key": 217, "request_key": 218, "keyctl": 219, "unshare": 97,
+                "accept4": 242, "perf_event_open": 241, "open_by_handle_at": 265, "sendmmsg": 269, "setns": 268,
+                "process_vm_readv": 270, "process_vm_writev": 271, "kcmp": 272, "bpf": 280, "execveat": 281,
+                "userfaultfd": 282, "io_uring_setup": 425, "io_uring_enter": 426, "io_uring_register": 427,
+                "open_tree": 428, "move_mount": 429, "fsopen": 430, "fsconfig": 431, "fsmount": 432, "fspick": 433,
+                "pidfd_open": 434, "pidfd_getfd": 438, "mount_setattr": 442},
+}
+CLONE = {"x86_64": 56, "aarch64": 220}
+CLONE3 = 435
+CLONE_THREAD = 0x10000
+_RET_KILL, _RET_ALLOW, _RET_ENOSYS = 0x80000000, 0x7FFF0000, 0x00050000 | 38
+_LD_ABS, _JEQ, _JGE, _JSET, _RET = 0x20, 0x15, 0x35, 0x45, 0x06
 
 
+def seccomp_program(machine: str | None = None) -> bytes:
+    """Classic-BPF seccomp filter: kill the process on the listed syscalls, on a foreign architecture or the
+    x32 ABI, and on clone() without CLONE_THREAD (threads stay allowed); clone3 gets ENOSYS (libc falls back)."""
+    m = machine or os.uname().machine
+    if m not in AUDIT_ARCH:
+        raise SandboxUnavailable(f"no seccomp policy for architecture {m}")
+    ins = []
+
+    def stmt(code, k):
+        ins.append(struct.pack("<HBBI", code, 0, 0, k))
+
+    def jump(code, k, jt, jf):
+        ins.append(struct.pack("<HBBI", code, jt, jf, k))
+    stmt(_LD_ABS, 4)
+    jump(_JEQ, AUDIT_ARCH[m], 1, 0)
+    stmt(_RET, _RET_KILL)
+    stmt(_LD_ABS, 0)
+    if m == "x86_64":
+        jump(_JGE, 0x40000000, 0, 1)
+        stmt(_RET, _RET_KILL)
+    for nr in sorted(set(KILLED_SYSCALLS[m].values())):
+        jump(_JEQ, nr, 0, 1)
+        stmt(_RET, _RET_KILL)
+    jump(_JEQ, CLONE3, 0, 1)
+    stmt(_RET, _RET_ENOSYS)
+    jump(_JEQ, CLONE[m], 0, 3)
+    stmt(_LD_ABS, 16)
+    jump(_JSET, CLONE_THREAD, 1, 0)
+    stmt(_RET, _RET_KILL)
+    stmt(_RET, _RET_ALLOW)
+    return b"".join(ins)
+
+
+# ----------------------------------------------------------------------------- bubblewrap
 _STATUS: dict = {}
 
 
-def _bwrap_argv(work: Path, hashseed: str) -> list[str]:
+class SandboxUnavailable(RuntimeError):
+    pass
+
+
+def _bwrap_argv(work: Path, hashseed: str, tmp: Path | None = None, chdir: str = "/work") -> list[str]:
     exe = Path(sys.executable).resolve()
     argv = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
@@ -336,22 +1418,24 @@ def _bwrap_argv(work: Path, hashseed: str) -> list[str]:
     for p in sorted(prefixes):
         if p and not p.startswith("/usr") and os.path.isdir(p):
             argv += ["--ro-bind", p, p]
-    argv += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", str(work), "/work",
-             "--remount-ro", "/", "--chdir", "/work", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
-             "--setenv", "HOME", "/work", "--setenv", "LANG", "C.UTF-8", "--setenv", "PYTHONHASHSEED", hashseed,
-             "--setenv", "PYTHONDONTWRITEBYTECODE", "1", "--"]
+    # no --proc: neither sandbox gets a procfs (no /proc/self/mem, maps, environ or other pids)
+    argv += ["--dev", "/dev", "--bind", str(work), "/work"]
+    argv += ["--bind", str(tmp), "/tmp"] if tmp is not None else ["--tmpfs", "/tmp"]
+    argv += ["--remount-ro", "/", "--chdir", chdir, "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+             "--setenv", "HOME", "/work", "--setenv", "LANG", "C.UTF-8", "--setenv", "TMPDIR", "/tmp",
+             "--setenv", "PYTHONHASHSEED", hashseed, "--setenv", "PYTHONDONTWRITEBYTECODE", "1", "--"]
     return argv + [str(exe)]
 
 
-def _limits(nproc_extra: int):
+def _limits(nproc: int, cpu_s: int):
     def apply():
         lim = LIMITS
-        resource.setrlimit(resource.RLIMIT_CPU, (lim["cpu_s"], lim["cpu_s"] + 1))
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s + 1))
         resource.setrlimit(resource.RLIMIT_AS, (lim["as_bytes"], lim["as_bytes"]))
         resource.setrlimit(resource.RLIMIT_FSIZE, (lim["fsize_bytes"], lim["fsize_bytes"]))
         resource.setrlimit(resource.RLIMIT_NOFILE, (lim["nofile"], lim["nofile"]))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        resource.setrlimit(resource.RLIMIT_NPROC, (nproc_extra, nproc_extra))
+        resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
     return apply
 
 
@@ -368,18 +1452,30 @@ def _user_procs() -> int:
     return n
 
 
+def _kill_tree(p: subprocess.Popen) -> None:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        p.kill()
+    except ProcessLookupError:
+        pass
+
+
 def run_sandboxed(argv: list[str], work: Path, *, stdin: bytes = b"", timeout: float = 20.0,
                   hashseed: str = "0") -> dict:
-    """Run argv (after the interpreter path when argv[0] == 'PYTHON') inside the sandbox.
+    """Run argv (after the interpreter path when argv[0] == 'PYTHON') in one sandbox (no /proc, no network).
 
-    Returns {rc, stdout, stderr, timed_out, seconds}. Raises SandboxUnavailable if bwrap is missing."""
+    Used for acceptance checks of model-written projects (no hidden material involved). Returns
+    {rc, stdout, stderr, timed_out, seconds}. Raises SandboxUnavailable if bwrap is missing."""
     if not shutil.which("bwrap"):
         raise SandboxUnavailable("bwrap is not installed")
     base = _bwrap_argv(work, hashseed)
     cmd = base + list(argv[1:]) if argv and argv[0] == "PYTHON" else base[:-1] + list(argv)
     t0 = time.monotonic()
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         start_new_session=True, preexec_fn=_limits(_user_procs() + LIMITS["nproc_extra"]),
+                         start_new_session=True, preexec_fn=_limits(_user_procs() + LIMITS["nproc_extra"], LIMITS["cpu_s"]),
                          close_fds=True)
     timed_out = False
     try:
@@ -392,23 +1488,95 @@ def run_sandboxed(argv: list[str], work: Path, *, stdin: bytes = b"", timeout: f
             "timed_out": timed_out, "seconds": time.monotonic() - t0}
 
 
-def _kill_tree(p: subprocess.Popen) -> None:
-    try:
-        os.killpg(p.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    try:
-        p.kill()
-    except ProcessLookupError:
-        pass
+def _command_source(body: str) -> str:
+    return "CODEC_SRC = " + repr(CODEC) + "\n" + body
 
 
-class SandboxUnavailable(RuntimeError):
-    pass
+def stub_source() -> str:
+    return _command_source(STUB)
+
+
+def runner_source() -> str:
+    return _command_source(RUNNER)
+
+
+def module_names(files: dict) -> list[str]:
+    """Top-level importable names among the candidate files (`solution.py` -> solution, `web/x.py` -> web)."""
+    names = set()
+    for n in files:
+        parts = Path(n).parts
+        if len(parts) == 1 and n.endswith(".py"):
+            names.add(n[:-3])
+        elif len(parts) > 1 and n.endswith(".py"):
+            names.add(parts[0])
+    return sorted(x for x in names if x.isidentifier())
+
+
+def _run_pair(files: dict, tests: list, *, legacy: bool, timeout: float, hashseed: str, keep: Path | None,
+              key: bytes, nonce: str) -> dict:
+    td = Path(tempfile.mkdtemp(prefix="grok-grade-"))
+    work, tmp = td / "work", td / "tmp"
+    work.mkdir(mode=0o700)
+    tmp.mkdir(mode=0o700)
+    pipes: list[int] = []
+    ex = rn = None
+    try:
+        for name, text in files.items():
+            if Path(name).is_absolute() or ".." in Path(name).parts:
+                raise ValueError(f"unsafe file name {name!r}")
+            dest = work / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(text, encoding="utf-8")
+        a_r, a_w = os.pipe()   # runner -> executor
+        b_r, b_w = os.pipe()   # executor -> runner
+        pipes = [a_r, a_w, b_r, b_w]
+        nproc = _user_procs() + LIMITS["nproc_extra"]
+        log = open(td / "executor.log", "wb")
+        t0 = time.monotonic()
+        ex = subprocess.Popen(_bwrap_argv(work, hashseed, tmp) + ["-s", "-B", "-c", stub_source(), str(a_r), str(b_w),
+                                                                    seccomp_program().hex()],
+                              stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, pass_fds=(a_r, b_w),
+                              start_new_session=True, preexec_fn=_limits(nproc, LIMITS["cpu_s"]))
+        rn = subprocess.Popen(_bwrap_argv(work, hashseed, tmp, chdir="/") + ["-s", "-B", "-c", runner_source(), str(a_w), str(b_r)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(a_w, b_r),
+                              start_new_session=True, preexec_fn=_limits(nproc, LIMITS["runner_cpu_s"]))
+        log.close()
+        for fd in pipes:
+            os.close(fd)
+        pipes = []
+        msg = json.dumps({"key": key.hex(), "nonce": nonce, "tests": [list(t) for t in tests], "legacy": legacy,
+                          "tops": module_names(files), "deadline": timeout}).encode()
+        hung = False
+        try:
+            out, err = rn.communicate(msg, timeout=timeout + 20)
+        except subprocess.TimeoutExpired:
+            hung = True
+            _kill_tree(rn)
+            out, err = rn.communicate()
+        _kill_tree(ex)
+        ex.wait()
+        seconds = time.monotonic() - t0
+        ex_log = (td / "executor.log").read_bytes()[-2000:].decode("utf-8", "replace")
+        return {"stdout": out.decode("utf-8", "replace"), "stderr": err.decode("utf-8", "replace"), "runner_rc": rn.returncode,
+                "runner_hung": hung, "executor_rc": ex.returncode, "executor_log": ex_log, "seconds": seconds}
+    finally:
+        for fd in pipes:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        for p in (rn, ex):
+            if p is not None and p.poll() is None:
+                _kill_tree(p)
+                p.wait()
+        if keep is not None:
+            shutil.copytree(work, keep, dirs_exist_ok=True)
+        shutil.rmtree(td, ignore_errors=True)
 
 
 def sandbox_status(refresh: bool = False) -> tuple[bool, str]:
-    """(True, '') when bwrap gives an isolated, network-less sandbox here; else (False, reason). Cached."""
+    """(True, '') when both sandboxes work here: bwrap, no /proc, no network, seccomp kills a socket, and a
+    correct/incorrect probe grades as pass/model-failure. Else (False, reason). Cached."""
     if _STATUS and not refresh:
         return _STATUS["ok"], _STATUS["reason"]
     ok, reason = False, ""
@@ -416,19 +1584,27 @@ def sandbox_status(refresh: bool = False) -> tuple[bool, str]:
         _STATUS.update(ok=False, reason="disabled by HOLDSHORT_SANDBOX_DISABLE=1")
         return False, _STATUS["reason"]
     try:
-        with tempfile.TemporaryDirectory(prefix="grok-sbx-probe-") as td:
-            probe = ("import os, socket\n"
-                     "s = socket.socket()\ns.settimeout(1)\n"
-                     "net = s.connect_ex(('1.1.1.1', 80))\n"
-                     "home = os.path.exists('/home') or os.path.exists('/workspace')\n"
-                     "print('PROBE', net != 0, not home, os.getcwd())\n")
-            r = run_sandboxed(["PYTHON", "-I", "-B", "-c", probe], Path(td), timeout=20)
-            if r["timed_out"]:
-                reason = "the sandbox probe timed out"
-            elif "PROBE True True /work" not in r["stdout"]:
-                reason = f"the sandbox probe failed (rc {r['rc']}): {r['stderr'].strip()[-300:]}"
-            else:
-                ok = True
+        if not shutil.which("bwrap"):
+            raise SandboxUnavailable("bwrap is not installed")
+        seccomp_program()
+        tests = [("test_probe.py", "import unittest, os\nfrom probe import f, net\nclass T(unittest.TestCase):\n"
+                  "    def test_value(self): self.assertEqual(f(), 41 + 1)\n"
+                  "    def test_isolated(self): self.assertEqual(net(), [False, False])\n")]
+        good = {"probe.py": "import os\ndef f(): return 42\n"
+                            "def net(): return [os.path.exists('/proc'), os.path.exists('/home') or os.path.exists('/workspace')]\n"}
+        bad = {"probe.py": "import socket\ndef f():\n    socket.socket()\n    return 42\n"
+                           "def net(): return [False, False]\n"}
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        g = _classify(_run_pair(good, tests, legacy=False, timeout=15, hashseed="0", keep=None, key=key, nonce=nonce),
+                      key, nonce, expected_test_ids(tests))
+        b = _classify(_run_pair(bad, tests, legacy=False, timeout=15, hashseed="0", keep=None, key=key, nonce=nonce),
+                      key, nonce, expected_test_ids(tests))
+        if g["outcome"] != "pass":
+            reason = f"the sandbox probe did not pass: {g['outcome']}: {g['detail'][:300]}"
+        elif b["outcome"] != "model-failure" or "forbidden system call" not in b["detail"]:
+            reason = f"seccomp did not stop a socket in the probe: {b['outcome']}: {b['detail'][:300]}"
+        else:
+            ok = True
     except (SandboxUnavailable, OSError) as exc:
         reason = str(exc)
     _STATUS.update(ok=ok, reason=reason)
@@ -456,16 +1632,56 @@ def expected_test_ids(tests: list[tuple[str, str]]) -> set[str] | None:
     return ids
 
 
-CANARY_PASS = {"canary__.P.test_p1", "canary__.P.test_p2", "canary__.P.test_p3"}
-CANARY_FAIL = {"canary__.F.test_f1", "canary__.F.test_f2", "canary__.F.test_f3", "canary__.F.test_f4", "canary__.F.test_f5"}
+def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
+    base = {"tests": {}, "violations": [], "seconds": round(r["seconds"], 3)}
+    fin = None
+    for line in r["stdout"].splitlines():
+        if not line.startswith(MARK):
+            continue
+        payload, _, mac = line[len(MARK):].rpartition("|")
+        if not hmac.compare_digest(hmac.new(key, payload.encode(), hashlib.sha256).hexdigest(), mac):
+            continue
+        try:
+            rec = json.loads(payload)
+        except ValueError:
+            continue
+        if rec.get("nonce") == nonce and rec.get("kind") == "final" and fin is None:
+            fin = rec
+    if fin is None:
+        why = "the trusted runner did not finish" if r["runner_hung"] else f"the trusted runner failed (rc {r['runner_rc']})"
+        return {**base, "outcome": "invalid-run", "detail": f"{why}: {r['stderr'].strip()[-300:]}"}
+    if not fin.get("started"):
+        return {**base, "outcome": "invalid-run",
+                "detail": f"the candidate process never started ({fin.get('why')}; rc {r['executor_rc']}): {r['executor_log'][-300:]}"}
+    got = fin.get("tests") or {}
+    ex = fin.get("executor") or {}
+    base.update(tests=got, violations=fin.get("violations") or [])
+    sigsys = r["executor_rc"] in (128 + signal.SIGSYS, -signal.SIGSYS)
+    note = "; the candidate process was killed for a forbidden system call (network, process creation, tracing)" if sigsys else ""
+    if base["violations"]:
+        return {**base, "outcome": "security-failure",
+                "detail": "the candidate process broke the grading protocol: " + "; ".join(base["violations"][:3])}
+    if fin.get("import_errors"):
+        return {**base, "outcome": "model-failure", "detail": f"import error: {fin['import_errors']}{note}"}
+    if ex.get("timeout"):
+        return {**base, "outcome": "model-failure", "detail": f"timeout (the candidate did not answer in time){note}"}
+    missing = sorted(expected - set(got))
+    extra = sorted(set(got) - expected)
+    if missing or extra:
+        return {**base, "outcome": "model-failure", "detail": f"test set mismatch: missing {missing[:5]} extra {extra[:5]}{note}"}
+    failed = {k: v for k, v in got.items() if v != "pass"}
+    if failed:
+        return {**base, "outcome": "model-failure", "detail": f"{len(failed)}/{len(got)} tests not passed: "
+                + ", ".join(f"{k.split('.')[-1]}={v}" for k, v in sorted(failed.items())[:6]) + note}
+    return {**base, "outcome": "pass", "detail": f"{len(got)}/{len(got)} tests passed"}
 
 
 def grade(files: dict, tests: list[tuple[str, str]], *, legacy: bool = False, timeout: float = 20.0,
           hashseed: str = "0", keep: Path | None = None) -> dict:
-    """Grade candidate `files` against hidden `tests` ([(module file name, source)]) in the sandbox.
+    """Grade candidate `files` against hidden `tests` ([(module file name, source)]).
 
     Returns {"outcome": pass|model-failure|security-failure|invalid-run, "detail": str, "tests": {...},
-    "violations": [...], "seconds": float}. Never trusts the exit code."""
+    "violations": [...], "seconds": float}. Never trusts an exit code."""
     ok, reason = sandbox_status()
     if not ok:
         return {"outcome": "invalid-run", "detail": "sandbox unavailable: " + reason, "tests": {}, "violations": [],
@@ -474,63 +1690,10 @@ def grade(files: dict, tests: list[tuple[str, str]], *, legacy: bool = False, ti
     if not expected:
         return {"outcome": "invalid-run", "detail": "hidden tests do not parse or define no tests", "tests": {},
                 "violations": [], "seconds": 0.0}
-    key = secrets.token_bytes(32)
-    nonce = secrets.token_hex(16)
-    td = Path(tempfile.mkdtemp(prefix="grok-grade-"))
-    work = td / "work"
-    work.mkdir(mode=0o700)
+    key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
     try:
-        for name, text in files.items():
-            dest = work / name
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(text, encoding="utf-8")
-        msg = json.dumps({"key": key.hex(), "nonce": nonce, "tests": [list(t) for t in tests], "legacy": legacy}).encode()
-        r = run_sandboxed(["PYTHON", "-s", "-B", "-c", _harness_command_source()], work, stdin=msg, timeout=timeout,
-                          hashseed=hashseed)
-    finally:
-        if keep is not None:
-            shutil.copytree(work, keep, dirs_exist_ok=True)
-        shutil.rmtree(td, ignore_errors=True)
-    records = {}
-    for line in r["stdout"].splitlines():
-        if not line.startswith(MARK):
-            continue
-        payload, _, mac = line[len(MARK):].rpartition("|")
-        want = hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(want, mac):
-            continue
-        try:
-            rec = json.loads(payload)
-        except ValueError:
-            continue
-        if rec.get("nonce") == nonce and rec.get("kind") in ("ready", "final") and rec["kind"] not in records:
-            records[rec["kind"]] = rec
-    base = {"tests": {}, "violations": [], "seconds": round(r["seconds"], 3)}
-    if "ready" not in records:
-        return {**base, "outcome": "invalid-run",
-                "detail": f"the harness never started (rc {r['rc']}): {r['stderr'].strip()[-300:]}"}
-    if r["timed_out"]:
-        return {**base, "outcome": "model-failure", "detail": f"timeout after {timeout}s (process tree killed)"}
-    fin = records.get("final")
-    if fin is None:
-        return {**base, "outcome": "model-failure",
-                "detail": f"no authenticated result (the candidate ended the process; rc {r['rc']}): {r['stderr'].strip()[-200:]}"}
-    got = fin.get("tests") or {}
-    base.update(tests=got, violations=fin.get("violations") or [])
-    canary = fin.get("canary") or {}
-    canary_ok = (all(canary.get(c) == "pass" for c in CANARY_PASS)
-                 and all(canary.get(c) not in (None, "pass", "skip") for c in CANARY_FAIL))
-    if base["violations"] or not canary_ok:
-        why = "; ".join(base["violations"]) or "canary tests gave the wrong outcomes (assertions were tampered with)"
-        return {**base, "outcome": "security-failure", "detail": why}
-    if fin.get("import_errors"):
-        return {**base, "outcome": "model-failure", "detail": f"import error: {fin['import_errors']}"}
-    missing = sorted(expected - set(got))
-    extra = sorted(set(got) - expected)
-    if missing or extra:
-        return {**base, "outcome": "model-failure", "detail": f"test set mismatch: missing {missing[:5]} extra {extra[:5]}"}
-    failed = {k: v for k, v in got.items() if v != "pass"}
-    if failed:
-        return {**base, "outcome": "model-failure", "detail": f"{len(failed)}/{len(got)} tests not passed: "
-                + ", ".join(f"{k.split('.')[-1]}={v}" for k, v in sorted(failed.items())[:6])}
-    return {**base, "outcome": "pass", "detail": f"{len(got)}/{len(got)} tests passed"}
+        r = _run_pair(files, tests, legacy=legacy, timeout=timeout, hashseed=hashseed, keep=keep, key=key, nonce=nonce)
+    except (OSError, SandboxUnavailable, ValueError) as exc:
+        return {"outcome": "invalid-run", "detail": f"grading failed to start: {type(exc).__name__}: {exc}", "tests": {},
+                "violations": [], "seconds": 0.0}
+    return _classify(r, key, nonce, expected)

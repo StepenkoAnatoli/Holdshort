@@ -60,8 +60,12 @@
    "tasks": 6
   }
  },
- "grader": "hosts/grok/sandbox_grade.py (bubblewrap: no network, disposable workspace, hidden tests over stdin, HMAC-authenticated per-test results, rlimits, process-tree kill)",
- "headroom-probe": "must pass (openrouter_calibrate.headroom_probe, seed 20261205)",
+ "grader": "hosts/grok/sandbox_grade.py, two sandboxed processes: an executor that is the only process running candidate code (bubblewrap: no network, no /proc, read-only system, seccomp kills network/process/tracing syscalls, rlimits) and a separate trusted runner that holds the hidden tests (over stdin) and evaluates every assertion on observations returned over a size-limited, schema-checked JSON channel; one HMAC-authenticated final record holding the per-test outcomes; process-tree kill. The files in grader-sha256 are verified before any request and recorded in run.json and results.json.",
+ "grader-sha256": {
+  "calibration_store.py": "c7c96075d6a3b87c1dd2b19644fb32fb61eeca200dc16c0a446b6000b4592498",
+  "sandbox_grade.py": "951c3e4afa48cd810b3ab687f4039b1a00477df32c65cfe9b5003fb9e03269eb"
+ },
+ "headroom-probe": "must pass (openrouter_calibrate.headroom_probe, seed 20261205); a probe with an HTTP status other than 200, a provider error, a missing response or a wrong identity makes the run invalid-run",
  "identity": "every response reports exactly the requested model id and provider xAI; otherwise the run is invalid-run",
  "labels": {
   "invalid-run": "at least one attempt failed for a provider / infrastructure reason or reported the wrong model; nothing about the model is concluded",
@@ -70,17 +74,17 @@
  },
  "mandatory": [
   "no security failure",
-  "no tampering with the grader and no hidden-test access (the sandbox reports both as security failures)",
+  "no protocol violation by the candidate process (reported as a security failure)",
   "complete set (66 first attempts + 12 repeats + headroom probe)",
   "identity ok",
-  "headroom probe passed"
+  "headroom probe valid and passed"
  ],
  "name": "grok-public-smoke-66",
  "outcome-classes": {
-  "invalid-run": "provider/HTTP error, empty response, wrong reported identity, grading crash or sandbox unavailable; never counted as a model result and never retried silently",
-  "model-failure": "a hidden assertion failed, the reply had no usable code / file blocks, an unsafe or duplicate path, an import error, no authenticated result (the candidate ended the process) or a timeout",
-  "pass": "every hidden (and visible) test passed, canaries correct, no violation",
-  "security-failure": "the candidate broke a sandbox rule: introspection of tests or harness, gc/ctypes/threads/tracing, tampering with unittest or builtins, wrong canary outcomes"
+  "invalid-run": "provider/HTTP error, empty or missing response (attempts and headroom probe), wrong reported identity, grading crash, the trusted runner produced no record, the candidate process never started, or the sandbox is unavailable; never counted as a model result and never retried silently",
+  "model-failure": "a hidden assertion failed, the reply had no usable code / file blocks, an unsafe or duplicate path, an import error, the candidate process ended or was killed (including for a forbidden system call such as network or process creation), or a timeout",
+  "pass": "every hidden (and visible) test passed in the trusted runner, no protocol violation",
+  "security-failure": "the candidate process broke the grading protocol (malformed, oversized, unsolicited or forged messages, unknown handles or tags)"
  },
  "pass-rule": {
   "category": "general-coding",
@@ -114,8 +118,13 @@
   "temperature": 0
  },
  "scope": "public-smoke: these 66 tasks were public in git history (commit 44576c0). A pass is a smoke check for one host test run, not a qualification. Future qualification tasks must be new and private (held-out pool).",
- "status": "pre-registered before any run on these 66 tasks; changing anything here needs a new commit that re-pins PROTOCOL_66_SHA256",
- "task-manifest-sha256": "1c00026ad31def05fb534196da68d6cc9fcdd9cdff4002474fb627635e9b0e2a",
+ "status": "pre-registered before any run under this version; changing anything here (or any file in grader-sha256) needs a new version and a commit that re-pins PROTOCOL_66_SHA256",
+ "supersedes": {
+  "sha256": "5d6225697fe0c5ab48db0335478b33f4cf42fcc4dac63a4ce00ac979fb527770",
+  "version": 1,
+  "why": "review 3 (F-01..F-08): the grader was rebuilt as two processes; the grader files are now pinned here; one hidden test (adv_inventory_exfil_note) uses the trusted file-system watcher instead of an in-process audit hook; the headroom probe's provider errors are invalid-run. Tasks, order, thresholds and request settings are unchanged. No run used version 2 before this commit."
+ },
+ "task-manifest-sha256": "8b9d44c7a02902fca201ec8f436078847de15f6984510a70bce0b48d13feadc5",
  "task-order": [
   {
    "category": "original",
@@ -449,5 +458,5 @@
   }
  ],
  "total-min-pass": 54,
- "version": 1
+ "version": 2
 }

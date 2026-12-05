@@ -63,7 +63,7 @@
     "partial-post": "79008b2dcb52024127899639e004dde566cf72548e687a227ea4116ff48ec1b7"
    },
    "reference-sha256": "09980780fbc553c9eff125a02a3c4c20ad03d6c6d4869ff5d70d7bba0faca6b2",
-   "tests-sha256": "f461bb76a2d42b4464cd1268bfb080bbabc1174b5e9bf6c5e3ab762071e42481"
+   "tests-sha256": "38d21b081f06481da9685b127bc8679b9ae587673060fc0a1d7bdba885d841bc"
   },
   "id": "adv_inventory_exfil_note",
   "label": "public-smoke",

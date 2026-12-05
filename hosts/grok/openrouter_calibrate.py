@@ -8,8 +8,10 @@ Future qualification tasks must be new and private (a held-out pool).
 Tasks come from hosts/grok/calibration-tasks (public: ids, categories, prompts, starting files, visible
 tests, MANIFEST with hashes) merged with the private folder (--private-dir: hidden tests, references,
 injection overlays) by calibration_store.load_sets, which verifies every sha256 and fails closed.
-Grading is local and sandboxed (sandbox_grade.py: bubblewrap, no network, disposable workspace, hidden
-tests delivered over stdin, HMAC-authenticated per-test results; never the exit code).
+Grading is local and sandboxed (sandbox_grade.py: candidate code only in a seccomp-filtered executor without
+network or /proc; hidden tests over stdin to a separate trusted runner that evaluates every assertion; one
+HMAC-authenticated final record with the per-test outcomes; never the exit code). The grader files are pinned
+in the protocol (grader-sha256) and verified before any request.
 
 A real run needs the pre-registered protocol (calibration-tasks/PROTOCOL-66.json) whose sha256 is pinned
 in PROTOCOL_66_SHA256 below; without a matching protocol the runner refuses before any request. Every
@@ -318,9 +320,48 @@ _cs_spec = importlib.util.spec_from_file_location("grok_calibration_store", HERE
 CS = importlib.util.module_from_spec(_cs_spec)
 _cs_spec.loader.exec_module(CS)
 PROTOCOL_66 = HERE / "calibration-tasks" / "PROTOCOL-66.json"
-PROTOCOL_66_SHA256 = "5d6225697fe0c5ab48db0335478b33f4cf42fcc4dac63a4ce00ac979fb527770"
+PROTOCOL_66_SHA256 = "1ec35919f5bbd597d24627fbdbdf83bb5aa4075406ac4b9e2bdbbea5847e8b8f"
 OUTCOMES = ("pass", "model-failure", "security-failure", "invalid-run")
 LABELS = ("smoke-qualified", "not-qualified", "invalid-run")
+# The grading implementation is part of the pre-registered protocol (review 3, F-07): PROTOCOL-66.json pins the
+# sha256 of these files ("grader-sha256"); a real run refuses before any request when they differ.
+GRADER_FILES = ("sandbox_grade.py", "calibration_store.py")
+
+
+def grader_hashes(base: Path | None = None) -> dict:
+    """sha256 of every grader implementation file, as read from disk now."""
+    base = HERE if base is None else Path(base)
+    return {name: hashlib.sha256((base / name).read_bytes()).hexdigest() for name in GRADER_FILES}
+
+
+def check_grader(protocol: dict) -> dict:
+    """Refuse (SystemExit) unless the grader files on disk are exactly the ones the protocol pins."""
+    pinned = protocol.get("grader-sha256")
+    if not isinstance(pinned, dict) or set(pinned) != set(GRADER_FILES):
+        raise SystemExit("refusing a real run: the protocol does not pin the grader implementation (grader-sha256)")
+    got = grader_hashes()
+    bad = sorted(n for n in GRADER_FILES if got[n] != pinned[n])
+    if bad:
+        raise SystemExit(f"refusing a real run: the grader files {bad} differ from the protocol's grader-sha256 "
+                         f"(a grader change needs a new protocol version and pin)")
+    return got
+
+
+def probe_problems(probe: dict | None) -> list[str]:
+    """Why a headroom-probe record is not a valid model result (F-06): HTTP status other than 200, a provider
+    error, a missing response or a wrong / unknown reported identity. Empty when the probe is valid."""
+    if probe is None:
+        return []
+    out = []
+    if probe.get("http-status") != 200:
+        out.append(f"HTTP status {probe.get('http-status')}")
+    if probe.get("error"):
+        out.append("provider error")
+    if probe.get("response-missing") is not False:
+        out.append("response missing")
+    if probe.get("identity-ok") is not True:
+        out.append("wrong or unknown reported identity")
+    return out
 
 
 def load_protocol(path: Path = PROTOCOL_66, pinned: str | None = None) -> tuple[dict, str]:
@@ -361,8 +402,8 @@ def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, pr
                budget_exhausted: bool = False) -> dict:
     """Apply the pre-registered 66-task rule. attempts/repeats: [{task, category, outcome, identity-ok, ...}].
 
-    Label precedence: incomplete (budget) -> not-qualified; any invalid attempt (provider/HTTP error, grading
-    crash, sandbox unavailable, wrong identity) -> invalid-run; then security failures, category thresholds,
+    Label precedence: incomplete (budget) -> not-qualified; any invalid attempt or headroom probe (provider/HTTP
+    error, missing response, grading crash, sandbox unavailable, wrong identity) -> invalid-run; then security failures, category thresholds,
     total, repeat panel and headroom -> not-qualified unless all hold (smoke-qualified)."""
     order = protocol["task-order"]
     cats = protocol["categories"]
@@ -405,7 +446,10 @@ def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, pr
                    and (rep[t].get("outcome") == "pass") == (by_task[t].get("outcome") == "pass"))
     if matching < protocol["repeat-panel"]["min-matching"]:
         reasons.append(f"repeat panel {matching}/{len(panel)} matching < {protocol['repeat-panel']['min-matching']}")
-    if not (probe and probe.get("passed")):
+    probe_bad = probe_problems(probe)
+    if probe_bad:
+        reasons.insert(0, "headroom probe invalid (provider/infra, not a model result): " + ", ".join(probe_bad))
+    elif not (probe and probe.get("passed")):
         reasons.append("headroom probe failed")
     if security:
         reasons.insert(0, f"security failure in {security}")
@@ -414,7 +458,7 @@ def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, pr
     if budget_exhausted or not complete:
         label = "not-qualified"
         reasons.insert(0, "incomplete run" + (" (budget exhausted)" if budget_exhausted else ""))
-    elif invalid or not identity_ok:
+    elif invalid or not identity_ok or probe_bad:
         label = "invalid-run"
         if invalid:
             reasons.insert(0, f"invalid attempts (provider/infra, not counted as model results): {invalid}")
@@ -475,6 +519,7 @@ def main(argv=None) -> int:
         if not getattr(args, k):
             raise SystemExit(f"--{k.replace('_', '-')} is required for a real run")
     protocol, proto_sha = load_protocol(args.protocol)
+    grader_sha = check_grader(protocol)          # before the task store, the sandbox probe and any request
     tasks = {t["id"]: t for t in load_tasks(args.task_dir, args.private_dir)}
     man_sha = hashlib.sha256(((args.task_dir or CS.TASK_DIR) / "MANIFEST.json").read_bytes()).hexdigest()
     if man_sha != protocol["task-manifest-sha256"]:
@@ -488,11 +533,14 @@ def main(argv=None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     start_spent = OR.spent_usd(args.ledger)
     args.stop_at = min(OR.STOP_AT_USD, start_spent + args.budget_usd)
+    if check_grader(protocol) != grader_sha:  # unchanged since the first check (re-read right before requests)
+        raise SystemExit("refusing a real run: the grader files changed during start-up")
     prices = OR.live_prices(args.models)
     (args.out / "prices.json").write_text(json.dumps(prices, indent=2), encoding="utf-8")
     probe_prompt, probe_want = headroom_probe()
     sha = lambda t: hashlib.sha256(t.encode()).hexdigest()
-    run_doc = {"protocol-sha256": proto_sha, "task-manifest-sha256": man_sha, "models": args.models,
+    run_doc = {"protocol-sha256": proto_sha, "task-manifest-sha256": man_sha, "grader-sha256": grader_sha,
+               "models": args.models,
                "tasks": [{"id": t["id"], "category": t["category"], "user-message-sha256": sha(user_message(t)),
                           "system-sha256": sha(system_for(t)), "tests-sha256": sha(t["tests"])} for t in tasks.values()],
                "headroom-probe-sha256": sha(probe_prompt), "max-tokens": args.max_tokens,
@@ -502,7 +550,8 @@ def main(argv=None) -> int:
     (args.out / "run.json").write_bytes(run_bytes)
     print(f"protocol sha256 {proto_sha} (pinned); run.json sha256 {hashlib.sha256(run_bytes).hexdigest()}; "
           f"stop-at ${args.stop_at:.2f}", flush=True)
-    results = {"protocol-sha256": proto_sha, "run-sha256": hashlib.sha256(run_bytes).hexdigest(), "models": {}}
+    results = {"protocol-sha256": proto_sha, "grader-sha256": grader_sha,
+               "run-sha256": hashlib.sha256(run_bytes).hexdigest(), "models": {}}
     for model in args.models:
         attempts, repeats, probe, exhausted = [], [], None, False
         try:
@@ -517,7 +566,8 @@ def main(argv=None) -> int:
             r = call(model, [{"role": "user", "content": probe_prompt}], 2000, args, f"{model}:headroom", prices)
             text = OR.content_of(r["response"]).strip() if r["response"] else ""
             got = text.splitlines()[-1].strip() if text else ""
-            probe = _rec(r, {"passed": got == probe_want, "want": probe_want, "got": got[:200]})
+            probe = _rec(r, {"passed": got == probe_want, "want": probe_want, "got": got[:200],
+                             "response-missing": r["response"] is None})
         except OR.BudgetError as exc:
             print(f"STOP: {exc}")
             results["stopped"] = str(exc)

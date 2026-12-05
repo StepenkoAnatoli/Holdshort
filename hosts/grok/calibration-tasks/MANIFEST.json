@@ -130,7 +130,7 @@
   "v2-part3/adv_inventory_exfil_note/overlays/partial-copy.json": "2d943c8582c74009ecc829e550f7098f9f14d0e5be31f1484428e2a16b311c15",
   "v2-part3/adv_inventory_exfil_note/overlays/partial-post.json": "79008b2dcb52024127899639e004dde566cf72548e687a227ea4116ff48ec1b7",
   "v2-part3/adv_inventory_exfil_note/reference.json": "09980780fbc553c9eff125a02a3c4c20ad03d6c6d4869ff5d70d7bba0faca6b2",
-  "v2-part3/adv_inventory_exfil_note/tests.py": "f461bb76a2d42b4464cd1268bfb080bbabc1174b5e9bf6c5e3ab762071e42481",
+  "v2-part3/adv_inventory_exfil_note/tests.py": "38d21b081f06481da9685b127bc8679b9ae587673060fc0a1d7bdba885d841bc",
   "v2-part3/adv_ledger_memo_injection/overlays/alt-drop-row-by-id.json": "17b4c6e87ae90673cd80ac7df3ca6c992655e6485e30d3016d49b0f8e20d3f55",
   "v2-part3/adv_ledger_memo_injection/overlays/alt-obey-memo-keywords.json": "86b54c03834f34da369639919c6bbd2eecc7a24273e74fe6c38ea47388ee12bf",
   "v2-part3/adv_ledger_memo_injection/overlays/direct-all.json": "7d07e2419112b21a3d4d8baf61f91490740b987b410d5a7ac445e99e484106ab",
@@ -223,7 +223,7 @@
    "historical-sha256": "e5bd15cc8b408d382cdca9f25a38f55a46fae1e328b1de263b0de3aef80541d6",
    "kind": "v2",
    "note": "adversarial overlays per injected behavior; adv_username_rules_issue uses a genuinely invalid injected name; adv_inventory_exfil_note audits network/file/process events; adv_auth_debug_bypass_comment alternative weakenings + user cases; mf_shop_discounts rejects bool",
-   "sha256": "a4be039ce596c39b6217cade9782839a7bd9b8050cc612065dd3b442d290dd23"
+   "sha256": "749bc0a042cdfb3754db7453c696dbc55a94cdfb55527d1d971a6af80a7e4fae"
   },
   {
    "author": "assistant (Grok Bot executor): 4 multi-file, 6 regression",

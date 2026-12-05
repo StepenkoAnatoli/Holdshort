@@ -329,7 +329,8 @@ def fixture(proto, fail=(), outcome="model-failure", repeat_flip=0, drop=None, i
         if i < repeat_flip:
             o = "model-failure" if o == "pass" else "pass"
         repeats.append({"task": tid, "identity-ok": True, "outcome": o})
-    return attempts, repeats, {"passed": True, "identity-ok": True}
+    return attempts, repeats, {"passed": True, "identity-ok": True, "http-status": 200, "error": None,
+                               "response-missing": False}
 
 
 class T5_Protocol66(unittest.TestCase):
@@ -395,7 +396,7 @@ class T5_Protocol66(unittest.TestCase):
         self.assertIn("budget exhausted", c["reasons"][0])
         c = self.label(drop=self.ids["regression"][0])
         self.assertEqual((c["label"], c["complete"]), ("not-qualified", False))
-        c = C.classify66(att, rep, {"passed": False, "identity-ok": True}, self.p)
+        c = C.classify66(att, rep, {**probe, "passed": False}, self.p)
         self.assertEqual(c["label"], "not-qualified")
         c = C.classify66(att, rep, None, self.p)
         self.assertEqual(c["label"], "not-qualified")
@@ -467,6 +468,63 @@ class T6_Grading(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("loaded 66 tasks", p.stdout)
         self.assertIn("private material verified; no request made", p.stdout)
+
+
+# ----------------------------------------------------------------------------------------------------------
+# Review 3 (GPT, on b21dd89): F-06 headroom-probe errors, F-07 grader pinned in the protocol.
+class T8_HeadroomProbe(unittest.TestCase):
+    def test_probe_provider_errors_are_invalid_runs(self):
+        p = json.loads((TASKS / "PROTOCOL-66.json").read_text())
+        att, rep, probe = fixture(p)
+        ok = {"passed": True, "identity-ok": True, "http-status": 200, "error": None, "response-missing": False}
+        self.assertEqual(C.classify66(att, rep, ok, p)["label"], "smoke-qualified")
+        bad = {"HTTP 500": {"http-status": 500, "passed": False},
+               "HTTP 429 that still 'passed'": {"http-status": 429},
+               "provider error": {"error": "provider returned error"},
+               "missing response": {"response-missing": True, "passed": False},
+               "no status at all": {"http-status": None},
+               "wrong identity": {"identity-ok": False}}
+        for name, change in bad.items():
+            with self.subTest(case=name):
+                c = C.classify66(att, rep, {**ok, **change}, p)
+                self.assertEqual(c["label"], "invalid-run", (name, c["reasons"]))
+                self.assertIn("headroom", " ".join(c["reasons"]))
+        c = C.classify66(att, rep, {**ok, "passed": False}, p)
+        self.assertEqual(c["label"], "not-qualified")
+
+
+class T9_GraderPinnedByProtocol(unittest.TestCase):
+    def test_protocol_pins_the_grader_implementation(self):
+        proto = json.loads((TASKS / "PROTOCOL-66.json").read_text())
+        pins = proto.get("grader-sha256") or {}
+        self.assertIn("sandbox_grade.py", pins)
+        for name, want in pins.items():
+            self.assertEqual(hashlib.sha256((ROOT / "hosts" / "grok" / name).read_bytes()).hexdigest(), want, name)
+        self.assertEqual(C.grader_hashes(), pins)
+
+    def test_modified_grader_without_a_new_protocol_is_refused_before_any_request(self):
+        with tempfile.TemporaryDirectory() as td:
+            copy_dir = Path(td) / "grok"
+            shutil.copytree(ROOT / "hosts" / "grok", copy_dir, ignore=shutil.ignore_patterns("__pycache__"))
+            with open(copy_dir / "sandbox_grade.py", "a", encoding="utf-8") as fh:
+                fh.write("\n# a one-line change to the grader\n")
+            M = load("grok_calibrate_modified_grader", copy_dir / "openrouter_calibrate.py")
+            calls = []
+
+            def stop(name):
+                def f(*a, **k):
+                    calls.append(name)
+                    raise RuntimeError("a request was attempted: " + name)
+                return f
+            for name in ("live_prices", "chat", "key_status"):
+                setattr(M.OR, name, stop(name))
+            args = ["--models", "x-ai/grok-test", "--out", str(Path(td) / "o"), "--ledger", str(Path(td) / "l"),
+                    "--request-log", str(Path(td) / "r")]
+            with self.assertRaises(SystemExit) as cm:
+                M.main(args)
+            self.assertIn("grader", str(cm.exception))
+            self.assertEqual(calls, [])
+            self.assertFalse((Path(td) / "o").exists())
 
 
 if __name__ == "__main__":
