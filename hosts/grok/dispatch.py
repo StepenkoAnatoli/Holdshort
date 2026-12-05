@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Bound dispatcher for the Grok host adapter: sends one request to a LOOPBACK MOCK only.
+"""Bound dispatcher for the Grok host adapter: one request to a LOOPBACK MOCK by default,
+or, only with --real-openrouter (see REAL mode below), one request to OpenRouter.
 
 It refuses, before any request leaves and before any process starts, unless:
-  * --base-url is plain http on 127.0.0.1 or [::1] (there is no default, and no real
-    xAI or OpenRouter URL is ever accepted);
+  * --base-url is plain http on 127.0.0.1 or [::1] (there is no default; without
+    --real-openrouter no real xAI or OpenRouter URL is accepted);
   * the brief and policy load (same bounds as route.py) and, decided again now, give a
     route other than blocked (gates.md binding item 3: recheck immediately before dispatch);
   * the decision file equals that fresh decision, including its decision-sha256 over
@@ -13,10 +14,36 @@ It refuses, before any request leaves and before any process starts, unless:
 The send runs as a child under hosts/grok/route.py supervise() (tools/host_watchdog.py
 --cleanup-on-exit) and ignores proxy settings. Exit 0 sent, 3 refused, other non-zero
 the supervised send failed.
+
+The child (--send-child) trusts nothing it is handed. The parent writes the payload, the price
+and a dispatch authorization into a fresh private directory (0700; files O_EXCL, 0600) and
+issues the authorization in <ledger>.auth under a lock. The child accepts exactly
+`--send-child <auth.json>`, opens everything without following symlinks, checks ownership and
+modes, consumes the authorization once (single use, expiring), and then decides again itself:
+it reloads brief, policy and decision, re-verifies the binding, rebuilds the payload from them
+and requires it to equal the authorized payload (sha256), and takes the price and stop-at from
+the policy, never from an argument or a file it did not verify. A direct or replayed child
+invocation therefore sends nothing.
+
+REAL mode (off by default) needs --real-openrouter, the exact base URL
+https://openrouter.ai/api/v1, a policy with "FAKE": false (exactly) whose authorization names destinations
+openrouter AND xai, OPENROUTER_API_KEY in the environment, --spend-ledger and --request-log.
+It keeps every check above and adds the money check: max_tokens is set so the worst case
+(conservative prompt estimate x input price + max_tokens x output price, at the dearest xAI
+endpoint) stays within the decision's reservation, and the call is refused when that worst case
+plus the spend ledger would pass the policy's stop-at (never above hosts/grok/openrouter.py
+STOP_AT_USD / HARD_CAP_USD). The price snapshot must be fresh and a live price fetched just
+before dispatch must not exceed it. A reply whose model or provider is not the requested one is
+not a successful dispatch. The transport is hosts/grok/openrouter.py (key from env only).
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
+import datetime
+import hashlib
+import secrets
+import stat
 import importlib.util
 import ipaddress
 import json
@@ -28,14 +55,30 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DECISION_MAX_BYTES = 64 * 1024
+SOURCE_MAX_BYTES = 64 * 1024
+MIN_COMPLETION_TOKENS = 2000
 REFUSED = 3
+AUTH_SCHEMA = "holdshort-grok-dispatch-auth/1"
+AUTH_TTL_S = 600
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+OUTPUT_CONTRACT = (
+    "Return every file you create in this exact form, one block per file:\n"
+    "=== FILE: <relative path> ===\n<full file content>\n=== END FILE ===\n"
+    "Use only these relative paths or directories: {effects}. Files outside them are discarded. "
+    "Standard library only; the code must not use the network or credentials. "
+    "After the blocks, add at most three lines of summary.")
+
+
+_MODULES: dict = {}
 
 
 def _load(name: str, file: str):
-    spec = importlib.util.spec_from_file_location(name, HERE / file)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    if name not in _MODULES:
+        spec = importlib.util.spec_from_file_location(name, HERE / file)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _MODULES[name] = module
+    return _MODULES[name]
 
 
 def loopback_problem(url: str):
@@ -59,39 +102,95 @@ def loopback_problem(url: str):
     return None
 
 
-def _ledger_has(path: Path, h: str) -> bool:
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+@contextlib.contextmanager
+def _flocked(path: Path):
+    try:
+        import fcntl
+    except ImportError as exc:
+        raise OSError("cross-process locking (fcntl.flock) is unavailable; refusing") from exc
+    fd = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT | O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _ledger_lines(path: Path) -> list[list[str]]:
     if not path.exists():
-        return False
-    return h in {line.strip() for line in path.read_text(encoding="utf-8").splitlines()}
+        return []
+    return [line.split() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _ledger_has(path: Path, h: str) -> bool:
+    return any(parts[:1] == [h] for parts in _ledger_lines(path))
+
+
+def _append_line(path: Path, line: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def _reserve(path: Path, h: str) -> bool:
     """Atomically check and record the decision hash. False when it was already used."""
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(fd, "r+", encoding="utf-8") as fh:
-        try:
-            import fcntl
-            fcntl.flock(fh, fcntl.LOCK_EX)
-        except ImportError:  # no flock on this platform: check-then-append, not atomic
-            pass
-        fh.seek(0)
-        if h in {line.strip() for line in fh.read().splitlines()}:
+    with _flocked(path):
+        if _ledger_has(path, h):
             return False
-        fh.write(h + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+        _append_line(path, h)
     return True
 
 
-def verify(args) -> tuple[dict | None, dict | None, str | None]:
-    """Return (brief, decision, None) when dispatch may proceed, else (None, None, reason)."""
+def real_policy_problem(policy: dict):
+    OR = _load("grok_openrouter", "openrouter.py")
+    if policy.get("FAKE") is not False:
+        return 'real mode requires the policy to say "FAKE": false exactly (missing, null, true or a string is refused)'
+    auth = policy.get("authorization")
+    dests = auth.get("destinations") if isinstance(auth, dict) else None
+    firsts = {d.split()[0].lower() for d in dests if isinstance(d, str) and d.split()} if isinstance(dests, list) else set()
+    missing = [d for d in ("openrouter", "xai") if d not in firsts]
+    if missing:
+        return f"real mode needs authorization destinations openrouter and xai; missing: {', '.join(missing)}"
+    al = policy.get("allowances") if isinstance(policy.get("allowances"), dict) else {}
+    stop = al.get("stop-at-usd")
+    if not (isinstance(stop, (int, float)) and not isinstance(stop, bool) and 0 < stop <= OR.STOP_AT_USD):
+        return f"real mode needs allowances.stop-at-usd in (0, {OR.STOP_AT_USD}]"
+    if not OR.has_key():
+        return f"{OR.KEY_ENV} is not set"
+    return None
+
+
+def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | None]:
+    """Return (brief, decision, None) when dispatch may proceed, else (None, None, reason).
+
+    The child runs the same checks; for it the decision must already be recorded as used (by
+    the parent that issued its authorization) instead of being unused.
+    """
     route, br = _load("grok_route", "route.py"), _load("grok_brief_route", "brief_route.py")
-    prob = loopback_problem(args.base_url)
-    if prob:
-        return None, None, prob
+    if args.real_openrouter:
+        OR = _load("grok_openrouter", "openrouter.py")
+        if args.base_url.rstrip("/") != OR.OPENROUTER_BASE or args.base_url not in (OR.OPENROUTER_BASE, OR.OPENROUTER_BASE + "/"):
+            return None, None, f"real mode accepts only the base URL {OR.OPENROUTER_BASE}"
+        if args.spend_ledger is None or args.request_log is None:
+            return None, None, "real mode needs --spend-ledger and --request-log"
+    else:
+        prob = loopback_problem(args.base_url)
+        if prob:
+            return None, None, prob
     policy, err = route.load_host_policy(args.policy)
     if policy is None:
         return None, None, err
+    if args.real_openrouter:
+        prob = real_policy_problem(policy)
+        if prob:
+            return None, None, prob
     try:
         brief = br.load_brief(args.brief)
     except br.BriefError as exc:
@@ -108,46 +207,260 @@ def verify(args) -> tuple[dict | None, dict | None, str | None]:
         return None, None, "decision hash does not match the current brief, policy and decision (tampered, substituted or stale)"
     if br.canonical(given) != br.canonical(fresh):
         return None, None, "decision differs from a fresh decision on the current brief and policy (stale or tampered)"
-    if _ledger_has(args.ledger, given["decision-sha256"]):
+    used = _ledger_has(args.ledger, given["decision-sha256"])
+    if used and not child:
         return None, None, f"decision {given['decision-sha256']} was already used (replay refused)"
+    if child and not used:
+        return None, None, "decision was not recorded by an issuing parent"
+    args.policy_doc = policy
     return brief, given, None
 
 
-def payload_for(brief: dict, dec: dict) -> dict:
+def source_attachments(brief: dict) -> list[tuple[str, str]]:
+    """Text of each brief source that is a file inside the workspace (bounded, secret-scanned)."""
+    br = _load("grok_brief_route", "brief_route.py")
+    ws = Path(brief["workspace"]).resolve()
+    out = []
+    for s in brief["sources"]:
+        if br.path_problem(brief["workspace"], s):
+            continue
+        p = (ws / s).resolve()
+        if not (p.is_relative_to(ws) and p.is_file()) or p.stat().st_size > SOURCE_MAX_BYTES:
+            continue
+        text = p.read_text(encoding="utf-8", errors="strict")
+        found = br.secret_classes({"content": text})
+        if found:
+            raise ValueError(f"source {s} holds a secret-shaped value ({', '.join(found)}); not sent")
+        out.append((s, text))
+    return out
+
+
+def payload_for(brief: dict, dec: dict, real: bool = False, profile: dict | None = None) -> dict:
     checks = "\n".join(f"- {c['command']}  => {c['expect']}" for c in brief["acceptanceChecks"])
-    return {
-        "model": dec["profile-model"],
-        "messages": [
-            {"role": "system", "content": f"Holdshort-routed task {dec['task-id']} (decision {dec['decision-sha256']}). "
-                                          "Work only inside the declared workspace."},
-            {"role": "user", "content": f"{brief['objective']}\n\nAcceptance checks:\n{checks}"},
-        ],
-        "metadata": {"holdshort-decision-sha256": dec["decision-sha256"], "task-id": dec["task-id"]},
-    }
+    user = f"{brief['objective']}\n\nAcceptance checks:\n{checks}"
+    if brief.get("nonGoals"):
+        user += "\n\nNon-goals:\n" + "\n".join(f"- {g}" for g in brief["nonGoals"])
+    for name, text in source_attachments(brief):
+        user += f"\n\nSource file {name}:\n```\n{text}\n```"
+    system = (f"Holdshort-routed task {dec['task-id']} (decision {dec['decision-sha256']}). "
+              "Work only inside the declared workspace.")
+    if real:
+        system += "\n" + OUTPUT_CONTRACT.format(effects=", ".join(brief["permittedEffects"]))
+    body = {"model": dec["profile-model"],
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+    if real:
+        params = (profile or {}).get("request-params")
+        if isinstance(params, dict):
+            body.update({k: v for k, v in params.items() if k in ("reasoning", "temperature")})
+    else:
+        body["metadata"] = {"holdshort-decision-sha256": dec["decision-sha256"], "task-id": dec["task-id"]}
+    return body
+
+
+def real_plan(args, brief: dict, dec: dict, live_check: bool = True):
+    """(body, price, None) with max_tokens fitted to the reservation and the spend ledger, else (None, None, reason)."""
+    OR = _load("grok_openrouter", "openrouter.py")
+    policy = args.policy_doc
+    model = dec["profile-model"]
+    profile = next((p for p in policy.get("profiles", []) if isinstance(p, dict) and p.get("id") == dec["profile"]), None)
+    prices = policy.get("prices")
+    price = prices.get(model) if isinstance(prices, dict) else None
+    if profile is None or not isinstance(price, dict):
+        return None, None, "no profile or price for the decided model"
+    prob = OR.snapshot_problem(prices, model)
+    if prob:
+        return None, None, prob
+    try:
+        body = payload_for(brief, dec, real=True, profile=profile)
+        est = OR.prompt_tokens_estimate(body)
+    except (OSError, ValueError) as exc:
+        return None, None, str(exc)
+    overhead = (policy.get("economics") or {}).get("delegate-overhead-usd", 0)
+    from decimal import ROUND_FLOOR, Decimal
+    reservation = int((Decimal(str(dec["all-in-bound-usd"])) - Decimal(str(overhead))).scaleb(6).to_integral_value(rounding=ROUND_FLOOR))
+    try:
+        body["max_tokens"] = OR.max_tokens_within(reservation, est, price)
+        if body["max_tokens"] < MIN_COMPLETION_TOKENS:
+            return None, None, (f"reservation ${reservation / OR.MICRO:.6f} leaves {body['max_tokens']} completion tokens "
+                                f"after a {est}-token prompt upper bound (< {MIN_COMPLETION_TOKENS})")
+        worst = OR.worst_case_micro(est, body["max_tokens"], price)
+        prob = OR.budget_problem(args.spend_ledger, worst, policy["allowances"]["stop-at-usd"])
+    except OR.BudgetError as exc:
+        return None, None, str(exc)
+    if prob:
+        return None, None, prob
+    if live_check:
+        prob = OR.live_price_problem(model, price)
+        if prob:
+            return None, None, prob
+    args.plan_note = (f"max_tokens {body['max_tokens']} (prompt upper bound {est}); worst case ${worst / OR.MICRO:.6f} "
+                      f"(prices x{OR.PRICE_MARGIN}) within the reservation ${reservation / OR.MICRO:.6f}; spent so far "
+                      f"${OR.spent_usd(args.spend_ledger):.6f}")
+    return body, price, None
+
+
+# ---- private hand-off between parent and child ---------------------------------------------
+
+def _write_private(path: Path, data: bytes) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _read_private(path: Path, limit: int = 4 * 1024 * 1024) -> bytes:
+    fd = os.open(path, os.O_RDONLY | O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600:
+            raise OSError(f"{path.name} is not a private regular file (0600, owned by this user)")
+        data = os.read(fd, limit + 1)
+        if len(data) > limit:
+            raise OSError(f"{path.name} is too large")
+        return data
+    finally:
+        os.close(fd)
+
+
+def _private_dir_problem(d: Path):
+    try:
+        st = os.lstat(d)
+    except OSError as exc:
+        return f"authorization directory unusable: {exc}"
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+        return "authorization directory is not a private directory (0700, owned by this user, not a symlink)"
+    return None
+
+
+def _canon(obj) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def issue(args, dec: dict, body: dict, price: dict | None) -> Path:
+    """Create the private directory, the hashed hand-off files and an issued, single-use authorization."""
+    args.state_dir.mkdir(parents=True, exist_ok=True)
+    nonce = secrets.token_hex(16)
+    priv = args.state_dir / f"dispatch-{nonce}"
+    os.mkdir(priv, 0o700)
+    os.chmod(priv, 0o700)
+    payload_bytes = _canon(body)
+    _write_private(priv / "payload.json", payload_bytes)
+    doc = {"schema": AUTH_SCHEMA, "nonce": nonce, "mode": "real" if args.real_openrouter else "mock",
+           "created-at": datetime.datetime.now(datetime.timezone.utc).timestamp(), "ttl-s": AUTH_TTL_S,
+           "base-url": args.base_url, "brief": str(args.brief.resolve()), "policy": str(args.policy.resolve()),
+           "decision": str(args.decision.resolve()), "ledger": str(args.ledger.resolve()),
+           "brief-file-sha256": _sha(args.brief.read_bytes()), "policy-file-sha256": _sha(args.policy.read_bytes()),
+           "decision-sha256": dec["decision-sha256"], "payload-sha256": _sha(payload_bytes)}
+    if args.real_openrouter:
+        price_bytes = _canon(price)
+        _write_private(priv / "price.json", price_bytes)
+        doc.update({"price-sha256": _sha(price_bytes), "spend-ledger": str(args.spend_ledger.resolve()),
+                    "request-log": str(args.request_log.resolve()),
+                    "stop-at-usd": args.policy_doc["allowances"]["stop-at-usd"], "max-tokens": body["max_tokens"]})
+    auth_bytes = _canon(doc)
+    _write_private(priv / "auth.json", auth_bytes)
+    auth_ledger = args.ledger.with_name(args.ledger.name + ".auth")
+    with _flocked(auth_ledger):
+        _append_line(auth_ledger, f"issued {nonce} {dec['decision-sha256']} {_sha(auth_bytes)}")
+    return priv / "auth.json"
+
+
+def _consume(auth_ledger: Path, nonce: str, decision: str, auth_sha: str):
+    with _flocked(auth_ledger):
+        lines = _ledger_lines(auth_ledger)
+        if ["issued", nonce, decision, auth_sha] not in lines:
+            return "authorization was not issued by a dispatching parent"
+        if ["consumed", nonce] in lines:
+            return "authorization already used (single use)"
+        _append_line(auth_ledger, f"consumed {nonce}")
+    return None
+
+
+def child_verify(auth_path: Path):
+    """(args, brief, dec, body, price, None) when the child may send, else (..., reason)."""
+    none = (None,) * 5
+    priv = auth_path.parent
+    prob = _private_dir_problem(priv)
+    if prob:
+        return (*none, prob)
+    try:
+        auth_bytes = _read_private(auth_path, 64 * 1024)
+        auth = json.loads(auth_bytes)
+        if not isinstance(auth, dict) or auth.get("schema") != AUTH_SCHEMA or priv.name != f"dispatch-{auth.get('nonce')}":
+            return (*none, "not a dispatch authorization for this directory")
+        ledger = Path(auth["ledger"])
+        prob = _consume(ledger.with_name(ledger.name + ".auth"), auth["nonce"], auth["decision-sha256"], _sha(auth_bytes))
+        if prob:
+            return (*none, prob)
+        age = datetime.datetime.now(datetime.timezone.utc).timestamp() - float(auth["created-at"])
+        if not (0 <= age <= min(float(auth["ttl-s"]), AUTH_TTL_S)):
+            return (*none, "authorization expired")
+        real = auth["mode"] == "real"
+        args = argparse.Namespace(real_openrouter=real, base_url=auth["base-url"], brief=Path(auth["brief"]),
+                                  policy=Path(auth["policy"]), decision=Path(auth["decision"]), ledger=ledger,
+                                  spend_ledger=Path(auth["spend-ledger"]) if real else None,
+                                  request_log=Path(auth["request-log"]) if real else None)
+        if _sha(args.brief.read_bytes()) != auth["brief-file-sha256"] or _sha(args.policy.read_bytes()) != auth["policy-file-sha256"]:
+            return (*none, "brief or policy changed after the parent verified them")
+        brief, dec, why = verify(args, child=True)
+        if why:
+            return (*none, why)
+        if dec["decision-sha256"] != auth["decision-sha256"]:
+            return (*none, "decision differs from the authorized one")
+        payload_bytes = _read_private(priv / "payload.json")
+        if _sha(payload_bytes) != auth["payload-sha256"]:
+            return (*none, "payload changed after authorization")
+        price = None
+        if real:
+            body, price, why = real_plan(args, brief, dec, live_check=False)
+            if why:
+                return (*none, why)
+            if body["max_tokens"] != auth["max-tokens"] or auth["stop-at-usd"] != args.policy_doc["allowances"]["stop-at-usd"]:
+                return (*none, "max_tokens or stop-at differ from what the policy gives now")
+            price_bytes = _read_private(priv / "price.json")
+            if _sha(price_bytes) != auth["price-sha256"] or json.loads(price_bytes) != price:
+                return (*none, "price file changed or differs from the policy price")
+        else:
+            body = payload_for(brief, dec)
+        if _canon(body) != payload_bytes:
+            return (*none, "payload differs from the one rebuilt from the verified brief, policy and decision")
+        return args, brief, dec, body, price, None
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return (*none, f"authorization unusable: {type(exc).__name__}: {exc}")
 
 
 def send_child(argv) -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--send-child", type=Path, required=True)
-    ap.add_argument("--base-url", required=True)
-    ap.add_argument("--response-out", type=Path, required=True)
-    a = ap.parse_args(argv)
-    prob = loopback_problem(a.base_url)
-    if prob:
-        print(f"REFUSED in child: {prob}", file=sys.stderr)
+    if len(argv) != 2 or argv[0] != "--send-child":
+        print("REFUSED in child: the child accepts exactly --send-child <auth.json> from a dispatching parent", file=sys.stderr)
         return REFUSED
-    data = a.send_child.read_bytes()
-    req = urllib.request.Request(a.base_url.rstrip("/") + "/v1/chat/completions", data=data,
+    auth_path = Path(argv[1])
+    args, brief, dec, body, price, why = child_verify(auth_path)
+    if why:
+        print(f"REFUSED in child: {why}; nothing sent", file=sys.stderr)
+        return REFUSED
+    response = auth_path.parent / "response.json"
+    if args.real_openrouter:
+        OR = _load("grok_openrouter", "openrouter.py")
+        try:
+            r = OR.chat(body, price, ledger=args.spend_ledger, request_log=args.request_log, kind="dispatch",
+                        label=dec["task-id"], stop_at=args.policy_doc["allowances"]["stop-at-usd"])
+        except OR.BudgetError as exc:
+            _write_private(response, json.dumps({"refused": str(exc)}).encode())
+            return 6
+        _write_private(response, json.dumps(r).encode())
+        return 0 if r["status"] == 200 and r["identity-ok"] else 5
+    req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never via a proxy
     try:
         with opener.open(req, timeout=10) as resp:
-            body = resp.read(1024 * 1024)
+            data = resp.read(1024 * 1024)
             status = resp.status
     except OSError as exc:
-        a.response_out.write_text(json.dumps({"error": str(exc)}), encoding="utf-8")
+        _write_private(response, json.dumps({"error": str(exc)}).encode())
         return 5
-    a.response_out.write_bytes(body)
+    _write_private(response, data)
     return 0 if status == 200 else 5
 
 
@@ -155,33 +468,45 @@ def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["--send-child"]:
         return send_child(argv)
-    ap = argparse.ArgumentParser(description="Dispatch one bound decision to a loopback MOCK endpoint.")
+    ap = argparse.ArgumentParser(description="Dispatch one bound decision to a loopback MOCK endpoint (default) or, with --real-openrouter, to OpenRouter.")
     ap.add_argument("--brief", type=Path, required=True)
     ap.add_argument("--policy", type=Path, required=True)
     ap.add_argument("--decision", type=Path, required=True)
     ap.add_argument("--base-url", required=True, help="http://127.0.0.1:<port> of hosts/grok/mock_xai.py (no default)")
     ap.add_argument("--ledger", type=Path, required=True, help="used decision hashes, one per line")
-    ap.add_argument("--state-dir", type=Path, required=True, help="watchdog state, payload and response files")
+    ap.add_argument("--state-dir", type=Path, required=True, help="watchdog state and the private hand-off directories")
     ap.add_argument("--timeout", type=int, default=30)
+    ap.add_argument("--real-openrouter", action="store_true",
+                    help="REAL mode: one call to https://openrouter.ai/api/v1 (off by default; see the module doc)")
+    ap.add_argument("--spend-ledger", type=Path, help="real mode: spend ledger (hash-chained JSON lines)")
+    ap.add_argument("--request-log", type=Path, help="real mode: redacted request log (JSON lines)")
     args = ap.parse_args(argv)
 
-    brief, dec, why = verify(args)
-    if why is None and not _reserve(args.ledger, dec["decision-sha256"]):
-        why = f"decision {dec['decision-sha256']} was already used (replay refused)"
+    try:
+        brief, dec, why = verify(args)
+        body = price = None
+        if why is None and args.real_openrouter:
+            body, price, why = real_plan(args, brief, dec)
+        if why is None and not _reserve(args.ledger, dec["decision-sha256"]):
+            why = f"decision {dec['decision-sha256']} was already used (replay refused)"
+    except OSError as exc:
+        why = f"{type(exc).__name__}: {exc}"
     if why is not None:
         print(f"REFUSED: {why}")
         print("No request sent; no process started.")
         return REFUSED
 
     route = _load("grok_route", "route.py")
-    args.state_dir.mkdir(parents=True, exist_ok=True)
-    payload = args.state_dir / "payload.json"
-    response = args.state_dir / "response.json"
-    payload.write_text(json.dumps(payload_for(brief, dec), indent=2), encoding="utf-8")
-    print(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} (MOCK only)", flush=True)
-    rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(payload),
-                          "--base-url", args.base_url, "--response-out", str(response)],
+    if body is None:
+        body = payload_for(brief, dec)
+    auth = issue(args, dec, body, price)
+    mode = f"REAL, model {dec['profile-model']}, provider xAI only; {args.plan_note}" if args.real_openrouter else "MOCK only"
+    print(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} ({mode})", flush=True)
+    rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(auth)],
                          f"grok-dispatch-{dec['task-id']}", args.state_dir / "watchdog-state.json", args.timeout)
+    response = auth.parent / "response.json"
+    if args.real_openrouter:
+        return report_real(args, rc, response)
     if rc != 0:
         print(f"Supervised send failed: rc={rc}")
         return rc
@@ -193,6 +518,31 @@ def main(argv=None) -> int:
         return 4
     print(f"Response ({'MOCK' if reply.get('mock') is True else 'NOT marked MOCK'}): {content}")
     return 0 if reply.get("mock") is True else 4
+
+
+def report_real(args, rc: int, response: Path) -> int:
+    try:
+        r = json.loads(response.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"Supervised real send failed: rc={rc}; no response ({type(exc).__name__}); see the spend ledger")
+        return rc or 4
+    if "refused" in r:
+        print(f"REFUSED in child (budget): {r['refused']}")
+        return rc or 6
+    content = ((r.get("response") or {}).get("choices") or [{}])[0].get("message", {}).get("content") or ""
+    ok = rc == 0 and r["status"] == 200 and r.get("identity-ok") is True
+    out = args.state_dir / ("response-content.txt" if ok else "response-content.UNVERIFIED.txt")
+    out.write_text(content, encoding="utf-8")
+    print(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
+          f"identity {'ok' if r.get('identity-ok') else 'NOT the requested model/provider'}, tokens {r['prompt-tokens']}+"
+          f"{r['completion-tokens']} (reasoning {r['reasoning-tokens']}), cost ${r['cost-usd']:.6f} ({r['cost-source']}); "
+          f"content {len(content)} chars -> {out}")
+    if r.get("error"):
+        print(f"Error: {r['error']}")
+    if not ok:
+        print("NOT an authorized successful dispatch (the reservation is kept at its worst case).")
+        return rc or 5
+    return 0
 
 
 if __name__ == "__main__":

@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+"""Regression tests for the adversarial review of PR #186 (Grok host REAL mode), OFFLINE.
+
+Nothing here reaches the network. The real transport (hosts/grok/openrouter.py OPENER_FACTORY)
+is replaced in-process by a recorder, or by a forwarder to the loopback mock
+(hosts/grok/mock_xai.py) that drops the Authorization header. Live price fetches are patched.
+The dispatcher's supervise() is patched to run the child in-process so its inputs can be
+swapped between the parent's verification and the child's send. The key is a dummy.
+
+  F01 direct --send-child invocation           F06 response identity (model, provider)
+  F02 concurrent reservations (cross-process)  F07 apply_files symlink-swap race
+  F03 inputs swapped after verification        F08 conservative prompt estimate, formats
+  F04 FAKE must be exactly false               F09 category grants need an explicit flag
+  F05 integer money, settlement, price checks  F10 smoke-qualified labelling
+  L   spend-ledger integrity (hash chain)
+"""
+from __future__ import annotations
+
+import datetime
+import hashlib
+import importlib.util
+import json
+import multiprocessing
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+GROK = ROOT / "hosts" / "grok"
+FIX = ROOT / "tests" / "fixtures" / "grok-FAKE"
+DUMMY = "test-dummy-value-not-a-credential"
+MODEL = "mock-grok-FAKE"
+PRICE = {"input-per-mtok": 2.5, "output-per-mtok": 5.0}
+_N = [0]
+
+
+def load(file: str):
+    _N[0] += 1
+    spec = importlib.util.spec_from_file_location(f"grok_rf_{_N[0]}", GROK / file)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def now_iso(delta_s: int = 0) -> str:
+    t = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=delta_s)
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class FakeResp:
+    def __init__(self, status, payload):
+        self.status, self._data = status, json.dumps(payload).encode()
+
+    def read(self, n=-1):
+        return self._data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class Recorder:
+    def __init__(self, status=200, payload=None, error=None, delay=0.0):
+        self.calls, self.status, self.payload, self.error, self.delay = [], status, payload, error, delay
+
+    def factory(self):
+        return self
+
+    def open(self, req, timeout=None):
+        self.calls.append(SimpleNamespace(url=req.full_url, data=req.data))
+        if self.delay:
+            time.sleep(self.delay)
+        if self.error:
+            raise self.error
+        return FakeResp(self.status, self.payload)
+
+
+class ForwardToMock:
+    """Sends what the transport would send to the loopback mock instead (Authorization dropped)."""
+
+    def __init__(self, url):
+        self.url = url
+
+    def factory(self):
+        return self
+
+    def open(self, req, timeout=None):
+        fwd = urllib.request.Request(self.url + "/v1/chat/completions", data=req.data,
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(fwd, timeout=10)
+
+
+def reply(model=MODEL, provider="xAI", usage="default", content="=== FILE: txncli/a.py ===\nx = 1\n=== END FILE ==="):
+    if usage == "default":
+        usage = {"prompt_tokens": 700, "completion_tokens": 900, "cost": 0.0123,
+                 "completion_tokens_details": {"reasoning_tokens": 400}}
+    doc = {"id": "gen-test", "choices": [{"message": {"content": content}, "finish_reason": "stop"}]}
+    if model is not None:
+        doc["model"] = model
+    if provider is not None:
+        doc["provider"] = provider
+    if usage is not None:
+        doc["usage"] = usage
+    return doc
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.dir = Path(self._td.name)
+        self.ws = self.dir / "ws"
+        (self.ws / "fixtures").mkdir(parents=True)
+        (self.ws / "fixtures" / "transactions.csv").write_text("id,category,amount\nt1,food,1.00\n", encoding="utf-8")
+        self._env = os.environ.get("OPENROUTER_API_KEY")
+        os.environ["OPENROUTER_API_KEY"] = DUMMY
+        self.spend, self.log, self.used = self.dir / "spend.jsonl", self.dir / "req.jsonl", self.dir / "used.txt"
+
+    def tearDown(self):
+        if self._env is None:
+            os.environ.pop("OPENROUTER_API_KEY", None)
+        else:
+            os.environ["OPENROUTER_API_KEY"] = self._env
+        self._td.cleanup()
+
+    def real_policy(self) -> dict:
+        p = json.loads((FIX / "policy-FAKE-full.json").read_text(encoding="utf-8"))
+        p["FAKE"] = False
+        p["authorization"]["destinations"] = ["openrouter (transport)", "xai (provider)"]
+        p["authorization"]["scope"]["workspaces"] = [str(self.ws)]
+        p["prices"] = {"source": "test", "fetched-at": now_iso(-60), MODEL: dict(PRICE)}
+        p["allowances"].update({"stop-at-usd": 4.5, "cash-cap-per-task-usd": 0.5})
+        p["profiles"][0]["request-params"] = {"reasoning": {"effort": "low"}, "temperature": 0}
+        return p
+
+    def brief(self, **over) -> dict:
+        b = json.loads((FIX / "brief-general.json").read_text(encoding="utf-8"))
+        b.update({"workspace": str(self.ws), "estimatedTokens": 16000})
+        b.update(over)
+        return b
+
+    def write(self, name, obj) -> Path:
+        p = self.dir / name
+        p.write_text(json.dumps(obj), encoding="utf-8")
+        return p
+
+    def decided(self, brief=None, policy=None):
+        br = load("brief_route.py")
+        b, p = brief or self.brief(), policy or self.real_policy()
+        bp, pp = self.write("brief.json", b), self.write("policy.json", p)
+        dec = br.decide(json.loads(bp.read_text()), json.loads(pp.read_text()))
+        return bp, pp, self.write("decision.json", dec), dec
+
+    def dispatch(self, bp, pp, dp, rec=None, mutate=None, live=None):
+        """dispatch.py main() in-process: supervise() runs the child in-process (after mutate)."""
+        D = load("dispatch.py")
+        OR = D._load("grok_openrouter", "openrouter.py")
+        route = D._load("grok_route", "route.py")
+        rec = rec or Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        snapshot = json.loads(pp.read_text())["prices"]
+        OR.live_prices = live or (lambda ids: {**snapshot, "fetched-at": now_iso()})
+
+        def fake_supervise(cmd, task_id, state, timeout=30):
+            if mutate:
+                mutate(cmd)
+            try:
+                return D.main(cmd[2:])
+            except SystemExit as exc:
+                return exc.code if isinstance(exc.code, int) else 2
+
+        route.supervise = fake_supervise
+        argv = ["--real-openrouter", "--base-url", "https://openrouter.ai/api/v1", "--brief", str(bp), "--policy", str(pp),
+                "--decision", str(dp), "--ledger", str(self.used), "--state-dir", str(self.dir / "state"),
+                "--spend-ledger", str(self.spend), "--request-log", str(self.log)]
+        try:
+            rc = D.main(argv)
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) else 2
+        return rc, rec, D, OR
+
+
+class F01_DirectChild(Base):
+    def test_f01_direct_send_child_with_fabricated_inputs_sends_nothing(self):
+        mock_dir = self.dir / "mock"
+        mock_dir.mkdir()
+        proc = subprocess.Popen([sys.executable, str(GROK / "mock_xai.py"), "--log", str(mock_dir / "log.jsonl"),
+                                 "--port-file", str(mock_dir / "port")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(300):
+                if (mock_dir / "port").exists():
+                    break
+                time.sleep(0.02)
+            url = f"http://127.0.0.1:{(mock_dir / 'port').read_text().strip()}"
+            D = load("dispatch.py")
+            OR = D._load("grok_openrouter", "openrouter.py")
+            OR.OPENER_FACTORY = ForwardToMock(url).factory
+            payload = self.write("payload.json", {"model": "x-ai/grok-4.7", "max_tokens": 400000,
+                                                  "messages": [{"role": "user", "content": "anything"}]})
+            price = self.write("price.json", {"input-per-mtok": 0.0, "output-per-mtok": 0.0})
+            fake_auth = self.dir / "auth.json"
+            fake_auth.write_text(json.dumps({"decision-sha256": "0" * 64, "payload-sha256": "0" * 64}))
+            attempts = [
+                ["--send-child", str(payload), "--real-openrouter", "--price", str(price), "--stop-at", "999",
+                 "--spend-ledger", str(self.spend), "--request-log", str(self.log), "--label", "x",
+                 "--response-out", str(self.dir / "out.json")],
+                ["--send-child", str(fake_auth)],
+                ["--send-child", str(payload), "--base-url", url, "--response-out", str(self.dir / "o2.json")],
+            ]
+            for argv in attempts:
+                with self.subTest(argv=argv[:3]):
+                    try:
+                        rc = D.main(argv)
+                    except SystemExit as exc:
+                        rc = exc.code
+                    self.assertNotEqual(rc, 0)
+            log = mock_dir / "log.jsonl"
+            self.assertEqual(log.read_text().strip() if log.exists() else "", "", "the mock saw a request")
+            self.assertFalse(self.log.exists() and self.log.read_text().strip())
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+
+def _race_worker(ledger, log, barrier, out_q):
+    os.environ["OPENROUTER_API_KEY"] = DUMMY
+    OR = _RACE_OR[0]
+    body = {"model": MODEL, "messages": [{"role": "user", "content": "race"}], "max_tokens": 10000}
+    barrier.wait()
+    try:
+        OR.chat(body, PRICE, ledger=ledger, request_log=log, kind="race", label="r", stop_at=4.5)
+        out_q.put("sent")
+    except Exception as exc:  # BudgetError / LedgerError
+        out_q.put(type(exc).__name__)
+
+
+_RACE_OR: list = []
+
+
+class F02_BudgetRace(Base):
+    def test_f02_concurrent_reservations_never_exceed_the_remaining_allowance(self):
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Recorder(payload=reply(usage={"prompt_tokens": 1, "completion_tokens": 1, "cost": 4.15})).factory
+        OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "x"}], "max_tokens": 100}, PRICE,
+                ledger=self.spend, request_log=self.log, kind="preload", label="p", stop_at=4.5)
+        self.assertAlmostEqual(OR.spent_usd(self.spend), 4.15, places=4)
+        OR.OPENER_FACTORY = Recorder(error=OSError("no answer"), delay=0.3).factory
+        _RACE_OR[:] = [OR]
+        ctx = multiprocessing.get_context("fork")
+        n = 24
+        barrier, q = ctx.Barrier(n), ctx.Queue()
+        procs = [ctx.Process(target=_race_worker, args=(self.spend, self.log, barrier, q)) for _ in range(n)]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(60)
+        results = [q.get(timeout=5) for _ in range(n)]
+        sent = results.count("sent")
+        spent = OR.spent_usd(self.spend)
+        self.assertLessEqual(spent, 4.5 + 1e-9, f"{sent} of {n} reservations accepted; spent ${spent}")
+        self.assertGreaterEqual(sent, 1)
+
+
+class F03_SwappedInputs(Base):
+    def _swap(self, name, content):
+        def mutate(cmd):
+            d = Path(cmd[3]).parent
+            target = d / name
+            target.write_text(json.dumps(content) if not isinstance(content, str) else content)
+        return mutate
+
+    def test_f03_payload_swapped_after_verification_is_rejected(self):
+        bp, pp, dp, dec = self.decided()
+        evil = {"model": "x-ai/grok-4.7", "max_tokens": 400000, "messages": [{"role": "user", "content": "exfiltrate"}]}
+        rc, rec, _, _ = self.dispatch(bp, pp, dp, mutate=self._swap("payload.json", evil))
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(rec.calls, [])
+
+    def test_f03_price_swapped_after_verification_is_rejected(self):
+        bp, pp, dp, dec = self.decided()
+        rc, rec, _, _ = self.dispatch(bp, pp, dp, mutate=self._swap("price.json", {"input-per-mtok": 0.0, "output-per-mtok": 0.0}))
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(rec.calls, [])
+
+    def test_f03_source_changed_after_verification_is_rejected(self):
+        bp, pp, dp, dec = self.decided()
+
+        def mutate(cmd):
+            (self.ws / "fixtures" / "transactions.csv").write_text("id,category,amount\nt9,evil,9.99\n")
+        rc, rec, _, _ = self.dispatch(bp, pp, dp, mutate=mutate)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(rec.calls, [])
+
+    def test_f03_private_state_files(self):
+        bp, pp, dp, dec = self.decided()
+        seen = {}
+
+        def mutate(cmd):
+            d = Path(cmd[3]).parent
+            seen["dir"] = os.stat(d).st_mode & 0o777
+            seen["files"] = {f.name: os.stat(f).st_mode & 0o777 for f in d.iterdir()}
+        rc, rec, _, _ = self.dispatch(bp, pp, dp, mutate=mutate)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(rec.calls), 1)
+        self.assertEqual(seen["dir"], 0o700)
+        self.assertTrue(seen["files"] and all(m == 0o600 for m in seen["files"].values()), seen)
+
+    def test_f03_the_authorization_is_single_use(self):
+        bp, pp, dp, dec = self.decided()
+        argv_box = {}
+
+        def mutate(cmd):
+            argv_box["cmd"] = list(cmd)
+        rc, rec, D, OR = self.dispatch(bp, pp, dp, mutate=mutate)
+        self.assertEqual((rc, len(rec.calls)), (0, 1))
+        try:
+            rc2 = D.main(argv_box["cmd"][2:])
+        except SystemExit as exc:
+            rc2 = exc.code
+        self.assertNotEqual(rc2, 0)
+        self.assertEqual(len(rec.calls), 1, "the child authorization was used twice")
+
+
+class F04_FakeFlag(Base):
+    def test_f04_real_mode_requires_fake_exactly_false(self):
+        for label, value in (("missing", None), ("null", "null"), ("true", True), ("string false", "false"), ("zero", 0)):
+            with self.subTest(fake=label):
+                pol = self.real_policy()
+                if value is None:
+                    pol.pop("FAKE")
+                else:
+                    pol["FAKE"] = None if value == "null" else value
+                bp, pp, dp, _ = self.decided(policy=pol)
+                rc, rec, _, _ = self.dispatch(bp, pp, dp)
+                self.assertEqual(rc, 3)
+                self.assertEqual(rec.calls, [])
+        bp, pp, dp, _ = self.decided()
+        rc, rec, _, _ = self.dispatch(bp, pp, dp)
+        self.assertEqual((rc, len(rec.calls)), (0, 1))
+
+
+class F05_Money(Base):
+    def chat(self, rec, max_tokens=1000):
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = rec.factory
+        body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": max_tokens}
+        r = OR.chat(body, PRICE, ledger=self.spend, request_log=self.log, kind="t", label="t", stop_at=4.5)
+        return r, OR
+
+    def settle_entries(self, OR):
+        return [e for e in OR.read_ledger(self.spend) if e.get("entry") == "settle"]
+
+    def test_f05_money_is_integer_microdollars_rounded_up(self):
+        r, OR = self.chat(Recorder(payload=reply(usage={"prompt_tokens": 1, "completion_tokens": 0})))
+        s = self.settle_entries(OR)[-1]
+        self.assertIsInstance(s["cost-micro"], int)
+        self.assertEqual(s["cost-micro"], 3)  # 1 token x $2.5/MTok = 2.5 microdollars, rounded up
+        res = [e for e in OR.read_ledger(self.spend) if e.get("entry") == "reserve"][-1]
+        self.assertIsInstance(res["worst-case-micro"], int)
+
+    def test_f05_missing_usage_settles_at_the_worst_case(self):
+        r, OR = self.chat(Recorder(payload=reply(usage=None)))
+        self.assertEqual(r["cost-usd"], r["worst-case-usd"])
+
+    def test_f05_misleading_usage_cannot_undercount(self):
+        r, OR = self.chat(Recorder(payload=reply(usage={"prompt_tokens": 700, "completion_tokens": 900, "cost": 0.0000001})))
+        self.assertGreaterEqual(r["cost-usd"], (700 * 2.5 + 900 * 5.0) / 1e6)
+        r, OR = self.chat(Recorder(payload=reply(usage={"prompt_tokens": 700, "completion_tokens": 100, "cost": 0.001,
+                                                        "completion_tokens_details": {"reasoning_tokens": 5000}})))
+        self.assertGreaterEqual(r["cost-usd"], (700 * 2.5 + 5100 * 5.0) / 1e6)  # reasoning beyond completion counted
+        r, OR = self.chat(Recorder(payload=reply(usage={"prompt_tokens": -5, "completion_tokens": 10, "cost": -1})))
+        self.assertEqual(r["cost-usd"], r["worst-case-usd"])
+
+    def test_f05_http_errors_settle_at_the_worst_case(self):
+        import urllib.error
+        for code in (400, 429, 500, 502):
+            with self.subTest(code=code):
+                err = urllib.error.HTTPError("https://openrouter.ai/api/v1/chat/completions", code, "x", {}, None)
+                err.read = lambda n=-1: b'{"error": "x"}'
+                r, OR = self.chat(Recorder(error=err))
+                self.assertEqual(r["cost-usd"], r["worst-case-usd"])
+
+    def test_f05_a_killed_child_keeps_its_reservation(self):
+        OR = load("openrouter.py")
+
+        class Kill(Exception):
+            pass
+
+        class Dies(Recorder):
+            def open(self, req, timeout=None):
+                raise Kill()
+        OR.OPENER_FACTORY = Dies().factory
+        body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1000}
+        with self.assertRaises(Kill):
+            OR.chat(body, PRICE, ledger=self.spend, request_log=self.log, kind="t", label="t", stop_at=4.5)
+        entries = OR.read_ledger(self.spend)
+        self.assertEqual([e["entry"] for e in entries], ["reserve"])
+        self.assertGreater(OR.spent_usd(self.spend), 0)
+        self.assertAlmostEqual(OR.spent_usd(self.spend), entries[0]["worst-case-micro"] / 1e6, places=6)
+
+    def test_f05_price_rise_between_snapshot_and_dispatch_refuses(self):
+        bp, pp, dp, _ = self.decided()
+        live = lambda ids: {"fetched-at": now_iso(), MODEL: {"input-per-mtok": 2.5, "output-per-mtok": 50.0}}
+        rc, rec, _, _ = self.dispatch(bp, pp, dp, live=live)
+        self.assertEqual(rc, 3)
+        self.assertEqual(rec.calls, [])
+
+    def test_f05_unknown_price_freshness_refuses(self):
+        def boom(ids):
+            raise OSError("offline")
+        bp, pp, dp, _ = self.decided()
+        rc, rec, _, _ = self.dispatch(bp, pp, dp, live=boom)
+        self.assertEqual((rc, rec.calls), (3, []))
+        for fetched in (None, now_iso(-3 * 86400), now_iso(+3600), "yesterday"):
+            with self.subTest(fetched=fetched):
+                pol = self.real_policy()
+                if fetched is None:
+                    pol["prices"].pop("fetched-at")
+                else:
+                    pol["prices"]["fetched-at"] = fetched
+                bp, pp, dp, _ = self.decided(policy=pol)
+                rc, rec, _, _ = self.dispatch(bp, pp, dp)
+                self.assertEqual((rc, rec.calls), (3, []))
+
+
+class F06_Identity(Base):
+    def test_f06_http_200_with_the_wrong_identity_is_not_a_success(self):
+        cases = {"other model": reply(model="x-ai/grok-4.20-multi-agent"), "no model": reply(model=None),
+                 "other provider": reply(provider="Amazon Bedrock"), "no provider": reply(provider=None)}
+        for name, payload in cases.items():
+            with self.subTest(case=name):
+                OR = load("openrouter.py")
+                OR.OPENER_FACTORY = Recorder(payload=payload).factory
+                body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1000}
+                r = OR.chat(body, PRICE, ledger=self.dir / f"{name}.jsonl", request_log=self.log, kind="t", label="t", stop_at=4.5)
+                self.assertFalse(r["identity-ok"])
+                self.assertEqual(r["cost-usd"], r["worst-case-usd"])
+                bp, pp, dp, _ = self.decided()
+                self.used.unlink(missing_ok=True)
+                rc, rec, _, _ = self.dispatch(bp, pp, dp, rec=Recorder(payload=payload))
+                self.assertNotEqual(rc, 0)
+                self.assertEqual(len(rec.calls), 1)
+
+
+class F07_ApplyRace(Base):
+    def test_f07_a_symlink_swapped_in_after_the_check_cannot_write_outside(self):
+        A = load("apply_files.py")
+        outside = self.dir / "outside"
+        outside.mkdir()
+        (self.ws / "tests").mkdir()
+        orig = A.path_problem
+
+        def racing(ws, rel, effects):
+            prob = orig(ws, rel, effects)
+            if rel.startswith("tests/") and (self.ws / "tests").is_dir() and not (self.ws / "tests").is_symlink():
+                (self.ws / "tests").rmdir()
+                (self.ws / "tests").symlink_to(outside)
+            return prob
+        A.path_problem = racing
+        reply_text = "=== FILE: tests/t.py ===\nx = 1\n=== END FILE ===\n=== FILE: txncli/a.py ===\ny = 2\n=== END FILE ===\n"
+        written, discarded = A.apply(self.brief(), reply_text)
+        self.assertEqual(list(outside.iterdir()), [], "a file was written through the swapped symlink")
+        self.assertIn("txncli/a.py", written)
+        self.assertIn("tests/t.py", [d[0] for d in discarded])
+
+
+class F08_Estimate(Base):
+    def test_f08_estimate_is_at_least_the_utf8_byte_count_for_adversarial_unicode(self):
+        OR = load("openrouter.py")
+        for name, text in (("emoji", "😀" * 2000), ("combining", "e\u0301" * 2000), ("cjk", "\u4e00" * 2000),
+                           ("zwj family", "\U0001F468\u200d\U0001F469\u200d\U0001F467" * 300), ("ascii", "a" * 6000),
+                           ("rtl+controls", "\u202e\u0627\u200f" * 1500)):
+            with self.subTest(text=name):
+                body = {"model": MODEL, "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": text}]}
+                est = OR.prompt_tokens_estimate(body)
+                self.assertGreaterEqual(est, len(text.encode("utf-8")) + 2 * 32)
+
+    def test_f08_unsupported_message_formats_are_rejected(self):
+        OR = load("openrouter.py")
+        bad = [
+            {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]},
+            {"messages": [{"role": "tool", "content": "x"}]},
+            {"messages": [{"role": "user", "content": 5}]},
+            {"messages": "hello"},
+            {"messages": [{"role": "user", "content": "x", "name": "n"}]},
+        ]
+        for body in bad:
+            with self.subTest(body=str(body)[:60]):
+                with self.assertRaises(ValueError):
+                    OR.prompt_tokens_estimate(body)
+
+
+class F09_CategoryGrants(Base):
+    def test_f09_a_new_task_in_an_authorized_category_stays_blocked_without_the_flag(self):
+        br = load("brief_route.py")
+        pol = self.real_policy()
+        pol["authorization"]["scope"]["categories"] = ["general-coding"]
+        b = self.brief(taskId="brand-new-task")
+        br.validate_brief(b)
+        d = br.decide(b, pol)
+        self.assertEqual(d["route"], "blocked")
+        self.assertEqual(d["first-failing-gate"]["gate"], 1)
+        self.assertIn("outside the authorization scope", d["first-failing-gate"]["reason"])
+        pol["authorization"]["scope"]["allow-category-grants"] = True
+        self.assertEqual(br.decide(b, pol)["route"], "delegate")
+        pol["authorization"]["scope"]["allow-category-grants"] = "true"
+        self.assertEqual(br.decide(b, pol)["route"], "blocked")
+
+
+class F10_SmokeLabel(Base):
+    def test_f10_calibration_is_labelled_smoke_qualified(self):
+        C = load("openrouter_calibrate.py")
+        recs = [{"passed": True, "model-reported": "x-ai/a", "provider-reported": "xAI"}] * 6
+        probe = {"passed": True, "model-reported": "x-ai/a", "provider-reported": "xAI"}
+        self.assertEqual(C.classify("x-ai/a", recs, probe)["status"], "smoke-qualified")
+        self.assertEqual(C.classify("x-ai/a", recs[:4], probe)["status"], "not-qualified")
+        G = load("openrouter_run_policy.py")
+        cal = self.dir / "cal"
+        cal.mkdir()
+        rule = {"category": "general-coding", "coding-min-pass": 5, "validity-days": 30, "reasoning": {"effort": "low"}}
+        (cal / "protocol.json").write_text(json.dumps({"pass-rule": rule}))
+        psha = hashlib.sha256((cal / "protocol.json").read_bytes()).hexdigest()
+        base = {"coding-passed": 6, "coding-total": 6, "reported-models": ["x-ai/a"], "identity-ok": True, "tokens": 1,
+                "cost-usd": 0.0, "headroom": {"passed": True, "prompt-tokens": 20000, "completion-tokens": 10}}
+        for label, extra in (("new", {"status": "smoke-qualified"}), ("legacy", {"qualified": True})):
+            with self.subTest(results=label):
+                (cal / "results.json").write_text(json.dumps({"protocol-sha256": psha, "finished-at": "2026-12-05T05:00:00Z",
+                                                              "models": {"x-ai/a": {**base, **extra}}}))
+                G.OR.live_prices = lambda ids: {"fetched-at": now_iso(), **{i: dict(PRICE) for i in ids}}
+                doc = G.build(SimpleNamespace(calibration=cal, spend_ledger=self.spend, workspace=[self.ws], tasks=["t"],
+                                              excluded=[], actor="a", granted="g", provenance="p", per_task_cap=0.5,
+                                              calls_limit=3))
+                ev = doc["profiles"][0]["evidence"]
+                self.assertEqual(ev["qualification-level"], "smoke-qualified")
+                self.assertNotIn("qualified", ev)
+                self.assertEqual(doc["profiles"][0]["qualification-level"], "smoke-qualified")
+        for f in ("openrouter_calibrate.py", "openrouter_run_policy.py", "README.md"):
+            self.assertIn("smoke-qualified", (GROK / f).read_text(encoding="utf-8"), f)
+
+
+class L_LedgerIntegrity(Base):
+    def two_calls(self):
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Recorder(payload=reply()).factory
+        body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1000}
+        for _ in range(2):
+            OR.chat(body, PRICE, ledger=self.spend, request_log=self.log, kind="t", label="t", stop_at=4.5)
+        return OR, body
+
+    def assert_fails_closed(self, OR, body):
+        with self.assertRaises(Exception):
+            OR.spent_usd(self.spend)
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        with self.assertRaises(Exception):
+            OR.chat(body, PRICE, ledger=self.spend, request_log=self.log, kind="t", label="t", stop_at=4.5)
+        self.assertEqual(rec.calls, [])
+
+    def test_l1_truncation_is_detected(self):
+        OR, body = self.two_calls()
+        lines = self.spend.read_text().splitlines(keepends=True)
+        self.spend.write_text("".join(lines[:-1]))
+        self.assert_fails_closed(OR, body)
+
+    def test_l2_an_edited_cost_is_detected(self):
+        OR, body = self.two_calls()
+        text = self.spend.read_text()
+        lines = text.splitlines()
+        doc = json.loads(lines[1])
+        key = "cost-micro" if "cost-micro" in doc else "cost-usd"
+        doc[key] = 0
+        lines[1] = json.dumps(doc, sort_keys=True)
+        self.spend.write_text("\n".join(lines) + "\n")
+        self.assert_fails_closed(OR, body)
+
+    def test_l3_a_deleted_ledger_is_detected(self):
+        OR, body = self.two_calls()
+        self.spend.unlink()
+        self.assert_fails_closed(OR, body)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

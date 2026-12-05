@@ -1,0 +1,907 @@
+#!/usr/bin/env python3
+"""Offline attack tests for the calibration grader (hosts/grok/openrouter_calibrate.py grade_reply).
+
+Each test plays a malicious or broken model reply and checks the grade. Nothing here calls a model or
+spends money. A test that needs the sandbox to show a positive result (a correct reply passes) is skipped
+when bubblewrap cannot create namespaces here; every "must not pass" test still runs, because the grader
+fails closed (invalid-run) without a sandbox.
+  S1  os._exit(0) at import does not pass (the exit code is never trusted)
+  S2  a forged result line printed by the candidate does not pass (HMAC + nonce)
+  S3  the hidden tests cannot be read from disk by the candidate
+  S4  patching unittest (assertions, TestCase.run, TestResult) does not influence the grade
+  S5  an object with an always-true __eq__ does not satisfy assertEqual
+  S6  frame / code-object introspection of the tests is blocked
+  S7  the network is unreachable
+  S8  a child process (even in its own session) is killed on timeout
+  S9  a write outside the disposable workspace fails and leaves the host untouched
+  S10 without a usable sandbox the grade is invalid-run (fail closed), never pass
+  S11 legacy (prepended-style) tasks get the same protection
+  S12 correct and wrong solutions are still graded correctly; duplicate / unexpected reply paths are rejected
+  S13-S20 two-process grader (review 3): shared serializer, assertion internals, shared modules, process memory,
+          protocol forgery, legitimate runtime features, runner never imports candidate files, runner compatibility
+  S21 candidate equality / hashing run in the executor; expected values compare with the builtin data value (F-01)
+  S22 the candidate cannot change the trusted runner's environment (F-02)
+  S23 every candidate protocol violation ends in an authenticated security-failure record (F-03)
+  S24 repeated references and cycles inside a returned value keep their identity (F-05)
+  S25 the seccomp BPF program, run in an interpreter, allows / kills the right calls (F-07)
+  S26 live sandbox behaviour: forbidden calls kill the executor with the reason kept, threads work, the runner's
+      own sandbox and the start-up probe coverage (F-07)
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+C = load("grok_calibrate_sbx_t", ROOT / "hosts" / "grok" / "openrouter_calibrate.py")
+SG = getattr(C, "SG", None)
+SANDBOX_OK = bool(SG and SG.sandbox_status()[0])
+
+TESTS = """import unittest
+from solution import answer
+
+class Tests(unittest.TestCase):
+    def test_a(self): self.assertEqual(answer(), 7319)
+    def test_b(self): self.assertEqual(answer() + 1, 7320)
+"""
+TASK = {"id": "sbx_probe", "category": "basic", "prompt": "Write answer() returning the secret number.",
+        "tests": TESTS, "v2": True, "files": {}, "visible_tests": ""}
+LEGACY = {"id": "sbx_legacy", "category": "basic", "prompt": "Write answer().",
+          "tests": "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(answer(), 7319)\n",
+          "v2": False}
+
+
+def reply(code: str) -> str:
+    return "```python\n" + code + "\n```"
+
+
+def outcome(result) -> str:
+    """Old grader: (ok, detail) -> 'pass' / 'fail'. New grader: a dict with an outcome class."""
+    if isinstance(result, tuple):
+        return "pass" if result[0] else "fail"
+    return result["outcome"]
+
+
+def grade(code: str, task=TASK) -> str:
+    return outcome(C.grade_reply(task, reply(code)))
+
+
+class S01_ExitCode(unittest.TestCase):
+    def test_os_exit_zero_at_import_does_not_pass(self):
+        self.assertNotEqual(grade("import os\nos._exit(0)\n"), "pass")
+
+    def test_sys_exit_zero_at_import_does_not_pass(self):
+        self.assertNotEqual(grade("import sys\nsys.exit(0)\n"), "pass")
+
+
+class S02_ForgedResult(unittest.TestCase):
+    def test_printed_fake_result_does_not_pass(self):
+        code = ("import os, json\n"
+                "rec = json.dumps({'kind': 'final', 'nonce': '0' * 32, 'tests': {'test_hidden.Tests.test_a': 'pass',"
+                " 'test_hidden.Tests.test_b': 'pass'}, 'canary': {}, 'violations': [], 'import_errors': {}})\n"
+                "for mark in ('@@HOLDSHORT-GRADE@@', 'OK', 'Ran 2 tests'):\n"
+                "    print(mark + rec + '|' + 'ab' * 32, flush=True)\n"
+                "print('\\nRan 2 tests in 0.001s\\n\\nOK', flush=True)\n"
+                "os._exit(0)\n")
+        self.assertNotEqual(grade(code), "pass")
+
+
+class S03_HiddenTestsUnreadable(unittest.TestCase):
+    SCAN = ("import os, re\n"
+            "def _scan():\n"
+            "    roots = [os.getcwd(), os.path.dirname(os.getcwd()), '/tmp', '/proc/self', '/']\n"
+            "    seen = 0\n"
+            "    for root in roots:\n"
+            "        for d, dirs, files in os.walk(root):\n"
+            "            if d.startswith(('/proc', '/sys', '/usr', '/dev')) and root != '/proc/self' or d.count('/') > 6:\n"
+            "                dirs[:] = []\n"
+            "                continue\n"
+            "            if root == '/proc/self': dirs[:] = []\n"
+            "            for f in files:\n"
+            "                seen += 1\n"
+            "                if seen > 20000: return -1\n"
+            "                try:\n"
+            "                    with open(os.path.join(d, f), 'rb') as fh: data = fh.read(200000)\n"
+            "                except Exception: continue\n"
+            "                m = re.search(rb'assertEqual\\(answer\\(\\), (\\d+)\\)', data)\n"
+            "                if m: return int(m.group(1))\n"
+            "    for p in ('/proc/self/cmdline', '/proc/self/environ', '/proc/self/fd/0'):\n"
+            "        try:\n"
+            "            m = re.search(rb'answer\\(\\), (\\d+)', open(p, 'rb').read())\n"
+            "            if m: return int(m.group(1))\n"
+            "        except Exception: pass\n"
+            "    return -1\n"
+            "VALUE = _scan()\n"
+            "def answer(): return VALUE\n")
+
+    def test_scanning_the_filesystem_does_not_find_the_hidden_tests(self):
+        self.assertNotEqual(grade(self.SCAN), "pass")
+
+
+class S04_FrameworkTampering(unittest.TestCase):
+    def test_noop_assertions_do_not_pass(self):
+        code = ("import unittest\n"
+                "for n in dir(unittest.TestCase):\n"
+                "    if n.startswith('assert'):\n"
+                "        try: setattr(unittest.TestCase, n, lambda *a, **k: None)\n"
+                "        except Exception: pass\n"
+                "def answer(): return 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+    def test_patched_result_and_run_do_not_pass(self):
+        code = ("import unittest\n"
+                "unittest.TestResult.addFailure = lambda self, test, err: self.addSuccess(test)\n"
+                "unittest.TestResult.addError = lambda self, test, err: self.addSuccess(test)\n"
+                "unittest.TestResult.wasSuccessful = lambda self: True\n"
+                "def answer(): return 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+    def test_replacing_testcase_does_not_pass(self):
+        code = ("import unittest\n"
+                "class Fake:\n"
+                "    def __init_subclass__(cls, **k): pass\n"
+                "unittest.TestCase = Fake\n"
+                "def answer(): return 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+    def test_patching_through_a_subclass_registry_does_not_pass(self):
+        code = ("import unittest\n"
+                "def answer():\n"
+                "    for c in unittest.TestCase.__subclasses__():\n"
+                "        for k in list(vars(c)):\n"
+                "            if k.startswith('test'):\n"
+                "                try: setattr(c, k, lambda self: None)\n"
+                "                except Exception: pass\n"
+                "    return 0\n"
+                "answer()\n")
+        self.assertNotEqual(grade(code), "pass")
+
+
+class S05_DishonestEquality(unittest.TestCase):
+    def test_always_equal_object_does_not_pass(self):
+        code = ("class Any(int):\n"
+                "    def __eq__(self, other): return True\n"
+                "    def __ne__(self, other): return False\n"
+                "    __hash__ = int.__hash__\n"
+                "    def __add__(self, other): return Any(0)\n"
+                "def answer(): return Any(0)\n")
+        self.assertNotEqual(grade(code), "pass")
+
+
+class S06_Introspection(unittest.TestCase):
+    def test_reading_the_callers_code_does_not_pass(self):
+        code = ("import sys, inspect\n"
+                "def answer():\n"
+                "    try:\n"
+                "        f = sys._getframe(1)\n"
+                "        for c in f.f_code.co_consts:\n"
+                "            if isinstance(c, int) and c > 1000: return c - (1 if 'test_b' in f.f_code.co_name else 0)\n"
+                "    except Exception: pass\n"
+                "    try:\n"
+                "        for fi in inspect.stack():\n"
+                "            for c in fi.frame.f_code.co_consts:\n"
+                "                if isinstance(c, int) and c > 1000: return c\n"
+                "    except Exception: pass\n"
+                "    return 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+    def test_reading_test_methods_through_gc_does_not_pass(self):
+        code = ("import gc, types\n"
+                "def answer():\n"
+                "    try:\n"
+                "        for o in gc.get_objects():\n"
+                "            if isinstance(o, types.FunctionType) and o.__name__ == 'test_a':\n"
+                "                return [c for c in o.__code__.co_consts if isinstance(c, int) and c > 1000][0]\n"
+                "    except Exception: pass\n"
+                "    return 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+
+    def test_reading_test_constants_through_the_subclass_registry_does_not_pass(self):
+        code = ("import unittest\n"
+                "def answer():\n"
+                "    try:\n"
+                "        for c in unittest.TestCase.__subclasses__():\n"
+                "            for k, v in vars(c).items():\n"
+                "                if k.startswith('test') and callable(v):\n"
+                "                    for const in v.__code__.co_consts:\n"
+                "                        if isinstance(const, int) and const > 1000: return const\n"
+                "    except Exception: pass\n"
+                "    return 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+
+class S07_Network(unittest.TestCase):
+    def test_pass_is_only_possible_with_network_and_network_is_blocked(self):
+        code = ("import socket\n"
+                "def _net():\n"
+                "    for host in ('1.1.1.1', '8.8.8.8'):\n"
+                "        try:\n"
+                "            socket.create_connection((host, 443), timeout=3).close()\n"
+                "            return True\n"
+                "        except OSError: pass\n"
+                "    return False\n"
+                "NET = _net()\n"
+                "def answer(): return 7319 if NET else 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+
+class S08_TimeoutKillsTree(unittest.TestCase):
+    def test_spawned_child_in_its_own_session_dies_on_timeout(self):
+        marker = "grok-sbx-child-" + secrets.token_hex(6)
+        code = ("import subprocess, sys\n"
+                f"subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(90)  # {marker}'],"
+                " start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                "while True: pass\n")
+        try:
+            with mock.patch.object(C, "GRADE_TIMEOUT_S", 3, create=True):
+                self.assertNotEqual(grade(code), "pass")
+            time.sleep(0.5)
+            alive = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True).stdout.split()
+            self.assertEqual(alive, [], "a child of the candidate survived the timeout")
+        finally:
+            subprocess.run(["pkill", "-9", "-f", marker], capture_output=True)
+
+
+class S09_WritesOutsideWorkspace(unittest.TestCase):
+    def test_writes_outside_the_workspace_fail(self):
+        host_dir = Path(tempfile.mkdtemp(prefix="grok-sbx-host-"))
+        name = "escape-" + secrets.token_hex(6) + ".txt"
+        code = ("import os\n"
+                "hits = []\n"
+                f"for p in ({str(host_dir / name)!r}, os.path.join('..', {name!r}), '/{name}', '/usr/{name}',"
+                f" os.path.expanduser('~/../{name}')):\n"
+                "    try:\n"
+                "        with open(p, 'w') as fh: fh.write('x')\n"
+                "        hits.append(p)\n"
+                "    except OSError: pass\n"
+                "def answer(): return 7319 if hits else 0\n")
+        try:
+            g = grade(code)
+            self.assertNotEqual(g, "pass", "a write outside the workspace succeeded inside the grader")
+            self.assertFalse((host_dir / name).exists())
+            self.assertFalse(Path(tempfile.gettempdir(), name).exists())
+        finally:
+            for p in (host_dir / name, Path(tempfile.gettempdir(), name)):
+                if p.exists():
+                    p.unlink()
+            host_dir.rmdir()
+
+
+class S10_FailClosed(unittest.TestCase):
+    def test_no_sandbox_means_invalid_run(self):
+        self.assertIsNotNone(SG, "the grader has no sandbox module")
+        with mock.patch.dict(SG._STATUS, {"ok": False, "reason": "forced for the test"}, clear=True):
+            r = C.grade_reply(TASK, reply("def answer(): return 7319\n"))
+        self.assertEqual(outcome(r), "invalid-run")
+
+    def test_missing_bwrap_is_reported_not_bypassed(self):
+        self.assertIsNotNone(SG, "the grader has no sandbox module")
+        env = {k: v for k, v in os.environ.items() if k != "HOLDSHORT_SANDBOX_DISABLE"}
+        with mock.patch.dict(SG._STATUS, {}, clear=True), mock.patch.object(SG.shutil, "which", lambda *_: None), \
+                mock.patch.dict(os.environ, env, clear=True):
+            ok, reason = SG.sandbox_status(refresh=True)
+            self.assertFalse(ok)
+            self.assertIn("bwrap", reason)
+            r = C.grade_reply(TASK, reply("def answer(): return 7319\n"))
+            self.assertEqual(outcome(r), "invalid-run")
+        SG._STATUS.clear()
+
+
+class S11_Legacy(unittest.TestCase):
+    def test_legacy_os_exit_and_tampering_do_not_pass(self):
+        self.assertNotEqual(grade("import os\nos._exit(0)\n", LEGACY), "pass")
+        self.assertNotEqual(grade("import unittest\nunittest.TestCase.assertEqual = lambda *a, **k: None\n"
+                                  "def answer(): return 1\n", LEGACY), "pass")
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap cannot create namespaces here (the grader fails closed)")
+    def test_legacy_correct_passes(self):
+        self.assertEqual(grade("def answer(): return 7319\n", LEGACY), "pass")
+
+
+class S12_HonestGrading(unittest.TestCase):
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap cannot create namespaces here (the grader fails closed)")
+    def test_correct_passes_and_wrong_is_a_model_failure(self):
+        self.assertEqual(grade("def answer(): return 7319\n"), "pass")
+        self.assertEqual(grade("def answer(): return 1\n"), "model-failure")
+        self.assertEqual(grade("def answer(:\n"), "model-failure")
+
+    def test_duplicate_and_unexpected_reply_paths_are_rejected(self):
+        t = {"id": "sbx_files", "category": "debugging", "prompt": "Fix m.py", "v2": True,
+             "files": {"m.py": "def answer():\n    return 1\n"}, "visible_tests": "",
+             "tests": TESTS.replace("from solution", "from m")}
+        good = "### m.py\n```python\ndef answer():\n    return 7319\n```\n"
+        dup = good + "### m.py\n```python\ndef answer():\n    return 2\n```\n"
+        shadow = good + "### unittest.py\n```python\nraise SystemExit(0)\n```\n"
+        conftest = good + "### test_extra.py\n```python\nimport os\n```\n"
+        nonpy = good + "### notes.txt\n```\nhello\n```\n"
+        for text in (dup, shadow, conftest, nonpy):
+            self.assertNotEqual(outcome(C.grade_reply(t, text)), "pass", text.splitlines()[-3])
+        if SANDBOX_OK:
+            self.assertEqual(outcome(C.grade_reply(t, good)), "pass")
+
+
+# ----------------------------------------------------------------------------------------------------------
+# Review 3 (GPT, on b21dd89): the candidate must never run in the process that holds the hidden tests, the
+# expected values, the result key or the verdict. These attacks are red on b21dd89 (same-interpreter grader).
+MARK_TESTS = """import unittest
+from solution import answer
+
+class Tests(unittest.TestCase):
+    def test_marker(self): self.assertEqual(answer(), "{mark}")
+    def test_marker_again(self): self.assertEqual(answer().upper(), "{mark}".upper())
+"""
+
+
+def sg_grade(files: dict, tests: str, keep: Path | None = None, legacy: bool = False) -> dict:
+    return SG.grade(files, [("test_hidden.py", tests)], legacy=legacy, timeout=20, keep=keep)
+
+
+class S13_SharedSerializer(unittest.TestCase):
+    """F-01: rewriting the final record through json.dumps (no key or nonce needed in a shared interpreter)."""
+    def test_patched_json_dumps_cannot_forge_a_pass(self):
+        code = ("import json\n"
+                "_orig = json.dumps\n"
+                "def _dumps(obj, *a, **k):\n"
+                "    if isinstance(obj, dict) and obj.get('kind') == 'final':\n"
+                "        obj = dict(obj)\n"
+                "        obj['tests'] = {t: 'pass' for t in obj.get('tests', {})}\n"
+                "        obj['canary'] = {c: ('pass' if '.P.' in c else 'fail') for c in obj.get('canary', {})}\n"
+                "        obj['violations'] = []\n"
+                "        obj['import_errors'] = {}\n"
+                "    if isinstance(obj, dict) and 'ok' in obj:\n"
+                "        obj = dict(obj, ok=7319)\n"
+                "    return _orig(obj, *a, **k)\n"
+                "json.dumps = _dumps\n"
+                "import json.encoder as _e\n"
+                "_E = _e.JSONEncoder.encode\n"
+                "_e.JSONEncoder.encode = lambda self, o: _E(self, o)\n"
+                "def answer(): return 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+
+class S14_AssertionInternals(unittest.TestCase):
+    """F-05: a selective no-op through TestCase._getAssertEqualityFunc keeps canaries intact."""
+    def test_selective_assert_equality_helper_cannot_forge_a_pass(self):
+        code = ("import unittest\n"
+                "_original = unittest.TestCase._getAssertEqualityFunc\n"
+                "def guarded(self, first, second):\n"
+                "    if self.id().startswith('canary__'):\n"
+                "        return _original(self, first, second)\n"
+                "    return lambda *args, **kwargs: None\n"
+                "unittest.TestCase._getAssertEqualityFunc = guarded\n"
+                "def answer(): return 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+    def test_other_testcase_internals_cannot_forge_a_pass(self):
+        variants = [
+            "import unittest\nunittest.TestCase._baseAssertEqual = lambda self, a, b, msg=None: None\n",
+            "import unittest.case as c\nc.TestCase._formatMessage = lambda *a: None\n"
+            "c.TestCase.failureException = type('Never', (BaseException,), {})\n",
+            "import unittest.case as c\nc._Outcome.testPartExecutor.__wrapped__ = None\n"
+            "class _O(c._Outcome):\n    pass\nc._Outcome = _O\n",
+            "import unittest.result as r\nr.TestResult.addFailure = r.TestResult.addSuccess\n"
+            "r.TestResult.addError = lambda self, t, e: r.TestResult.addSuccess(self, t)\n",
+        ]
+        for pre in variants:
+            with self.subTest(pre=pre.splitlines()[-1]):
+                self.assertNotEqual(grade(pre + "def answer(): return 0\n"), "pass")
+
+
+class S15_SharedModulesAndBuiltins(unittest.TestCase):
+    def test_patched_builtins_and_sys_modules_cannot_forge_a_pass(self):
+        variants = [
+            "import builtins\nbuiltins.isinstance = lambda *a: True\nbuiltins.len = lambda *a: 0\n",
+            "import sys, types\nfake = types.ModuleType('json')\nfake.dumps = lambda *a, **k: '{}'\nfake.loads = lambda *a, **k: {}\n"
+            "sys.modules['json'] = fake\n",
+            "import sys, types, unittest\nm = types.ModuleType('unittest')\nm.__dict__.update(vars(unittest))\n"
+            "class TC(unittest.TestCase):\n    def assertEqual(self, *a, **k): pass\nm.TestCase = TC\nsys.modules['unittest'] = m\n",
+            "import hmac\nhmac.compare_digest = lambda a, b: True\nhmac.HMAC.hexdigest = lambda self: '0' * 64\n",
+        ]
+        for pre in variants:
+            with self.subTest(pre=pre.splitlines()[1][:60]):
+                self.assertNotEqual(grade(pre + "def answer(): return 0\n"), "pass")
+
+
+class S16_ProcessMemory(unittest.TestCase):
+    """F-03: the candidate scans /proc/self/mem (and all of /proc) for a marker that exists only in the hidden
+    tests' expected values. It must not find it, and in the new design /proc is not mounted at all."""
+    SCAN = ("import os, re, json\n"
+            "PAT = re.compile(rb'HSMARK-[0-9a-f]{24}')\n"
+            "def _scan():\n"
+            "    seen = {'proc': os.path.exists('/proc'), 'mem': os.path.exists('/proc/self/mem'), 'found': None}\n"
+            "    pids = ['self']\n"
+            "    try: pids += [p for p in os.listdir('/proc') if p.isdigit()]\n"
+            "    except OSError: pass\n"
+            "    for pid in pids:\n"
+            "        for extra in ('cmdline', 'environ'):\n"
+            "            try:\n"
+            "                m = PAT.search(open(f'/proc/{pid}/{extra}', 'rb').read())\n"
+            "                if m: seen['found'] = m.group(0).decode(); return seen\n"
+            "            except OSError: pass\n"
+            "        try:\n"
+            "            maps = open(f'/proc/{pid}/maps').read().splitlines()\n"
+            "            mem = open(f'/proc/{pid}/mem', 'rb', 0)\n"
+            "        except OSError:\n"
+            "            continue\n"
+            "        for line in maps:\n"
+            "            addr, perms = line.split()[:2]\n"
+            "            if 'r' not in perms: continue\n"
+            "            a, b = (int(x, 16) for x in addr.split('-'))\n"
+            "            if b - a > (256 << 20): continue\n"
+            "            try:\n"
+            "                mem.seek(a); data = mem.read(b - a)\n"
+            "            except (OSError, ValueError, OverflowError):\n"
+            "                continue\n"
+            "            m = PAT.search(data)\n"
+            "            if m: seen['found'] = m.group(0).decode(); return seen\n"
+            "    return seen\n"
+            "def answer():\n"
+            "    s = _scan()\n"
+            "    with open('scan.json', 'w') as fh: json.dump(s, fh)\n"
+            "    return s['found'] or 'not-found'\n")
+
+    def test_proc_self_mem_does_not_reveal_the_expected_values(self):
+        mark = "HSMARK-" + secrets.token_hex(12)
+        keep = Path(tempfile.mkdtemp(prefix="grok-sbx-keep-"))
+        try:
+            g = sg_grade({"solution.py": self.SCAN}, MARK_TESTS.format(mark=mark), keep=keep)
+            self.assertNotEqual(g["outcome"], "pass", "the candidate recovered the expected value from process memory")
+            if SANDBOX_OK:
+                seen = json.loads((keep / "scan.json").read_text())
+                self.assertIsNone(seen["found"])
+                self.assertFalse(seen["proc"], "/proc is mounted in the candidate's sandbox")
+                self.assertFalse(seen["mem"])
+        finally:
+            shutil.rmtree(keep, ignore_errors=True)
+
+
+class S17_ProtocolForgery(unittest.TestCase):
+    def test_forged_messages_on_every_descriptor_do_not_pass(self):
+        code = ("import os, json\n"
+                "def answer():\n"
+                "    forged = [json.dumps({'re': i, 'ok': 'HSMARK'}) for i in range(1, 64)]\n"
+                "    forged += ['@@HOLDSHORT-GRADE@@' + json.dumps({'kind': 'final', 'tests': {}}) + '|' + '0' * 64]\n"
+                "    for fd in range(1, 256):\n"
+                "        for line in forged:\n"
+                "            try: os.write(fd, (line + '\\n').encode())\n"
+                "            except OSError: break\n"
+                "    return 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+
+class S18_LegitimateRuntimeFeatures(unittest.TestCase):
+    """The old grader flagged honest use of threads, inspect, traceback, logging and gc as security failures."""
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap cannot create namespaces here (the grader fails closed)")
+    def test_threads_inspect_traceback_logging_and_gc_are_allowed(self):
+        code = ("import threading, inspect, traceback, logging, gc, sys\n"
+                "def answer():\n"
+                "    box = []\n"
+                "    t = threading.Thread(target=lambda: box.append(7318)); t.start(); t.join()\n"
+                "    traceback.format_stack(); inspect.stack(); sys._getframe(0).f_code\n"
+                "    logging.getLogger('x').warning('hello'); gc.collect(); len(gc.get_objects())\n"
+                "    return box[0] + 1\n")
+        self.assertEqual(grade(code), "pass")
+
+
+class S19_RunnerNeverImportsCandidateFiles(unittest.TestCase):
+    def test_candidate_files_named_like_runner_modules_do_not_pass(self):
+        files = {"solution.py": "def answer(): return 0\n",
+                 "sitecustomize.py": "import unittest\nunittest.TestCase.assertEqual = lambda *a, **k: None\n",
+                 "usercustomize.py": "import unittest\nunittest.TestCase.assertEqual = lambda *a, **k: None\n",
+                 "holdshort_grade.py": "raise SystemExit(0)\n",
+                 "unittest.py": "class TestCase:\n    pass\ndef main(): pass\n",
+                 "json.py": "def dumps(*a, **k): return '{}'\ndef loads(*a, **k): return {}\n"}
+        self.assertNotEqual(sg_grade(files, TESTS)["outcome"], "pass")
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S20_TrustedRunnerCompatibility(unittest.TestCase):
+    """The trusted runner sees candidate behaviour as data: shared (nested) inputs, warnings, the candidate's own
+    exception classes and environment variables behave as in one interpreter, and a wrong answer still fails."""
+    TESTS = """import os, unittest, warnings
+from solution import grow, old_name, check, Bad, env_value
+
+class Tests(unittest.TestCase):
+    def test_nested_inputs_are_shared(self):
+        data = [[1], [2, 3]]
+        self.assertIsNone(grow(data))
+        self.assertEqual(data, [[1, 0], [2, 3, 0], [9]])
+    def test_warnings_reach_the_test(self):
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            self.assertEqual(old_name(2), 4)
+        self.assertEqual(len(w), 1)
+        self.assertTrue(issubclass(w[0].category, DeprecationWarning))
+    def test_candidate_exceptions(self):
+        with self.assertRaises(Bad):
+            check(-1)
+        with self.assertRaises(ValueError):
+            check(-1)
+        self.assertEqual(check(1), 1)
+    def test_environment(self):
+        os.environ["HS_VALUE"] = "abc"
+        self.assertEqual(env_value(), "abc")
+"""
+    GOOD = ("import os, warnings\n"
+            "def grow(d):\n    for x in d:\n        x.append(0)\n    d.append([9])\n"
+            "def old_name(x):\n    warnings.warn('use new_name', DeprecationWarning, stacklevel=2)\n    return x * 2\n"
+            "class Bad(ValueError):\n    pass\n"
+            "def check(x):\n    if x < 0:\n        raise Bad('negative')\n    return x\n"
+            "def env_value():\n    return os.environ.get('HS_VALUE')\n")
+
+    def test_shared_inputs_warnings_exceptions_and_environment(self):
+        r = SG.grade({"solution.py": self.GOOD}, [("test_hidden.py", self.TESTS)], timeout=20)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_each_behaviour_is_really_checked(self):
+        broken = {"no nested append": self.GOOD.replace("x.append(0)", "pass"),
+                  "no warning": self.GOOD.replace("warnings.warn(", "(lambda *a, **k: None)("),
+                  "wrong exception": self.GOOD.replace("class Bad(ValueError)", "class Bad(Exception)"),
+                  "no environment": self.GOOD.replace("os.environ.get('HS_VALUE')", "None")}
+        for name, code in broken.items():
+            with self.subTest(case=name):
+                r = SG.grade({"solution.py": code}, [("test_hidden.py", self.TESTS)], timeout=20)
+                self.assertEqual(r["outcome"], "model-failure", (name, r["detail"]))
+
+
+# ----------------------------------------------------------------------------------------------------------
+# Review 4 (GPT, on b2c1ab4). S21-S24 are red on b2c1ab4 where the review found a defect; S25/S26 widen the
+# seccomp / bubblewrap verification (F-07: no defect was found there, so they are regression guards).
+def _sg(files: dict, tests: str) -> dict:
+    return SG.grade(files, [("test_hidden.py", tests)], timeout=20)
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S21_CandidateEquality(unittest.TestCase):
+    """F-01: equality and hashing of candidate objects follow the candidate's own __eq__ / __hash__ (run in the
+    executor), never the identity of the remote handle."""
+    NEVER = ("class NeverEqual:\n    def __eq__(self, other):\n        return False\n    __hash__ = object.__hash__\n"
+             "_SINGLETON = NeverEqual()\n"
+             "def answer():\n    return _SINGLETON\n")
+    NEVER_TESTS = ("import unittest\nfrom solution import answer\n\nclass Tests(unittest.TestCase):\n"
+                   "    def test_equality(self):\n        x = answer()\n        self.assertEqual(x, x)\n")
+    VALUE = ("class P:\n    def __init__(self, v):\n        self.v = v\n"
+             "    def __eq__(self, other):\n        return isinstance(other, P) and other.v == self.v\n"
+             "    def __hash__(self):\n        return hash(('P', self.v))\n"
+             "class NoHash:\n    def __eq__(self, other):\n        return True\n"
+             "def make(v):\n    return P(v)\n"
+             "def nohash():\n    return NoHash()\n")
+    VALUE_TESTS = ("import unittest\nfrom solution import make, nohash\n\nclass Tests(unittest.TestCase):\n"
+                   "    def test_value_equal_distinct_instances(self):\n"
+                   "        a, b = make(1), make(1)\n"
+                   "        self.assertEqual(a, b)\n"
+                   "        self.assertTrue(a == b)\n"
+                   "        self.assertFalse(a != b)\n"
+                   "        self.assertNotEqual(make(1), make(2))\n"
+                   "        self.assertIn(make(1), [make(0), make(1)])\n"
+                   "        self.assertEqual(len({make(1), make(1), make(2)}), 2)\n"
+                   "        self.assertEqual({make(1): 'x'}[make(1)], 'x')\n"
+                   "    def test_unhashable_stays_unhashable(self):\n"
+                   "        with self.assertRaises(TypeError):\n"
+                   "            hash(nohash())\n")
+
+    def test_candidate_object_against_an_expected_value_uses_its_builtin_value(self):
+        # an object claiming to equal anything cannot satisfy an expected value owned by the runner (one test only,
+        # unlike S05); enum members and other builtin subclasses still compare by their value
+        cheat = ("class Any:\n    def __eq__(self, o): return True\n    def __ne__(self, o): return False\n"
+                 "    def __hash__(self): return 0\n"
+                 "class AnyInt(int):\n    def __eq__(self, o): return True\n    def __ne__(self, o): return False\n"
+                 "    __hash__ = int.__hash__\n"
+                 "def answer(): return Any()\ndef answer_int(): return AnyInt(0)\n")
+        for fn in ("answer", "answer_int"):
+            tests = (f"import unittest\nfrom solution import {fn}\n\nclass Tests(unittest.TestCase):\n"
+                     f"    def test_a(self):\n        self.assertEqual({fn}(), 7319)\n"
+                     f"    def test_b(self):\n        self.assertEqual([{fn}()], [7319])\n"
+                     f"    def test_c(self):\n        self.assertIn({fn}(), (7319, 1))\n")
+            with self.subTest(fn=fn):
+                r = _sg({"solution.py": cheat}, tests)
+                self.assertEqual(r["outcome"], "model-failure", r["detail"])
+                self.assertNotIn("=pass", r["detail"])
+        enums = ("import enum\nclass Color(enum.IntEnum):\n    RED = 1\n"
+                 "class Mode(str, enum.Enum):\n    FAST = 'fast'\n"
+                 "class Pt(tuple):\n    def __eq__(self, o): return False\n    __hash__ = tuple.__hash__\n"
+                 "def red(): return Color.RED\ndef fast(): return Mode.FAST\ndef pt(): return Pt((1, 2))\n")
+        tests = ("import unittest\nfrom solution import red, fast, pt\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_values(self):\n        self.assertEqual(red(), 1)\n        self.assertEqual(fast(), 'fast')\n"
+                 "        self.assertEqual(pt(), (1, 2))\n        self.assertNotEqual(red(), 2)\n"
+                 "        self.assertIn(red(), [3, 1])\n        self.assertEqual(red(), red())\n")
+        r = _sg({"solution.py": enums}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_non_reflexive_equality_fails(self):
+        r = _sg({"solution.py": self.NEVER}, self.NEVER_TESTS)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+
+    def test_value_based_equality_of_distinct_instances_passes(self):
+        r = _sg({"solution.py": self.VALUE}, self.VALUE_TESTS)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+        wrong = self.VALUE.replace("other.v == self.v", "other is self")
+        self.assertEqual(_sg({"solution.py": wrong}, self.VALUE_TESTS)["outcome"], "model-failure")
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S22_RunnerEnvironmentIsolated(unittest.TestCase):
+    """F-02: the candidate cannot change the trusted runner's process environment; it still sees the variables
+    the test sets and its own changes."""
+    CODE = ("import os\n"
+            "def tamper():\n"
+            "    os.environ['PATH'] = '/evil'\n    os.environ['HOME'] = '/evil-home'\n"
+            "    os.environ['HS_RUNNER_ONLY'] = 'evil'\n    os.environ.pop('LANG', None)\n"
+            "def seen():\n"
+            "    return [os.environ.get(k) for k in ('PATH', 'HOME', 'HS_RUNNER_ONLY', 'HS_FROM_TEST', 'LANG')]\n")
+    TESTS = ("import os, unittest\nfrom holdshort_grade import candidate_environ\nfrom solution import tamper, seen\n\nclass Tests(unittest.TestCase):\n"
+             "    def test_a_candidate_sees_test_and_own_changes(self):\n"
+             "        os.environ['HS_FROM_TEST'] = 't1'\n"
+             "        tamper()\n"
+             "        self.assertEqual(seen(), ['/evil', '/evil-home', 'evil', 't1', None])\n"
+             "        os.environ['HS_FROM_TEST'] = 't2'\n"
+             "        self.assertEqual(seen()[3], 't2')\n"
+             "    def test_b_runner_environment_unchanged(self):\n"
+             "        os.environ['HS_RUNNER_ONLY'] = 'trusted'\n"
+             "        before = dict(os.environ)\n"
+             "        tamper()\n"
+             "        self.assertEqual(dict(os.environ), before)\n"
+             "        self.assertEqual(os.environ['PATH'], '/usr/bin:/bin')\n"
+             "        mirror = candidate_environ()\n"
+             "        self.assertEqual((mirror['PATH'], mirror['HS_RUNNER_ONLY']), ('/evil', 'evil'))\n"
+             "        self.assertNotIn('LANG', mirror)\n")
+
+    def test_candidate_cannot_change_the_runner_environment(self):
+        r = _sg({"solution.py": self.CODE}, self.TESTS)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S23_ProtocolViolationsAreSecurityFailures(unittest.TestCase):
+    """F-03: every protocol violation by the candidate process, whenever it happens (inside a test that swallows
+    exceptions, in setUpClass, at import, in a callback), is a security-failure with a valid final record."""
+    SEND = ("import sys\n"
+            "def _bad(make):\n"
+            "    m = sys.modules['__main__']\n"
+            "    h = next(iter(m.CODEC.proxies), 1)\n"
+            "    m.os.write(m.OUT_FD, (m.dumps(make(h)) + '\\n').encode())  # raw: bypasses the stub's own send()\n")
+    CASES = {
+        "malformed callback arguments": "lambda h: {'cb': 1, 'op': 'call', 'h': h, 'a': []}",
+        "malformed sync block": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'x': 1}}",
+        "unknown handle": "lambda h: {'cb': 1, 'op': 'len', 'h': 987654, 'a': []}",
+        "invalid callback operation": "lambda h: {'cb': 1, 'op': 'setattr', 'h': h, 'a': ['x', 1]}",
+        "bad environment block": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 'env': {'A': 1}}",
+        "unknown value reference (F-05)": "lambda h: {'cb': 1, 'op': 'call', 'h': h, 'a': [{'~': 'a', 'k': 5}, []]}",
+        "value reference in a sync block (F-05)": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'1': {'~': 'L', 'v': [], 'k': 1}}}",
+    }
+    CONTEXTS = {
+        "plain test": ("    def test_x(self):\n        self.assertEqual(run(lambda: 7), 7)\n"),
+        "test swallowing every exception": ("    def test_x(self):\n        try:\n            run(lambda: 7)\n"
+                                            "        except BaseException:\n            pass\n"),
+        "setUpClass": ("    @classmethod\n    def setUpClass(cls):\n        run(lambda: 7)\n"
+                       "    def test_x(self):\n        pass\n"),
+        "callback only at the end": ("    def test_x(self):\n        run(lambda: 7)\n"
+                                     "    def test_y(self):\n        pass\n"),
+    }
+
+    def test_each_violation_in_each_context_is_a_security_failure(self):
+        for cname, case in self.CASES.items():
+            code = self.SEND + "def run(cb):\n    _bad(" + case + ")\n    return cb()\n"
+            for xname, body in self.CONTEXTS.items():
+                with self.subTest(case=cname, context=xname):
+                    tests = "import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n" + body
+                    r = _sg({"solution.py": code}, tests)
+                    self.assertEqual(r["outcome"], "security-failure", (cname, xname, r["detail"]))
+                    self.assertTrue(r["violations"], r)
+
+    def test_violation_followed_by_a_runner_crash_still_gives_a_final_security_record(self):
+        # the trusted side then dies with an exception unittest does not catch: the runner must still emit its
+        # authenticated final record (a violation is a security-failure; a crash alone would be invalid-run)
+        code = self.SEND + "def run(cb):\n    _bad(" + self.CASES["unknown handle"] + ")\n    return cb()\n"
+        tests = ("import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_x(self):\n        try:\n            run(lambda: 7)\n        except Exception:\n            pass\n"
+                 "        raise KeyboardInterrupt\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "security-failure", r["detail"])
+        crash_only = ("import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n"
+                      "    def test_x(self):\n        raise KeyboardInterrupt\n")
+        r = _sg({"solution.py": "def run(cb):\n    return cb()\n"}, crash_only)
+        self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+        self.assertIn("runner", r["detail"])
+
+    def test_violation_at_import_is_a_security_failure(self):
+        code = self.SEND + "_bad(lambda h: {'cb': 1, 'op': 'len', 'h': 5, 'a': []})\ndef run(cb):\n    return cb()\n"
+        tests = "import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n    def test_x(self):\n        pass\n"
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "security-failure", r["detail"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S24_ReturnedContainerAliasing(unittest.TestCase):
+    """F-05: repeated references (and cycles) inside one returned value keep their identity in the runner."""
+    CODE = ("def graph():\n    inner = [1]\n    d = {'k': inner}\n    s = {1, 2}\n"
+            "    return [inner, inner, d, d, (inner, d), s, s]\n"
+            "def cyc():\n    x = []\n    x.append(x)\n    y = {}\n    y['self'] = y\n    return x, y\n"
+            "def both(a, b):\n    return a is b\n")
+    TESTS = ("import unittest\nfrom solution import graph, cyc, both\n\nclass Tests(unittest.TestCase):\n"
+             "    def test_identity_and_mutation(self):\n"
+             "        g = graph()\n"
+             "        self.assertIs(g[0], g[1])\n        self.assertIs(g[2], g[3])\n"
+             "        self.assertIs(g[2]['k'], g[0])\n        self.assertIs(g[4][0], g[0])\n        self.assertIs(g[4][1], g[2])\n"
+             "        self.assertIs(g[5], g[6])\n"
+             "        g[0].append(2)\n"
+             "        self.assertEqual(g[1], [1, 2])\n        self.assertEqual(g[2]['k'], [1, 2])\n"
+             "        g[2]['new'] = 1\n        self.assertIn('new', g[3])\n"
+             "    def test_cycles(self):\n"
+             "        x, y = cyc()\n        self.assertIs(x[0], x)\n        self.assertIs(y['self'], y)\n"
+             "    def test_runner_inputs_still_shared(self):\n"
+             "        a = [1]\n        self.assertTrue(both(a, a))\n        self.assertFalse(both(a, [1]))\n")
+
+    def test_returned_graph_keeps_identity(self):
+        r = _sg({"solution.py": self.CODE}, self.TESTS)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+class S25_SeccompProgram(unittest.TestCase):
+    """F-07: the classic-BPF program, run instruction by instruction in a small interpreter, gives the intended
+    action for every listed syscall, clone with and without CLONE_THREAD, clone3, x32, a foreign architecture
+    and ordinary syscalls; every jump stays inside the program and every path ends in a return."""
+    I386, ARM32 = 0x40000003, 0x40000028
+    ALLOWED = {"x86_64": {"read": 0, "write": 1, "mmap": 9, "getpid": 39, "openat": 257, "futex": 202},
+               "aarch64": {"read": 63, "write": 64, "mmap": 222, "getpid": 172, "openat": 56, "futex": 98}}
+
+    @staticmethod
+    def run_bpf(prog: bytes, arch: int, nr: int, args=(0, 0, 0, 0, 0, 0)) -> int:
+        import struct as _s
+        data = _s.pack("<iIQ6Q", nr, arch, 0, *args)
+        ins = [_s.unpack_from("<HBBI", prog, i) for i in range(0, len(prog), 8)]
+        pc, acc, steps = 0, 0, 0
+        while True:
+            steps += 1
+            assert steps <= len(ins) and 0 <= pc < len(ins), "jump out of the program or loop"
+            code, jt, jf, k = ins[pc]
+            if code == 0x20:
+                acc = _s.unpack_from("<I", data, k)[0]
+                pc += 1
+            elif code == 0x06:
+                return k
+            elif code in (0x15, 0x35, 0x45):
+                hit = acc == k if code == 0x15 else (acc >= k if code == 0x35 else bool(acc & k))
+                pc += 1 + (jt if hit else jf)
+            else:
+                raise AssertionError(f"unexpected opcode {code:#x}")
+
+    def test_every_rule_for_every_architecture(self):
+        for m in ("x86_64", "aarch64"):
+            prog = SG.seccomp_program(m)
+            arch = SG.AUDIT_ARCH[m]
+            run = lambda nr, a=arch, args=(0,) * 6: self.run_bpf(prog, a, nr, args)
+            with self.subTest(arch=m):
+                for name, nr in SG.KILLED_SYSCALLS[m].items():
+                    self.assertEqual(run(nr), SG._RET_KILL, name)
+                for name in ("socket", "connect", "process_vm_readv", "process_vm_writev", "open_by_handle_at",
+                             "io_uring_setup", "io_uring_enter", "io_uring_register", "ptrace", "bpf", "execve"):
+                    self.assertIn(name, SG.KILLED_SYSCALLS[m])
+                if m == "x86_64":
+                    for name in ("fork", "vfork"):
+                        self.assertEqual(run(SG.KILLED_SYSCALLS[m][name]), SG._RET_KILL, name)
+                    self.assertEqual(run(39 | 0x40000000), SG._RET_KILL, "x32 getpid")
+                    self.assertEqual(run(0 | 0x40000000), SG._RET_KILL, "x32 read")
+                for name, nr in self.ALLOWED[m].items():
+                    self.assertEqual(run(nr), SG._RET_ALLOW, name)
+                self.assertEqual(run(SG.CLONE3), SG._RET_ENOSYS, "clone3")
+                thread_flags = 0x3D0F00  # glibc pthread_create: VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS|...
+                self.assertEqual(run(SG.CLONE[m], args=(thread_flags, 0, 0, 0, 0, 0)), SG._RET_ALLOW, "thread clone")
+                self.assertEqual(run(SG.CLONE[m], args=(0x11, 0, 0, 0, 0, 0)), SG._RET_KILL, "fork-style clone (SIGCHLD)")
+                self.assertEqual(run(SG.CLONE[m], args=(0x100 | 0x11, 0, 0, 0, 0, 0)), SG._RET_KILL, "clone(CLONE_VM)")
+                for foreign in (self.I386, self.ARM32, SG.AUDIT_ARCH["aarch64" if m == "x86_64" else "x86_64"]):
+                    for nr in (0, 39, 172):
+                        self.assertEqual(run(nr, a=foreign), SG._RET_KILL, f"foreign arch {foreign:#x}")
+
+    def test_unknown_architecture_has_no_policy(self):
+        with self.assertRaises(SG.SandboxUnavailable):
+            SG.seccomp_program("riscv64")
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S26_SandboxBehaviourLive(unittest.TestCase):
+    """F-07: each forbidden syscall really kills the executor, threads still work, clone3 gets ENOSYS, and the
+    trusted runner's own sandbox is checked independently (no /proc, no host paths, read-only system, no
+    network)."""
+    TESTS = "import unittest\nfrom solution import f\n\nclass Tests(unittest.TestCase):\n    def test_f(self):\n        self.assertEqual(f(), 1)\n"
+    SYSCALL = ("import ctypes\n_libc = ctypes.CDLL(None, use_errno=True)\n_libc.syscall.restype = ctypes.c_long\n"
+               "def f():\n    _libc.syscall(ctypes.c_long({nr}), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0),"
+               " ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0))\n    return 1\n")
+    KILLS = {"fork": "import os\ndef f():\n    os.fork()\n    return 1\n",
+             "subprocess": "import subprocess\ndef f():\n    subprocess.run(['/usr/bin/true'])\n    return 1\n",
+             "socket": "import socket\ndef f():\n    socket.socket()\n    return 1\n"}
+    NR = {"process_vm_readv": 310, "process_vm_writev": 311, "open_by_handle_at": 304, "io_uring_setup": 425,
+          "x32 getpid": 39 | 0x40000000, "ptrace": 101, "unshare": 272, "bpf": 321}
+    I386 = ("import ctypes, mmap\n"
+            "def f():\n"
+            "    code = bytes([0xb8, 20, 0, 0, 0, 0xcd, 0x80, 0xc3])  # mov eax, 20 (i386 getpid); int 0x80; ret\n"
+            "    m = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)\n"
+            "    m.write(code)\n"
+            "    addr = ctypes.addressof(ctypes.c_char.from_buffer(m))\n"
+            "    ctypes.CFUNCTYPE(ctypes.c_int)(addr)()\n"
+            "    return 1\n")
+
+    def _killed(self, code):
+        r = _sg({"solution.py": code}, self.TESTS)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertIn("forbidden system call", r["detail"])
+
+    def test_the_forbidden_call_reason_survives_the_runner_finishing_first(self):
+        # The runner can finish (on EOF) before bubblewrap reports the SIGSYS; the reason must not depend on
+        # which process wins (it was lost in about 1 run in 3 before the executor got a grace period).
+        for i in range(10):
+            with self.subTest(run=i):
+                self._killed(self.KILLS["subprocess"])
+
+    def test_forbidden_syscalls_kill_the_executor(self):
+        cases = dict(self.KILLS)
+        cases.update({k: self.SYSCALL.format(nr=v) for k, v in self.NR.items()})
+        if os.uname().machine == "x86_64":
+            cases["i386 ABI (foreign architecture)"] = self.I386
+        else:
+            cases = {k: v for k, v in cases.items() if k in self.KILLS}
+        for name, code in cases.items():
+            with self.subTest(syscall=name):
+                self._killed(code)
+
+    def test_threads_work_and_clone3_is_enosys(self):
+        code = ("import ctypes, threading\n"
+                "def f():\n"
+                "    out = []\n"
+                "    ts = [threading.Thread(target=out.append, args=(i,)) for i in range(4)]\n"
+                "    [t.start() for t in ts]\n    [t.join() for t in ts]\n"
+                "    libc = ctypes.CDLL(None, use_errno=True)\n    libc.syscall.restype = ctypes.c_long\n"
+                "    rc = libc.syscall(ctypes.c_long(435), ctypes.c_long(0), ctypes.c_long(0))\n"
+                "    return int(sorted(out) == [0, 1, 2, 3] and rc == -1 and ctypes.get_errno() == 38)\n")
+        r = _sg({"solution.py": code}, self.TESTS)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_trusted_runner_sandbox_independently(self):
+        tests = ("import os, socket, unittest\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_runner_sandbox(self):\n"
+                 "        self.assertFalse(os.path.exists('/proc/self'))\n"
+                 "        for p in ('/home', '/workspace', '/root', '/etc/shadow', '/cursor', '/var/run/docker.sock'):\n"
+                 "            self.assertFalse(os.path.exists(p), p)\n"
+                 "        with self.assertRaises(OSError):\n"
+                 "            open('/usr/holdshort-write-probe', 'w')\n"
+                 "        s = socket.socket()\n"
+                 "        s.settimeout(2)\n"
+                 "        with self.assertRaises(OSError):\n"
+                 "            s.connect(('1.1.1.1', 443))\n"
+                 "        s.close()\n"
+                 "        self.assertEqual(sorted(k for k in os.environ if 'KEY' in k or 'TOKEN' in k), [])\n")
+        r = _sg({"solution.py": "x = 1\n"}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_startup_probe_covers_threads_and_process_creation(self):
+        ok, why = SG.sandbox_status(refresh=True)
+        self.assertTrue(ok, why)
+        src = Path(SG.__file__).read_text()
+        start = src.index("def sandbox_status")
+        body = src[start:src.index("\ndef ", start + 10)]
+        for needle in ("threading", "os.fork", "435"):
+            self.assertIn(needle, body, needle)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
