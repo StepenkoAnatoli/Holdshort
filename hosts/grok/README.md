@@ -6,16 +6,78 @@ calls the xAI API).
 
 This is a starting point only. The policy and tools live in `skills/` and
 `tools/`; this adapter shows where to wire model calls, billing, and
-supervision. It does not call the xAI API and does not perform live routing.
+supervision. It never calls the xAI API directly. Live calls happen only in the
+opt-in OpenRouter real mode described below.
 
 ## Status (honest)
 
-- **Mock-backed only.** `--brief` routing walks Gates 1–5 against a task brief,
-  and `dispatch.py` sends one request, but only to `mock_xai.py` on
-  127.0.0.1. No real xAI, Grok or OpenRouter endpoint is called, configured or
-  defaulted anywhere; the dispatcher refuses any base URL that is not
-  `http://127.0.0.1:<port>` or `http://[::1]:<port>`.
-- **FAKE fixtures.** The only policy that makes a profile eligible is
+- **Real mode (opt-in, OpenRouter only).** `dispatch.py --real-openrouter` sends one
+  chat completion to `https://openrouter.ai/api/v1` (no other real host is
+  accepted), routed to xAI's own endpoints only (`provider.only: ["xai"]`, no
+  fallbacks). It needs a policy with `"FAKE": false` exactly (missing, null,
+  true or a string is refused) whose authorization names destinations
+  `openrouter` and `xai`, `OPENROUTER_API_KEY` in the environment (read in
+  Python only, never printed or logged; request logs say `Bearer [REDACTED]`),
+  a spend ledger and a request log. Every mock-mode check still applies. In
+  addition, `max_tokens` is set so the worst case fits the decision's
+  reservation, and the call is refused when that worst case plus the spend
+  ledger would pass `allowances.stop-at-usd`. That limit can never exceed
+  `openrouter.py` `STOP_AT_USD` ($4.50) under `HARD_CAP_USD` ($5.00). The
+  regression tests for real mode are offline: `tools/test_grok_openrouter.py`
+  and `tools/test_grok_review_fixes.py` patch the transport, or the case is
+  refused before any request is built.
+- **Hardening after the PR #186 review:**
+  - **Child authorization.** The send child accepts only
+    `--send-child <auth.json>` issued by a dispatching parent. The parent
+    writes the payload, the price and the authorization into a private 0700
+    directory (files `O_EXCL`, 0600) and records the authorization in
+    `<ledger>.auth`. The child opens everything with no-follow, consumes the
+    authorization once (it expires after 10 min), and then re-verifies
+    everything itself:
+    - it reloads brief, policy and decision and checks their file hashes;
+    - it rebuilds the payload and requires it to match the authorized sha256;
+    - it takes the price and stop-at from the policy, never from arguments.
+  - **Money.** Amounts are integer microdollars (Decimal, rounded up).
+    - Worst cases assume prices 25% above the bound.
+    - The policy's price snapshot must be under 24 h old, and a live price
+      fetched just before dispatch must not exceed it. If either cannot be
+      established, the dispatch is refused.
+    - The prompt estimate is an upper bound: one token per UTF-8 byte, plus
+      32 per message, plus 2048 of provider framing. Only plain-text
+      `system`/`user`/`assistant` messages are accepted.
+  - **Spend ledger.** Entries are hash-chained, with a `.head` file. Truncation,
+    edits or deletion make every reader fail closed (deleting both the ledger
+    and its head is not detectable). Each reservation is checked and appended
+    in one transaction under `fcntl.flock`; with no flock, real mode refuses.
+  - **Settlement.**
+    - Unsettled reservations count at their worst case.
+    - Missing, invalid or contradictory usage, any HTTP or transport error,
+      or a reply whose model or provider is not exactly the requested one,
+      settles at the worst case.
+    - Otherwise the cost is the larger of `usage.cost` and tokens × price,
+      with reasoning tokens beyond `completion_tokens` added.
+    - A wrong-identity HTTP 200 is not a successful dispatch; its content goes
+      to `response-content.UNVERIFIED.txt`.
+  - **Exact task grants.** A policy grants specific tasks by default. A
+    category-wide grant counts only with `"allow-category-grants": true` in
+    the authorization scope.
+  - **File writes.** `apply_files.py` writes through directory descriptors with
+    `O_NOFOLLOW` at every component, so a symlink swapped in after the check
+    cannot redirect a write outside the workspace.
+- **Real-run helpers (operator tools, not run by the regression gate):**
+  - `openrouter_run_policy.py`: writes an untracked run policy outside the
+    repo. It holds live prices (the dearest xAI endpoint as the bound, with a
+    fetched-at stamp), profiles that get the category only when that
+    calibration says `smoke-qualified` (`qualification-level` records it),
+    authorization text supplied by the operator, and the remaining budget as
+    the allowance.
+  - `apply_files.py`: writes returned files only inside permitted effects.
+- **Mock is the default.** `--brief` routing walks Gates 1–5 against a task
+  brief. Without `--real-openrouter`, `dispatch.py` sends one request, and only
+  to `mock_xai.py` on 127.0.0.1. It refuses any base URL that is not
+  `http://127.0.0.1:<port>` or `http://[::1]:<port>`. No real endpoint is a
+  default anywhere.
+- **FAKE fixtures.** The only tracked policy that makes a profile eligible is
   `tests/fixtures/grok-FAKE/policy-FAKE-full.json`. Its profile
   (`mock-grok-FAKE`), qualification dates, evidence, prices and allowances are
   invented for tests. They are not xAI models, qualifications, prices or
@@ -52,7 +114,9 @@ supervision. It does not call the xAI API and does not perform live routing.
   and `dispatch.py`).
 - `dispatch.py` — refuses unless a fresh decision on the current brief and
   policy is not blocked and equals the given decision, the hash is unused, and
-  the base URL is loopback; then one POST under `host_watchdog.py`.
+  the base URL is loopback (or OpenRouter in real mode); then hands a
+  single-use authorization to a child under `host_watchdog.py`. The child
+  re-verifies everything and sends one POST.
 - `mock_xai.py` — loopback-only OpenAI-compatible
   `POST /v1/chat/completions` that answers a canned reply marked `"mock": true`
   and logs every request (never the Authorization value) as JSON lines.
@@ -113,9 +177,10 @@ supervision. It does not call the xAI API and does not perform live routing.
 
 ## Notes
 
-- Live routing remains experimental (see README current-status note). This
-  adapter does not implement it; the brief-aware route and dispatcher are
-  exercised against the loopback mock only.
+- Live routing remains experimental (see README current-status note). The
+  regression gate exercises the brief-aware route and dispatcher against the
+  loopback mock and a patched transport only. Real OpenRouter calls happen only
+  when an operator runs `--real-openrouter` with an approved budget.
 - Start with the local checks (`validate_skills`, `host_watchdog`, dry-run
   dispatch) before any real model calls.
 - Keep project-specific credentials and consumer code outside this repository.
