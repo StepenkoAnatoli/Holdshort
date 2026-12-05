@@ -63,6 +63,8 @@ def build(args) -> dict:
                 "results-sha256": sha(cal / "results.json"),
                 "coding": f"{r['coding-passed']}/{r['coding-total']} hidden unit tests passed (rule: >= {rule['coding-min-pass']})",
                 "headroom-probe": "pass" if head.get("passed") else "fail",
+                **({"extra-tasks": f"{r['extra-passed']}/{r['extra-total']} user-supplied tasks passed, by category "
+                                   f"{r.get('extra-by-category')}"} if r.get("extra-total") else {}),
                 "reported-models": r["reported-models"],
                 "identity-ok": r["identity-ok"],
                 "tokens": r["tokens"],

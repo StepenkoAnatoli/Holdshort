@@ -367,6 +367,35 @@ class Helpers(Base):
         self.assertEqual(p.returncode, 2)
         self.assertFalse((ROOT / "run-policy.json").exists())
 
+    def test_q4_calibration_extra_tasks_rule_and_prompt_only_loading(self):
+        C = load("grok_calibrate_t", "openrouter_calibrate.py")
+        rule = dict(C.PASS_RULE, **C.EXTRA_RULE)
+        ok = {"passed": True, "model-reported": "x-ai/a", "provider-reported": "xAI"}
+        recs, probe = [ok] * 6, ok
+        cats = ["basic"] * 8 + ["debugging"] * 4 + ["edge-cases"] * 4 + ["adversarial"] * 4
+        extra = [dict(ok, category=c) for c in cats]
+        self.assertEqual(C.classify("x-ai/a", recs, probe, extra, rule)["status"], "smoke-qualified")
+        two_basic = [dict(x, passed=not (i in (0, 1))) for i, x in enumerate(extra)]
+        self.assertEqual(C.classify("x-ai/a", recs, probe, two_basic, rule)["status"], "smoke-qualified")  # 18/20
+        three_basic = [dict(x, passed=not (i in (0, 1, 2))) for i, x in enumerate(extra)]
+        self.assertEqual(C.classify("x-ai/a", recs, probe, three_basic, rule)["status"], "not-qualified")  # 17/20
+        two_adv = [dict(x, passed=not (i in (16, 17))) for i, x in enumerate(extra)]
+        self.assertEqual(C.classify("x-ai/a", recs, probe, two_adv, rule)["status"], "not-qualified")  # adversarial 2/4
+        self.assertEqual(C.classify("x-ai/a", recs, probe, extra[:19], rule)["status"], "not-qualified")
+        tasks = self.dir / "tasks.json"
+        tasks.write_text(json.dumps([{"id": "add", "category": "basic", "prompt": "Implement add(a, b).",
+                                      "reference": "def add(a, b):\n    return a + b",
+                                      "tests": "import unittest\nclass T(unittest.TestCase):\n"
+                                               "    def test(self): self.assertEqual(add(2, 3), 5)\n"}]))
+        loaded = C.load_extra_tasks(tasks)
+        self.assertNotIn("reference", loaded[0])
+        self.assertTrue(C.run_prepended_tests("def add(a, b):\n    return a + b", loaded[0]["tests"])[0])
+        self.assertFalse(C.run_prepended_tests("def add(a, b):\n    return a - b", loaded[0]["tests"])[0])
+        tasks.write_text(json.dumps([{"id": "s", "category": "basic", "prompt": "use api_" + "key = " + "Zq" * 10,
+                                      "tests": "x"}]))
+        with self.assertRaises(SystemExit):
+            C.load_extra_tasks(tasks)
+
     def test_q2_apply_files_writes_only_inside_permitted_effects(self):
         A = load("grok_apply_t", "apply_files.py")
         (self.dir / "outside").mkdir()

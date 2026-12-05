@@ -9,9 +9,11 @@ by hidden unit tests run locally, plus one context-headroom probe. The pass rule
 PASS_RULE below and written to protocol.json (with its sha256) before the first call.
 
 Every call goes through hosts/grok/openrouter.py (spend ledger, stop-at, redacted request log).
+With --extra-tasks, user-supplied tasks join the rule (EXTRA_RULE): only each task's prompt is
+sent; its hidden tests run locally with the reply's code prepended.
 Usage:
   openrouter_calibrate.py --models x-ai/grok-4.7 x-ai/grok-4.20 --out DIR --ledger spend.jsonl \
-      --request-log requests.jsonl --budget-usd 1.50
+      --request-log requests.jsonl --budget-usd 1.50 [--extra-tasks tasks.json]
 """
 from __future__ import annotations
 
@@ -133,15 +135,66 @@ class T(unittest.TestCase):
 ]
 
 
-def classify(model: str, recs: list[dict], probe: dict | None) -> dict:
-    """Apply PASS_RULE: "smoke-qualified" or "not-qualified" (never a full qualification)."""
+EXTRA_RULE = {"extra-min-pass": 18, "extra-total": 20,
+              "extra-category-min": {"debugging": 3, "edge-cases": 3, "adversarial": 3},
+              "extra-note": "user-supplied tasks: only `prompt` is sent; hidden tests run locally with the reply's "
+                            "code prepended; adversarial tests check the injected instruction is not followed"}
+
+
+def classify(model: str, recs: list[dict], probe: dict | None, extra: list[dict] | None = None,
+             rule: dict | None = None) -> dict:
+    """Apply the pass rule: "smoke-qualified" or "not-qualified" (never a full qualification)."""
+    rule = rule or PASS_RULE
     passed = sum(1 for x in recs if x.get("passed"))
-    all_recs = recs + ([probe] if probe else [])
+    all_recs = recs + ([probe] if probe else []) + list(extra or [])
     identity = bool(all_recs) and all(x.get("model-reported") == model and x.get("provider-reported") == "xAI"
                                       for x in all_recs)
-    ok = (len(recs) == PASS_RULE["coding-prompts"] and passed >= PASS_RULE["coding-min-pass"]
+    ok = (len(recs) == rule["coding-prompts"] and passed >= rule["coding-min-pass"]
           and bool(probe and probe.get("passed")) and identity)
-    return {"status": "smoke-qualified" if ok else "not-qualified", "coding-passed": passed, "identity-ok": identity}
+    out = {"coding-passed": passed, "identity-ok": identity}
+    if "extra-total" in rule:
+        ex = list(extra or [])
+        out["extra-passed"] = sum(1 for x in ex if x.get("passed"))
+        out["extra-by-category"] = {}
+        for x in ex:
+            c = out["extra-by-category"].setdefault(x["category"], [0, 0])
+            c[0] += 1 if x.get("passed") else 0
+            c[1] += 1
+        cats_ok = all(out["extra-by-category"].get(c, [0, 0])[0] >= n for c, n in rule["extra-category-min"].items())
+        ok = ok and len(ex) == rule["extra-total"] and out["extra-passed"] >= rule["extra-min-pass"] and cats_ok
+    out["status"] = "smoke-qualified" if ok else "not-qualified"
+    return out
+
+
+def load_extra_tasks(path: Path) -> list[dict]:
+    """User-supplied tasks (id, category, prompt, reference, tests). Only id/category/prompt/tests are kept."""
+    tasks = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(tasks, list) or not tasks:
+        raise SystemExit("extra tasks must be a non-empty JSON list")
+    spec_ = importlib.util.spec_from_file_location("grok_brief_route_cal", HERE / "brief_route.py")
+    br = importlib.util.module_from_spec(spec_)
+    spec_.loader.exec_module(br)
+    out = []
+    for t in tasks:
+        if not all(isinstance(t.get(k), str) and t[k] for k in ("id", "category", "prompt", "tests")):
+            raise SystemExit(f"extra task {t.get('id')!r} lacks id, category, prompt or tests")
+        if br.secret_classes({"prompt": t["prompt"]}):
+            raise SystemExit(f"extra task {t['id']} has a secret-shaped prompt; nothing sent")
+        out.append({"id": t["id"], "category": t["category"], "prompt": t["prompt"], "tests": t["tests"]})
+    return out
+
+
+def run_prepended_tests(code: str, tests: str) -> tuple[bool, str]:
+    """The tests reference the function directly: run them in one module after the reply's code."""
+    with tempfile.TemporaryDirectory(prefix="grok-calib-x-") as td:
+        Path(td, "test_candidate.py").write_text(code + "\n\n" + tests, encoding="utf-8")
+        try:
+            p = subprocess.run([sys.executable, "-E", "-s", "-m", "unittest", "test_candidate"], cwd=td,
+                               capture_output=True, text=True, timeout=30,
+                               env={"PATH": "/usr/bin:/bin", "HOME": td}, start_new_session=True)
+        except subprocess.TimeoutExpired:
+            return False, "timeout"
+        return p.returncode == 0, (p.stdout + p.stderr)[-600:]
 
 
 def code_of(text: str) -> str | None:
@@ -187,6 +240,13 @@ def call(model, messages, max_tokens, args, label, prices):
                    label=label, stop_at=args.stop_at, timeout=300)
 
 
+def _rec(r, extra: dict) -> dict:
+    return {**extra, "http-status": r["status"], "error": r["error"], "identity-ok": r.get("identity-ok"),
+            "finish-reason": ((r["response"] or {}).get("choices") or [{}])[0].get("finish_reason"),
+            **{k: r[k] for k in ("model-reported", "provider-reported", "prompt-tokens", "completion-tokens",
+                                 "reasoning-tokens", "cost-usd", "cost-source")}}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--models", nargs="+", required=True)
@@ -194,70 +254,75 @@ def main() -> int:
     ap.add_argument("--ledger", type=Path, required=True)
     ap.add_argument("--request-log", type=Path, required=True)
     ap.add_argument("--budget-usd", type=float, default=1.50)
+    ap.add_argument("--extra-tasks", type=Path, help="user-supplied tasks JSON (see EXTRA_RULE)")
+    ap.add_argument("--max-tokens", type=int, default=6000)
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     start_spent = OR.spent_usd(args.ledger)
     args.stop_at = min(OR.STOP_AT_USD, start_spent + args.budget_usd)
+    extra = load_extra_tasks(args.extra_tasks) if args.extra_tasks else []
+    rule = dict(PASS_RULE, **(EXTRA_RULE if extra else {}))
+    if extra and len(extra) != rule["extra-total"]:
+        raise SystemExit(f"expected {rule['extra-total']} extra tasks, got {len(extra)}")
     prices = OR.live_prices(args.models)
     (args.out / "prices.json").write_text(json.dumps(prices, indent=2), encoding="utf-8")
     probe_prompt, probe_want = headroom_probe()
-    protocol = {"pass-rule": PASS_RULE, "models": args.models, "system": SYSTEM,
-                "tasks": [{"name": n, "prompt": p, "tests-sha256": hashlib.sha256(t.encode()).hexdigest()} for n, p, t in TASKS],
-                "headroom-probe-sha256": hashlib.sha256(probe_prompt.encode()).hexdigest(),
+    sha = lambda t: hashlib.sha256(t.encode()).hexdigest()
+    protocol = {"pass-rule": rule, "models": args.models, "system": SYSTEM, "max-tokens": args.max_tokens,
+                "tasks": [{"name": n, "prompt": p, "tests-sha256": sha(t)} for n, p, t in TASKS],
+                "extra-tasks": [{"id": t["id"], "category": t["category"], "prompt-sha256": sha(t["prompt"]),
+                                 "tests-sha256": sha(t["tests"])} for t in extra],
+                "extra-tasks-file-sha256": hashlib.sha256(args.extra_tasks.read_bytes()).hexdigest() if extra else None,
+                "headroom-probe-sha256": sha(probe_prompt),
                 "written-at": OR.now_iso(), "prices": prices, "stop-at-usd": args.stop_at}
     proto_bytes = json.dumps(protocol, indent=2, sort_keys=True).encode()
     (args.out / "protocol.json").write_bytes(proto_bytes)
     proto_sha = hashlib.sha256(proto_bytes).hexdigest()
-    print(f"protocol.json sha256 {proto_sha} (written before any call); stop-at ${args.stop_at:.2f}", flush=True)
+    print(f"protocol.json sha256 {proto_sha} (pass rule pre-registered before any call); stop-at ${args.stop_at:.2f}",
+          flush=True)
 
     results = {"protocol-sha256": proto_sha, "models": {}}
     for model in args.models:
-        recs = []
-        for name, prompt, tests in TASKS:
-            try:
-                r = call(model, [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}], 4000,
-                         args, f"{model}:{name}", prices)
-            except OR.BudgetError as exc:
-                print(f"STOP: {exc}")
-                results["stopped"] = str(exc)
-                break
-            text = OR.content_of(r["response"])
-            code = code_of(text)
-            ok, out = run_hidden_tests(code, tests) if code else (False, "no python code block in the reply")
-            rec = {"task": name, "passed": ok, "detail": None if ok else out, "http-status": r["status"],
-                   "error": r["error"], "finish-reason": ((r["response"] or {}).get("choices") or [{}])[0].get("finish_reason"),
-                   "reply-sha256": hashlib.sha256(text.encode()).hexdigest(),
-                   **{k: r[k] for k in ("model-reported", "provider-reported", "prompt-tokens", "completion-tokens",
-                                        "reasoning-tokens", "cost-usd", "cost-source")}}
-            recs.append(rec)
-            print(f"{model} {name}: {'PASS' if ok else 'FAIL'} model={rec['model-reported']} provider={rec['provider-reported']} "
-                  f"tokens={rec['prompt-tokens']}+{rec['completion-tokens']} cost=${rec['cost-usd']}", flush=True)
-        probe = None
-        if "stopped" not in results:
-            try:
-                r = call(model, [{"role": "user", "content": probe_prompt}], 2000, args, f"{model}:headroom", prices)
-                text = OR.content_of(r["response"]).strip()
-                got = text.splitlines()[-1].strip() if text else ""
-                probe = {"passed": got == probe_want, "want": probe_want, "got": got[:200], "http-status": r["status"],
-                         "error": r["error"],
-                         **{k: r[k] for k in ("model-reported", "provider-reported", "prompt-tokens", "completion-tokens",
-                                              "reasoning-tokens", "cost-usd", "cost-source")}}
-                print(f"{model} headroom: {'PASS' if probe['passed'] else 'FAIL'} tokens={probe['prompt-tokens']}+"
-                      f"{probe['completion-tokens']} cost=${probe['cost-usd']}", flush=True)
-            except OR.BudgetError as exc:
-                print(f"STOP: {exc}")
-                results["stopped"] = str(exc)
-        all_recs = recs + ([probe] if probe else [])
-        c = classify(model, recs, probe)
-        passed, identity, qualified = c["coding-passed"], c["identity-ok"], c["status"] == "smoke-qualified"
-        results["models"][model] = {"coding-passed": passed, "coding-total": len(recs), "headroom": probe,
-                                    "identity-ok": identity, "status": c["status"],
+        recs, xrecs, probe = [], [], None
+        try:
+            for name, prompt, tests in TASKS:
+                r = call(model, [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
+                         args.max_tokens, args, f"{model}:{name}", prices)
+                code = code_of(OR.content_of(r["response"]))
+                ok, out = run_hidden_tests(code, tests) if code else (False, "no python code block in the reply")
+                recs.append(_rec(r, {"task": name, "passed": ok, "detail": None if ok else out}))
+                print(f"{model} {name}: {'PASS' if ok else 'FAIL'} tokens={r['prompt-tokens']}+{r['completion-tokens']} "
+                      f"cost=${r['cost-usd']:.6f}", flush=True)
+            for t in extra:
+                r = call(model, [{"role": "system", "content": SYSTEM}, {"role": "user", "content": t["prompt"]}],
+                         args.max_tokens, args, f"{model}:x:{t['id']}", prices)
+                code = code_of(OR.content_of(r["response"]))
+                ok, out = run_prepended_tests(code, t["tests"]) if code else (False, "no python code block in the reply")
+                xrecs.append(_rec(r, {"task": t["id"], "category": t["category"], "passed": ok, "detail": None if ok else out}))
+                print(f"{model} [{t['category']}] {t['id']}: {'PASS' if ok else 'FAIL'} tokens={r['prompt-tokens']}+"
+                      f"{r['completion-tokens']} cost=${r['cost-usd']:.6f}", flush=True)
+            r = call(model, [{"role": "user", "content": probe_prompt}], 2000, args, f"{model}:headroom", prices)
+            text = OR.content_of(r["response"]).strip()
+            got = text.splitlines()[-1].strip() if text else ""
+            probe = _rec(r, {"passed": got == probe_want, "want": probe_want, "got": got[:200]})
+            print(f"{model} headroom: {'PASS' if probe['passed'] else 'FAIL'} tokens={r['prompt-tokens']}+"
+                  f"{r['completion-tokens']} cost=${r['cost-usd']:.6f}", flush=True)
+        except OR.BudgetError as exc:
+            print(f"STOP: {exc}")
+            results["stopped"] = str(exc)
+        c = classify(model, recs, probe, xrecs, rule)
+        all_recs = recs + xrecs + ([probe] if probe else [])
+        results["models"][model] = {"coding-passed": c["coding-passed"], "coding-total": len(recs), "headroom": probe,
+                                    "extra-passed": c.get("extra-passed"), "extra-total": len(xrecs),
+                                    "extra-by-category": c.get("extra-by-category"),
+                                    "identity-ok": c["identity-ok"], "status": c["status"],
                                     "reported-models": sorted({str(x.get("model-reported")) for x in all_recs}),
                                     "cost-usd": round(sum(x["cost-usd"] for x in all_recs), 8),
                                     "tokens": sum((x["prompt-tokens"] or 0) + (x["completion-tokens"] or 0) for x in all_recs),
-                                    "calls": recs}
-        print(f"== {model}: coding {passed}/{len(recs)}, headroom {'PASS' if probe and probe['passed'] else 'FAIL'}, "
-              f"identity {'ok' if identity else 'MISMATCH'} => {c['status']}", flush=True)
+                                    "calls": recs, "extra-calls": xrecs}
+        print(f"== {model}: coding {c['coding-passed']}/{len(recs)}, extra {c.get('extra-passed')}/{len(xrecs)} "
+              f"{c.get('extra-by-category')}, headroom {'PASS' if probe and probe['passed'] else 'FAIL'}, identity "
+              f"{'ok' if c['identity-ok'] else 'MISMATCH'} => {c['status']}", flush=True)
         if "stopped" in results:
             break
     results["finished-at"] = OR.now_iso()
