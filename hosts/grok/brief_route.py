@@ -518,7 +518,8 @@ def decision_lines(dec: dict) -> list[str]:
                      + (f" [{f['profile']}]" if f.get("profile") else ""))
     else:
         lines.append(f"Decision:          {dec['decision-sha256']} (route.py sends nothing; "
-                     "hosts/grok/dispatch.py dispatches to a loopback mock only)")
+                     "hosts/grok/dispatch.py sends only on this decision: the loopback mock by default, "
+                     "OpenRouter only with --real-openrouter)")
     if dec["candidates"]:
         lines.append("Gate walk:")
         for pid, r in dec["candidates"].items():

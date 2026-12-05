@@ -176,6 +176,7 @@ CHECKS = [
     ("test_watch_app_db_secrets", [sys.executable, "tools/test_watch_app_db_secrets.py"]),
     ("test_generic_host", [sys.executable, "tools/test_generic_host.py"]),
     ("test_grok_host", [sys.executable, "tools/test_grok_host.py"]),
+    ("test_grok_openrouter", [sys.executable, "tools/test_grok_openrouter.py"]),
     ("test_package_cli", [sys.executable, "tools/test_package_cli.py"]),
 ]
 
