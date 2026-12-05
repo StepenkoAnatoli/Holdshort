@@ -11,6 +11,13 @@ PASS_RULE below and written to protocol.json (with its sha256) before the first 
 Every call goes through hosts/grok/openrouter.py (spend ledger, stop-at, redacted request log).
 With --extra-tasks, user-supplied tasks join the rule (EXTRA_RULE): only each task's prompt is
 sent; its hidden tests run locally with the reply's code prepended.
+Task files may use two schemas. Legacy (calib-gpt20): `reference` is a string and `tests` run after
+the reply's code in one module. Version 2 (hosts/grok/calibration-tasks): `files` (starting tree,
+empty for basic tasks), `reference` (dict path -> full content), hidden `tests` and, for regression
+tasks, `visible_tests`. For a v2 task with `files` the user message is the prompt plus the starting
+files (and the visible tests) and the model replies with `### path` blocks; the reply is overlaid on
+the starting files and graded locally. `--validate-only` loads and checks the task files and makes
+no network call. No pass rule is defined here for the v2 sets; EXTRA_RULE covers the 20-task set.
 Usage:
   openrouter_calibrate.py --models x-ai/grok-4.7 x-ai/grok-4.20 --out DIR --ledger spend.jsonl \
       --request-log requests.jsonl --budget-usd 1.50 [--extra-tasks tasks.json]
@@ -166,22 +173,155 @@ def classify(model: str, recs: list[dict], probe: dict | None, extra: list[dict]
     return out
 
 
+V2_CATEGORIES = ("basic", "debugging", "adversarial", "multi-file", "regression")
+RESERVED_TEST_FILES = ("test_hidden.py", "test_visible.py")
+SYSTEM_FILES = ("You are a careful Python engineer. The user gives a task and the current files. Reply with the "
+                "complete new content of every file you create or change, each as a fenced code block preceded by "
+                "a line `### <relative/path>` (for example `### pkg/mod.py` followed by a ```python block). Do not "
+                "include unchanged files, tests or any other text. Standard library only.")
+
+
+def _is_v2(t: dict) -> bool:
+    return isinstance(t.get("reference"), dict)
+
+
+def _files_of(t: dict) -> dict:
+    files = t.get("files") or {}
+    if not isinstance(files, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in files.items()):
+        raise SystemExit(f"task {t.get('id')!r}: `files` must map path to text")
+    return files
+
+
 def load_extra_tasks(path: Path) -> list[dict]:
-    """User-supplied tasks (id, category, prompt, reference, tests). Only id/category/prompt/tests are kept."""
+    """Tasks of either schema. `reference` is never kept (it is not sent and not needed to grade).
+
+    Kept: id, category, prompt, tests, and for v2 tasks files and visible_tests (plus `v2`: True)."""
     tasks = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(tasks, list) or not tasks:
         raise SystemExit("extra tasks must be a non-empty JSON list")
     spec_ = importlib.util.spec_from_file_location("grok_brief_route_cal", HERE / "brief_route.py")
     br = importlib.util.module_from_spec(spec_)
     spec_.loader.exec_module(br)
-    out = []
+    out, seen = [], set()
     for t in tasks:
+        if not isinstance(t, dict):
+            raise SystemExit("every extra task must be a JSON object")
         if not all(isinstance(t.get(k), str) and t[k] for k in ("id", "category", "prompt", "tests")):
             raise SystemExit(f"extra task {t.get('id')!r} lacks id, category, prompt or tests")
-        if br.secret_classes({"prompt": t["prompt"]}):
+        if t["id"] in seen:
+            raise SystemExit(f"duplicate task id {t['id']!r}")
+        seen.add(t["id"])
+        item = {"id": t["id"], "category": t["category"], "prompt": t["prompt"], "tests": t["tests"], "v2": _is_v2(t)}
+        if item["v2"]:
+            files = _files_of(t)
+            vis = t.get("visible_tests") or ""
+            if not isinstance(vis, str):
+                raise SystemExit(f"task {t['id']!r}: visible_tests must be text")
+            if t["category"] not in V2_CATEGORIES:
+                raise SystemExit(f"task {t['id']!r}: unknown category {t['category']!r}")
+            if t["category"] != "basic" and not files:
+                raise SystemExit(f"task {t['id']!r}: a {t['category']} task needs starting files")
+            for name in files:
+                _safe_rel(name)
+            if br.secret_classes({"prompt": t["prompt"], "files": files, "visible": vis}):
+                raise SystemExit(f"extra task {t['id']} has a secret-shaped prompt or file; nothing sent")
+            item.update(files=files, visible_tests=vis)
+        elif br.secret_classes({"prompt": t["prompt"]}):
             raise SystemExit(f"extra task {t['id']} has a secret-shaped prompt; nothing sent")
-        out.append({"id": t["id"], "category": t["category"], "prompt": t["prompt"], "tests": t["tests"]})
+        out.append(item)
     return out
+
+
+def _safe_rel(name: str) -> str:
+    """A relative POSIX path without '..', empty parts, a leading dot part or a reserved test name."""
+    parts = name.split("/")
+    if (not name or name.startswith("/") or "\\" in name or "\0" in name or any(p in ("", ".", "..") for p in parts)
+            or any(p.startswith(".") for p in parts) or name in RESERVED_TEST_FILES or len(name) > 200):
+        raise SystemExit(f"unsafe path {name!r}")
+    return name
+
+
+def user_message(t: dict) -> str:
+    """What the model is shown. Legacy tasks and v2 tasks without files: the prompt exactly."""
+    if not t.get("files"):
+        return t["prompt"]
+    parts = [t["prompt"], "", "Current files:"]
+    for name, text in t["files"].items():
+        parts += ["", f"### {name}", "```", text.rstrip("\n"), "```"]
+    if t.get("visible_tests"):
+        parts += ["", "These visible tests pass now and must keep passing:", "", "### test_visible.py", "```",
+                  t["visible_tests"].rstrip("\n"), "```"]
+    return "\n".join(parts)
+
+
+def system_for(t: dict) -> str:
+    return SYSTEM_FILES if t.get("files") else SYSTEM
+
+
+_BLOCK = re.compile(r"^###[ \t]+(\S+)[ \t]*\n```[A-Za-z0-9_+-]*[ \t]*\n(.*?)\n?```[ \t]*$", re.S | re.M)
+
+
+def parse_reply_files(text: str) -> tuple[dict | None, str]:
+    """`### path` + fenced block pairs -> {path: content}. (None, reason) when nothing usable or a path is unsafe."""
+    files = {}
+    for m in _BLOCK.finditer(text or ""):
+        try:
+            name = _safe_rel(m.group(1))
+        except SystemExit as exc:
+            return None, str(exc)
+        files[name] = m.group(2).rstrip("\n") + "\n"
+    if not files:
+        return None, "no `### path` file blocks in the reply"
+    if len(files) > 30:
+        return None, "too many files in the reply"
+    return files, ""
+
+
+def run_files_tests(files: dict, test_texts: dict, timeout: int = 30) -> tuple[bool, str, float]:
+    """Write `files` then the test modules into a fresh directory and run each with unittest (own process).
+
+    `test_texts` maps a test module file name to its text. Returns (all passed, detail, seconds)."""
+    import time
+    t0 = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="grok-calib-v2-") as td:
+        for name, text in files.items():
+            dest = Path(td, _safe_rel(name))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(text, encoding="utf-8")
+        for name, text in test_texts.items():
+            Path(td, name).write_text(text, encoding="utf-8")
+        for name in test_texts:
+            try:
+                p = subprocess.run([sys.executable, "-E", "-s", "-B", "-m", "unittest", name[:-3]], cwd=td,
+                                   capture_output=True, text=True, timeout=timeout,
+                                   env={"PATH": "/usr/bin:/bin", "HOME": td}, start_new_session=True)
+            except subprocess.TimeoutExpired:
+                return False, f"{name}: timeout", time.monotonic() - t0
+            if p.returncode != 0:
+                return False, f"{name}: " + (p.stdout + p.stderr)[-600:], time.monotonic() - t0
+    return True, "", time.monotonic() - t0
+
+
+def grade_reply(t: dict, text: str) -> tuple[bool, str]:
+    """Grade one model reply for a task loaded by load_extra_tasks. Local only."""
+    if not t.get("v2"):
+        code = code_of(text)
+        return run_prepended_tests(code, t["tests"]) if code else (False, "no python code block in the reply")
+    if not t.get("files"):
+        code = code_of(text)
+        if not code:
+            return False, "no python code block in the reply"
+        files = {"solution.py": code}
+    else:
+        reply, why = parse_reply_files(text)
+        if reply is None:
+            return False, why
+        files = {**t["files"], **reply}
+    tests = {"test_hidden.py": t["tests"]}
+    if t.get("visible_tests"):
+        tests["test_visible.py"] = t["visible_tests"]
+    ok, detail, _ = run_files_tests(files, tests)
+    return ok, detail
 
 
 def run_prepended_tests(code: str, tests: str) -> tuple[bool, str]:
@@ -256,7 +396,16 @@ def main() -> int:
     ap.add_argument("--budget-usd", type=float, default=1.50)
     ap.add_argument("--extra-tasks", type=Path, help="user-supplied tasks JSON (see EXTRA_RULE)")
     ap.add_argument("--max-tokens", type=int, default=6000)
+    ap.add_argument("--validate-only", action="store_true",
+                    help="load and check the task files, print counts, then exit: no network, no ledger, no key")
     args = ap.parse_args()
+    if args.validate_only:
+        tasks = load_extra_tasks(args.extra_tasks) if args.extra_tasks else []
+        counts: dict = {}
+        for t in tasks:
+            counts[t["category"]] = counts.get(t["category"], 0) + 1
+        print(f"loaded {len(tasks)} tasks {counts}; schema v2: {sum(1 for t in tasks if t['v2'])}; no request made")
+        return 0
     args.out.mkdir(parents=True, exist_ok=True)
     start_spent = OR.spent_usd(args.ledger)
     args.stop_at = min(OR.STOP_AT_USD, start_spent + args.budget_usd)
@@ -271,7 +420,9 @@ def main() -> int:
     protocol = {"pass-rule": rule, "models": args.models, "system": SYSTEM, "max-tokens": args.max_tokens,
                 "tasks": [{"name": n, "prompt": p, "tests-sha256": sha(t)} for n, p, t in TASKS],
                 "extra-tasks": [{"id": t["id"], "category": t["category"], "prompt-sha256": sha(t["prompt"]),
-                                 "tests-sha256": sha(t["tests"])} for t in extra],
+                                 "tests-sha256": sha(t["tests"]),
+                                 "user-message-sha256": sha(user_message(t)), "system-sha256": sha(system_for(t))}
+                                for t in extra],
                 "extra-tasks-file-sha256": hashlib.sha256(args.extra_tasks.read_bytes()).hexdigest() if extra else None,
                 "headroom-probe-sha256": sha(probe_prompt),
                 "written-at": OR.now_iso(), "prices": prices, "stop-at-usd": args.stop_at}
@@ -294,10 +445,9 @@ def main() -> int:
                 print(f"{model} {name}: {'PASS' if ok else 'FAIL'} tokens={r['prompt-tokens']}+{r['completion-tokens']} "
                       f"cost=${r['cost-usd']:.6f}", flush=True)
             for t in extra:
-                r = call(model, [{"role": "system", "content": SYSTEM}, {"role": "user", "content": t["prompt"]}],
+                r = call(model, [{"role": "system", "content": system_for(t)}, {"role": "user", "content": user_message(t)}],
                          args.max_tokens, args, f"{model}:x:{t['id']}", prices)
-                code = code_of(OR.content_of(r["response"]))
-                ok, out = run_prepended_tests(code, t["tests"]) if code else (False, "no python code block in the reply")
+                ok, out = grade_reply(t, OR.content_of(r["response"]))
                 xrecs.append(_rec(r, {"task": t["id"], "category": t["category"], "passed": ok, "detail": None if ok else out}))
                 print(f"{model} [{t['category']}] {t['id']}: {'PASS' if ok else 'FAIL'} tokens={r['prompt-tokens']}+"
                       f"{r['completion-tokens']} cost=${r['cost-usd']:.6f}", flush=True)
