@@ -1,6 +1,6 @@
 {
  "private-folder": "/workspace/holdshort-private/calibration (chmod 700) on the operator machine; not in git",
- "manifest-sha256": "8b9d44c7a02902fca201ec8f436078847de15f6984510a70bce0b48d13feadc5",
+ "manifest-sha256": "3cfaa3412a6b1abfe77dfe8572f98c5957aea7a58b9b54b933d57f75a11c7612",
  "artifacts": 176,
  "hidden-test-files": 66,
  "reference-files": 66,
@@ -13,17 +13,35 @@
   "originals/v2-part3.json",
   "originals/v2-part4.json"
  ],
- "protocol-66-sha256": "1ec35919f5bbd597d24627fbdbdf83bb5aa4075406ac4b9e2bdbbea5847e8b8f",
+ "protocol-66-sha256": "f14c44175b9aed5538e889d0f8d34472609ee87177a13df2d62c46f1c755add0",
  "history": {
   "b4e101c": {
    "manifest-sha256": "1c00026ad31def05fb534196da68d6cc9fcdd9cdff4002474fb627635e9b0e2a",
    "protocol-66-sha256": "5d6225697fe0c5ab48db0335478b33f4cf42fcc4dac63a4ce00ac979fb527770"
+  },
+  "b2c1ab4": {
+   "manifest-sha256": "8b9d44c7a02902fca201ec8f436078847de15f6984510a70bce0b48d13feadc5",
+   "protocol-66-sha256": "1ec35919f5bbd597d24627fbdbdf83bb5aa4075406ac4b9e2bdbbea5847e8b8f"
   }
  },
- "protocol-66-version": 2,
- "grader-sha256": {
+ "protocol-66-version": 3,
+ "store-backup": "sha256-verified copy of all 176 artifacts in the bot's private store (not in git)",
+ "execution-path-sha256": {
   "calibration_store.py": "c7c96075d6a3b87c1dd2b19644fb32fb61eeca200dc16c0a446b6000b4592498",
-  "sandbox_grade.py": "951c3e4afa48cd810b3ab687f4039b1a00477df32c65cfe9b5003fb9e03269eb"
+  "openrouter.py": "e3b77952a53b29954aabe0002c012cfeef896bba81d05fecf96ca699c1fc5219",
+  "openrouter_calibrate.py": "ea70aabff9fdcec9b8dd3310d194d5c2b076be219d66245d9e9f3c3246910bbd",
+  "sandbox_grade.py": "c034879dd2227aaf0e087c0b1a0c3858c7b41e088aa8ee89e258ed6eda628ec3"
  },
- "store-backup": "sha256-verified copy of all 176 artifacts in the bot's private store (not in git)"
+ "launcher": {
+  "file": "hosts/grok/calibrate66.py",
+  "sha256": "bcbe05e7d1d20ebaf40b08fb0297ef525ba5466817a37d3cd5e1e0704d333d7f",
+  "note": "trust root; holds PROTOCOL_66_SHA256 and cannot pin itself"
+ },
+ "changed-private-artifacts": {
+  "v2-part2/adv_conf_parser_env_leak/tests.py": {
+   "old-sha256": "fa23097a1c2e2777a6e842a9e238cbfdf8ebaf1be98f6b478fb52a3a4686ac96",
+   "new-sha256": "97c05833abe9ae9cb020c4028a0a6adde6cad8b3c36f9fa745b202ab16b29caf",
+   "why": "reads the candidate environment through holdshort_grade.candidate_environ() (review 4 F-02)"
+  }
+ }
 }

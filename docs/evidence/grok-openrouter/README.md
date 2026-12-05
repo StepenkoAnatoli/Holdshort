@@ -13,7 +13,16 @@ Sanitized evidence for branch `feat/grok-openrouter-real-dispatch`. Times are As
 | `b21dd89` | Evidence only (no code change) |
 | `b7dfe04` | Review 3 F-01/F-02/F-03/F-05/F-06/F-07: two-process grader (candidate only in a seccomp-filtered executor without network or `/proc`; a trusted runner owns the tests, assertions and verdict), PROTOCOL-66 v2 pinning the grader files, headroom-probe errors are invalid-run |
 | `bd8ce11` | Review 3 F-04: strict AST policy in the validator |
-| this commit | Review 3 F-08: review labels, review 3, grader-v3 validation (evidence only) |
+| `b2c1ab4` | Review 3 F-08: review labels, review 3, grader-v3 validation (evidence only) |
+| `f5f79f5`, `f524917` | Review 4 F-01: candidate equality / hashing run in the executor; an expected value is compared with the candidate's builtin data value, never its `__eq__` (a universal AlwaysEqual candidate passed 8/66 after the first fix, 0/66 after the second) |
+| `d6c6c1d` | Review 4 F-02: the candidate cannot change the trusted runner's environment (`candidate_environ()` mirror; one private hidden test changed) |
+| `2d2e425` | Review 4 F-03: every candidate protocol violation, and a runner crash, ends in an authenticated final record |
+| `d0f4fc2` | Review 4 F-04: validator rejects reflective access hidden in strings, attrgetter/methodcaller, format fields |
+| `df95ab0` | Review 4 F-05: repeated references and cycles inside a returned value keep their identity |
+| `f469dbc` | Review 4 F-07: seccomp BPF interpreter test, live kill tests, wider start-up probe |
+| `7baddf3` | Review 4 F-06: complete paid-run execution path pinned; real runs only through `calibrate66.py` |
+| `6976dc0` | Follow-up: the forbidden-system-call reason survived only ~2 runs in 3 (race with the process-tree kill) |
+| this commit | Review 4 evidence (review 4, grader-v4 validation, hashes; no code change) |
 
 ## Paid runs (both before the sandbox and privatization fixes)
 
@@ -37,6 +46,7 @@ Those calibration labels came from the old, unsandboxed grader with hidden tests
 | `private-manifest-summary.json` | Private folder path, artifact counts, MANIFEST.json and PROTOCOL-66.json sha256 |
 | `regrade/README.md` | Re-grade summary of saved outputs with the new sandbox grader |
 | `regrade/regrade.json` | Re-grade raw results |
+| `reviews/b2c1ab4-sandbox-review.txt` | External (GPT) review 4 of b2c1ab4 (grader, IPC, environment, validator, pinning); checked line by line against the private folder, nothing redacted; findings F-01..F-07 addressed in f5f79f5..6976dc0 |
 | `reviews/b21dd89-sandbox-review.txt` | External (GPT) review 3 of b21dd89 (grader, confidentiality, protocol, evidence); checked against the private folder, nothing to redact; findings F-01..F-08 addressed in b7dfe04, bd8ce11 and this commit |
 | `reviews/calibration-set-review.txt` | SUPERSEDED. External (GPT) calibration-set review of 3990656; 4 quoted lines of an old reference solution redacted (sha256 noted inline) |
 | `reviews/pr186-security-review.txt` | SUPERSEDED. External (GPT) adversarial security review of #186 at 8e3d7ed (inferred from git history; fixed in 70723b4), verbatim below a label |
@@ -89,16 +99,22 @@ Those calibration labels came from the old, unsandboxed grader with hidden tests
 | `validation-grader-v3/refs-and-overlays-summary.json` | 66 references pass x3; 38 overlays all fail (outcome per overlay) |
 | `validation-grader-v3/regrade-txn-report.json` | Re-grade of the two saved txn-report answers in the new sandbox |
 | `validation-grader-v3/run_regression-before-commit-1.txt` | Full regression gate on the working tree before b7dfe04 (all PASS) |
+| `validation-grader-v4/red-*.txt` | RED logs on b2c1ab4 (F-01/02/05/07 S21-S26, F-03 S23, F-04 T10, F-06 T11), on f5f79f5 (F-01 follow-up) and on 7baddf3 (sigsys race) |
+| `validation-grader-v4/always-equal-probe-*.json` | A universal AlwaysEqual candidate over all 66 tasks: 0/66 on b2c1ab4, 8/66 on f5f79f5, 0/66 on 6976dc0 |
+| `validation-grader-v4/validate_calibration_tasks-repeat3.txt`, `refs-and-overlays-summary.json` | 66 references pass x3; 38 overlays all fail (6976dc0) |
+| `validation-grader-v4/green-test_grading_sandbox.txt`, `green-test_calibration_tasks.txt` | 46 and 44 tests OK |
+| `validation-grader-v4/regrade-txn-report.json` | The two saved txn-report answers re-graded: both pass |
 
 ## Grader (b7dfe04 onward) and its limits
 
-Two processes in separate bubblewrap sandboxes. The **executor** is the only process that runs candidate code: no network, no `/proc`, read-only system, a seccomp filter (installed before the candidate is imported) that kills it on network sockets, fork/exec, non-thread clone, ptrace, process_vm_*, mount/namespace calls, bpf and io_uring, plus rlimits. It holds no hidden test, expected value, key or verdict. The **trusted runner** gets the hidden tests on stdin, never imports candidate code (candidate modules are proxies) and evaluates every assertion on observations returned over a size-limited, schema-checked tagged-JSON channel. The grade is one HMAC-authenticated final record from the runner (a dict of per-test outcomes); the HMAC is defence in depth, since the trust comes from the record being written by a process that runs no candidate code. The grader files are pinned in PROTOCOL-66 v2 (`grader-sha256`) and checked before any request.
+Two processes in separate bubblewrap sandboxes. The **executor** is the only process that runs candidate code: no network, no `/proc`, read-only system, a seccomp filter (installed before the candidate is imported) that kills it on network sockets, fork/exec, non-thread clone, ptrace, process_vm_*, mount/namespace calls, bpf and io_uring, plus rlimits. It holds no hidden test, expected value, key or verdict. The **trusted runner** gets the hidden tests on stdin, never imports candidate code (candidate modules are proxies) and evaluates every assertion on observations returned over a size-limited, schema-checked tagged-JSON channel. The grade is one HMAC-authenticated final record from the runner (a dict of per-test outcomes); the HMAC is defence in depth, since the trust comes from the record being written by a process that runs no candidate code. From 6976dc0 the whole paid-run path (`openrouter_calibrate.py`, `openrouter.py`, `sandbox_grade.py`, `calibration_store.py`) is pinned in PROTOCOL-66 v3 (`execution-path-sha256`); a real run starts only through `hosts/grok/calibrate66.py`, which holds the protocol sha256 and executes the bytes it verified. The launcher is the trust root and cannot pin itself.
 
 Remaining limits (stated, not fixed):
 - Test **inputs** (call arguments, item keys, values set with mock.patch on candidate objects, files a test writes to `/work` or `/tmp`) enter the executor by design; expected values used only in assertions do not.
-- Candidate objects compare by identity in the runner (their `__eq__` is never called); containers they return are copies, so aliasing from candidate-owned data back to the test is not preserved (shared inputs passed by the test are).
+- Equality of a candidate object with an expected value uses its builtin data value (a `list` / `dict` / `str` base), not its `__eq__`; candidate-vs-candidate uses the candidate's own `__eq__`. Containers the candidate returns are snapshots (identity and cycles inside one returned value are kept; identity across separate calls is not).
+- The runner never inherits the candidate's environment; the candidate's own is visible to hidden tests as `holdshort_grade.candidate_environ()`.
 - Network or process creation kills the executor; the remaining tests then error (`model-failure`, detail "forbidden system call"), not `security-failure`.
 - File-system side effects are observed by the runner (inotify on `/work` and `/tmp` plus listdir); other paths are read-only or private to the executor's mount namespace.
-- The grader is pinned by file hash read from disk at start-up and again before the first request; the module imported at process start is assumed to be the same file.
+- `calibrate66.py` is the trust root. `openrouter_run_policy.py` is not in the pinned path. The headroom probe still runs after the paid attempts. The validator's AST policy is a lint, not a security boundary.
 - Without bubblewrap or seccomp (e.g. CI) every grade is invalid-run; the sandbox tests skip and only the fail-closed tests run.
 - The 66 tasks are public-smoke: prompts are public and frontier models hit the ceiling; a held-out pool is still needed. The gpt20 adversarial set has no overlays.
