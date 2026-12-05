@@ -83,6 +83,33 @@ def _has_any(obj: object, keys: tuple[str, ...]) -> bool:
     return any(key in obj and _present(obj[key]) for key in keys)
 
 
+POLICY_MAX_DEPTH = 32
+
+
+class _AmbiguousJSON(ValueError):
+    pass
+
+
+def _no_duplicate_keys(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise _AmbiguousJSON(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def _depth(obj) -> int:
+    """Nesting depth of decoded JSON, without recursion."""
+    deepest, stack = 0, [(obj, 1)]
+    while stack:
+        node, d = stack.pop()
+        deepest = max(deepest, d)
+        children = node.values() if isinstance(node, dict) else node if isinstance(node, list) else ()
+        stack.extend((c, d + 1) for c in children if isinstance(c, (dict, list)))
+    return deepest
+
+
 def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
     """Return (policy, None) on success, or (None, error) if unusable."""
     if not path.is_file():
@@ -96,7 +123,7 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
             f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path} ({size} bytes)"
         )
     try:
-        policy = json.loads(path.read_text(encoding="utf-8"))
+        policy = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicate_keys)
     except OSError as exc:
         return None, f"host policy unreadable: {path}: {exc}"
     except UnicodeError as exc:
@@ -105,6 +132,12 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
         return None, f"host policy is too deeply nested: {path}: {exc}"
     except json.JSONDecodeError as exc:
         return None, f"host policy is not valid JSON: {path}: {exc}"
+    except _AmbiguousJSON as exc:
+        return None, f"host policy is ambiguous: {path}: {exc}"
+    except ValueError as exc:  # e.g. an integer longer than sys.get_int_max_str_digits()
+        return None, f"host policy has an unusable value: {path}: {exc}"
+    if _depth(policy) > POLICY_MAX_DEPTH:
+        return None, f"host policy is too deeply nested (more than {POLICY_MAX_DEPTH} levels): {path}"
     if not isinstance(policy, dict):
         return None, f"host policy must be a JSON object: {path}"
     return policy, None
