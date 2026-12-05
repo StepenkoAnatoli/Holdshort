@@ -652,6 +652,16 @@ class BreakTest(Dispatch):
                 self.assertNotIn("Traceback", p.stderr)
                 self.assertIn("FirstFailingGate:  Gate 1", p.stdout)
 
+    def test_b7_a_brief_nested_past_the_cap_blocks_at_gate1_on_every_python(self):
+        # 990 levels passed json.loads and then crashed decide() with RecursionError on Python 3.10
+        obj = json.loads((FIX / "brief-general.json").read_text(encoding="utf-8"))
+        obj.pop("notes", None)
+        path = self.dir / "deep-notes.json"
+        path.write_text(json.dumps(obj)[:-1] + ', "notes": ' + "[" * 100 + "]" * 100 + "}", encoding="utf-8")
+        p = self.route(path, policy=self.policy)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("too deeply nested", p.stdout)
+
     def test_b6_backslash_rooted_and_unc_paths_are_outside_the_workspace(self):
         for path in ("\\\\host\\share\\x", "\\etc\\passwd"):
             with self.subTest(path=path):
