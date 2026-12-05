@@ -412,10 +412,14 @@ class Helpers(Base):
         cal = self.dir / "cal"
         cal.mkdir()
         rule = {"category": "general-coding", "coding-min-pass": 5, "validity-days": 30, "reasoning": {"effort": "low"}}
-        (cal / "protocol.json").write_text(json.dumps({"pass-rule": rule}))
         import hashlib
+        # the grader and calibration files arrive in the grader PR (#188); until then their pins are placeholders
+        # (run_policy checks the exact file set and its own hash, not the others)
+        pins = {n: hashlib.sha256((GROK / n).read_bytes()).hexdigest() if (GROK / n).exists() else "0" * 64
+                for n in G.EXECUTION_PATH}
+        (cal / "protocol.json").write_text(json.dumps({"pass-rule": rule, "execution-path-sha256": pins}))
         psha = hashlib.sha256((cal / "protocol.json").read_bytes()).hexdigest()
-        res = {"protocol-sha256": psha, "finished-at": "2026-12-05T05:00:00Z", "models": {
+        res = {"protocol-sha256": psha, "execution-path-sha256": pins, "finished-at": "2026-12-05T05:00:00Z", "models": {
             "x-ai/a": {"qualified": True, "coding-passed": 6, "coding-total": 6, "reported-models": ["x-ai/a"],
                        "identity-ok": True, "tokens": 10, "cost-usd": 0.01, "headroom": {"passed": True, "prompt-tokens": 20000, "completion-tokens": 100}},
             "x-ai/b": {"qualified": False, "coding-passed": 3, "coding-total": 6, "reported-models": ["x-ai/b"],
