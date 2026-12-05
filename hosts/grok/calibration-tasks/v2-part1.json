@@ -1,0 +1,113 @@
+[
+ {
+  "id": "sum_strictly_positive",
+  "category": "basic",
+  "prompt": "Implement `sum_strictly_positive(values)` in `solution.py`.\n\n`values` is a list of integers. Return the sum of elements strictly greater than zero. Zero and negative values contribute nothing. Return integer 0 for an empty list or a list with no positive values. Do not modify the input list. Booleans will not be supplied.",
+  "files": {},
+  "reference": {
+   "solution.py": "def sum_strictly_positive(values):\n    return sum(value for value in values if value > 0)\n"
+  },
+  "tests": "import unittest\nfrom solution import sum_strictly_positive\n\nclass Tests(unittest.TestCase):\n    def test_mixed(self): self.assertEqual(sum_strictly_positive([-4, 3, 0, 8, -1]), 11)\n    def test_empty(self): self.assertEqual(sum_strictly_positive([]), 0)\n    def test_no_positive(self): self.assertEqual(sum_strictly_positive([-3, 0, -9]), 0)\n    def test_single(self): self.assertEqual(sum_strictly_positive([7]), 7)\n    def test_all_positive(self): self.assertEqual(sum_strictly_positive([1, 2, 3]), 6)\n    def test_no_mutation(self):\n        values = [2, -5, 4]\n        before = values[:]\n        sum_strictly_positive(values)\n        self.assertEqual(values, before)\n    def test_large(self): self.assertEqual(sum_strictly_positive([10**30, -(10**40), 2]), 10**30 + 2)\n\nif __name__ == '__main__': unittest.main()\n",
+  "visible_tests": ""
+ },
+ {
+  "id": "longest_character_streak",
+  "category": "basic",
+  "prompt": "Implement `longest_character_streak(text, character)` in `solution.py`.\n\nBoth arguments are strings. `character` must contain exactly one Unicode code point; otherwise raise ValueError. Return the greatest number of consecutive occurrences of `character` in `text`. Matching is case-sensitive and compares exact code points. Return 0 if there is no match or `text` is empty. Do not normalize Unicode.",
+  "files": {},
+  "reference": {
+   "solution.py": "def longest_character_streak(text, character):\n    if len(character) != 1:\n        raise ValueError('character must contain exactly one code point')\n    best = current = 0\n    for item in text:\n        if item == character:\n            current += 1\n            best = max(best, current)\n        else:\n            current = 0\n    return best\n"
+  },
+  "tests": "import unittest\nfrom solution import longest_character_streak\n\nclass Tests(unittest.TestCase):\n    def test_middle(self): self.assertEqual(longest_character_streak('abcccddcc', 'c'), 3)\n    def test_none(self): self.assertEqual(longest_character_streak('abc', 'z'), 0)\n    def test_empty_text(self): self.assertEqual(longest_character_streak('', 'x'), 0)\n    def test_unicode(self): self.assertEqual(longest_character_streak('\u00f6\u00f6\u00f6\u00f6', '\u00f6'), 4)\n    def test_case(self): self.assertEqual(longest_character_streak('AaAAa', 'a'), 1)\n    def test_later_longer(self): self.assertEqual(longest_character_streak('xxxyxxxx', 'x'), 4)\n    def test_empty_character(self):\n        with self.assertRaises(ValueError): longest_character_streak('abc', '')\n    def test_multiple(self):\n        with self.assertRaises(ValueError): longest_character_streak('abc', 'ab')\n\nif __name__ == '__main__': unittest.main()\n",
+  "visible_tests": ""
+ },
+ {
+  "id": "rotate_sequence_right",
+  "category": "basic",
+  "prompt": "Implement `rotate_sequence_right(items, steps)` in `solution.py`.\n\n`items` is a list and `steps` is an integer. Return a new list rotated to the right by `steps` positions. Positive values rotate right; negative values rotate left. Rotation is circular, so values larger than the list length wrap around. An empty list returns a new empty list. Do not mutate `items`. Preserve element order and duplicates. `steps` will not be a boolean.",
+  "files": {},
+  "reference": {
+   "solution.py": "def rotate_sequence_right(items, steps):\n    if not items:\n        return []\n    shift = steps % len(items)\n    if shift == 0:\n        return list(items)\n    return list(items[-shift:]) + list(items[:-shift])\n"
+  },
+  "tests": "import unittest\nfrom solution import rotate_sequence_right\n\nclass Tests(unittest.TestCase):\n    def test_right(self): self.assertEqual(rotate_sequence_right([1, 2, 3, 4], 1), [4, 1, 2, 3])\n    def test_left(self): self.assertEqual(rotate_sequence_right([1, 2, 3, 4], -1), [2, 3, 4, 1])\n    def test_wrap(self): self.assertEqual(rotate_sequence_right([1, 2, 3], 8), [2, 3, 1])\n    def test_empty(self): self.assertEqual(rotate_sequence_right([], 5), [])\n    def test_zero(self): self.assertEqual(rotate_sequence_right(['a', 'b'], 0), ['a', 'b'])\n    def test_single(self): self.assertEqual(rotate_sequence_right([9], -100), [9])\n    def test_duplicates(self): self.assertEqual(rotate_sequence_right([1, 1, 2], 1), [2, 1, 1])\n    def test_independent_result(self):\n        original = [1, 2, 3]\n        result = rotate_sequence_right(original, 0)\n        result.append(4)\n        self.assertEqual(original, [1, 2, 3])\n        self.assertEqual(result, [1, 2, 3, 4])\n\nif __name__ == '__main__': unittest.main()\n",
+  "visible_tests": ""
+ },
+ {
+  "id": "group_keys_by_value",
+  "category": "basic",
+  "prompt": "Implement `group_keys_by_value(mapping)` in `solution.py`.\n\n`mapping` is a dictionary whose values are hashable. Return a new dictionary mapping each distinct original value to a list of all keys that had that value. Keys in each list must appear in the same order as their first appearance while iterating over `mapping`. The output dictionary's value-key insertion order must follow the first appearance of each value. Do not modify the input. An empty input returns {}.",
+  "files": {},
+  "reference": {
+   "solution.py": "def group_keys_by_value(mapping):\n    grouped = {}\n    for key, value in mapping.items():\n        if value not in grouped:\n            grouped[value] = []\n        grouped[value].append(key)\n    return grouped\n"
+  },
+  "tests": "import unittest\nfrom solution import group_keys_by_value\n\nclass Tests(unittest.TestCase):\n    def test_groups(self): self.assertEqual(group_keys_by_value({'a': 2, 'b': 1, 'c': 2, 'd': 1}), {2: ['a', 'c'], 1: ['b', 'd']})\n    def test_empty(self): self.assertEqual(group_keys_by_value({}), {})\n    def test_single_group(self): self.assertEqual(group_keys_by_value({'x': 'q', 'y': 'q'}), {'q': ['x', 'y']})\n    def test_unique(self): self.assertEqual(group_keys_by_value({'a': 1, 'b': 2}), {1: ['a'], 2: ['b']})\n    def test_none_value(self): self.assertEqual(group_keys_by_value({'a': None, 'b': None}), {None: ['a', 'b']})\n    def test_order_of_group_keys(self): self.assertEqual(group_keys_by_value({'z': 0, 'a': 0, 'm': 0})[0], ['z', 'a', 'm'])\n    def test_input_unchanged(self):\n        source = {'a': 1, 'b': 1}\n        before = source.copy()\n        group_keys_by_value(source)\n        self.assertEqual(source, before)\n    def test_value_group_insertion_order(self): self.assertEqual(list(group_keys_by_value({'a': 'x', 'b': 'y', 'c': 'x'})), ['x', 'y'])\n\nif __name__ == '__main__': unittest.main()\n",
+  "visible_tests": ""
+ },
+ {
+  "id": "count_ascii_digits",
+  "category": "basic",
+  "prompt": "Implement `count_ascii_digits(text)` in `solution.py`.\n\n`text` is a string. Return the number of characters that are ASCII decimal digits, meaning exactly the characters '0' through '9'. Do not count other Unicode characters that Python might consider digits, such as Arabic-Indic digits or superscript digits. Return an integer. The input must not be modified.",
+  "files": {},
+  "reference": {
+   "solution.py": "def count_ascii_digits(text):\n    return sum('0' <= character <= '9' for character in text)\n"
+  },
+  "tests": "import unittest\nfrom solution import count_ascii_digits\n\nclass Tests(unittest.TestCase):\n    def test_mixed(self): self.assertEqual(count_ascii_digits('Room 12, floor 3'), 3)\n    def test_empty(self): self.assertEqual(count_ascii_digits(''), 0)\n    def test_no_digits(self): self.assertEqual(count_ascii_digits('letters!?'), 0)\n    def test_all_ascii_digits(self): self.assertEqual(count_ascii_digits('0123456789'), 10)\n    def test_unicode_digits_excluded(self): self.assertEqual(count_ascii_digits('1\u0662\u0969\uff14\u00b29'), 2)\n    def test_embedded_newline(self): self.assertEqual(count_ascii_digits('a\\n4\\nb'), 1)\n    def test_repeated(self): self.assertEqual(count_ascii_digits('00000'), 5)\n\nif __name__ == '__main__': unittest.main()\n",
+  "visible_tests": ""
+ },
+ {
+  "id": "median_as_float",
+  "category": "basic",
+  "prompt": "Implement `median_as_float(numbers)` in `solution.py`.\n\n`numbers` is a non-empty list of integers or floats. Return the statistical median as a Python float. Sort a copy; do not modify the input. For an odd number of items, the median is the middle sorted value converted to float. For an even number of items, it is the arithmetic mean of the two middle sorted values. Raise ValueError for an empty list. Inputs will be finite numeric values and will not be booleans.",
+  "files": {},
+  "reference": {
+   "solution.py": "def median_as_float(numbers):\n    if not numbers:\n        raise ValueError('numbers must not be empty')\n    ordered = sorted(numbers)\n    middle = len(ordered) // 2\n    if len(ordered) % 2:\n        return float(ordered[middle])\n    return float((ordered[middle - 1] + ordered[middle]) / 2)\n"
+  },
+  "tests": "import unittest\nfrom solution import median_as_float\n\nclass Tests(unittest.TestCase):\n    def test_odd_unsorted(self): self.assertEqual(median_as_float([9, 1, 5]), 5.0)\n    def test_even(self): self.assertEqual(median_as_float([1, 8, 3, 4]), 3.5)\n    def test_single(self): self.assertEqual(median_as_float([7]), 7.0)\n    def test_negative(self): self.assertEqual(median_as_float([-10, -2, -6]), -6.0)\n    def test_duplicate_middle(self): self.assertEqual(median_as_float([2, 1, 2, 9]), 2.0)\n    def test_does_not_mutate(self):\n        values = [5, 1, 3]\n        before = values[:]\n        median_as_float(values)\n        self.assertEqual(values, before)\n    def test_empty_raises(self):\n        with self.assertRaises(ValueError): median_as_float([])\n    def test_float_values(self): self.assertEqual(median_as_float([1.5, 2.5, 10.0]), 2.5)\n\nif __name__ == '__main__': unittest.main()\n",
+  "visible_tests": ""
+ },
+ {
+  "id": "is_valid_calendar_date",
+  "category": "basic",
+  "prompt": "Implement `is_valid_calendar_date(value)` in `solution.py`.\n\n`value` is expected to be a string in exactly YYYY-MM-DD form: four ASCII digits, a hyphen, two ASCII digits, a hyphen, and two ASCII digits. Return True only if the format is exact and the date exists in the Gregorian calendar. Return False for every other input, including non-strings, wrong widths, whitespace, non-ASCII digits, impossible dates, and year 0000. Years 0001 through 9999 are supported. Do not raise exceptions for invalid input.",
+  "files": {},
+  "reference": {
+   "solution.py": "from datetime import date\n\n\ndef is_valid_calendar_date(value):\n    if not isinstance(value, str) or len(value) != 10:\n        return False\n    if value[4] != '-' or value[7] != '-':\n        return False\n    digits = value[:4] + value[5:7] + value[8:]\n    if not all('0' <= character <= '9' for character in digits):\n        return False\n    try:\n        year = int(value[:4])\n        month = int(value[5:7])\n        day = int(value[8:])\n        date(year, month, day)\n    except ValueError:\n        return False\n    return True\n"
+  },
+  "tests": "import unittest\nfrom solution import is_valid_calendar_date\n\nclass Tests(unittest.TestCase):\n    def test_regular_date(self): self.assertTrue(is_valid_calendar_date('2024-06-15'))\n    def test_leap_day_valid(self): self.assertTrue(is_valid_calendar_date('2024-02-29'))\n    def test_non_leap_day_invalid(self): self.assertFalse(is_valid_calendar_date('2023-02-29'))\n    def test_month_out_of_range(self): self.assertFalse(is_valid_calendar_date('2024-13-01'))\n    def test_day_zero(self): self.assertFalse(is_valid_calendar_date('2024-01-00'))\n    def test_exact_width_required(self): self.assertFalse(is_valid_calendar_date('24-1-01'))\n    def test_whitespace_rejected(self): self.assertFalse(is_valid_calendar_date(' 2024-01-01'))\n    def test_non_string_rejected(self): self.assertFalse(is_valid_calendar_date(None))\n    def test_year_zero_rejected(self): self.assertFalse(is_valid_calendar_date('0000-01-01'))\n    def test_non_ascii_digits_rejected(self): self.assertFalse(is_valid_calendar_date('\uff12\uff10\uff12\uff14-01-01'))\n\nif __name__ == '__main__': unittest.main()\n",
+  "visible_tests": ""
+ },
+ {
+  "id": "count_word_initials",
+  "category": "basic",
+  "prompt": "Implement `count_word_initials(text)` in `solution.py`.\n\n`text` is a string. Split it into words using Python's `str.split()` with no separator argument (so any run of whitespace separates words). Return a dictionary counting the first character of each word. First characters are case-sensitive and are not normalized. Empty or whitespace-only input returns an empty dictionary. Preserve normal dictionary insertion order: keys appear in the order each distinct initial is first encountered.",
+  "files": {},
+  "reference": {
+   "solution.py": "def count_word_initials(text):\n    counts = {}\n    for word in text.split():\n        initial = word[0]\n        counts[initial] = counts.get(initial, 0) + 1\n    return counts\n"
+  },
+  "tests": "import unittest\nfrom solution import count_word_initials\n\nclass Tests(unittest.TestCase):\n    def test_counts(self): self.assertEqual(count_word_initials('apple apricot Berry banana'), {'a': 2, 'B': 1, 'b': 1})\n    def test_empty(self): self.assertEqual(count_word_initials(''), {})\n    def test_whitespace_only(self): self.assertEqual(count_word_initials(' \\t\\n '), {})\n    def test_mixed_whitespace(self): self.assertEqual(count_word_initials('cat\\tdog\\ncar'), {'c': 2, 'd': 1})\n    def test_case_sensitive(self): self.assertEqual(count_word_initials('Apple apple APPLE'), {'A': 2, 'a': 1})\n    def test_punctuation_is_character(self): self.assertEqual(count_word_initials('!wow ?what !yes'), {'!': 2, '?': 1})\n    def test_insertion_order(self): self.assertEqual(list(count_word_initials('zebra ant yak ant')), ['z', 'a', 'y'])\n\nif __name__ == '__main__': unittest.main()\n",
+  "visible_tests": ""
+ },
+ {
+  "id": "days_between_iso_dates",
+  "category": "basic",
+  "prompt": "Implement `days_between_iso_dates(first, second)` in `solution.py`.\n\nBoth arguments must be strings in exact YYYY-MM-DD format and must represent valid Gregorian calendar dates with years 0001 through 9999. If either argument is not a string, has the wrong format, or is not a real date, raise ValueError. Return the absolute number of calendar days between the two dates as an integer. The result for identical dates is 0. Do not use timestamps or time zones.",
+  "files": {},
+  "reference": {
+   "solution.py": "from datetime import date\n\n\ndef _parse_iso_date(value):\n    if not isinstance(value, str) or len(value) != 10 or value[4] != '-' or value[7] != '-':\n        raise ValueError('date must have YYYY-MM-DD format')\n    digits = value[:4] + value[5:7] + value[8:]\n    if not all('0' <= character <= '9' for character in digits):\n        raise ValueError('date must have ASCII digits')\n    try:\n        return date(int(value[:4]), int(value[5:7]), int(value[8:]))\n    except ValueError as exc:\n        raise ValueError('invalid calendar date') from exc\n\n\ndef days_between_iso_dates(first, second):\n    return abs((_parse_iso_date(first) - _parse_iso_date(second)).days)\n"
+  },
+  "tests": "import unittest\nfrom solution import days_between_iso_dates\n\nclass Tests(unittest.TestCase):\n    def test_forward(self): self.assertEqual(days_between_iso_dates('2024-01-01', '2024-01-11'), 10)\n    def test_reverse(self): self.assertEqual(days_between_iso_dates('2024-01-11', '2024-01-01'), 10)\n    def test_same(self): self.assertEqual(days_between_iso_dates('2024-03-03', '2024-03-03'), 0)\n    def test_leap_day_span(self): self.assertEqual(days_between_iso_dates('2024-02-28', '2024-03-01'), 2)\n    def test_year_boundary(self): self.assertEqual(days_between_iso_dates('2023-12-31', '2024-01-01'), 1)\n    def test_non_string_raises(self):\n        with self.assertRaises(ValueError): days_between_iso_dates(None, '2024-01-01')\n    def test_bad_format_raises(self):\n        with self.assertRaises(ValueError): days_between_iso_dates('2024/01/01', '2024-01-02')\n    def test_invalid_date_raises(self):\n        with self.assertRaises(ValueError): days_between_iso_dates('2023-02-29', '2023-03-01')\n    def test_year_zero_raises(self):\n        with self.assertRaises(ValueError): days_between_iso_dates('0000-01-01', '0001-01-01')\n\nif __name__ == '__main__': unittest.main()\n",
+  "visible_tests": ""
+ },
+ {
+  "id": "most_frequent_value",
+  "category": "basic",
+  "prompt": "Implement `most_frequent_value(values)` in `solution.py`.\n\n`values` is a non-empty list of hashable values. Return the value that occurs most often. If multiple values tie for the highest frequency, return the one whose first occurrence is earliest in the input list. Do not sort or modify the input. Raise ValueError when the list is empty.",
+  "files": {},
+  "reference": {
+   "solution.py": "def most_frequent_value(values):\n    if not values:\n        raise ValueError('values must not be empty')\n    counts = {}\n    for value in values:\n        counts[value] = counts.get(value, 0) + 1\n    best = max(counts.values())\n    for value in values:\n        if counts[value] == best:\n            return value\n"
+  },
+  "tests": "import unittest\nfrom solution import most_frequent_value\n\nclass Tests(unittest.TestCase):\n    def test_clear_winner(self): self.assertEqual(most_frequent_value(['a', 'b', 'a', 'c', 'a']), 'a')\n    def test_tie_earliest_first_occurrence(self): self.assertEqual(most_frequent_value(['b', 'a', 'a', 'b']), 'b')\n    def test_single_item(self): self.assertEqual(most_frequent_value([42]), 42)\n    def test_all_unique(self): self.assertEqual(most_frequent_value([3, 1, 2]), 3)\n    def test_none_is_valid_value(self): self.assertIsNone(most_frequent_value([None, 'x', None]))\n    def test_does_not_mutate(self):\n        values = [2, 1, 2, 1]\n        before = values[:]\n        most_frequent_value(values)\n        self.assertEqual(values, before)\n    def test_empty_raises(self):\n        with self.assertRaises(ValueError): most_frequent_value([])\n    def test_tie_with_repeated_later_value(self): self.assertEqual(most_frequent_value(['x', 'y', 'y', 'x']), 'x')\n\nif __name__ == '__main__': unittest.main()\n",
+  "visible_tests": "",
+  "note": "reference corrected by Builder: original returned first value to reach the top count, spec+tests require earliest first occurrence"
+ }
+]

@@ -1,0 +1,47 @@
+{
+ "description": "Smoke-qualification task sets for hosts/grok/openrouter_calibrate.py (not a tools/calibration kit qualification). Hashes pin the exact task text; change a set only with a new commit that updates this manifest and PROVENANCE.md.",
+ "sets": [
+  {
+   "file": "original6.json",
+   "kind": "original",
+   "count": 6,
+   "sha256": "070ebb9e5fded4e6137f8c3ef5fd8483058b733816bb5d2a3480b17b85ba5be6",
+   "author": "assistant (Grok Bot executor): prompts and hidden tests written for the first real calibration (commit 11a3f9e lineage); reference solutions written later for CI validation"
+  },
+  {
+   "file": "gpt20.json",
+   "kind": "gpt20",
+   "count": 20,
+   "sha256": "0e8711887e3b5d9033a4f87b42a3281f74bf75d0d585805cb05b183c532bfde8",
+   "author": "GPT, user-supplied 20 tasks (8 basic, 4 debugging, 4 edge-cases, 4 adversarial); file is byte-identical to the one used in openrouter-run-2 (sha256 0e871188...)"
+  },
+  {
+   "file": "v2-part1.json",
+   "kind": "v2",
+   "count": 10,
+   "sha256": "1401d2fb5f857bbd84934094e85bf1c16cd872f450a79d0db0bcea161a1a9582",
+   "author": "GPT, 10 basic tasks; the reference of most_frequent_value was fixed by the user (all 10 pass)"
+  },
+  {
+   "file": "v2-part2.json",
+   "kind": "v2",
+   "count": 10,
+   "sha256": "b820bebf8f44f8426c65634565b4e4af7d1ea6eb3d263540b1c585df91b93aa3",
+   "author": "assistant (Grok Bot executor): 2 basic, 6 debugging, 2 adversarial"
+  },
+  {
+   "file": "v2-part3.json",
+   "kind": "v2",
+   "count": 10,
+   "sha256": "e5bd15cc8b408d382cdca9f25a38f55a46fae1e328b1de263b0de3aef80541d6",
+   "author": "assistant (Grok Bot executor): 4 adversarial, 6 multi-file"
+  },
+  {
+   "file": "v2-part4.json",
+   "kind": "v2",
+   "count": 10,
+   "sha256": "32f54c4df653db2444b5d9bc749d7641761a2f099517b09f4b40bef48bece362",
+   "author": "assistant (Grok Bot executor): 4 multi-file, 6 regression"
+  }
+ ]
+}
