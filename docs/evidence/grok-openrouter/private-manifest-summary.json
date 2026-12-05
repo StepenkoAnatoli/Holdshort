@@ -1,6 +1,6 @@
 {
  "private-folder": "/workspace/holdshort-private/calibration (chmod 700) on the operator machine; not in git",
- "manifest-sha256": "1c00026ad31def05fb534196da68d6cc9fcdd9cdff4002474fb627635e9b0e2a",
+ "manifest-sha256": "8b9d44c7a02902fca201ec8f436078847de15f6984510a70bce0b48d13feadc5",
  "artifacts": 176,
  "hidden-test-files": 66,
  "reference-files": 66,
@@ -13,5 +13,17 @@
   "originals/v2-part3.json",
   "originals/v2-part4.json"
  ],
- "protocol-66-sha256": "5d6225697fe0c5ab48db0335478b33f4cf42fcc4dac63a4ce00ac979fb527770"
+ "protocol-66-sha256": "1ec35919f5bbd597d24627fbdbdf83bb5aa4075406ac4b9e2bdbbea5847e8b8f",
+ "history": {
+  "b4e101c": {
+   "manifest-sha256": "1c00026ad31def05fb534196da68d6cc9fcdd9cdff4002474fb627635e9b0e2a",
+   "protocol-66-sha256": "5d6225697fe0c5ab48db0335478b33f4cf42fcc4dac63a4ce00ac979fb527770"
+  }
+ },
+ "protocol-66-version": 2,
+ "grader-sha256": {
+  "calibration_store.py": "c7c96075d6a3b87c1dd2b19644fb32fb61eeca200dc16c0a446b6000b4592498",
+  "sandbox_grade.py": "951c3e4afa48cd810b3ab687f4039b1a00477df32c65cfe9b5003fb9e03269eb"
+ },
+ "store-backup": "sha256-verified copy of all 176 artifacts in the bot's private store (not in git)"
 }

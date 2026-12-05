@@ -1,3 +1,9 @@
+=== HOLDSHORT EVIDENCE LABEL (added later; not part of the review) ===
+Reviewed commit: 8e3d7ed (inferred from git history: the review text names no SHA, and its findings F-01..F-10 were fixed in 70723b4)
+Status: SUPERSEDED. Later reviews: calibration-set-review.txt (3990656), b21dd89-sandbox-review.txt (b21dd89).
+Findings addressed in: 70723b4, 9b5d106
+=== review text follows ===
+
 Worked for 24s
 
 ### PR #186 — adversarial review

@@ -1,3 +1,9 @@
+=== HOLDSHORT EVIDENCE LABEL (added later; not part of the review) ===
+Reviewed commit: 3990656 (39906561b9f781cee794ec2112f62f77b4c9ed3d) (named in the review text)
+Status: SUPERSEDED. Its grader findings were re-reviewed on b21dd89 (b21dd89-sandbox-review.txt).
+Findings addressed in: c6b8ba4, b4e101c
+=== review text follows ===
+
 Worked for 5m 33s
 ### PR #186 — adversarial calibration review
 Review target: `39906561b9f781cee794ec2112f62f77b4c9ed3d` Scope: 66-task calibration set, validator, and OpenRouter calibration runner.
