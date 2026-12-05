@@ -59,6 +59,7 @@ HERE = Path(__file__).resolve().parent
 DECISION_MAX_BYTES = 64 * 1024
 SOURCE_MAX_BYTES = 64 * 1024
 MIN_COMPLETION_TOKENS = 2000
+MOCK_TIMEOUT_S = 30
 REFUSED = 3
 AUTH_SCHEMA = "holdshort-grok-dispatch-auth/1"
 AUTH_TTL_S = 600
@@ -148,6 +149,15 @@ def _reserve(path: Path, h: str) -> bool:
             return False
         _append_line(path, h)
     return True
+
+
+def real_timeout_problem(args):
+    """A watchdog shorter than chat()'s own wait kills a paid call: its reply is lost and its reservation stays at the
+    worst case (break test of #187, BT5). Real mode therefore needs --timeout >= CHAT_TIMEOUT_S + 30."""
+    need = _load("grok_openrouter", "openrouter.py").CHAT_TIMEOUT_S + 30
+    if args.timeout < need:
+        return f"real mode needs --timeout of at least {need} s (chat waits up to {need - 30} s)"
+    return None
 
 
 def real_policy_problem(policy: dict):
@@ -486,15 +496,22 @@ def main(argv=None) -> int:
     ap.add_argument("--base-url", required=True, help="http://127.0.0.1:<port> of hosts/grok/mock_xai.py (no default)")
     ap.add_argument("--ledger", type=Path, required=True, help="used decision hashes, one per line")
     ap.add_argument("--state-dir", type=Path, required=True, help="watchdog state and the private hand-off directories")
-    ap.add_argument("--timeout", type=int, default=30)
+    ap.add_argument("--timeout", type=int, default=None,
+                    help=f"watchdog seconds (default {MOCK_TIMEOUT_S} for the mock; real mode defaults to, and needs at least, "
+                         "openrouter.CHAT_TIMEOUT_S + 30)")
     ap.add_argument("--real-openrouter", action="store_true",
                     help="REAL mode: one call to https://openrouter.ai/api/v1 (off by default; see the module doc)")
     ap.add_argument("--spend-ledger", type=Path, help="real mode: spend ledger (hash-chained JSON lines)")
     ap.add_argument("--request-log", type=Path, help="real mode: redacted request log (JSON lines)")
     args = ap.parse_args(argv)
+    if args.timeout is None:
+        args.timeout = (_load("grok_openrouter", "openrouter.py").CHAT_TIMEOUT_S + 30) if args.real_openrouter else MOCK_TIMEOUT_S
 
     try:
-        brief, dec, why = verify(args)
+        brief = dec = None
+        why = real_timeout_problem(args) if args.real_openrouter else None
+        if why is None:
+            brief, dec, why = verify(args)
         body = price = None
         if why is None and args.real_openrouter:
             body, price, why = real_plan(args, brief, dec)
@@ -534,13 +551,16 @@ def main(argv=None) -> int:
 def report_real(args, rc: int, response: Path) -> int:
     try:
         r = json.loads(response.read_text(encoding="utf-8"))
+        if not isinstance(r, dict):
+            raise ValueError("response file is not a JSON object")
     except (OSError, ValueError) as exc:
         print(f"Supervised real send failed: rc={rc}; no response ({type(exc).__name__}); see the spend ledger")
         return rc or 4
     if "refused" in r:
         print(f"REFUSED in child (budget): {r['refused']}")
         return rc or 6
-    content = ((r.get("response") or {}).get("choices") or [{}])[0].get("message", {}).get("content") or ""
+    content = _load("grok_openrouter", "openrouter.py").content_of(r.get("response"))
+    content = content if isinstance(content, str) else ""  # any reply shape: the paid call is already settled
     ok = rc == 0 and r["status"] == 200 and r.get("identity-ok") is True
     out = args.state_dir / ("response-content.txt" if ok else "response-content.UNVERIFIED.txt")
     out.write_text(content, encoding="utf-8")

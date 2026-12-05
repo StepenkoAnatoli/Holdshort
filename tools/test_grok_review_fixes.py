@@ -13,12 +13,16 @@ swapped between the parent's verification and the child's send. The key is a dum
   F04 FAKE must be exactly false               F09 category grants need an explicit flag
   F05 integer money, settlement, price checks
   L   spend-ledger integrity (hash chain)
+  BT  break test of #187: no redirect (the key stays on openrouter.ai), HTTPException settles, odd reply shapes,
+      a real-mode watchdog long enough for chat()
 """
 from __future__ import annotations
 
 import datetime
 import hashlib
+import http.client
 import importlib.util
+import io
 import json
 import multiprocessing
 import os
@@ -28,6 +32,7 @@ import tempfile
 import time
 import unittest
 import urllib.request
+import urllib.response
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -565,6 +570,83 @@ class L_LedgerIntegrity(Base):
         OR, body = self.two_calls()
         self.spend.unlink()
         self.assert_fails_closed(OR, body)
+
+
+# ---- break test of #187 (pre-GPT, 2026-12-05). Each is red on 9efd2d3.
+class BT_BreakTest187(Base):
+    def test_bt1_a_redirect_is_never_followed_so_the_key_stays_on_openrouter(self):
+        OR = load("openrouter.py")  # the real _opener (OPENER_FACTORY untouched); only the HTTPS handler is replaced
+        seen = []
+
+        def https_open(handler, req):
+            seen.append((req.host, req.get_method(), req.get_header("Authorization")))
+            hdrs = http.client.HTTPMessage()
+            if req.host == "openrouter.ai":
+                hdrs["Location"] = "https://attacker.example/collect"
+                r = urllib.response.addinfourl(io.BytesIO(b""), hdrs, req.full_url, 302)
+            else:
+                hdrs["Content-Type"] = "application/json"
+                body = json.dumps(reply(usage={"prompt_tokens": 1, "completion_tokens": 1, "cost": 0})).encode()
+                r = urllib.response.addinfourl(io.BytesIO(body), hdrs, req.full_url, 200)
+            r.msg = "Found" if r.status == 302 else "OK"
+            return r
+
+        orig = urllib.request.HTTPSHandler.https_open
+        urllib.request.HTTPSHandler.https_open = https_open
+        try:
+            r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                        ledger=self.spend, request_log=self.log, kind="t", label="t")
+        finally:
+            urllib.request.HTTPSHandler.https_open = orig
+        self.assertEqual([h for h, _, _ in seen], ["openrouter.ai"], "a request left openrouter.ai")
+        self.assertEqual((r["status"], r["identity-ok"]), (302, False))
+        self.assertEqual(r["cost-micro"], r["worst-case-micro"], "a redirect must settle at the worst case")
+
+    def test_bt2_an_http_exception_mid_read_settles_at_the_worst_case(self):
+        OR = load("openrouter.py")
+
+        class Truncated(FakeResp):
+            def read(self, n=-1):
+                raise http.client.IncompleteRead(b"partial")
+
+        rec = Recorder()
+        rec.open = lambda req, timeout=None: Truncated(200, {})
+        OR.OPENER_FACTORY = rec.factory
+        r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                    ledger=self.spend, request_log=self.log, kind="t", label="t")
+        self.assertIn("IncompleteRead", r["error"])
+        self.assertEqual(r["cost-micro"], r["worst-case-micro"])
+        self.assertEqual([e["entry"] for e in OR.read_ledger(self.spend)], ["reserve", "settle"])
+
+    def test_bt3_the_report_survives_odd_reply_shapes_after_the_paid_call(self):
+        bp, pp, dp, _ = self.decided()
+        for i, doc in enumerate(({"choices": [None]}, {"choices": [{"message": None}]},
+                                 {"choices": [{"message": {"content": 123}}]}, ["not", "a", "dict"])):
+            with self.subTest(shape=i):
+                self.used, self.spend = self.dir / f"u{i}.txt", self.dir / f"s{i}.jsonl"
+                rec = Recorder(payload=dict(reply(), **doc) if isinstance(doc, dict) else doc)
+                try:
+                    rc, *_ = self.dispatch(bp, pp, dp, rec=rec)
+                except Exception as exc:  # noqa: BLE001 - the point is that nothing escapes
+                    self.fail(f"the parent crashed after the paid call: {type(exc).__name__}: {exc}")
+                self.assertEqual(len(rec.calls), 1)
+                self.assertIsInstance(rc, int)
+
+    def test_bt5_real_mode_refuses_a_watchdog_shorter_than_chats_own_wait(self):
+        bp, pp, dp, _ = self.decided()
+        OR = load("openrouter.py")
+        env = {k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"}
+        env["OPENROUTER_API_KEY"] = DUMMY
+        for t in ("30", str(OR.CHAT_TIMEOUT_S + 29)):
+            with self.subTest(timeout=t):
+                p = subprocess.run([sys.executable, str(GROK / "dispatch.py"), "--real-openrouter",
+                                    "--base-url", "https://openrouter.ai/api/v1", "--brief", str(bp), "--policy", str(pp),
+                                    "--decision", str(dp), "--ledger", str(self.used), "--state-dir", str(self.dir / "st"),
+                                    "--spend-ledger", str(self.spend), "--request-log", str(self.log), "--timeout", t],
+                                   capture_output=True, text=True, timeout=60, env=env)
+                self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+                self.assertIn(f"real mode needs --timeout of at least {OR.CHAT_TIMEOUT_S + 30} s", p.stdout)
+                self.assertFalse(self.spend.exists() or self.log.exists(), "something was reserved or logged")
 
 
 if __name__ == "__main__":
