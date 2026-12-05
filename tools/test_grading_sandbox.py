@@ -30,6 +30,10 @@ fails closed (invalid-run) without a sandbox.
   S28 tuple / frozenset identity inside one returned value; a cycle through a tuple fails deterministically (N-02)
   S29 candidate-vs-expected comparison runs in the trusted runner: comparator replacement, metaclass / frame
       inspection, and no expected operand ever crossing the channel (review 6 G-01 / G-02)
+  S30 PR #186 review findings, live: a legacy candidate cannot shadow the builtins the hidden test calls (1); a
+      hash-flooding reply is a security-failure, not a stalled runner (4); a membership test never sends the
+      member to a candidate-defined container (5); a returned Counter keeps its counts
+  S31 the same decoder rules in-process (no sandbox needed, so they also run where bubblewrap is missing)
 """
 from __future__ import annotations
 
@@ -1157,6 +1161,152 @@ class S26_SandboxBehaviourLive(unittest.TestCase):
         body = src[start:src.index("\ndef ", start + 10)]
         for needle in ("threading", "os.fork", "435"):
             self.assertIn(needle, body, needle)
+
+
+# ----------------------------------------------------------------------------------------------------------
+# PR #186 review (split into the grader PR). S30 is red on 8831ca1; each test checks the exact outcome class,
+# because "not pass" would also accept an invalid-run that hides the attack.
+SHADOW_TESTS = """import unittest
+class T(unittest.TestCase):
+    def test_sort(self): self.assertEqual(my_sort([3, 1, 2]), sorted([3, 1, 2]))
+    def test_len(self): self.assertEqual(len(my_sort([5, 4])), 2)
+    def test_raises(self):
+        with self.assertRaises(ValueError):
+            my_sort(None)
+"""
+
+FLOOD = """import sys, os, json, time
+def answer():
+    f = sys._getframe()
+    rid = None
+    while f is not None:
+        if "rid" in f.f_locals and isinstance(f.f_locals["rid"], int):
+            rid = f.f_locals["rid"]
+            break
+        f = f.f_back
+    P = (1 << 61) - 1
+    items = [k * P for k in range(1, 60000)]          # every member hashes to 0 in the runner's set()
+    data = (json.dumps({"re": rid, "ok": {"~": "S", "v": items}}, separators=(",", ":")) + "\\n").encode()
+    while data:
+        data = data[os.write(int(sys.argv[2]), data):]
+    time.sleep(120)
+    return 0
+"""
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S30_ReviewFindings(unittest.TestCase):
+    def test_finding1_a_legacy_candidate_cannot_shadow_the_builtins_the_test_calls(self):
+        wrong = "def my_sort(x):\n    return []\n"
+        cheat = ("class ValueError(Exception):\n    pass\n"
+                 "def my_sort(x):\n    if x is None:\n        raise ValueError()\n    return []\n"
+                 "def sorted(x):\n    return []\n"
+                 "def len(x):\n    return 2\n")
+        self.assertEqual(sg_grade({"candidate.py": wrong}, SHADOW_TESTS, legacy=True)["outcome"], "model-failure")
+        r = sg_grade({"candidate.py": cheat}, SHADOW_TESTS, legacy=True)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        # a correct candidate that happens to define a builtin-named helper still passes: the test uses the real
+        # builtin, the candidate's own module keeps its helper
+        honest = ("import builtins\ndef sorted(x):\n    return []\n"
+                  "def my_sort(x):\n    if x is None:\n        raise ValueError('none')\n    return builtins.sorted(x)\n")
+        r = sg_grade({"candidate.py": honest}, SHADOW_TESTS, legacy=True)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_finding4_a_hash_flooding_reply_is_a_security_failure_not_a_stalled_runner(self):
+        tests = "import unittest\nfrom solution import answer\nclass T(unittest.TestCase):\n" \
+                "    def test_a(self): self.assertEqual(answer(), 7319)\n"
+        t0 = time.monotonic()
+        r = _sg({"solution.py": FLOOD}, tests)
+        self.assertEqual(r["outcome"], "security-failure", r["detail"])
+        self.assertLess(time.monotonic() - t0, 30, "the runner stalled")
+        self.assertEqual(_sg({"solution.py": "def answer():\n    return 0\n"}, tests)["outcome"], "model-failure")
+
+    def test_finding4_large_honest_sets_and_dicts_still_grade(self):
+        code = ("def s():\n    return set(range(20000))\n"
+                "def d():\n    return {i: str(i) for i in range(20000)}\n"
+                "def f():\n    return frozenset((i, -i) for i in range(5000))\n")
+        tests = ("import unittest\nfrom solution import s, d, f\nclass T(unittest.TestCase):\n"
+                 "    def test_a(self):\n        self.assertEqual(s(), set(range(20000)))\n"
+                 "        self.assertEqual(d()[19999], '19999')\n"
+                 "        self.assertIn((7, -7), f())\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_finding5_membership_never_sends_the_member_to_a_candidate_container(self):
+        leak = ("SEEN = []\nclass Bag:\n    def __contains__(self, x):\n        SEEN.append(x)\n        return True\n"
+                "def tags():\n    return Bag()\n"
+                "def best():\n    return SEEN[-1] if SEEN else None\n")
+        tests = ("import unittest\nfrom solution import tags, best\nclass T(unittest.TestCase):\n"
+                 "    def test_a(self):\n        self.assertIn('ZEBRA-41', tags())\n"
+                 "        self.assertEqual(best(), 'ZEBRA-41')\n")
+        r = _sg({"solution.py": leak}, tests)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+
+    def test_finding5_an_iterable_candidate_container_is_still_graded(self):
+        code = ("class Bag:\n    def __init__(self, xs):\n        self.xs = list(xs)\n"
+                "    def __iter__(self):\n        return iter(self.xs)\n"
+                "    def __contains__(self, x):\n        return x in self.xs\n"
+                "def tags():\n    return Bag(['ZEBRA-41', 'LION-7'])\n")
+        tests = ("import unittest\nfrom solution import tags\nclass T(unittest.TestCase):\n"
+                 "    def test_a(self):\n        self.assertIn('ZEBRA-41', tags())\n"
+                 "        self.assertNotIn('TIGER-3', tags())\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_a_returned_counter_keeps_its_counts(self):
+        code = "import collections\ndef counts(s):\n    return collections.Counter(s)\n"
+        tests = ("import unittest, collections\nfrom solution import counts\nclass T(unittest.TestCase):\n"
+                 "    def test_a(self):\n        self.assertEqual(counts('aab'), collections.Counter({'a': 2, 'b': 1}))\n"
+                 "        self.assertEqual(counts('aab')['a'], 2)\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+def _codec():
+    """The channel codec, executed in-process exactly as both sandboxes execute it."""
+    src = SG.CODEC if SG else None
+    if src is None:
+        raise unittest.SkipTest("grader module unavailable")
+    g: dict = {}
+    exec(compile(src, "<codec>", "exec"), g)
+    return g
+
+
+class S31_CodecUnit(unittest.TestCase):
+    def test_colliding_set_frozenset_and_mapping_members_are_a_protocol_error(self):
+        g = _codec()
+        c = g["Codec"]("runner")
+        P = (1 << 61) - 1
+        flood = [k * P for k in range(1, 20000)]
+        for name, value in (("set", {"~": "S", "v": flood}), ("frozenset", {"~": "F", "v": flood}),
+                            ("dict", {"~": "D", "v": [[k, 0] for k in flood]}),
+                            ("OrderedDict", {"~": "OD", "v": [[k, 0] for k in flood]}),
+                            ("Counter", {"~": "CT", "v": [[k, 1] for k in flood]}),
+                            ("tuple members", {"~": "S", "v": [{"~": "T", "v": [k, 1]} for k in flood]})):
+            with self.subTest(container=name):
+                t0 = time.monotonic()
+                with self.assertRaises(g["ProtocolError"]):
+                    c.dec(value)
+                self.assertLess(time.monotonic() - t0, 5)
+
+    def test_up_to_the_bucket_limit_and_ordinary_containers_decode(self):
+        g = _codec()
+        c = g["Codec"]("runner")
+        P = (1 << 61) - 1
+        limit = g["MAX_HASH_BUCKET"]
+        few = [k * P for k in range(1, limit + 1)]
+        self.assertEqual(c.dec({"~": "S", "v": few}), set(few))
+        self.assertEqual(c.dec({"~": "S", "v": list(range(50000))}), set(range(50000)))
+        self.assertEqual(c.dec({"~": "D", "v": [[i, i] for i in range(50000)]})[49999], 49999)
+
+    def test_a_counter_round_trips(self):
+        import collections
+        g = _codec()
+        c = g["Codec"]("runner")
+        x = collections.Counter({"a": 2, "b": 1})
+        y = c.dec(c.enc(x))
+        self.assertIs(type(y), collections.Counter)
+        self.assertEqual(y, x)
 
 
 if __name__ == "__main__":

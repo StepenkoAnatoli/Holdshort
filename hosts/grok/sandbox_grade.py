@@ -28,7 +28,8 @@ The channel is newline-delimited, size-limited, tagged JSON (no pickle, no eval)
 only builds builtin data types (int, float as exact hex, str, bytes, list, tuple, dict, set, frozenset,
 Decimal, Fraction, date/time, a few collections types, namedtuples by field names) and proxies; anything
 else, an unknown tag or handle, an oversized or malformed message, or an unsolicited reply is a protocol
-violation and the grade is `security-failure`. Repeated references (and cycles) inside one value the
+violation and the grade is `security-failure`, as is a set or mapping with more than MAX_HASH_BUCKET members
+sharing one hash value (hash flooding would stall the runner inside C code). Repeated references (and cycles) inside one value the
 executor sends (a reply, a callback's arguments) keep their identity (review 4 F-05; repeated tuples and
 frozensets too, review 5 N-02; a cycle that goes through a tuple or frozenset cannot be rebuilt and is a
 deterministic error in the candidate call); a candidate container
@@ -50,7 +51,9 @@ candidate_environ(): the candidate's environment mirror).
 
 Faking a pass therefore requires producing the expected observations: the expected values, the hidden test
 source, the result key and the verdict never enter the executor. Inputs the tests pass to candidate code
-(call arguments, item keys, attribute values set with mock.patch) do enter it, by design.
+(call arguments, item keys, attribute values set with mock.patch) do enter it, by design; the member of a
+membership test does not (a candidate container is iterated in the runner). In legacy tasks the candidate's
+names are copied into the hidden test's namespace, except names that are builtins.
 
 The runner reports one final record authenticated with HMAC-SHA256 and a nonce on a descriptor the executor
 does not have. That HMAC is defence in depth (the trust anchor is that the record comes from a process
@@ -90,6 +93,7 @@ MAX_MSG = 16 << 20
 MAX_DEPTH = 64
 MAX_INT_BITS = 1 << 15
 MAX_STR = 4 << 20
+MAX_HASH_BUCKET = 32   # members of one set / mapping that may share one hash value (hash flooding, see _spread)
 EXC_NAMES = frozenset(n for n in dir(_bi) if isinstance(getattr(_bi, n), type) and issubclass(getattr(_bi, n), BaseException))
 BASE_ONLY = frozenset(("BaseException", "SystemExit", "KeyboardInterrupt", "GeneratorExit", "BaseExceptionGroup"))
 
@@ -104,6 +108,28 @@ def _reject_constant(name):
 
 def dumps(obj):
     return _JSON_DUMPS(obj, separators=(",", ":"), allow_nan=False, ensure_ascii=True)
+
+
+def _spread(members):
+    """Refuse a set or mapping whose members share one hash value more than MAX_HASH_BUCKET times.
+
+    Building such a container takes quadratic time inside set() / dict() / frozenset(), C code that the
+    runner's alarm cannot interrupt, so one forged reply (for example ints that are all multiples of the int
+    hash modulus 2**61 - 1) held the runner until the grade became invalid-run (review of PR #186, finding 4).
+    Counting here is linear Python. The counting dict cannot be flooded in turn: 64-bit hash values that are
+    congruent modulo the int hash modulus number at most nine."""
+    if len(members) <= MAX_HASH_BUCKET:
+        return
+    seen = {}
+    for x in members:
+        try:
+            h = hash(x)
+        except TypeError:
+            raise ProtocolError("unhashable member")
+        n = seen.get(h, 0) + 1
+        if n > MAX_HASH_BUCKET:
+            raise ProtocolError("too many members share one hash value")
+        seen[h] = n
 
 
 def loads(raw):
@@ -369,6 +395,7 @@ class Codec:
             except TypeError:
                 raise ProtocolError("unhashable key")
             out.append((key, self.dec(val, d + 1)))
+        _spread([key for key, _ in out])
         return out
 
     def _register(self, v):
@@ -396,6 +423,7 @@ class Codec:
             return out
         if tag == "S":
             items = self._items(v.get("v"), d)
+            _spread(items)
             try:
                 out = set(items)
             except TypeError:
@@ -478,8 +506,10 @@ class Codec:
                 return out
             if tag == "F":
                 k = self._register(v)
+                items = self._items(v["v"], d)
+                _spread(items)
                 try:
-                    out = frozenset(self._items(v["v"], d))
+                    out = frozenset(items)
                 except TypeError:
                     raise ProtocolError("unhashable frozenset member")
                 if k is not None:
@@ -510,7 +540,10 @@ class Codec:
                 return range(self._int(a), self._int(b), self._int(c))
             if tag in ("OD", "CT", "DD"):
                 pairs = self._pairs(v["v"], d)
-                return {"OD": _co.OrderedDict, "CT": _co.Counter, "DD": lambda p: _co.defaultdict(None, p)}[tag](pairs)
+                # a Counter travels as its (key, count) pairs: Counter(dict(pairs)), not Counter(pairs), which would
+                # count the pairs themselves (a correct Counter answer graded as a mismatch)
+                return {"OD": _co.OrderedDict, "CT": lambda p: _co.Counter(dict(p)),
+                        "DD": lambda p: _co.defaultdict(None, p)}[tag](pairs)
             if tag == "DQ":
                 m = v.get("m")
                 if m is not None:
@@ -1165,13 +1198,10 @@ class RemoteRef:
                     return False
                 elems = [p[0] for p in body if type(p) is list and len(p) == 2] if snap[0] == "map" else body
                 return any(_snap_eq(e, v, nodes, set()) for e in elems)
-            if type(snap) is list and len(snap) == 3 and snap[0] == "ref" and snap[2] is True:
-                # a candidate-defined container class: only its own __contains__ can answer, so the member is
-                # sent (documented limit); equality operands are never sent
-                r = self._op("contains", CODEC.enc(v))
-                if type(r) is not bool:
-                    raise TypeError("bad __contains__ from candidate code")
-                return r
+            # any other candidate object, a candidate-defined container class with its own __contains__ included,
+            # is iterated and each element compared here: the member (often an expected value) is never sent to
+            # candidate code (review of PR #186, finding 5). Such a class is graded by what it iterates; one that
+            # cannot be iterated makes the membership test an error, never a pass.
             for item in self:
                 if item is v or (type(item) is RemoteRef and _candidate_equals(item, v)) or (
                         type(item) is not RemoteRef and item == v):
@@ -1693,7 +1723,10 @@ def main():
                 if MSG.get("legacy"):
                     cand = importlib.import_module("candidate")
                     for k in dir(cand):
-                        if not k.startswith("__"):
+                        # a candidate name that is also a builtin (sorted, len, ValueError, ...) would replace the
+                        # builtin the hidden test itself calls, so the candidate could compute the test's expected
+                        # values (review of PR #186, finding 1): the test keeps the real builtin
+                        if not k.startswith("__") and not hasattr(builtins, k):
                             mod.__dict__[k] = getattr(cand, k)
                 exec(compile(source, "<hidden " + name + ">", "exec"), mod.__dict__)
             except BaseException as exc:
