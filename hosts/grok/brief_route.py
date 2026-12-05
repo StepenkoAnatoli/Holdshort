@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""Brief-aware Holdshort routing for the Grok host adapter (stdlib only, no network).
+
+Reads one task brief and the host policy, walks Gates 1-5 in order for every
+candidate profile (skills/holdshort/SKILL.md v3.0.0 decision flow; gates.md;
+spec-v2.md §4-§9), and returns a decision. Where hosts/claude-code/route.mjs
+already implements a gate, the same semantics are used (gate1, fingerprintProblem,
+capabilities, gate3, gate4, gate5, evaluate, computeDecision).
+
+A dispatchable decision carries a sha256 binding over brief + policy + decision
+(gates.md "Qualification, freshness and pre-dispatch binding", item 2). Nothing
+here sends anything; hosts/grok/dispatch.py does, and only to a loopback mock.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import posixpath
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TOOLS = HERE.parents[1] / "tools"
+
+BRIEF_MAX_BYTES = 256 * 1024
+DECISION_SCHEMA = "holdshort-grok-decision/1"
+ISOLATION = ("none", "directory", "worktree+branch", "ephemeral-container")
+HUMAN_GATES = ("none", "review-before-dispatch", "review-before-merge", "approval-required")
+ALWAYS_FORBIDDEN = ("secrets", "vault-values", "local-only")
+DEFAULT_FINGERPRINT_MAX_AGE_DAYS = 30
+TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+GATE_NAMES = {1: "permissions/privacy", 2: "capabilities", 3: "verification",
+              4: "affordability", 5: "economics"}
+
+REQUIRED = {"taskId", "objective", "category", "workspace", "permittedEffects", "sources",
+            "nonGoals", "dataClasses", "acceptanceChecks", "needsVision", "projectStop",
+            "deadline", "now"}
+OPTIONAL = {"unit", "estimatedTokens", "requiredTools", "requiredIsolation", "uncertainty",
+            "allowDelegate", "readOnly", "humanGate", "previousResult", "notes"}
+
+
+class BriefError(ValueError):
+    """The brief is missing, malformed or contradictory (always Gate 1)."""
+
+
+def _load_patterns():
+    sys.path.insert(0, str(TOOLS))
+    try:
+        import check_secrets  # the audited pattern set (tools/check_secrets.py), reused, never copied
+    finally:
+        sys.path.pop(0)
+    return check_secrets.PATTERNS
+
+
+SECRET_PATTERNS = _load_patterns()
+
+
+def canonical(obj) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def sha256_of(obj) -> str:
+    return hashlib.sha256(canonical(obj).encode("utf-8")).hexdigest()
+
+
+def _no_duplicates(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise BriefError(f"duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+
+
+def load_json_bounded(path: Path, what: str, max_bytes: int):
+    """Read a JSON object with a size cap, strict UTF-8, no duplicate keys, bounded depth."""
+    if not path.is_file():
+        raise BriefError(f"{what} missing: {path}")
+    try:
+        size = path.stat().st_size
+        if size > max_bytes:
+            raise BriefError(f"{what} exceeds {max_bytes} bytes: {path} ({size} bytes)")
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicates)
+    except BriefError:
+        raise
+    except OSError as exc:
+        raise BriefError(f"{what} unreadable: {path}: {exc}") from None
+    except UnicodeError as exc:
+        raise BriefError(f"{what} is not valid UTF-8: {path}: {exc}") from None
+    except RecursionError:
+        raise BriefError(f"{what} is too deeply nested: {path}") from None
+    except json.JSONDecodeError as exc:
+        raise BriefError(f"{what} is not valid JSON: {path}: {exc}") from None
+    if not isinstance(data, dict):
+        raise BriefError(f"{what} must be a JSON object: {path}")
+    return data
+
+
+def parse_iso(v):
+    """ISO-8601 with an explicit zone, or a bare date read as 00:00Z (route.mjs isoMs/dayMs)."""
+    if not isinstance(v, str):
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+        v = v + "T00:00:00Z"
+    elif not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})", v):
+        return None
+    try:
+        return datetime.fromisoformat(v.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _strs(v) -> bool:
+    return isinstance(v, list) and all(isinstance(x, str) and x for x in v)
+
+
+def _num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+
+
+def validate_brief(b) -> None:
+    """Shape and consistency checks. Any failure is a Gate 1 block (default deny)."""
+    if not isinstance(b, dict):
+        raise BriefError("brief must be a JSON object")
+    missing = sorted(REQUIRED - b.keys())
+    if missing:
+        raise BriefError("brief lacks required fields: " + ", ".join(missing))
+    unknown = sorted(b.keys() - REQUIRED - OPTIONAL)
+    if unknown:
+        raise BriefError("brief has unknown fields (default deny): " + ", ".join(unknown))
+    if not isinstance(b["taskId"], str) or not TASK_ID.match(b["taskId"]):
+        raise BriefError("taskId must match [A-Za-z0-9][A-Za-z0-9._-]*")
+    for k in ("objective", "category", "workspace"):
+        if not isinstance(b[k], str) or not b[k].strip():
+            raise BriefError(f"{k} must be a non-empty string")
+    for k in ("permittedEffects", "sources", "nonGoals", "dataClasses"):
+        if not _strs(b[k]):
+            raise BriefError(f"{k} must be an array of non-empty strings")
+    if not b["dataClasses"]:
+        raise BriefError("declare at least one data class (route.mjs validateRequest)")
+    checks = b["acceptanceChecks"]
+    if not isinstance(checks, list) or not all(
+            isinstance(c, dict) and set(c) == {"command", "expect"}
+            and all(isinstance(c[x], str) and c[x] for x in c) for c in checks):
+        raise BriefError("acceptanceChecks must be [{command, expect}]")
+    if not isinstance(b["needsVision"], bool):
+        raise BriefError("needsVision must be boolean")
+    ps = b["projectStop"]
+    if not (isinstance(ps, dict) and set(ps) == {"redSuite", "gateOff", "researchGateFailing"}
+            and all(isinstance(ps[k], bool) for k in ps)):
+        raise BriefError("projectStop needs boolean redSuite, gateOff, researchGateFailing")
+    for k in ("deadline", "now"):
+        if parse_iso(b[k]) is None:
+            raise BriefError(f"{k} must be ISO-8601 with a zone")
+    if "estimatedTokens" in b and (not isinstance(b["estimatedTokens"], int)
+                                   or isinstance(b["estimatedTokens"], bool) or b["estimatedTokens"] < 1):
+        raise BriefError("estimatedTokens must be a positive integer")
+    if "requiredTools" in b and not _strs(b["requiredTools"]):
+        raise BriefError("requiredTools must be an array of strings")
+    if "requiredIsolation" in b and b["requiredIsolation"] not in ISOLATION:
+        raise BriefError("requiredIsolation must be one of " + ", ".join(ISOLATION))
+    for k in ("allowDelegate", "readOnly"):
+        if k in b and not isinstance(b[k], bool):
+            raise BriefError(f"{k} must be boolean")
+    if b.get("previousResult") is not None:
+        raise BriefError("previousResult re-routing is not supported by this adapter")
+    if "humanGate" in b:
+        hg = b["humanGate"]
+        if not (isinstance(hg, dict) and set(hg) == {"value", "requested-by", "source"}
+                and all(isinstance(hg[x], str) for x in hg)):
+            raise BriefError("humanGate must be {value, requested-by, source} strings")
+    # contradictions: a brief that says two incompatible things is not read either way
+    if b.get("readOnly") is True and b["permittedEffects"]:
+        raise BriefError("contradictory brief: readOnly is true but permittedEffects is not empty")
+    clash = set(b["permittedEffects"]) & set(b["nonGoals"])
+    if clash:
+        raise BriefError("contradictory brief: listed both as permitted effect and non-goal: "
+                         + ", ".join(sorted(clash)))
+
+
+def human_gate_of(b: dict) -> str:
+    """spec-v2.md §8.2 / §11 item 7: non-none only with an explicit user request and its source."""
+    hg = b.get("humanGate")
+    if (isinstance(hg, dict) and hg.get("value") in HUMAN_GATES and hg.get("requested-by") == "user"
+            and isinstance(hg.get("source"), str) and hg["source"].strip()):
+        return hg["value"]
+    return "none"
+
+
+def _strings_in(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            yield str(k)
+            yield from _strings_in(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _strings_in(v)
+
+
+def secret_classes(b: dict) -> list[str]:
+    found = []
+    for s in _strings_in(b):
+        for name, pat in SECRET_PATTERNS:
+            if pat.search(s) and name not in found:
+                found.append(name)
+    return found
+
+
+def _inside(base: str, path: str) -> bool:
+    base = posixpath.normpath(base)
+    path = posixpath.normpath(path)
+    return path == base or path.startswith(base.rstrip("/") + "/")
+
+
+def path_problem(workspace: str, p: str):
+    """Lexical containment (route.mjs gate1: absolute or '..' paths are unknown paths, default deny)."""
+    if p.startswith("/") or re.match(r"^[A-Za-z]:", p) or ".." in re.split(r"[\\/]", p) or p.startswith("~"):
+        return f"path '{p}' is outside the declared workspace {workspace} (unknown path, default deny)"
+    if not _inside(workspace, posixpath.join(workspace, p)):
+        return f"path '{p}' is outside the declared workspace {workspace} (default deny)"
+    return None
+
+
+def _auth(policy):
+    a = policy.get("authorization")
+    return a if isinstance(a, dict) else None
+
+
+def _list(d, k):
+    v = d.get(k) if isinstance(d, dict) else None
+    return [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
+
+
+def _category(policy, name):
+    cats = policy.get("categories")
+    c = cats.get(name) if isinstance(cats, dict) else None
+    return c if isinstance(c, dict) else None
+
+
+def required_isolation(b: dict) -> str:
+    # route.mjs requiredIsolation: an explicit requirement wins; a delegate otherwise gets worktree+branch
+    return b.get("requiredIsolation") or "worktree+branch"
+
+
+def host_capability(policy) -> str:
+    iso = policy.get("isolation")
+    cap = iso.get("capability") if isinstance(iso, dict) else None
+    return cap if cap in ISOLATION else "none"
+
+
+def gate1(ctx, pr):
+    b, policy = ctx["brief"], ctx["policy"]
+    a = _auth(policy)
+    forbidden = list(ALWAYS_FORBIDDEN) + [c for c in _list(a, "data-classes-forbidden") if c not in ALWAYS_FORBIDDEN]
+    for c in b["dataClasses"]:
+        if c in forbidden:
+            return f"data class '{c}' is forbidden ({', '.join(forbidden)}); denied before any transmission"
+    if a is None:
+        return "no authorization in host policy (default deny)"
+    prov = a.get("provenance")
+    if not isinstance(prov, str) or not prov.strip() or not isinstance(a.get("actor"), str) or not a["actor"].strip():
+        return "authorization has no actor or provenance (default deny)"
+    for c in b["dataClasses"]:
+        if c not in _list(a, "data-classes-permitted"):
+            return f"data class '{c}' not covered by authorization (default deny)"
+    scope = a.get("scope") if isinstance(a.get("scope"), dict) else {}
+    if b["taskId"] in _list(scope, "excluded-tasks"):
+        return f"task '{b['taskId']}' is excluded by the authorization scope"
+    if b["taskId"] not in _list(scope, "tasks") and b["category"] not in _list(scope, "categories"):
+        return f"task '{b['taskId']}' (category '{b['category']}') is outside the authorization scope (default deny)"
+    if not isinstance(pr, dict):
+        return "unknown profile (default deny)"
+    provider = pr.get("provider")
+    if not isinstance(provider, str) or not any(
+            d.split()[0].lower() == provider.lower() for d in _list(a, "destinations") if d.split()):
+        return f"destination '{provider}' not covered by authorization"
+    if _category(policy, b["category"]) is None:
+        return f"unknown category '{b['category']}' (default deny)"
+    ws = posixpath.normpath(b["workspace"])
+    if not b["workspace"].startswith("/") or not any(
+            w.startswith("/") and _inside(w, ws) for w in _list(scope, "workspaces")):
+        return f"workspace '{b['workspace']}' is not inside an authorized workspace (default deny)"
+    for p in b["permittedEffects"] + b["sources"]:
+        prob = path_problem(ws, p)
+        if prob:
+            return prob
+    found = secret_classes(b)
+    if found:
+        return ("secret-shaped value in the brief (" + ", ".join(found)
+                + "); denied before any transmission (value not shown)")
+    ps = b["projectStop"]
+    for k in ("redSuite", "gateOff", "researchGateFailing"):
+        if ps[k]:
+            return f"project stop: {k}"
+    need, cap = required_isolation(b), host_capability(policy)
+    if ISOLATION.index(need) > ISOLATION.index(cap):
+        return f"isolation {need} required; host provides at most {cap}"
+    return None
+
+
+def _tokens(ctx):
+    b = ctx["brief"]
+    if "estimatedTokens" in b:
+        return b["estimatedTokens"]
+    cat = _category(ctx["policy"], b["category"]) or {}
+    t = cat.get("median-tokens")
+    return t if isinstance(t, int) and not isinstance(t, bool) and t > 0 else None
+
+
+def gate2(ctx, pr):
+    b, now = ctx["brief"], ctx["now"]
+    pid = pr.get("id", "?")
+    reasons = []
+    qa, ex = parse_iso(pr.get("qualified-at")), parse_iso(pr.get("expires"))
+    max_age = ctx["policy"].get("fingerprint-max-age-days", DEFAULT_FINGERPRINT_MAX_AGE_DAYS)
+    if not _num(max_age):
+        max_age = DEFAULT_FINGERPRINT_MAX_AGE_DAYS
+    ev = pr.get("evidence")
+    if qa is None or ex is None or not ev:
+        reasons.append("missing capability fingerprint (qualified-at, expires and evidence are required)")
+    elif not (qa <= now < ex):
+        reasons.append(f"stale capability fingerprint (qualified-at {pr['qualified-at']}, expires {pr['expires']})")
+    elif (now - qa).total_seconds() > max_age * 86400:
+        reasons.append(f"stale capability fingerprint: older than {max_age} days")
+    if b["category"] not in _list(pr, "qualified-for"):
+        reasons.append(f"{pid} not qualified for {b['category']}")
+    tools = b.get("requiredTools", [])
+    have = pr.get("tools")
+    missing = [] if have is True else [t for t in tools if t not in (have if isinstance(have, list) else [])]
+    if missing:
+        reasons.append(f"required tools missing on {pid}: {', '.join(missing)}")
+    if b["needsVision"] and pr.get("vision") is not True:
+        reasons.append(f"vision required, {pid} lacks it")
+    tokens, head = _tokens(ctx), pr.get("headroom-tested")
+    if not isinstance(head, int) or isinstance(head, bool) or head < 1:
+        reasons.append(f"context headroom untested on {pid}")
+    elif tokens is not None and not tokens < head:
+        reasons.append(f"context: {tokens} tokens not below headroom-tested {head} on {pid}")
+    return "; ".join(reasons) or None
+
+
+def gate3(ctx, pr):
+    b = ctx["brief"]
+    checks = b["acceptanceChecks"]
+    if not checks:
+        return "no acceptance contract defined before start (blocked before start)"
+    cat = _category(ctx["policy"], b["category"]) or {}
+    names = _list(cat, "verification")
+    has = lambda n: any(n.lower() in c["command"].lower() or n.lower() in c["expect"].lower() for c in checks)
+    missing = [n for n in names if not has(n)]
+    if missing:
+        return f"verification prerequisite missing: {', '.join(missing)} (blocked before start)"
+    return None
+
+
+def bound_usd(ctx, pr):
+    prices = ctx["policy"].get("prices")
+    p = prices.get(pr.get("model")) if isinstance(prices, dict) else None
+    tokens = _tokens(ctx)
+    if not isinstance(p, dict) or tokens is None:
+        return None
+    rin, rout = p.get("input-per-mtok"), p.get("output-per-mtok")
+    if not (_num(rin) and _num(rout)):
+        return None
+    econ = ctx["policy"].get("economics")
+    overhead = econ.get("delegate-overhead-usd", 0) if isinstance(econ, dict) else 0
+    if not _num(overhead):
+        return None
+    # route.mjs cost-bound rule: tokens x the higher of the two rates (output >= input), plus delegate overhead
+    return round(tokens * max(rin, rout) / 1e6 + overhead, 6)
+
+
+def gate4(ctx, pr):
+    policy, b, now = ctx["policy"], ctx["brief"], ctx["now"]
+    acc = policy.get("accounting")
+    if not (isinstance(acc, dict) and acc.get("mode") == "strict"):
+        return "no reliable host accounting (accounting.mode is not 'strict'): automatic dispatch blocked"
+    al = policy.get("allowances")
+    if not isinstance(al, dict):
+        return "no remaining allowances in host policy"
+    used, limit = al.get("calls-used"), al.get("calls-limit")
+    cap, left = al.get("cash-cap-per-task-usd"), al.get("cash-remaining-usd")
+    if not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in (used, limit)):
+        return "call allowance unknown (calls-used / calls-limit)"
+    if not (used + 1 <= limit):
+        return f"call slots exhausted: {used} used + 1 > {limit}"
+    if not (now < parse_iso(b["deadline"])):
+        return f"deadline expired: now {b['now']} not strictly before {b['deadline']}"
+    if not (_num(cap) and _num(left)):
+        return "cash cap or remaining allowance unknown"
+    bound = bound_usd(ctx, pr)
+    if bound is None:
+        return f"unknown price or token estimate for {pr.get('model')}: the bound cannot be computed (no silent zero)"
+    ctx["bounds"][pr.get("id")] = bound
+    if not bound <= cap:
+        return f"bound ${bound:.6f} > strict per-task cap ${cap:.6f}"
+    if not bound <= left:
+        return f"bound ${bound:.6f} > remaining allowance ${left:.6f}"
+    return None
+
+
+def gate5(ctx, pr):
+    b = ctx["brief"]
+    # every candidate here is a delegated worker (the adapter never routes direct, speculative or nested);
+    # route.mjs gate5 refuses direct when allowDirect is false: the same switch for the only kind offered
+    if b.get("allowDelegate") is False:
+        return "delegation unsuitable: allowDelegate is false (direct is not modeled by this adapter)"
+    return None
+
+
+GATES = (gate1, gate2, gate3, gate4, gate5)
+
+
+def evaluate(ctx, pr):
+    walk = []
+    for i, g in enumerate(GATES, start=1):
+        reason = g(ctx, pr)
+        if reason:
+            walk.append({"gate": i, "result": "fail", "reason": reason})
+            walk.extend({"gate": j, "result": "not-reached"} for j in range(i + 1, 6))
+            return {"eligible": False, "first-failing-gate": i, "reason": reason, "walkthrough": walk}
+        walk.append({"gate": i, "result": "pass"})
+    return {"eligible": True, "walkthrough": walk, "bound": ctx["bounds"][pr.get("id")]}
+
+
+def _profiles(policy):
+    ps = policy.get("profiles")
+    if not isinstance(ps, list):
+        return []
+    return [p for p in ps if isinstance(p, dict) and isinstance(p.get("id"), str) and p["id"]]
+
+
+def decide(brief: dict, policy: dict) -> dict:
+    """Walk Gates 1-5 per candidate; return a decision dict. brief must already be validated."""
+    ctx = {"brief": brief, "policy": policy, "now": parse_iso(brief["now"]), "bounds": {}}
+    profiles = _profiles(policy)
+    results = {p["id"]: evaluate(ctx, p) for p in profiles}
+    eligible = sorted((pid for pid, r in results.items() if r["eligible"]),
+                      key=lambda pid: (results[pid]["bound"], pid))
+    cat = _category(policy, brief["category"]) or {}
+    risk = cat.get("risk")
+    difficulty = ("high-or-ambiguous" if not cat or risk == "high" or brief.get("uncertainty") == "high"
+                  else "trivial" if risk == "low" else "moderate")
+    al = policy.get("allowances") if isinstance(policy.get("allowances"), dict) else {}
+    dec = {
+        "schema": DECISION_SCHEMA, "task-id": brief["taskId"], "difficulty": difficulty,
+        "human-gate": human_gate_of(brief), "nested-allowed": False, "max-nesting-depth": 0,
+        "decided-at": brief["now"], "deadline": brief["deadline"],
+        "candidates": {pid: {k: v for k, v in r.items() if k != "walkthrough"} for pid, r in results.items()},
+        "walkthrough": {pid: r["walkthrough"] for pid, r in results.items()},
+    }
+    if not eligible:
+        first = None
+        for p in profiles:
+            r = results[p["id"]]
+            if first is None or r["first-failing-gate"] < first[1]:
+                first = (p["id"], r["first-failing-gate"], r["reason"])
+        if first is None:
+            first = (None, 1, "no candidate profiles in host policy (default deny)")
+        dec.update({"route": "blocked", "profile": None, "isolation": "none", "owner": "none",
+                    "all-in-bound-usd": None, "calls": f"{al.get('calls-used', 'unknown')} / {al.get('calls-limit', 'unknown')}",
+                    "first-failing-gate": {"gate": first[1], "name": GATE_NAMES[first[1]],
+                                           "reason": first[2], "profile": first[0]}})
+        return dec
+    chosen = eligible[0]
+    pr = next(p for p in profiles if p["id"] == chosen)
+    dec.update({"route": "delegate", "profile": chosen,
+                "profile-model": pr.get("model"), "profile-provider": pr.get("provider"),
+                "isolation": required_isolation(brief), "owner": "worker",
+                "all-in-bound-usd": results[chosen]["bound"],
+                "calls": f"{al['calls-used']} / {al['calls-limit']}", "first-failing-gate": None,
+                "brief-sha256": sha256_of(brief), "policy-sha256": sha256_of(policy)})
+    dec["decision-sha256"] = binding_hash(brief, policy, dec)
+    return dec
+
+
+def binding_hash(brief: dict, policy: dict, dec: dict) -> str:
+    body = {k: v for k, v in dec.items() if k != "decision-sha256"}
+    return sha256_of({"brief": brief, "policy": policy, "decision": body})
+
+
+def blocked_for_brief_error(error: str) -> dict:
+    return {"schema": DECISION_SCHEMA, "task-id": None, "route": "blocked", "profile": None,
+            "isolation": "none", "owner": "none", "human-gate": "none", "difficulty": "high-or-ambiguous",
+            "all-in-bound-usd": None, "calls": "unknown / unknown", "candidates": {}, "walkthrough": {},
+            "first-failing-gate": {"gate": 1, "name": GATE_NAMES[1], "reason": f"brief unusable: {error}",
+                                   "profile": None}}
+
+
+def decision_lines(dec: dict) -> list[str]:
+    """The spec-v2.md §9 block, plus reason lines after it (no FirstFailingGate key exists in §9)."""
+    route = dec["route"]
+    profile = (f"{dec['profile']} ({dec.get('profile-provider')}/{dec.get('profile-model')})"
+               if route != "blocked" else "none — blocked")
+    iso_reason = ("blocked: nothing is dispatched, nothing to isolate" if route == "blocked" else
+                  f"Gate 1: concurrent workers never share a tree; Gate 5: the delegated unit owns its {dec['isolation']}")
+    res = ("unknown/blocked" if dec["all-in-bound-usd"] is None
+           else f"${dec['all-in-bound-usd']:.6f} conservative all-in bound (tokens x max rate + delegate overhead)")
+    unc = ["direct, speculative and nested routes are not modeled by this adapter",
+           "fingerprints, prices and allowances come from the host policy as given"]
+    rows = [("Difficulty", dec["difficulty"]), ("Route", route), ("Profile", profile),
+            ("Isolation", dec["isolation"]), ("IsolationReason", iso_reason), ("Owner", dec["owner"]),
+            ("HumanGate", dec["human-gate"]), ("NestedAllowed", "no"), ("MaxNestingDepth", "0"),
+            ("Reservations", res), ("Calls", dec["calls"]),
+            ("Deadline", f"open until {dec['deadline']}" if dec.get("deadline") else "unknown"),
+            ("Uncertainty", "; ".join(unc))]
+    lines = [f"{k + ':':<19}{v}" for k, v in rows]
+    if route == "blocked":
+        f = dec["first-failing-gate"]
+        lines.append("Advisory: recommendation only — no dispatch performed or claimed")
+        lines.append(f"FirstFailingGate:  Gate {f['gate']} ({f['name']}): {f['reason']}"
+                     + (f" [{f['profile']}]" if f.get("profile") else ""))
+    else:
+        lines.append(f"Decision:          {dec['decision-sha256']} (route.py sends nothing; "
+                     "hosts/grok/dispatch.py dispatches to a loopback mock only)")
+    if dec["candidates"]:
+        lines.append("Gate walk:")
+        for pid, r in dec["candidates"].items():
+            lines.append(f"  {pid}: " + (f"eligible, all-in ${r['bound']:.6f}" if r["eligible"]
+                                         else f"gate {r['first-failing-gate']}: {r['reason']}"))
+    return lines
+
+
+def load_brief(path: Path) -> dict:
+    b = load_json_bounded(path, "brief", BRIEF_MAX_BYTES)
+    validate_brief(b)
+    return b
+
+
+if __name__ == "__main__":
+    raise SystemExit("import this module; run hosts/grok/route.py --brief <file>")

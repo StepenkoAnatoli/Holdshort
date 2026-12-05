@@ -1,0 +1,101 @@
+{
+  "host": "grok",
+  "description": "FAKE TEST FIXTURE. Every value below is invented for tests against the loopback mock (hosts/grok/mock_xai.py). Not real authorization, not real fingerprints, not real xAI prices or allowances. Never use for real dispatch.",
+  "FAKE": true,
+  "authorization": {
+    "actor": "FAKE test actor (tests/fixtures/grok-FAKE)",
+    "granted": "FAKE: fixture only, no real grant",
+    "provenance": "FAKE fixture for tools/test_grok_host.py; destination is the loopback mock only",
+    "destinations": [
+      "xai (loopback mock only, FAKE)"
+    ],
+    "data-classes-permitted": [
+      "user-workspace"
+    ],
+    "data-classes-forbidden": [
+      "secrets",
+      "vault-values",
+      "local-only"
+    ],
+    "scope": {
+      "tasks": [
+        "general-task",
+        "read-only-task",
+        "path-escape-task",
+        "secret-task"
+      ],
+      "excluded-tasks": [
+        "risky-wipe"
+      ],
+      "workspaces": [
+        "/tmp/holdshort-grok-FAKE-workspace"
+      ]
+    }
+  },
+  "isolation": {
+    "capability": "worktree+branch"
+  },
+  "categories": {
+    "general-coding": {
+      "risk": "moderate",
+      "verification": [
+        "unittest"
+      ],
+      "median-tokens": 8000
+    },
+    "read-only": {
+      "risk": "low",
+      "verification": [
+        "summarize"
+      ],
+      "median-tokens": 2000
+    }
+  },
+  "profiles": [
+    {
+      "id": "mock-grok-FAKE",
+      "provider": "xai",
+      "model": "mock-grok-FAKE",
+      "qualified-for": [
+        "general-coding",
+        "read-only"
+      ],
+      "qualified-at": "2026-12-01",
+      "expires": "2026-12-31",
+      "evidence": {
+        "FAKE": "invented fingerprint for tests; no real qualification run"
+      },
+      "tools": [
+        "bash",
+        "edit"
+      ],
+      "vision": false,
+      "headroom-tested": 100000,
+      "notes": "FAKE profile served only by the loopback mock"
+    }
+  ],
+  "prices": {
+    "source": "FAKE: invented test prices, not xAI's",
+    "mock-grok-FAKE": {
+      "input-per-mtok": 1.0,
+      "output-per-mtok": 2.0
+    }
+  },
+  "accounting": {
+    "mode": "strict",
+    "note": "FAKE: the mock bills nothing"
+  },
+  "allowances": {
+    "cash-cap-per-task-usd": 0.05,
+    "cash-remaining-usd": 1.0,
+    "calls-limit": 3,
+    "calls-used": 0
+  },
+  "economics": {
+    "delegate-overhead-usd": 0.001
+  },
+  "fingerprint-max-age-days": 30,
+  "human_gate": "none",
+  "isolation_lower_bound": "worktree+branch",
+  "notes": "FAKE TEST FIXTURE. Loopback mock only."
+}
