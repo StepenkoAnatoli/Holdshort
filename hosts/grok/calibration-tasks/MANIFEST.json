@@ -231,7 +231,8 @@
    "file": "v2-part4.json",
    "historical-sha256": "32f54c4df653db2444b5d9bc749d7641761a2f099517b09f4b40bef48bece362",
    "kind": "v2",
-   "sha256": "883390d6422ddb920090d6247870775fd9bd48fac579fa3a83afadf883039f7c"
+   "note": "reg_lru_evict_callback starting LRUCache gained __iter__ so membership is decided in the trusted runner without sending the operand (review 7); hidden tests and the reference are unchanged",
+   "sha256": "cbd23884f2e0be137d21364242c8ece782f2de8a0900774765b9177eb278ff21"
   }
  ]
 }

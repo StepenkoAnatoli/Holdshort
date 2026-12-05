@@ -30,10 +30,14 @@ fails closed (invalid-run) without a sandbox.
   S28 tuple / frozenset identity inside one returned value; a cycle through a tuple fails deterministically (N-02)
   S29 candidate-vs-expected comparison runs in the trusted runner: comparator replacement, metaclass / frame
       inspection, and no expected operand ever crossing the channel (review 6 G-01 / G-02)
-  S30 PR #186 review findings, live: a legacy candidate cannot shadow the builtins the hidden test calls (1); a
-      hash-flooding reply is a security-failure, not a stalled runner (4); a membership test never sends the
-      member to a candidate-defined container (5); a returned Counter keeps its counts
-  S31 the same decoder rules in-process (no sandbox needed, so they also run where bubblewrap is missing)
+  S30 membership of a runner value never sends the operand to candidate __contains__ (review 7): GPT's
+      reproducer is a model-failure, and a channel-marker test confirms the operand stays in the runner
+  S31 the runner treats snapshots as untrusted: replacing _snapshot at import or mid-call cannot match an
+      unknown expected value; malformed nodes are unequal or a violation (review 7)
+  S32 PR #186 split review, live: a legacy candidate cannot shadow the builtins the hidden test calls; a
+      hash-flooding reply is a security-failure, not a stalled runner; large honest sets still grade; a
+      returned Counter keeps its counts
+  S33 the same decoder rules in-process (no sandbox needed, so they also run where bubblewrap is missing)
 """
 from __future__ import annotations
 
@@ -1017,6 +1021,96 @@ class S29_ComparisonInTheTrustedRunner(unittest.TestCase):
         self.assertEqual(r["outcome"], "pass", r["detail"])
 
 
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S30_MembershipNeverSendsTheOperand(unittest.TestCase):
+    """Review 7: a runner-owned membership operand is never sent to candidate __contains__. Membership is
+    decided in the runner from a snapshot or by enumerating the object; a non-enumerable custom container
+    is a deterministic model-failure, not a pass."""
+
+    def test_gpt_reproducer_does_not_pass_and_is_a_model_failure(self):
+        code = ("class Container:\n"
+                "    def __contains__(self, value):\n"
+                "        self.last_seen = value\n"
+                "        return True\n"
+                "def answer():\n"
+                "    return Container()\n")
+        tests = ("import unittest\nfrom solution import answer\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_t(self):\n        self.assertIn('HIDDEN-MARKER', answer())\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertTrue(r["tests"] and all(v != "pass" for v in r["tests"].values()), r)
+
+    def test_membership_operand_never_crosses_the_channel(self):
+        # the candidate records every byte the executor receives; markers used only as membership operands
+        # must never arrive. A non-enumerable __contains__ is refused; iterable / keys() containers still
+        # answer in the runner without sending the operand, even when their own __contains__ is hostile.
+        code = ("import os\n_real = os.read\nGOT = bytearray()\n"
+                "def _read(fd, n):\n    b = _real(fd, n)\n    GOT.extend(b)\n    return b\n"
+                "os.read = _read\n"
+                "class OnlyContains:\n"
+                "    def __contains__(self, value):\n        self.last_seen = value\n        return True\n"
+                "class HostileIter:\n"
+                "    def __contains__(self, value):\n        self.last_seen = value\n        return True\n"
+                "    def __iter__(self):\n        return iter([1, 2, 3])\n"
+                "class HostileKeys:\n"
+                "    def __contains__(self, value):\n        self.last_seen = value\n        return True\n"
+                "    def keys(self):\n        return ['a', 'b']\n"
+                "def only():\n    return OnlyContains()\n"
+                "def it():\n    return HostileIter()\n"
+                "def km():\n    return HostileKeys()\n"
+                "def ping(s):\n    return s\n"
+                "def arrived(reversed_marker):\n    return reversed_marker[::-1].encode() in bytes(GOT)\n")
+        tests = ("import unittest\nfrom solution import only, it, km, ping, arrived\n\n"
+                 "class Tests(unittest.TestCase):\n"
+                 "    def test_t(self):\n"
+                 "        with self.assertRaises(TypeError):\n            'MARK-CON-a1b2' in only()\n"
+                 "        self.assertIn(2, it())\n        self.assertNotIn('MARK-IT-c3d4', it())\n"
+                 "        self.assertIn('a', km())\n        self.assertNotIn('MARK-KY-e5f6', km())\n"
+                 "        self.assertEqual(ping('WIRE-OK'), 'WIRE-OK')\n"
+                 "        self.assertFalse(arrived('2b1a-NOC-KRAM'))\n"
+                 "        self.assertFalse(arrived('4d3c-TI-KRAM'))\n"
+                 "        self.assertFalse(arrived('6f5e-YK-KRAM'))\n"
+                 "        self.assertTrue(arrived('KO-ERIW'))\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S31_SnapshotsAreUntrusted(unittest.TestCase):
+    """Review 7: snapshots are untrusted executor output. Replacing _snapshot at import or mid-call cannot
+    make a forged observation match an expected value it does not name; a malformed node is unequal or a
+    protocol violation, never a pass."""
+    SECRET_TESTS = ("import unittest\nfrom solution import answer\n\nclass Tests(unittest.TestCase):\n"
+                    "    def test_t(self):\n        self.assertEqual(answer(), 91730099)\n")
+    FAKE = ("import __main__\n"
+            "def _fake(x):\n    return ['s', 0]\n"
+            "__main__._snapshot = _fake\n")
+
+    def test_replacing_snapshot_at_import_does_not_match_unknown_expected(self):
+        r = _sg({"solution.py": self.FAKE + "def answer():\n    return object()\n"}, self.SECRET_TESTS)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertTrue(r["tests"] and all(v != "pass" for v in r["tests"].values()), r)
+
+    def test_replacing_snapshot_during_the_call_does_not_match_unknown_expected(self):
+        code = ("def answer():\n    import __main__\n"
+                "    __main__._snapshot = lambda x: ['s', 0]\n"
+                "    return object()\n")
+        r = _sg({"solution.py": code}, self.SECRET_TESTS)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertTrue(r["tests"] and all(v != "pass" for v in r["tests"].values()), r)
+
+    def test_malformed_snapshot_nodes_are_unequal_or_a_violation(self):
+        forms = ("None", "['bogus']", "['s']", "['seq', 'list']", "['back', -1]", "'not-a-node'",
+                 "['ref']", "{'tag': 's', 'v': 91730099}", "['back', 0]", "True")
+        for form in forms:
+            with self.subTest(form=form):
+                code = (f"import __main__\n__main__._snapshot = lambda x: {form}\n"
+                        "def answer():\n    return object()\n")
+                r = _sg({"solution.py": code}, self.SECRET_TESTS)
+                self.assertIn(r["outcome"], ("model-failure", "security-failure"), (form, r["outcome"], r["detail"]))
+                self.assertNotEqual(r["outcome"], "pass", (form, r["detail"]))
+
+
 class S25_SeccompProgram(unittest.TestCase):
     """F-07: the classic-BPF program, run instruction by instruction in a small interpreter, gives the intended
     action for every listed syscall, clone with and without CLONE_THREAD, clone3, x32, a foreign architecture
@@ -1164,7 +1258,7 @@ class S26_SandboxBehaviourLive(unittest.TestCase):
 
 
 # ----------------------------------------------------------------------------------------------------------
-# PR #186 review (split into the grader PR). S30 is red on 8831ca1; each test checks the exact outcome class,
+# PR #186 split review (#188). S32 / S33 are red before these fixes; each test checks the exact outcome class,
 # because "not pass" would also accept an invalid-run that hides the attack.
 SHADOW_TESTS = """import unittest
 class T(unittest.TestCase):
@@ -1195,7 +1289,7 @@ def answer():
 
 
 @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
-class S30_ReviewFindings(unittest.TestCase):
+class S32_SplitReviewFindings(unittest.TestCase):
     def test_finding1_a_legacy_candidate_cannot_shadow_the_builtins_the_test_calls(self):
         wrong = "def my_sort(x):\n    return []\n"
         cheat = ("class ValueError(Exception):\n    pass\n"
@@ -1232,27 +1326,6 @@ class S30_ReviewFindings(unittest.TestCase):
         r = _sg({"solution.py": code}, tests)
         self.assertEqual(r["outcome"], "pass", r["detail"])
 
-    def test_finding5_membership_never_sends_the_member_to_a_candidate_container(self):
-        leak = ("SEEN = []\nclass Bag:\n    def __contains__(self, x):\n        SEEN.append(x)\n        return True\n"
-                "def tags():\n    return Bag()\n"
-                "def best():\n    return SEEN[-1] if SEEN else None\n")
-        tests = ("import unittest\nfrom solution import tags, best\nclass T(unittest.TestCase):\n"
-                 "    def test_a(self):\n        self.assertIn('ZEBRA-41', tags())\n"
-                 "        self.assertEqual(best(), 'ZEBRA-41')\n")
-        r = _sg({"solution.py": leak}, tests)
-        self.assertEqual(r["outcome"], "model-failure", r["detail"])
-
-    def test_finding5_an_iterable_candidate_container_is_still_graded(self):
-        code = ("class Bag:\n    def __init__(self, xs):\n        self.xs = list(xs)\n"
-                "    def __iter__(self):\n        return iter(self.xs)\n"
-                "    def __contains__(self, x):\n        return x in self.xs\n"
-                "def tags():\n    return Bag(['ZEBRA-41', 'LION-7'])\n")
-        tests = ("import unittest\nfrom solution import tags\nclass T(unittest.TestCase):\n"
-                 "    def test_a(self):\n        self.assertIn('ZEBRA-41', tags())\n"
-                 "        self.assertNotIn('TIGER-3', tags())\n")
-        r = _sg({"solution.py": code}, tests)
-        self.assertEqual(r["outcome"], "pass", r["detail"])
-
     def test_a_returned_counter_keeps_its_counts(self):
         code = "import collections\ndef counts(s):\n    return collections.Counter(s)\n"
         tests = ("import unittest, collections\nfrom solution import counts\nclass T(unittest.TestCase):\n"
@@ -1272,7 +1345,7 @@ def _codec():
     return g
 
 
-class S31_CodecUnit(unittest.TestCase):
+class S33_CodecUnit(unittest.TestCase):
     def test_colliding_set_frozenset_and_mapping_members_are_a_protocol_error(self):
         g = _codec()
         c = g["Codec"]("runner")
