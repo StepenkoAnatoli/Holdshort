@@ -6,7 +6,7 @@ calls the xAI API).
 
 This is a starting point only. The policy and tools live in `skills/` and
 `tools/`; this adapter shows where to wire model calls, billing, and
-supervision.
+supervision. It does not call the xAI API and does not perform live routing.
 
 ## Responsibilities
 
@@ -21,14 +21,40 @@ supervision.
 
 ## Files
 
-- `route.py` — wiring skeleton. Replace the model-call section with the
-  xAI API / Grok agent integration.
+- `route.py` — wiring skeleton. It validates the canonical skill, loads
+  `host-policy.json`, and prints a fail-closed decision. Replace the
+  model-call section with the xAI API / Grok agent integration.
 - `host-policy.json` — example policy fragment (copy and adapt from
   `hosts/claude-code/host-policy.json`).
 
+## Local checks
+
+- `python3 hosts/grok/route.py` — skill validation plus a fail-closed read of
+  `host-policy.json`. The shipped file is a template: it has no authorization,
+  capability fingerprints, prices, or remaining allowances, so the route is
+  `blocked`, the result is advisory-only, and no profile is eligible. Nothing
+  is dispatched. A `FirstFailingGate` reason line reports the first missing
+  host input in gate order, as a presence check only (this skeleton still
+  does not apply Gates 1–5). Missing or unusable policy, or missing
+  authorization, is Gate 1; missing fingerprints after authorization is
+  Gate 2; missing prices or allowances after those is Gate 4. `HumanGate` is
+  always `none` in this skeleton (it has no user-request provenance).
+  `Isolation` is `none` because there is no task brief; a valid
+  `isolation_lower_bound` is printed separately as `host isolation floor`.
+  Exit 0 means the skeleton ran and refused honestly, not that a profile is
+  usable.
+- `python3 hosts/grok/route.py --supervise-demo` — the same check, then a
+  harmless local command (`python3 -c "print('ok')"`) under
+  `tools/host_watchdog.py --cleanup-on-exit`. That is not a model call and
+  does not make a profile eligible.
+- A missing, invalid, non-UTF-8, oversized (over 1 MiB), or too-deeply-nested
+  `--policy` file is also `blocked` / advisory-only, and the process exits
+  non-zero.
+
 ## Notes
 
-- Live routing remains experimental (see README current-status note).
+- Live routing remains experimental (see README current-status note). This
+  adapter does not implement it.
 - Start with the local checks (`validate_skills`, `host_watchdog`, dry-run
   dispatch) before any real model calls.
 - Keep project-specific credentials and consumer code outside this repository.

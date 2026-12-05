@@ -7,12 +7,42 @@ unknown usage, or an exhausted budget.
 """
 from __future__ import annotations
 
+import argparse
+import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOOLS = REPO_ROOT / "tools"
+DEFAULT_POLICY = Path(__file__).resolve().parent / "host-policy.json"
+POLICY_MAX_BYTES = 1024 * 1024
+
+# Inputs the skill requires before any candidate can be eligible. This
+# skeleton never invents them, and never treats a profile as eligible.
+_AUTH_KEYS = ("authorization",)
+_PRICE_KEYS = ("prices", "price-list", "price_list")
+_ALLOWANCE_KEYS = (
+    "usage-windows",
+    "usage_windows",
+    "remaining-allowances",
+    "remaining_allowances",
+    "allowances",
+)
+_FINGERPRINT_KEYS = (
+    "evidence",
+    "capability-fingerprints",
+    "capability_fingerprints",
+    "fingerprints",
+)
+_QUALIFIED_KEYS = (
+    "qualified-for",
+    "qualified_for",
+    "qualified-at",
+    "qualified_at",
+)
+_ISOLATION = frozenset({"none", "directory", "worktree+branch", "ephemeral-container"})
 
 
 def run_policy_check() -> int:
@@ -32,17 +62,276 @@ def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30) 
             str(state),
             "--timeout",
             str(timeout),
+            "--cleanup-on-exit",
             "--",
             *command,
         ]
     )
 
 
-def main() -> int:
-    print("Grok / xAI host adapter skeleton.")
-    print("Implement model calls via the xAI API or Grok agent here.")
-    print("Policy check:")
-    return run_policy_check()
+def _present(value: object) -> bool:
+    if value is None or value == "":
+        return False
+    if isinstance(value, (dict, list, tuple)) and len(value) == 0:
+        return False
+    return True
+
+
+def _has_any(obj: object, keys: tuple[str, ...]) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    return any(key in obj and _present(obj[key]) for key in keys)
+
+
+def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
+    """Return (policy, None) on success, or (None, error) if unusable."""
+    if not path.is_file():
+        return None, f"host policy missing: {path}"
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        return None, f"host policy unreadable: {path}: {exc}"
+    if size > POLICY_MAX_BYTES:
+        return None, (
+            f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path} ({size} bytes)"
+        )
+    try:
+        policy = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        return None, f"host policy unreadable: {path}: {exc}"
+    except UnicodeError as exc:
+        return None, f"host policy is not valid UTF-8: {path}: {exc}"
+    except RecursionError as exc:
+        return None, f"host policy is too deeply nested: {path}: {exc}"
+    except json.JSONDecodeError as exc:
+        return None, f"host policy is not valid JSON: {path}: {exc}"
+    if not isinstance(policy, dict):
+        return None, f"host policy must be a JSON object: {path}"
+    return policy, None
+
+
+def missing_host_inputs(policy: dict) -> list[str]:
+    """List required skill inputs this policy does not actually provide."""
+    missing: list[str] = []
+    if not _has_any(policy, _AUTH_KEYS):
+        missing.append("authorization")
+    if not _has_any(policy, _PRICE_KEYS):
+        missing.append("prices")
+    if not _has_any(policy, _ALLOWANCE_KEYS):
+        missing.append("remaining allowances")
+    profiles = policy.get("profiles")
+    has_fingerprint = False
+    if isinstance(profiles, list):
+        for profile in profiles:
+            if isinstance(profile, dict) and _has_any(profile, _FINGERPRINT_KEYS) and _has_any(profile, _QUALIFIED_KEYS):
+                has_fingerprint = True
+                break
+    if not has_fingerprint:
+        missing.append("capability fingerprints")
+    return missing
+
+
+def assess_policy(policy: dict) -> dict:
+    """Fail-closed assessment. No profile is eligible in this skeleton."""
+    missing = missing_host_inputs(policy)
+    candidates = []
+    profiles = policy.get("profiles") if isinstance(policy.get("profiles"), list) else []
+    for profile in profiles:
+        if not isinstance(profile, dict):
+            continue
+        reasons = []
+        if missing:
+            reasons.append("missing required host inputs: " + ", ".join(missing))
+        else:
+            reasons.append(
+                "this skeleton does not apply Gates 1-5 or authorize a dispatch"
+            )
+        notes = profile.get("notes")
+        if _present(notes):
+            reasons.append("profile notes: " + str(notes))
+        candidates.append({
+            "id": str(profile["id"]) if _present(profile.get("id")) else "unknown",
+            "eligible": False,
+            "reason": "; ".join(reasons),
+        })
+    notes = policy.get("notes")
+    isolation = policy.get("isolation_lower_bound")
+    isolation_floor = isolation if isinstance(isolation, str) and isolation in _ISOLATION else None
+    return {
+        "host": policy.get("host"),
+        "missing": missing,
+        "template": isinstance(notes, str) and "template" in notes.lower(),
+        "notes": notes,
+        # This skeleton has no user-request provenance (spec-v2.md §8.2 / §11).
+        "human_gate": "none",
+        # Isolation is the decision's task minimum (spec-v2.md §6 / §9). There
+        # is no brief and the route is blocked, so the decision value is none.
+        # The host's configured floor is reported separately, not as Isolation.
+        "isolation_lower_bound": "none",
+        "isolation_floor": isolation_floor,
+        "candidates": candidates,
+        "route": "blocked",
+        "advisory": True,
+        "first_failing_gate_line": first_failing_gate_line(policy, None),
+    }
+
+
+
+def ineligible_closing_line(profile_ids: list[str]) -> str:
+    """Fail-closed closing line from the profiles actually assessed."""
+    if not profile_ids:
+        return "No dispatch. No profile is eligible."
+    if len(profile_ids) == 1:
+        return f"No dispatch. {profile_ids[0]} is not eligible."
+    if len(profile_ids) == 2:
+        return f"No dispatch. {profile_ids[0]} and {profile_ids[1]} are not eligible."
+    return f"No dispatch. {', '.join(profile_ids[:-1])}, and {profile_ids[-1]} are not eligible."
+
+
+
+def first_failing_gate_line(policy: dict | None, policy_error: str | None = None) -> str:
+    """Presence-based first failing gate. This skeleton does not apply Gates 1-5.
+
+    Spec order (SKILL.md / spec-v2.md §4): Gate 1, then 2, then 4 for the
+    host-input fields this adapter can see. There is no FirstFailingGate
+    key in the §9 decision block; this is a reason line after it.
+    """
+    note = " (presence check only; this skeleton does not apply Gates 1-5)"
+    if policy_error or policy is None:
+        body = "Gate 1 (permissions/privacy): host policy is missing or invalid"
+    else:
+        missing = missing_host_inputs(policy)
+        if "authorization" in missing:
+            body = "Gate 1 (permissions/privacy): no authorization in host policy"
+        elif "capability fingerprints" in missing:
+            body = "Gate 2 (capabilities): no capability fingerprints in host policy"
+        elif "prices" in missing or "remaining allowances" in missing:
+            bits = [m for m in ("prices", "remaining allowances") if m in missing]
+            body = "Gate 4 (affordability): no " + " or ".join(bits) + " in host policy"
+        else:
+            return (
+                "FirstFailingGate:  not evaluated — this skeleton does not apply "
+                "Gates 1-5 (presence checks passed)"
+            )
+    return "FirstFailingGate:  " + body + note
+
+
+def print_assessment(assessment: dict | None, policy_error: str | None) -> None:
+    print("Host policy:")
+    if policy_error:
+        print(f"  error: {policy_error}")
+        print("Difficulty:        high-or-ambiguous")
+        print("Route:             blocked")
+        print("Profile:           none — blocked")
+        print("Isolation:         none")
+        print("IsolationReason:   host policy is missing or invalid; isolation is unused")
+        print("Owner:             none")
+        print("HumanGate:         none")
+        print("NestedAllowed:     no")
+        print("MaxNestingDepth:   0")
+        print("Reservations:      unknown/blocked")
+        print("Calls:             unknown / unknown")
+        print("Deadline:          unknown")
+        print("Uncertainty:       host policy is missing or invalid; no task brief provided")
+        print("Advisory: recommendation only — no dispatch performed or claimed")
+        print(ineligible_closing_line([]))
+        print(first_failing_gate_line(None, policy_error))
+        print("Execution blocker: host policy is missing or invalid.")
+        return
+
+    assert assessment is not None
+    print(f"  host: {assessment.get('host')!r}")
+    if _present(assessment.get("notes")):
+        print(f"  notes: {assessment['notes']}")
+    missing = list(assessment["missing"])
+    if missing:
+        print("  missing required host inputs: " + ", ".join(missing))
+    if assessment.get("template"):
+        print("  this file is a template only")
+    if assessment.get("isolation_floor"):
+        print(f"  host isolation floor: {assessment['isolation_floor']}")
+    for candidate in assessment["candidates"]:
+        print(f"  candidate {candidate['id']}: not eligible — {candidate['reason']}")
+    if not assessment["candidates"]:
+        print("  no profiles listed; none are eligible")
+
+    print("Difficulty:        high-or-ambiguous")
+    print("Route:             blocked")
+    print("Profile:           none — blocked")
+    print("Isolation:         none")
+    print("IsolationReason:   no eligible candidate and no task brief; isolation is unused")
+    print("Owner:             none")
+    print("HumanGate:         none")
+    print("NestedAllowed:     no")
+    print("MaxNestingDepth:   0")
+    print("Reservations:      unknown/blocked")
+    print("Calls:             unknown / unknown")
+    print("Deadline:          unknown")
+    uncertainty = list(missing) if missing else [
+        "this skeleton does not apply Gates 1-5 or authorize a dispatch"
+    ]
+    uncertainty.append("no task brief provided")
+    print("Uncertainty:       " + "; ".join(uncertainty))
+    print("Advisory: recommendation only — no dispatch performed or claimed")
+    print(ineligible_closing_line([c["id"] for c in assessment["candidates"]]))
+    print(assessment["first_failing_gate_line"])
+
+
+def run_supervise_demo() -> int:
+    print("Supervise demo (local host_watchdog only; not a model dispatch):")
+    with tempfile.TemporaryDirectory(prefix="grok-supervise-demo-") as directory:
+        state = Path(directory) / "state.json"
+        rc = supervise(
+            [sys.executable, "-c", "print('ok')"],
+            "grok-supervise-demo",
+            state,
+            timeout=30,
+        )
+        print(f"  supervise rc={rc}")
+        return rc
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Grok / xAI host adapter skeleton (no model calls)."
+    )
+    parser.add_argument(
+        "--policy",
+        type=Path,
+        default=DEFAULT_POLICY,
+        help="path to host-policy.json (default: this adapter's host-policy.json)",
+    )
+    parser.add_argument(
+        "--supervise-demo",
+        action="store_true",
+        help="run a harmless local command under tools/host_watchdog.py (no model call)",
+    )
+    args = parser.parse_args(argv)
+
+    print("Grok / xAI host adapter skeleton.", flush=True)
+    print("Implement model calls via the xAI API or Grok agent here.", flush=True)
+    print("Policy check:", flush=True)
+    check_rc = run_policy_check()
+
+    policy, error = load_host_policy(args.policy)
+    if policy is not None:
+        print_assessment(assess_policy(policy), None)
+        policy_rc = 0
+    else:
+        print_assessment(None, error)
+        policy_rc = 1
+
+    supervise_rc = 0
+    if args.supervise_demo:
+        supervise_rc = run_supervise_demo()
+
+    if check_rc != 0:
+        return check_rc
+    if policy_rc != 0:
+        return policy_rc
+    if supervise_rc != 0:
+        return supervise_rc
+    return 0
 
 
 if __name__ == "__main__":
