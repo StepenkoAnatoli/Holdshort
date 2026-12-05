@@ -389,7 +389,8 @@ class Helpers(Base):
                                                "    def test(self): self.assertEqual(add(2, 3), 5)\n"}]))
         loaded = C.load_extra_tasks(tasks)
         self.assertNotIn("reference", loaded[0])
-        self.assertTrue(C.run_prepended_tests("def add(a, b):\n    return a + b", loaded[0]["tests"])[0])
+        if C.SG.sandbox_status()[0]:  # grading is sandboxed; without bubblewrap it fails closed (never passes)
+            self.assertTrue(C.run_prepended_tests("def add(a, b):\n    return a + b", loaded[0]["tests"])[0])
         self.assertFalse(C.run_prepended_tests("def add(a, b):\n    return a - b", loaded[0]["tests"])[0])
         tasks.write_text(json.dumps([{"id": "s", "category": "basic", "prompt": "use api_" + "key = " + "Zq" * 10,
                                       "tests": "x"}]))

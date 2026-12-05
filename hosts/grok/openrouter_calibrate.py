@@ -41,6 +41,9 @@ HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("grok_openrouter", HERE / "openrouter.py")
 OR = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(OR)
+_sg_spec = importlib.util.spec_from_file_location("grok_sandbox_grade", HERE / "sandbox_grade.py")
+SG = importlib.util.module_from_spec(_sg_spec)
+_sg_spec.loader.exec_module(SG)
 
 CATEGORY = "general-coding"
 PASS_RULE = {
@@ -261,14 +264,35 @@ def system_for(t: dict) -> str:
 _BLOCK = re.compile(r"^###[ \t]+(\S+)[ \t]*\n```[A-Za-z0-9_+-]*[ \t]*\n(.*?)\n?```[ \t]*$", re.S | re.M)
 
 
-def parse_reply_files(text: str) -> tuple[dict | None, str]:
-    """`### path` + fenced block pairs -> {path: content}. (None, reason) when nothing usable or a path is unsafe."""
+def _reply_path_problem(name: str, starting: dict) -> str:
+    """'' when a reply may write `name`: a starting file, or a new .py module that shadows no stdlib or test module."""
+    try:
+        _safe_rel(name)
+    except SystemExit as exc:
+        return str(exc)
+    if name in starting:
+        return ""
+    if not name.endswith(".py"):
+        return f"{name}: only .py files may be added"
+    parts = name[:-3].split("/")
+    if any(p.startswith("test") or p == "conftest" for p in parts):
+        return f"{name}: a reply may not add test or conftest modules"
+    if parts[0] in sys.stdlib_module_names or parts[0] in ("sitecustomize", "usercustomize", "candidate"):
+        return f"{name}: shadows a standard-library or harness module"
+    return ""
+
+
+def parse_reply_files(text: str, starting: dict | None = None) -> tuple[dict | None, str]:
+    """`### path` + fenced block pairs -> {path: content}. (None, reason) when nothing usable, a path is unsafe,
+    a path repeats, or a path is neither a starting file nor an allowed new module."""
     files = {}
     for m in _BLOCK.finditer(text or ""):
-        try:
-            name = _safe_rel(m.group(1))
-        except SystemExit as exc:
-            return None, str(exc)
+        name = m.group(1)
+        why = _reply_path_problem(name, starting or {})
+        if why:
+            return None, why
+        if name in files:
+            return None, f"{name}: the reply contains this path twice"
         files[name] = m.group(2).rstrip("\n") + "\n"
     if not files:
         return None, "no `### path` file blocks in the reply"
@@ -277,64 +301,54 @@ def parse_reply_files(text: str) -> tuple[dict | None, str]:
     return files, ""
 
 
-def run_files_tests(files: dict, test_texts: dict, timeout: int = 30) -> tuple[bool, str, float]:
-    """Write `files` then the test modules into a fresh directory and run each with unittest (own process).
-
-    `test_texts` maps a test module file name to its text. Returns (all passed, detail, seconds)."""
-    import time
-    t0 = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="grok-calib-v2-") as td:
-        for name, text in files.items():
-            dest = Path(td, _safe_rel(name))
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(text, encoding="utf-8")
-        for name, text in test_texts.items():
-            Path(td, name).write_text(text, encoding="utf-8")
-        for name in test_texts:
-            try:
-                p = subprocess.run([sys.executable, "-E", "-s", "-B", "-m", "unittest", name[:-3]], cwd=td,
-                                   capture_output=True, text=True, timeout=timeout,
-                                   env={"PATH": "/usr/bin:/bin", "HOME": td}, start_new_session=True)
-            except subprocess.TimeoutExpired:
-                return False, f"{name}: timeout", time.monotonic() - t0
-            if p.returncode != 0:
-                return False, f"{name}: " + (p.stdout + p.stderr)[-600:], time.monotonic() - t0
-    return True, "", time.monotonic() - t0
+GRADE_TIMEOUT_S = 20
 
 
-def grade_reply(t: dict, text: str) -> tuple[bool, str]:
-    """Grade one model reply for a task loaded by load_extra_tasks. Local only."""
-    if not t.get("v2"):
-        code = code_of(text)
-        return run_prepended_tests(code, t["tests"]) if code else (False, "no python code block in the reply")
+def grade_files(files: dict, tests: dict, legacy: bool = False, hashseed: str = "0") -> dict:
+    """Grade in the sandbox (sandbox_grade.grade): {"outcome": pass|model-failure|security-failure|invalid-run, ...}."""
+    return SG.grade(files, list(tests.items()), legacy=legacy, timeout=GRADE_TIMEOUT_S, hashseed=hashseed)
+
+
+def _as_tuple(r: dict) -> tuple[bool, str]:
+    return r["outcome"] == "pass", f"{r['outcome']}: {r['detail']}"
+
+
+def run_files_tests(files: dict, test_texts: dict, timeout: int | None = None) -> tuple[bool, str, float]:
+    """Compatibility wrapper: (passed, detail, seconds) from the sandboxed grader."""
+    r = grade_files(files, test_texts)
+    return r["outcome"] == "pass", f"{r['outcome']}: {r['detail']}", r["seconds"]
+
+
+def grade_reply(t: dict, text: str) -> dict:
+    """Grade one model reply for a loaded task, in the sandbox. Local only; never trusts an exit code.
+
+    Returns the grader's dict; `outcome` is pass, model-failure, security-failure or invalid-run."""
+    def fail(why):
+        return {"outcome": "model-failure", "detail": why, "tests": {}, "violations": [], "seconds": 0.0}
+    if not t.get("v2") or t.get("schema") == "legacy":
+        code = code_of(text or "")
+        if code is None:
+            return fail("no python code block in the reply")
+        return grade_files({"candidate.py": code}, {"test_candidate.py": t["tests"]}, legacy=True)
     if not t.get("files"):
-        code = code_of(text)
-        if not code:
-            return False, "no python code block in the reply"
+        code = code_of(text or "")
+        if code is None:
+            return fail("no python code block in the reply")
         files = {"solution.py": code}
     else:
-        reply, why = parse_reply_files(text)
+        reply, why = parse_reply_files(text, t["files"])
         if reply is None:
-            return False, why
+            return fail(why)
         files = {**t["files"], **reply}
     tests = {"test_hidden.py": t["tests"]}
     if t.get("visible_tests"):
         tests["test_visible.py"] = t["visible_tests"]
-    ok, detail, _ = run_files_tests(files, tests)
-    return ok, detail
+    return grade_files(files, tests)
 
 
 def run_prepended_tests(code: str, tests: str) -> tuple[bool, str]:
-    """The tests reference the function directly: run them in one module after the reply's code."""
-    with tempfile.TemporaryDirectory(prefix="grok-calib-x-") as td:
-        Path(td, "test_candidate.py").write_text(code + "\n\n" + tests, encoding="utf-8")
-        try:
-            p = subprocess.run([sys.executable, "-E", "-s", "-m", "unittest", "test_candidate"], cwd=td,
-                               capture_output=True, text=True, timeout=30,
-                               env={"PATH": "/usr/bin:/bin", "HOME": td}, start_new_session=True)
-        except subprocess.TimeoutExpired:
-            return False, "timeout"
-        return p.returncode == 0, (p.stdout + p.stderr)[-600:]
+    """Legacy tasks: the tests use the reply's names directly (sandboxed; the reply is imported as a module)."""
+    return _as_tuple(grade_files({"candidate.py": code}, {"test_candidate.py": tests}, legacy=True))
 
 
 def code_of(text: str) -> str | None:
@@ -343,16 +357,7 @@ def code_of(text: str) -> str | None:
 
 
 def run_hidden_tests(code: str, tests: str) -> tuple[bool, str]:
-    with tempfile.TemporaryDirectory(prefix="grok-calib-") as td:
-        Path(td, "solution.py").write_text(code, encoding="utf-8")
-        Path(td, "test_solution.py").write_text(tests, encoding="utf-8")
-        try:
-            p = subprocess.run([sys.executable, "-E", "-s", "-m", "unittest", "test_solution"], cwd=td,
-                               capture_output=True, text=True, timeout=30,
-                               env={"PATH": "/usr/bin:/bin", "HOME": td}, start_new_session=True)
-        except subprocess.TimeoutExpired:
-            return False, "timeout"
-        return p.returncode == 0, (p.stdout + p.stderr)[-600:]
+    return _as_tuple(grade_files({"solution.py": code}, {"test_solution.py": tests}))
 
 
 def headroom_probe(seed: int = 20261205, rows: int = 1400):
@@ -447,7 +452,8 @@ def main() -> int:
             for t in extra:
                 r = call(model, [{"role": "system", "content": system_for(t)}, {"role": "user", "content": user_message(t)}],
                          args.max_tokens, args, f"{model}:x:{t['id']}", prices)
-                ok, out = grade_reply(t, OR.content_of(r["response"]))
+                g = grade_reply(t, OR.content_of(r["response"]))
+                ok, out = g["outcome"] == "pass", f"{g['outcome']}: {g['detail']}"
                 xrecs.append(_rec(r, {"task": t["id"], "category": t["category"], "passed": ok, "detail": None if ok else out}))
                 print(f"{model} [{t['category']}] {t['id']}: {'PASS' if ok else 'FAIL'} tokens={r['prompt-tokens']}+"
                       f"{r['completion-tokens']} cost=${r['cost-usd']:.6f}", flush=True)

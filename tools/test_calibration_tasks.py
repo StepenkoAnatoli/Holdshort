@@ -35,6 +35,12 @@ C = V.C
 GPT20_SHA = "0e8711887e3b5d9033a4f87b42a3281f74bf75d0d585805cb05b183c532bfde8"  # as recorded by the rerun's protocol.json
 
 
+def gr(t, text):
+    """grade_reply now returns the sandboxed grader's dict; these tests only need pass / detail."""
+    r = C.grade_reply(t, text)
+    return r["outcome"] == "pass", r["detail"]
+
+
 def v2_tasks():
     out = []
     for i in range(1, 5):
@@ -251,9 +257,10 @@ class T4_RunnerLoading(unittest.TestCase):
         self.assertEqual(C.system_for(basic), C.SYSTEM)
 
     def test_parse_reply_files(self):
-        reply = "Here:\n### pkg/a.py\n```python\nx = 1\n```\n\n### b.txt\n```\nhello\n```\n"
+        reply = "Here:\n### pkg/a.py\n```python\nx = 1\n```\n\n### pkg/b.py\n```\nhello\n```\n"
         files, why = C.parse_reply_files(reply)
-        self.assertEqual(files, {"pkg/a.py": "x = 1\n", "b.txt": "hello\n"}, why)
+        self.assertEqual(files, {"pkg/a.py": "x = 1\n", "pkg/b.py": "hello\n"}, why)
+        self.assertIsNone(C.parse_reply_files("### b.txt\n```\nhello\n```\n")[0])  # new non-.py files are refused
         for bad in ("### ../evil.py\n```python\nx\n```", "### /etc/x\n```\nx\n```", "### test_hidden.py\n```\nx\n```",
                     "### a/.hidden\n```\nx\n```", "### a//b.py\n```\nx\n```", "no blocks here"):
             self.assertIsNone(C.parse_reply_files(bad)[0], bad)
@@ -267,30 +274,30 @@ class T4_RunnerLoading(unittest.TestCase):
                     "reg_token_bucket_batch"):
             raw = task(tid)
             loaded = {t["id"]: t for t in C.load_extra_tasks(self.write([raw]))}[tid]
-            ok, detail = C.grade_reply(loaded, reply_of(loaded, raw["reference"]))
+            ok, detail = gr(loaded, reply_of(loaded, raw["reference"]))
             self.assertTrue(ok, (tid, detail))
             if raw["files"]:
-                ok, _ = C.grade_reply(loaded, reply_of(loaded, raw["files"]))   # the unchanged files
+                ok, _ = gr(loaded, reply_of(loaded, raw["files"]))   # the unchanged files
                 self.assertFalse(ok, tid)
-                ok, why = C.grade_reply(loaded, "I could not do it.")
+                ok, why = gr(loaded, "I could not do it.")
                 self.assertFalse(ok)
                 self.assertIn("no `###", why)
             else:
-                self.assertFalse(C.grade_reply(loaded, "no code")[0])
+                self.assertFalse(gr(loaded, "no code")[0])
         # a regression reply that breaks old behavior fails the visible tests even if the hidden ones were fine
         raw = task("reg_lru_evict_callback")
         loaded = C.load_extra_tasks(self.write([raw]))[0]
         broken = raw["reference"]["lru.py"].replace("self._data.move_to_end(key)\n        return self._data[key]",
                                                     "return self._data[key]")
-        ok, detail = C.grade_reply(loaded, f"### lru.py\n```python\n{broken}```")
+        ok, detail = gr(loaded, f"### lru.py\n```python\n{broken}```")
         self.assertFalse(ok)
 
     def test_grade_reply_legacy_prepended_style(self):
         loaded = C.load_extra_tasks(TASKS / "gpt20.json")
         raw = json.loads((TASKS / "gpt20.json").read_text(encoding="utf-8"))
-        ok, _ = C.grade_reply(loaded[0], "```python\n" + raw[0]["reference"] + "\n```")
+        ok, _ = gr(loaded[0], "```python\n" + raw[0]["reference"] + "\n```")
         self.assertTrue(ok)
-        self.assertFalse(C.grade_reply(loaded[0], "```python\ndef clamp_number(x, lo, hi):\n    return x\n```")[0])
+        self.assertFalse(gr(loaded[0], "```python\ndef clamp_number(x, lo, hi):\n    return x\n```")[0])
 
     def test_validate_only_makes_no_request_and_needs_no_key(self):
         env = {k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"}
