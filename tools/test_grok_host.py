@@ -570,5 +570,98 @@ class Dispatch(Base):
         self.assertEqual([(r["method"], r["path"]) for r in reqs], [("GET", "/v1/models")])
 
 
+
+class BreakTest(Dispatch):
+    """Pre-GPT break test of 2941ea9: each test failed on that head."""
+
+    def test_b1_a_user_requested_pre_dispatch_human_gate_is_not_dispatched(self):
+        for gate in ("review-before-dispatch", "approval-required"):
+            with self.subTest(gate=gate):
+                b = self.live("brief-general.json")
+                b["humanGate"] = {"value": gate, "requested-by": "user", "source": "FAKE chat message"}
+                brief = self.write(f"hg-{gate}.json", b)
+                dec = self.decision_for(brief)
+                p, state = self.dispatch(brief, dec, state=f"state-{gate}")
+                self.assert_refused(p, state, f"HumanGate {gate}")
+                self.assertEqual(self.mock.requests(), [])
+
+    def test_b2_a_redirect_from_the_loopback_endpoint_is_not_followed(self):
+        import http.server
+        import threading
+        hits = []
+
+        class Trap(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+        class Redirect(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.2:{trap.server_address[1]}/escaped")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        trap = http.server.ThreadingHTTPServer(("127.0.0.2", 0), Trap)
+        red = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+        for srv in (trap, red):
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(trap.shutdown)
+        self.addCleanup(red.shutdown)
+        brief = self.fix / "brief-general.json"
+        p, _ = self.dispatch(brief, self.decision_for(brief), url=f"http://127.0.0.1:{red.server_address[1]}")
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertEqual(hits, [], "dispatch followed a redirect to a host loopback_problem refuses")
+
+    def test_b3_a_real_clock_refusal_quotes_the_real_time(self):
+        b = self.live("brief-general.json")
+        now = datetime.now(timezone.utc)
+        b.update(now=iso(now - timedelta(hours=3)), deadline=iso(now - timedelta(hours=1)))
+        brief = self.write("late.json", b)
+        p, state = self.dispatch(brief, self.decision_for(brief))
+        self.assert_refused(p, state, "at the real time")
+        self.assertNotIn("now " + b["now"], p.stdout)
+
+    def test_b4_an_unusable_ledger_is_a_refusal(self):
+        brief = self.fix / "brief-general.json"
+        dec = self.decision_for(brief)
+        self.ledger = self.dir / "ledger-dir"
+        self.ledger.mkdir()
+        p, state = self.dispatch(brief, dec)
+        self.assert_refused(p, state, "ledger unusable")
+
+    def test_b5_unencodable_or_unconvertible_brief_values_block_at_gate1(self):
+        raw = (FIX / "brief-general.json").read_text(encoding="utf-8").rstrip().rstrip("}")
+        raw = raw.replace('"notes"', '"notes-old"') if '"notes"' in raw else raw
+        for name, value in (("surrogate", '"\\ud800"'), ("huge-int", "9" * 5000)):
+            with self.subTest(name=name):
+                path = self.dir / f"{name}.json"
+                obj = json.loads((FIX / "brief-general.json").read_text(encoding="utf-8"))
+                obj.pop("notes", None)
+                path.write_text(json.dumps(obj)[:-1] + ', "notes": ' + value + "}", encoding="utf-8")
+                p = self.route(path, policy=self.policy)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
+                self.assertIn("FirstFailingGate:  Gate 1", p.stdout)
+
+    def test_b6_backslash_rooted_and_unc_paths_are_outside_the_workspace(self):
+        for path in ("\\\\host\\share\\x", "\\etc\\passwd"):
+            with self.subTest(path=path):
+                b = read("brief-general.json")
+                b["permittedEffects"] = [path]
+                self.assertEqual(self.first_gate(b)[0], 1)
+
+for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
+    setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

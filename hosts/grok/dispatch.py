@@ -111,6 +111,9 @@ def verify(args) -> tuple[dict | None, dict | None, str | None]:
         return None, None, "decision hash does not match the current brief, policy and decision (tampered, substituted or stale)"
     if br.canonical(given) != br.canonical(fresh):
         return None, None, "decision differs from a fresh decision on the current brief and policy (stale or tampered)"
+    if given.get("human-gate") in ("review-before-dispatch", "approval-required"):
+        return None, None, (f"HumanGate {given['human-gate']} was requested by the user: a human must approve "
+                            "before dispatch, and this dispatcher has no approval step")
     # the brief's "now" keeps the decision deterministic; freshness and the deadline are judged at the real time
     real_now = datetime.now(timezone.utc)
     live = br.decide(brief, policy, now=real_now)
@@ -120,7 +123,11 @@ def verify(args) -> tuple[dict | None, dict | None, str | None]:
         return None, None, f"at the real time {stamp} the brief and policy decide blocked: Gate {f['gate']} ({f['name']}): {f['reason']}"
     if live["profile"] != given["profile"]:
         return None, None, f"at the real time {stamp} the decision would pick {live['profile']}, not {given['profile']} (stale)"
-    if _ledger_has(args.ledger, given["decision-sha256"]):
+    try:
+        used = _ledger_has(args.ledger, given["decision-sha256"])
+    except (OSError, UnicodeError) as exc:
+        return None, None, f"ledger unusable: {args.ledger}: {exc}"
+    if used:
         return None, None, f"decision {given['decision-sha256']} was already used (replay refused)"
     return brief, given, None
 
@@ -138,6 +145,11 @@ def payload_for(brief: dict, dec: dict) -> dict:
     }
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # never follow a redirect: the next hop would bypass loopback_problem()
+
+
 def send_child(argv) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--send-child", type=Path, required=True)
@@ -151,7 +163,7 @@ def send_child(argv) -> int:
     data = a.send_child.read_bytes()
     req = urllib.request.Request(a.base_url.rstrip("/") + "/v1/chat/completions", data=data,
                                  headers={"Content-Type": "application/json"}, method="POST")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never via a proxy
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy
     try:
         with opener.open(req, timeout=10) as resp:
             body = resp.read(1024 * 1024)

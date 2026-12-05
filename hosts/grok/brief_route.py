@@ -95,6 +95,12 @@ def load_json_bounded(path: Path, what: str, max_bytes: int):
         raise BriefError(f"{what} is too deeply nested: {path}") from None
     except json.JSONDecodeError as exc:
         raise BriefError(f"{what} is not valid JSON: {path}: {exc}") from None
+    except ValueError as exc:  # e.g. an integer longer than sys.get_int_max_str_digits()
+        raise BriefError(f"{what} has an unusable value: {path}: {exc}") from None
+    try:
+        canonical(data).encode("utf-8")  # the binding hash must be computable
+    except UnicodeEncodeError:
+        raise BriefError(f"{what} contains a lone surrogate escape (not encodable as UTF-8): {path}") from None
     if not isinstance(data, dict):
         raise BriefError(f"{what} must be a JSON object: {path}")
     return data
@@ -220,7 +226,7 @@ def _inside(base: str, path: str) -> bool:
 
 def path_problem(workspace: str, p: str):
     """Lexical containment (route.mjs gate1: absolute or '..' paths are unknown paths, default deny)."""
-    if p.startswith("/") or re.match(r"^[A-Za-z]:", p) or ".." in re.split(r"[\\/]", p) or p.startswith("~"):
+    if p.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", p) or ".." in re.split(r"[\\/]", p) or p.startswith("~"):
         return f"path '{p}' is outside the declared workspace {workspace} (unknown path, default deny)"
     if not _inside(workspace, posixpath.join(workspace, p)):
         return f"path '{p}' is outside the declared workspace {workspace} (default deny)"
@@ -391,7 +397,7 @@ def gate4(ctx, pr):
     if not (used + 1 <= limit):
         return f"call slots exhausted: {used} used + 1 > {limit}"
     if not (now < parse_iso(b["deadline"])):
-        return f"deadline expired: now {b['now']} not strictly before {b['deadline']}"
+        return f"deadline expired: now {now.strftime('%Y-%m-%dT%H:%M:%SZ')} not strictly before {b['deadline']}"
     if not (_num(cap) and _num(left)):
         return "cash cap or remaining allowance unknown"
     bound = bound_usd(ctx, pr)
