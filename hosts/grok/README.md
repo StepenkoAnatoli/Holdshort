@@ -6,16 +6,44 @@ calls the xAI API).
 
 This is a starting point only. The policy and tools live in `skills/` and
 `tools/`; this adapter shows where to wire model calls, billing, and
-supervision. It does not call the xAI API and does not perform live routing.
+supervision. It never calls the xAI API directly. Live calls happen only in the
+opt-in OpenRouter real mode described below.
 
 ## Status (honest)
 
-- **Mock-backed only.** `--brief` routing walks Gates 1–5 against a task brief,
-  and `dispatch.py` sends one request, but only to `mock_xai.py` on
-  127.0.0.1. No real xAI, Grok or OpenRouter endpoint is called, configured or
-  defaulted anywhere; the dispatcher refuses any base URL that is not
-  `http://127.0.0.1:<port>` or `http://[::1]:<port>`.
-- **FAKE fixtures.** The only policy that makes a profile eligible is
+- **Real mode (opt-in, OpenRouter only).** `dispatch.py --real-openrouter` sends one
+  chat completion to `https://openrouter.ai/api/v1` (no other real host is
+  accepted), routed to xAI's own endpoints only (`provider.only: ["xai"]`, no
+  fallbacks). It needs a non-FAKE policy whose authorization names destinations
+  `openrouter` and `xai`, `OPENROUTER_API_KEY` in the environment (read in
+  Python only, never printed or logged; request logs say `Bearer [REDACTED]`),
+  a spend ledger and a request log. Every mock-mode check still applies. In
+  addition, `max_tokens` is set so the worst case fits the decision's
+  reservation, and the call is refused when that worst case plus the spend
+  ledger would pass `allowances.stop-at-usd`. That limit can never exceed
+  `openrouter.py` `STOP_AT_USD` ($4.50) under `HARD_CAP_USD` ($5.00). The
+  regression tests for real mode are offline (`tools/test_grok_openrouter.py`
+  patches the transport or is refused first).
+- **Real-run helpers (operator tools, not run by the regression gate):**
+  - `openrouter_calibrate.py`: a small measured calibration. Six coding prompts
+    are graded by hidden local unit tests, plus one context-headroom probe. The
+    pass rule is fixed in the script and hashed into `protocol.json` before the
+    first call. This is a smoke qualification, not the `tools/calibration` kit
+    protocol.
+  - `openrouter_run_policy.py`: writes an untracked run policy outside the
+    repo. It holds live prices (the dearest xAI endpoint as the bound, with a
+    fetched-at stamp), profiles qualified only when that calibration passed,
+    authorization text supplied by the operator, and the remaining budget as
+    the allowance.
+  - `apply_files.py`: writes returned files only inside permitted effects.
+  - `run_checks.py`: runs the brief's `python3` acceptance checks under the
+    watchdog with a scrubbed environment.
+- **Mock is the default.** `--brief` routing walks Gates 1–5 against a task
+  brief. Without `--real-openrouter`, `dispatch.py` sends one request, and only
+  to `mock_xai.py` on 127.0.0.1. It refuses any base URL that is not
+  `http://127.0.0.1:<port>` or `http://[::1]:<port>`. No real endpoint is a
+  default anywhere.
+- **FAKE fixtures.** The only tracked policy that makes a profile eligible is
   `tests/fixtures/grok-FAKE/policy-FAKE-full.json`. Its profile
   (`mock-grok-FAKE`), qualification dates, evidence, prices and allowances are
   invented for tests. They are not xAI models, qualifications, prices or
@@ -111,9 +139,10 @@ supervision. It does not call the xAI API and does not perform live routing.
 
 ## Notes
 
-- Live routing remains experimental (see README current-status note). This
-  adapter does not implement it; the brief-aware route and dispatcher are
-  exercised against the loopback mock only.
+- Live routing remains experimental (see README current-status note). The
+  regression gate exercises the brief-aware route and dispatcher against the
+  loopback mock and a patched transport only. Real OpenRouter calls happen only
+  when an operator runs `--real-openrouter` with an approved budget.
 - Start with the local checks (`validate_skills`, `host_watchdog`, dry-run
   dispatch) before any real model calls.
 - Keep project-specific credentials and consumer code outside this repository.
