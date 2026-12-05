@@ -6,7 +6,9 @@ on 127.0.0.1; nothing here can reach xAI or any other real endpoint.
 
   R*. route.py --brief: the first failing gate per brief, in gate order, per candidate
   D*. dispatch.py: exactly one request for a dispatchable decision; refusals send nothing
-      and start no process (blocked, missing, tampered, substituted, replayed, non-loopback)
+      and start no process (blocked, missing, tampered, substituted, replayed, non-loopback,
+      stale at the real time). Dispatch tests use copies of the fixtures dated around the
+      real clock (live_fixtures), since dispatch.py judges the real time.
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,6 +51,34 @@ def secret_brief() -> dict:
     b["taskId"] = "secret-task"
     b["objective"] += " Use api_" + "key = " + "Zq" * 10 + " to fetch the data."
     return b
+
+
+def iso(t: datetime) -> str:
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def live_fixtures(dst: Path) -> None:
+    """Copies of the fixtures dated around the real clock: dispatch.py judges the real time.
+
+    Briefs: now one minute ago, deadline in two hours. Profiles: qualified yesterday,
+    expiring in 20 days (inside the policy's freshness window). Files that are not JSON
+    objects (the malformed brief) are copied as they are.
+    """
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    dst.mkdir(parents=True, exist_ok=True)
+    for src in FIX.iterdir():
+        raw = src.read_text(encoding="utf-8")
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict) and "now" in obj and "deadline" in obj:
+            obj.update(now=iso(now - timedelta(minutes=1)), deadline=iso(now + timedelta(hours=2)))
+        if isinstance(obj, dict) and isinstance(obj.get("profiles"), list):
+            for pr in obj["profiles"]:
+                pr.update({"qualified-at": (now - timedelta(days=1)).date().isoformat(),
+                           "expires": (now + timedelta(days=20)).date().isoformat()})
+        (dst / src.name).write_text(raw if obj is None else json.dumps(obj, indent=2), encoding="utf-8")
 
 
 class Base(unittest.TestCase):
@@ -266,6 +297,20 @@ class Routing(Base):
         b2 = dict(b, objective=b["objective"] + " ")
         self.assertNotEqual(self.decide(b2, p)["decision-sha256"], d["decision-sha256"])
 
+    def test_r15_a_duplicate_profile_id_blocks_at_gate1(self):
+        # results were keyed by id: the gates judged one profile while the decision named the other's model
+        p = read("policy-FAKE-full.json")
+        good = p["profiles"][0]
+        clone = dict(good, model="UNQUALIFIED-FAKE", **{"qualified-for": []})
+        for name, profiles in (("unqualified first", [clone, good]), ("unqualified last", [good, clone]),
+                               ("identical", [good, dict(good)])):
+            with self.subTest(order=name):
+                d = self.decide(read("brief-general.json"), dict(p, profiles=profiles))
+                self.assertEqual(d["route"], "blocked", d)
+                self.assertNotIn("profile-model", d)
+                self.assertEqual(d["first-failing-gate"]["gate"], 1, d)
+                self.assertIn("duplicate profile id in host policy: mock-grok-FAKE", d["first-failing-gate"]["reason"])
+
 
 class Mock:
     def __init__(self, tmp: Path):
@@ -297,6 +342,9 @@ class Mock:
 class Dispatch(Base):
     def setUp(self):
         super().setUp()
+        self.fix = self.dir / "live-fixtures"
+        live_fixtures(self.fix)
+        self.policy = self.fix / "policy-FAKE-full.json"
         self.mock = Mock(self.dir)
         self.ledger = self.dir / "ledger.txt"
 
@@ -304,8 +352,12 @@ class Dispatch(Base):
         self.mock.stop()
         super().tearDown()
 
-    def dispatch(self, brief: Path, decision: Path, policy: Path = POLICY, url: str | None = None,
+    def live(self, name: str) -> dict:
+        return json.loads((self.fix / name).read_text(encoding="utf-8"))
+
+    def dispatch(self, brief: Path, decision: Path, policy: Path | None = None, url: str | None = None,
                  state: str = "state", env=None):
+        policy = policy or self.policy
         state_dir = self.dir / state
         cmd = [sys.executable, str(DISPATCH), "--brief", str(brief), "--policy", str(policy),
                "--decision", str(decision), "--base-url", url or self.mock.url,
@@ -313,7 +365,8 @@ class Dispatch(Base):
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=env)
         return p, state_dir
 
-    def decision_for(self, brief: Path, policy: Path = POLICY) -> Path:
+    def decision_for(self, brief: Path, policy: Path | None = None) -> Path:
+        policy = policy or self.policy
         out = self.dir / (brief.stem + ".decision.json")
         p = self.route(brief, policy=policy, decision_out=out)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -329,7 +382,7 @@ class Dispatch(Base):
         self.assertFalse((state_dir / "payload.json").exists())
 
     def test_d1_a_dispatchable_general_task_sends_exactly_one_request_to_the_mock(self):
-        brief = FIX / "brief-general.json"
+        brief = self.fix / "brief-general.json"
         dec = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))
         p, state = self.dispatch(brief, self.dir / "brief-general.decision.json")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -346,16 +399,16 @@ class Dispatch(Base):
         json.loads((state / "watchdog-state.json").read_text())
 
     def test_d2_the_read_only_task_dispatches_too(self):
-        brief = FIX / "brief-read-only.json"
+        brief = self.fix / "brief-read-only.json"
         p, _ = self.dispatch(brief, self.decision_for(brief))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(len(self.mock.requests()), 1)
 
     def test_d3_every_blocked_brief_sends_nothing_and_starts_nothing(self):
-        general = self.decision_for(FIX / "brief-general.json")
+        general = self.decision_for(self.fix / "brief-general.json")
         good = json.loads(general.read_text(encoding="utf-8"))
-        policy = read("policy-FAKE-full.json")
-        briefs = {n: FIX / f"brief-{n}.json" for n in BLOCKED_BRIEFS}
+        policy = self.live("policy-FAKE-full.json")
+        briefs = {n: self.fix / f"brief-{n}.json" for n in BLOCKED_BRIEFS}
         briefs["secret"] = self.write("brief-secret.json", secret_brief())
         for name, brief in briefs.items():
             with self.subTest(brief=name):
@@ -378,17 +431,17 @@ class Dispatch(Base):
         self.assertFalse(self.ledger.exists() and self.ledger.read_text().strip())
 
     def test_d4_tampering_and_substitution_are_refused(self):
-        brief = FIX / "brief-general.json"
+        brief = self.fix / "brief-general.json"
         good = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))
-        b, pol = read("brief-general.json"), read("policy-FAKE-full.json")
+        b, pol = self.live("brief-general.json"), self.live("policy-FAKE-full.json")
         cases = {
-            "profile edited": (brief, POLICY, dict(good, profile="grok-4"), "decision hash does not match"),
-            "bound edited, re-hashed": (brief, POLICY, None, "decision differs from a fresh decision"),
+            "profile edited": (brief, self.policy, dict(good, profile="grok-4"), "decision hash does not match"),
+            "bound edited, re-hashed": (brief, self.policy, None, "decision differs from a fresh decision"),
             "brief changed after deciding": (self.write("b2.json", dict(b, objective=b["objective"] + " Also delete tests/.")),
-                                             POLICY, good, "decision hash does not match"),
+                                             self.policy, good, "decision hash does not match"),
             "policy changed after deciding": (brief, self.write("p2.json", dict(pol, allowances=dict(pol["allowances"], **{"cash-remaining-usd": 5.0}))),
                                               good, "decision hash does not match"),
-            "blocked route": (brief, POLICY, dict(good, route="blocked"), "decision hash does not match"),
+            "blocked route": (brief, self.policy, dict(good, route="blocked"), "decision hash does not match"),
         }
         rehashed = dict(good, **{"all-in-bound-usd": 0.0})
         rehashed["decision-sha256"] = BR.binding_hash(b, pol, rehashed)
@@ -400,7 +453,7 @@ class Dispatch(Base):
         self.assertEqual(self.mock.requests(), [])
 
     def test_d5_replay_is_refused(self):
-        brief = FIX / "brief-general.json"
+        brief = self.fix / "brief-general.json"
         dec = self.decision_for(brief)
         p, _ = self.dispatch(brief, dec, state="first")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -410,7 +463,7 @@ class Dispatch(Base):
         self.assertEqual(len(self.mock.requests()), 1)
 
     def test_d6_only_a_loopback_base_url_is_accepted(self):
-        brief = FIX / "brief-general.json"
+        brief = self.fix / "brief-general.json"
         dec = self.decision_for(brief)
         port = self.mock.url.rsplit(":", 1)[1]
         for url in ("https://api.x.ai", "https://api.x.ai/v1", "http://api.x.ai:80", "https://openrouter.ai/api",
@@ -421,20 +474,20 @@ class Dispatch(Base):
                 self.assert_refused(p, st, "base URL")
         self.assertEqual(self.mock.requests(), [])
         self.assertFalse(self.ledger.exists())
-        p = subprocess.run([sys.executable, str(DISPATCH), "--brief", str(brief), "--policy", str(POLICY),
+        p = subprocess.run([sys.executable, str(DISPATCH), "--brief", str(brief), "--policy", str(self.policy),
                             "--decision", str(dec), "--ledger", str(self.ledger), "--state-dir", str(self.dir / "s")],
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 2, "there is no default base URL")
 
     def test_d7_proxy_settings_are_ignored(self):
-        brief = FIX / "brief-general.json"
+        brief = self.fix / "brief-general.json"
         env = dict(os.environ, http_proxy="http://127.0.0.1:9", HTTP_PROXY="http://127.0.0.1:9", no_proxy="")
         p, _ = self.dispatch(brief, self.decision_for(brief), env=env)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(len(self.mock.requests()), 1)
 
     def test_d8_policy_bounds_still_hold_for_the_dispatcher(self):
-        brief = FIX / "brief-general.json"
+        brief = self.fix / "brief-general.json"
         dec = self.decision_for(brief)
         deep = self.write("deep-policy.json", "[" * 20000 + "]" * 20000)
         big = self.dir / "big-policy.json"
@@ -444,6 +497,67 @@ class Dispatch(Base):
                 p, st = self.dispatch(brief, dec, policy=pol, state=name)
                 self.assert_refused(p, st, want)
         self.assertEqual(self.mock.requests(), [])
+
+    def test_d10_a_deadline_passed_at_the_real_time_is_refused(self):
+        # route.py decides on the brief's clock; dispatch.py judges the real one
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        b = self.live("brief-general.json")
+        b.update(now=iso(now - timedelta(hours=3)), deadline=iso(now - timedelta(hours=1)))
+        brief = self.write("late-brief.json", b)
+        p, st = self.dispatch(brief, self.decision_for(brief))
+        self.assert_refused(p, st, "at the real time ")
+        self.assertIn("deadline expired", p.stdout)
+        self.assertEqual(self.mock.requests(), [])
+        self.assertFalse(self.ledger.exists(), "a refused decision was recorded as used")
+
+    def test_d11_a_fingerprint_expired_at_the_real_time_is_refused(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        pol = self.live("policy-FAKE-full.json")
+        pol["profiles"][0].update({"qualified-at": (now - timedelta(days=10)).date().isoformat(),
+                                   "expires": (now - timedelta(days=1)).date().isoformat()})
+        b = self.live("brief-general.json")
+        b.update(now=iso(now - timedelta(days=2)), deadline=iso(now + timedelta(hours=2)))
+        brief, policy = self.write("old-brief.json", b), self.write("expiring-policy.json", pol)
+        p, st = self.dispatch(brief, self.decision_for(brief, policy), policy=policy)
+        self.assert_refused(p, st, "at the real time ")
+        self.assertIn("Gate 2 (capabilities): stale capability fingerprint", p.stdout)
+        self.assertEqual(self.mock.requests(), [])
+
+    def test_d12_a_different_profile_at_the_real_time_is_refused(self):
+        # the cheaper profile was eligible at the brief's "now" and has expired since; the dearer one is fresh
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        pol = self.live("policy-FAKE-full.json")
+        cheap = pol["profiles"][0]
+        cheap.update({"qualified-at": (now - timedelta(days=10)).date().isoformat(),
+                      "expires": (now - timedelta(days=1)).date().isoformat()})
+        dear = dict(cheap, id="mock-grok-FAKE-b", model="mock-grok-FAKE-b",
+                    **{"expires": (now + timedelta(days=20)).date().isoformat()})
+        pol["profiles"].append(dear)
+        price = pol["prices"]["mock-grok-FAKE"]
+        pol["prices"]["mock-grok-FAKE-b"] = {k: (v * 2 if isinstance(v, (int, float)) and not isinstance(v, bool) else v)
+                                             for k, v in price.items()}
+        b = self.live("brief-general.json")
+        b.update(now=iso(now - timedelta(days=2)), deadline=iso(now + timedelta(hours=2)))
+        brief, policy = self.write("old-brief.json", b), self.write("two-profile-policy.json", pol)
+        dec = self.decision_for(brief, policy)
+        self.assertEqual(json.loads(dec.read_text(encoding="utf-8"))["profile"], "mock-grok-FAKE")
+        p, st = self.dispatch(brief, dec, policy=policy)
+        self.assert_refused(p, st, "at the real time ")
+        self.assertIn("would pick mock-grok-FAKE-b, not mock-grok-FAKE", p.stdout)
+        self.assertEqual(self.mock.requests(), [])
+
+    def test_d13_a_duplicate_profile_id_policy_decides_and_sends_nothing(self):
+        pol = self.live("policy-FAKE-full.json")
+        good = pol["profiles"][0]
+        pol["profiles"] = [dict(good, model="UNQUALIFIED-FAKE", **{"qualified-for": []}), good]
+        brief, policy = self.fix / "brief-general.json", self.write("dup-policy.json", pol)
+        out = self.dir / "dup.decision.json"
+        r = self.route(brief, policy=policy, decision_out=out)
+        self.assertIn("duplicate profile id in host policy: mock-grok-FAKE", r.stdout)
+        self.assertFalse(out.exists(), "route.py wrote a dispatchable decision for an ambiguous policy")
+        p, st = self.dispatch(brief, out, policy=policy)
+        self.assert_refused(p, st, "")
+        self.assertEqual(self.mock.requests(), [], "a request reached the mock")
 
     def test_d9_the_mock_logs_every_request_and_marks_replies_mock(self):
         import urllib.request

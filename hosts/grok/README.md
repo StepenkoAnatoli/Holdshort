@@ -21,8 +21,10 @@ supervision. It does not call the xAI API and does not perform live routing.
   invented for tests. They are not xAI models, qualifications, prices or
   billing. The shipped `host-policy.json` stays a template and blocks at Gate 1.
 - **Known limits.** Only the `delegate` route is modelled (no direct,
-  speculative or nested routes). "now" comes from the brief, so results are
-  deterministic but trust the brief's clock. Paths are checked lexically
+  speculative or nested routes). `route.py` reads "now" from the brief, so its
+  decision is deterministic; `dispatch.py` walks Gates 1-5 again at the real
+  time and refuses a passed deadline, an expired fingerprint or a different
+  profile. A policy that lists one profile id twice blocks at Gate 1. Paths are checked lexically
   against the declared workspace (absolute, `..` and `~` paths are refused;
   symlinks are not resolved). The replay ledger is a local file, not a shared
   store.

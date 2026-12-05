@@ -8,6 +8,8 @@ It refuses, before any request leaves and before any process starts, unless:
     route other than blocked (gates.md binding item 3: recheck immediately before dispatch);
   * the decision file equals that fresh decision, including its decision-sha256 over
     brief + policy + decision (a changed brief, policy or decision is refused);
+  * Gates 1-5 walked again at the real time (not the brief's "now") still pass and pick the
+    same profile (a passed deadline or an expired fingerprint is refused);
   * the decision hash is not already in --ledger (replay is refused; the hash is
     recorded before the send, so a failed send still consumes it).
 The send runs as a child under hosts/grok/route.py supervise() (tools/host_watchdog.py
@@ -24,6 +26,7 @@ import os
 import sys
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -108,6 +111,15 @@ def verify(args) -> tuple[dict | None, dict | None, str | None]:
         return None, None, "decision hash does not match the current brief, policy and decision (tampered, substituted or stale)"
     if br.canonical(given) != br.canonical(fresh):
         return None, None, "decision differs from a fresh decision on the current brief and policy (stale or tampered)"
+    # the brief's "now" keeps the decision deterministic; freshness and the deadline are judged at the real time
+    real_now = datetime.now(timezone.utc)
+    live = br.decide(brief, policy, now=real_now)
+    stamp = real_now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if live["route"] == "blocked":
+        f = live["first-failing-gate"]
+        return None, None, f"at the real time {stamp} the brief and policy decide blocked: Gate {f['gate']} ({f['name']}): {f['reason']}"
+    if live["profile"] != given["profile"]:
+        return None, None, f"at the real time {stamp} the decision would pick {live['profile']}, not {given['profile']} (stale)"
     if _ledger_has(args.ledger, given["decision-sha256"]):
         return None, None, f"decision {given['decision-sha256']} was already used (replay refused)"
     return brief, given, None

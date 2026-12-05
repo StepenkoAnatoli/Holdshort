@@ -436,10 +436,24 @@ def _profiles(policy):
     return [p for p in ps if isinstance(p, dict) and isinstance(p.get("id"), str) and p["id"]]
 
 
-def decide(brief: dict, policy: dict) -> dict:
-    """Walk Gates 1-5 per candidate; return a decision dict. brief must already be validated."""
-    ctx = {"brief": brief, "policy": policy, "now": parse_iso(brief["now"]), "bounds": {}}
+def duplicate_profile_ids(policy) -> list[str]:
+    """Profile ids listed more than once: which profile such an id names is ambiguous."""
+    ids = [p["id"] for p in _profiles(policy)]
+    return sorted({i for i in ids if ids.count(i) > 1})
+
+
+def decide(brief: dict, policy: dict, now: datetime | None = None) -> dict:
+    """Walk Gates 1-5 per candidate; return a decision dict. brief must already be validated.
+
+    The gates read the clock from brief["now"] unless now is given. The decision itself
+    (decided-at, the binding hash) always uses brief["now"], so it stays deterministic;
+    hosts/grok/dispatch.py walks the gates again at the real time before it sends.
+    """
+    ctx = {"brief": brief, "policy": policy, "now": now or parse_iso(brief["now"]), "bounds": {}}
     profiles = _profiles(policy)
+    dups = duplicate_profile_ids(policy)
+    if dups:  # results are keyed by id: two profiles with one id would mix one's gate walk with the other's model
+        profiles = []
     results = {p["id"]: evaluate(ctx, p) for p in profiles}
     eligible = sorted((pid for pid, r in results.items() if r["eligible"]),
                       key=lambda pid: (results[pid]["bound"], pid))
@@ -461,7 +475,9 @@ def decide(brief: dict, policy: dict) -> dict:
             r = results[p["id"]]
             if first is None or r["first-failing-gate"] < first[1]:
                 first = (p["id"], r["first-failing-gate"], r["reason"])
-        if first is None:
+        if dups:
+            first = (None, 1, "duplicate profile id in host policy: " + ", ".join(dups) + " (ambiguous, default deny)")
+        elif first is None:
             first = (None, 1, "no candidate profiles in host policy (default deny)")
         dec.update({"route": "blocked", "profile": None, "isolation": "none", "owner": "none",
                     "all-in-bound-usd": None, "calls": f"{al.get('calls-used', 'unknown')} / {al.get('calls-limit', 'unknown')}",
