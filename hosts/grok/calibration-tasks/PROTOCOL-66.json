@@ -63,8 +63,8 @@
  "execution-path-sha256": {
   "calibration_store.py": "c7c96075d6a3b87c1dd2b19644fb32fb61eeca200dc16c0a446b6000b4592498",
   "openrouter.py": "454adaf5914ebefbaae0c3a0c5f77045a682dffefdae7c5ee7800f7917dfc6f1",
-  "openrouter_calibrate.py": "accf9f71c33ae36f1a0512044d4672457b54d8810f0b18cc5e94d25a36cd8fb0",
-  "openrouter_run_policy.py": "5fd907399295568d0cb5c7c5d8e2d36e51676a501de43d25f32adf7e14492f3b",
+  "openrouter_calibrate.py": "b3a9e15b5bacf3acfe2d2490200f605df5862482b501d5a93e17c26d39c26cf7",
+  "openrouter_run_policy.py": "f6c45f15ade12dd185d2083394c1a94e32cf3fbfe00d3d1a7a9389982e4df032",
   "sandbox_grade.py": "1262e6ee91bc6eb6721b5cace82aa5ff73ae13f7218b7109197de3a56ab45c27"
  },
  "grader": "hosts/grok/sandbox_grade.py, two sandboxed processes: an executor that is the only process running candidate code (bubblewrap: no network, no /proc, read-only system, seccomp kills network/process/tracing syscalls, rlimits) and a separate trusted runner that holds the hidden tests (over stdin) and evaluates every assertion on observations returned over a size-limited, schema-checked JSON channel; one HMAC-authenticated final record holding the per-test outcomes; process-tree kill. The files in execution-path-sha256 are verified before any request and recorded in run.json and results.json.",
@@ -140,7 +140,7 @@
    "why": "review 6 of a20e68b (G-01..G-04): candidate-vs-expected comparison moved into the trusted runner on a plain-data snapshot (no expected value reaches the executor), the headroom probe runs before the task panel, and openrouter_run_policy.py joins the pinned execution path. Tasks, order, thresholds and request settings are unchanged. No run used version 5 before this commit."
   },
   "version": 5,
-  "why": "review 7 of 321ed56: membership of a runner-owned value never sends the operand to candidate __contains__ (enumeration plus structural comparison in the trusted runner; a non-enumerable container is a deterministic model-failure). Snapshots are documented as untrusted executor output. The public starting file of reg_lru_evict_callback gained __iter__ so visible `in` checks stay runner-side; hidden tests, the reference, task order, thresholds and request settings are unchanged. No run used version 6 before this commit."
+  "why": "review 7 of 321ed56: membership of a runner-owned value never sends the operand to candidate __contains__ (enumeration plus structural comparison in the trusted runner; a non-enumerable container is a deterministic model-failure). Snapshots are documented as untrusted executor output. The public starting file of reg_lru_evict_callback gained __iter__ so visible `in` checks stay runner-side; hidden tests, the reference, task order, thresholds and request settings are unchanged. No run used version 6 before this commit. The run-policy writer now requires exact equality of the execution-path hash dicts in results.json and protocol.json, the exact expected file set, and no missing entry; a paid run requires a finite budget_usd > 0 before any request (review 7). No run used version 6 before this commit."
  },
  "task-manifest-sha256": "928554e69adf67d1d3848eee4e85b2b43101c74ab1a4b2d78d95c51579a3b27a",
  "task-order": [

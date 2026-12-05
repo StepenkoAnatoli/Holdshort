@@ -728,15 +728,106 @@ class T12_HeadroomFirstAndRunPolicyPinned(unittest.TestCase):
 
     def test_run_policy_refuses_a_calibration_that_pinned_another_copy(self):
         G = load("grok_run_policy_t12", GROK / "openrouter_run_policy.py")
+        pins = {n: "a" * 64 for n in EXEC_PATH}
+        pins["openrouter_run_policy.py"] = "0" * 64
+        proto = {"execution-path-sha256": pins, "pass-rule": {"category": "basic", "validity-days": 1}}
+        raw = json.dumps(proto, sort_keys=True).encode()
         with tempfile.TemporaryDirectory() as td:
             cal = Path(td)
-            (cal / "protocol.json").write_text("{}")
-            res = {"protocol-sha256": hashlib.sha256(b"{}").hexdigest(), "finished-at": "2026-12-05T10:00:00Z",
-                   "models": {}, "execution-path-sha256": {"openrouter_run_policy.py": "0" * 64}}
+            (cal / "protocol.json").write_bytes(raw)
+            res = {"protocol-sha256": hashlib.sha256(raw).hexdigest(), "finished-at": "2026-12-05T10:00:00Z",
+                   "models": {}, "execution-path-sha256": pins}
             (cal / "results.json").write_text(json.dumps(res))
             with self.assertRaises(SystemExit) as cm:
                 G.build(type("A", (), {"calibration": cal})())
             self.assertIn("openrouter_run_policy.py", str(cm.exception))
+
+
+
+class T13_RunPolicyExactPathAndFiniteBudget(unittest.TestCase):
+    """Review 7: openrouter_run_policy requires exact equality of the execution-path hash dicts in
+    results.json and protocol.json, the exact expected file set, and no missing entry. A paid run
+    refuses a non-finite or non-positive --budget-usd before any request."""
+
+    def _real_policy_sha(self):
+        return hashlib.sha256((GROK / "openrouter_run_policy.py").read_bytes()).hexdigest()
+
+    def _complete(self, **override):
+        pins = {n: "a" * 64 for n in EXEC_PATH}
+        pins["openrouter_run_policy.py"] = self._real_policy_sha()
+        pins.update(override)
+        return pins
+
+    def _try_build(self, res_pins, proto_pins):
+        G = load("grok_run_policy_t13", GROK / "openrouter_run_policy.py")
+        proto = {"execution-path-sha256": proto_pins, "pass-rule": {"category": "basic", "validity-days": 1}}
+        raw = json.dumps(proto, sort_keys=True).encode()
+        with tempfile.TemporaryDirectory() as td:
+            cal = Path(td)
+            (cal / "protocol.json").write_bytes(raw)
+            res = {"protocol-sha256": hashlib.sha256(raw).hexdigest(), "finished-at": "2026-12-05T10:00:00Z",
+                   "models": {}, "execution-path-sha256": res_pins}
+            (cal / "results.json").write_text(json.dumps(res))
+            with mock.patch.object(G.OR, "live_prices", return_value={}):
+                return G.build(type("A", (), {"calibration": cal})())
+
+    def test_run_policy_requires_exact_equality_of_the_execution_path_dicts(self):
+        res, proto = self._complete(), self._complete(**{"sandbox_grade.py": "b" * 64})
+        # on 321ed56 this fail-opens (the run_policy hash itself matches) and live_prices is mocked
+        with self.assertRaises(SystemExit) as cm:
+            self._try_build(res, proto)
+        self.assertIn("execution-path-sha256", str(cm.exception))
+        self.assertIn("differ", str(cm.exception))
+
+    def test_run_policy_refuses_a_missing_entry_or_the_wrong_file_set(self):
+        complete = self._complete()
+        missing = dict(complete)
+        missing.pop("sandbox_grade.py")
+        extra = dict(complete)
+        extra["not_a_path.py"] = "c" * 64
+        for res, proto in ((missing, missing), (extra, extra), (None, complete)):
+            with self.subTest(res_keys=None if res is None else sorted(res)):
+                with self.assertRaises(SystemExit) as cm:
+                    if res is None:
+                        G = load("grok_run_policy_t13b", GROK / "openrouter_run_policy.py")
+                        proto_doc = {"execution-path-sha256": proto,
+                                     "pass-rule": {"category": "basic", "validity-days": 1}}
+                        raw = json.dumps(proto_doc, sort_keys=True).encode()
+                        with tempfile.TemporaryDirectory() as td:
+                            cal = Path(td)
+                            (cal / "protocol.json").write_bytes(raw)
+                            (cal / "results.json").write_text(json.dumps({
+                                "protocol-sha256": hashlib.sha256(raw).hexdigest(),
+                                "finished-at": "2026-12-05T10:00:00Z", "models": {}}))
+                            with mock.patch.object(G.OR, "live_prices", return_value={}):
+                                G.build(type("A", (), {"calibration": cal})())
+                    else:
+                        self._try_build(res, proto)
+                self.assertIn("execution-path-sha256", str(cm.exception))
+
+    def test_non_finite_or_non_positive_budget_is_refused_before_any_request(self):
+        # call main() with a verified-launch stub so the check is exercised before load_protocol
+        # and any request, independent of PROTOCOL-66 pin state in the working tree
+        C = load("cal_budget_t13", GROK / "openrouter_calibrate.py")
+        C._VERIFIED = {"ok": True}
+        launch = {"protocol-sha256": "0" * 64, "sources": {}}
+        for val in ("nan", "inf", "-inf", "0", "-1"):
+            with self.subTest(budget=val), tempfile.TemporaryDirectory() as td:
+                calls = []
+
+                def no_network(*a, **k):
+                    calls.append(a[:1])
+                    raise RuntimeError("a request was attempted")
+                argv = ["--models", "x-ai/grok-test", "--out", str(Path(td) / "o"),
+                        "--ledger", str(Path(td) / "l"), "--request-log", str(Path(td) / "r"),
+                        "--budget-usd=" + val]
+                with mock.patch("urllib.request.urlopen", no_network),                         mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": ""}):
+                    with self.assertRaises(SystemExit) as cm:
+                        C.main(argv, launch=launch)
+                self.assertEqual(calls, [])
+                self.assertFalse((Path(td) / "o").exists())
+                self.assertIn("budget-usd", str(cm.exception))
+                self.assertIn("finite", str(cm.exception))
 
 
 if __name__ == "__main__":

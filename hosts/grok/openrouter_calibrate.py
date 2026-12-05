@@ -35,6 +35,7 @@ import datetime
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import random
 import re
@@ -540,6 +541,8 @@ def main(argv=None, launch: dict | None = None) -> int:
     for k in ("models", "out", "ledger", "request_log"):
         if not getattr(args, k):
             raise SystemExit(f"--{k.replace('_', '-')} is required for a real run")
+    if not (isinstance(args.budget_usd, (int, float)) and math.isfinite(args.budget_usd) and args.budget_usd > 0):
+        raise SystemExit("refusing a real run: --budget-usd must be a finite number greater than 0")
     protocol, proto_sha = load_protocol(args.protocol, launch.get("protocol-sha256"))
     grader_sha = check_grader(protocol, launch["sources"])   # before the task store, the sandbox probe and any request
     tasks = {t["id"]: t for t in load_tasks(args.task_dir, args.private_dir)}

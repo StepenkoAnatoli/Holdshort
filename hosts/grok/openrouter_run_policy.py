@@ -25,6 +25,8 @@ spec = importlib.util.spec_from_file_location("grok_openrouter", HERE / "openrou
 OR = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(OR)
 ROOT = HERE.parents[1]
+EXECUTION_PATH = ("openrouter_calibrate.py", "openrouter.py", "sandbox_grade.py", "calibration_store.py",
+                  "openrouter_run_policy.py")
 
 
 def sha(path: Path) -> str:
@@ -37,12 +39,22 @@ def build(args) -> dict:
     protocol = json.loads((cal / "protocol.json").read_text(encoding="utf-8"))
     if results.get("protocol-sha256") != sha(cal / "protocol.json"):
         raise SystemExit("calibration results do not match protocol.json (hash differs)")
-    pinned = results.get("execution-path-sha256")
-    if isinstance(pinned, dict) and ("openrouter_run_policy.py" in pinned or "calibration_store.py" in pinned):
-        # review 6 G-04: a calibration made under a protocol that pins this file must have pinned THIS file
-        if pinned.get("openrouter_run_policy.py") != sha(Path(__file__).resolve()):
-            raise SystemExit("refusing: openrouter_run_policy.py is not the file pinned by the calibration's protocol "
-                             "(execution-path-sha256)")
+    res_pins = results.get("execution-path-sha256")
+    proto_pins = protocol.get("execution-path-sha256")
+    # review 7: exact equality of the two hash dicts, the exact expected file set, and no missing entry
+    if not isinstance(res_pins, dict) or not isinstance(proto_pins, dict):
+        raise SystemExit("refusing: execution-path-sha256 is missing from results.json or protocol.json")
+    expected = set(EXECUTION_PATH)
+    if set(res_pins) != expected or set(proto_pins) != expected:
+        raise SystemExit("refusing: execution-path-sha256 does not have the exact expected file set "
+                         f"{sorted(expected)}")
+    if any(not isinstance(res_pins.get(n), str) or not res_pins.get(n) for n in EXECUTION_PATH):
+        raise SystemExit("refusing: execution-path-sha256 has a missing or empty entry")
+    if res_pins != proto_pins:
+        raise SystemExit("refusing: results.json and protocol.json execution-path-sha256 differ")
+    if res_pins["openrouter_run_policy.py"] != sha(Path(__file__).resolve()):
+        raise SystemExit("refusing: openrouter_run_policy.py is not the file pinned by the calibration's protocol "
+                         "(execution-path-sha256)")
     rule = protocol["pass-rule"]
     finished = datetime.datetime.strptime(results["finished-at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
     models = list(results["models"])
