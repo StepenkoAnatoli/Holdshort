@@ -69,6 +69,10 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertIn("grok-4", proc.stdout)
         self.assertIn("not eligible", proc.stdout)
         self.assertIn("this file is a template only", proc.stdout)
+        self.assertIn("host isolation floor: worktree+branch", proc.stdout)
+        self.assertIn("Isolation:         none", proc.stdout)
+        self.assertIn("HumanGate:         none", proc.stdout)
+        self.assertIn("No dispatch. grok-4 and grok-3 are not eligible.", proc.stdout)
         self.assertNotIn("host_watchdog:", proc.stdout)
         self.assertNotIn("Supervise demo", proc.stdout)
 
@@ -178,6 +182,7 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertIn("Route:             blocked", proc.stdout)
         self.assertIn("Advisory: recommendation only — no dispatch performed or claimed", proc.stdout)
         self.assertIn("Isolation:         none", proc.stdout)
+        self.assertNotIn("host isolation floor:", proc.stdout)
         self.assertIn("No dispatch.", proc.stdout)
 
     def test_grok_assessment_coerces_unhashable_enums_to_none(self):
@@ -190,6 +195,64 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertEqual(assessment["isolation_lower_bound"], "none")
         self.assertEqual(assessment["route"], "blocked")
         self.assertTrue(assessment["advisory"])
+
+    def test_grok_route_invalid_utf8_is_blocked_and_nonzero(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "bad-utf8.json"
+            path.write_bytes(b'{"host": "grok", "notes": "\xff\xfe not utf-8"}')
+            proc = subprocess.run(
+                [sys.executable, str(GROK_ROUTE), "--policy", str(path)],
+                capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        combined = proc.stdout + proc.stderr
+        self.assertNotIn("Traceback", combined)
+        self.assertNotIn("UnicodeDecodeError", combined)
+        self.assertIn("not valid UTF-8", proc.stdout)
+        self.assertIn("Route:             blocked", proc.stdout)
+        self.assertIn("Advisory: recommendation only — no dispatch performed or claimed", proc.stdout)
+        self.assertIn("Execution blocker:", proc.stdout)
+        self.assertIn("No dispatch. No profile is eligible.", proc.stdout)
+
+    def test_grok_route_human_gate_stays_none_without_user_request(self):
+        policy = self._template_policy()
+        policy["human_gate"] = "approval-required"
+        proc = self._run_grok_route_with_policy(policy)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("HumanGate:         none", proc.stdout)
+        self.assertNotIn("HumanGate:         approval-required", proc.stdout)
+        self.assertIn("Route:             blocked", proc.stdout)
+        self.assertIn("Advisory: recommendation only — no dispatch performed or claimed", proc.stdout)
+
+    def test_grok_route_isolation_is_none_and_reports_host_floor(self):
+        proc = subprocess.run(
+            [sys.executable, str(GROK_ROUTE)],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("host isolation floor: worktree+branch", proc.stdout)
+        self.assertIn("Isolation:         none", proc.stdout)
+        self.assertNotIn("Isolation:         worktree+branch", proc.stdout)
+        self.assertIn("Route:             blocked", proc.stdout)
+
+    def test_grok_route_closing_line_uses_listed_profile_ids(self):
+        policy = self._template_policy()
+        policy["profiles"] = [{"id": "grok-custom", "provider": "xai", "model": "grok-custom"}]
+        proc = self._run_grok_route_with_policy(policy)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("candidate grok-custom: not eligible", proc.stdout)
+        self.assertIn("No dispatch. grok-custom is not eligible.", proc.stdout)
+        self.assertNotIn("grok-3 and grok-4 are not eligible", proc.stdout)
+        self.assertIn("Route:             blocked", proc.stdout)
+        self.assertIn("Advisory: recommendation only — no dispatch performed or claimed", proc.stdout)
+
+    def test_grok_ineligible_closing_line_for_empty_and_many_profiles(self):
+        grok = _load(GROK_ROUTE, "grok_route")
+        self.assertEqual(grok.ineligible_closing_line([]), "No dispatch. No profile is eligible.")
+        self.assertEqual(grok.ineligible_closing_line(["grok-custom"]),
+                         "No dispatch. grok-custom is not eligible.")
+        self.assertEqual(grok.ineligible_closing_line(["grok-4", "grok-3"]),
+                         "No dispatch. grok-4 and grok-3 are not eligible.")
+        self.assertEqual(grok.ineligible_closing_line(["a", "b", "c"]),
+                         "No dispatch. a, b, and c are not eligible.")
 
 
 if __name__ == "__main__":

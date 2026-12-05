@@ -32,15 +32,18 @@ supervision. It does not call the xAI API and does not perform live routing.
 - `python3 hosts/grok/route.py` — skill validation plus a fail-closed read of
   `host-policy.json`. The shipped file is a template: it has no authorization,
   capability fingerprints, prices, or remaining allowances, so the route is
-  `blocked`, the result is advisory-only, and `grok-3` / `grok-4` are not
-  eligible. Nothing is dispatched. Exit 0 means the skeleton ran and refused
-  honestly, not that a profile is usable.
+  `blocked`, the result is advisory-only, and no profile is eligible. Nothing
+  is dispatched. `HumanGate` is always `none` in this skeleton (it has no
+  user-request provenance). `Isolation` is `none` because there is no task
+  brief; a valid `isolation_lower_bound` is printed separately as
+  `host isolation floor`. Exit 0 means the skeleton ran and refused honestly,
+  not that a profile is usable.
 - `python3 hosts/grok/route.py --supervise-demo` — the same check, then a
   harmless local command (`python3 -c "print('ok')"`) under
   `tools/host_watchdog.py`. That is not a model call and does not make a
   profile eligible.
-- A missing or invalid `--policy` file is also `blocked` / advisory-only, and
-  the process exits non-zero.
+- A missing, invalid, or non-UTF-8 `--policy` file is also `blocked` /
+  advisory-only, and the process exits non-zero.
 
 ## Notes
 

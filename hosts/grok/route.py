@@ -42,12 +42,6 @@ _QUALIFIED_KEYS = (
     "qualified_at",
 )
 _ISOLATION = frozenset({"none", "directory", "worktree+branch", "ephemeral-container"})
-_HUMAN_GATES = frozenset({
-    "none",
-    "review-before-dispatch",
-    "review-before-merge",
-    "approval-required",
-})
 
 
 def run_policy_check() -> int:
@@ -95,6 +89,8 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
         policy = json.loads(path.read_text(encoding="utf-8"))
     except OSError as exc:
         return None, f"host policy unreadable: {path}: {exc}"
+    except UnicodeError as exc:
+        return None, f"host policy is not valid UTF-8: {path}: {exc}"
     except json.JSONDecodeError as exc:
         return None, f"host policy is not valid JSON: {path}: {exc}"
     if not isinstance(policy, dict):
@@ -148,18 +144,35 @@ def assess_policy(policy: dict) -> dict:
         })
     notes = policy.get("notes")
     isolation = policy.get("isolation_lower_bound")
-    human_gate = policy.get("human_gate")
+    isolation_floor = isolation if isinstance(isolation, str) and isolation in _ISOLATION else None
     return {
         "host": policy.get("host"),
         "missing": missing,
         "template": isinstance(notes, str) and "template" in notes.lower(),
         "notes": notes,
-        "human_gate": human_gate if isinstance(human_gate, str) and human_gate in _HUMAN_GATES else "none",
-        "isolation_lower_bound": isolation if isinstance(isolation, str) and isolation in _ISOLATION else "none",
+        # This skeleton has no user-request provenance (spec-v2.md §8.2 / §11).
+        "human_gate": "none",
+        # Isolation is the decision's task minimum (spec-v2.md §6 / §9). There
+        # is no brief and the route is blocked, so the decision value is none.
+        # The host's configured floor is reported separately, not as Isolation.
+        "isolation_lower_bound": "none",
+        "isolation_floor": isolation_floor,
         "candidates": candidates,
         "route": "blocked",
         "advisory": True,
     }
+
+
+
+def ineligible_closing_line(profile_ids: list[str]) -> str:
+    """Fail-closed closing line from the profiles actually assessed."""
+    if not profile_ids:
+        return "No dispatch. No profile is eligible."
+    if len(profile_ids) == 1:
+        return f"No dispatch. {profile_ids[0]} is not eligible."
+    if len(profile_ids) == 2:
+        return f"No dispatch. {profile_ids[0]} and {profile_ids[1]} are not eligible."
+    return f"No dispatch. {', '.join(profile_ids[:-1])}, and {profile_ids[-1]} are not eligible."
 
 
 def print_assessment(assessment: dict | None, policy_error: str | None) -> None:
@@ -180,7 +193,7 @@ def print_assessment(assessment: dict | None, policy_error: str | None) -> None:
         print("Deadline:          unknown")
         print("Uncertainty:       host policy is missing or invalid; no task brief provided")
         print("Advisory: recommendation only — no dispatch performed or claimed")
-        print("No dispatch. grok-3 and grok-4 are not eligible.")
+        print(ineligible_closing_line([]))
         print("Execution blocker: host policy is missing or invalid.")
         return
 
@@ -193,19 +206,20 @@ def print_assessment(assessment: dict | None, policy_error: str | None) -> None:
         print("  missing required host inputs: " + ", ".join(missing))
     if assessment.get("template"):
         print("  this file is a template only")
+    if assessment.get("isolation_floor"):
+        print(f"  host isolation floor: {assessment['isolation_floor']}")
     for candidate in assessment["candidates"]:
         print(f"  candidate {candidate['id']}: not eligible — {candidate['reason']}")
     if not assessment["candidates"]:
         print("  no profiles listed; none are eligible")
 
-    isolation = assessment["isolation_lower_bound"]
     print("Difficulty:        high-or-ambiguous")
     print("Route:             blocked")
     print("Profile:           none — blocked")
-    print(f"Isolation:         {isolation}")
-    print("IsolationReason:   no eligible candidate; isolation is unused")
+    print("Isolation:         none")
+    print("IsolationReason:   no eligible candidate and no task brief; isolation is unused")
     print("Owner:             none")
-    print(f"HumanGate:         {assessment['human_gate']}")
+    print("HumanGate:         none")
     print("NestedAllowed:     no")
     print("MaxNestingDepth:   0")
     print("Reservations:      unknown/blocked")
@@ -217,7 +231,7 @@ def print_assessment(assessment: dict | None, policy_error: str | None) -> None:
     uncertainty.append("no task brief provided")
     print("Uncertainty:       " + "; ".join(uncertainty))
     print("Advisory: recommendation only — no dispatch performed or claimed")
-    print("No dispatch. grok-3 and grok-4 are not eligible.")
+    print(ineligible_closing_line([c["id"] for c in assessment["candidates"]]))
 
 
 def run_supervise_demo() -> int:
