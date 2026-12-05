@@ -1,0 +1,62 @@
+test_headroom_probe_is_requested_before_any_task_attempt (__main__.T12_HeadroomFirstAndRunPolicyPinned.test_headroom_probe_is_requested_before_any_task_attempt) ... FAIL
+test_run_policy_is_pinned (__main__.T12_HeadroomFirstAndRunPolicyPinned.test_run_policy_is_pinned) ... FAIL
+test_run_policy_refuses_a_calibration_that_pinned_another_copy (__main__.T12_HeadroomFirstAndRunPolicyPinned.test_run_policy_refuses_a_calibration_that_pinned_another_copy) ... ERROR
+test_each_modified_execution_path_file_is_refused_before_any_request (__main__.T11_ExecutionPathPinned.test_each_modified_execution_path_file_is_refused_before_any_request) ... 
+  test_each_modified_execution_path_file_is_refused_before_any_request (__main__.T11_ExecutionPathPinned.test_each_modified_execution_path_file_is_refused_before_any_request) (file='openrouter_run_policy.py') ... FAIL
+test_protocol_pins_the_complete_execution_path (__main__.T11_ExecutionPathPinned.test_protocol_pins_the_complete_execution_path) ... FAIL
+test_real_run_without_the_launcher_is_refused (__main__.T11_ExecutionPathPinned.test_real_run_without_the_launcher_is_refused) ... ok
+test_unmodified_copy_passes_the_pins_and_stops_later (__main__.T11_ExecutionPathPinned.test_unmodified_copy_passes_the_pins_and_stops_later) ... ok
+
+======================================================================
+ERROR: test_run_policy_refuses_a_calibration_that_pinned_another_copy (__main__.T12_HeadroomFirstAndRunPolicyPinned.test_run_policy_refuses_a_calibration_that_pinned_another_copy)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-67Sy/tools/test_calibration_tasks.py", line 738, in test_run_policy_refuses_a_calibration_that_pinned_another_copy
+    G.build(type("A", (), {"calibration": cal})())
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/hs-red-67Sy/hosts/grok/openrouter_run_policy.py", line 40, in build
+    rule = protocol["pass-rule"]
+           ~~~~~~~~^^^^^^^^^^^^^
+KeyError: 'pass-rule'
+
+======================================================================
+FAIL: test_headroom_probe_is_requested_before_any_task_attempt (__main__.T12_HeadroomFirstAndRunPolicyPinned.test_headroom_probe_is_requested_before_any_task_attempt)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-67Sy/tools/test_calibration_tasks.py", line 720, in test_headroom_probe_is_requested_before_any_task_attempt
+    self.assertLess(body.index('f"{model}:headroom"'), body.index('_attempt(model, tasks[t["id"]]'))
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 5514 not less than 4890
+
+======================================================================
+FAIL: test_run_policy_is_pinned (__main__.T12_HeadroomFirstAndRunPolicyPinned.test_run_policy_is_pinned)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-67Sy/tools/test_calibration_tasks.py", line 724, in test_run_policy_is_pinned
+    self.assertIn("openrouter_run_policy.py", L.EXECUTION_PATH)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'openrouter_run_policy.py' not found in ('openrouter_calibrate.py', 'openrouter.py', 'sandbox_grade.py', 'calibration_store.py')
+
+======================================================================
+FAIL: test_each_modified_execution_path_file_is_refused_before_any_request (__main__.T11_ExecutionPathPinned.test_each_modified_execution_path_file_is_refused_before_any_request) (file='openrouter_run_policy.py')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-67Sy/tools/test_calibration_tasks.py", line 693, in test_each_modified_execution_path_file_is_refused_before_any_request
+    self.assertIn("refusing a real run", msg)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'refusing a real run' not found in 'task store: private task folder /tmp/tmpd9s_7nfq/no-private is missing (hidden tests are not in the repo)'
+
+======================================================================
+FAIL: test_protocol_pins_the_complete_execution_path (__main__.T11_ExecutionPathPinned.test_protocol_pins_the_complete_execution_path)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-67Sy/tools/test_calibration_tasks.py", line 662, in test_protocol_pins_the_complete_execution_path
+    self.assertEqual(set(pins), set(EXEC_PATH))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Items in the second set but not the first:
+'openrouter_run_policy.py'
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.120s
+
+FAILED (failures=4, errors=1)
