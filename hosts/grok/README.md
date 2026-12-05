@@ -67,10 +67,13 @@ opt-in OpenRouter real mode described below.
 - **Real-run helpers (operator tools, not run by the regression gate):**
   - `openrouter_calibrate.py`: a small measured smoke calibration on the 66
     `public-smoke` tasks (labels `smoke-qualified` / `not-qualified` /
-    `invalid-run`; never a kit qualification). A real run needs
-    `calibration-tasks/PROTOCOL-66.json`, whose sha256 is pinned in the script
-    (`PROTOCOL_66_SHA256`): per-category thresholds, a 12-task repeat panel, the
-    outcome classes and no silent retries. Raw replies are saved under the run's
+    `invalid-run`; never a kit qualification). A real run starts only through
+    `calibrate66.py`, the trusted launcher: it checks
+    `calibration-tasks/PROTOCOL-66.json` against its pinned
+    `PROTOCOL_66_SHA256` (per-category thresholds, a 12-task repeat panel, the
+    outcome classes, no silent retries), verifies every execution-path file
+    against the protocol's `execution-path-sha256` and runs exactly those
+    verified bytes. Raw replies are saved under the run's
     `--out` directory so they can be re-graded later.
   - `sandbox_grade.py`: two sandboxed processes. Candidate code runs only in
     an executor (bubblewrap: no network, no `/proc`, read-only system, a
@@ -81,9 +84,10 @@ opt-in OpenRouter real mode described below.
     observations returned over a size-limited, schema-checked JSON channel.
     The grade comes from one HMAC-authenticated final record (a dict of
     per-test outcomes) written by the runner, never from an exit code. No
-    sandbox means `invalid-run`. Its sha256 (with `calibration_store.py`) is
-    pinned in `PROTOCOL-66.json` (`grader-sha256`) and checked before any
-    request.
+    sandbox means `invalid-run`. Its sha256, with `calibration_store.py`,
+    `openrouter_calibrate.py` and `openrouter.py`, is pinned in
+    `PROTOCOL-66.json` (`execution-path-sha256`) and checked by
+    `calibrate66.py` before any request.
   - `calibration-tasks/` + `calibration_store.py`: the repo keeps prompts,
     starting files, visible tests and `MANIFEST.json` (sha256 of every public
     file and every private artifact). Hidden tests, references and injection

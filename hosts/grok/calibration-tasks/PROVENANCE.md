@@ -72,5 +72,5 @@ references change >= 2 files.
 
 Change the builder (outside the repo), regenerate with `calibration_store.split`, run
 `python3 tools/validate_calibration_tasks.py` (default `--repeat 3`), and re-pin `PROTOCOL-66.json` (its sha256 is in
-`openrouter_calibrate.PROTOCOL_66_SHA256`) in a new commit. A task whose hidden tests were ever public cannot become
+`calibrate66.PROTOCOL_66_SHA256`; the protocol pins the execution-path files) in a new commit. A task whose hidden tests were ever public cannot become
 a qualification task.

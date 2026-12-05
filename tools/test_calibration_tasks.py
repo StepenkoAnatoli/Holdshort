@@ -26,6 +26,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 TASKS = ROOT / "hosts" / "grok" / "calibration-tasks"
@@ -162,7 +163,7 @@ class T2_PublicRepo(unittest.TestCase):
 
     def test_protocol_is_pinned_and_matches_the_manifest(self):
         raw = (TASKS / "PROTOCOL-66.json").read_bytes()
-        self.assertEqual(hashlib.sha256(raw).hexdigest(), C.PROTOCOL_66_SHA256)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), _launcher().PROTOCOL_66_SHA256)
         proto = json.loads(raw)
         self.assertEqual(proto["task-manifest-sha256"], CS.sha256_file(TASKS / "MANIFEST.json"))
         man, sets, _ = CS.load_public(TASKS)
@@ -412,9 +413,10 @@ class T5_Protocol66(unittest.TestCase):
             bad.write_text(json.dumps(proto))
             base = ["--models", "m", "--out", str(Path(td) / "o"), "--ledger", str(Path(td) / "l"), "--request-log", str(Path(td) / "r")]
             for extra in (["--protocol", str(bad)], ["--protocol", str(Path(td) / "missing.json")]):
-                with self.assertRaises(SystemExit) as cm:
-                    C.main(base + extra)
+                with self.assertRaises(SystemExit) as cm, mock.patch("urllib.request.urlopen", lambda *a, **k: calls.append("urlopen")):
+                    _launcher().run(base + extra)
                 self.assertIn("refusing a real run", str(cm.exception))
+                self.assertIn("protocol", str(cm.exception))
             with self.assertRaises(SystemExit) as cm:
                 C.main(base + ["--extra-tasks", str(TASKS / "gpt20.json")])
             self.assertIn("retired", str(cm.exception))
@@ -429,8 +431,8 @@ class T5_Protocol66(unittest.TestCase):
             man["description"] += " (edited)"
             (pub / "MANIFEST.json").write_text(json.dumps(man))
             with self.assertRaises(SystemExit) as cm:
-                C.main(["--models", "m", "--out", str(Path(td) / "o"), "--ledger", "l", "--request-log", "r",
-                        "--task-dir", str(pub), "--private-dir", str(Path(td) / "none")])
+                _launcher().run(["--models", "m", "--out", str(Path(td) / "o"), "--ledger", "l", "--request-log", "r",
+                                 "--task-dir", str(pub), "--private-dir", str(Path(td) / "none")])
             self.assertIn("task store", str(cm.exception))
 
 
@@ -558,8 +560,9 @@ class T8_HeadroomProbe(unittest.TestCase):
 class T9_GraderPinnedByProtocol(unittest.TestCase):
     def test_protocol_pins_the_grader_implementation(self):
         proto = json.loads((TASKS / "PROTOCOL-66.json").read_text())
-        pins = proto.get("grader-sha256") or {}
+        pins = proto.get("execution-path-sha256") or {}
         self.assertIn("sandbox_grade.py", pins)
+        self.assertIn("openrouter_calibrate.py", pins)
         for name, want in pins.items():
             self.assertEqual(hashlib.sha256((ROOT / "hosts" / "grok" / name).read_bytes()).hexdigest(), want, name)
         self.assertEqual(C.grader_hashes(), pins)
@@ -570,21 +573,13 @@ class T9_GraderPinnedByProtocol(unittest.TestCase):
             shutil.copytree(ROOT / "hosts" / "grok", copy_dir, ignore=shutil.ignore_patterns("__pycache__"))
             with open(copy_dir / "sandbox_grade.py", "a", encoding="utf-8") as fh:
                 fh.write("\n# a one-line change to the grader\n")
-            M = load("grok_calibrate_modified_grader", copy_dir / "openrouter_calibrate.py")
+            L = load("grok_calibrate66_copy", copy_dir / "calibrate66.py")
             calls = []
-
-            def stop(name):
-                def f(*a, **k):
-                    calls.append(name)
-                    raise RuntimeError("a request was attempted: " + name)
-                return f
-            for name in ("live_prices", "chat", "key_status"):
-                setattr(M.OR, name, stop(name))
             args = ["--models", "x-ai/grok-test", "--out", str(Path(td) / "o"), "--ledger", str(Path(td) / "l"),
                     "--request-log", str(Path(td) / "r")]
-            with self.assertRaises(SystemExit) as cm:
-                M.main(args)
-            self.assertIn("grader", str(cm.exception))
+            with self.assertRaises(SystemExit) as cm, mock.patch("urllib.request.urlopen", lambda *a, **k: calls.append(a)):
+                L.run(args, base=copy_dir)
+            self.assertIn("sandbox_grade.py", str(cm.exception))
             self.assertEqual(calls, [])
             self.assertFalse((Path(td) / "o").exists())
 
@@ -644,6 +639,73 @@ class T10_ReflectiveAccessInStrings(unittest.TestCase):
                "name = type(P(1)).__name__\n"
                "s = '{0} {1:>4}'.format(1, 2)\n")
         self.assertEqual(V.banned_uses(src), [])
+
+
+EXEC_PATH = ("openrouter_calibrate.py", "openrouter.py", "sandbox_grade.py", "calibration_store.py")
+
+
+def _launcher():
+    return load("grok_calibrate66_t", ROOT / "hosts" / "grok" / "calibrate66.py")
+
+
+class T11_ExecutionPathPinned(unittest.TestCase):
+    """F-06: the protocol pins every file a paid run executes; the trusted launcher (calibrate66.py) verifies the
+    bytes against the protocol and executes exactly those bytes; any change refuses before a request."""
+
+    def test_protocol_pins_the_complete_execution_path(self):
+        L = _launcher()
+        raw = (TASKS / "PROTOCOL-66.json").read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), L.PROTOCOL_66_SHA256)
+        pins = json.loads(raw)["execution-path-sha256"]
+        self.assertEqual(set(pins), set(EXEC_PATH))
+        self.assertEqual(set(L.EXECUTION_PATH), set(EXEC_PATH))
+        for name in EXEC_PATH:
+            self.assertEqual(hashlib.sha256((ROOT / "hosts" / "grok" / name).read_bytes()).hexdigest(), pins[name], name)
+
+    def _run_copy(self, td, tamper):
+        L = _launcher()
+        copy_dir = Path(td) / "grok"
+        shutil.copytree(ROOT / "hosts" / "grok", copy_dir, ignore=shutil.ignore_patterns("__pycache__"))
+        if tamper:
+            with open(copy_dir / tamper, "a", encoding="utf-8") as fh:
+                fh.write("\n" if tamper.endswith(".json") else "\n# a one-line change\n")
+        calls = []
+
+        def no_network(*a, **k):
+            calls.append(a[:1])
+            raise RuntimeError("a request was attempted")
+        args = ["--models", "x-ai/grok-test", "--out", str(Path(td) / "o"), "--ledger", str(Path(td) / "l"),
+                "--request-log", str(Path(td) / "r"), "--private-dir", str(Path(td) / "no-private")]
+        with mock.patch("urllib.request.urlopen", no_network), mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": ""}):
+            with self.assertRaises(SystemExit) as cm:
+                L.run(args, base=copy_dir)
+        self.assertEqual(calls, [])
+        self.assertFalse((Path(td) / "o").exists())
+        self.assertFalse((Path(td) / "l").exists())
+        return str(cm.exception)
+
+    def test_each_modified_execution_path_file_is_refused_before_any_request(self):
+        for name in EXEC_PATH + ("calibration-tasks/PROTOCOL-66.json",):
+            with self.subTest(file=name), tempfile.TemporaryDirectory() as td:
+                msg = self._run_copy(td, name)
+                self.assertIn("refusing a real run", msg)
+                self.assertIn("PROTOCOL-66" if name.endswith(".json") else name, msg)
+
+    def test_unmodified_copy_passes_the_pins_and_stops_later(self):
+        with tempfile.TemporaryDirectory() as td:
+            msg = self._run_copy(td, None)
+            self.assertIn("task store", msg)   # every pin held; the missing private folder stops it, still offline
+
+    def test_real_run_without_the_launcher_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = subprocess.run([sys.executable, str(ROOT / "hosts" / "grok" / "openrouter_calibrate.py"), "--models", "m",
+                                "--out", str(Path(td) / "o"), "--ledger", str(Path(td) / "l"), "--request-log",
+                                str(Path(td) / "r")], capture_output=True, text=True, timeout=60,
+                               env={"PATH": os.environ.get("PATH", ""), "HTTPS_PROXY": "http://127.0.0.1:9"})
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("calibrate66.py", p.stderr + p.stdout)
+            self.assertFalse((Path(td) / "o").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

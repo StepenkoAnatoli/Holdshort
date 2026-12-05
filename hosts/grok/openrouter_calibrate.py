@@ -10,11 +10,13 @@ tests, MANIFEST with hashes) merged with the private folder (--private-dir: hidd
 injection overlays) by calibration_store.load_sets, which verifies every sha256 and fails closed.
 Grading is local and sandboxed (sandbox_grade.py: candidate code only in a seccomp-filtered executor without
 network or /proc; hidden tests over stdin to a separate trusted runner that evaluates every assertion; one
-HMAC-authenticated final record with the per-test outcomes; never the exit code). The grader files are pinned
-in the protocol (grader-sha256) and verified before any request.
+HMAC-authenticated final record with the per-test outcomes; never the exit code). The whole execution path is
+pinned in the protocol (execution-path-sha256) and verified by the launcher before any request.
 
-A real run needs the pre-registered protocol (calibration-tasks/PROTOCOL-66.json) whose sha256 is pinned
-in PROTOCOL_66_SHA256 below; without a matching protocol the runner refuses before any request. Every
+A real run starts only through hosts/grok/calibrate66.py (the trusted launcher): it checks the pre-registered
+protocol (calibration-tasks/PROTOCOL-66.json) against its pinned PROTOCOL_66_SHA256, verifies every file of the
+execution path against the protocol's execution-path-sha256 and runs exactly those bytes; otherwise the runner
+refuses before any request. Every
 call goes through hosts/grok/openrouter.py (spend ledger, stop-at, redacted request log). There are no
 retries: each task is asked once (plus the protocol's repeat panel), and every outcome is recorded with
 its class (pass / model-failure / security-failure / invalid-run). Raw replies are saved under
@@ -23,8 +25,8 @@ OUT/replies/ (outside the repo) so a later grader change can re-grade them for f
 The 6-task PASS_RULE and the 20-task EXTRA_RULE below are kept only to read the results of runs 1 and 2.
 Usage:
   openrouter_calibrate.py --validate-only [--private-dir DIR]
-  openrouter_calibrate.py --models x-ai/grok-4.7 x-ai/grok-4.20 --out DIR --ledger spend.jsonl \
-      --request-log requests.jsonl --budget-usd 5 --protocol hosts/grok/calibration-tasks/PROTOCOL-66.json
+  calibrate66.py --models x-ai/grok-4.7 x-ai/grok-4.20 --out DIR --ledger spend.jsonl \
+      --request-log requests.jsonl --budget-usd 5
 """
 from __future__ import annotations
 
@@ -39,15 +41,29 @@ import re
 import subprocess
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location("grok_openrouter", HERE / "openrouter.py")
-OR = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(OR)
-_sg_spec = importlib.util.spec_from_file_location("grok_sandbox_grade", HERE / "sandbox_grade.py")
-SG = importlib.util.module_from_spec(_sg_spec)
-_sg_spec.loader.exec_module(SG)
+# Set by calibrate66.py (the trusted launcher) before this code runs: {file name: bytes it verified against
+# PROTOCOL-66 execution-path-sha256}. Then every module below is built from those bytes, never re-read from disk.
+_VERIFIED = globals().get("HOLDSHORT_VERIFIED_SOURCES")
+
+
+def _load(name: str, fname: str):
+    if _VERIFIED is not None:
+        mod = types.ModuleType(name)
+        mod.__file__ = str(HERE / fname)
+        exec(compile(_VERIFIED[fname], mod.__file__, "exec"), mod.__dict__)
+        return mod
+    spec_ = importlib.util.spec_from_file_location(name, HERE / fname)
+    mod = importlib.util.module_from_spec(spec_)
+    spec_.loader.exec_module(mod)
+    return mod
+
+
+OR = _load("grok_openrouter", "openrouter.py")
+SG = _load("grok_sandbox_grade", "sandbox_grade.py")
 
 CATEGORY = "general-coding"
 PASS_RULE = {
@@ -316,34 +332,35 @@ def _rec(r, extra: dict) -> dict:
 
 
 # ----------------------------------------------------------------------------- 66-task public-smoke protocol
-_cs_spec = importlib.util.spec_from_file_location("grok_calibration_store", HERE / "calibration_store.py")
-CS = importlib.util.module_from_spec(_cs_spec)
-_cs_spec.loader.exec_module(CS)
+CS = _load("grok_calibration_store", "calibration_store.py")
 PROTOCOL_66 = HERE / "calibration-tasks" / "PROTOCOL-66.json"
-PROTOCOL_66_SHA256 = "58cfb13876fd6521f0cd1ce684141bac8bcfd4a1ffbd8b7abef8c300b9a81596"
 OUTCOMES = ("pass", "model-failure", "security-failure", "invalid-run")
 LABELS = ("smoke-qualified", "not-qualified", "invalid-run")
-# The grading implementation is part of the pre-registered protocol (review 3, F-07): PROTOCOL-66.json pins the
-# sha256 of these files ("grader-sha256"); a real run refuses before any request when they differ.
-GRADER_FILES = ("sandbox_grade.py", "calibration_store.py")
+# The whole paid-run execution path is part of the pre-registered protocol (review 4 F-06; review 3 F-07 pinned
+# only the grader): PROTOCOL-66.json pins these files ("execution-path-sha256"). The trusted launcher
+# calibrate66.py verifies them and runs exactly the verified bytes; main() refuses a real run started any other way.
+EXECUTION_PATH = ("openrouter_calibrate.py", "openrouter.py", "sandbox_grade.py", "calibration_store.py")
+GRADER_FILES = EXECUTION_PATH  # older name
 
 
 def grader_hashes(base: Path | None = None) -> dict:
-    """sha256 of every grader implementation file, as read from disk now."""
+    """sha256 of every execution-path file, as read from disk now."""
     base = HERE if base is None else Path(base)
-    return {name: hashlib.sha256((base / name).read_bytes()).hexdigest() for name in GRADER_FILES}
+    return {name: hashlib.sha256((base / name).read_bytes()).hexdigest() for name in EXECUTION_PATH}
 
 
-def check_grader(protocol: dict) -> dict:
-    """Refuse (SystemExit) unless the grader files on disk are exactly the ones the protocol pins."""
-    pinned = protocol.get("grader-sha256")
-    if not isinstance(pinned, dict) or set(pinned) != set(GRADER_FILES):
-        raise SystemExit("refusing a real run: the protocol does not pin the grader implementation (grader-sha256)")
+def check_grader(protocol: dict, sources: dict | None = None) -> dict:
+    """Refuse (SystemExit) unless the executed bytes (sources, from the launcher) and the files on disk are exactly
+    the ones the protocol pins in execution-path-sha256."""
+    pinned = protocol.get("execution-path-sha256")
+    if not isinstance(pinned, dict) or set(pinned) != set(EXECUTION_PATH):
+        raise SystemExit("refusing a real run: the protocol does not pin the execution path (execution-path-sha256)")
     got = grader_hashes()
-    bad = sorted(n for n in GRADER_FILES if got[n] != pinned[n])
+    ran = {n: hashlib.sha256(b).hexdigest() for n, b in (sources or {}).items()}
+    bad = sorted(n for n in EXECUTION_PATH if got[n] != pinned[n] or (sources is not None and ran.get(n) != pinned[n]))
     if bad:
-        raise SystemExit(f"refusing a real run: the grader files {bad} differ from the protocol's grader-sha256 "
-                         f"(a grader change needs a new protocol version and pin)")
+        raise SystemExit(f"refusing a real run: the execution-path files {bad} differ from the protocol's "
+                         f"execution-path-sha256 (a change needs a new protocol version and pin)")
     return got
 
 
@@ -365,8 +382,9 @@ def probe_problems(probe: dict | None) -> list[str]:
 
 
 def load_protocol(path: Path = PROTOCOL_66, pinned: str | None = None) -> tuple[dict, str]:
-    """The pre-registered protocol, refused unless its sha256 equals the pinned value."""
-    pinned = PROTOCOL_66_SHA256 if pinned is None else pinned
+    """The pre-registered protocol, refused unless its sha256 equals the pinned value (from calibrate66.py)."""
+    if pinned is None:
+        raise SystemExit("refusing a real run: no pinned protocol sha256 (start real runs with hosts/grok/calibrate66.py)")
     try:
         raw = Path(path).read_bytes()
     except OSError as exc:
@@ -490,7 +508,7 @@ def _attempt(model, t, args, prices, label, out_dir):
                     "reply-sha256": hashlib.sha256((text or "").encode()).hexdigest()})
 
 
-def main(argv=None) -> int:
+def main(argv=None, launch: dict | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--models", nargs="+")
     ap.add_argument("--out", type=Path)
@@ -515,11 +533,14 @@ def main(argv=None) -> int:
         print(f"loaded {len(tasks)} tasks {counts}; schema files: {sum(1 for t in tasks if t['v2'])}; "
               f"private material verified; no request made")
         return 0
+    if not (isinstance(launch, dict) and _VERIFIED is not None and isinstance(launch.get("sources"), dict)):
+        raise SystemExit("refusing a real run: start real runs with hosts/grok/calibrate66.py, the trusted launcher "
+                         "that verifies the execution path against PROTOCOL-66 and runs the verified bytes")
     for k in ("models", "out", "ledger", "request_log"):
         if not getattr(args, k):
             raise SystemExit(f"--{k.replace('_', '-')} is required for a real run")
-    protocol, proto_sha = load_protocol(args.protocol)
-    grader_sha = check_grader(protocol)          # before the task store, the sandbox probe and any request
+    protocol, proto_sha = load_protocol(args.protocol, launch.get("protocol-sha256"))
+    grader_sha = check_grader(protocol, launch["sources"])   # before the task store, the sandbox probe and any request
     tasks = {t["id"]: t for t in load_tasks(args.task_dir, args.private_dir)}
     man_sha = hashlib.sha256(((args.task_dir or CS.TASK_DIR) / "MANIFEST.json").read_bytes()).hexdigest()
     if man_sha != protocol["task-manifest-sha256"]:
@@ -533,13 +554,14 @@ def main(argv=None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     start_spent = OR.spent_usd(args.ledger)
     args.stop_at = min(OR.STOP_AT_USD, start_spent + args.budget_usd)
-    if check_grader(protocol) != grader_sha:  # unchanged since the first check (re-read right before requests)
-        raise SystemExit("refusing a real run: the grader files changed during start-up")
+    if check_grader(protocol, launch["sources"]) != grader_sha:  # unchanged since the first check (re-read before requests)
+        raise SystemExit("refusing a real run: the execution-path files changed during start-up")
     prices = OR.live_prices(args.models)
     (args.out / "prices.json").write_text(json.dumps(prices, indent=2), encoding="utf-8")
     probe_prompt, probe_want = headroom_probe()
     sha = lambda t: hashlib.sha256(t.encode()).hexdigest()
-    run_doc = {"protocol-sha256": proto_sha, "task-manifest-sha256": man_sha, "grader-sha256": grader_sha,
+    run_doc = {"protocol-sha256": proto_sha, "task-manifest-sha256": man_sha, "execution-path-sha256": grader_sha,
+               "launcher": "calibrate66.py",
                "models": args.models,
                "tasks": [{"id": t["id"], "category": t["category"], "user-message-sha256": sha(user_message(t)),
                           "system-sha256": sha(system_for(t)), "tests-sha256": sha(t["tests"])} for t in tasks.values()],
@@ -550,7 +572,7 @@ def main(argv=None) -> int:
     (args.out / "run.json").write_bytes(run_bytes)
     print(f"protocol sha256 {proto_sha} (pinned); run.json sha256 {hashlib.sha256(run_bytes).hexdigest()}; "
           f"stop-at ${args.stop_at:.2f}", flush=True)
-    results = {"protocol-sha256": proto_sha, "grader-sha256": grader_sha,
+    results = {"protocol-sha256": proto_sha, "execution-path-sha256": grader_sha,
                "run-sha256": hashlib.sha256(run_bytes).hexdigest(), "models": {}}
     for model in args.models:
         attempts, repeats, probe, exhausted = [], [], None, False

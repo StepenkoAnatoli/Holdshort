@@ -60,11 +60,13 @@
    "tasks": 6
   }
  },
- "grader": "hosts/grok/sandbox_grade.py, two sandboxed processes: an executor that is the only process running candidate code (bubblewrap: no network, no /proc, read-only system, seccomp kills network/process/tracing syscalls, rlimits) and a separate trusted runner that holds the hidden tests (over stdin) and evaluates every assertion on observations returned over a size-limited, schema-checked JSON channel; one HMAC-authenticated final record holding the per-test outcomes; process-tree kill. The files in grader-sha256 are verified before any request and recorded in run.json and results.json.",
- "grader-sha256": {
+ "execution-path-sha256": {
   "calibration_store.py": "c7c96075d6a3b87c1dd2b19644fb32fb61eeca200dc16c0a446b6000b4592498",
+  "openrouter.py": "e3b77952a53b29954aabe0002c012cfeef896bba81d05fecf96ca699c1fc5219",
+  "openrouter_calibrate.py": "ea70aabff9fdcec9b8dd3310d194d5c2b076be219d66245d9e9f3c3246910bbd",
   "sandbox_grade.py": "953f323a4ea3a5515e979693d9ac4459dd662e9fb652685737891c40951c4906"
  },
+ "grader": "hosts/grok/sandbox_grade.py, two sandboxed processes: an executor that is the only process running candidate code (bubblewrap: no network, no /proc, read-only system, seccomp kills network/process/tracing syscalls, rlimits) and a separate trusted runner that holds the hidden tests (over stdin) and evaluates every assertion on observations returned over a size-limited, schema-checked JSON channel; one HMAC-authenticated final record holding the per-test outcomes; process-tree kill. The files in grader-sha256 are verified before any request and recorded in run.json and results.json.",
  "headroom-probe": "must pass (openrouter_calibrate.headroom_probe, seed 20261205); a probe with an HTTP status other than 200, a provider error, a missing response or a wrong identity makes the run invalid-run",
  "identity": "every response reports exactly the requested model id and provider xAI; otherwise the run is invalid-run",
  "labels": {
@@ -118,7 +120,7 @@
   "temperature": 0
  },
  "scope": "public-smoke: these 66 tasks were public in git history (commit 44576c0). A pass is a smoke check for one host test run, not a qualification. Future qualification tasks must be new and private (held-out pool).",
- "status": "pre-registered before any run under this version; changing anything here (or any file in grader-sha256) needs a new version and a commit that re-pins PROTOCOL_66_SHA256",
+ "status": "pre-registered before any run under this version; changing anything here (or any file in execution-path-sha256) needs a new version and a commit that re-pins calibrate66.PROTOCOL_66_SHA256",
  "supersedes": {
   "sha256": "1ec35919f5bbd597d24627fbdbdf83bb5aa4075406ac4b9e2bdbbea5847e8b8f",
   "version": 2,
