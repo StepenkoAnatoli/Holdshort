@@ -236,8 +236,14 @@ After GPT's twelfth review of #179 (test code only):
 After GPT's thirteenth review of #179 (test code only):
   - when B3's probe child runs past its timeout, the case reports that timeout, after a bounded wait for the child:
     a kill that raises ProcessLookupError (the child ended) is ignored; any other refused kill is shown as the
-    timeout's cause, and the wait for the child is bounded either way, where it waited without limit after a
-    refused kill
+    timeout's cause, and the wait for the child is bounded either way, where a185322 waited without limit after a
+    refused kill (c9d5db0 raised the refused kill's error at once)
+
+After the break test of #179 at 5753185 (its contract probes on that delta; test code only):
+  - B3's probe child writes its stderr to a pipe of the case's, not to the case's own stderr: one that outlived a
+    refused kill held case()'s pipe, so case() waited for its own 120 s timeout and reported only that, and the
+    probe's timeout and the refused kill were never shown (H1; c9d5db0 and a185322 ended the same way). The probe's
+    stderr is also in the skip's diagnosis
 """
 from __future__ import annotations
 
@@ -1265,10 +1271,14 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     if out["filter"]:
         print(json.dumps(out))
         sys.exit(0)
+    # both of its outputs are pipes of this case's own: a probe that outlived a refused kill would otherwise hold this
+    # case's stderr, which is case()'s pipe, so case() would wait for its own 120 s timeout and report only that (the
+    # break test of 5753185, H1 on the delta)
     probe = subprocess.Popen([sys.executable, "-c", "import os, signal; fd = os.pidfd_open(os.getpid()); "
-                              "print('opened', flush=True); signal.pidfd_send_signal(fd, 0)"], stdout=subprocess.PIPE, text=True)
+                              "print('opened', flush=True); signal.pidfd_send_signal(fd, 0)"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        opened, _ = probe.communicate(timeout=30)  # the marker, and the child reaped, in one bounded call
+        opened, probe_err = probe.communicate(timeout=30)  # the marker, and the child reaped, in one bounded call
     except subprocess.TimeoutExpired as timed_out:  # the timeout stays the failure this case reports
         refused = None
         try:
@@ -1286,7 +1296,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         raise timed_out
     # the filter is in force: pidfd_open works, and the pidfd_send_signal after it ends the caller by SIGSYS
     out["trap_works"] = opened.strip() == "opened" and probe.returncode == -signal.SIGSYS
-    out["trap_probe"] = {"marker": opened.strip(), "returncode": probe.returncode}  # for the skip's diagnosis
+    out["trap_probe"] = {"marker": opened.strip(), "returncode": probe.returncode,  # for the skip's diagnosis
+                         "stderr": probe_err.strip()[-200:]}
     he._become_subreaper()
     proc = subprocess.Popen(["true"], start_new_session=True)
     proc.wait()  # the tree is empty when the cleanup runs
