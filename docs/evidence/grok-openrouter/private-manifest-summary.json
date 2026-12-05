@@ -13,7 +13,7 @@
   "originals/v2-part3.json",
   "originals/v2-part4.json"
  ],
- "protocol-66-sha256": "5f6d517f13ac1d36b8abe34dfe1fea2214dccb7d1fed2fa079b4addf3a75ae56",
+ "protocol-66-sha256": "28ce5a90e99609f4bb5538043b239f8649c31a2399fc5147aad7218c1bfec040",
  "history": {
   "b4e101c": {
    "manifest-sha256": "1c00026ad31def05fb534196da68d6cc9fcdd9cdff4002474fb627635e9b0e2a",
@@ -27,19 +27,25 @@
    "manifest-sha256": "3cfaa3412a6b1abfe77dfe8572f98c5957aea7a58b9b54b933d57f75a11c7612",
    "protocol-66-sha256": "f14c44175b9aed5538e889d0f8d34472609ee87177a13df2d62c46f1c755add0",
    "protocol-66-version": 3
+  },
+  "a20e68b": {
+   "manifest-sha256": "3cfaa3412a6b1abfe77dfe8572f98c5957aea7a58b9b54b933d57f75a11c7612",
+   "protocol-66-sha256": "5f6d517f13ac1d36b8abe34dfe1fea2214dccb7d1fed2fa079b4addf3a75ae56",
+   "protocol-66-version": 4
   }
  },
- "protocol-66-version": 4,
+ "protocol-66-version": 5,
  "store-backup": "sha256-verified copy of all 176 artifacts in the bot's private store (not in git)",
  "execution-path-sha256": {
   "calibration_store.py": "c7c96075d6a3b87c1dd2b19644fb32fb61eeca200dc16c0a446b6000b4592498",
   "openrouter.py": "454adaf5914ebefbaae0c3a0c5f77045a682dffefdae7c5ee7800f7917dfc6f1",
-  "openrouter_calibrate.py": "ea70aabff9fdcec9b8dd3310d194d5c2b076be219d66245d9e9f3c3246910bbd",
-  "sandbox_grade.py": "d590bffcfefa3f0168105d95cbb5323fb9dcef1315b43650478e6701296e74b2"
+  "openrouter_calibrate.py": "accf9f71c33ae36f1a0512044d4672457b54d8810f0b18cc5e94d25a36cd8fb0",
+  "openrouter_run_policy.py": "5fd907399295568d0cb5c7c5d8e2d36e51676a501de43d25f32adf7e14492f3b",
+  "sandbox_grade.py": "196db8cb0250fa056234154547bc64f94b9b5536bc20398ac1fb67ce0ed4a6dc"
  },
  "launcher": {
   "file": "hosts/grok/calibrate66.py",
-  "sha256": "8f95ec80d1befdfd9dcd60e0d72796d569a9e63243bbd7672a40c99149a01560",
+  "sha256": "f3c94e012ed9fb5dc790739f0a557e2741725ad80c71f1920727849da2844536",
   "note": "trust root; holds PROTOCOL_66_SHA256 and cannot pin itself"
  },
  "changed-private-artifacts": {
