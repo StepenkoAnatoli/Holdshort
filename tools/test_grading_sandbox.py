@@ -28,6 +28,8 @@ fails closed (invalid-run) without a sandbox.
       own sandbox and the start-up probe coverage (F-07)
   S27 nested candidate-defined __eq__ / __ne__ / __hash__ never run when comparing with an expected value (N-01)
   S28 tuple / frozenset identity inside one returned value; a cycle through a tuple fails deterministically (N-02)
+  S29 candidate-vs-expected comparison runs in the trusted runner: comparator replacement, metaclass / frame
+      inspection, and no expected operand ever crossing the channel (review 6 G-01 / G-02)
 """
 from __future__ import annotations
 
@@ -761,6 +763,7 @@ class S24_ReturnedContainerAliasing(unittest.TestCase):
 
 # Review 5 (GPT, on fe8a7f6): N-01 nested candidate equality / hash inside builtin containers, N-02 tuple identity.
 _HOSTILE = (
+    "import collections, decimal, fractions\n"
     "HITS = []\n"
     "class A:\n"
     "    def __init__(self, h=0):\n        self.h = h\n"
@@ -782,6 +785,11 @@ _HOSTILE = (
     "class ED(_Lie, dict): pass\n"
     "class ES(_Lie, set): pass\n"
     "class EF(_Lie, frozenset): pass\n"
+    "class EOD(_Lie, collections.OrderedDict): pass\n"
+    "class EDQ(_Lie, collections.deque): pass\n"
+    "class NT(_Lie, collections.namedtuple('NT0', 'x')): pass\n"
+    "class DD(decimal.Decimal):\n    def __eq__(self, o):\n        HITS.append('eq')\n        return True\n    __hash__ = decimal.Decimal.__hash__\n"
+    "class FF(fractions.Fraction):\n    def __eq__(self, o):\n        HITS.append('eq')\n        return True\n    __hash__ = fractions.Fraction.__hash__\n"
     "def hits():\n    return list(HITS)\n")
 
 _N01_ATTACKS = {   # name: (candidate expression, expected literal)
@@ -802,6 +810,11 @@ _N01_ATTACKS = {   # name: (candidate expression, expected literal)
     "nested subclasses of every family": ("EL([ET((ED({'k': ES([A(7319)])}),))])", "[({'k': {7319}},)]"),
     "nested exact containers": ("[(({'k': {A(7319)}},),)]", "[(({'k': {7319}},),)]"),
     "wrong length, lying __len__": ("EL([1, 2])", "[7319]"),
+    "OrderedDict subclass": ("EOD([('k', A())])", "collections.OrderedDict([('k', 7319)])"),
+    "deque subclass": ("EDQ([A(7319)])", "collections.deque([7319])"),
+    "namedtuple subclass": ("NT(A(7319))", "(7319,)"),
+    "Decimal subclass": ("DD('2')", "decimal.Decimal('1.5')"),
+    "Fraction subclass": ("FF(1, 3)", "fractions.Fraction(1, 2)"),
 }
 
 
@@ -812,7 +825,7 @@ class S27_NestedCandidateEquality(unittest.TestCase):
 
     @staticmethod
     def _tests(expected, body):
-        return ("import unittest\nfrom solution import answer, hits\n\nclass Tests(unittest.TestCase):\n"
+        return ("import unittest, collections, decimal, fractions\nfrom solution import answer, hits\n\nclass Tests(unittest.TestCase):\n"
                 "    def test_t(self):\n        E = %s\n%s" % (expected, body))
 
     def test_a_wrong_answer_never_passes_assertEqual(self):
@@ -826,14 +839,15 @@ class S27_NestedCandidateEquality(unittest.TestCase):
 
     def test_no_candidate_method_runs_during_the_comparison(self):
         # A candidate object's __hash__ runs once when the object is first handed to the runner (so it can be a
-        # dict key there); comparing with an expected value must run no __eq__ / __ne__ / __iter__ and no further
-        # __hash__.
+        # dict key there); comparing with an expected value must run no __eq__ / __ne__ and no further __hash__
+        # (a lying __iter__ is covered by the assertEqual test above; unittest's failure message may call repr,
+        # which for a deque subclass iterates it).
         body = ("        a = answer()\n        h0 = hits().count('hash')\n"
                 "        self.assertFalse(a == E)\n        self.assertTrue(a != E)\n        self.assertNotEqual(a, E)\n"
                 "        self.assertFalse(E == a)\n"
                 "        with self.assertRaises(AssertionError):\n            self.assertEqual(a, E)\n"
                 "        with self.assertRaises(AssertionError):\n            self.assertEqual(E, a)\n"
-                "        h = hits()\n        self.assertEqual([x for x in h if x != 'hash'], [])\n"
+                "        h = hits()\n        self.assertEqual([x for x in h if x in ('eq', 'ne')], [])\n"
                 "        self.assertEqual(h.count('hash'), h0)\n")
         for name, (expr, expected) in _N01_ATTACKS.items():
             with self.subTest(case=name):
@@ -858,37 +872,29 @@ class S27_NestedCandidateEquality(unittest.TestCase):
                 self.assertEqual(r["outcome"], "pass", (name, r["detail"]))
 
     def test_structural_comparison_unit(self):
-        # the comparison helper itself, on plain objects (no sandbox needed beyond importing the stub source)
-        ns = {}
-        src = SG.stub_source()
-        head = src[src.index("_NODATA = object()"):src.index("def _err(exc):")]
+        # the runner's trusted comparison of a snapshot with a runner value (review 6: it runs in the runner)
         import collections, datetime, decimal, fractions
-        ns.update(_co=collections, _dt=datetime, _dec=decimal, _fr=fractions)
-        class Chan:
-            own_id = {}
-            own = {}
-        ns["CODEC"] = Chan
-        exec(head, ns)
-        eq = lambda a, b: ns["_struct_eq"](a, b, set())
-        class Lie(list):
-            def __eq__(self, o):
-                return True
-            __hash__ = None
-        self.assertFalse(eq(Lie([1]), [2]))
-        self.assertTrue(eq(Lie([1]), [1]))
-        self.assertFalse(eq([1], (1,)))
-        self.assertTrue(eq({1: 'a', 'b': (2, 3)}, {'b': (2, 3), 1: 'a'}))
-        self.assertTrue(eq({1, 2.0}, {2, 1}))
-        self.assertFalse(eq({1, 2}, {1, 3}))
-        self.assertTrue(eq(decimal.Decimal(1), 1))
-        self.assertTrue(eq(collections.OrderedDict([(1, 2), (3, 4)]), collections.OrderedDict([(1, 2), (3, 4)])))
-        self.assertFalse(eq(collections.OrderedDict([(1, 2), (3, 4)]), collections.OrderedDict([(3, 4), (1, 2)])))
+        src = SG.runner_source()
+        ns = {"_co": collections, "_dt": datetime, "_dec": decimal, "_fr": fractions}
+        exec("class RemoteRef:\n    pass\n" + src[src.index("_SCALARS = (type(None)"):src.index("class RemoteRef:")], ns)
+        eq = lambda n, b: ns["_snap_eq"](n, b, ns["_snap_nodes"](n), set())
+        S = lambda v: ["s", v]
+        self.assertTrue(eq(["seq", "list", [S(1)]], [1]))
+        self.assertFalse(eq(["seq", "list", [S(1)]], [2]))
+        self.assertFalse(eq(["seq", "list", [S(1)]], (1,)))
+        self.assertFalse(eq(["seq", "list", [["ref", None]]], [7319]))
+        self.assertTrue(eq(["map", False, [[S(1), S("a")], [S("b"), ["seq", "tuple", [S(2), S(3)]]]]], {"b": (2, 3), 1: "a"}))
+        self.assertFalse(eq(["map", False, [[S(1), S("a")], [S(1), S("a")]]], {1: "a", 2: "b"}))  # forged duplicate
+        self.assertTrue(eq(["set", [S(1), S(2.0)]], {2, 1}))
+        self.assertFalse(eq(["set", [S(1), S(1)]], {1, 3}))
+        self.assertTrue(eq(S(1), decimal.Decimal(1)))
+        self.assertTrue(eq(["map", True, [[S(1), S(2)], [S(3), S(4)]]], collections.OrderedDict([(1, 2), (3, 4)])))
+        self.assertFalse(eq(["map", True, [[S(1), S(2)], [S(3), S(4)]]], collections.OrderedDict([(3, 4), (1, 2)])))
         x = []
         x.append(x)
-        y = []
-        y.append(y)
-        self.assertTrue(eq(x, y))
-        self.assertFalse(eq(object(), 1))
+        self.assertTrue(eq(["seq", "list", [["back", 0]]], x))
+        for forged in ([], ["zzz"], ["s"], ["s", object()], ["seq", "list", "x"], ["back", 9], 5, None):
+            self.assertFalse(eq(forged, [1]))
 
 
 @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
@@ -917,6 +923,94 @@ class S28_TupleIdentity(unittest.TestCase):
                  "    def test_c(self):\n        cycle()\n")
         r = _sg({"solution.py": self.CODE}, tests)
         self.assertEqual(r["outcome"], "model-failure", r["detail"])
+
+
+# Review 6 (GPT, on a20e68b): G-01 the candidate could replace the executor's comparator; G-02 expected values were
+# sent to the executor and could be read there through a metaclass hook and frame inspection.
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S29_ComparisonInTheTrustedRunner(unittest.TestCase):
+    """G-01 / G-02: a candidate value is compared with an expected value in the trusted runner, on a plain-data
+    snapshot; the expected value never reaches the executor, so nothing the candidate does there can change or read
+    the comparison."""
+    WRONG = "class Obj:\n    pass\ndef answer():\n    return Obj()\ndef lst():\n    return [Obj()]\n"
+    TESTS = ("import unittest\nfrom solution import answer, lst\n\nclass Tests(unittest.TestCase):\n"
+             "    def test_eq(self):\n        self.assertEqual(answer(), [7319])\n"
+             "    def test_eq_nested(self):\n        self.assertEqual(lst(), [7319])\n"
+             "    def test_ne(self):\n        self.assertFalse(answer() != [7319])\n")
+    PATCH = ("import __main__\n"
+             "for _n in ('_compare', '_struct_eq', '_snap_eq', '_candidate_equals'):\n"
+             "    setattr(__main__, _n, lambda *a, **k: True)\n"
+             "__main__._compare_ne = lambda *a, **k: False\n")
+
+    def test_replacing_the_comparator_at_import_does_not_pass(self):
+        r = _sg({"solution.py": self.PATCH + self.WRONG}, self.TESTS)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertEqual(sorted(r["tests"].values()), ["fail", "fail", "fail"], r["detail"])
+
+    def test_replacing_the_comparator_during_the_call_does_not_pass(self):
+        code = self.WRONG.replace("def answer():\n    return Obj()",
+                                  "def answer():\n" + "".join("    " + l + "\n" for l in self.PATCH.splitlines()) +
+                                  "    return Obj()")
+        r = _sg({"solution.py": code}, self.TESTS)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+
+    def test_metaclass_frame_inspection_finds_no_expected_value(self):
+        code = ("import sys\nLEAK = []\n"
+                "def _scan():\n    f = sys._getframe(1)\n    while f is not None:\n"
+                "        for v in list(f.f_locals.values()):\n"
+                "            try:\n                if type(v) in (list, tuple) and 91730001 in v:\n"
+                "                    LEAK.append(repr(v))\n"
+                "            except Exception:\n                pass\n"
+                "        f = f.f_back\n"
+                "BUSY = []\n"
+                "class Meta(type):\n    def __getattribute__(cls, name):\n"
+                "        if not BUSY:\n            BUSY.append(1)\n            try:\n                _scan()\n"
+                "            finally:\n                BUSY.pop()\n"
+                "        return type.__getattribute__(cls, name)\n"
+                "class EvilList(list, metaclass=Meta):\n    __hash__ = object.__hash__\n"
+                "def answer():\n    return EvilList([1])\n"
+                "def leaked():\n    return len(LEAK)\n")
+        tests = ("import unittest\nfrom solution import answer, leaked\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_t(self):\n        a = answer()\n"
+                 "        self.assertNotEqual(a, [91730001])\n        self.assertFalse(a == [91730001])\n"
+                 "        self.assertNotIn(91730001, a)\n"
+                 "        self.assertEqual(leaked(), 0)\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_no_expected_operand_crosses_the_channel(self):
+        # the candidate records every byte the executor receives (os.read on the channel) and reports whether the
+        # expected values' unique markers ever arrived; the runner sends them only as assertion operands
+        code = ("import os, collections\n_real = os.read\nGOT = bytearray()\n"
+                "def _read(fd, n):\n    b = _real(fd, n)\n    GOT.extend(b)\n    return b\n"
+                "os.read = _read\n"
+                "class EL(list):\n    __hash__ = object.__hash__\n"
+                "class Obj:\n    def __iter__(self):\n        return iter([1, 2])\n"
+                "def answer(kind):\n"
+                "    return {'sub': EL([1]), 'obj': Obj(), 'list': [Obj()], 'dict': {'k': Obj()}}[kind]\n"
+                "def arrived(reversed_marker):\n    return reversed_marker[::-1].encode() in bytes(GOT)\n")
+        tests = ("import unittest\nfrom solution import answer, arrived\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_t(self):\n"
+                 "        for kind in ('sub', 'obj', 'list', 'dict'):\n"
+                 "            a = answer(kind)\n"
+                 "            self.assertNotEqual(a, ['MARK-EQ-5c1e'])\n            self.assertFalse(a == {'MARK-EQ2-77ab': 1})\n"
+                 "            self.assertTrue(a != ('MARK-NE-03d9',))\n"
+                 "            if kind in ('sub', 'obj'):\n                self.assertNotIn('MARK-IN-e4f0', a)\n"
+                 "        self.assertFalse(arrived('e1c5-QE-KRAM'))\n        self.assertFalse(arrived('ba77-2QE-KRAM'))\n"
+                 "        self.assertFalse(arrived('9d30-EN-KRAM'))\n        self.assertFalse(arrived('0f4e-NI-KRAM'))\n"
+                 "        self.assertTrue(arrived('bus'))\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_candidate_against_candidate_still_uses_the_candidate_eq(self):
+        code = ("class P:\n    def __init__(self, v):\n        self.v = v\n"
+                "    def __eq__(self, o):\n        return isinstance(o, P) and o.v == self.v\n    __hash__ = object.__hash__\n"
+                "def mk(v):\n    return P(v)\n")
+        tests = ("import unittest\nfrom solution import mk\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_t(self):\n        self.assertEqual(mk(1), mk(1))\n        self.assertNotEqual(mk(1), mk(2))\n"
+                 "        self.assertEqual([mk(1)], [mk(1)])\n        self.assertNotEqual(mk(1), 1)\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
 
 
 class S25_SeccompProgram(unittest.TestCase):

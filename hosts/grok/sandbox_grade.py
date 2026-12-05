@@ -15,13 +15,14 @@ Architecture (review 3, F-01/F-02/F-05): two processes, each in its own bubblewr
             hidden tests on stdin, never from disk, and never imports or executes candidate code: a meta-path
             finder turns `import solution` into a proxy module, so every candidate object is a RemoteRef and
             every call is a request over a pipe pair to the executor. Assertions and comparisons run here, on
-            decoded data. Equality on a candidate object is evaluated in the executor: the candidate's
-            __eq__ against another candidate object; against an expected value owned by the runner it is a
-            recursive structural comparison of builtin data (list / tuple / deque / dict keys and values / set /
-            frozenset and subclasses, read through the builtin slots, scalars and known data types at the leaves)
-            that never runs a candidate __eq__, __ne__ or __hash__ at any depth (review 5 N-01), and an object
-            that is none of those equals nothing in runner data. A candidate object's own hash is its __hash__
-            value computed once, when it is handed to the runner.
+            decoded data. Equality of a candidate object with another candidate object is the candidate's
+            __eq__, evaluated in the executor. Equality (and membership) against a value owned by the runner (an
+            expected value) is evaluated in the runner (review 6 G-01 / G-02): the executor sends a plain-data
+            snapshot of the candidate value (builtin containers and scalars read through the builtin slots, any
+            other object an opaque handle that equals nothing in runner data) and the runner compares it with its
+            own value; an expected value is never sent to the executor. A forged snapshot can only describe data
+            the candidate already knows. A candidate object's own hash is its __hash__ value computed once, when
+            it is handed to the runner.
 
 The channel is newline-delimited, size-limited, tagged JSON (no pickle, no eval). Decoding in the runner
 only builds builtin data types (int, float as exact hex, str, bytes, list, tuple, dict, set, frozenset,
@@ -623,11 +624,19 @@ class ExecCodec(Codec):
     def ref_meta(self, x):
         meta = {"ty": type(x).__name__[:80]}
         # the candidate's own __hash__, computed here (review 4 F-01): the runner hashes the proxy with it
-        try:
-            hv = hash(x)
-            meta["hs"] = hv if type(hv) is int else None
-        except BaseException:
-            meta["hs"] = None
+        # computed once per object (when it is first handed to the runner); later references reuse it
+        cache = self.__dict__.setdefault("hs_cache", {})
+        h = self.own_id.get(id(x))
+        if h in cache:
+            meta["hs"] = cache[h]
+        else:
+            try:
+                hv = hash(x)
+                meta["hs"] = hv if type(hv) is int else None
+            except BaseException:
+                meta["hs"] = None
+            if h is not None:
+                cache[h] = meta["hs"]
         if isinstance(x, type) and issubclass(x, BaseException):
             bases = []
             for b in x.__bases__:
@@ -641,143 +650,70 @@ class ExecCodec(Codec):
 
 CODEC = ExecCodec("executor")
 
-_NODATA = object()
-_LEAF_TYPES = (type(None), bool, int, float, complex, str, bytes, bytearray, _dec.Decimal, _fr.Fraction,
-               _dt.datetime, _dt.date, _dt.time, _dt.timedelta, range)
-_PRIMS = (type(None), bool, int, float, str, bytes)
+_MRO = type.__dict__["__mro__"].__get__      # reads a class's MRO without its metaclass __getattribute__
+_CDICT = type.__dict__["__dict__"].__get__
+_SNAP_LEAVES = (type(None), bool, int, float, complex, str, bytes, _dec.Decimal, _fr.Fraction,
+                _dt.datetime, _dt.date, _dt.time, _dt.timedelta, range)
+_SNAP_MAX_NODES = 200000
 
 
-def _scalar_value(x):
-    """The builtin value of an object whose class derives from a builtin scalar type, read through the builtin
-    type's own slots (never the candidate's overrides); _NODATA for any other object."""
-    for b in type(x).__mro__:
-        if b is int:
-            return int.__int__(x)
-        if b is float:
-            return float.__float__(x)
-        if b is complex:
-            return complex.__complex__(x)
-        if b is str:
-            return str.__str__(x)
-        if b is bytes:
-            return bytes.__bytes__(x)
-        if b is bytearray:
-            return bytearray(x)
-    return _NODATA
+def _snapshot(x):
+    """A plain-data structural snapshot of a candidate value for the trusted runner (review 6 G-01 / G-02). The
+    runner, not this process, compares it with its expected values; no expected value ever comes here. Builtin
+    containers and scalars (and subclasses) are read through the builtin type's own slots; any other object becomes
+    an opaque reference ["ref", obj] that equals nothing in runner data. Nodes:
+    ["s", scalar] | ["seq", "tuple"|"list"|"deque", [nodes]] | ["map", ordered, [[k, v], ...]] | ["set", [nodes]]
+    | ["ref", handle] | ["back", n] (a container already in the snapshot, by its index n in visiting order)."""
+    seen, count = {}, [0]
 
+    def node(v, d):
+        count[0] += 1
+        if count[0] > _SNAP_MAX_NODES or d > 60:
+            return ["ref", None]
+        t = type(v)
+        if t in _SNAP_LEAVES:
+            return ["s", v]
+        mro = _MRO(t)
+        for c in mro:
+            if c is int:
+                return ["s", int.__int__(v)] if c is not bool else ["s", bool(int.__int__(v))]
+            if c is float:
+                return ["s", float.__float__(v)]
+            if c is complex:
+                return ["s", complex.__complex__(v)]
+            if c is str:
+                return ["s", str.__str__(v)]
+            if c is bytes:
+                return ["s", bytes.__bytes__(v)]
+            if c is bytearray:
+                return ["s", bytes(bytearray(v))]
+            if c is _dec.Decimal or c is _fr.Fraction or c in (_dt.datetime, _dt.date, _dt.time, _dt.timedelta):
+                return ["ref", CODEC.export(v)]
+            if c in (tuple, list, _co.deque, dict, set, frozenset):
+                k = seen.get(id(v))
+                if k is not None:
+                    return ["back", k]
+                seen[id(v)] = len(seen)
+                if c is tuple:
+                    return ["seq", "tuple", [node(i, d + 1) for i in tuple.__iter__(v)]]
+                if c is list:
+                    return ["seq", "list", [node(i, d + 1) for i in list(list.__iter__(v))]]
+                if c is _co.deque:
+                    return ["seq", "deque", [node(i, d + 1) for i in list(_co.deque.__iter__(v))]]
+                if c is dict:
+                    ordered = _co.OrderedDict in mro
+                    return ["map", ordered, [[node(kk, d + 1), node(vv, d + 1)] for kk, vv in list(dict.items(v))]]
+                it = set.__iter__ if c is set else frozenset.__iter__
+                return ["set", [node(i, d + 1) for i in list(it(v))]]
+        # a handle only (no __hash__ / __repr__ of the object runs) and whether its class defines __contains__
+        return ["ref", CODEC.export(v), any("__contains__" in _CDICT(c) for c in mro)]
 
-def _shape(x):
-    """(family, elements) of a builtin container or subclass, read through the builtin type's own slots (a
-    candidate's __iter__ / __len__ / __getitem__ / items overrides are never called); None for anything else."""
-    for b in type(x).__mro__:
-        if b is tuple:
-            return "tuple", list(tuple.__iter__(x))
-        if b is list:
-            return "list", list(list.__iter__(x))
-        if b is _co.deque:
-            return "deque", list(_co.deque.__iter__(x))
-        if b is dict:
-            return "map", list(dict.items(x))
-        if b is frozenset:
-            return "set", list(frozenset.__iter__(x))
-        if b is set:
-            return "set", list(set.__iter__(x))
-    return None
+    return node(x, 0)
 
 
 def _is_candidate_object(v):
     h = CODEC.own_id.get(id(v))
     return h is not None and CODEC.own.get(h) is v
-
-
-def _match(a_list, b_list, eq, key):
-    """Order-free match of two equally long lists under the equivalence eq, without hashing any element of a_list
-    that is not an exact builtin scalar (a candidate's __hash__ never runs)."""
-    if len(a_list) != len(b_list):
-        return False
-    used = [False] * len(b_list)
-    index = {}
-    for j, y in enumerate(b_list):
-        ky = key(y)
-        if type(ky) in _PRIMS:
-            index.setdefault(ky, []).append(j)
-    for x in a_list:
-        kx = key(x)
-        hit = None
-        if type(kx) in _PRIMS:
-            for j in index.get(kx, ()):
-                if not used[j] and eq(x, b_list[j]):
-                    hit = j
-                    break
-        if hit is None:
-            for j, y in enumerate(b_list):
-                if not used[j] and eq(x, y):
-                    hit = j
-                    break
-        if hit is None:
-            return False
-        used[hit] = True
-    return True
-
-
-def _struct_eq(a, b, active):
-    """a == b where a is candidate-side and b is a value owned by the trusted runner, evaluated structurally and
-    recursively (review 5 N-01): no candidate __eq__, __ne__ or __hash__ runs at any depth. An object that is not
-    a builtin scalar / container (or subclass of one) and not a known data type equals nothing in runner data."""
-    if a is b:
-        return True
-    if _is_candidate_object(b):
-        return a == b        # candidate against a candidate: the candidate's own equality, as Python evaluates it
-    sa = _shape(a)
-    if sa is not None:
-        sb = _shape(b)
-        if sb is None or sa[0] != sb[0]:
-            return False
-        pair = (id(a), id(b))
-        if pair in active:
-            return True      # a cycle already being compared: equal so far
-        active.add(pair)
-        try:
-            fam, xs = sa
-            ys = sb[1]
-            if fam in ("tuple", "list", "deque"):
-                return len(xs) == len(ys) and all(_struct_eq(x, y, active) for x, y in zip(xs, ys))
-            if fam == "set":
-                return _match(xs, ys, lambda x, y: _struct_eq(x, y, active), lambda x: x)
-            if _is_ordered(a) and _is_ordered(b):
-                return len(xs) == len(ys) and all(_struct_eq(x[0], y[0], active) and _struct_eq(x[1], y[1], active)
-                                                  for x, y in zip(xs, ys))
-            return _match(xs, ys, lambda x, y: _struct_eq(x[0], y[0], active) and _struct_eq(x[1], y[1], active),
-                          lambda x: x[0])
-        finally:
-            active.discard(pair)
-    if _shape(b) is not None:
-        return False
-    v = _scalar_value(a)
-    if v is _NODATA:
-        if type(a) not in _LEAF_TYPES:
-            return False
-        v = a
-    return v == b
-
-
-def _is_ordered(x):
-    return any(c is _co.OrderedDict for c in type(x).__mro__)
-
-
-def _compare(obj, other):
-    """obj == other for the runner (review 4 F-01, review 5 N-01). Two candidate objects: the candidate's own
-    __eq__, exactly as Python evaluates it. A candidate object against a value owned by the trusted runner (an
-    expected value): structural comparison of builtin data, recursively; never a candidate __eq__ or __hash__."""
-    if _is_candidate_object(other):
-        return obj == other
-    return _struct_eq(obj, other, set())
-
-
-def _compare_ne(obj, other):
-    if _is_candidate_object(other):
-        return obj != other
-    return not _struct_eq(obj, other, set())
 
 
 def _err(exc):
@@ -919,10 +855,10 @@ class Chan:
                     res = None
                 elif op == "contains":
                     res = a[0] in obj
-                elif op == "eq":
-                    res = _compare(obj, a[0])
-                elif op == "ne":
-                    res = _compare_ne(obj, a[0])
+                elif op == "eq":      # candidate object against candidate object only (review 6 G-02)
+                    res = bool(obj == a[0]) if _is_candidate_object(a[0]) else False
+                elif op == "snap":
+                    res = _snapshot(obj)
                 elif op == "bool":
                     res = bool(obj)
                 elif op == "repr":
@@ -1040,11 +976,132 @@ class _RemoteExcMixin:
         return s if isinstance(s, str) else super().__str__()
 
 
+_SCALARS = (type(None), bool, int, float, complex, str, bytes, _dec.Decimal, _fr.Fraction,
+            _dt.datetime, _dt.date, _dt.time, _dt.timedelta, range)
+
+
+def _snap_eq(n, b, nodes, active, depth=0):
+    """Trusted comparison of a candidate snapshot node with a runner-owned value b (review 6 G-01): runs here, in a
+    process that never executes candidate code. A malformed (forged) node is simply unequal."""
+    if depth > 200 or type(n) is not list or not n or type(n[0]) is not str:
+        return False
+    tag = n[0]
+    if type(b) is RemoteRef:          # a candidate object inside the expected value: candidate-vs-candidate
+        if tag != "ref" or len(n) < 2 or type(n[1]) is not int:
+            return False
+        ref = CODEC.proxies.get(n[1]) or RemoteRef(n[1], "?", None)
+        return ref == b
+    if tag == "back":
+        k = n[1] if len(n) == 2 else None
+        if type(k) is not int or not 0 <= k < len(nodes):
+            return False
+        if (k, id(b)) in active:
+            return True
+        return _snap_eq(nodes[k], b, nodes, active, depth + 1)
+    if tag == "s":
+        return len(n) == 2 and type(n[1]) in _SCALARS and n[1] == b
+    if tag == "ref":
+        return False
+    k = None
+    for i, m in enumerate(nodes):
+        if m is n:
+            k = i
+            break
+    if k is None:
+        return False
+    pair = (k, id(b))
+    if pair in active:
+        return True
+    active.add(pair)
+    try:
+        if tag == "seq" and len(n) == 3 and type(n[2]) is list:
+            fam = {"tuple": tuple, "list": list, "deque": _co.deque}.get(n[1])
+            if fam is None or not isinstance(b, fam):
+                return False
+            items = list(b)
+            return len(items) == len(n[2]) and all(_snap_eq(x, y, nodes, active, depth + 1) for x, y in zip(n[2], items))
+        if tag == "set" and len(n) == 2 and type(n[1]) is list:
+            if not isinstance(b, (set, frozenset)):
+                return False
+            return _snap_match(n[1], list(b), lambda x, y: _snap_eq(x, y, nodes, active, depth + 1), lambda x: x)
+        if tag == "map" and len(n) == 3 and type(n[2]) is list and all(type(p) is list and len(p) == 2 for p in n[2]):
+            if not isinstance(b, dict):
+                return False
+            pairs = list(b.items())
+            if n[1] is True and isinstance(b, _co.OrderedDict):
+                return len(pairs) == len(n[2]) and all(
+                    _snap_eq(x[0], y[0], nodes, active, depth + 1) and _snap_eq(x[1], y[1], nodes, active, depth + 1)
+                    for x, y in zip(n[2], pairs))
+            return _snap_match(n[2], pairs, lambda x, y: _snap_eq(x[0], y[0], nodes, active, depth + 1)
+                               and _snap_eq(x[1], y[1], nodes, active, depth + 1), lambda x: x[0])
+        return False
+    finally:
+        active.discard(pair)
+
+
+def _snap_match(xs, ys, eq, key):
+    """Order-free one-to-one match (each runner element used once, so a forged duplicate cannot stand in for a
+    missing one); exact scalars of the snapshot use a hash index of the runner's own elements."""
+    if len(xs) != len(ys):
+        return False
+    used = [False] * len(ys)
+    index = {}
+    for j, y in enumerate(ys):
+        try:
+            index.setdefault(key(y), []).append(j)
+        except TypeError:
+            pass
+    for x in xs:
+        kx = key(x)
+        hit = None
+        if type(kx) is list and len(kx) == 2 and kx[0] == "s" and type(kx[1]) in _SCALARS:
+            try:
+                cand = index.get(kx[1], ())
+            except TypeError:
+                cand = ()
+            hit = next((j for j in cand if not used[j] and eq(x, ys[j])), None)
+        if hit is None:
+            hit = next((j for j in range(len(ys)) if not used[j] and eq(x, ys[j])), None)
+        if hit is None:
+            return False
+        used[hit] = True
+    return True
+
+
+def _snap_nodes(root):
+    """Containers of a snapshot in the executor's visiting order (the index a "back" node refers to)."""
+    out = []
+    def walk(n, d):
+        if d > 200 or type(n) is not list or not n:
+            return
+        if n[0] in ("seq", "set", "map"):
+            out.append(n)
+            body = n[2] if n[0] in ("seq", "map") and len(n) == 3 else (n[1] if len(n) == 2 else [])
+            if type(body) is not list:
+                return
+            for c in body:
+                if n[0] == "map" and type(c) is list and len(c) == 2:
+                    walk(c[0], d + 1)
+                    walk(c[1], d + 1)
+                elif n[0] != "map":
+                    walk(c, d + 1)
+    walk(root, 0)
+    return out
+
+
+def _candidate_equals(ref, other):
+    """ref == other where ref is a candidate object and other is not: the trusted comparison of the candidate's
+    snapshot with the runner's value; the runner's value never leaves this process."""
+    snap = ref._op("snap")
+    return _snap_eq(snap, other, _snap_nodes(snap), set())
+
+
 class RemoteRef:
-    """An executor object. Equality is an "eq" / "ne" request evaluated in the executor (review 4 F-01): against
-    another candidate object it is the candidate's own __eq__ / __ne__; against a value owned by this runner (an
-    expected value) it compares the candidate object's builtin data value (int / str / tuple ... subclasses, read
-    through the builtin type's slots), so an object claiming to equal anything cannot satisfy an expected value.
+    """An executor object. Equality against another candidate object is an "eq" request (the candidate's own
+    __eq__, evaluated in the executor). Equality against a value owned by this runner (an expected value) is
+    evaluated HERE (review 6 G-01 / G-02): the executor sends a plain-data snapshot of the candidate value (builtin
+    slots only; other objects are opaque references that equal nothing in runner data) and the runner compares it
+    with its own value, so no expected value is ever sent to the executor and no candidate code takes part.
     Hashing uses the candidate's __hash__ value computed in the executor when the object was first sent (None:
     unhashable). Only while a message is being decoded (no request possible) is equality handle identity."""
     __slots__ = ("_h", "_ty", "_hs")
@@ -1097,6 +1154,29 @@ class RemoteRef:
         self._op("delitem", CODEC.enc(k))
 
     def __contains__(self, v):
+        if type(v) is not RemoteRef:
+            # membership of a runner value is decided here (review 6 G-02): a builtin container is compared through
+            # its snapshot; any other candidate object is iterated and each element compared here
+            snap = self._op("snap")
+            if type(snap) is list and snap and snap[0] in ("seq", "set", "map"):
+                nodes = _snap_nodes(snap)
+                body = snap[2] if snap[0] in ("seq", "map") else snap[1]
+                if type(body) is not list:
+                    return False
+                elems = [p[0] for p in body if type(p) is list and len(p) == 2] if snap[0] == "map" else body
+                return any(_snap_eq(e, v, nodes, set()) for e in elems)
+            if type(snap) is list and len(snap) == 3 and snap[0] == "ref" and snap[2] is True:
+                # a candidate-defined container class: only its own __contains__ can answer, so the member is
+                # sent (documented limit); equality operands are never sent
+                r = self._op("contains", CODEC.enc(v))
+                if type(r) is not bool:
+                    raise TypeError("bad __contains__ from candidate code")
+                return r
+            for item in self:
+                if item is v or (type(item) is RemoteRef and _candidate_equals(item, v)) or (
+                        type(item) is not RemoteRef and item == v):
+                    return True
+            return False
         r = self._op("contains", CODEC.enc(v))
         if type(r) is not bool:
             raise TypeError("bad __contains__ from candidate code")
@@ -1127,12 +1207,12 @@ class RemoteRef:
     def __eq__(self, o):
         if CODEC.quiet:
             return self._same(o)
-        return self._op("eq", CODEC.enc(o))
+        if type(o) is RemoteRef:
+            return self._op("eq", CODEC.enc(o)) is True
+        return _candidate_equals(self, o)
 
     def __ne__(self, o):
-        if CODEC.quiet:
-            return not self._same(o)
-        return self._op("ne", CODEC.enc(o))
+        return not self.__eq__(o)
 
     def __hash__(self):
         hv = object.__getattribute__(self, "_hs")
@@ -1222,7 +1302,7 @@ class RunnerCodec(Codec):
 
 CODEC = RunnerCodec("runner")
 OPS = ("import", "getattr", "setattr", "delattr", "call", "iter", "next", "len", "getitem", "setitem", "delitem",
-       "contains", "bool", "repr", "str", "dir", "eq", "ne")
+       "contains", "bool", "repr", "str", "dir", "eq", "snap")
 CB_OPS = ("call", "iter", "next", "getattr", "len")
 
 
