@@ -339,7 +339,8 @@ LABELS = ("smoke-qualified", "not-qualified", "invalid-run")
 # The whole paid-run execution path is part of the pre-registered protocol (review 4 F-06; review 3 F-07 pinned
 # only the grader): PROTOCOL-66.json pins these files ("execution-path-sha256"). The trusted launcher
 # calibrate66.py verifies them and runs exactly the verified bytes; main() refuses a real run started any other way.
-EXECUTION_PATH = ("openrouter_calibrate.py", "openrouter.py", "sandbox_grade.py", "calibration_store.py")
+EXECUTION_PATH = ("openrouter_calibrate.py", "openrouter.py", "sandbox_grade.py", "calibration_store.py",
+                  "openrouter_run_policy.py")  # run policy: review 6 G-04
 GRADER_FILES = EXECUTION_PATH  # older name
 
 
@@ -577,6 +578,13 @@ def main(argv=None, launch: dict | None = None) -> int:
     for model in args.models:
         attempts, repeats, probe, exhausted = [], [], None, False
         try:
+            # review 6 G-03: the mandatory headroom probe runs FIRST, before any task attempt, so the panel
+            # cannot spend the budget it needs
+            r = call(model, [{"role": "user", "content": probe_prompt}], 2000, args, f"{model}:headroom", prices)
+            text = OR.content_of(r["response"]).strip() if r["response"] else ""
+            got = text.splitlines()[-1].strip() if text else ""
+            probe = _rec(r, {"passed": got == probe_want, "want": probe_want, "got": got[:200],
+                             "response-missing": r["response"] is None})
             for t in protocol["task-order"]:
                 rec = _attempt(model, tasks[t["id"]], args, prices, f"{model}:{t['id']}", args.out)
                 attempts.append(rec)
@@ -585,11 +593,6 @@ def main(argv=None, launch: dict | None = None) -> int:
                 rec = _attempt(model, tasks[tid], args, prices, f"{model}:repeat:{tid}", args.out)
                 repeats.append(rec)
                 print(f"{model} repeat {tid}: {rec['outcome']} cost=${rec['cost-usd']:.6f}", flush=True)
-            r = call(model, [{"role": "user", "content": probe_prompt}], 2000, args, f"{model}:headroom", prices)
-            text = OR.content_of(r["response"]).strip() if r["response"] else ""
-            got = text.splitlines()[-1].strip() if text else ""
-            probe = _rec(r, {"passed": got == probe_want, "want": probe_want, "got": got[:200],
-                             "response-missing": r["response"] is None})
         except OR.BudgetError as exc:
             print(f"STOP: {exc}")
             results["stopped"] = str(exc)

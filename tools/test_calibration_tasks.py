@@ -30,6 +30,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 TASKS = ROOT / "hosts" / "grok" / "calibration-tasks"
+GROK = ROOT / "hosts" / "grok"
 
 
 def load(name, path):
@@ -641,7 +642,8 @@ class T10_ReflectiveAccessInStrings(unittest.TestCase):
         self.assertEqual(V.banned_uses(src), [])
 
 
-EXEC_PATH = ("openrouter_calibrate.py", "openrouter.py", "sandbox_grade.py", "calibration_store.py")
+EXEC_PATH = ("openrouter_calibrate.py", "openrouter.py", "sandbox_grade.py", "calibration_store.py",
+                  "openrouter_run_policy.py")
 
 
 def _launcher():
@@ -705,6 +707,36 @@ class T11_ExecutionPathPinned(unittest.TestCase):
             self.assertNotEqual(p.returncode, 0)
             self.assertIn("calibrate66.py", p.stderr + p.stdout)
             self.assertFalse((Path(td) / "o").exists())
+
+
+class T12_HeadroomFirstAndRunPolicyPinned(unittest.TestCase):
+    """Review 6 G-03: the mandatory headroom probe is the first request of each model, before the task panel.
+    G-04: openrouter_run_policy.py is on the pinned execution path, and it refuses a calibration whose protocol
+    pinned a different copy of it."""
+
+    def test_headroom_probe_is_requested_before_any_task_attempt(self):
+        src = (GROK / "openrouter_calibrate.py").read_text()
+        body = src[src.index("def main("):]
+        self.assertLess(body.index('f"{model}:headroom"'), body.index('_attempt(model, tasks[t["id"]]'))
+
+    def test_run_policy_is_pinned(self):
+        L = _launcher()
+        self.assertIn("openrouter_run_policy.py", L.EXECUTION_PATH)
+        pins = json.loads((TASKS / "PROTOCOL-66.json").read_text())["execution-path-sha256"]
+        self.assertEqual(pins["openrouter_run_policy.py"],
+                         hashlib.sha256((GROK / "openrouter_run_policy.py").read_bytes()).hexdigest())
+
+    def test_run_policy_refuses_a_calibration_that_pinned_another_copy(self):
+        G = load("grok_run_policy_t12", GROK / "openrouter_run_policy.py")
+        with tempfile.TemporaryDirectory() as td:
+            cal = Path(td)
+            (cal / "protocol.json").write_text("{}")
+            res = {"protocol-sha256": hashlib.sha256(b"{}").hexdigest(), "finished-at": "2026-12-05T10:00:00Z",
+                   "models": {}, "execution-path-sha256": {"openrouter_run_policy.py": "0" * 64}}
+            (cal / "results.json").write_text(json.dumps(res))
+            with self.assertRaises(SystemExit) as cm:
+                G.build(type("A", (), {"calibration": cal})())
+            self.assertIn("openrouter_run_policy.py", str(cm.exception))
 
 
 if __name__ == "__main__":

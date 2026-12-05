@@ -24,8 +24,9 @@ import types
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PROTOCOL_66_SHA256 = "ca1521e631db1292fc825d1d10900bcccf6060e306b757fe9bce30385b7bd1a0"
-EXECUTION_PATH = ("openrouter_calibrate.py", "openrouter.py", "sandbox_grade.py", "calibration_store.py")
+PROTOCOL_66_SHA256 = "28ce5a90e99609f4bb5538043b239f8649c31a2399fc5147aad7218c1bfec040"
+EXECUTION_PATH = ("openrouter_calibrate.py", "openrouter.py", "sandbox_grade.py", "calibration_store.py",
+                  "openrouter_run_policy.py")
 
 
 def verify(base: Path = HERE) -> tuple[dict, dict]:

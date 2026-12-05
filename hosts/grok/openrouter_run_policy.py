@@ -37,6 +37,12 @@ def build(args) -> dict:
     protocol = json.loads((cal / "protocol.json").read_text(encoding="utf-8"))
     if results.get("protocol-sha256") != sha(cal / "protocol.json"):
         raise SystemExit("calibration results do not match protocol.json (hash differs)")
+    pinned = results.get("execution-path-sha256")
+    if isinstance(pinned, dict) and ("openrouter_run_policy.py" in pinned or "calibration_store.py" in pinned):
+        # review 6 G-04: a calibration made under a protocol that pins this file must have pinned THIS file
+        if pinned.get("openrouter_run_policy.py") != sha(Path(__file__).resolve()):
+            raise SystemExit("refusing: openrouter_run_policy.py is not the file pinned by the calibration's protocol "
+                             "(execution-path-sha256)")
     rule = protocol["pass-rule"]
     finished = datetime.datetime.strptime(results["finished-at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
     models = list(results["models"])
