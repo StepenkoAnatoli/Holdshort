@@ -104,7 +104,9 @@ opt-in OpenRouter real mode described below.
     the allowance.
   - `apply_files.py`: writes returned files only inside permitted effects.
   - `run_checks.py`: runs the brief's `python3` acceptance checks under the
-    watchdog with a scrubbed environment.
+    watchdog, each inside the grader's bubblewrap sandbox (the workspace is
+    the only writable path; no network, no `/proc`, cleared environment).
+    Without a working sandbox no check runs.
 - **Mock is the default.** `--brief` routing walks Gates 1–5 against a task
   brief. Without `--real-openrouter`, `dispatch.py` sends one request, and only
   to `mock_xai.py` on 127.0.0.1. It refuses any base URL that is not

@@ -9,7 +9,8 @@ replaced by a recorder. The key used is a dummy set only in the test's own envir
       a redacted request log, xAI-only provider routing
   P*. dispatch.py --real-openrouter refusals (default off, URL, FAKE policy, destinations, key,
       ledgers, budget, reservation, blocked briefs, replay) and an in-process issue + child send
-  Q*. run policy generator, apply_files and run_checks guards
+  Q*. run policy generator, apply_files and run_checks guards (checks run only inside the bubblewrap sandbox;
+      without one they are NOT RUN, so the positive halves of Q3 / Q5 need bubblewrap)
 """
 from __future__ import annotations
 
@@ -93,6 +94,16 @@ def live_profile_dates(policy: dict) -> None:
     for pr in policy["profiles"]:
         pr.update({"qualified-at": (today - datetime.timedelta(days=1)).isoformat(),
                    "expires": (today + datetime.timedelta(days=20)).isoformat()})
+
+
+_SANDBOX: list = []
+
+
+def sandbox_ok() -> bool:
+    """Whether hosts/grok/sandbox_grade.py's bubblewrap sandbox works here (cached)."""
+    if not _SANDBOX:
+        _SANDBOX.append(bool(load("grok_sandbox_t", "sandbox_grade.py").sandbox_status()[0]))
+    return _SANDBOX[0]
 
 
 class Base(unittest.TestCase):
@@ -478,9 +489,36 @@ class Helpers(Base):
         p = subprocess.run([sys.executable, str(GROK / "run_checks.py"), "--brief", str(bp), "--state-dir", str(self.dir / "st")],
                            capture_output=True, text=True, timeout=120, env=env)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        self.assertIn("check 1: PASS", p.stdout)
         self.assertIn("check 2: NOT RUN", p.stdout)
-        self.assertIn("nothing was left running, verified", p.stderr)
+        if sandbox_ok():
+            self.assertIn("check 1: PASS", p.stdout)
+            self.assertIn("nothing was left running, verified", p.stderr)
+        else:
+            self.assertIn("check 1: NOT RUN (no sandbox", p.stdout)
+
+    def test_q5_checks_cannot_read_or_write_outside_the_workspace_or_reach_the_network(self):
+        # review of PR #186, finding 2: the checks run model-written code; before the fix they ran unsandboxed
+        secret, escaped = self.dir / "outside-secret.txt", self.dir / "ESCAPED"
+        secret.write_text("outside the workspace", encoding="utf-8")
+        (self.ws / "probe.py").write_text(
+            "import socket, sys\nbad = []\n"
+            f"try:\n    open({str(secret)!r}).read()\n    bad.append('read')\nexcept OSError:\n    pass\n"
+            f"try:\n    open({str(escaped)!r}, 'w').write('x')\n    bad.append('write')\nexcept OSError:\n    pass\n"
+            "try:\n    socket.create_connection(('1.1.1.1', 53), timeout=3).close()\n    bad.append('net')\n"
+            "except OSError:\n    pass\n"
+            "open('probe-result.txt', 'w').write(','.join(bad))\nsys.exit(1 if bad else 0)\n", encoding="utf-8")
+        bp = self.write("b.json", self.brief(acceptanceChecks=[{"command": "python3 probe.py", "expect": "exit 0"}]))
+        p = subprocess.run([sys.executable, str(GROK / "run_checks.py"), "--brief", str(bp), "--state-dir", str(self.dir / "st")],
+                           capture_output=True, text=True, timeout=180)
+        self.assertFalse(escaped.exists(), "a check wrote outside the workspace")
+        if sandbox_ok():
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr + (self.dir / "st" / "check-1.log").read_text())
+            self.assertIn("check 1: PASS", p.stdout)
+            self.assertEqual((self.ws / "probe-result.txt").read_text(encoding="utf-8"), "")  # the workspace is writable
+        else:
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertIn("check 1: NOT RUN (no sandbox", p.stdout)
+            self.assertFalse((self.ws / "probe-result.txt").exists(), "a check ran without the sandbox")
 
 
 if __name__ == "__main__":
