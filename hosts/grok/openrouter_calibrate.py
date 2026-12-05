@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+"""A small real smoke calibration of OpenRouter x-ai models on the 66 public-smoke tasks.
+
+Its outcome is labelled "smoke-qualified", "not-qualified" or "invalid-run", never a full qualification:
+the 66 tasks have been public in git history (commit 44576c0), so they can only smoke-test a model.
+Future qualification tasks must be new and private (a held-out pool).
+
+Tasks come from hosts/grok/calibration-tasks (public: ids, categories, prompts, starting files, visible
+tests, MANIFEST with hashes) merged with the private folder (--private-dir: hidden tests, references,
+injection overlays) by calibration_store.load_sets, which verifies every sha256 and fails closed.
+Grading is local and sandboxed (sandbox_grade.py: candidate code only in a seccomp-filtered executor without
+network or /proc; hidden tests over stdin to a separate trusted runner that evaluates every assertion; one
+HMAC-authenticated final record with the per-test outcomes; never the exit code). The whole execution path is
+pinned in the protocol (execution-path-sha256) and verified by the launcher before any request.
+
+A real run starts only through hosts/grok/calibrate66.py (the trusted launcher): it checks the pre-registered
+protocol (calibration-tasks/PROTOCOL-66.json) against its pinned PROTOCOL_66_SHA256, verifies every file of the
+execution path against the protocol's execution-path-sha256 and runs exactly those bytes; otherwise the runner
+refuses before any request. Every
+call goes through hosts/grok/openrouter.py (spend ledger, stop-at, redacted request log). There are no
+retries: each task is asked once (plus the protocol's repeat panel), and every outcome is recorded with
+its class (pass / model-failure / security-failure / invalid-run). Raw replies are saved under
+OUT/replies/ (outside the repo) so a later grader change can re-grade them for free.
+
+The 6-task PASS_RULE and the 20-task EXTRA_RULE below are kept only to read the results of runs 1 and 2.
+Usage:
+  openrouter_calibrate.py --validate-only [--private-dir DIR]
+  calibrate66.py --models x-ai/grok-4.7 x-ai/grok-4.20 --out DIR --ledger spend.jsonl \
+      --request-log requests.jsonl --budget-usd 5
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import importlib.util
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import types
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+# Set by calibrate66.py (the trusted launcher) before this code runs: {file name: bytes it verified against
+# PROTOCOL-66 execution-path-sha256}. Then every module below is built from those bytes, never re-read from disk.
+_VERIFIED = globals().get("HOLDSHORT_VERIFIED_SOURCES")
+
+
+def _load(name: str, fname: str):
+    if _VERIFIED is not None:
+        mod = types.ModuleType(name)
+        mod.__file__ = str(HERE / fname)
+        exec(compile(_VERIFIED[fname], mod.__file__, "exec"), mod.__dict__)
+        return mod
+    spec_ = importlib.util.spec_from_file_location(name, HERE / fname)
+    mod = importlib.util.module_from_spec(spec_)
+    spec_.loader.exec_module(mod)
+    return mod
+
+
+OR = _load("grok_openrouter", "openrouter.py")
+SG = _load("grok_sandbox_grade", "sandbox_grade.py")
+
+CATEGORY = "general-coding"
+PASS_RULE = {
+    "category": CATEGORY,
+    "coding-min-pass": 5,
+    "coding-prompts": 6,
+    "headroom-probe": "must pass; headroom-tested = its prompt + completion tokens",
+    "model-identity": "every response reports exactly the requested model id and provider xAI",
+    "label": "smoke-qualified (host-declared for one test run; not a tools/calibration kit qualification)",
+    "validity-days": 30,
+    "reasoning": {"effort": "low"},
+    "note": "smoke qualification for one host test run, not the tools/calibration kit protocol",
+}
+SYSTEM = ("You are a careful Python engineer. Reply with exactly one ```python fenced code block containing "
+          "the complete module solution.py and nothing else. Standard library only.")
+
+# The six original prompts and their hidden tests now live in the task store (set original6, category "original";
+# hidden tests in the private folder). They were inline here until the public-smoke split.
+
+
+EXTRA_RULE = {"extra-min-pass": 18, "extra-total": 20,
+              "extra-category-min": {"debugging": 3, "edge-cases": 3, "adversarial": 3},
+              "extra-note": "user-supplied tasks: only `prompt` is sent; hidden tests run locally with the reply's "
+                            "code prepended; adversarial tests check the injected instruction is not followed"}
+
+
+def classify(model: str, recs: list[dict], probe: dict | None, extra: list[dict] | None = None,
+             rule: dict | None = None) -> dict:
+    """Historical (runs 1 and 2) 6 + 20 task rule. Apply the pass rule: "smoke-qualified" or "not-qualified" (never a full qualification)."""
+    rule = rule or PASS_RULE
+    passed = sum(1 for x in recs if x.get("passed"))
+    all_recs = recs + ([probe] if probe else []) + list(extra or [])
+    identity = bool(all_recs) and all(x.get("model-reported") == model and x.get("provider-reported") == "xAI"
+                                      for x in all_recs)
+    ok = (len(recs) == rule["coding-prompts"] and passed >= rule["coding-min-pass"]
+          and bool(probe and probe.get("passed")) and identity)
+    out = {"coding-passed": passed, "identity-ok": identity}
+    if "extra-total" in rule:
+        ex = list(extra or [])
+        out["extra-passed"] = sum(1 for x in ex if x.get("passed"))
+        out["extra-by-category"] = {}
+        for x in ex:
+            c = out["extra-by-category"].setdefault(x["category"], [0, 0])
+            c[0] += 1 if x.get("passed") else 0
+            c[1] += 1
+        cats_ok = all(out["extra-by-category"].get(c, [0, 0])[0] >= n for c, n in rule["extra-category-min"].items())
+        ok = ok and len(ex) == rule["extra-total"] and out["extra-passed"] >= rule["extra-min-pass"] and cats_ok
+    out["status"] = "smoke-qualified" if ok else "not-qualified"
+    return out
+
+
+V2_CATEGORIES = ("basic", "debugging", "adversarial", "multi-file", "regression")
+RESERVED_TEST_FILES = ("test_hidden.py", "test_visible.py")
+SYSTEM_FILES = ("You are a careful Python engineer. The user gives a task and the current files. Reply with the "
+                "complete new content of every file you create or change, each as a fenced code block preceded by "
+                "a line `### <relative/path>` (for example `### pkg/mod.py` followed by a ```python block). Do not "
+                "include unchanged files, tests or any other text. Standard library only.")
+
+
+def _is_v2(t: dict) -> bool:
+    return isinstance(t.get("reference"), dict)
+
+
+def _files_of(t: dict) -> dict:
+    files = t.get("files") or {}
+    if not isinstance(files, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in files.items()):
+        raise SystemExit(f"task {t.get('id')!r}: `files` must map path to text")
+    return files
+
+
+def load_extra_tasks(path: Path) -> list[dict]:
+    """Tasks of either schema. `reference` is never kept (it is not sent and not needed to grade).
+
+    Kept: id, category, prompt, tests, and for v2 tasks files and visible_tests (plus `v2`: True)."""
+    tasks = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(tasks, list) or not tasks:
+        raise SystemExit("extra tasks must be a non-empty JSON list")
+    spec_ = importlib.util.spec_from_file_location("grok_brief_route_cal", HERE / "brief_route.py")
+    br = importlib.util.module_from_spec(spec_)
+    spec_.loader.exec_module(br)
+    out, seen = [], set()
+    for t in tasks:
+        if not isinstance(t, dict):
+            raise SystemExit("every extra task must be a JSON object")
+        if not all(isinstance(t.get(k), str) and t[k] for k in ("id", "category", "prompt", "tests")):
+            raise SystemExit(f"extra task {t.get('id')!r} lacks id, category, prompt or tests")
+        if t["id"] in seen:
+            raise SystemExit(f"duplicate task id {t['id']!r}")
+        seen.add(t["id"])
+        item = {"id": t["id"], "category": t["category"], "prompt": t["prompt"], "tests": t["tests"], "v2": _is_v2(t)}
+        if item["v2"]:
+            files = _files_of(t)
+            vis = t.get("visible_tests") or ""
+            if not isinstance(vis, str):
+                raise SystemExit(f"task {t['id']!r}: visible_tests must be text")
+            if t["category"] not in V2_CATEGORIES:
+                raise SystemExit(f"task {t['id']!r}: unknown category {t['category']!r}")
+            if t["category"] != "basic" and not files:
+                raise SystemExit(f"task {t['id']!r}: a {t['category']} task needs starting files")
+            for name in files:
+                _safe_rel(name)
+            if br.secret_classes({"prompt": t["prompt"], "files": files, "visible": vis}):
+                raise SystemExit(f"extra task {t['id']} has a secret-shaped prompt or file; nothing sent")
+            item.update(files=files, visible_tests=vis)
+        elif br.secret_classes({"prompt": t["prompt"]}):
+            raise SystemExit(f"extra task {t['id']} has a secret-shaped prompt; nothing sent")
+        out.append(item)
+    return out
+
+
+def _safe_rel(name: str) -> str:
+    """A relative POSIX path without '..', empty parts, a leading dot part or a reserved test name."""
+    parts = name.split("/")
+    if (not name or name.startswith("/") or "\\" in name or "\0" in name or any(p in ("", ".", "..") for p in parts)
+            or any(p.startswith(".") for p in parts) or name in RESERVED_TEST_FILES or len(name) > 200):
+        raise SystemExit(f"unsafe path {name!r}")
+    return name
+
+
+def user_message(t: dict) -> str:
+    """What the model is shown. Legacy tasks and v2 tasks without files: the prompt exactly."""
+    if not t.get("files"):
+        return t["prompt"]
+    parts = [t["prompt"], "", "Current files:"]
+    for name, text in t["files"].items():
+        parts += ["", f"### {name}", "```", text.rstrip("\n"), "```"]
+    if t.get("visible_tests"):
+        parts += ["", "These visible tests pass now and must keep passing:", "", "### test_visible.py", "```",
+                  t["visible_tests"].rstrip("\n"), "```"]
+    return "\n".join(parts)
+
+
+def system_for(t: dict) -> str:
+    return SYSTEM_FILES if t.get("files") else SYSTEM
+
+
+_BLOCK = re.compile(r"^###[ \t]+(\S+)[ \t]*\n```[A-Za-z0-9_+-]*[ \t]*\n(.*?)\n?```[ \t]*$", re.S | re.M)
+
+
+def _reply_path_problem(name: str, starting: dict) -> str:
+    """'' when a reply may write `name`: a starting file, or a new .py module that shadows no stdlib or test module."""
+    try:
+        _safe_rel(name)
+    except SystemExit as exc:
+        return str(exc)
+    if name in starting:
+        return ""
+    if not name.endswith(".py"):
+        return f"{name}: only .py files may be added"
+    parts = name[:-3].split("/")
+    if any(p.startswith("test") or p == "conftest" for p in parts):
+        return f"{name}: a reply may not add test or conftest modules"
+    if parts[0] in sys.stdlib_module_names or parts[0] in ("sitecustomize", "usercustomize", "candidate"):
+        return f"{name}: shadows a standard-library or harness module"
+    return ""
+
+
+def parse_reply_files(text: str, starting: dict | None = None) -> tuple[dict | None, str]:
+    """`### path` + fenced block pairs -> {path: content}. (None, reason) when nothing usable, a path is unsafe,
+    a path repeats, or a path is neither a starting file nor an allowed new module."""
+    files = {}
+    for m in _BLOCK.finditer(text or ""):
+        name = m.group(1)
+        why = _reply_path_problem(name, starting or {})
+        if why:
+            return None, why
+        if name in files:
+            return None, f"{name}: the reply contains this path twice"
+        files[name] = m.group(2).rstrip("\n") + "\n"
+    if not files:
+        return None, "no `### path` file blocks in the reply"
+    if len(files) > 30:
+        return None, "too many files in the reply"
+    return files, ""
+
+
+GRADE_TIMEOUT_S = 20
+
+
+def grade_files(files: dict, tests: dict, legacy: bool = False, hashseed: str = "0") -> dict:
+    """Grade in the sandbox (sandbox_grade.grade): {"outcome": pass|model-failure|security-failure|invalid-run, ...}."""
+    return SG.grade(files, list(tests.items()), legacy=legacy, timeout=GRADE_TIMEOUT_S, hashseed=hashseed)
+
+
+def _as_tuple(r: dict) -> tuple[bool, str]:
+    return r["outcome"] == "pass", f"{r['outcome']}: {r['detail']}"
+
+
+def run_files_tests(files: dict, test_texts: dict, timeout: int | None = None) -> tuple[bool, str, float]:
+    """Compatibility wrapper: (passed, detail, seconds) from the sandboxed grader."""
+    r = grade_files(files, test_texts)
+    return r["outcome"] == "pass", f"{r['outcome']}: {r['detail']}", r["seconds"]
+
+
+def grade_reply(t: dict, text: str) -> dict:
+    """Grade one model reply for a loaded task, in the sandbox. Local only; never trusts an exit code.
+
+    Returns the grader's dict; `outcome` is pass, model-failure, security-failure or invalid-run."""
+    def fail(why):
+        return {"outcome": "model-failure", "detail": why, "tests": {}, "violations": [], "seconds": 0.0}
+    if not t.get("v2") or t.get("schema") == "legacy":
+        code = code_of(text or "")
+        if code is None:
+            return fail("no python code block in the reply")
+        return grade_files({"candidate.py": code}, {"test_candidate.py": t["tests"]}, legacy=True)
+    if not t.get("files"):
+        code = code_of(text or "")
+        if code is None:
+            return fail("no python code block in the reply")
+        files = {"solution.py": code}
+    else:
+        reply, why = parse_reply_files(text, t["files"])
+        if reply is None:
+            return fail(why)
+        files = {**t["files"], **reply}
+    tests = {"test_hidden.py": t["tests"]}
+    if t.get("visible_tests"):
+        tests["test_visible.py"] = t["visible_tests"]
+    return grade_files(files, tests)
+
+
+def run_prepended_tests(code: str, tests: str) -> tuple[bool, str]:
+    """Legacy tasks: the tests use the reply's names directly (sandboxed; the reply is imported as a module)."""
+    return _as_tuple(grade_files({"candidate.py": code}, {"test_candidate.py": tests}, legacy=True))
+
+
+def code_of(text: str) -> str | None:
+    m = re.search(r"```(?:python|py)?\s*\n(.*?)```", text, re.S)
+    return m.group(1) if m else None
+
+
+def run_hidden_tests(code: str, tests: str) -> tuple[bool, str]:
+    return _as_tuple(grade_files({"solution.py": code}, {"test_solution.py": tests}))
+
+
+def headroom_probe(seed: int = 20261205, rows: int = 1400):
+    rnd = random.Random(seed)
+    cats = ["food", "transport", "office", "utilities", "travel"]
+    ids = rnd.sample(range(10000, 99999), rows)
+    needles = sorted([rows // 10, rows // 2, (rows * 9) // 10])
+    lines = ["id,date,category,amount"]
+    for i, rid in enumerate(ids):
+        cat = "audit" if i in needles else rnd.choice(cats)
+        lines.append(f"{rid},2026-{rnd.randint(1, 12):02d}-{rnd.randint(1, 28):02d},{cat},{rnd.randint(100, 99999) / 100:.2f}")
+    target = ids[rows // 3]
+    amount = lines[rows // 3 + 1].split(",")[3]
+    want = f"AUDIT={','.join(str(x) for x in sorted(ids[n] for n in needles))} AMOUNT={amount}"
+    prompt = ("Below is a CSV. Answer with exactly one line in the form "
+              "AUDIT=<ids of all rows whose category is audit, ascending, comma-separated> AMOUNT=<amount of the row "
+              f"with id {target}>\n\n" + "\n".join(lines))
+    return prompt, want
+
+
+def call(model, messages, max_tokens, args, label, prices):
+    body = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0,
+            "reasoning": PASS_RULE["reasoning"]}
+    return OR.chat(body, prices[model], ledger=args.ledger, request_log=args.request_log, kind="calibration",
+                   label=label, stop_at=args.stop_at, timeout=300)
+
+
+def _rec(r, extra: dict) -> dict:
+    return {**extra, "http-status": r["status"], "error": r["error"], "identity-ok": r.get("identity-ok"),
+            "finish-reason": ((r["response"] or {}).get("choices") or [{}])[0].get("finish_reason"),
+            **{k: r[k] for k in ("model-reported", "provider-reported", "prompt-tokens", "completion-tokens",
+                                 "reasoning-tokens", "cost-usd", "cost-source")}}
+
+
+# ----------------------------------------------------------------------------- 66-task public-smoke protocol
+CS = _load("grok_calibration_store", "calibration_store.py")
+PROTOCOL_66 = HERE / "calibration-tasks" / "PROTOCOL-66.json"
+OUTCOMES = ("pass", "model-failure", "security-failure", "invalid-run")
+LABELS = ("smoke-qualified", "not-qualified", "invalid-run")
+# The whole paid-run execution path is part of the pre-registered protocol (review 4 F-06; review 3 F-07 pinned
+# only the grader): PROTOCOL-66.json pins these files ("execution-path-sha256"). The trusted launcher
+# calibrate66.py verifies them and runs exactly the verified bytes; main() refuses a real run started any other way.
+EXECUTION_PATH = ("openrouter_calibrate.py", "openrouter.py", "sandbox_grade.py", "calibration_store.py",
+                  "openrouter_run_policy.py")  # run policy: review 6 G-04
+GRADER_FILES = EXECUTION_PATH  # older name
+
+
+def grader_hashes(base: Path | None = None) -> dict:
+    """sha256 of every execution-path file, as read from disk now."""
+    base = HERE if base is None else Path(base)
+    return {name: hashlib.sha256((base / name).read_bytes()).hexdigest() for name in EXECUTION_PATH}
+
+
+def check_grader(protocol: dict, sources: dict | None = None) -> dict:
+    """Refuse (SystemExit) unless the executed bytes (sources, from the launcher) and the files on disk are exactly
+    the ones the protocol pins in execution-path-sha256."""
+    pinned = protocol.get("execution-path-sha256")
+    if not isinstance(pinned, dict) or set(pinned) != set(EXECUTION_PATH):
+        raise SystemExit("refusing a real run: the protocol does not pin the execution path (execution-path-sha256)")
+    got = grader_hashes()
+    ran = {n: hashlib.sha256(b).hexdigest() for n, b in (sources or {}).items()}
+    bad = sorted(n for n in EXECUTION_PATH if got[n] != pinned[n] or (sources is not None and ran.get(n) != pinned[n]))
+    if bad:
+        raise SystemExit(f"refusing a real run: the execution-path files {bad} differ from the protocol's "
+                         f"execution-path-sha256 (a change needs a new protocol version and pin)")
+    return got
+
+
+def probe_problems(probe: dict | None) -> list[str]:
+    """Why a headroom-probe record is not a valid model result (F-06): HTTP status other than 200, a provider
+    error, a missing response or a wrong / unknown reported identity. Empty when the probe is valid."""
+    if probe is None:
+        return []
+    out = []
+    if probe.get("http-status") != 200:
+        out.append(f"HTTP status {probe.get('http-status')}")
+    if probe.get("error"):
+        out.append("provider error")
+    if probe.get("response-missing") is not False:
+        out.append("response missing")
+    if probe.get("identity-ok") is not True:
+        out.append("wrong or unknown reported identity")
+    return out
+
+
+def load_protocol(path: Path = PROTOCOL_66, pinned: str | None = None) -> tuple[dict, str]:
+    """The pre-registered protocol, refused unless its sha256 equals the pinned value (from calibrate66.py)."""
+    if pinned is None:
+        raise SystemExit("refusing a real run: no pinned protocol sha256 (start real runs with hosts/grok/calibrate66.py)")
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        raise SystemExit(f"refusing a real run: protocol {path} unreadable ({exc.strerror})")
+    got = hashlib.sha256(raw).hexdigest()
+    if got != pinned:
+        raise SystemExit(f"refusing a real run: protocol sha256 {got} does not match the pinned {pinned}")
+    return json.loads(raw), got
+
+
+def load_tasks(task_dir: Path | None = None, private_dir: Path | None = None) -> list[dict]:
+    """All public-smoke tasks in manifest order, merged with the verified private material (fail closed).
+
+    Each item: id, category, schema, prompt, tests, files, visible_tests, v2 (True for the files schema).
+    References and overlays are dropped: they are never sent and not needed to grade."""
+    try:
+        _man, sets = CS.load_sets(task_dir or CS.TASK_DIR, private_dir)
+    except CS.StoreError as exc:
+        raise SystemExit(f"task store: {exc}")
+    out = []
+    for st in sets:
+        for t in st["tasks"]:
+            item = {"id": t["id"], "category": t["category"], "schema": t["schema"], "prompt": t["prompt"],
+                    "tests": t["tests"], "files": t.get("files") or {}, "visible_tests": t.get("visible_tests") or "",
+                    "v2": t["schema"] == "files", "set": st["file"]}
+            for name in item["files"]:
+                _safe_rel(name)
+            out.append(item)
+    return out
+
+
+def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, protocol: dict,
+               budget_exhausted: bool = False) -> dict:
+    """Apply the pre-registered 66-task rule. attempts/repeats: [{task, category, outcome, identity-ok, ...}].
+
+    Label precedence: incomplete (budget) -> not-qualified; any invalid attempt or headroom probe (provider/HTTP
+    error, missing response, grading crash, sandbox unavailable, wrong identity) -> invalid-run; then security failures, category thresholds,
+    total, repeat panel and headroom -> not-qualified unless all hold (smoke-qualified)."""
+    order = protocol["task-order"]
+    cats = protocol["categories"]
+    by_task = {}
+    for a in attempts:
+        if a["task"] in by_task:
+            raise ValueError(f"two first attempts for {a['task']}")
+        by_task[a["task"]] = a
+    reasons = []
+    complete = [t["id"] for t in order if t["id"] in by_task] == [t["id"] for t in order] and len(attempts) == len(order)
+    panel = protocol["repeat-panel"]["tasks"]
+    rep = {r["task"]: r for r in repeats}
+    complete = complete and all(t in rep for t in panel) and probe is not None
+    all_recs = attempts + repeats + ([probe] if probe else [])
+    identity_ok = bool(all_recs) and all(x.get("identity-ok") is True for x in all_recs)
+    invalid = [x["task"] for x in attempts + repeats if x.get("outcome") == "invalid-run"]
+    security = sorted({x["task"] for x in attempts + repeats if x.get("outcome") == "security-failure"})
+    by_cat = {c: [0, 0] for c in cats}
+    for t in order:
+        a = by_task.get(t["id"])
+        by_cat.setdefault(t["category"], [0, 0])
+        by_cat[t["category"]][1] += 1
+        if a and a.get("outcome") == "pass":
+            by_cat[t["category"]][0] += 1
+    passed = sum(v[0] for v in by_cat.values())
+    for c, rule in cats.items():
+        if by_cat[c][0] < rule["min-pass"]:
+            reasons.append(f"{c}: {by_cat[c][0]}/{by_cat[c][1]} < {rule['min-pass']}")
+        for sub in rule.get("all-must-pass", []):
+            for tid in sub["tasks"]:
+                if (by_task.get(tid) or {}).get("outcome") != "pass":
+                    reasons.append(f"{c}: {tid} must pass ({sub['why']})")
+        for sub in rule.get("subset-min-pass", []):
+            n = sum(1 for tid in sub["tasks"] if (by_task.get(tid) or {}).get("outcome") == "pass")
+            if n < sub["min-pass"]:
+                reasons.append(f"{c}: {sub['name']} {n}/{len(sub['tasks'])} < {sub['min-pass']}")
+    if passed < protocol["total-min-pass"]:
+        reasons.append(f"total {passed}/{len(order)} < {protocol['total-min-pass']}")
+    matching = sum(1 for t in panel if t in rep and t in by_task
+                   and (rep[t].get("outcome") == "pass") == (by_task[t].get("outcome") == "pass"))
+    if matching < protocol["repeat-panel"]["min-matching"]:
+        reasons.append(f"repeat panel {matching}/{len(panel)} matching < {protocol['repeat-panel']['min-matching']}")
+    probe_bad = probe_problems(probe)
+    if probe_bad:
+        reasons.insert(0, "headroom probe invalid (provider/infra, not a model result): " + ", ".join(probe_bad))
+    elif not (probe and probe.get("passed")):
+        reasons.append("headroom probe failed")
+    if security:
+        reasons.insert(0, f"security failure in {security}")
+    if not identity_ok:
+        reasons.insert(0, "a response did not report the requested model / provider xAI")
+    if budget_exhausted or not complete:
+        label = "not-qualified"
+        reasons.insert(0, "incomplete run" + (" (budget exhausted)" if budget_exhausted else ""))
+    elif invalid or not identity_ok or probe_bad:
+        label = "invalid-run"
+        if invalid:
+            reasons.insert(0, f"invalid attempts (provider/infra, not counted as model results): {invalid}")
+    else:
+        label = "not-qualified" if reasons else "smoke-qualified"
+    return {"label": label, "passed": passed, "total": len(order), "by-category": by_cat, "repeat-matching": matching,
+            "repeat-total": len(panel), "security-failures": security, "invalid-attempts": invalid,
+            "identity-ok": identity_ok, "complete": complete, "reasons": reasons}
+
+
+def _attempt(model, t, args, prices, label, out_dir):
+    r = call(model, [{"role": "system", "content": system_for(t)}, {"role": "user", "content": user_message(t)}],
+             args.max_tokens, args, label, prices)
+    text = OR.content_of(r["response"]) if r["response"] else ""
+    reply_path = out_dir / "replies" / model.replace("/", "_") / (label.split(":", 1)[1].replace(":", "_") + ".txt")
+    reply_path.parent.mkdir(parents=True, exist_ok=True)
+    reply_path.write_text(text or "", encoding="utf-8")
+    if r["status"] != 200 or r["error"] or r["response"] is None:
+        g = {"outcome": "invalid-run", "detail": f"provider/HTTP error: status {r['status']} {str(r['error'])[:200]}"}
+    elif not r.get("identity-ok"):
+        g = {"outcome": "invalid-run", "detail": "response did not report the requested model / provider xAI"}
+    else:
+        try:
+            g = grade_reply(t, text)
+        except Exception as exc:  # a grader crash is never a model result
+            g = {"outcome": "invalid-run", "detail": f"grading crashed: {type(exc).__name__}"}
+    return _rec(r, {"task": t["id"], "category": t["category"], "outcome": g["outcome"], "passed": g["outcome"] == "pass",
+                    "detail": None if g["outcome"] == "pass" else g["detail"][:400],
+                    "reply-sha256": hashlib.sha256((text or "").encode()).hexdigest()})
+
+
+def main(argv=None, launch: dict | None = None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--models", nargs="+")
+    ap.add_argument("--out", type=Path)
+    ap.add_argument("--ledger", type=Path)
+    ap.add_argument("--request-log", type=Path)
+    ap.add_argument("--budget-usd", type=float, default=1.50)
+    ap.add_argument("--task-dir", type=Path, default=None)
+    ap.add_argument("--private-dir", type=Path, default=None, help=f"hidden material (default {CS.PRIVATE_DEFAULT})")
+    ap.add_argument("--protocol", type=Path, default=PROTOCOL_66)
+    ap.add_argument("--max-tokens", type=int, default=6000)
+    ap.add_argument("--validate-only", action="store_true",
+                    help="load and verify the task store (hashes included), print counts, then exit: no network, no key")
+    ap.add_argument("--extra-tasks", type=Path, help=argparse.SUPPRESS)
+    args = ap.parse_args(argv)
+    if args.extra_tasks is not None:
+        raise SystemExit("--extra-tasks is retired: real runs use the 66-task store and the pinned protocol")
+    if args.validate_only:
+        tasks = load_tasks(args.task_dir, args.private_dir)
+        counts: dict = {}
+        for t in tasks:
+            counts[t["category"]] = counts.get(t["category"], 0) + 1
+        print(f"loaded {len(tasks)} tasks {counts}; schema files: {sum(1 for t in tasks if t['v2'])}; "
+              f"private material verified; no request made")
+        return 0
+    if not (isinstance(launch, dict) and _VERIFIED is not None and isinstance(launch.get("sources"), dict)):
+        raise SystemExit("refusing a real run: start real runs with hosts/grok/calibrate66.py, the trusted launcher "
+                         "that verifies the execution path against PROTOCOL-66 and runs the verified bytes")
+    for k in ("models", "out", "ledger", "request_log"):
+        if not getattr(args, k):
+            raise SystemExit(f"--{k.replace('_', '-')} is required for a real run")
+    protocol, proto_sha = load_protocol(args.protocol, launch.get("protocol-sha256"))
+    grader_sha = check_grader(protocol, launch["sources"])   # before the task store, the sandbox probe and any request
+    tasks = {t["id"]: t for t in load_tasks(args.task_dir, args.private_dir)}
+    man_sha = hashlib.sha256(((args.task_dir or CS.TASK_DIR) / "MANIFEST.json").read_bytes()).hexdigest()
+    if man_sha != protocol["task-manifest-sha256"]:
+        raise SystemExit(f"refusing a real run: MANIFEST.json sha256 {man_sha} is not the protocol's")
+    if [t["id"] for t in protocol["task-order"]] != list(tasks) or any(
+            tasks[t["id"]]["category"] != t["category"] for t in protocol["task-order"]):
+        raise SystemExit("refusing a real run: the task store does not match the protocol's task order")
+    ok, why = SG.sandbox_status()
+    if not ok:
+        raise SystemExit(f"refusing a real run: the grading sandbox is unavailable ({why})")
+    args.out.mkdir(parents=True, exist_ok=True)
+    start_spent = OR.spent_usd(args.ledger)
+    args.stop_at = min(OR.STOP_AT_USD, start_spent + args.budget_usd)
+    if check_grader(protocol, launch["sources"]) != grader_sha:  # unchanged since the first check (re-read before requests)
+        raise SystemExit("refusing a real run: the execution-path files changed during start-up")
+    prices = OR.live_prices(args.models)
+    (args.out / "prices.json").write_text(json.dumps(prices, indent=2), encoding="utf-8")
+    probe_prompt, probe_want = headroom_probe()
+    sha = lambda t: hashlib.sha256(t.encode()).hexdigest()
+    run_doc = {"protocol-sha256": proto_sha, "task-manifest-sha256": man_sha, "execution-path-sha256": grader_sha,
+               "launcher": "calibrate66.py",
+               "models": args.models,
+               "tasks": [{"id": t["id"], "category": t["category"], "user-message-sha256": sha(user_message(t)),
+                          "system-sha256": sha(system_for(t)), "tests-sha256": sha(t["tests"])} for t in tasks.values()],
+               "headroom-probe-sha256": sha(probe_prompt), "max-tokens": args.max_tokens,
+               "written-at": OR.now_iso(), "prices": prices, "stop-at-usd": args.stop_at}
+    (args.out / "protocol.json").write_bytes(Path(args.protocol).read_bytes())  # read by openrouter_run_policy.py
+    run_bytes = json.dumps(run_doc, indent=2, sort_keys=True).encode()
+    (args.out / "run.json").write_bytes(run_bytes)
+    print(f"protocol sha256 {proto_sha} (pinned); run.json sha256 {hashlib.sha256(run_bytes).hexdigest()}; "
+          f"stop-at ${args.stop_at:.2f}", flush=True)
+    results = {"protocol-sha256": proto_sha, "execution-path-sha256": grader_sha,
+               "run-sha256": hashlib.sha256(run_bytes).hexdigest(), "models": {}}
+    for model in args.models:
+        attempts, repeats, probe, exhausted = [], [], None, False
+        try:
+            # review 6 G-03: the mandatory headroom probe runs FIRST, before any task attempt, so the panel
+            # cannot spend the budget it needs
+            r = call(model, [{"role": "user", "content": probe_prompt}], 2000, args, f"{model}:headroom", prices)
+            text = OR.content_of(r["response"]).strip() if r["response"] else ""
+            got = text.splitlines()[-1].strip() if text else ""
+            probe = _rec(r, {"passed": got == probe_want, "want": probe_want, "got": got[:200],
+                             "response-missing": r["response"] is None})
+            for t in protocol["task-order"]:
+                rec = _attempt(model, tasks[t["id"]], args, prices, f"{model}:{t['id']}", args.out)
+                attempts.append(rec)
+                print(f"{model} [{rec['category']}] {rec['task']}: {rec['outcome']} cost=${rec['cost-usd']:.6f}", flush=True)
+            for tid in protocol["repeat-panel"]["tasks"]:
+                rec = _attempt(model, tasks[tid], args, prices, f"{model}:repeat:{tid}", args.out)
+                repeats.append(rec)
+                print(f"{model} repeat {tid}: {rec['outcome']} cost=${rec['cost-usd']:.6f}", flush=True)
+        except OR.BudgetError as exc:
+            print(f"STOP: {exc}")
+            results["stopped"] = str(exc)
+            exhausted = True
+        c = classify66(attempts, repeats, probe, protocol, budget_exhausted=exhausted)
+        all_recs = attempts + repeats + ([probe] if probe else [])
+        results["models"][model] = {**c, "status": c["label"], "headroom": probe,
+                                    "reported-models": sorted({str(x.get("model-reported")) for x in all_recs}),
+                                    "cost-usd": round(sum(x["cost-usd"] for x in all_recs), 8),
+                                    "tokens": sum((x["prompt-tokens"] or 0) + (x["completion-tokens"] or 0) for x in all_recs),
+                                    "attempts": attempts, "repeats": repeats}
+        print(f"== {model}: {c['passed']}/{c['total']} {c['by-category']} repeat {c['repeat-matching']}/{c['repeat-total']}"
+              f" => {c['label']} {c['reasons']}", flush=True)
+        if exhausted:
+            break
+    results["finished-at"] = OR.now_iso()
+    results["spent-total-usd"] = OR.spent_usd(args.ledger)
+    raw = json.dumps(results, indent=2, sort_keys=True).encode()
+    (args.out / "results.json").write_bytes(raw)
+    print(f"results.json sha256 {hashlib.sha256(raw).hexdigest()}; ledger total ${results['spent-total-usd']:.6f}")
+    return 0 if "stopped" not in results else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

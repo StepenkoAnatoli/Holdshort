@@ -1,0 +1,23 @@
+# Re-grade of saved outputs (offline, new sandbox grader)
+
+## txn-report (real task) outputs
+
+| run | model | response sha256 | sandboxed unittest rc | sandboxed CLI rc | report totals match | verdict now | verdict then |
+|---|---|---|---|---|---|---|---|
+| openrouter-run | x-ai/grok-4.20 | `9077288685c7b83b59c6aede04a7b74324481b75fda52d3243f1577c57b15059` | 0 | 0 | True | pass | pass (both acceptance checks rc 0, unsandboxed) |
+| openrouter-run-2 | x-ai/grok-4.20 | `70ab8a5468863d73d162756d91d62d24cac97bcd68c5daafa00c0a1936749a42` | 0 | 0 | True | pass | pass (both acceptance checks rc 0, unsandboxed) |
+
+## Calibration replies
+
+| run | model | then | calls | raw replies saved | re-grade |
+|---|---|---|---|---|---|
+| openrouter-run | x-ai/grok-4.20 | smoke-qualified (legacy 'qualified: true') coding 6/6 extra None | 6 | 0 | not possible: the runner saved only pass/fail, details and (run 1) reply sha256, never the reply text |
+| openrouter-run | x-ai/grok-4.7 | smoke-qualified (legacy 'qualified: true') coding 6/6 extra None | 6 | 0 | not possible: the runner saved only pass/fail, details and (run 1) reply sha256, never the reply text |
+| openrouter-run-2 | x-ai/grok-4.20 | smoke-qualified coding 6/6 extra 20/20 | 26 | 0 | not possible: the runner saved only pass/fail, details and (run 1) reply sha256, never the reply text |
+| openrouter-run-2 | x-ai/grok-4.7 | smoke-qualified coding 6/6 extra 20/20 | 26 | 0 | not possible: the runner saved only pass/fail, details and (run 1) reply sha256, never the reply text |
+
+The old runner never stored calibration reply text, so those 64 calibration answers cannot be re-graded. Their old pass marks were produced by the unsandboxed grader and must not be read as smoke-qualified under PROTOCOL-66. The runner now saves every raw reply under OUT/replies/.
+
+## Re-grade with the two-process grader (b7dfe04)
+
+Both saved txn-report answers were re-graded again in the new sandbox: unittest rc 0 and CLI rc 0 for each, report totals match, verdict pass (`../validation-grader-v3/regrade-txn-report.json`). Response sha256 unchanged: `9077288685c7b83b…` (run 1), `70ab8a5468863d73…` (run 2).

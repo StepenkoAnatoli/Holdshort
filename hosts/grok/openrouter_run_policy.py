@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Generate an UNTRACKED run policy for one real OpenRouter test run of the Grok host adapter.
+
+Live prices come from GET https://openrouter.ai/api/v1/models (no key) with a fetched-at stamp.
+Profiles come only from a measured calibration (hosts/grok/openrouter_calibrate.py results.json):
+a model gets the category only when that run labelled it "smoke-qualified" (older results with
+"qualified": true are read as that label) and every reply reported exactly the requested model;
+its fingerprint is the run's own measurements and file hashes. The label stays "smoke-qualified":
+this is never a full qualification. The cash allowance is the stop-at minus the spend
+ledger at generation time. Authorization text is supplied on the command line by the operator
+(it records the user's grant); nothing here invents it. Write the output outside the repository.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("grok_openrouter", HERE / "openrouter.py")
+OR = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(OR)
+ROOT = HERE.parents[1]
+
+
+def sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def build(args) -> dict:
+    cal = args.calibration
+    results = json.loads((cal / "results.json").read_text(encoding="utf-8"))
+    protocol = json.loads((cal / "protocol.json").read_text(encoding="utf-8"))
+    if results.get("protocol-sha256") != sha(cal / "protocol.json"):
+        raise SystemExit("calibration results do not match protocol.json (hash differs)")
+    pinned = results.get("execution-path-sha256")
+    if isinstance(pinned, dict) and ("openrouter_run_policy.py" in pinned or "calibration_store.py" in pinned):
+        # review 6 G-04: a calibration made under a protocol that pins this file must have pinned THIS file
+        if pinned.get("openrouter_run_policy.py") != sha(Path(__file__).resolve()):
+            raise SystemExit("refusing: openrouter_run_policy.py is not the file pinned by the calibration's protocol "
+                             "(execution-path-sha256)")
+    rule = protocol["pass-rule"]
+    finished = datetime.datetime.strptime(results["finished-at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    models = list(results["models"])
+    prices = OR.live_prices(models)
+    profiles = []
+    for mid, r in results["models"].items():
+        head = r.get("headroom") or {}
+        legacy = "status" not in r
+        smoke = (r.get("status") == "smoke-qualified" or (legacy and r.get("qualified") is True)) \
+            and r.get("reported-models") == [mid] and r.get("identity-ok") is True
+        level = "smoke-qualified" if smoke else "not-qualified"
+        profiles.append({
+            "id": "openrouter-" + mid.replace("/", "-"),
+            "provider": "xai",
+            "route-via": "openrouter",
+            "model": mid,
+            "qualified-for": [rule["category"]] if smoke else [],
+            "qualification-level": level,
+            "qualified-at": finished.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "expires": (finished + datetime.timedelta(days=rule["validity-days"])).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "evidence": {
+                "kind": "measured smoke calibration (hosts/grok/openrouter_calibrate.py), not the tools/calibration kit",
+                "protocol-sha256": results["protocol-sha256"],
+                "results-sha256": sha(cal / "results.json"),
+                "coding": (f"{r['coding-passed']}/{r['coding-total']} hidden unit tests passed (rule: >= {rule['coding-min-pass']})"
+                           if "coding-passed" in r else
+                           f"{r['passed']}/{r['total']} public-smoke tasks passed, by category {r.get('by-category')}; "
+                           f"repeat panel {r.get('repeat-matching')}/{r.get('repeat-total')}"),
+                "headroom-probe": "pass" if head.get("passed") else "fail",
+                **({"extra-tasks": f"{r['extra-passed']}/{r['extra-total']} user-supplied tasks passed, by category "
+                                   f"{r.get('extra-by-category')}"} if r.get("extra-total") else {}),
+                "reported-models": r["reported-models"],
+                "identity-ok": r["identity-ok"],
+                "tokens": r["tokens"],
+                "cost-usd": r["cost-usd"],
+                "qualification-level": level,
+                "results-format": "legacy (qualified: true read as smoke-qualified)" if legacy else "status label",
+            },
+            "tools": [],
+            "vision": False,
+            "headroom-tested": ((head.get("prompt-tokens") or 0) + (head.get("completion-tokens") or 0)) if head.get("passed") else 0,
+            "request-params": {"reasoning": rule["reasoning"], "temperature": 0},
+            "notes": "text-only chat completion; the host applies returned files inside permitted effects",
+        })
+    spent = OR.spent_usd(args.spend_ledger)
+    stop = OR.STOP_AT_USD
+    return {
+        "host": "grok",
+        "FAKE": False,
+        "description": "Generated run policy for one REAL OpenRouter test run (untracked). See hosts/grok/README.md.",
+        "generated-at": OR.now_iso(),
+        "authorization": {
+            "actor": args.actor,
+            "granted": args.granted,
+            "provenance": args.provenance,
+            "destinations": ["openrouter (https://openrouter.ai/api/v1, transport)", "xai (model provider, via OpenRouter, xAI endpoints only)"],
+            "data-classes-permitted": ["user-workspace"],
+            "data-classes-forbidden": ["secrets", "vault-values", "local-only"],
+            "scope": {"tasks": args.tasks, "excluded-tasks": args.excluded,  # by task only: a category grant would admit any task
+                      "workspaces": [str(w) for w in args.workspace]},
+        },
+        "isolation": {"capability": "directory"},
+        "categories": {rule["category"]: {"risk": "low", "verification": ["unittest"], "median-tokens": 12000}},
+        "profiles": profiles,
+        "prices": prices,
+        "accounting": {"mode": "strict", "note": "usage.cost from every OpenRouter response, reserved at worst case "
+                                                 "before the call, in the spend ledger " + str(args.spend_ledger)},
+        "allowances": {
+            "hard-cap-usd": OR.HARD_CAP_USD,
+            "stop-at-usd": stop,
+            "spent-at-generation-usd": spent,
+            "cash-cap-per-task-usd": args.per_task_cap,
+            "cash-remaining-usd": round(max(0.0, stop - spent), 6),
+            "calls-limit": args.calls_limit,
+            "calls-used": 0,
+        },
+        "economics": {"delegate-overhead-usd": 0.0},
+        "fingerprint-max-age-days": rule["validity-days"],
+        "human_gate": "none",
+        "isolation_lower_bound": "directory",
+        "calibration-source": str(cal),
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--calibration", type=Path, required=True)
+    ap.add_argument("--spend-ledger", type=Path, required=True)
+    ap.add_argument("--workspace", type=Path, nargs="+", required=True)
+    ap.add_argument("--tasks", nargs="+", required=True)
+    ap.add_argument("--excluded", nargs="*", default=[])
+    ap.add_argument("--actor", required=True)
+    ap.add_argument("--granted", required=True)
+    ap.add_argument("--provenance", required=True)
+    ap.add_argument("--per-task-cap", type=float, default=0.50)
+    ap.add_argument("--calls-limit", type=int, default=3)
+    ap.add_argument("--out", type=Path, required=True)
+    args = ap.parse_args()
+    if args.out.resolve().is_relative_to(ROOT):
+        print("refusing to write a run policy inside the repository; keep it untracked elsewhere", file=sys.stderr)
+        return 2
+    doc = build(args)
+    args.out.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    print(f"run policy written: {args.out} (sha256 {sha(args.out)})")
+    for p in doc["profiles"]:
+        print(f"  {p['id']}: {p['qualification-level']} for {p['qualified-for']}, headroom-tested {p['headroom-tested']}, "
+              f"price in/out ${doc['prices'][p['model']]['input-per-mtok']}/${doc['prices'][p['model']]['output-per-mtok']} per MTok (bound)")
+    print(f"  allowance: ${doc['allowances']['cash-remaining-usd']} remaining of stop-at ${doc['allowances']['stop-at-usd']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

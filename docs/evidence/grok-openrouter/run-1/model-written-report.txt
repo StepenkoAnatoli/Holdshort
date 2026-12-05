@@ -1,0 +1,7 @@
+Category Totals Report
+====================
+
+food: 52.90
+office: 28.74
+transport: 27.00
+utilities: 101.20
