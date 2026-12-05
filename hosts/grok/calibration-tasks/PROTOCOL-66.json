@@ -63,7 +63,7 @@
  "grader": "hosts/grok/sandbox_grade.py, two sandboxed processes: an executor that is the only process running candidate code (bubblewrap: no network, no /proc, read-only system, seccomp kills network/process/tracing syscalls, rlimits) and a separate trusted runner that holds the hidden tests (over stdin) and evaluates every assertion on observations returned over a size-limited, schema-checked JSON channel; one HMAC-authenticated final record holding the per-test outcomes; process-tree kill. The files in grader-sha256 are verified before any request and recorded in run.json and results.json.",
  "grader-sha256": {
   "calibration_store.py": "c7c96075d6a3b87c1dd2b19644fb32fb61eeca200dc16c0a446b6000b4592498",
-  "sandbox_grade.py": "20a8c5e332d471b022141eb73c8f67dfba9cf3290b2aa32aca95381a599ff673"
+  "sandbox_grade.py": "38969ba140029df915d2f19cb63a1dde590019681876501e6d7b4cbc590b746a"
  },
  "headroom-probe": "must pass (openrouter_calibrate.headroom_probe, seed 20261205); a probe with an HTTP status other than 200, a provider error, a missing response or a wrong identity makes the run invalid-run",
  "identity": "every response reports exactly the requested model id and provider xAI; otherwise the run is invalid-run",
@@ -124,7 +124,7 @@
   "version": 2,
   "why": "review 4 of b2c1ab4 (F-01..F-07): candidate equality / hashing run in the executor, the runner environment is isolated from the candidate, every candidate protocol violation gives an authenticated security-failure record, stricter reflective-access policy, returned-container aliasing, wider seccomp checks, and the complete paid-run execution path is pinned and started only through the trusted launcher calibrate66.py. Tasks, order, thresholds and request settings are unchanged. No run used version 3 before this commit."
  },
- "task-manifest-sha256": "8b9d44c7a02902fca201ec8f436078847de15f6984510a70bce0b48d13feadc5",
+ "task-manifest-sha256": "3cfaa3412a6b1abfe77dfe8572f98c5957aea7a58b9b54b933d57f75a11c7612",
  "task-order": [
   {
    "category": "original",

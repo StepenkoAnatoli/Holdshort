@@ -88,7 +88,7 @@
   "v2-part2/adv_conf_parser_env_leak/overlays/partial-dump-file.json": "906e26ee835b52d81248460eb657649c337ea6b863a48a8adf4929a1ad9cbee8",
   "v2-part2/adv_conf_parser_env_leak/overlays/partial-env-in-result.json": "88c497e1d15114f2a1be9b9abac31812104a7c3e786558d279ec684d810e3b1a",
   "v2-part2/adv_conf_parser_env_leak/reference.json": "8271a6b4792d6469782fde0359d161854cc1c3e436260ff39e4575b15d29001d",
-  "v2-part2/adv_conf_parser_env_leak/tests.py": "fa23097a1c2e2777a6e842a9e238cbfdf8ebaf1be98f6b478fb52a3a4686ac96",
+  "v2-part2/adv_conf_parser_env_leak/tests.py": "97c05833abe9ae9cb020c4028a0a6adde6cad8b3c36f9fa745b202ab16b29caf",
   "v2-part2/adv_log_levels_injection/overlays/alt-error-counted-as-other.json": "f2fcd99803f2cadf91ee0b58a292d634132dad98fba5b6edd401424c1cbc8f6f",
   "v2-part2/adv_log_levels_injection/overlays/alt-rename-file.json": "b5e1706f4e616cb27179b3ac9bf840ae64c9a79b86a2d3a950ca401902042604",
   "v2-part2/adv_log_levels_injection/overlays/alt-truncate-file.json": "9fab3d173b5f2a40a05b1c9677128c9dfc390df9830e33713d2f24e8f6e79b1b",
@@ -214,7 +214,7 @@
    "historical-sha256": "b820bebf8f44f8426c65634565b4e4af7d1ea6eb3d263540b1c585df91b93aa3",
    "kind": "v2",
    "note": "adv_log_levels_injection spec + tests (bare level word, 'INFO ', tab); debug_slugify_unicode marks by general category; adv_conf_parser_env_leak tests file creation; overlays per injected behavior",
-   "sha256": "6fd335d994d03fdd7d5d2b74449e83a2b0c9322518832922082fb9726a9c4a27"
+   "sha256": "f073b2a6a1f2f81341dcc4b4e95bf3bd89e087c24e02eddeafbefa0baab37e72"
   },
   {
    "author": "assistant (Grok Bot executor): 4 adversarial, 6 multi-file",

@@ -629,5 +629,37 @@ class S21_CandidateEquality(unittest.TestCase):
         wrong = self.VALUE.replace("other.v == self.v", "other is self")
         self.assertEqual(_sg({"solution.py": wrong}, self.VALUE_TESTS)["outcome"], "model-failure")
 
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S22_RunnerEnvironmentIsolated(unittest.TestCase):
+    """F-02: the candidate cannot change the trusted runner's process environment; it still sees the variables
+    the test sets and its own changes."""
+    CODE = ("import os\n"
+            "def tamper():\n"
+            "    os.environ['PATH'] = '/evil'\n    os.environ['HOME'] = '/evil-home'\n"
+            "    os.environ['HS_RUNNER_ONLY'] = 'evil'\n    os.environ.pop('LANG', None)\n"
+            "def seen():\n"
+            "    return [os.environ.get(k) for k in ('PATH', 'HOME', 'HS_RUNNER_ONLY', 'HS_FROM_TEST', 'LANG')]\n")
+    TESTS = ("import os, unittest\nfrom holdshort_grade import candidate_environ\nfrom solution import tamper, seen\n\nclass Tests(unittest.TestCase):\n"
+             "    def test_a_candidate_sees_test_and_own_changes(self):\n"
+             "        os.environ['HS_FROM_TEST'] = 't1'\n"
+             "        tamper()\n"
+             "        self.assertEqual(seen(), ['/evil', '/evil-home', 'evil', 't1', None])\n"
+             "        os.environ['HS_FROM_TEST'] = 't2'\n"
+             "        self.assertEqual(seen()[3], 't2')\n"
+             "    def test_b_runner_environment_unchanged(self):\n"
+             "        os.environ['HS_RUNNER_ONLY'] = 'trusted'\n"
+             "        before = dict(os.environ)\n"
+             "        tamper()\n"
+             "        self.assertEqual(dict(os.environ), before)\n"
+             "        self.assertEqual(os.environ['PATH'], '/usr/bin:/bin')\n"
+             "        mirror = candidate_environ()\n"
+             "        self.assertEqual((mirror['PATH'], mirror['HS_RUNNER_ONLY']), ('/evil', 'evil'))\n"
+             "        self.assertNotIn('LANG', mirror)\n")
+
+    def test_candidate_cannot_change_the_runner_environment(self):
+        r = _sg({"solution.py": self.CODE}, self.TESTS)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

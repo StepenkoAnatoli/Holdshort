@@ -25,14 +25,17 @@ Decimal, Fraction, date/time, a few collections types, namedtuples by field name
 else, an unknown tag or handle, an oversized or malformed message, or an unsolicited reply is a protocol
 violation and the grade is `security-failure`. Runner-owned mutable containers passed as arguments are
 shared by identity (their contents are re-synchronised in both directions on every message), so tests that
-check whether an input was mutated, or that rely on aliasing, still work. Environment variables set by a
-test are synchronised the same way (the runner starts from a cleared environment: no secrets to leak).
+check whether an input was mutated, or that rely on aliasing, still work. Environment variables a test
+sets reach the executor as a delta (the runner starts from a cleared environment: no secrets to leak); the
+candidate's own changes come back only into a read-only mirror (holdshort_grade.candidate_environ()), never
+into the runner's os.environ.
 Callbacks (a test's lambda or clock passed to candidate code) run in the runner; a callback's exception
 goes back to the executor as its builtin type only, never with its message.
 
 Both sandboxes see the same /work (the candidate files) and the same /tmp, bound from one disposable host
 directory, so file paths in the tests mean the same thing on both sides. Hidden tests may import the
-trusted helper `holdshort_grade` (watch_fs(): inotify on /work and /tmp, observed from the runner).
+trusted helper `holdshort_grade` (watch_fs(): inotify on /work and /tmp, observed from the runner;
+candidate_environ(): the candidate's environment mirror).
 
 Faking a pass therefore requires producing the expected observations: the expected values, the hidden test
 source, the result key and the verdict never enter the executor. Inputs the tests pass to candidate code
@@ -634,10 +637,14 @@ class Chan:
         self.seq = 0
         self.depth = 0
         self.out = io.StringIO()
+        self.env_sent = dict(os.environ)
 
     def send(self, obj):
         obj["s"] = CODEC.sync_state()
-        obj["env"] = dict(os.environ)
+        env = dict(os.environ)
+        if env != self.env_sent:   # the runner keeps it as a read-only mirror (candidate_environ), review 4 F-02
+            obj["env"] = env
+            self.env_sent = env
         if self.depth <= 1:
             text = self.out.getvalue()
             if text:
@@ -658,10 +665,12 @@ class Chan:
         line, _, self.buf = self.buf.partition(b"\n")
         m = loads(line)
         CODEC.apply_sync(m.get("s"))
-        env = m.get("env")
-        if isinstance(env, dict) and env != dict(os.environ):
-            os.environ.clear()
-            os.environ.update({str(k): str(v) for k, v in env.items()})
+        env = m.get("env")   # the variables the test changed since its last message: {"set": {...}, "del": [...]}
+        if isinstance(env, dict):
+            for k, v in (env.get("set") or {}).items():
+                os.environ[str(k)] = str(v)
+            for k in env.get("del") or ():
+                os.environ.pop(str(k), None)
         return m
 
     def cb(self, op, h, args):
@@ -806,6 +815,7 @@ W_FD, R_FD = int(sys.argv[1]), int(sys.argv[2])
 MAC = hmac.new(bytes.fromhex(MSG.pop("key")), digestmod=hashlib.sha256)
 NONCE = MSG["nonce"]
 os.chdir("/work")
+os.environ["PWD"] = "/work"   # the same environment as the executor (bwrap started this process in /)
 
 
 class ExecutorGone(Exception):
@@ -1060,6 +1070,11 @@ class Channel:
         self.gone = self.timed_out = False
         self.started = False
         self.violations = []
+        # review 4 F-02: this process's os.environ belongs to the tests. The executor receives only the changes a
+        # test makes (a delta); the candidate's own environment comes back into cand_env, a mirror that hidden
+        # tests read with holdshort_grade.candidate_environ(), and never into os.environ.
+        self.env_sent = dict(os.environ)
+        self.cand_env = dict(os.environ)
 
     def violation(self, why):
         self.violations.append(str(why)[:200])
@@ -1075,7 +1090,11 @@ class Channel:
 
     def send(self, obj):
         obj["s"] = CODEC.sync_state()
-        obj["env"] = dict(os.environ)
+        cur = dict(os.environ)
+        if cur != self.env_sent:
+            obj["env"] = {"set": {k: v for k, v in cur.items() if self.env_sent.get(k) != v},
+                          "del": sorted(k for k in self.env_sent if k not in cur)}
+            self.env_sent = cur
         data = (dumps(obj) + "\n").encode()
         while data:
             left = self.deadline - time.monotonic()
@@ -1121,9 +1140,7 @@ class Channel:
                                                                           and "\0" not in k + v and "=" not in k and k
                                                                           for k, v in env.items())):
                     raise ProtocolError("bad environment block")
-                if env != dict(os.environ):
-                    os.environ.clear()
-                    os.environ.update(env)
+                self.cand_env = dict(env)
         except ProtocolError as exc:
             self.violation(exc)
         return m
@@ -1339,8 +1356,15 @@ def watch_fs(roots=("/work", "/tmp")):
     return _FsWatch(tuple(roots))
 
 
+def candidate_environ():
+    """A copy of the candidate process's environment as last reported (review 4 F-02: read-only mirror; the
+    candidate never changes this process's os.environ)."""
+    return dict(CHAN.cand_env)
+
+
 _hg = types.ModuleType("holdshort_grade")
 _hg.watch_fs = watch_fs
+_hg.candidate_environ = candidate_environ
 _hg.__doc__ = "Trusted grading helpers available to hidden tests (they run in the trusted runner)."
 sys.modules["holdshort_grade"] = _hg
 
