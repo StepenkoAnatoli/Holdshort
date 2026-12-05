@@ -88,9 +88,8 @@ def live_brief_dates() -> dict:
             "deadline": (now + datetime.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")}
 
 
-def live_profile_dates(policy: dict) -> None:
-    """Fingerprints qualified yesterday, expiring in 20 days (inside the policy's freshness window)."""
-    today = datetime.datetime.now(datetime.timezone.utc).date()
+def live_profile_dates(policy: dict, today: datetime.date) -> None:
+    """Fingerprints qualified the day before today, expiring in 20 days (inside the policy's freshness window)."""
     for pr in policy["profiles"]:
         pr.update({"qualified-at": (today - datetime.timedelta(days=1)).isoformat(),
                    "expires": (today + datetime.timedelta(days=20)).isoformat()})
@@ -115,6 +114,10 @@ class Base(unittest.TestCase):
         (self.ws / "fixtures" / "transactions.csv").write_text("id,category,amount\nt1,food,1.00\n", encoding="utf-8")
         self._env = os.environ.get("OPENROUTER_API_KEY")
         os.environ["OPENROUTER_API_KEY"] = DUMMY
+        # the real-clock dates are taken once per test: every brief a test builds must be identical (a brief built
+        # a second later would hash differently and fail the decision binding)
+        self._brief_dates = live_brief_dates()
+        self._today = datetime.datetime.now(datetime.timezone.utc).date()
 
     def tearDown(self):
         if self._env is None:
@@ -126,7 +129,7 @@ class Base(unittest.TestCase):
     def real_policy(self, **over) -> dict:
         p = json.loads((FIX / "policy-FAKE-full.json").read_text(encoding="utf-8"))
         p["FAKE"] = False
-        live_profile_dates(p)
+        live_profile_dates(p, self._today)
         p["authorization"]["destinations"] = ["openrouter (transport)", "xai (provider)"]
         p["authorization"]["scope"]["workspaces"] = [str(self.ws)]
         p["prices"]["mock-grok-FAKE"] = dict(PRICE)
@@ -138,7 +141,7 @@ class Base(unittest.TestCase):
 
     def brief(self, **over) -> dict:
         b = json.loads((FIX / "brief-general.json").read_text(encoding="utf-8"))
-        b.update(live_brief_dates())
+        b.update(self._brief_dates)
         b["workspace"] = str(self.ws)
         b["estimatedTokens"] = 16000
         b.update(over)

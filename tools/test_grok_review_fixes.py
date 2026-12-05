@@ -53,9 +53,8 @@ def now_iso(delta_s: int = 0) -> str:
     return t.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def live_profile_dates(policy: dict) -> None:
-    """dispatch.py judges the real clock: fingerprints qualified yesterday, expiring in 20 days."""
-    today = datetime.datetime.now(datetime.timezone.utc).date()
+def live_profile_dates(policy: dict, today: datetime.date) -> None:
+    """dispatch.py judges the real clock: fingerprints qualified the day before today, expiring in 20 days."""
     for pr in policy["profiles"]:
         pr.update({"qualified-at": (today - datetime.timedelta(days=1)).isoformat(),
                    "expires": (today + datetime.timedelta(days=20)).isoformat()})
@@ -130,6 +129,10 @@ class Base(unittest.TestCase):
         self._env = os.environ.get("OPENROUTER_API_KEY")
         os.environ["OPENROUTER_API_KEY"] = DUMMY
         self.spend, self.log, self.used = self.dir / "spend.jsonl", self.dir / "req.jsonl", self.dir / "used.txt"
+        # real-clock dates taken once per test, so every brief a test builds is identical (dispatch.py judges the
+        # real time; a brief rebuilt a second later would hash differently)
+        self._brief_dates = {"now": now_iso(-60), "deadline": now_iso(7200)}
+        self._today = datetime.datetime.now(datetime.timezone.utc).date()
 
     def tearDown(self):
         if self._env is None:
@@ -141,7 +144,7 @@ class Base(unittest.TestCase):
     def real_policy(self) -> dict:
         p = json.loads((FIX / "policy-FAKE-full.json").read_text(encoding="utf-8"))
         p["FAKE"] = False
-        live_profile_dates(p)
+        live_profile_dates(p, self._today)
         p["authorization"]["destinations"] = ["openrouter (transport)", "xai (provider)"]
         p["authorization"]["scope"]["workspaces"] = [str(self.ws)]
         p["prices"] = {"source": "test", "fetched-at": now_iso(-60), MODEL: dict(PRICE)}
@@ -151,7 +154,7 @@ class Base(unittest.TestCase):
 
     def brief(self, **over) -> dict:
         b = json.loads((FIX / "brief-general.json").read_text(encoding="utf-8"))
-        b.update({"workspace": str(self.ws), "estimatedTokens": 16000, "now": now_iso(-60), "deadline": now_iso(7200)})
+        b.update({"workspace": str(self.ws), "estimatedTokens": 16000, **self._brief_dates})
         b.update(over)
         return b
 
