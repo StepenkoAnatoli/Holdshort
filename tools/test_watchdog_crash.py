@@ -252,6 +252,11 @@ After the break test of #179 at 5753185 (its contract probes on that delta; test
     the filter does not trap) fails B3 whatever HOLDSHORT_REQUIRE_SECCOMP says, as B1's check of its refusal does;
     since c9d5db0 it skipped outside CI's watchdog job (H4: the filter's TRAP action made ALLOW). A probe that did
     not print its marker, or ended otherwise, still skips (a refusal or handling before seccomp)
+
+After the break test of #179 at c6aead8 (its contract probes on that delta; test code only):
+  - B3's case sets SIGCHLD to its default before it starts a child, and records whether it was ignored: inherited
+    as ignored, the kernel reaped the probe itself and Popen reported 0, so a probe ended by SIGSYS read as one whose
+    call went through the filter, and B3 failed blaming its own filter (H1; 5753185 skipped there)
 """
 from __future__ import annotations
 
@@ -1260,6 +1265,12 @@ elif case.startswith("send-refused-"):  # B1: a sandbox refuses pidfd_send_signa
 elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSYS), and nothing left to signal
     import resource
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    # SIGCHLD at its default before any child starts: inherited as ignored (a launcher can leave it so across exec),
+    # the kernel reaps the children itself and Popen reports 0 for each, so the control and the probe would prove
+    # nothing, and a probe ended by SIGSYS read as one that went through the filter (the break test of c6aead8, H1 on
+    # the delta). What was inherited is recorded, as B1 records SIGTERM's
+    out["sigchld_ignored_at_start"] = signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     def run_bounded(argv, seconds):
         """B3's children (the control and the probe): both outputs captured through pipes of this case's own, the child
         waited for at most SECONDS, then killed and waited for at most 10 s more, so this case never waits without
