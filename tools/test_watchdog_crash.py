@@ -264,6 +264,11 @@ After the break test of #179 at c6aead8 (its contract probes on that delta; test
     the comments say a refusal or handling before seccomp is and as the control's stall already was: skip, or fail
     with HOLDSHORT_REQUIRE_SECCOMP=1, the timeout and a refused kill named in the reason. Since GPT's thirteenth
     review the case raised the probe's TimeoutExpired, and B3 failed outside CI (H3)
+  - a probe ended by SIGSYS before its marker, after a control that showed pidfd_open working, fails B3 whatever
+    HOLDSHORT_REQUIRE_SECCOMP says: the filter traps another call (its syscall number made pidfd_open's, 434, B3
+    skipped, H5). The comment names the two limits that stay: something before seccomp that emulates success fails
+    B3 (H2, as GPT's fifteenth review accepted), and under an outer errno policy a filter that does not trap skips
+    outside CI's watchdog job (H4)
 """
 from __future__ import annotations
 
@@ -1819,14 +1824,25 @@ class GroupIdReuse(unittest.TestCase):
         # one unmet skips, or fails with HOLDSHORT_REQUIRE_SECCOMP=1 (CI's Linux watchdog job), as B1's first two do.
         # The last says nothing of the code under test, which has not run yet: where something refuses or handles the
         # call before seccomp does (a shim, ptrace), the filter cannot be shown in force and B3 cannot test anything
-        # (the break test of c9d5db0, H1 on the delta). But a probe that printed its marker and exited 0 made the call
-        # through the installed filter and saw it succeed: the filter did not trap, which is this file's own helper
-        # failing, not the environment. That fails, whatever the variable says, as B1's check that its refusal is in
-        # force does (the break test of 5753185, H4 on the delta).
+        # (the break test of c9d5db0, H1 on the delta). Two probe results point at this file's own filter instead,
+        # and fail whatever the variable says, as B1's check that its refusal is in force does:
+        # - the marker printed and exit 0: the call went through the installed filter and succeeded, so the filter
+        #   did not trap (the break test of 5753185, H4 on the delta). Something before seccomp that emulates a
+        #   successful call ends the same way and fails too: the two cannot be told apart, and failing keeps the
+        #   coverage (GPT's fifteenth review);
+        # - SIGSYS before the marker: the probe was trapped before pidfd_send_signal, though the control showed
+        #   pidfd_open working without the filter, so the filter traps another call (the break test of c6aead8, H5).
+        # A limit remains: under an outer policy that refuses pidfd_send_signal with an errno, a filter that does not
+        # trap ends the probe as a refusal before seccomp would (marker, exit 1), and B3 skips; CI's watchdog job,
+        # with the variable, still fails there (the break test of c6aead8, H4).
         probe = r.get("trap_probe") or {}
         went_through = (probe.get("marker"), probe.get("returncode")) == ("opened", 0)
+        trapped_early = (probe.get("marker"), probe.get("returncode")) == ("", -int(signal.SIGSYS))
         if went_through and not (r.get("unusable") or r.get("filter")):
             self.fail(f"the trapping filter is installed, but pidfd_send_signal succeeded under it: {r}")
+        if trapped_early and not (r.get("unusable") or r.get("filter")):
+            self.fail("the trapping filter ended the probe by SIGSYS before its marker, though pidfd_open worked in the "
+                      f"control without it: the filter traps another call: {r}")
         why = (r.get("unusable") or (r.get("filter") and f"no seccomp filter here: {r['filter']}")
                or (r.get("probe_stalled")
                    and f"the trapping filter cannot be shown in force here: {r['probe_stalled']}")
