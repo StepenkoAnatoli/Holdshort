@@ -208,6 +208,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           HOLDSHORT_REQUIRE_PIDNS: ${{ runner.os == 'Linux' && '1' || '' }}
+          HOLDSHORT_REQUIRE_SECCOMP: ${{ runner.os == 'Linux' && '1' || '' }}
         run: python tools/test_watchdog_crash.py
 
   strict-canary:
