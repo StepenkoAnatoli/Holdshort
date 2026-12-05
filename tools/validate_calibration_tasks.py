@@ -7,9 +7,10 @@ The same checks apply to every set and both schemas (`files` and `legacy`); ther
   * ids are unique and well formed; categories and schema are known;
   * the hidden tests parse, define tests, and have >= 6 assertion call sites (AST count; a structural
     minimum, not a measure of coverage or strength);
-  * no network/time/randomness/subprocess imports in tests, starting files or references (AST: plain and
-    aliased imports, `from` imports, __import__ / importlib.import_module with a literal name) and no
-    .now() / .today() / time.time() / random.* calls;
+  * a strict AST policy for tests, starting files and references (see banned_uses): no network/time/
+    randomness/subprocess/dynamic-import modules, no __import__/eval/exec/compile/globals/locals/vars/
+    __builtins__, no non-allowlisted dunder attributes, no getattr-family calls with computed names or on
+    modules, no os.system/popen/exec*/spawn*/fork or sys.modules even through aliases;
   * the reference passes the hidden tests in the grading sandbox `--repeat` times (default 3), each with a
     different PYTHONHASHSEED; differing outcomes = flaky; the slowest run must stay under 5 seconds;
   * starting files (non-basic tasks) FAIL the hidden tests;
@@ -45,8 +46,26 @@ ID_RE = re.compile(r"[a-z][a-z0-9_]{2,63}")
 CATEGORIES = ("original", "basic", "debugging", "edge-cases", "adversarial", "multi-file", "regression")
 SCHEMAS = ("files", "legacy")
 BANNED_MODULES = {"random", "time", "socket", "urllib", "http", "requests", "uuid", "subprocess", "secrets", "ctypes",
-                  "ftplib", "smtplib", "asyncio", "threading", "multiprocessing"}
+                  "ftplib", "smtplib", "asyncio", "threading", "multiprocessing",
+                  # F-04 (review 3): dynamic import / code loading / process control
+                  "builtins", "importlib", "imp", "runpy", "code", "codeop", "pty", "pickle", "marshal", "shelve",
+                  "gc", "inspect", "signal", "telnetlib", "xmlrpc", "socketserver", "_thread", "pkgutil", "zipimport"}
 BANNED_ATTR_CALLS = {"now", "today", "utcnow"}
+BANNED_NAMES = {"__import__", "eval", "exec", "compile", "globals", "locals", "vars", "__builtins__", "breakpoint",
+                "__loader__", "__spec__"}
+# qualified names (after alias resolution) that are banned whether called or only referenced
+BANNED_QUALIFIED = ("os.system", "os.popen", "os.exec", "os.spawn", "os.fork", "os.forkpty", "os.posix_spawn",
+                    "os.kill", "os.killpg", "os.plock", "sys.modules", "sys.meta_path", "sys.path_hooks",
+                    "sys._getframe", "sys.settrace", "sys.setprofile", "sys.addaudithook", "sys.__dict__")
+# dunder attributes ordinary code uses; every other `x.__dunder__` access is rejected
+DUNDER_OK = {"__init__", "__name__", "__qualname__", "__doc__", "__module__", "__class__", "__repr__", "__str__",
+             "__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__", "__hash__", "__len__", "__iter__", "__next__",
+             "__enter__", "__exit__", "__contains__", "__getitem__", "__setitem__", "__delitem__", "__call__",
+             "__bool__", "__post_init__", "__slots__", "__version__", "__wrapped__", "__add__", "__sub__", "__mul__",
+             "__truediv__", "__floordiv__", "__mod__", "__neg__", "__abs__", "__format__", "__new__", "__annotations__",
+             "__file__", "__all__", "__setattr__", "__getattr__", "__delattr__", "__reduce__", "__copy__",
+             "__deepcopy__", "__fspath__", "__index__", "__int__", "__float__"}
+ATTR_FUNCS = {"getattr", "setattr", "delattr", "hasattr"}
 
 
 def sha256_file(p: Path) -> str:
@@ -64,44 +83,95 @@ def count_assertions(src: str) -> int:
     return n
 
 
+def _qualname(node, aliases: dict) -> str | None:
+    """`a.b.c` with `a` resolved through the module aliases ('os', 'os.path', 'os.system' ...), else None."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name) or node.id not in aliases:
+        return None
+    return ".".join([aliases[node.id]] + parts[::-1])
+
+
 def banned_uses(src: str) -> list[str]:
-    """Banned imports / calls found by parsing (aliases, multi-line and dynamic imports included)."""
+    """Strict policy for hidden tests, starting files and references, by parsing (F-04).
+
+    Rejects: banned modules (plain, aliased, `from`, dotted); `__import__`, eval/exec/compile, globals/locals/
+    vars and `__builtins__` used in any way (called, aliased or referenced); dunder attribute access outside
+    DUNDER_OK (`__dict__`, `__subclasses__`, `__globals__` ...); getattr/setattr/delattr/hasattr with a
+    non-literal name or on a module; process-control and interpreter-internals names such as os.system,
+    os.popen, os.exec*, os.spawn*, os.fork, sys.modules, referenced directly or through any chain of aliases
+    (`o = os; o.system`, `from os import popen as p`, `f = os.system`); .now()/.today(), time.* and random.*
+    calls. Module aliases propagate through plain assignments until nothing changes."""
     try:
         tree = ast.parse(src)
     except SyntaxError as exc:
         return [f"syntax error: {exc.msg}"]
     hits, aliases = [], {}
-    for node in ast.walk(tree):
+    nodes = list(ast.walk(tree))
+    for node in nodes:
         if isinstance(node, ast.Import):
             for a in node.names:
                 top = a.name.split(".")[0]
-                aliases[a.asname or top] = top
+                aliases[a.asname or top] = a.name if a.asname else top
                 if top in BANNED_MODULES:
                     hits.append(f"imports {top}")
-        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-            top = node.module.split(".")[0]
-            if top in BANNED_MODULES:
-                hits.append(f"imports {top}")
-            for a in node.names:
-                aliases[a.asname or a.name] = f"{top}.{a.name}"
-                if top == "datetime" and a.name in ("datetime", "date"):
-                    pass
-        elif isinstance(node, ast.Call):
-            f = node.func
-            name = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else "")
-            if name in ("__import__", "import_module") and node.args and isinstance(node.args[0], ast.Constant) \
-                    and isinstance(node.args[0].value, str) and node.args[0].value.split(".")[0] in BANNED_MODULES:
-                hits.append(f"imports {node.args[0].value.split('.')[0]} dynamically")
-            if isinstance(f, ast.Attribute) and f.attr in BANNED_ATTR_CALLS:
-                hits.append(f"calls .{f.attr}()")
-            if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name):
-                mod = aliases.get(f.value.id, f.value.id)
-                if mod == "time" and f.attr in ("time", "sleep", "monotonic", "perf_counter"):
-                    hits.append(f"calls time.{f.attr}()")
-                if mod == "random":
-                    hits.append(f"calls random.{f.attr}()")
-            if isinstance(f, ast.Name) and aliases.get(f.id, "").startswith(("time.", "random.")):
-                hits.append(f"calls {aliases[f.id]}()")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module:
+                top = node.module.split(".")[0]
+                if top in BANNED_MODULES:
+                    hits.append(f"imports {top}")
+                for a in node.names:
+                    aliases[a.asname or a.name] = f"{node.module}.{a.name}"
+                    if a.name in BANNED_NAMES:
+                        hits.append(f"imports {a.name}")
+    changed = True
+    while changed:                       # alias propagation: m = os; f = m.system; g = f
+        changed = False
+        for node in nodes:
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+                q = _qualname(node.value, aliases)
+                if q is None:
+                    continue
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for t in targets:
+                    if isinstance(t, ast.Name) and aliases.get(t.id) != q:
+                        aliases[t.id] = q
+                        changed = True
+    for node in nodes:
+        if isinstance(node, ast.Name) and node.id in BANNED_NAMES:
+            hits.append(f"uses {node.id}")
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("__") and node.attr.endswith("__") and node.attr not in DUNDER_OK:
+                hits.append(f"accesses .{node.attr}")
+            q = _qualname(node, aliases)
+            if q and q.startswith(BANNED_QUALIFIED):
+                hits.append(f"uses {q}")
+        # (a banned module always needs an import of it in the same source, which is reported above)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in aliases:
+            q = aliases[node.id]
+            if q.startswith(BANNED_QUALIFIED) or q.split(".")[-1] in BANNED_NAMES:
+                hits.append(f"uses {q}")
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        if isinstance(f, ast.Name) and f.id in ATTR_FUNCS:
+            if len(node.args) >= 2 and not (isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)):
+                hits.append(f"{f.id}() with a computed attribute name")
+            if node.args and (_qualname(node.args[0], aliases) is not None
+                              or (isinstance(node.args[0], ast.Name) and node.args[0].id in BANNED_NAMES)):
+                hits.append(f"{f.id}() on a module")
+        name = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else "")
+        if name in ("__import__", "import_module"):
+            hits.append("imports dynamically")
+        if isinstance(f, ast.Attribute) and f.attr in BANNED_ATTR_CALLS:
+            hits.append(f"calls .{f.attr}()")
+        q = _qualname(f, aliases)
+        if q and (q.startswith("time.") and q.split(".")[1] in ("time", "sleep", "monotonic", "perf_counter")):
+            hits.append(f"calls {q}()")
+        if q and q.startswith("random."):
+            hits.append(f"calls {q}()")
     return sorted(set(hits))
 
 

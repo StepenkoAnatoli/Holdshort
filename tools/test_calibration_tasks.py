@@ -471,7 +471,69 @@ class T6_Grading(unittest.TestCase):
 
 
 # ----------------------------------------------------------------------------------------------------------
-# Review 3 (GPT, on b21dd89): F-06 headroom-probe errors, F-07 grader pinned in the protocol.
+# Review 3 (GPT, on b21dd89): F-04 strict AST policy, F-06 headroom-probe errors, F-07 grader pinned in the protocol.
+DYNAMIC_VARIANTS = {
+    "builtins alias __import__": "import builtins as b\nload = b.__import__\nsocket = load('socket')\n",
+    "from builtins import __import__": "from builtins import __import__ as load\nload('socket')\n",
+    "plain builtins import": "import builtins\n",
+    "__import__ literal": "__import__('socket')\n",
+    "__import__ computed": "n = 'sock' + 'et'\n__import__(n)\n",
+    "__import__ via alias": "load = __import__\nload('os')\n",
+    "importlib alias": "import importlib as il\nil.import_module('socket')\n",
+    "from importlib import alias": "from importlib import import_module as im\nim('os')\n",
+    "importlib.util": "import importlib.util\n",
+    "importlib attribute alias": "import importlib\nf = importlib.import_module\nf('os')\n",
+    "getattr on __builtins__": "getattr(__builtins__, '__import__')('socket')\n",
+    "getattr on a module, computed name": "import os\ngetattr(os, 'sys' + 'tem')('true')\n",
+    "getattr on a module, variable name": "import os\nname = 'system'\ngetattr(os, name)('true')\n",
+    "getattr on a module, literal": "import os\ngetattr(os, 'system')('true')\n",
+    "getattr on a module alias": "import os\nm = os\ngetattr(m, 'system')\n",
+    "getattr with computed name": "x = object()\ngetattr(x, 'a' + 'b')\n",
+    "setattr on a module": "import os\nsetattr(os, 'sep', '|')\n",
+    "eval": "eval(\"__import__('socket')\")\n",
+    "exec": "exec('import socket')\n",
+    "compile": "code = compile('import socket', 'x', 'exec')\n",
+    "eval through an alias": "e = eval\ne('1')\n",
+    "globals()": "globals()['__builtins__']\n",
+    "vars() of a module": "import os\nvars(os)['system']\n",
+    "locals()": "locals()\n",
+    "os alias then system": "import os\no = os\no.system('true')\n",
+    "os.system reference": "import os\nf = os.system\n",
+    "os.popen through from-import": "from os import popen as p\np('true')\n",
+    "sys.modules": "import sys\nsys.modules['socket']\n",
+    "module __dict__": "import os\nos.__dict__['system']\n",
+    "__subclasses__ walk": "().__class__.__base__.__subclasses__()\n",
+    "__builtins__ name": "b = __builtins__\n",
+    "socket via alias chain": "import socket as s\nt = s\nt.socket()\n",
+}
+
+
+class T7_StrictAstPolicy(unittest.TestCase):
+    def test_every_dynamic_import_exec_and_alias_variant_is_rejected(self):
+        for name, src in DYNAMIC_VARIANTS.items():
+            with self.subTest(variant=name):
+                self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+
+    def test_ordinary_test_and_solution_code_is_still_accepted(self):
+        src = ("import os, json, re, tempfile, shutil, hashlib, datetime, copy, unittest\n"
+               "from unittest import mock\n"
+               "from collections import Counter\n"
+               "class P:\n"
+               "    def __init__(self, x):\n"
+               "        super().__init__()\n"
+               "        self.x = x\n"
+               "    def __repr__(self): return f'P({self.x})'\n"
+               "p = P(1)\n"
+               "v = getattr(p, 'x', None)\n"
+               "setattr(p, 'x', 2)\n"
+               "hasattr(p, 'y')\n"
+               "d = tempfile.mkdtemp(); shutil.rmtree(d)\n"
+               "os.path.join('a', 'b'); os.listdir('.'); os.environ.get('HOME')\n"
+               "if __name__ == '__main__':\n"
+               "    unittest.main()\n")
+        self.assertEqual(V.banned_uses(src), [])
+
+
 class T8_HeadroomProbe(unittest.TestCase):
     def test_probe_provider_errors_are_invalid_runs(self):
         p = json.loads((TASKS / "PROTOCOL-66.json").read_text())

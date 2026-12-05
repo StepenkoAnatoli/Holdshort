@@ -35,15 +35,29 @@ hidden tests fail **every** overlay.
 
 ## Grading
 
-All candidate code (replies, references, starting files, overlays) runs in `hosts/grok/sandbox_grade.py`: bubblewrap
-with new user/PID/network/IPC/UTS/cgroup namespaces, read-only `/usr` and root, a private `/tmp`, one disposable
-workspace at `/work`, rlimits (CPU 20 s, address space 2 GiB, file size 32 MiB, 256 files, no core dumps, a process
-cap) and a whole-tree kill on timeout. The hidden tests reach the harness over stdin and are never written to disk.
-The result is an HMAC-authenticated per-test record; the exit code is never used. Outcomes: `pass`, `model-failure`,
-`security-failure`, `invalid-run` (sandbox unavailable = `invalid-run`, fail closed).
+All candidate code (replies, references, starting files, overlays) runs in `hosts/grok/sandbox_grade.py`, which uses
+two bubblewrap sandboxes (new user/PID/network/IPC/UTS/cgroup namespaces, read-only system, no `/proc`):
+
+- the **executor** is the only process that runs candidate code. A seccomp filter installed before the candidate is
+  imported kills it on network sockets, fork/exec, non-thread clone, ptrace, process_vm_*, mount/namespace calls,
+  bpf, io_uring and similar; rlimits (CPU 20 s, address space 2 GiB, file size 32 MiB, 256 files, no core dumps, a
+  process cap) and a whole-tree kill apply. It holds no hidden test, expected value, key or verdict;
+- the **trusted runner** receives the hidden tests over stdin (never written to disk), never imports candidate code
+  (candidate modules are proxies), and evaluates every assertion on observations (return values, exception types
+  and arguments, output, warnings, shared-input contents) returned over a size-limited, schema-checked JSON
+  channel. Both see the same `/work` and `/tmp`; hidden tests may use `holdshort_grade.watch_fs()` (inotify
+  observation of `/work` and `/tmp` from the runner).
+
+The grade comes from one HMAC-authenticated final record (a dict of per-test outcomes) written by the runner; the
+exit code is never used. Outcomes: `pass`, `model-failure`, `security-failure` (the candidate process broke the
+channel protocol), `invalid-run` (sandbox unavailable, no runner record or the candidate process never started;
+fail closed).
 
 Validator rules (same for both schemas): hashes; unique ids; >= 6 assertion call sites (AST; a structural minimum,
-not a coverage claim); no network/time/randomness/subprocess imports (AST, aliases and dynamic imports included);
+not a coverage claim); a strict AST policy (no network/time/randomness/subprocess/dynamic-import modules, no
+`__import__`/eval/exec/compile/globals/locals/vars/`__builtins__`, no non-allowlisted dunder attributes, no
+getattr-family calls with computed names or on modules, no os.system/popen/exec*/spawn*/fork or sys.modules, all
+through aliases);
 the reference passes 3 times with different `PYTHONHASHSEED` values (different outcomes = flaky) in under 5 s;
 starting files fail; regression visible tests pass on start and reference; every overlay fails; multi-file
 references change >= 2 files.
