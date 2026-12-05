@@ -22,7 +22,10 @@ Sanitized evidence for branch `feat/grok-openrouter-real-dispatch`. Times are As
 | `f469dbc` | Review 4 F-07: seccomp BPF interpreter test, live kill tests, wider start-up probe |
 | `7baddf3` | Review 4 F-06: complete paid-run execution path pinned; real runs only through `calibrate66.py` |
 | `6976dc0` | Follow-up: the forbidden-system-call reason survived only ~2 runs in 3 (race with the process-tree kill) |
-| this commit | Review 4 evidence (review 4, grader-v4 validation, hashes; no code change) |
+| `fe8a7f6` | Review 4 evidence (review 4, grader-v4 validation, hashes; no code change) |
+| `559c77e` | Review 5 N-03: spend-ledger settlements / reservations must be exact non-negative integers (settle() and _verify()); PROTOCOL-66 v4 |
+| `46e2e5f` | Review 5 N-01 / N-02: recursive structural comparison of candidate values with expected values (no candidate `__eq__` / `__ne__` / `__hash__` at any depth); tuple / frozenset identity, a cycle through a tuple is a deterministic error |
+| this commit | Review 5 evidence (review 5, grader-v5 validation, hashes; no code change) |
 
 ## Paid runs (both before the sandbox and privatization fixes)
 
@@ -46,6 +49,7 @@ Those calibration labels came from the old, unsandboxed grader with hidden tests
 | `private-manifest-summary.json` | Private folder path, artifact counts, MANIFEST.json and PROTOCOL-66.json sha256 |
 | `regrade/README.md` | Re-grade summary of saved outputs with the new sandbox grader |
 | `regrade/regrade.json` | Re-grade raw results |
+| `reviews/fe8a7f6-sandbox-review.txt` | External (GPT) review 5 of fe8a7f6 (two parts; line-number prefixes and a 'continue?' marker removed); checked line by line against the private folder, nothing redacted; findings N-01..N-03 addressed in 559c77e and 46e2e5f |
 | `reviews/b2c1ab4-sandbox-review.txt` | External (GPT) review 4 of b2c1ab4 (grader, IPC, environment, validator, pinning); checked line by line against the private folder, nothing redacted; findings F-01..F-07 addressed in f5f79f5..6976dc0 |
 | `reviews/b21dd89-sandbox-review.txt` | External (GPT) review 3 of b21dd89 (grader, confidentiality, protocol, evidence); checked against the private folder, nothing to redact; findings F-01..F-08 addressed in b7dfe04, bd8ce11 and this commit |
 | `reviews/calibration-set-review.txt` | SUPERSEDED. External (GPT) calibration-set review of 3990656; 4 quoted lines of an old reference solution redacted (sha256 noted inline) |
@@ -104,14 +108,19 @@ Those calibration labels came from the old, unsandboxed grader with hidden tests
 | `validation-grader-v4/validate_calibration_tasks-repeat3.txt`, `refs-and-overlays-summary.json` | 66 references pass x3; 38 overlays all fail (6976dc0) |
 | `validation-grader-v4/green-test_grading_sandbox.txt`, `green-test_calibration_tasks.txt` | 46 and 44 tests OK |
 | `validation-grader-v4/regrade-txn-report.json` | The two saved txn-report answers re-graded: both pass |
+| `validation-grader-v5/red-N01-N02-S27-S28-on-fe8a7f6.txt`, `red-N03-on-fe8a7f6.txt` | RED on fe8a7f6: nested-equality attacks (S27), tuple identity (S28) and negative settlements |
+| `validation-grader-v5/always-equal-probe-flat-46e2e5f.json`, `always-equal-probe-nested-46e2e5f.json` | Universal AlwaysEqual candidate and a nested variant (container subclasses holding AlwaysEqual elements, keys, values) over all 66 tasks: 0/66 each (the nested variant also scored 0/66 on fe8a7f6, so those tasks never exposed the defect; S27 is the red proof) |
+| `validation-grader-v5/validate_calibration_tasks-repeat3.txt`, `refs-and-overlays-summary.json` | 66 references pass x3; 38 overlays all fail (46e2e5f) |
+| `validation-grader-v5/green-test_*.txt` | test_grading_sandbox 52, test_calibration_tasks 44, test_grok_openrouter 20: all OK, 0 skipped (the live seccomp / process tests ran) |
+| `validation-grader-v5/regrade-txn-report.json` | The two saved txn-report answers re-graded: both pass |
 
 ## Grader (b7dfe04 onward) and its limits
 
-Two processes in separate bubblewrap sandboxes. The **executor** is the only process that runs candidate code: no network, no `/proc`, read-only system, a seccomp filter (installed before the candidate is imported) that kills it on network sockets, fork/exec, non-thread clone, ptrace, process_vm_*, mount/namespace calls, bpf and io_uring, plus rlimits. It holds no hidden test, expected value, key or verdict. The **trusted runner** gets the hidden tests on stdin, never imports candidate code (candidate modules are proxies) and evaluates every assertion on observations returned over a size-limited, schema-checked tagged-JSON channel. The grade is one HMAC-authenticated final record from the runner (a dict of per-test outcomes); the HMAC is defence in depth, since the trust comes from the record being written by a process that runs no candidate code. From 6976dc0 the whole paid-run path (`openrouter_calibrate.py`, `openrouter.py`, `sandbox_grade.py`, `calibration_store.py`) is pinned in PROTOCOL-66 v3 (`execution-path-sha256`); a real run starts only through `hosts/grok/calibrate66.py`, which holds the protocol sha256 and executes the bytes it verified. The launcher is the trust root and cannot pin itself.
+Two processes in separate bubblewrap sandboxes. The **executor** is the only process that runs candidate code: no network, no `/proc`, read-only system, a seccomp filter (installed before the candidate is imported) that kills it on network sockets, fork/exec, non-thread clone, ptrace, process_vm_*, mount/namespace calls, bpf and io_uring, plus rlimits. It holds no hidden test, expected value, key or verdict. The **trusted runner** gets the hidden tests on stdin, never imports candidate code (candidate modules are proxies) and evaluates every assertion on observations returned over a size-limited, schema-checked tagged-JSON channel. The grade is one HMAC-authenticated final record from the runner (a dict of per-test outcomes); the HMAC is defence in depth, since the trust comes from the record being written by a process that runs no candidate code. From 6976dc0 the whole paid-run path (`openrouter_calibrate.py`, `openrouter.py`, `sandbox_grade.py`, `calibration_store.py`) is pinned in PROTOCOL-66 v4 (`execution-path-sha256`); a real run starts only through `hosts/grok/calibrate66.py`, which holds the protocol sha256 and executes the bytes it verified. The launcher is the trust root and cannot pin itself.
 
 Remaining limits (stated, not fixed):
 - Test **inputs** (call arguments, item keys, values set with mock.patch on candidate objects, files a test writes to `/work` or `/tmp`) enter the executor by design; expected values used only in assertions do not.
-- Equality of a candidate object with an expected value uses its builtin data value (a `list` / `dict` / `str` base), not its `__eq__`; candidate-vs-candidate uses the candidate's own `__eq__`. Containers the candidate returns are snapshots (identity and cycles inside one returned value are kept; identity across separate calls is not).
+- A candidate value compared with an expected value is compared structurally and recursively by the trusted comparison (builtin containers and scalars read through the builtin slots; no candidate `__eq__` / `__ne__` / `__hash__` at any depth; an unknown object equals nothing in runner data); candidate-vs-candidate uses the candidate's own `__eq__`. A candidate object's `__hash__` runs once, when it is handed to the runner. `OrderedDict` order is respected; other mapping / set types compare as dict / set. Containers the candidate returns are snapshots (identity of lists / dicts / sets / bytearrays / tuples / frozensets, and cycles through mutable containers, inside one returned value are kept; identity across separate calls is not; a cycle through a tuple or frozenset cannot be rebuilt and is an error in the candidate call).
 - The runner never inherits the candidate's environment; the candidate's own is visible to hidden tests as `holdshort_grade.candidate_environ()`.
 - Network or process creation kills the executor; the remaining tests then error (`model-failure`, detail "forbidden system call"), not `security-failure`.
 - File-system side effects are observed by the runner (inotify on `/work` and `/tmp` plus listdir); other paths are read-only or private to the executor's mount namespace.
