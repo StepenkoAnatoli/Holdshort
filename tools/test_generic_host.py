@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import subprocess
 import importlib.util
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -20,6 +23,24 @@ def _load(path: Path, name: str):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+
+LINUX = sys.platform.startswith("linux")
+
+
+def _proc_alive(pid: int) -> bool:
+    if LINUX:
+        try:
+            st = Path(f"/proc/{pid}/stat").read_text()
+            return st[st.rindex(")") + 2] != "Z"
+        except OSError:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
 
 
 class GenericHostSmoke(unittest.TestCase):
@@ -73,6 +94,10 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertIn("Isolation:         none", proc.stdout)
         self.assertIn("HumanGate:         none", proc.stdout)
         self.assertIn("No dispatch. grok-4 and grok-3 are not eligible.", proc.stdout)
+        self.assertIn(
+            "FirstFailingGate:  Gate 1 (permissions/privacy): no authorization in host policy",
+            proc.stdout,
+        )
         self.assertNotIn("host_watchdog:", proc.stdout)
         self.assertNotIn("Supervise demo", proc.stdout)
 
@@ -253,6 +278,156 @@ class GenericHostSmoke(unittest.TestCase):
                          "No dispatch. grok-4 and grok-3 are not eligible.")
         self.assertEqual(grok.ineligible_closing_line(["a", "b", "c"]),
                          "No dispatch. a, b, and c are not eligible.")
+
+    def test_grok_first_failing_gate_is_gate1_when_policy_is_unusable(self):
+        grok = _load(GROK_ROUTE, "grok_route")
+        self.assertIn(
+            "Gate 1 (permissions/privacy): host policy is missing or invalid",
+            grok.first_failing_gate_line(None, "host policy missing"),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "nope.json"
+            proc = subprocess.run(
+                [sys.executable, str(GROK_ROUTE), "--policy", str(missing)],
+                capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            "FirstFailingGate:  Gate 1 (permissions/privacy): host policy is missing or invalid",
+            proc.stdout,
+        )
+
+    def test_grok_first_failing_gate_is_gate1_when_authorization_is_missing(self):
+        policy = self._template_policy()
+        grok = _load(GROK_ROUTE, "grok_route")
+        line = grok.first_failing_gate_line(policy)
+        self.assertIn("Gate 1 (permissions/privacy): no authorization in host policy", line)
+        proc = self._run_grok_route_with_policy(policy)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("FirstFailingGate:  Gate 1 (permissions/privacy): no authorization in host policy", proc.stdout)
+        self.assertIn("presence check only", proc.stdout)
+
+    def test_grok_first_failing_gate_is_gate2_when_only_fingerprints_are_missing(self):
+        policy = self._template_policy()
+        policy["authorization"] = {"destinations": ["example"]}
+        # prices/allowances also missing; first failing gate must still be Gate 2
+        # once authorization is present? NO - user said: if authorization is present
+        # but fingerprints/evidence are missing, that is Gate 2.
+        # Even if prices also missing, Gate 2 comes first in spec order after Gate 1.
+        grok = _load(GROK_ROUTE, "grok_route")
+        line = grok.first_failing_gate_line(policy)
+        self.assertIn("Gate 2 (capabilities): no capability fingerprints in host policy", line)
+        self.assertNotIn("Gate 1 (permissions/privacy)", line)
+        self.assertNotIn("Gate 4", line)
+        proc = self._run_grok_route_with_policy(policy)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("FirstFailingGate:  Gate 2 (capabilities): no capability fingerprints in host policy", proc.stdout)
+
+    def test_grok_first_failing_gate_is_gate4_when_prices_or_allowances_are_missing(self):
+        grok = _load(GROK_ROUTE, "grok_route")
+        base = self._template_policy()
+        base["authorization"] = {"destinations": ["example"]}
+        base["profiles"] = [{
+            "id": "grok-4",
+            "model": "grok-4",
+            "evidence": {"note": "not real qualification evidence"},
+            "qualified-for": ["example"],
+        }]
+        for missing in ("prices", "allowances"):
+            with self.subTest(missing=missing):
+                policy = json.loads(json.dumps(base))
+                if missing == "prices":
+                    policy["usage-windows"] = {"remaining": "unknown"}
+                else:
+                    policy["prices"] = {"grok-4": {"note": "not a real price list"}}
+                line = grok.first_failing_gate_line(policy)
+                self.assertIn("Gate 4 (affordability):", line)
+                self.assertNotIn("Gate 1 (permissions/privacy)", line)
+                self.assertNotIn("Gate 2 (capabilities)", line)
+                proc = self._run_grok_route_with_policy(policy)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("FirstFailingGate:  Gate 4 (affordability):", proc.stdout)
+
+    def test_grok_first_failing_gate_not_evaluated_when_presence_checks_pass(self):
+        grok = _load(GROK_ROUTE, "grok_route")
+        policy = {
+            "host": "grok",
+            "authorization": {"destinations": ["example"]},
+            "prices": {"grok-4": {"note": "not a real price list"}},
+            "usage-windows": {"remaining": "unknown"},
+            "profiles": [{
+                "id": "grok-4",
+                "model": "grok-4",
+                "evidence": {"note": "not real qualification evidence"},
+                "qualified-for": ["example"],
+            }],
+        }
+        line = grok.first_failing_gate_line(policy)
+        self.assertIn("not evaluated", line)
+        self.assertIn("presence checks passed", line)
+        assessment = grok.assess_policy(policy)
+        self.assertEqual(assessment["route"], "blocked")
+        self.assertFalse(assessment["candidates"][0]["eligible"])
+
+    def test_grok_route_oversized_policy_is_blocked_and_nonzero(self):
+        grok = _load(GROK_ROUTE, "grok_route")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "huge.json"
+            path.write_bytes(b"x" * (grok.POLICY_MAX_BYTES + 1))
+            proc = subprocess.run(
+                [sys.executable, str(GROK_ROUTE), "--policy", str(path)],
+                capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        combined = proc.stdout + proc.stderr
+        self.assertNotIn("Traceback", combined)
+        self.assertIn("exceeds", proc.stdout)
+        self.assertIn("Route:             blocked", proc.stdout)
+        self.assertIn("Advisory: recommendation only — no dispatch performed or claimed", proc.stdout)
+        self.assertIn("FirstFailingGate:  Gate 1 (permissions/privacy): host policy is missing or invalid", proc.stdout)
+        self.assertIn("No dispatch. No profile is eligible.", proc.stdout)
+
+    def test_grok_route_deeply_nested_policy_is_blocked_and_nonzero(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "deep.json"
+            path.write_text("[" * 20000 + "0" + "]" * 20000, encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(GROK_ROUTE), "--policy", str(path)],
+                capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        combined = proc.stdout + proc.stderr
+        self.assertNotIn("Traceback", combined)
+        self.assertNotIn("RecursionError", combined)
+        self.assertIn("too deeply nested", proc.stdout)
+        self.assertIn("Route:             blocked", proc.stdout)
+        self.assertIn("Advisory: recommendation only — no dispatch performed or claimed", proc.stdout)
+        self.assertIn("FirstFailingGate:  Gate 1 (permissions/privacy): host policy is missing or invalid", proc.stdout)
+        self.assertIn("No dispatch. No profile is eligible.", proc.stdout)
+
+    @unittest.skipUnless(LINUX, "normal-exit descendant cleanup is verified through the Linux subreaper")
+    def test_grok_supervise_cleanup_on_exit_kills_a_background_child(self):
+        grok = _load(GROK_ROUTE, "grok_route")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            pidfile = td_path / "child.pid"
+            state = td_path / "state.json"
+            cmd = ["sh", "-c", f"sleep 317 >/dev/null 2>&1 & echo $! > '{pidfile}'"]
+            pid = None
+            try:
+                rc = grok.supervise(cmd, "grok-cleanup-test", state, timeout=30)
+                self.assertEqual(rc, 0)
+                self.assertTrue(pidfile.is_file(), "the command did not record the background pid")
+                pid = int(pidfile.read_text().strip())
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and _proc_alive(pid):
+                    time.sleep(0.05)
+                self.assertFalse(_proc_alive(pid), f"background child {pid} still running after supervise()")
+            finally:
+                if pidfile.is_file():
+                    try:
+                        pid = int(pidfile.read_text().strip())
+                    except ValueError:
+                        pid = None
+                if pid and _proc_alive(pid):
+                    os.kill(pid, signal.SIGKILL)
 
 
 if __name__ == "__main__":

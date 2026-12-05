@@ -17,6 +17,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOOLS = REPO_ROOT / "tools"
 DEFAULT_POLICY = Path(__file__).resolve().parent / "host-policy.json"
+POLICY_MAX_BYTES = 1024 * 1024
 
 # Inputs the skill requires before any candidate can be eligible. This
 # skeleton never invents them, and never treats a profile as eligible.
@@ -61,6 +62,7 @@ def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30) 
             str(state),
             "--timeout",
             str(timeout),
+            "--cleanup-on-exit",
             "--",
             *command,
         ]
@@ -86,11 +88,21 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
     if not path.is_file():
         return None, f"host policy missing: {path}"
     try:
+        size = path.stat().st_size
+    except OSError as exc:
+        return None, f"host policy unreadable: {path}: {exc}"
+    if size > POLICY_MAX_BYTES:
+        return None, (
+            f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path} ({size} bytes)"
+        )
+    try:
         policy = json.loads(path.read_text(encoding="utf-8"))
     except OSError as exc:
         return None, f"host policy unreadable: {path}: {exc}"
     except UnicodeError as exc:
         return None, f"host policy is not valid UTF-8: {path}: {exc}"
+    except RecursionError as exc:
+        return None, f"host policy is too deeply nested: {path}: {exc}"
     except json.JSONDecodeError as exc:
         return None, f"host policy is not valid JSON: {path}: {exc}"
     if not isinstance(policy, dict):
@@ -160,6 +172,7 @@ def assess_policy(policy: dict) -> dict:
         "candidates": candidates,
         "route": "blocked",
         "advisory": True,
+        "first_failing_gate_line": first_failing_gate_line(policy, None),
     }
 
 
@@ -173,6 +186,34 @@ def ineligible_closing_line(profile_ids: list[str]) -> str:
     if len(profile_ids) == 2:
         return f"No dispatch. {profile_ids[0]} and {profile_ids[1]} are not eligible."
     return f"No dispatch. {', '.join(profile_ids[:-1])}, and {profile_ids[-1]} are not eligible."
+
+
+
+def first_failing_gate_line(policy: dict | None, policy_error: str | None = None) -> str:
+    """Presence-based first failing gate. This skeleton does not apply Gates 1-5.
+
+    Spec order (SKILL.md / spec-v2.md §4): Gate 1, then 2, then 4 for the
+    host-input fields this adapter can see. There is no FirstFailingGate
+    key in the §9 decision block; this is a reason line after it.
+    """
+    note = " (presence check only; this skeleton does not apply Gates 1-5)"
+    if policy_error or policy is None:
+        body = "Gate 1 (permissions/privacy): host policy is missing or invalid"
+    else:
+        missing = missing_host_inputs(policy)
+        if "authorization" in missing:
+            body = "Gate 1 (permissions/privacy): no authorization in host policy"
+        elif "capability fingerprints" in missing:
+            body = "Gate 2 (capabilities): no capability fingerprints in host policy"
+        elif "prices" in missing or "remaining allowances" in missing:
+            bits = [m for m in ("prices", "remaining allowances") if m in missing]
+            body = "Gate 4 (affordability): no " + " or ".join(bits) + " in host policy"
+        else:
+            return (
+                "FirstFailingGate:  not evaluated — this skeleton does not apply "
+                "Gates 1-5 (presence checks passed)"
+            )
+    return "FirstFailingGate:  " + body + note
 
 
 def print_assessment(assessment: dict | None, policy_error: str | None) -> None:
@@ -194,6 +235,7 @@ def print_assessment(assessment: dict | None, policy_error: str | None) -> None:
         print("Uncertainty:       host policy is missing or invalid; no task brief provided")
         print("Advisory: recommendation only — no dispatch performed or claimed")
         print(ineligible_closing_line([]))
+        print(first_failing_gate_line(None, policy_error))
         print("Execution blocker: host policy is missing or invalid.")
         return
 
@@ -232,6 +274,7 @@ def print_assessment(assessment: dict | None, policy_error: str | None) -> None:
     print("Uncertainty:       " + "; ".join(uncertainty))
     print("Advisory: recommendation only — no dispatch performed or claimed")
     print(ineligible_closing_line([c["id"] for c in assessment["candidates"]]))
+    print(assessment["first_failing_gate_line"])
 
 
 def run_supervise_demo() -> int:
