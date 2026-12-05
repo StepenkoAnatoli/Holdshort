@@ -15,6 +15,13 @@ ROUTE = ROOT / "hosts" / "generic" / "route.py"
 GROK_ROUTE = ROOT / "hosts" / "grok" / "route.py"
 
 
+def _load(path: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class GenericHostSmoke(unittest.TestCase):
     def test_templates_and_qualification_helper_import_without_running(self):
         paths = ("hosts/generic/route.py", "hosts/generic/full_loop.py",
@@ -55,10 +62,88 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("Grok / xAI host adapter skeleton", proc.stdout)
         self.assertIn("skill(s) validated", proc.stdout)  # it runs the policy check, as the generic one does
+        self.assertIn("Route:             blocked", proc.stdout)
+        self.assertIn("Advisory: recommendation only — no dispatch performed or claimed", proc.stdout)
+        self.assertIn("No dispatch.", proc.stdout)
+        self.assertIn("grok-3", proc.stdout)
+        self.assertIn("grok-4", proc.stdout)
+        self.assertIn("not eligible", proc.stdout)
+        self.assertIn("this file is a template only", proc.stdout)
+        self.assertNotIn("host_watchdog:", proc.stdout)
+        self.assertNotIn("Supervise demo", proc.stdout)
 
     def test_grok_host_policy_is_json_naming_its_host(self):
         policy = json.loads((ROOT / "hosts" / "grok" / "host-policy.json").read_text(encoding="utf-8"))
         self.assertEqual(policy["host"], "grok")
+
+    def test_grok_supervise_demo_runs_a_local_command_without_dispatching(self):
+        proc = subprocess.run(
+            [sys.executable, str(GROK_ROUTE), "--supervise-demo"],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("Supervise demo (local host_watchdog only; not a model dispatch)", proc.stdout)
+        self.assertIn("host_watchdog:", proc.stdout)
+        self.assertIn("grok-supervise-demo", proc.stdout)
+        self.assertIn("supervise rc=0", proc.stdout)
+        self.assertIn("Route:             blocked", proc.stdout)
+        self.assertIn("Advisory: recommendation only — no dispatch performed or claimed", proc.stdout)
+        self.assertIn("No dispatch.", proc.stdout)
+        self.assertNotIn("dispatched", proc.stdout.lower())
+
+    def test_grok_route_missing_policy_is_blocked_and_nonzero(self):
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "no-such-policy.json"
+            proc = subprocess.run(
+                [sys.executable, str(GROK_ROUTE), "--policy", str(missing)],
+                capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("host policy missing", proc.stdout)
+        self.assertIn("Route:             blocked", proc.stdout)
+        self.assertIn("Advisory: recommendation only — no dispatch performed or claimed", proc.stdout)
+        self.assertIn("Execution blocker:", proc.stdout)
+        self.assertIn("No dispatch.", proc.stdout)
+
+    def test_grok_route_invalid_policy_is_blocked_and_nonzero(self):
+        with tempfile.TemporaryDirectory() as td:
+            bogus = Path(td) / "bad.json"
+            bogus.write_text("not json", encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(GROK_ROUTE), "--policy", str(bogus)],
+                capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("not valid JSON", proc.stdout)
+        self.assertIn("Route:             blocked", proc.stdout)
+        self.assertIn("Advisory: recommendation only — no dispatch performed or claimed", proc.stdout)
+        self.assertIn("No dispatch.", proc.stdout)
+
+    def test_grok_assessment_never_marks_a_profile_eligible(self):
+        grok = _load(GROK_ROUTE, "grok_route")
+        template = json.loads((ROOT / "hosts" / "grok" / "host-policy.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            grok.missing_host_inputs(template),
+            ["authorization", "prices", "remaining allowances", "capability fingerprints"],
+        )
+        for candidate in grok.assess_policy(template)["candidates"]:
+            self.assertFalse(candidate["eligible"])
+        filled = {
+            "host": "grok",
+            "authorization": {"destinations": ["example"]},
+            "prices": {"grok-4": {"note": "not a real price list"}},
+            "usage-windows": {"remaining": "unknown"},
+            "profiles": [
+                {
+                    "id": "grok-4",
+                    "model": "grok-4",
+                    "evidence": {"note": "not real qualification evidence"},
+                    "qualified-for": ["example"],
+                }
+            ],
+        }
+        self.assertEqual(grok.missing_host_inputs(filled), [])
+        assessment = grok.assess_policy(filled)
+        self.assertEqual(assessment["route"], "blocked")
+        self.assertTrue(assessment["advisory"])
+        self.assertEqual([c["eligible"] for c in assessment["candidates"]], [False])
 
 
 if __name__ == "__main__":
