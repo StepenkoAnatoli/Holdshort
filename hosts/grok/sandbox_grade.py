@@ -20,7 +20,13 @@ Architecture (review 3, F-01/F-02/F-05): two processes, each in its own bubblewr
             expected value) is evaluated in the runner (review 6 G-01 / G-02): the executor sends a plain-data
             snapshot of the candidate value (builtin containers and scalars read through the builtin slots, any
             other object an opaque handle that equals nothing in runner data) and the runner compares it with its
-            own value; an expected value is never sent to the executor. A forged snapshot can only describe data
+            own value; an expected value is never sent to the executor, including as the operand of `in` (review 7):
+            membership of a runner value is decided in the runner from the snapshot of a builtin
+            container, or by enumerating the object (`__iter__`, then `keys()`) and comparing each
+            element here; a non-enumerable candidate object is a deterministic error (`model-failure`),
+            never a pass, and the operand is never sent. Snapshots are untrusted executor output: a
+            forged or malformed node is unequal (or a protocol violation if it cannot be decoded) and
+            cannot match an expected value it does not name. A forged snapshot can only describe data
             the candidate already knows. A candidate object's own hash is its __hash__ value computed once, when
             it is handed to the runner.
 
@@ -52,7 +58,7 @@ candidate_environ(): the candidate's environment mirror).
 Faking a pass therefore requires producing the expected observations: the expected values, the hidden test
 source, the result key and the verdict never enter the executor. Inputs the tests pass to candidate code
 (call arguments, item keys, attribute values set with mock.patch) do enter it, by design; the member of a
-membership test does not (a candidate container is iterated in the runner). In legacy tasks the candidate's
+membership test does not (a candidate container is enumerated in the runner). In legacy tasks the candidate's
 names are copied into the hidden test's namespace, except names that are builtins.
 
 The runner reports one final record authenticated with HMAC-SHA256 and a nonce on a descriptor the executor
@@ -692,7 +698,8 @@ _SNAP_MAX_NODES = 200000
 
 def _snapshot(x):
     """A plain-data structural snapshot of a candidate value for the trusted runner (review 6 G-01 / G-02). The
-    runner, not this process, compares it with its expected values; no expected value ever comes here. Builtin
+    runner, not this process, compares it with its expected values and treats the snapshot as untrusted (a
+    forged or malformed node is unequal); no expected value ever comes here. Builtin
     containers and scalars (and subclasses) are read through the builtin type's own slots; any other object becomes
     an opaque reference ["ref", obj] that equals nothing in runner data. Nodes:
     ["s", scalar] | ["seq", "tuple"|"list"|"deque", [nodes]] | ["map", ordered, [[k, v], ...]] | ["set", [nodes]]
@@ -1129,12 +1136,33 @@ def _candidate_equals(ref, other):
     return _snap_eq(snap, other, _snap_nodes(snap), set())
 
 
+def _enumerate_candidate_members(ref):
+    """Items of a candidate object, for membership of a runner value (review 7). The operand is never sent.
+    Builtin containers are handled by their snapshot; this path tries __iter__, then keys() (mapping protocol).
+    None means the object cannot be enumerated and membership must be refused."""
+    try:
+        it = iter(ref)
+    except TypeError:
+        it = None
+    if it is not None:
+        return list(it)
+    try:
+        keys = ref.keys
+    except AttributeError:
+        return None
+    try:
+        return list(keys())
+    except TypeError:
+        return None
+
+
 class RemoteRef:
     """An executor object. Equality against another candidate object is an "eq" request (the candidate's own
     __eq__, evaluated in the executor). Equality against a value owned by this runner (an expected value) is
     evaluated HERE (review 6 G-01 / G-02): the executor sends a plain-data snapshot of the candidate value (builtin
     slots only; other objects are opaque references that equal nothing in runner data) and the runner compares it
-    with its own value, so no expected value is ever sent to the executor and no candidate code takes part.
+    with its own value, so no expected value is ever sent to the executor (including as the operand of `in`)
+    and no candidate code takes part. Snapshots are untrusted: a forged node cannot match a value it does not name.
     Hashing uses the candidate's __hash__ value computed in the executor when the object was first sent (None:
     unhashable). Only while a message is being decoded (no request possible) is equality handle identity."""
     __slots__ = ("_h", "_ty", "_hs")
@@ -1187,30 +1215,30 @@ class RemoteRef:
         self._op("delitem", CODEC.enc(k))
 
     def __contains__(self, v):
-        if type(v) is not RemoteRef:
-            # membership of a runner value is decided here (review 6 G-02): a builtin container is compared through
-            # its snapshot; any other candidate object is iterated and each element compared here
-            snap = self._op("snap")
-            if type(snap) is list and snap and snap[0] in ("seq", "set", "map"):
-                nodes = _snap_nodes(snap)
-                body = snap[2] if snap[0] in ("seq", "map") else snap[1]
-                if type(body) is not list:
-                    return False
-                elems = [p[0] for p in body if type(p) is list and len(p) == 2] if snap[0] == "map" else body
-                return any(_snap_eq(e, v, nodes, set()) for e in elems)
-            # any other candidate object, a candidate-defined container class with its own __contains__ included,
-            # is iterated and each element compared here: the member (often an expected value) is never sent to
-            # candidate code (review of PR #186, finding 5). Such a class is graded by what it iterates; one that
-            # cannot be iterated makes the membership test an error, never a pass.
-            for item in self:
-                if item is v or (type(item) is RemoteRef and _candidate_equals(item, v)) or (
-                        type(item) is not RemoteRef and item == v):
-                    return True
-            return False
-        r = self._op("contains", CODEC.enc(v))
-        if type(r) is not bool:
-            raise TypeError("bad __contains__ from candidate code")
-        return r
+        if type(v) is RemoteRef:
+            r = self._op("contains", CODEC.enc(v))
+            if type(r) is not bool:
+                raise TypeError("bad __contains__ from candidate code")
+            return r
+        # runner-owned operand: never sent (review 7). A builtin container is compared through its snapshot;
+        # any other candidate object is enumerated (__iter__, then keys()) and each element compared here.
+        # A non-enumerable candidate object is a deterministic error, not a pass.
+        snap = self._op("snap")
+        if type(snap) is list and snap and snap[0] in ("seq", "set", "map"):
+            nodes = _snap_nodes(snap)
+            body = snap[2] if snap[0] in ("seq", "map") else snap[1]
+            if type(body) is not list:
+                return False
+            elems = [p[0] for p in body if type(p) is list and len(p) == 2] if snap[0] == "map" else body
+            return any(_snap_eq(e, v, nodes, set()) for e in elems)
+        items = _enumerate_candidate_members(self)
+        if items is None:
+            raise TypeError("membership of a runner value in a non-enumerable candidate object is refused")
+        for item in items:
+            if item is v or (type(item) is RemoteRef and _candidate_equals(item, v)) or (
+                    type(item) is not RemoteRef and item == v):
+                return True
+        return False
 
     def __bool__(self):
         r = self._op("bool")

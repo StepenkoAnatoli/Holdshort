@@ -537,13 +537,15 @@ class F10_SmokeLabel(Base):
         cal = self.dir / "cal"
         cal.mkdir()
         rule = {"category": "general-coding", "coding-min-pass": 5, "validity-days": 30, "reasoning": {"effort": "low"}}
-        (cal / "protocol.json").write_text(json.dumps({"pass-rule": rule}))
+        pins = {n: hashlib.sha256((GROK / n).read_bytes()).hexdigest() for n in G.EXECUTION_PATH}
+        (cal / "protocol.json").write_text(json.dumps({"pass-rule": rule, "execution-path-sha256": pins}))
         psha = hashlib.sha256((cal / "protocol.json").read_bytes()).hexdigest()
         base = {"coding-passed": 6, "coding-total": 6, "reported-models": ["x-ai/a"], "identity-ok": True, "tokens": 1,
                 "cost-usd": 0.0, "headroom": {"passed": True, "prompt-tokens": 20000, "completion-tokens": 10}}
         for label, extra in (("new", {"status": "smoke-qualified"}), ("legacy", {"qualified": True})):
             with self.subTest(results=label):
-                (cal / "results.json").write_text(json.dumps({"protocol-sha256": psha, "finished-at": "2026-12-05T05:00:00Z",
+                (cal / "results.json").write_text(json.dumps({"protocol-sha256": psha, "execution-path-sha256": pins,
+                                                              "finished-at": "2026-12-05T05:00:00Z",
                                                               "models": {"x-ai/a": {**base, **extra}}}))
                 G.OR.live_prices = lambda ids: {"fetched-at": now_iso(), **{i: dict(PRICE) for i in ids}}
                 doc = G.build(SimpleNamespace(calibration=cal, spend_ledger=self.spend, workspace=[self.ws], tasks=["t"],
