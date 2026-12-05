@@ -244,6 +244,10 @@ After the break test of #179 at 5753185 (its contract probes on that delta; test
     refused kill held case()'s pipe, so case() waited for its own 120 s timeout and reported only that, and the
     probe's timeout and the refused kill were never shown (H1; c9d5db0 and a185322 ended the same way). The probe's
     stderr is also in the skip's diagnosis
+  - B3's control child is run as the probe is (run_bounded): its wait is bounded, also after a refused kill, where
+    subprocess.run's own cleanup waited without limit; and a control that does not end within 30 s (pidfd_open
+    held) means pidfds are not usable here, an unmet prerequisite (skip, or fail with HOLDSHORT_REQUIRE_SECCOMP=1),
+    where B3 failed with the control's TimeoutExpired (H3)
 """
 from __future__ import annotations
 
@@ -1252,51 +1256,70 @@ elif case.startswith("send-refused-"):  # B1: a sandbox refuses pidfd_send_signa
 elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSYS), and nothing left to signal
     import resource
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    def run_bounded(argv, seconds):
+        """B3's children (the control and the probe): both outputs captured through pipes of this case's own, the child
+        waited for at most SECONDS, then killed and waited for at most 10 s more, so this case never waits without
+        limit, also after a refused kill (GPT's thirteenth review; the break test of 5753185, H1 and H3 on the delta).
+        Returns (returncode, stdout, stderr, None), or, when the child ran past SECONDS, (None, "", "", (its
+        TimeoutExpired, the kill's error or None)). A kill that raises ProcessLookupError (the child ended) is no
+        error; a child whose kill was refused may run on."""
+        child = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            child_out, child_err = child.communicate(timeout=seconds)
+            return child.returncode, child_out, child_err, None
+        except subprocess.TimeoutExpired as timed_out:
+            refused = None
+            try:
+                child.kill()  # this process's own child, not yet reaped
+            except ProcessLookupError:
+                pass  # it ended meanwhile: the wait below reaps it
+            except OSError as e:
+                refused = e
+            try:
+                child.communicate(timeout=10)  # bounded: after a refused kill the child may never end
+            except subprocess.TimeoutExpired:
+                pass
+            return None, "", "", (timed_out, refused)
+
     # The positive control the filter's check needs. It shows only that this Python exposes pidfd_send_signal (the
     # attribute is read, the call is not made) and that pidfd_open works; whether pidfd_send_signal reaches seccomp is
     # what the filter's own check below shows (GPT's twelfth review). The signal call is not made here: the check's
     # own pidfd_send_signal has to reach the filter, and an outer policy that refuses the call (ERRNO) does not stop
     # it, since the filter's TRAP takes precedence. A control that also needed signal 0 to succeed skipped there,
-    # and missed a regression B3 exists to catch (the break test of 3666d19, contract probe H1 on the delta). Without the signal call in this Python, the check could not pass: skip (GPT's tenth review). The
-    # control runs in a child, so a policy that traps or kills on pidfd_open ends the child, not this case (the break
-    # test of c9d5db0, H2 on the delta).
-    ctl = subprocess.run([sys.executable, "-c", "import os, signal; signal.pidfd_send_signal; "
-                          "os.close(os.pidfd_open(os.getpid()))"], capture_output=True, text=True, timeout=30)
-    if ctl.returncode != 0:  # no pidfd_send_signal in this Python, or pidfd_open missing, refused or trapped
+    # and missed a regression B3 exists to catch (the break test of 3666d19, contract probe H1 on the delta). Without
+    # the signal call in this Python, the check could not pass: skip (GPT's tenth review). The control runs in a
+    # child, so a policy that traps or kills on pidfd_open ends the child, not this case (the break test of c9d5db0,
+    # H2 on the delta); one that holds pidfd_open (a notification never answered, a tracer) leaves the child running
+    # past its 30 s, and pidfds are not usable here either (the break test of 5753185, H3 on the delta).
+    rc, _, ctl_err, stalled = run_bounded([sys.executable, "-c", "import os, signal; signal.pidfd_send_signal; "
+                                           "os.close(os.pidfd_open(os.getpid()))"], 30)
+    if stalled is not None:
+        out["unusable"] = ("the control child did not end within 30 s (pidfd_open held?)"
+                           + (f"; killing it was refused ({stalled[1]!r}), so it may run on" if stalled[1] else ""))
+    elif rc != 0:  # no pidfd_send_signal in this Python, or pidfd_open missing, refused or trapped
         out["unusable"] = ("this Python lacks pidfd_send_signal, or pidfd_open does not work here (the control child "
-                           f"ended with {ctl.returncode}): {ctl.stderr.strip()[-200:]}")
+                           f"ended with {rc}): {ctl_err.strip()[-200:]}")
+    if out.get("unusable"):
         print(json.dumps(out))
         sys.exit(0)
     out["filter"] = deny_pidfd_send_signal(0, trap=True)
     if out["filter"]:
         print(json.dumps(out))
         sys.exit(0)
-    # both of its outputs are pipes of this case's own: a probe that outlived a refused kill would otherwise hold this
-    # case's stderr, which is case()'s pipe, so case() would wait for its own 120 s timeout and report only that (the
-    # break test of 5753185, H1 on the delta)
-    probe = subprocess.Popen([sys.executable, "-c", "import os, signal; fd = os.pidfd_open(os.getpid()); "
-                              "print('opened', flush=True); signal.pidfd_send_signal(fd, 0)"],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    try:
-        opened, probe_err = probe.communicate(timeout=30)  # the marker, and the child reaped, in one bounded call
-    except subprocess.TimeoutExpired as timed_out:  # the timeout stays the failure this case reports
-        refused = None
-        try:
-            probe.kill()  # this process's own child, not yet reaped
-        except ProcessLookupError:
-            pass  # it ended meanwhile: the wait below reaps it
-        except OSError as e:
-            refused = e  # the child may run on
-        try:
-            probe.communicate(timeout=10)  # bounded: after a refused kill the child may never end (GPT's 13th review)
-        except subprocess.TimeoutExpired:
-            pass  # still running; the timeout below is reported all the same
+    # both of the probe's outputs are pipes of this case's own (run_bounded): a probe that outlived a refused kill
+    # would otherwise hold this case's stderr, which is case()'s pipe, so case() would wait for its own 120 s timeout
+    # and report only that (the break test of 5753185, H1 on the delta)
+    rc, opened, probe_err, stalled = run_bounded([sys.executable, "-c", "import os, signal; fd = os.pidfd_open("
+                                                  "os.getpid()); print('opened', flush=True); "
+                                                  "signal.pidfd_send_signal(fd, 0)"], 30)
+    if stalled is not None:  # the probe's timeout stays the failure this case reports
+        timed_out, refused = stalled
         if refused is not None:
             raise timed_out from refused  # the timeout, with the refused kill shown as its cause
         raise timed_out
     # the filter is in force: pidfd_open works, and the pidfd_send_signal after it ends the caller by SIGSYS
-    out["trap_works"] = opened.strip() == "opened" and probe.returncode == -signal.SIGSYS
-    out["trap_probe"] = {"marker": opened.strip(), "returncode": probe.returncode,  # for the skip's diagnosis
+    out["trap_works"] = opened.strip() == "opened" and rc == -signal.SIGSYS
+    out["trap_probe"] = {"marker": opened.strip(), "returncode": rc,  # for the skip's diagnosis
                          "stderr": probe_err.strip()[-200:]}
     he._become_subreaper()
     proc = subprocess.Popen(["true"], start_new_session=True)
