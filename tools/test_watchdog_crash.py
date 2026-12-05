@@ -231,7 +231,13 @@ After the break test of #179 at c9d5db0 (its contract probes on that delta; test
 After GPT's twelfth review of #179 (test code only):
   - B3's control and its skip messages say what each shows: the control, that this Python exposes pidfd_send_signal
     (not called) and that pidfd_open works; the filter's check, whether the call reaches seccomp. A check that fails
-    names its probe child's marker and exit status. The probe child is reaped even if killing it raises
+    names its probe child's marker and exit status
+
+After GPT's thirteenth review of #179 (test code only):
+  - when B3's probe child runs past its timeout, the case reports that timeout, after a bounded wait for the child:
+    a kill that raises ProcessLookupError (the child ended) is ignored; any other refused kill is shown as the
+    timeout's cause, and the wait for the child is bounded either way, where it waited without limit after a
+    refused kill
 """
 from __future__ import annotations
 
@@ -1263,12 +1269,21 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                               "print('opened', flush=True); signal.pidfd_send_signal(fd, 0)"], stdout=subprocess.PIPE, text=True)
     try:
         opened, _ = probe.communicate(timeout=30)  # the marker, and the child reaped, in one bounded call
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as timed_out:  # the timeout stays the failure this case reports
+        refused = None
         try:
             probe.kill()  # this process's own child, not yet reaped
-        finally:
-            probe.communicate()  # reaped even if the kill raised (GPT's twelfth review)
-        raise
+        except ProcessLookupError:
+            pass  # it ended meanwhile: the wait below reaps it
+        except OSError as e:
+            refused = e  # the child may run on
+        try:
+            probe.communicate(timeout=10)  # bounded: after a refused kill the child may never end (GPT's 13th review)
+        except subprocess.TimeoutExpired:
+            pass  # still running; the timeout below is reported all the same
+        if refused is not None:
+            raise timed_out from refused  # the timeout, with the refused kill shown as its cause
+        raise timed_out
     # the filter is in force: pidfd_open works, and the pidfd_send_signal after it ends the caller by SIGSYS
     out["trap_works"] = opened.strip() == "opened" and probe.returncode == -signal.SIGSYS
     out["trap_probe"] = {"marker": opened.strip(), "returncode": probe.returncode}  # for the skip's diagnosis
