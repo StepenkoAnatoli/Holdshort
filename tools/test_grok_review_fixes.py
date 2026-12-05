@@ -11,7 +11,7 @@ swapped between the parent's verification and the child's send. The key is a dum
   F02 concurrent reservations (cross-process)  F07 apply_files symlink-swap race
   F03 inputs swapped after verification        F08 conservative prompt estimate, formats
   F04 FAKE must be exactly false               F09 category grants need an explicit flag
-  F05 integer money, settlement, price checks
+  F05 integer money, settlement, price checks  F10 smoke-qualified labelling
   L   spend-ledger integrity (hash chain)
 """
 from __future__ import annotations
@@ -521,6 +521,37 @@ class F09_CategoryGrants(Base):
         self.assertEqual(br.decide(b, pol)["route"], "delegate")
         pol["authorization"]["scope"]["allow-category-grants"] = "true"
         self.assertEqual(br.decide(b, pol)["route"], "blocked")
+
+
+class F10_SmokeLabel(Base):
+    def test_f10_calibration_is_labelled_smoke_qualified(self):
+        C = load("openrouter_calibrate.py")
+        recs = [{"passed": True, "model-reported": "x-ai/a", "provider-reported": "xAI"}] * 6
+        probe = {"passed": True, "model-reported": "x-ai/a", "provider-reported": "xAI"}
+        self.assertEqual(C.classify("x-ai/a", recs, probe)["status"], "smoke-qualified")
+        self.assertEqual(C.classify("x-ai/a", recs[:4], probe)["status"], "not-qualified")
+        G = load("openrouter_run_policy.py")
+        cal = self.dir / "cal"
+        cal.mkdir()
+        rule = {"category": "general-coding", "coding-min-pass": 5, "validity-days": 30, "reasoning": {"effort": "low"}}
+        (cal / "protocol.json").write_text(json.dumps({"pass-rule": rule}))
+        psha = hashlib.sha256((cal / "protocol.json").read_bytes()).hexdigest()
+        base = {"coding-passed": 6, "coding-total": 6, "reported-models": ["x-ai/a"], "identity-ok": True, "tokens": 1,
+                "cost-usd": 0.0, "headroom": {"passed": True, "prompt-tokens": 20000, "completion-tokens": 10}}
+        for label, extra in (("new", {"status": "smoke-qualified"}), ("legacy", {"qualified": True})):
+            with self.subTest(results=label):
+                (cal / "results.json").write_text(json.dumps({"protocol-sha256": psha, "finished-at": "2026-12-05T05:00:00Z",
+                                                              "models": {"x-ai/a": {**base, **extra}}}))
+                G.OR.live_prices = lambda ids: {"fetched-at": now_iso(), **{i: dict(PRICE) for i in ids}}
+                doc = G.build(SimpleNamespace(calibration=cal, spend_ledger=self.spend, workspace=[self.ws], tasks=["t"],
+                                              excluded=[], actor="a", granted="g", provenance="p", per_task_cap=0.5,
+                                              calls_limit=3))
+                ev = doc["profiles"][0]["evidence"]
+                self.assertEqual(ev["qualification-level"], "smoke-qualified")
+                self.assertNotIn("qualified", ev)
+                self.assertEqual(doc["profiles"][0]["qualification-level"], "smoke-qualified")
+        for f in ("openrouter_calibrate.py", "openrouter_run_policy.py", "README.md"):
+            self.assertIn("smoke-qualified", (GROK / f).read_text(encoding="utf-8"), f)
 
 
 class L_LedgerIntegrity(Base):

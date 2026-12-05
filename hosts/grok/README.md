@@ -65,6 +65,37 @@ opt-in OpenRouter real mode described below.
     `O_NOFOLLOW` at every component, so a symlink swapped in after the check
     cannot redirect a write outside the workspace.
 - **Real-run helpers (operator tools, not run by the regression gate):**
+  - `openrouter_calibrate.py`: a small measured smoke calibration on the 66
+    `public-smoke` tasks (labels `smoke-qualified` / `not-qualified` /
+    `invalid-run`; never a kit qualification). A real run starts only through
+    `calibrate66.py`, the trusted launcher: it checks
+    `calibration-tasks/PROTOCOL-66.json` against its pinned
+    `PROTOCOL_66_SHA256` (per-category thresholds, a 12-task repeat panel, the
+    outcome classes, no silent retries), verifies every execution-path file
+    against the protocol's `execution-path-sha256` and runs exactly those
+    verified bytes. Raw replies are saved under the run's
+    `--out` directory so they can be re-graded later.
+  - `sandbox_grade.py`: two sandboxed processes. Candidate code runs only in
+    an executor (bubblewrap: no network, no `/proc`, read-only system, a
+    seccomp filter that kills network / process-creation / tracing syscalls,
+    rlimits, process-tree kill) that holds no test, expected value, key or
+    verdict. A separate trusted runner receives the hidden tests over stdin,
+    never imports candidate code, and evaluates every assertion on
+    observations returned over a size-limited, schema-checked JSON channel.
+    The grade comes from one HMAC-authenticated final record (a dict of
+    per-test outcomes) written by the runner, never from an exit code. No
+    sandbox means `invalid-run`. Its sha256, with `calibration_store.py`,
+    `openrouter_calibrate.py` and `openrouter.py`, is pinned in
+    `PROTOCOL-66.json` (`execution-path-sha256`) and checked by
+    `calibrate66.py` before any request.
+  - `calibration-tasks/` + `calibration_store.py`: the repo keeps prompts,
+    starting files, visible tests and `MANIFEST.json` (sha256 of every public
+    file and every private artifact). Hidden tests, references and injection
+    overlays live in a private folder (`--private-dir`, default
+    `/workspace/holdshort-private/calibration`); a missing or changed artifact
+    fails closed. `tools/validate_calibration_tasks.py` (default `--repeat 3`)
+    and `tools/test_calibration_tasks.py` / `tools/test_grading_sandbox.py`
+    run in the regression gate. See `calibration-tasks/PROVENANCE.md`.
   - `openrouter_run_policy.py`: writes an untracked run policy outside the
     repo. It holds live prices (the dearest xAI endpoint as the bound, with a
     fetched-at stamp), profiles that get the category only when that
@@ -72,6 +103,8 @@ opt-in OpenRouter real mode described below.
     authorization text supplied by the operator, and the remaining budget as
     the allowance.
   - `apply_files.py`: writes returned files only inside permitted effects.
+  - `run_checks.py`: runs the brief's `python3` acceptance checks under the
+    watchdog with a scrubbed environment.
 - **Mock is the default.** `--brief` routing walks Gates 1–5 against a task
   brief. Without `--real-openrouter`, `dispatch.py` sends one request, and only
   to `mock_xai.py` on 127.0.0.1. It refuses any base URL that is not
