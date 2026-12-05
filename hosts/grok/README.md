@@ -70,6 +70,16 @@ opt-in OpenRouter real mode described below.
     pass rule is fixed in the script and hashed into `protocol.json` before the
     first call. Its result is labelled `smoke-qualified` (or `not-qualified`),
     not a full qualification under the `tools/calibration` kit protocol.
+  - `calibration-tasks/`: the task sets the calibration can load (the original 6,
+    the 20 GPT tasks, and 40 version-2 tasks with starting files, multi-file
+    changes, regression tasks with visible tests, and adversarial tasks), with
+    `MANIFEST.json` hashes and `PROVENANCE.md` (who wrote each set). Every task is
+    re-validated offline by `tools/validate_calibration_tasks.py`, run in the
+    regression gate by `tools/test_calibration_tasks.py`. `openrouter_calibrate.py
+    --validate-only --extra-tasks FILE` loads a set with no key and no request.
+    No pass rule exists yet for the version-2 sets (the 20-task `EXTRA_RULE` is
+    unchanged); one must be pre-registered before any real run on them. All of it
+    is smoke qualification, not the kit.
   - `openrouter_run_policy.py`: writes an untracked run policy outside the
     repo. It holds live prices (the dearest xAI endpoint as the bound, with a
     fetched-at stamp), profiles that get the category only when that
