@@ -244,6 +244,11 @@ def locked(ledger: Path):
             os.close(fd)
 
 
+def _micro(v, *, positive: bool = False) -> bool:
+    """A microdollar amount: an exact int (never a bool), non-negative (positive for a reservation). Review 5 N-03."""
+    return type(v) is int and (v > 0 if positive else v >= 0)
+
+
 def _verify(ledger: Path) -> list[dict]:
     head = _head_path(ledger)
     if not ledger.exists():
@@ -272,11 +277,11 @@ def _verify(ledger: Path) -> list[dict]:
     reserved, settled = set(), set()
     for e in entries:
         if e.get("entry") == "reserve":
-            if not isinstance(e.get("worst-case-micro"), int) or e["call-id"] in reserved:
+            if not _micro(e.get("worst-case-micro"), positive=True) or e.get("call-id") in reserved:
                 raise LedgerError("malformed reservation in the spend ledger")
             reserved.add(e["call-id"])
         elif e.get("entry") == "settle":
-            if e.get("call-id") not in reserved or e["call-id"] in settled or not isinstance(e.get("cost-micro"), int):
+            if e.get("call-id") not in reserved or e["call-id"] in settled or not _micro(e.get("cost-micro")):
                 raise LedgerError("settlement without a reservation, settled twice, or malformed")
             settled.add(e["call-id"])
         else:
@@ -339,7 +344,7 @@ def budget_problem(ledger: Path, worst_micro: int, stop_at_usd: float = STOP_AT_
 
 def reserve(ledger: Path, worst_micro: int, stop_at_usd: float, meta: dict) -> str:
     """Atomically check the budget and append a reservation. Raises BudgetError / LedgerError."""
-    if not isinstance(worst_micro, int) or worst_micro <= 0:
+    if not _micro(worst_micro, positive=True):
         raise BudgetError("worst case must be a positive integer of microdollars")
     with locked(ledger):
         entries = _verify(ledger)
@@ -354,10 +359,13 @@ def reserve(ledger: Path, worst_micro: int, stop_at_usd: float, meta: dict) -> s
 
 
 def settle(ledger: Path, call_id: str, cost_micro: int, meta: dict) -> dict:
+    if not _micro(cost_micro):
+        # a negative or non-integer settlement would lower the recorded spend and let later calls reserve more
+        raise LedgerError("settlement cost must be a non-negative integer of microdollars (never a bool or float)")
     with locked(ledger):
         entries = _verify(ledger)
         return _append(ledger, entries, {**meta, "entry": "settle", "call-id": call_id, "ts": now_iso(),
-                                         "cost-micro": int(cost_micro)})
+                                         "cost-micro": cost_micro})
 
 
 def _count(v):

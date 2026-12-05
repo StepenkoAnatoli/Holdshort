@@ -197,6 +197,49 @@ class OpenRouterTransport(Base):
         self.assertGreater(self.OR.worst_case_micro(est, mt + 1, PRICE), 80000)
 
 
+    def test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers(self):
+        OR = self.OR
+        # the review's reproducer: a negative settlement must not lower the spend so that more can be reserved
+        a = OR.reserve(self.ledger, 1000000, 4.5, {})
+        for bad in (-4000000, -1, True, False, 1.5, 0.0, "5", None, 10 ** 400 * -1):
+            with self.subTest(settle=bad):
+                with self.assertRaises(OR.LedgerError):
+                    OR.settle(self.ledger, a, bad, {})
+        self.assertEqual([e["entry"] for e in OR.read_ledger(self.ledger)], ["reserve"])
+        self.assertEqual(OR.spent_micro(self.ledger), 1000000)
+        with self.assertRaises(OR.BudgetError):
+            OR.reserve(self.ledger, 4500000, 4.5, {})
+        for bad in (0, -5, True, 1.0, "1", None):
+            with self.subTest(reserve=bad):
+                with self.assertRaises(OR.BudgetError):
+                    OR.reserve(self.ledger, bad, 4.5, {})
+        OR.settle(self.ledger, a, 0, {})          # zero is a valid settlement
+        self.assertEqual(OR.spent_micro(self.ledger), 0)
+
+    def test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification(self):
+        OR = self.OR
+        cases = {"negative settlement": ("settle", {"cost-micro": -4000000}),
+                 "bool settlement": ("settle", {"cost-micro": True}),
+                 "float settlement": ("settle", {"cost-micro": 2.5}),
+                 "missing settlement amount": ("settle", {}),
+                 "negative reservation": ("reserve", {"worst-case-micro": -1}),
+                 "zero reservation": ("reserve", {"worst-case-micro": 0}),
+                 "bool reservation": ("reserve", {"worst-case-micro": True})}
+        for name, (kind, fields) in cases.items():
+            with self.subTest(case=name):
+                led = self.dir / ("l-" + name.replace(" ", "-") + ".jsonl")
+                entries = []
+                if kind == "settle":
+                    OR._append(led, entries, {"entry": "reserve", "call-id": "c1", "ts": "t", "worst-case-micro": 1000000})
+                    OR._append(led, entries, {"entry": "settle", "call-id": "c1", "ts": "t", **fields})
+                else:
+                    OR._append(led, entries, {"entry": "reserve", "call-id": "c1", "ts": "t", **fields})
+                with self.assertRaises(OR.LedgerError):   # correct hash chain and head: only the amount is bad
+                    OR.read_ledger(led)
+                with self.assertRaises(OR.LedgerError):
+                    OR.reserve(led, 1000, 4.5, {})
+
+
 class RealDispatch(Base):
     DISPATCH = GROK / "dispatch.py"
 
