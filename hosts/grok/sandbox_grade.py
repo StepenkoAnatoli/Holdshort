@@ -23,8 +23,12 @@ The channel is newline-delimited, size-limited, tagged JSON (no pickle, no eval)
 only builds builtin data types (int, float as exact hex, str, bytes, list, tuple, dict, set, frozenset,
 Decimal, Fraction, date/time, a few collections types, namedtuples by field names) and proxies; anything
 else, an unknown tag or handle, an oversized or malformed message, or an unsolicited reply is a protocol
-violation and the grade is `security-failure`. Runner-owned mutable containers passed as arguments are
-shared by identity (their contents are re-synchronised in both directions on every message), so tests that
+violation and the grade is `security-failure`. Repeated references (and cycles) inside one value the
+executor sends (a reply, a callback's arguments) keep their identity (review 4 F-05); a candidate container
+returned by two separate calls arrives as two copies, and later changes on either side are not propagated
+(supported semantics: a returned candidate container is a snapshot; collections subclasses such as
+defaultdict / OrderedDict / Counter / deque are copied without identity). Runner-owned mutable containers passed
+as arguments are shared by identity (their contents are re-synchronised in both directions on every message), so tests that
 check whether an input was mutated, or that rely on aliasing, still work. Environment variables a test
 sets reach the executor as a delta (the runner starts from a cleared environment: no secrets to leak); the
 candidate's own changes come back only into a read-only mirror (holdshort_grade.candidate_environ()), never
@@ -137,6 +141,25 @@ class Codec:
         self.next_h = 1
         self.proxies = {}
         self.quiet = 0   # > 0 while decoding / synchronising: no request may be sent (review 4 F-01)
+        # review 4 F-05: repeated references inside ONE value (a reply, a call's arguments) keep their identity:
+        # the first occurrence of a candidate list / dict / set / bytearray carries "k", later ones are {"~": "a"}
+        self.memo = None       # encoding: id(obj) -> (k, obj) while enc_value runs
+        self.dmemo = None      # decoding: k -> obj while dec_value runs
+        self.next_k = 1
+
+    def enc_value(self, x):
+        saved, self.memo = self.memo, {}
+        try:
+            return self.enc(x)
+        finally:
+            self.memo = saved
+
+    def dec_value(self, v):
+        saved, self.dmemo = self.dmemo, {}
+        try:
+            return self.dec(v)
+        finally:
+            self.dmemo = saved
 
     # ------------------------------------------------------------------ helpers implemented per side
     def make_proxy(self, tag, h, meta):  # pragma: no cover - overridden
@@ -184,7 +207,17 @@ class Codec:
                 self.tracked[tid] = x
                 self.tid_of[id(x)] = tid
                 return {"~": "t", "id": tid}
-            return self.enc_contents(x, d)
+            if self.memo is None:
+                return self.enc_contents(x, d)
+            seen = self.memo.get(id(x))
+            if seen is not None:
+                return {"~": "a", "k": seen[0]}
+            k = self.next_k
+            self.next_k += 1
+            self.memo[id(x)] = (k, x)      # registered before the contents: cycles become references
+            out = self.enc_contents(x, d)
+            out["k"] = k
+            return out
         if t is tuple:
             return {"~": "T", "v": [self.enc(i, d + 1) for i in x]}
         if t is frozenset:
@@ -238,6 +271,13 @@ class Codec:
         return {"~": "BA", "v": _b64.b64encode(bytes(x)).decode()}
 
     def sync_state(self):
+        saved, self.memo = self.memo, None   # shared-container contents never use value-local references
+        try:
+            return self._sync_state()
+        finally:
+            self.memo = saved
+
+    def _sync_state(self):
         # encoding a container can register nested ones (runner side): repeat until every tracked one is in
         out = {}
         while True:
@@ -308,21 +348,42 @@ class Codec:
             out.append((key, self.dec(val, d + 1)))
         return out
 
+    def _register(self, v):
+        if "k" not in v:
+            return None
+        k = v["k"]
+        if self.dmemo is None or type(k) is not int or k in self.dmemo:
+            raise ProtocolError("bad value reference")
+        return k
+
     def dec_contents(self, v, d=0):
         tag = v.get("~")
+        k = self._register(v)
         if tag == "L":
-            return self._items(v.get("v"), d)
+            out = []
+            if k is not None:
+                self.dmemo[k] = out
+            out.extend(self._items(v.get("v"), d))
+            return out
         if tag == "D":
-            return dict(self._pairs(v.get("v"), d))
+            out = {}
+            if k is not None:
+                self.dmemo[k] = out
+            out.update(self._pairs(v.get("v"), d))
+            return out
         if tag == "S":
             items = self._items(v.get("v"), d)
             try:
-                return set(items)
+                out = set(items)
             except TypeError:
                 raise ProtocolError("unhashable set member")
-        if tag == "BA":
-            return bytearray(self._b64(v.get("v")))
-        raise ProtocolError("bad container tag")
+        elif tag == "BA":
+            out = bytearray(self._b64(v.get("v")))
+        else:
+            raise ProtocolError("bad container tag")
+        if k is not None:
+            self.dmemo[k] = out
+        return out
 
     @staticmethod
     def _b64(s):
@@ -381,6 +442,11 @@ class Codec:
                 return self.tracked[tid]
             if tag in ("L", "D", "S", "BA"):
                 return self.dec_contents(v, d)
+            if tag == "a":
+                k = v.get("k")
+                if self.dmemo is None or type(k) is not int or k not in self.dmemo:
+                    raise ProtocolError("unknown value reference")
+                return self.dmemo[k]
             if tag == "T":
                 return tuple(self._items(v["v"], d))
             if tag == "F":
@@ -486,7 +552,7 @@ class LocalProxy:
         object.__setattr__(self, "_h", h)
 
     def __call__(self, *a, **k):
-        return CHAN.cb("call", self._h, [CODEC.enc(a), [[n, CODEC.enc(v)] for n, v in k.items()]])
+        return CHAN.cb("call", self._h, [CODEC.enc_value(a), [[n, CODEC.enc_value(v)] for n, v in k.items()]])
 
     def __iter__(self):
         return CHAN.cb("iter", self._h, [])
@@ -605,7 +671,7 @@ def _compare_ne(obj, other):
 def _err(exc):
     t = type(exc)
     try:
-        args = CODEC.enc(tuple(exc.args))
+        args = CODEC.enc_value(tuple(exc.args))
     except Exception:
         args = None
     try:
@@ -757,7 +823,7 @@ class Chan:
                     raise ValueError("unknown op")
                 if self.depth == 1:
                     sys.stdout, sys.stderr = saved
-                reply = {"re": rid, "ok": CODEC.enc(res)}
+                reply = {"re": rid, "ok": CODEC.enc_value(res)}
             except StopIteration:
                 reply = {"re": rid, "stop": True}
             except BaseException as exc:
@@ -1174,7 +1240,7 @@ class Channel:
                     self.raise_err(m["err"])
                 if "ok" not in m:
                     raise ProtocolError("reply without a result")
-                return CODEC.dec(m["ok"])
+                return CODEC.dec_value(m["ok"])
             except ProtocolError as exc:
                 self.violation(exc)
 
@@ -1202,7 +1268,7 @@ class Channel:
         if cls.__module__ == "builtins" and cls.__name__ in BASE_ONLY:
             cls = CandidateExit
         s = e.get("s") if isinstance(e.get("s"), str) else cls.__name__
-        args = CODEC.dec(e["a"]) if e.get("a") is not None else (s,)
+        args = CODEC.dec_value(e["a"]) if e.get("a") is not None else (s,)
         if type(args) is not tuple:
             raise ProtocolError("bad error arguments")
         try:
@@ -1229,14 +1295,14 @@ class Channel:
             if op == "call":
                 if len(a) != 2 or not isinstance(a[1], list):
                     raise ProtocolError("bad call")
-                pos = CODEC.dec(a[0])
+                pos = CODEC.dec_value(a[0])
                 if type(pos) is not tuple:
                     raise ProtocolError("bad call arguments")
                 kw = {}
                 for pair in a[1]:
                     if not (isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str)):
                         raise ProtocolError("bad keyword argument")
-                    kw[pair[0]] = CODEC.dec(pair[1])
+                    kw[pair[0]] = CODEC.dec_value(pair[1])
                 res = obj(*pos, **kw)
             elif op == "iter":
                 res = iter(obj)

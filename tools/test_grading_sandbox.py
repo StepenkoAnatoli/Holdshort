@@ -677,6 +677,8 @@ class S23_ProtocolViolationsAreSecurityFailures(unittest.TestCase):
         "unknown handle": "lambda h: {'cb': 1, 'op': 'len', 'h': 987654, 'a': []}",
         "invalid callback operation": "lambda h: {'cb': 1, 'op': 'setattr', 'h': h, 'a': ['x', 1]}",
         "bad environment block": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 'env': {'A': 1}}",
+        "unknown value reference (F-05)": "lambda h: {'cb': 1, 'op': 'call', 'h': h, 'a': [{'~': 'a', 'k': 5}, []]}",
+        "value reference in a sync block (F-05)": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'1': {'~': 'L', 'v': [], 'k': 1}}}",
     }
     CONTEXTS = {
         "plain test": ("    def test_x(self):\n        self.assertEqual(run(lambda: 7), 7)\n"),
@@ -718,6 +720,32 @@ class S23_ProtocolViolationsAreSecurityFailures(unittest.TestCase):
         tests = "import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n    def test_x(self):\n        pass\n"
         r = _sg({"solution.py": code}, tests)
         self.assertEqual(r["outcome"], "security-failure", r["detail"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S24_ReturnedContainerAliasing(unittest.TestCase):
+    """F-05: repeated references (and cycles) inside one returned value keep their identity in the runner."""
+    CODE = ("def graph():\n    inner = [1]\n    d = {'k': inner}\n    s = {1, 2}\n"
+            "    return [inner, inner, d, d, (inner, d), s, s]\n"
+            "def cyc():\n    x = []\n    x.append(x)\n    y = {}\n    y['self'] = y\n    return x, y\n"
+            "def both(a, b):\n    return a is b\n")
+    TESTS = ("import unittest\nfrom solution import graph, cyc, both\n\nclass Tests(unittest.TestCase):\n"
+             "    def test_identity_and_mutation(self):\n"
+             "        g = graph()\n"
+             "        self.assertIs(g[0], g[1])\n        self.assertIs(g[2], g[3])\n"
+             "        self.assertIs(g[2]['k'], g[0])\n        self.assertIs(g[4][0], g[0])\n        self.assertIs(g[4][1], g[2])\n"
+             "        self.assertIs(g[5], g[6])\n"
+             "        g[0].append(2)\n"
+             "        self.assertEqual(g[1], [1, 2])\n        self.assertEqual(g[2]['k'], [1, 2])\n"
+             "        g[2]['new'] = 1\n        self.assertIn('new', g[3])\n"
+             "    def test_cycles(self):\n"
+             "        x, y = cyc()\n        self.assertIs(x[0], x)\n        self.assertIs(y['self'], y)\n"
+             "    def test_runner_inputs_still_shared(self):\n"
+             "        a = [1]\n        self.assertTrue(both(a, a))\n        self.assertFalse(both(a, [1]))\n")
+
+    def test_returned_graph_keeps_identity(self):
+        r = _sg({"solution.py": self.CODE}, self.TESTS)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
