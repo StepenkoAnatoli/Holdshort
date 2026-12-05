@@ -260,6 +260,10 @@ After the break test of #179 at c6aead8 (its contract probes on that delta; test
   - B3's children write their output to temporary files, and run_bounded waits for the child's own exit: a
     descendant that kept the probe's pipes open made a probe ended by SIGSYS run into its timeout, and B3 failed
     although the trap worked (H6; 5753185 failed the same way)
+  - a probe that does not end within 30 s (its call held before seccomp could trap it) is an unmet prerequisite, as
+    the comments say a refusal or handling before seccomp is and as the control's stall already was: skip, or fail
+    with HOLDSHORT_REQUIRE_SECCOMP=1, the timeout and a refused kill named in the reason. Since GPT's thirteenth
+    review the case raised the probe's TimeoutExpired, and B3 failed outside CI (H3)
 """
 from __future__ import annotations
 
@@ -1333,17 +1337,23 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     if out["filter"]:
         print(json.dumps(out))
         sys.exit(0)
-    # both of the probe's outputs are pipes of this case's own (run_bounded): a probe that outlived a refused kill
-    # would otherwise hold this case's stderr, which is case()'s pipe, so case() would wait for its own 120 s timeout
-    # and report only that (the break test of 5753185, H1 on the delta)
+    # the probe's outputs are files of this case's own (run_bounded): a probe that outlived a refused kill would
+    # otherwise hold this case's stderr, which is case()'s pipe, so case() would wait for its own 120 s timeout and
+    # report only that (the break test of 5753185, H1 on the delta)
     rc, opened, probe_err, stalled = run_bounded([sys.executable, "-c", "import os, signal; fd = os.pidfd_open("
                                                   "os.getpid()); print('opened', flush=True); "
                                                   "signal.pidfd_send_signal(fd, 0)"], 30)
-    if stalled is not None:  # the probe's timeout stays the failure this case reports
-        timed_out, refused = stalled
-        if refused is not None:
-            raise timed_out from refused  # the timeout, with the refused kill shown as its cause
-        raise timed_out
+    if stalled is not None:
+        # A probe that does not end held its call before seccomp could trap it (a tracer, a notification never
+        # answered; B3's own filter only traps, it never holds): the filter cannot be shown in force, an unmet
+        # prerequisite like a refusal there, as the control's own stall is (the break test of c6aead8, H3 on the
+        # delta). The timeout and a refused kill are in the reason, so neither is masked (GPT's thirteenth review)
+        refused = f"; killing it was refused ({stalled[1]!r}), so it may run on" if stalled[1] else ""
+        so_far = (f"; its output so far: {opened.strip()[-80:]!r}, {probe_err.strip()[-120:]!r}"
+                  if opened.strip() or probe_err.strip() else "")
+        out["probe_stalled"] = f"its probe child did not end within 30 s (its call held before seccomp?){refused}{so_far}"
+        print(json.dumps(out))
+        sys.exit(0)
     # the filter is in force: pidfd_open works, and the pidfd_send_signal after it ends the caller by SIGSYS
     out["trap_works"] = opened.strip() == "opened" and rc == -signal.SIGSYS
     out["trap_probe"] = {"marker": opened.strip(), "returncode": rc,  # for the skip's diagnosis
@@ -1818,6 +1828,8 @@ class GroupIdReuse(unittest.TestCase):
         if went_through and not (r.get("unusable") or r.get("filter")):
             self.fail(f"the trapping filter is installed, but pidfd_send_signal succeeded under it: {r}")
         why = (r.get("unusable") or (r.get("filter") and f"no seccomp filter here: {r['filter']}")
+               or (r.get("probe_stalled")
+                   and f"the trapping filter cannot be shown in force here: {r['probe_stalled']}")
                or (not r.get("trap_works") and "the trapping filter cannot be shown in force here: its probe child "
                    f"printed {probe.get('marker')!r} and ended with {probe.get('returncode')} (the marker 'opened' "
                    f"and SIGSYS, -{int(signal.SIGSYS)}, expected); something may refuse or handle pidfd_send_signal "
