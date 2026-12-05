@@ -66,6 +66,27 @@ DUNDER_OK = {"__init__", "__name__", "__qualname__", "__doc__", "__module__", "_
              "__file__", "__all__", "__setattr__", "__getattr__", "__delattr__", "__reduce__", "__copy__",
              "__deepcopy__", "__fspath__", "__index__", "__int__", "__float__"}
 ATTR_FUNCS = {"getattr", "setattr", "delattr", "hasattr"}
+# review 4 F-04: reflective access hidden in strings. Attribute names that reach frames, code objects or a module's
+# globals (rejected as `x.name` and as an exact string constant); attrgetter/methodcaller only with literal,
+# non-underscore names; a str.format field that reaches an underscore attribute.
+BANNED_ATTRS = {"f_globals", "f_locals", "f_builtins", "f_back", "f_code", "tb_frame", "tb_next", "gi_frame", "gi_code",
+                "cr_frame", "cr_code", "ag_frame", "ag_code", "co_code", "co_consts", "_module"}
+REFLECT_FUNCS = ("operator.attrgetter", "operator.methodcaller")
+_DUNDER_RE = re.compile(r"__[A-Za-z0-9_]+__")
+_FORMAT_ATTR_RE = re.compile(r"\{[^{}]*\.(_|f_|tb_|gi_|cr_|ag_|co_)")
+
+
+def _string_hits(value: str) -> list[str]:
+    """A string constant that names a non-allowlisted dunder or an introspection attribute, exactly (it can only
+    be meant for getattr / a dict key / attrgetter), or a format field reaching an underscore attribute."""
+    hits = []
+    if _DUNDER_RE.fullmatch(value) and value not in DUNDER_OK and value != "__main__":
+        hits.append(f"string names {value}")
+    if value in BANNED_ATTRS:
+        hits.append(f"string names {value}")
+    if _FORMAT_ATTR_RE.search(value):
+        hits.append("format string reaches an underscore attribute")
+    return hits
 
 
 def sha256_file(p: Path) -> str:
@@ -103,7 +124,15 @@ def banned_uses(src: str) -> list[str]:
     non-literal name or on a module; process-control and interpreter-internals names such as os.system,
     os.popen, os.exec*, os.spawn*, os.fork, sys.modules, referenced directly or through any chain of aliases
     (`o = os; o.system`, `from os import popen as p`, `f = os.system`); .now()/.today(), time.* and random.*
-    calls. Module aliases propagate through plain assignments until nothing changes."""
+    calls. Module aliases propagate through plain assignments until nothing changes.
+
+    Review 4 F-04 (reflection hidden in strings): a string constant that is exactly a non-allowlisted dunder
+    name ("__base__", "__subclasses__", "__globals__", "__builtins__", "__import__" ...) or an introspection
+    attribute (tb_frame, f_globals, _module ...), wherever it appears (getattr argument, dict key, attrgetter);
+    getattr/setattr/delattr/hasattr with a literal private name or used as a value (map(getattr, ...),
+    g = getattr); operator.attrgetter / methodcaller with a computed or private name, or used as a value; a
+    str.format field that reaches an underscore attribute. This is a review policy for task sources, not a
+    Python security boundary: the sandbox (seccomp, no network, separate runner) is what contains the code."""
     try:
         tree = ast.parse(src)
     except SyntaxError as exc:
@@ -139,7 +168,18 @@ def banned_uses(src: str) -> list[str]:
                     if isinstance(t, ast.Name) and aliases.get(t.id) != q:
                         aliases[t.id] = q
                         changed = True
+    call_funcs = {id(n.func) for n in nodes if isinstance(n, ast.Call)}
     for node in nodes:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            hits.extend(_string_hits(node.value))
+        if isinstance(node, ast.Attribute) and node.attr in BANNED_ATTRS:
+            hits.append(f"accesses .{node.attr}")
+        if isinstance(node, ast.Name) and node.id in ATTR_FUNCS and id(node) not in call_funcs:
+            hits.append(f"uses {node.id} as a value")
+        if isinstance(node, (ast.Name, ast.Attribute)) and id(node) not in call_funcs:
+            q = aliases.get(node.id) if isinstance(node, ast.Name) else _qualname(node, aliases)
+            if q in REFLECT_FUNCS:
+                hits.append(f"uses {q} as a value")
         if isinstance(node, ast.Name) and node.id in BANNED_NAMES:
             hits.append(f"uses {node.id}")
         elif isinstance(node, ast.Attribute):
@@ -162,6 +202,19 @@ def banned_uses(src: str) -> list[str]:
             if node.args and (_qualname(node.args[0], aliases) is not None
                               or (isinstance(node.args[0], ast.Name) and node.args[0].id in BANNED_NAMES)):
                 hits.append(f"{f.id}() on a module")
+        if isinstance(f, ast.Name) and f.id in ATTR_FUNCS and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) \
+                and isinstance(node.args[1].value, str) and node.args[1].value.startswith("_") \
+                and node.args[1].value not in DUNDER_OK:
+            hits.append(f"{f.id}() with the private name {node.args[1].value}")
+        fq = aliases.get(f.id) if isinstance(f, ast.Name) else _qualname(f, aliases)
+        if fq in REFLECT_FUNCS:
+            for arg in list(node.args) + [k.value for k in node.keywords]:
+                if fq == "operator.methodcaller" and arg is not node.args[0]:
+                    continue
+                if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+                    hits.append(f"{fq}() with a computed name")
+                elif any(part.startswith("_") for part in arg.value.split(".")):
+                    hits.append(f"{fq}() with the private name {arg.value}")
         name = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else "")
         if name in ("__import__", "import_module"):
             hits.append("imports dynamically")

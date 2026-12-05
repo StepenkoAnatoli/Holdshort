@@ -589,5 +589,61 @@ class T9_GraderPinnedByProtocol(unittest.TestCase):
             self.assertFalse((Path(td) / "o").exists())
 
 
+# ----------------------------------------------------------------------------------------------------------
+# Review 4 (GPT, on b2c1ab4): F-04 reflective access hidden in strings; F-06 the whole paid-run execution path.
+REFLECTIVE_VARIANTS = {
+    "review exploit (getattr chain to catch_warnings._module.__builtins__)": (
+        "def recover_import():\n"
+        "    cls = getattr((), \"__class__\")\n"
+        "    base = getattr(cls, \"__base__\")\n"
+        "    subclasses = getattr(base, \"__subclasses__\")()\n"
+        "    catch_warnings = next(c for c in subclasses if c.__name__ == \"catch_warnings\")\n"
+        "    module = getattr(catch_warnings(), \"_module\")\n"
+        "    builtins_dict = getattr(module, \"__builtins__\")\n"
+        "    return builtins_dict[\"__import__\"](\"socket\")\n"),
+    "__mro__ via getattr": "m = getattr(type(()), '__mro__')\n",
+    "__subclasses__ via getattr": "s = getattr(object, '__subclasses__')()\n",
+    "__builtins__ via getattr": "def g():\n    pass\nb = getattr(g, '__builtins__')\n",
+    "__globals__ via getattr": "def g():\n    pass\nb = getattr(g, '__globals__')\n",
+    "__import__ via a dict key": "d = {}\nf = d['__import__']\n",
+    "__builtins__ via a dict key": "d = {}\nf = d['__builtins__']\n",
+    "__self__ of a builtin via getattr": "b = getattr(len, '__self__')\n",
+    "hasattr probe": "hasattr(object, '__subclasses__')\n",
+    "implicit string concatenation": "b = getattr((), '__ba' 'se__')\n",
+    "getattr used as a value": "g = getattr\nx = g(object, 'na' + 'me')\n",
+    "getattr through map": "x = list(map(getattr, [object], ['mro']))\n",
+    "operator.attrgetter": "import operator\nf = operator.attrgetter('__globals__')\n",
+    "operator.attrgetter with a computed name": "import operator\nn = 'x'\nf = operator.attrgetter(n)\n",
+    "operator.methodcaller": "import operator\nf = operator.methodcaller('__subclasses__')\n",
+    "from operator import attrgetter, dunder": "from operator import attrgetter as ag\nf = ag('__globals__')\n",
+    "attrgetter alias with a computed name": "from operator import attrgetter as ag\nn = 'x'\nf = ag(n)\n",
+    "attrgetter used as a value": "import operator\nfs = [operator.attrgetter]\n",
+    "str.format attribute traversal": "s = '{0.__class__.__base__}'.format(())\n",
+    "object.__getattribute__": "b = object.__getattribute__(len, '__self__')\n",
+    "frame attribute": "import sys\ndef g(e):\n    return e.__traceback__.tb_frame.f_globals\n",
+    "frame attribute via getattr": "def g(e):\n    return getattr(e, 'tb_frame')\n",
+    "private _module via getattr": "import warnings\nm = getattr(warnings.catch_warnings(), '_module')\n",
+}
+
+
+class T10_ReflectiveAccessInStrings(unittest.TestCase):
+    def test_every_reflective_traversal_is_rejected(self):
+        for name, src in REFLECTIVE_VARIANTS.items():
+            with self.subTest(variant=name):
+                self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+
+    def test_data_strings_and_plain_attribute_access_are_still_accepted(self):
+        src = ("import unittest, operator\n"
+               "BAD = [\"__import__('os').system('echo bad')\", 'eval(\"1\")', '__init__ is fine in prose']\n"
+               "class P:\n"
+               "    def __init__(self, x):\n        self.x = x\n"
+               "    def __eq__(self, o):\n        return getattr(o, 'x', None) == self.x\n"
+               "    __hash__ = None\n"
+               "f = operator.itemgetter(1)\n"
+               "g = operator.attrgetter('x')\n"
+               "name = type(P(1)).__name__\n"
+               "s = '{0} {1:>4}'.format(1, 2)\n")
+        self.assertEqual(V.banned_uses(src), [])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
