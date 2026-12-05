@@ -8,6 +8,7 @@ unknown usage, or an exhausted budget.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import subprocess
 import sys
@@ -291,6 +292,37 @@ def run_supervise_demo() -> int:
         return rc
 
 
+def _brief_module():
+    spec = importlib.util.spec_from_file_location("grok_brief_route", Path(__file__).resolve().parent / "brief_route.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def run_brief(policy: dict, brief_path: Path, decision_out: Path | None) -> int:
+    """Brief-aware decision. A missing or malformed brief is blocked at Gate 1 and exits 1."""
+    br = _brief_module()
+    print("Task brief:")
+    try:
+        brief = br.load_brief(brief_path)
+    except br.BriefError as exc:
+        print(f"  error: {exc}")
+        for line in br.decision_lines(br.blocked_for_brief_error(str(exc))):
+            print(line)
+        print(ineligible_closing_line([]))
+        return 1
+    print(f"  task: {brief['taskId']} (category {brief['category']}), workspace {brief['workspace']}")
+    dec = br.decide(brief, policy)
+    for line in br.decision_lines(dec):
+        print(line)
+    if dec["route"] == "blocked":
+        print(ineligible_closing_line(list(dec["candidates"])))
+    elif decision_out is not None:
+        decision_out.write_text(json.dumps(dec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"Decision written: {decision_out}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Grok / xAI host adapter skeleton (no model calls)."
@@ -306,7 +338,19 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="run a harmless local command under tools/host_watchdog.py (no model call)",
     )
+    parser.add_argument(
+        "--brief",
+        type=Path,
+        help="task brief JSON: walk Gates 1-5 for this task (hosts/grok/brief_route.py)",
+    )
+    parser.add_argument(
+        "--decision-out",
+        type=Path,
+        help="with --brief: write the bound decision JSON here, only when the route is not blocked",
+    )
     args = parser.parse_args(argv)
+    if args.decision_out is not None and args.brief is None:
+        parser.error("--decision-out requires --brief")
 
     print("Grok / xAI host adapter skeleton.", flush=True)
     print("Implement model calls via the xAI API or Grok agent here.", flush=True)
@@ -314,7 +358,9 @@ def main(argv: list[str] | None = None) -> int:
     check_rc = run_policy_check()
 
     policy, error = load_host_policy(args.policy)
-    if policy is not None:
+    if policy is not None and args.brief is not None:
+        policy_rc = run_brief(policy, args.brief, args.decision_out)
+    elif policy is not None:
         print_assessment(assess_policy(policy), None)
         policy_rc = 0
     else:

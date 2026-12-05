@@ -1,0 +1,38 @@
+{
+  "taskId": "read-only-task",
+  "objective": "FAKE read-only task: count rows and categories in fixtures/transactions.csv; write nothing.",
+  "category": "read-only",
+  "workspace": "/tmp/holdshort-grok-FAKE-workspace",
+  "permittedEffects": [],
+  "sources": [
+    "fixtures/transactions.csv"
+  ],
+  "nonGoals": [
+    "No writes",
+    "No network"
+  ],
+  "dataClasses": [
+    "user-workspace"
+  ],
+  "acceptanceChecks": [
+    {
+      "command": "python3 scripts/summarize_csv.py fixtures/transactions.csv",
+      "expect": "summarize prints 12 rows"
+    }
+  ],
+  "needsVision": false,
+  "projectStop": {
+    "redSuite": false,
+    "gateOff": false,
+    "researchGateFailing": false
+  },
+  "deadline": "2026-12-05T18:00:00Z",
+  "now": "2026-12-05T04:51:00Z",
+  "estimatedTokens": 2000,
+  "requiredTools": [
+    "bash"
+  ],
+  "notes": "FAKE test brief",
+  "readOnly": true,
+  "requiredIsolation": "directory"
+}
