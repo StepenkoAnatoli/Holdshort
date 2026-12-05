@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """A SMALL real calibration (Gate 2 evidence) of OpenRouter x-ai models for 'general-coding'.
 
+Its outcome is labelled "smoke-qualified" (or "not-qualified"), never a full qualification.
+
 Not the full calibration kit (tools/calibration: preregistered protocol, subject pack, graders).
 This is a smoke qualification the host declares for one test run: six short coding prompts graded
 by hidden unit tests run locally, plus one context-headroom probe. The pass rule is fixed in
@@ -37,7 +39,8 @@ PASS_RULE = {
     "coding-min-pass": 5,
     "coding-prompts": 6,
     "headroom-probe": "must pass; headroom-tested = its prompt + completion tokens",
-    "model-identity": "every response reports a model id starting with the requested id, provider xAI",
+    "model-identity": "every response reports exactly the requested model id and provider xAI",
+    "label": "smoke-qualified (host-declared for one test run; not a tools/calibration kit qualification)",
     "validity-days": 30,
     "reasoning": {"effort": "low"},
     "note": "smoke qualification for one host test run, not the tools/calibration kit protocol",
@@ -128,6 +131,17 @@ class T(unittest.TestCase):
         self.assertEqual(top_k_words("it's 42 it", 1), [('it', 2)])
 """),
 ]
+
+
+def classify(model: str, recs: list[dict], probe: dict | None) -> dict:
+    """Apply PASS_RULE: "smoke-qualified" or "not-qualified" (never a full qualification)."""
+    passed = sum(1 for x in recs if x.get("passed"))
+    all_recs = recs + ([probe] if probe else [])
+    identity = bool(all_recs) and all(x.get("model-reported") == model and x.get("provider-reported") == "xAI"
+                                      for x in all_recs)
+    ok = (len(recs) == PASS_RULE["coding-prompts"] and passed >= PASS_RULE["coding-min-pass"]
+          and bool(probe and probe.get("passed")) and identity)
+    return {"status": "smoke-qualified" if ok else "not-qualified", "coding-passed": passed, "identity-ok": identity}
 
 
 def code_of(text: str) -> str | None:
@@ -233,20 +247,17 @@ def main() -> int:
             except OR.BudgetError as exc:
                 print(f"STOP: {exc}")
                 results["stopped"] = str(exc)
-        passed = sum(1 for x in recs if x["passed"])
         all_recs = recs + ([probe] if probe else [])
-        identity = bool(all_recs) and all(str(x.get("model-reported") or "").startswith(model)
-                                          and x.get("provider-reported") == "xAI" for x in all_recs)
-        qualified = (len(recs) == PASS_RULE["coding-prompts"] and passed >= PASS_RULE["coding-min-pass"]
-                     and bool(probe and probe["passed"]) and identity)
+        c = classify(model, recs, probe)
+        passed, identity, qualified = c["coding-passed"], c["identity-ok"], c["status"] == "smoke-qualified"
         results["models"][model] = {"coding-passed": passed, "coding-total": len(recs), "headroom": probe,
-                                    "identity-ok": identity, "qualified": qualified,
+                                    "identity-ok": identity, "status": c["status"],
                                     "reported-models": sorted({str(x.get("model-reported")) for x in all_recs}),
                                     "cost-usd": round(sum(x["cost-usd"] for x in all_recs), 8),
                                     "tokens": sum((x["prompt-tokens"] or 0) + (x["completion-tokens"] or 0) for x in all_recs),
                                     "calls": recs}
         print(f"== {model}: coding {passed}/{len(recs)}, headroom {'PASS' if probe and probe['passed'] else 'FAIL'}, "
-              f"identity {'ok' if identity else 'MISMATCH'} => {'QUALIFIED' if qualified else 'NOT QUALIFIED'}", flush=True)
+              f"identity {'ok' if identity else 'MISMATCH'} => {c['status']}", flush=True)
         if "stopped" in results:
             break
     results["finished-at"] = OR.now_iso()

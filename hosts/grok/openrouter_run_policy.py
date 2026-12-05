@@ -3,8 +3,10 @@
 
 Live prices come from GET https://openrouter.ai/api/v1/models (no key) with a fetched-at stamp.
 Profiles come only from a measured calibration (hosts/grok/openrouter_calibrate.py results.json):
-a model is qualified for a category only when that run marked it qualified; its fingerprint is
-the run's own measurements and file hashes. The cash allowance is the stop-at minus the spend
+a model gets the category only when that run labelled it "smoke-qualified" (older results with
+"qualified": true are read as that label) and every reply reported exactly the requested model;
+its fingerprint is the run's own measurements and file hashes. The label stays "smoke-qualified":
+this is never a full qualification. The cash allowance is the stop-at minus the spend
 ledger at generation time. Authorization text is supplied on the command line by the operator
 (it records the user's grant); nothing here invents it. Write the output outside the repository.
 """
@@ -42,12 +44,17 @@ def build(args) -> dict:
     profiles = []
     for mid, r in results["models"].items():
         head = r.get("headroom") or {}
+        legacy = "status" not in r
+        smoke = (r.get("status") == "smoke-qualified" or (legacy and r.get("qualified") is True)) \
+            and r.get("reported-models") == [mid] and r.get("identity-ok") is True
+        level = "smoke-qualified" if smoke else "not-qualified"
         profiles.append({
             "id": "openrouter-" + mid.replace("/", "-"),
             "provider": "xai",
             "route-via": "openrouter",
             "model": mid,
-            "qualified-for": [rule["category"]] if r["qualified"] else [],
+            "qualified-for": [rule["category"]] if smoke else [],
+            "qualification-level": level,
             "qualified-at": finished.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "expires": (finished + datetime.timedelta(days=rule["validity-days"])).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "evidence": {
@@ -60,7 +67,8 @@ def build(args) -> dict:
                 "identity-ok": r["identity-ok"],
                 "tokens": r["tokens"],
                 "cost-usd": r["cost-usd"],
-                "qualified": r["qualified"],
+                "qualification-level": level,
+                "results-format": "legacy (qualified: true read as smoke-qualified)" if legacy else "status label",
             },
             "tools": [],
             "vision": False,
@@ -129,7 +137,7 @@ def main() -> int:
     args.out.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     print(f"run policy written: {args.out} (sha256 {sha(args.out)})")
     for p in doc["profiles"]:
-        print(f"  {p['id']}: qualified-for {p['qualified-for']}, headroom-tested {p['headroom-tested']}, "
+        print(f"  {p['id']}: {p['qualification-level']} for {p['qualified-for']}, headroom-tested {p['headroom-tested']}, "
               f"price in/out ${doc['prices'][p['model']]['input-per-mtok']}/${doc['prices'][p['model']]['output-per-mtok']} per MTok (bound)")
     print(f"  allowance: ${doc['allowances']['cash-remaining-usd']} remaining of stop-at ${doc['allowances']['stop-at-usd']}")
     return 0

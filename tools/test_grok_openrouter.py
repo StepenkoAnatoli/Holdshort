@@ -8,12 +8,13 @@ replaced by a recorder. The key used is a dummy set only in the test's own envir
   O*. openrouter.py: reservation then settlement, cost from usage.cost or tokens, the stop-at,
       a redacted request log, xAI-only provider routing
   P*. dispatch.py --real-openrouter refusals (default off, URL, FAKE policy, destinations, key,
-      ledgers, budget, reservation, blocked briefs, replay) and an in-process send
+      ledgers, budget, reservation, blocked briefs, replay) and an in-process issue + child send
   Q*. run policy generator, apply_files and run_checks guards
 """
 from __future__ import annotations
 
 import contextlib
+import datetime
 import importlib.util
 import io
 import json
@@ -102,6 +103,7 @@ class Base(unittest.TestCase):
         p["authorization"]["destinations"] = ["openrouter (transport)", "xai (provider)"]
         p["authorization"]["scope"]["workspaces"] = [str(self.ws)]
         p["prices"]["mock-grok-FAKE"] = dict(PRICE)
+        p["prices"]["fetched-at"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         p["allowances"].update({"stop-at-usd": 4.5, "cash-cap-per-task-usd": 0.5})
         p["profiles"][0]["request-params"] = {"reasoning": {"effort": "low"}, "temperature": 0}
         p.update(over)
@@ -134,7 +136,7 @@ class OpenRouterTransport(Base):
     def test_o1_reserve_then_settle_with_reported_cost_and_redacted_log(self):
         rec = Recorder(payload=ok_payload())
         r = self.chat(rec)
-        self.assertEqual((r["status"], r["cost-usd"], r["cost-source"]), (200, 0.0123, "usage.cost"))
+        self.assertEqual((r["status"], r["cost-micro"], r["cost-source"], r["identity-ok"]), (200, 12300, "usage.cost", True))
         self.assertEqual(len(rec.calls), 1)
         call = rec.calls[0]
         self.assertEqual(call.url, REAL_BASE + "/chat/completions")
@@ -144,7 +146,7 @@ class OpenRouterTransport(Base):
         self.assertEqual(sent["provider"], {"only": ["xai"], "allow_fallbacks": False})
         entries = self.OR.read_ledger(self.ledger)
         self.assertEqual([e["entry"] for e in entries], ["reserve", "settle"])
-        self.assertAlmostEqual(entries[0]["worst-case-usd"], self.OR.worst_case_usd(entries[0]["prompt-estimate"], 1000, PRICE), 6)
+        self.assertEqual(entries[0]["worst-case-micro"], self.OR.worst_case_micro(entries[0]["prompt-estimate"], 1000, PRICE))
         self.assertEqual(self.OR.spent_usd(self.ledger), 0.0123)
         logs = self.log.read_text(encoding="utf-8") + self.ledger.read_text(encoding="utf-8")
         self.assertNotIn(DUMMY, logs)
@@ -152,28 +154,28 @@ class OpenRouterTransport(Base):
 
     def test_o2_cost_falls_back_to_tokens_x_price_then_to_the_worst_case(self):
         r = self.chat(Recorder(payload=ok_payload(cost=None)))
-        self.assertAlmostEqual(r["cost-usd"], 700 * 2.5e-6 + 900 * 5e-6, 8)
-        self.assertEqual(r["cost-source"], "computed from tokens x bound price")
+        self.assertEqual(r["cost-micro"], 700 * 25 // 10 + 900 * 5)  # 1750 + 4500 microdollars
+        self.assertEqual(r["cost-source"], "tokens x bound price (no usage.cost)")
         r = self.chat(Recorder(error=OSError("connection reset")))
-        self.assertEqual(r["cost-source"], "unknown: counted at worst case")
-        self.assertEqual(r["cost-usd"], r["worst-case-usd"])
+        self.assertIn("kept at worst case", r["cost-source"])
+        self.assertEqual(r["cost-micro"], r["worst-case-micro"])
 
     def test_o3_an_unsettled_reservation_counts_at_its_worst_case(self):
-        with self.ledger.open("w") as fh:
-            fh.write(json.dumps({"entry": "reserve", "call-id": "a", "worst-case-usd": 0.5}) + "\n")
-            fh.write(json.dumps({"entry": "reserve", "call-id": "b", "worst-case-usd": 0.4}) + "\n")
-            fh.write(json.dumps({"entry": "settle", "call-id": "b", "cost-usd": 0.1}) + "\n")
-        self.assertEqual(self.OR.spent_usd(self.ledger), 0.6)
+        self.OR.reserve(self.ledger, 500000, 4.5, {})
+        b = self.OR.reserve(self.ledger, 400000, 4.5, {})
+        self.OR.settle(self.ledger, b, 100000, {})
+        self.assertEqual(self.OR.spent_micro(self.ledger), 600000)
 
     def test_o4_the_stop_at_refuses_before_sending(self):
-        with self.ledger.open("w") as fh:
-            fh.write(json.dumps({"entry": "settle", "call-id": "x", "cost-usd": 4.499}) + "\n")
+        x = self.OR.reserve(self.ledger, 4499000, 4.5, {})
+        self.OR.settle(self.ledger, x, 4499000, {})
+        log_before = self.log.exists()
         rec = Recorder(payload=ok_payload())
         with self.assertRaises(self.OR.BudgetError) as cm:
             self.chat(rec)
         self.assertIn("stop-at $4.50", str(cm.exception))
         self.assertEqual(rec.calls, [])
-        self.assertFalse(self.log.exists())
+        self.assertEqual(self.log.exists(), log_before)
         with self.assertRaises(self.OR.BudgetError):  # a policy cannot raise the ceiling
             self.chat(rec, stop_at=50.0)
         self.assertEqual(rec.calls, [])
@@ -190,9 +192,9 @@ class OpenRouterTransport(Base):
 
     def test_o6_max_tokens_fits_the_budget(self):
         est = 800
-        mt = self.OR.max_tokens_within(0.08, est, PRICE)
-        self.assertLessEqual(self.OR.worst_case_usd(est, mt, PRICE), 0.08)
-        self.assertGreater(self.OR.worst_case_usd(est, mt + 1, PRICE), 0.08)
+        mt = self.OR.max_tokens_within(80000, est, PRICE)
+        self.assertLessEqual(self.OR.worst_case_micro(est, mt, PRICE), 80000)
+        self.assertGreater(self.OR.worst_case_micro(est, mt + 1, PRICE), 80000)
 
 
 class RealDispatch(Base):
@@ -243,7 +245,7 @@ class RealDispatch(Base):
 
     def test_p3_policy_must_be_real_and_name_both_destinations(self):
         cases = [
-            ({"FAKE": True}, "a FAKE policy cannot authorize a real dispatch"),
+            ({"FAKE": True}, 'real mode requires the policy to say "FAKE": false exactly'),
             ({}, "real mode needs authorization destinations openrouter and xai; missing: openrouter"),
             ({"stop": 9.0}, "real mode needs allowances.stop-at-usd"),
         ]
@@ -266,13 +268,16 @@ class RealDispatch(Base):
 
     def test_p5_budget_and_reservation_refuse_before_sending(self):
         bp, pp, dp, _ = self.decided(self.brief(), self.real_policy())
-        self.spend.write_text(json.dumps({"entry": "settle", "call-id": "x", "cost-usd": 4.45}) + "\n")
+        OR = load("grok_openrouter_p5", "openrouter.py")
+        x = OR.reserve(self.spend, 4450000, 4.5, {})
+        OR.settle(self.spend, x, 4450000, {})
         p = self.run_dispatch(bp, pp, dp)
         self.assertEqual(p.returncode, 3, p.stdout)
         self.assertIn("> stop-at $4.50", p.stdout)
-        self.assertEqual(len(self.spend.read_text().splitlines()), 1)
+        self.assertEqual(len(self.spend.read_text().splitlines()), 2)
         self.assertFalse(self.log.exists())
-        self.spend.unlink()
+        for f in self.dir.glob("spend.jsonl*"):
+            f.unlink()
         bp, pp, dp, _ = self.decided(self.brief(estimatedTokens=600), self.real_policy())
         self.assert_refused(self.run_dispatch(bp, pp, dp), "reservation $")
 
@@ -299,11 +304,13 @@ class RealDispatch(Base):
     def test_p8_in_process_send_reserves_settles_and_writes_the_reply(self):
         D = load("grok_dispatch_t", "dispatch.py")
         OR = D._load("grok_openrouter", "openrouter.py")
-        rec = Recorder(payload=ok_payload())
+        rec = Recorder(payload=ok_payload(model="mock-grok-FAKE"))
         OR.OPENER_FACTORY = rec.factory
         bp, pp, dp, dec = self.decided(self.brief(), self.real_policy())
+        snapshot = json.loads(pp.read_text())["prices"]
+        OR.live_prices = lambda ids: snapshot
         args = SimpleNamespace(real_openrouter=True, base_url=REAL_BASE, spend_ledger=self.spend, request_log=self.log,
-                               policy=pp, brief=bp, decision=dp, ledger=self.ledger)
+                               policy=pp, brief=bp, decision=dp, ledger=self.ledger, state_dir=self.dir / "state")
         brief, given, why = D.verify(args)
         self.assertIsNone(why)
         body, price, why = D.real_plan(args, brief, given)
@@ -313,16 +320,16 @@ class RealDispatch(Base):
         self.assertIn("=== FILE: <relative path> ===", body["messages"][0]["content"])
         self.assertNotIn("metadata", body)
         est = OR.prompt_tokens_estimate(body)
-        self.assertLessEqual(OR.worst_case_usd(est, body["max_tokens"], price), dec["all-in-bound-usd"])
-        pl, pr, out = self.dir / "pl.json", self.dir / "pr.json", self.dir / "out.json"
-        pl.write_text(json.dumps(body)), pr.write_text(json.dumps(price))
-        rc = D.send_child_real(["--send-child", str(pl), "--real-openrouter", "--price", str(pr), "--stop-at", "4.5",
-                                "--spend-ledger", str(self.spend), "--request-log", str(self.log), "--label", "general-task",
-                                "--response-out", str(out)])
-        self.assertEqual(rc, 0)
+        self.assertLessEqual(OR.worst_case_micro(est, body["max_tokens"], price), round(dec["all-in-bound-usd"] * 1e6))
+        self.assertTrue(D._reserve(self.ledger, given["decision-sha256"]))
+        auth = D.issue(args, given, body, price)
+        self.assertEqual(D.send_child(["--send-child", str(auth)]), 0)
         self.assertEqual(len(rec.calls), 1)
-        self.assertEqual(json.loads(out.read_text())["cost-usd"], 0.0123)
+        out = auth.parent / "response.json"
+        self.assertEqual(json.loads(out.read_text())["cost-micro"], 12300)
         self.assertNotIn(DUMMY, self.log.read_text() + self.spend.read_text() + out.read_text())
+        self.assertEqual(D.send_child(["--send-child", str(auth)]), 3, "single use")
+        self.assertEqual(len(rec.calls), 1)
 
 
 class Helpers(Base):

@@ -5,8 +5,11 @@ The reply uses the dispatcher's output contract:
   === FILE: <relative path> ===
   <content>
   === END FILE ===
-A path is written only when it is relative, has no '..' or '~', resolves inside the workspace
-(no symlink escape), and is one of the brief's permittedEffects or under one ending in '/'.
+A path is written only when it is relative, has no '..' or '~', and is one of the brief's
+permittedEffects or under one ending in '/'. The write itself never follows a symlink: it walks
+from a directory descriptor of the workspace one component at a time with O_NOFOLLOW (creating
+missing directories with mkdir relative to that descriptor), so a symlink swapped in after the
+check fails the open (ELOOP / ENOTDIR) instead of writing outside the workspace.
 Everything else is listed as discarded. Exit 0 when at least one file was written and none was
 discarded, 1 otherwise.
 """
@@ -14,7 +17,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -57,11 +62,42 @@ def apply(brief: dict, reply: str) -> tuple[list[str], list[tuple[str, str]]]:
         if prob:
             discarded.append((rel, prob))
             continue
-        t = ws / rel
-        t.parent.mkdir(parents=True, exist_ok=True)
-        t.write_text(body if body.endswith("\n") else body + "\n", encoding="utf-8")
+        try:
+            write_nofollow(ws, rel, (body if body.endswith("\n") else body + "\n").encode("utf-8"))
+        except OSError as exc:
+            discarded.append((rel, f"refused at write time: {exc.strerror or exc}"))
+            continue
         written.append(rel)
     return written, discarded
+
+
+def write_nofollow(ws: Path, rel: str, data: bytes) -> None:
+    """Create or replace ws/rel without following any symlink at any component."""
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    if nofollow is None or os.open not in os.supports_dir_fd:
+        raise OSError(0, "no O_NOFOLLOW / dir_fd support on this platform: refusing to write")
+    parts = rel.split("/")
+    fd = os.open(ws, os.O_RDONLY | os.O_DIRECTORY | nofollow)
+    try:
+        for comp in parts[:-1]:
+            try:
+                nfd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | nofollow, dir_fd=fd)
+            except FileNotFoundError:
+                os.mkdir(comp, 0o755, dir_fd=fd)
+                nfd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | nofollow, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        ffd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow, 0o644, dir_fd=fd)
+        try:
+            if not stat.S_ISREG(os.fstat(ffd).st_mode):
+                raise OSError(0, "not a regular file")
+            view = memoryview(data)
+            while view:
+                view = view[os.write(ffd, view):]
+        finally:
+            os.close(ffd)
+    finally:
+        os.close(fd)
 
 
 def main() -> int:
