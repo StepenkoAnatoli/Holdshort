@@ -65,21 +65,25 @@ opt-in OpenRouter real mode described below.
     `O_NOFOLLOW` at every component, so a symlink swapped in after the check
     cannot redirect a write outside the workspace.
 - **Real-run helpers (operator tools, not run by the regression gate):**
-  - `openrouter_calibrate.py`: a small measured calibration. Six coding prompts
-    are graded by hidden local unit tests, plus one context-headroom probe. The
-    pass rule is fixed in the script and hashed into `protocol.json` before the
-    first call. Its result is labelled `smoke-qualified` (or `not-qualified`),
-    not a full qualification under the `tools/calibration` kit protocol.
-  - `calibration-tasks/`: the task sets the calibration can load (the original 6,
-    the 20 GPT tasks, and 40 version-2 tasks with starting files, multi-file
-    changes, regression tasks with visible tests, and adversarial tasks), with
-    `MANIFEST.json` hashes and `PROVENANCE.md` (who wrote each set). Every task is
-    re-validated offline by `tools/validate_calibration_tasks.py`, run in the
-    regression gate by `tools/test_calibration_tasks.py`. `openrouter_calibrate.py
-    --validate-only --extra-tasks FILE` loads a set with no key and no request.
-    No pass rule exists yet for the version-2 sets (the 20-task `EXTRA_RULE` is
-    unchanged); one must be pre-registered before any real run on them. All of it
-    is smoke qualification, not the kit.
+  - `openrouter_calibrate.py`: a small measured smoke calibration on the 66
+    `public-smoke` tasks (labels `smoke-qualified` / `not-qualified` /
+    `invalid-run`; never a kit qualification). A real run needs
+    `calibration-tasks/PROTOCOL-66.json`, whose sha256 is pinned in the script
+    (`PROTOCOL_66_SHA256`): per-category thresholds, a 12-task repeat panel, the
+    outcome classes and no silent retries. Raw replies are saved under the run's
+    `--out` directory so they can be re-graded later.
+  - `sandbox_grade.py`: every candidate runs in bubblewrap (no network, one
+    disposable workspace, hidden tests over stdin, rlimits, process-tree kill)
+    and is graded from an HMAC-authenticated per-test record, never the exit
+    code. No sandbox means `invalid-run`.
+  - `calibration-tasks/` + `calibration_store.py`: the repo keeps prompts,
+    starting files, visible tests and `MANIFEST.json` (sha256 of every public
+    file and every private artifact). Hidden tests, references and injection
+    overlays live in a private folder (`--private-dir`, default
+    `/workspace/holdshort-private/calibration`); a missing or changed artifact
+    fails closed. `tools/validate_calibration_tasks.py` (default `--repeat 3`)
+    and `tools/test_calibration_tasks.py` / `tools/test_grading_sandbox.py`
+    run in the regression gate. See `calibration-tasks/PROVENANCE.md`.
   - `openrouter_run_policy.py`: writes an untracked run policy outside the
     repo. It holds live prices (the dearest xAI endpoint as the bound, with a
     fetched-at stamp), profiles that get the category only when that

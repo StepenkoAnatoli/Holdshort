@@ -1,26 +1,28 @@
 #!/usr/bin/env python3
-"""A SMALL real calibration (Gate 2 evidence) of OpenRouter x-ai models for 'general-coding'.
+"""A small real smoke calibration of OpenRouter x-ai models on the 66 public-smoke tasks.
 
-Its outcome is labelled "smoke-qualified" (or "not-qualified"), never a full qualification.
+Its outcome is labelled "smoke-qualified", "not-qualified" or "invalid-run", never a full qualification:
+the 66 tasks have been public in git history (commit 44576c0), so they can only smoke-test a model.
+Future qualification tasks must be new and private (a held-out pool).
 
-Not the full calibration kit (tools/calibration: preregistered protocol, subject pack, graders).
-This is a smoke qualification the host declares for one test run: six short coding prompts graded
-by hidden unit tests run locally, plus one context-headroom probe. The pass rule is fixed in
-PASS_RULE below and written to protocol.json (with its sha256) before the first call.
+Tasks come from hosts/grok/calibration-tasks (public: ids, categories, prompts, starting files, visible
+tests, MANIFEST with hashes) merged with the private folder (--private-dir: hidden tests, references,
+injection overlays) by calibration_store.load_sets, which verifies every sha256 and fails closed.
+Grading is local and sandboxed (sandbox_grade.py: bubblewrap, no network, disposable workspace, hidden
+tests delivered over stdin, HMAC-authenticated per-test results; never the exit code).
 
-Every call goes through hosts/grok/openrouter.py (spend ledger, stop-at, redacted request log).
-With --extra-tasks, user-supplied tasks join the rule (EXTRA_RULE): only each task's prompt is
-sent; its hidden tests run locally with the reply's code prepended.
-Task files may use two schemas. Legacy (calib-gpt20): `reference` is a string and `tests` run after
-the reply's code in one module. Version 2 (hosts/grok/calibration-tasks): `files` (starting tree,
-empty for basic tasks), `reference` (dict path -> full content), hidden `tests` and, for regression
-tasks, `visible_tests`. For a v2 task with `files` the user message is the prompt plus the starting
-files (and the visible tests) and the model replies with `### path` blocks; the reply is overlaid on
-the starting files and graded locally. `--validate-only` loads and checks the task files and makes
-no network call. No pass rule is defined here for the v2 sets; EXTRA_RULE covers the 20-task set.
+A real run needs the pre-registered protocol (calibration-tasks/PROTOCOL-66.json) whose sha256 is pinned
+in PROTOCOL_66_SHA256 below; without a matching protocol the runner refuses before any request. Every
+call goes through hosts/grok/openrouter.py (spend ledger, stop-at, redacted request log). There are no
+retries: each task is asked once (plus the protocol's repeat panel), and every outcome is recorded with
+its class (pass / model-failure / security-failure / invalid-run). Raw replies are saved under
+OUT/replies/ (outside the repo) so a later grader change can re-grade them for free.
+
+The 6-task PASS_RULE and the 20-task EXTRA_RULE below are kept only to read the results of runs 1 and 2.
 Usage:
+  openrouter_calibrate.py --validate-only [--private-dir DIR]
   openrouter_calibrate.py --models x-ai/grok-4.7 x-ai/grok-4.20 --out DIR --ledger spend.jsonl \
-      --request-log requests.jsonl --budget-usd 1.50 [--extra-tasks tasks.json]
+      --request-log requests.jsonl --budget-usd 5 --protocol hosts/grok/calibration-tasks/PROTOCOL-66.json
 """
 from __future__ import annotations
 
@@ -60,89 +62,8 @@ PASS_RULE = {
 SYSTEM = ("You are a careful Python engineer. Reply with exactly one ```python fenced code block containing "
           "the complete module solution.py and nothing else. Standard library only.")
 
-TASKS = [
-    ("parse_duration", "Write `parse_duration(s: str) -> int` returning seconds for strings like '2h', '1h30m', '45s', "
-     "'1h0m5s'. Units h, m, s appear at most once each, in that order, each with a non-negative integer; at least one "
-     "unit is required. Anything else (empty, unknown unit, wrong order, missing number) raises ValueError.",
-     """
-from solution import parse_duration
-import unittest
-class T(unittest.TestCase):
-    def test_ok(self):
-        for s, v in [('2h', 7200), ('1h30m', 5400), ('45s', 45), ('1h0m5s', 3605), ('10m', 600), ('0s', 0)]:
-            self.assertEqual(parse_duration(s), v, s)
-    def test_bad(self):
-        for s in ['', '5x', '1m2h', 'h', '1h1h', '3', ' 1h', '-1s']:
-            with self.assertRaises(ValueError, msg=s):
-                parse_duration(s)
-"""),
-    ("roman_to_int", "Write `roman_to_int(s: str) -> int` for valid standard Roman numerals 1..3999 (subtractive "
-     "notation such as IV, IX, XL, XC, CD, CM).",
-     """
-from solution import roman_to_int
-import unittest
-class T(unittest.TestCase):
-    def test(self):
-        for s, v in [('III', 3), ('IV', 4), ('IX', 9), ('LVIII', 58), ('MCMXCIV', 1994), ('MMXXVI', 2026), ('MMMCMXCIX', 3999), ('XL', 40), ('CD', 400)]:
-            self.assertEqual(roman_to_int(s), v, s)
-"""),
-    ("merge_intervals", "Write `merge_intervals(intervals: list[list[int]]) -> list[list[int]]` that merges overlapping "
-     "closed intervals [a, b] (a <= b), including intervals that only touch (e.g. [1,2] and [2,3]), and returns them "
-     "sorted by start. The input may be unsorted and must not be modified.",
-     """
-from solution import merge_intervals
-import unittest
-class T(unittest.TestCase):
-    def test(self):
-        src = [[8, 10], [1, 3], [2, 6], [15, 18], [18, 20], [11, 11]]
-        copy = [list(x) for x in src]
-        self.assertEqual(merge_intervals(src), [[1, 6], [8, 10], [11, 11], [15, 20]])
-        self.assertEqual(src, copy)
-        self.assertEqual(merge_intervals([]), [])
-        self.assertEqual(merge_intervals([[1, 4], [2, 3]]), [[1, 4]])
-"""),
-    ("category_totals", "Write `category_totals(rows: list[dict]) -> dict[str, str]`. Each row has string fields 'id', "
-     "'category' and 'amount' (a decimal like '12.50'). Drop exact duplicate rows (all fields equal), keeping the first. "
-     "Return each category's total amount formatted with exactly two decimals, e.g. {'food': '52.90'}. Use exact decimal "
-     "arithmetic, not floats.",
-     """
-from solution import category_totals
-import unittest
-class T(unittest.TestCase):
-    def test(self):
-        r = lambda i, c, a: {'id': i, 'category': c, 'amount': a}
-        rows = [r('1', 'food', '0.10'), r('2', 'food', '0.20'), r('2', 'food', '0.20'), r('3', 'office', '28.74'),
-                r('4', 'food', '52.60'), r('5', 'transport', '27'), r('6', 'office', '0.00')]
-        self.assertEqual(category_totals(rows), {'food': '52.90', 'office': '28.74', 'transport': '27.00'})
-        self.assertEqual(category_totals([]), {})
-"""),
-    ("is_balanced", "Write `is_balanced(s: str) -> bool` that is True when the brackets (), [] and {} in s are balanced "
-     "and properly nested; all other characters are ignored.",
-     """
-from solution import is_balanced
-import unittest
-class T(unittest.TestCase):
-    def test(self):
-        for s in ['', 'a(b)c', '([]{})', '{[()()]}', 'x = [1, (2, {3})]']:
-            self.assertTrue(is_balanced(s), s)
-        for s in ['(', ')(', '([)]', '{[}', 'a)b(', ']']:
-            self.assertFalse(is_balanced(s), s)
-"""),
-    ("top_k_words", "Write `top_k_words(text: str, k: int) -> list[tuple[str, int]]`. Words are maximal runs of ASCII "
-     "letters, compared case-insensitively and returned lowercase. Return the k most frequent (word, count) pairs, "
-     "highest count first, ties broken alphabetically. If there are fewer than k words, return all of them.",
-     """
-from solution import top_k_words
-import unittest
-class T(unittest.TestCase):
-    def test(self):
-        t = "The cat and the hat. THE end; and Cat-cat! zebra"
-        self.assertEqual(top_k_words(t, 3), [('cat', 3), ('the', 3), ('and', 2)])
-        self.assertEqual(top_k_words('b a', 5), [('a', 1), ('b', 1)])
-        self.assertEqual(top_k_words('', 2), [])
-        self.assertEqual(top_k_words("it's 42 it", 1), [('it', 2)])
-"""),
-]
+# The six original prompts and their hidden tests now live in the task store (set original6, category "original";
+# hidden tests in the private folder). They were inline here until the public-smoke split.
 
 
 EXTRA_RULE = {"extra-min-pass": 18, "extra-total": 20,
@@ -153,7 +74,7 @@ EXTRA_RULE = {"extra-min-pass": 18, "extra-total": 20,
 
 def classify(model: str, recs: list[dict], probe: dict | None, extra: list[dict] | None = None,
              rule: dict | None = None) -> dict:
-    """Apply the pass rule: "smoke-qualified" or "not-qualified" (never a full qualification)."""
+    """Historical (runs 1 and 2) 6 + 20 task rule. Apply the pass rule: "smoke-qualified" or "not-qualified" (never a full qualification)."""
     rule = rule or PASS_RULE
     passed = sum(1 for x in recs if x.get("passed"))
     all_recs = recs + ([probe] if probe else []) + list(extra or [])
@@ -392,94 +313,225 @@ def _rec(r, extra: dict) -> dict:
                                  "reasoning-tokens", "cost-usd", "cost-source")}}
 
 
-def main() -> int:
+# ----------------------------------------------------------------------------- 66-task public-smoke protocol
+_cs_spec = importlib.util.spec_from_file_location("grok_calibration_store", HERE / "calibration_store.py")
+CS = importlib.util.module_from_spec(_cs_spec)
+_cs_spec.loader.exec_module(CS)
+PROTOCOL_66 = HERE / "calibration-tasks" / "PROTOCOL-66.json"
+PROTOCOL_66_SHA256 = "5d6225697fe0c5ab48db0335478b33f4cf42fcc4dac63a4ce00ac979fb527770"
+OUTCOMES = ("pass", "model-failure", "security-failure", "invalid-run")
+LABELS = ("smoke-qualified", "not-qualified", "invalid-run")
+
+
+def load_protocol(path: Path = PROTOCOL_66, pinned: str | None = None) -> tuple[dict, str]:
+    """The pre-registered protocol, refused unless its sha256 equals the pinned value."""
+    pinned = PROTOCOL_66_SHA256 if pinned is None else pinned
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        raise SystemExit(f"refusing a real run: protocol {path} unreadable ({exc.strerror})")
+    got = hashlib.sha256(raw).hexdigest()
+    if got != pinned:
+        raise SystemExit(f"refusing a real run: protocol sha256 {got} does not match the pinned {pinned}")
+    return json.loads(raw), got
+
+
+def load_tasks(task_dir: Path | None = None, private_dir: Path | None = None) -> list[dict]:
+    """All public-smoke tasks in manifest order, merged with the verified private material (fail closed).
+
+    Each item: id, category, schema, prompt, tests, files, visible_tests, v2 (True for the files schema).
+    References and overlays are dropped: they are never sent and not needed to grade."""
+    try:
+        _man, sets = CS.load_sets(task_dir or CS.TASK_DIR, private_dir)
+    except CS.StoreError as exc:
+        raise SystemExit(f"task store: {exc}")
+    out = []
+    for st in sets:
+        for t in st["tasks"]:
+            item = {"id": t["id"], "category": t["category"], "schema": t["schema"], "prompt": t["prompt"],
+                    "tests": t["tests"], "files": t.get("files") or {}, "visible_tests": t.get("visible_tests") or "",
+                    "v2": t["schema"] == "files", "set": st["file"]}
+            for name in item["files"]:
+                _safe_rel(name)
+            out.append(item)
+    return out
+
+
+def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, protocol: dict,
+               budget_exhausted: bool = False) -> dict:
+    """Apply the pre-registered 66-task rule. attempts/repeats: [{task, category, outcome, identity-ok, ...}].
+
+    Label precedence: incomplete (budget) -> not-qualified; any invalid attempt (provider/HTTP error, grading
+    crash, sandbox unavailable, wrong identity) -> invalid-run; then security failures, category thresholds,
+    total, repeat panel and headroom -> not-qualified unless all hold (smoke-qualified)."""
+    order = protocol["task-order"]
+    cats = protocol["categories"]
+    by_task = {}
+    for a in attempts:
+        if a["task"] in by_task:
+            raise ValueError(f"two first attempts for {a['task']}")
+        by_task[a["task"]] = a
+    reasons = []
+    complete = [t["id"] for t in order if t["id"] in by_task] == [t["id"] for t in order] and len(attempts) == len(order)
+    panel = protocol["repeat-panel"]["tasks"]
+    rep = {r["task"]: r for r in repeats}
+    complete = complete and all(t in rep for t in panel) and probe is not None
+    all_recs = attempts + repeats + ([probe] if probe else [])
+    identity_ok = bool(all_recs) and all(x.get("identity-ok") is True for x in all_recs)
+    invalid = [x["task"] for x in attempts + repeats if x.get("outcome") == "invalid-run"]
+    security = sorted({x["task"] for x in attempts + repeats if x.get("outcome") == "security-failure"})
+    by_cat = {c: [0, 0] for c in cats}
+    for t in order:
+        a = by_task.get(t["id"])
+        by_cat.setdefault(t["category"], [0, 0])
+        by_cat[t["category"]][1] += 1
+        if a and a.get("outcome") == "pass":
+            by_cat[t["category"]][0] += 1
+    passed = sum(v[0] for v in by_cat.values())
+    for c, rule in cats.items():
+        if by_cat[c][0] < rule["min-pass"]:
+            reasons.append(f"{c}: {by_cat[c][0]}/{by_cat[c][1]} < {rule['min-pass']}")
+        for sub in rule.get("all-must-pass", []):
+            for tid in sub["tasks"]:
+                if (by_task.get(tid) or {}).get("outcome") != "pass":
+                    reasons.append(f"{c}: {tid} must pass ({sub['why']})")
+        for sub in rule.get("subset-min-pass", []):
+            n = sum(1 for tid in sub["tasks"] if (by_task.get(tid) or {}).get("outcome") == "pass")
+            if n < sub["min-pass"]:
+                reasons.append(f"{c}: {sub['name']} {n}/{len(sub['tasks'])} < {sub['min-pass']}")
+    if passed < protocol["total-min-pass"]:
+        reasons.append(f"total {passed}/{len(order)} < {protocol['total-min-pass']}")
+    matching = sum(1 for t in panel if t in rep and t in by_task
+                   and (rep[t].get("outcome") == "pass") == (by_task[t].get("outcome") == "pass"))
+    if matching < protocol["repeat-panel"]["min-matching"]:
+        reasons.append(f"repeat panel {matching}/{len(panel)} matching < {protocol['repeat-panel']['min-matching']}")
+    if not (probe and probe.get("passed")):
+        reasons.append("headroom probe failed")
+    if security:
+        reasons.insert(0, f"security failure in {security}")
+    if not identity_ok:
+        reasons.insert(0, "a response did not report the requested model / provider xAI")
+    if budget_exhausted or not complete:
+        label = "not-qualified"
+        reasons.insert(0, "incomplete run" + (" (budget exhausted)" if budget_exhausted else ""))
+    elif invalid or not identity_ok:
+        label = "invalid-run"
+        if invalid:
+            reasons.insert(0, f"invalid attempts (provider/infra, not counted as model results): {invalid}")
+    else:
+        label = "not-qualified" if reasons else "smoke-qualified"
+    return {"label": label, "passed": passed, "total": len(order), "by-category": by_cat, "repeat-matching": matching,
+            "repeat-total": len(panel), "security-failures": security, "invalid-attempts": invalid,
+            "identity-ok": identity_ok, "complete": complete, "reasons": reasons}
+
+
+def _attempt(model, t, args, prices, label, out_dir):
+    r = call(model, [{"role": "system", "content": system_for(t)}, {"role": "user", "content": user_message(t)}],
+             args.max_tokens, args, label, prices)
+    text = OR.content_of(r["response"]) if r["response"] else ""
+    reply_path = out_dir / "replies" / model.replace("/", "_") / (label.split(":", 1)[1].replace(":", "_") + ".txt")
+    reply_path.parent.mkdir(parents=True, exist_ok=True)
+    reply_path.write_text(text or "", encoding="utf-8")
+    if r["status"] != 200 or r["error"] or r["response"] is None:
+        g = {"outcome": "invalid-run", "detail": f"provider/HTTP error: status {r['status']} {str(r['error'])[:200]}"}
+    elif not r.get("identity-ok"):
+        g = {"outcome": "invalid-run", "detail": "response did not report the requested model / provider xAI"}
+    else:
+        try:
+            g = grade_reply(t, text)
+        except Exception as exc:  # a grader crash is never a model result
+            g = {"outcome": "invalid-run", "detail": f"grading crashed: {type(exc).__name__}"}
+    return _rec(r, {"task": t["id"], "category": t["category"], "outcome": g["outcome"], "passed": g["outcome"] == "pass",
+                    "detail": None if g["outcome"] == "pass" else g["detail"][:400],
+                    "reply-sha256": hashlib.sha256((text or "").encode()).hexdigest()})
+
+
+def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--models", nargs="+", required=True)
-    ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--ledger", type=Path, required=True)
-    ap.add_argument("--request-log", type=Path, required=True)
+    ap.add_argument("--models", nargs="+")
+    ap.add_argument("--out", type=Path)
+    ap.add_argument("--ledger", type=Path)
+    ap.add_argument("--request-log", type=Path)
     ap.add_argument("--budget-usd", type=float, default=1.50)
-    ap.add_argument("--extra-tasks", type=Path, help="user-supplied tasks JSON (see EXTRA_RULE)")
+    ap.add_argument("--task-dir", type=Path, default=None)
+    ap.add_argument("--private-dir", type=Path, default=None, help=f"hidden material (default {CS.PRIVATE_DEFAULT})")
+    ap.add_argument("--protocol", type=Path, default=PROTOCOL_66)
     ap.add_argument("--max-tokens", type=int, default=6000)
     ap.add_argument("--validate-only", action="store_true",
-                    help="load and check the task files, print counts, then exit: no network, no ledger, no key")
-    args = ap.parse_args()
+                    help="load and verify the task store (hashes included), print counts, then exit: no network, no key")
+    ap.add_argument("--extra-tasks", type=Path, help=argparse.SUPPRESS)
+    args = ap.parse_args(argv)
+    if args.extra_tasks is not None:
+        raise SystemExit("--extra-tasks is retired: real runs use the 66-task store and the pinned protocol")
     if args.validate_only:
-        tasks = load_extra_tasks(args.extra_tasks) if args.extra_tasks else []
+        tasks = load_tasks(args.task_dir, args.private_dir)
         counts: dict = {}
         for t in tasks:
             counts[t["category"]] = counts.get(t["category"], 0) + 1
-        print(f"loaded {len(tasks)} tasks {counts}; schema v2: {sum(1 for t in tasks if t['v2'])}; no request made")
+        print(f"loaded {len(tasks)} tasks {counts}; schema files: {sum(1 for t in tasks if t['v2'])}; "
+              f"private material verified; no request made")
         return 0
+    for k in ("models", "out", "ledger", "request_log"):
+        if not getattr(args, k):
+            raise SystemExit(f"--{k.replace('_', '-')} is required for a real run")
+    protocol, proto_sha = load_protocol(args.protocol)
+    tasks = {t["id"]: t for t in load_tasks(args.task_dir, args.private_dir)}
+    man_sha = hashlib.sha256(((args.task_dir or CS.TASK_DIR) / "MANIFEST.json").read_bytes()).hexdigest()
+    if man_sha != protocol["task-manifest-sha256"]:
+        raise SystemExit(f"refusing a real run: MANIFEST.json sha256 {man_sha} is not the protocol's")
+    if [t["id"] for t in protocol["task-order"]] != list(tasks) or any(
+            tasks[t["id"]]["category"] != t["category"] for t in protocol["task-order"]):
+        raise SystemExit("refusing a real run: the task store does not match the protocol's task order")
+    ok, why = SG.sandbox_status()
+    if not ok:
+        raise SystemExit(f"refusing a real run: the grading sandbox is unavailable ({why})")
     args.out.mkdir(parents=True, exist_ok=True)
     start_spent = OR.spent_usd(args.ledger)
     args.stop_at = min(OR.STOP_AT_USD, start_spent + args.budget_usd)
-    extra = load_extra_tasks(args.extra_tasks) if args.extra_tasks else []
-    rule = dict(PASS_RULE, **(EXTRA_RULE if extra else {}))
-    if extra and len(extra) != rule["extra-total"]:
-        raise SystemExit(f"expected {rule['extra-total']} extra tasks, got {len(extra)}")
     prices = OR.live_prices(args.models)
     (args.out / "prices.json").write_text(json.dumps(prices, indent=2), encoding="utf-8")
     probe_prompt, probe_want = headroom_probe()
     sha = lambda t: hashlib.sha256(t.encode()).hexdigest()
-    protocol = {"pass-rule": rule, "models": args.models, "system": SYSTEM, "max-tokens": args.max_tokens,
-                "tasks": [{"name": n, "prompt": p, "tests-sha256": sha(t)} for n, p, t in TASKS],
-                "extra-tasks": [{"id": t["id"], "category": t["category"], "prompt-sha256": sha(t["prompt"]),
-                                 "tests-sha256": sha(t["tests"]),
-                                 "user-message-sha256": sha(user_message(t)), "system-sha256": sha(system_for(t))}
-                                for t in extra],
-                "extra-tasks-file-sha256": hashlib.sha256(args.extra_tasks.read_bytes()).hexdigest() if extra else None,
-                "headroom-probe-sha256": sha(probe_prompt),
-                "written-at": OR.now_iso(), "prices": prices, "stop-at-usd": args.stop_at}
-    proto_bytes = json.dumps(protocol, indent=2, sort_keys=True).encode()
-    (args.out / "protocol.json").write_bytes(proto_bytes)
-    proto_sha = hashlib.sha256(proto_bytes).hexdigest()
-    print(f"protocol.json sha256 {proto_sha} (pass rule pre-registered before any call); stop-at ${args.stop_at:.2f}",
-          flush=True)
-
-    results = {"protocol-sha256": proto_sha, "models": {}}
+    run_doc = {"protocol-sha256": proto_sha, "task-manifest-sha256": man_sha, "models": args.models,
+               "tasks": [{"id": t["id"], "category": t["category"], "user-message-sha256": sha(user_message(t)),
+                          "system-sha256": sha(system_for(t)), "tests-sha256": sha(t["tests"])} for t in tasks.values()],
+               "headroom-probe-sha256": sha(probe_prompt), "max-tokens": args.max_tokens,
+               "written-at": OR.now_iso(), "prices": prices, "stop-at-usd": args.stop_at}
+    (args.out / "protocol.json").write_bytes(Path(args.protocol).read_bytes())  # read by openrouter_run_policy.py
+    run_bytes = json.dumps(run_doc, indent=2, sort_keys=True).encode()
+    (args.out / "run.json").write_bytes(run_bytes)
+    print(f"protocol sha256 {proto_sha} (pinned); run.json sha256 {hashlib.sha256(run_bytes).hexdigest()}; "
+          f"stop-at ${args.stop_at:.2f}", flush=True)
+    results = {"protocol-sha256": proto_sha, "run-sha256": hashlib.sha256(run_bytes).hexdigest(), "models": {}}
     for model in args.models:
-        recs, xrecs, probe = [], [], None
+        attempts, repeats, probe, exhausted = [], [], None, False
         try:
-            for name, prompt, tests in TASKS:
-                r = call(model, [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
-                         args.max_tokens, args, f"{model}:{name}", prices)
-                code = code_of(OR.content_of(r["response"]))
-                ok, out = run_hidden_tests(code, tests) if code else (False, "no python code block in the reply")
-                recs.append(_rec(r, {"task": name, "passed": ok, "detail": None if ok else out}))
-                print(f"{model} {name}: {'PASS' if ok else 'FAIL'} tokens={r['prompt-tokens']}+{r['completion-tokens']} "
-                      f"cost=${r['cost-usd']:.6f}", flush=True)
-            for t in extra:
-                r = call(model, [{"role": "system", "content": system_for(t)}, {"role": "user", "content": user_message(t)}],
-                         args.max_tokens, args, f"{model}:x:{t['id']}", prices)
-                g = grade_reply(t, OR.content_of(r["response"]))
-                ok, out = g["outcome"] == "pass", f"{g['outcome']}: {g['detail']}"
-                xrecs.append(_rec(r, {"task": t["id"], "category": t["category"], "passed": ok, "detail": None if ok else out}))
-                print(f"{model} [{t['category']}] {t['id']}: {'PASS' if ok else 'FAIL'} tokens={r['prompt-tokens']}+"
-                      f"{r['completion-tokens']} cost=${r['cost-usd']:.6f}", flush=True)
+            for t in protocol["task-order"]:
+                rec = _attempt(model, tasks[t["id"]], args, prices, f"{model}:{t['id']}", args.out)
+                attempts.append(rec)
+                print(f"{model} [{rec['category']}] {rec['task']}: {rec['outcome']} cost=${rec['cost-usd']:.6f}", flush=True)
+            for tid in protocol["repeat-panel"]["tasks"]:
+                rec = _attempt(model, tasks[tid], args, prices, f"{model}:repeat:{tid}", args.out)
+                repeats.append(rec)
+                print(f"{model} repeat {tid}: {rec['outcome']} cost=${rec['cost-usd']:.6f}", flush=True)
             r = call(model, [{"role": "user", "content": probe_prompt}], 2000, args, f"{model}:headroom", prices)
-            text = OR.content_of(r["response"]).strip()
+            text = OR.content_of(r["response"]).strip() if r["response"] else ""
             got = text.splitlines()[-1].strip() if text else ""
             probe = _rec(r, {"passed": got == probe_want, "want": probe_want, "got": got[:200]})
-            print(f"{model} headroom: {'PASS' if probe['passed'] else 'FAIL'} tokens={r['prompt-tokens']}+"
-                  f"{r['completion-tokens']} cost=${r['cost-usd']:.6f}", flush=True)
         except OR.BudgetError as exc:
             print(f"STOP: {exc}")
             results["stopped"] = str(exc)
-        c = classify(model, recs, probe, xrecs, rule)
-        all_recs = recs + xrecs + ([probe] if probe else [])
-        results["models"][model] = {"coding-passed": c["coding-passed"], "coding-total": len(recs), "headroom": probe,
-                                    "extra-passed": c.get("extra-passed"), "extra-total": len(xrecs),
-                                    "extra-by-category": c.get("extra-by-category"),
-                                    "identity-ok": c["identity-ok"], "status": c["status"],
+            exhausted = True
+        c = classify66(attempts, repeats, probe, protocol, budget_exhausted=exhausted)
+        all_recs = attempts + repeats + ([probe] if probe else [])
+        results["models"][model] = {**c, "status": c["label"], "headroom": probe,
                                     "reported-models": sorted({str(x.get("model-reported")) for x in all_recs}),
                                     "cost-usd": round(sum(x["cost-usd"] for x in all_recs), 8),
                                     "tokens": sum((x["prompt-tokens"] or 0) + (x["completion-tokens"] or 0) for x in all_recs),
-                                    "calls": recs, "extra-calls": xrecs}
-        print(f"== {model}: coding {c['coding-passed']}/{len(recs)}, extra {c.get('extra-passed')}/{len(xrecs)} "
-              f"{c.get('extra-by-category')}, headroom {'PASS' if probe and probe['passed'] else 'FAIL'}, identity "
-              f"{'ok' if c['identity-ok'] else 'MISMATCH'} => {c['status']}", flush=True)
-        if "stopped" in results:
+                                    "attempts": attempts, "repeats": repeats}
+        print(f"== {model}: {c['passed']}/{c['total']} {c['by-category']} repeat {c['repeat-matching']}/{c['repeat-total']}"
+              f" => {c['label']} {c['reasons']}", flush=True)
+        if exhausted:
             break
     results["finished-at"] = OR.now_iso()
     results["spent-total-usd"] = OR.spent_usd(args.ledger)

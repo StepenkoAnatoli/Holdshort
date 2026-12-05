@@ -61,7 +61,10 @@ def build(args) -> dict:
                 "kind": "measured smoke calibration (hosts/grok/openrouter_calibrate.py), not the tools/calibration kit",
                 "protocol-sha256": results["protocol-sha256"],
                 "results-sha256": sha(cal / "results.json"),
-                "coding": f"{r['coding-passed']}/{r['coding-total']} hidden unit tests passed (rule: >= {rule['coding-min-pass']})",
+                "coding": (f"{r['coding-passed']}/{r['coding-total']} hidden unit tests passed (rule: >= {rule['coding-min-pass']})"
+                           if "coding-passed" in r else
+                           f"{r['passed']}/{r['total']} public-smoke tasks passed, by category {r.get('by-category')}; "
+                           f"repeat panel {r.get('repeat-matching')}/{r.get('repeat-total')}"),
                 "headroom-probe": "pass" if head.get("passed") else "fail",
                 **({"extra-tasks": f"{r['extra-passed']}/{r['extra-total']} user-supplied tasks passed, by category "
                                    f"{r.get('extra-by-category')}"} if r.get("extra-total") else {}),

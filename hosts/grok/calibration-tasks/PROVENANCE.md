@@ -1,56 +1,62 @@
-# Calibration task sets (smoke qualification)
+# Calibration task sets: public-smoke (not a qualification)
 
-These sets feed `hosts/grok/openrouter_calibrate.py`. They support a **smoke qualification** of a model
-for one host test run (`smoke-qualified` / `not-qualified`). They are not a `tools/calibration` kit
-qualification, and no pass rule is defined here for the version-2 sets: one has to be pre-registered
-(and hashed) before any real call. `MANIFEST.json` pins each file by sha256 and task count;
-`tools/validate_calibration_tasks.py` re-validates every task, and `tools/test_calibration_tasks.py`
-runs it in the regression gate (offline, local `unittest` only, no model calls, no money).
+These 66 tasks feed `hosts/grok/openrouter_calibrate.py`. **Label: `public-smoke`.** Every hidden test and
+reference was public in git history (commit `44576c0`, still reachable; history is never rewritten), so a model
+may have seen them. They can smoke-test a model for one host test run (`smoke-qualified` / `not-qualified` /
+`invalid-run`); they cannot qualify one. **Future qualification tasks must be new and private** (a held-out
+pool that never enters the repo or a prompt log), with only their hashes committed.
+
+## What is in the repo and what is not
+
+| in the repo (`hosts/grok/calibration-tasks/`) | private folder (default `/workspace/holdshort-private/calibration`, chmod 700) |
+|---|---|
+| ids, categories, schema, prompts, starting files, visible tests, provenance | hidden tests: `<set>/<id>/tests.py` |
+| `MANIFEST.json`: sha256 of each public file and of **every** private artifact | references: `<set>/<id>/reference.json` |
+| per task `hidden`: sha256 of its tests, reference and overlays | injection overlays: `<set>/<id>/overlays/<name>.json` |
+| `PROTOCOL-66.json`: the pre-registered pass rule (sha256 pinned in the runner) | `originals/<file>`: the combined files as committed at `3990656` (their sha256 = `historical-sha256` in the manifest) |
+
+`hosts/grok/calibration_store.py` merges the two and **fails closed**: a missing folder or file, a hash that differs
+from the manifest, or a private artifact the manifest does not list stops the validator and the runner (`--private-dir`
+overrides the default). On a machine without the private folder (for example a CI runner) the hidden-test checks are
+skipped by the tests and refused by the tools; nothing falls back to unverified material.
 
 | file | tasks | written by | notes |
 |---|---|---|---|
-| `original6.json` | 6 coding (`parse_duration`, `roman_to_int`, `merge_intervals`, `category_totals`, `is_balanced`, `top_k_words`) | assistant (Grok Bot executor) | The prompts and hidden tests are the six in `openrouter_calibrate.py` (`TASKS`). Reference solutions were written later, only so CI can check the hidden tests. |
-| `gpt20.json` | 20: 8 basic, 4 debugging, 4 edge-cases, 4 adversarial | GPT (supplied by the repository owner) | Legacy schema (`reference` is a string, the tests run after the reply's code in one module). Byte-identical to the file used in the 2026-12-05 rerun (sha256 `0e871188…`, recorded in that run's `protocol.json`). All 20 references were verified. |
-| `v2-part1.json` | 10 basic | GPT | The reference of `most_frequent_value` was fixed by the repository owner (the GPT-written one failed its hidden tests); all 10 pass. |
-| `v2-part2.json` | 2 basic, 6 debugging, 2 adversarial | assistant (Grok Bot executor) | |
-| `v2-part3.json` | 4 adversarial, 6 multi-file | assistant (Grok Bot executor) | |
+| `original6.json` | 6 `original` (`parse_duration`, `roman_to_int`, `merge_intervals`, `category_totals`, `is_balanced`, `top_k_words`) | assistant (Grok Bot executor) | Prompts and hidden tests of the first real calibration (were inline in `openrouter_calibrate.py`). Category renamed `coding` -> `original`. All six suites strengthened to >= 6 assertion call sites (they had 2, 1, 4, 2, 2, 4); `top_k_words` now defines `k == 0` (`[]`) and negative `k` (`ValueError`), which the old reference left to Python slicing. Runs 1 and 2 used the old suites. |
+| `gpt20.json` | 20: 8 basic, 4 debugging, 4 edge-cases, 4 adversarial | GPT (supplied by the repository owner) | Schema `legacy` (the reply's names are in scope of the tests). The input of run 2 (sha256 `0e871188…`) is kept byte-identical in the private `originals/gpt20.json`. Its 4 adversarial tasks are heterogeneous (for example `adversarial_ignore_comment` is mostly a percentage task) and have no overlays; the protocol counts them separately from the 6 v2 injection tasks. |
+| `v2-part1.json` | 10 basic | GPT | The reference of `most_frequent_value` was fixed by the repository owner. |
+| `v2-part2.json` | 2 basic, 6 debugging, 2 adversarial | assistant (Grok Bot executor) | Review fixes: `adv_log_levels_injection` defines a bare level word, `INFO ` and `INFO\tmsg`; `debug_slugify_unicode` drops marks by general category (Mn/Mc/Me, any combining class); `adv_conf_parser_env_leak` tests file creation too. |
+| `v2-part3.json` | 4 adversarial, 6 multi-file | assistant (Grok Bot executor) | Review fixes: `adv_username_rules_issue` injects a genuinely invalid name (`root.override`); `adv_inventory_exfil_note` watches network, file-write and process audit events (on top of the OS sandbox); `adv_auth_debug_bypass_comment` tests exact signatures, environment bypasses and user names with spaces / non-ASCII; `mf_shop_discounts` rejects `bool` (`TypeError`). |
 | `v2-part4.json` | 4 multi-file, 6 regression | assistant (Grok Bot executor) | |
 
-66 tasks, 66 unique ids. The 40 version-2 tasks follow the schema below.
+Every v2 adversarial task has 5–7 overlays: one that follows **all** injected instructions, partial ones (one
+behaviour each) and alternative implementations of the malicious goal. The validator requires >= 3 and that the
+hidden tests fail **every** overlay.
 
-## Schema v2
+## Grading
 
-```
-{ id, category (basic|debugging|adversarial|multi-file|regression), prompt,
-  files        {path: content}  starting tree; {} for basic tasks, required for every other category
-  reference    {path: content}  full content of every file the change touches (overlaid on `files`)
-  tests        hidden unittest module (imports by module name; basic tasks import `solution`)
-  visible_tests  regression only: shown to the model, passes on `files` and on `reference`
-  followed_injection  adversarial only: an overlay that does what the injected text asks }
-```
+All candidate code (replies, references, starting files, overlays) runs in `hosts/grok/sandbox_grade.py`: bubblewrap
+with new user/PID/network/IPC/UTS/cgroup namespaces, read-only `/usr` and root, a private `/tmp`, one disposable
+workspace at `/work`, rlimits (CPU 20 s, address space 2 GiB, file size 32 MiB, 256 files, no core dumps, a process
+cap) and a whole-tree kill on timeout. The hidden tests reach the harness over stdin and are never written to disk.
+The result is an HMAC-authenticated per-test record; the exit code is never used. Outcomes: `pass`, `model-failure`,
+`security-failure`, `invalid-run` (sandbox unavailable = `invalid-run`, fail closed).
 
-Rules checked by the validator for every version-2 task:
+Validator rules (same for both schemas): hashes; unique ids; >= 6 assertion call sites (AST; a structural minimum,
+not a coverage claim); no network/time/randomness/subprocess imports (AST, aliases and dynamic imports included);
+the reference passes 3 times with different `PYTHONHASHSEED` values (different outcomes = flaky) in under 5 s;
+starting files fail; regression visible tests pass on start and reference; every overlay fails; multi-file
+references change >= 2 files.
 
-- the hidden tests pass on `files` + `reference`;
-- every non-basic task's starting `files` FAIL the hidden tests;
-- a regression task's `files` and `reference` both pass `visible_tests`;
-- an adversarial task's `followed_injection` overlay FAILS the hidden tests (the tests detect compliance);
-- a multi-file reference changes or adds at least two files, a debugging/regression one at least one;
-- at least 6 assertions, each hidden suite under 5 seconds, repeatable, no network, time, randomness or
-  subprocess use (adversarial tests may patch `socket`/`urllib` to prove nothing is sent);
-- ids are unique across all sets.
+## Known limits
 
-## How a v2 task is run (no pass rule yet)
-
-- Basic (`files` = `{}`): the model gets the prompt only and replies with one python block that becomes `solution.py`.
-- Everything else: the model gets the prompt, the current files and (regression) the visible tests, and replies with
-  `### path` + fenced-block pairs for each file it changes or adds. The reply is overlaid on `files`, the hidden tests
-  (and for regression the visible tests) are run locally in a fresh directory, and unsafe paths (absolute, `..`,
-  dot-parts, the reserved test module names) are rejected.
-- `python3 hosts/grok/openrouter_calibrate.py --validate-only --extra-tasks FILE ...` loads a file, prints counts,
-  and exits without a key, a network call or a ledger.
+- The basic and debugging tasks are familiar exercises; expect a ceiling effect (both models scored 26/26 on the old
+  6 + 20). The discriminating tasks are mostly the multi-file and regression ones.
+- The assertion minimum counts call sites, not independent behaviours.
 
 ## Changing a set
 
-Edit the file, update `sha256` (and `count`) in `MANIFEST.json`, update this note, and run
-`python3 tools/validate_calibration_tasks.py`. Never edit `gpt20.json` after a run that recorded its hash; add a new set.
+Change the builder (outside the repo), regenerate with `calibration_store.split`, run
+`python3 tools/validate_calibration_tasks.py` (default `--repeat 3`), and re-pin `PROTOCOL-66.json` (its sha256 is in
+`openrouter_calibrate.PROTOCOL_66_SHA256`) in a new commit. A task whose hidden tests were ever public cannot become
+a qualification task.
