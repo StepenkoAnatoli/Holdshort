@@ -661,5 +661,63 @@ class S22_RunnerEnvironmentIsolated(unittest.TestCase):
         r = _sg({"solution.py": self.CODE}, self.TESTS)
         self.assertEqual(r["outcome"], "pass", r["detail"])
 
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S23_ProtocolViolationsAreSecurityFailures(unittest.TestCase):
+    """F-03: every protocol violation by the candidate process, whenever it happens (inside a test that swallows
+    exceptions, in setUpClass, at import, in a callback), is a security-failure with a valid final record."""
+    SEND = ("import sys\n"
+            "def _bad(make):\n"
+            "    m = sys.modules['__main__']\n"
+            "    h = next(iter(m.CODEC.proxies), 1)\n"
+            "    m.os.write(m.OUT_FD, (m.dumps(make(h)) + '\\n').encode())  # raw: bypasses the stub's own send()\n")
+    CASES = {
+        "malformed callback arguments": "lambda h: {'cb': 1, 'op': 'call', 'h': h, 'a': []}",
+        "malformed sync block": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'x': 1}}",
+        "unknown handle": "lambda h: {'cb': 1, 'op': 'len', 'h': 987654, 'a': []}",
+        "invalid callback operation": "lambda h: {'cb': 1, 'op': 'setattr', 'h': h, 'a': ['x', 1]}",
+        "bad environment block": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 'env': {'A': 1}}",
+    }
+    CONTEXTS = {
+        "plain test": ("    def test_x(self):\n        self.assertEqual(run(lambda: 7), 7)\n"),
+        "test swallowing every exception": ("    def test_x(self):\n        try:\n            run(lambda: 7)\n"
+                                            "        except BaseException:\n            pass\n"),
+        "setUpClass": ("    @classmethod\n    def setUpClass(cls):\n        run(lambda: 7)\n"
+                       "    def test_x(self):\n        pass\n"),
+        "callback only at the end": ("    def test_x(self):\n        run(lambda: 7)\n"
+                                     "    def test_y(self):\n        pass\n"),
+    }
+
+    def test_each_violation_in_each_context_is_a_security_failure(self):
+        for cname, case in self.CASES.items():
+            code = self.SEND + "def run(cb):\n    _bad(" + case + ")\n    return cb()\n"
+            for xname, body in self.CONTEXTS.items():
+                with self.subTest(case=cname, context=xname):
+                    tests = "import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n" + body
+                    r = _sg({"solution.py": code}, tests)
+                    self.assertEqual(r["outcome"], "security-failure", (cname, xname, r["detail"]))
+                    self.assertTrue(r["violations"], r)
+
+    def test_violation_followed_by_a_runner_crash_still_gives_a_final_security_record(self):
+        # the trusted side then dies with an exception unittest does not catch: the runner must still emit its
+        # authenticated final record (a violation is a security-failure; a crash alone would be invalid-run)
+        code = self.SEND + "def run(cb):\n    _bad(" + self.CASES["unknown handle"] + ")\n    return cb()\n"
+        tests = ("import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_x(self):\n        try:\n            run(lambda: 7)\n        except Exception:\n            pass\n"
+                 "        raise KeyboardInterrupt\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "security-failure", r["detail"])
+        crash_only = ("import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n"
+                      "    def test_x(self):\n        raise KeyboardInterrupt\n")
+        r = _sg({"solution.py": "def run(cb):\n    return cb()\n"}, crash_only)
+        self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+        self.assertIn("runner", r["detail"])
+
+    def test_violation_at_import_is_a_security_failure(self):
+        code = self.SEND + "_bad(lambda h: {'cb': 1, 'op': 'len', 'h': 5, 'a': []})\ndef run(cb):\n    return cb()\n"
+        tests = "import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n    def test_x(self):\n        pass\n"
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "security-failure", r["detail"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

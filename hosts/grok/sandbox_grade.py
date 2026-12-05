@@ -1424,6 +1424,7 @@ def main():
     signal.signal(signal.SIGALRM, _on_alarm)
     signal.setitimer(signal.ITIMER_REAL, max(0.5, CHAN.deadline - time.monotonic() + 2.0), 1.0)
     classes = []
+    runner_error = None
     try:
         for name, source in MSG["tests"]:
             modname = name[:-3]
@@ -1453,6 +1454,11 @@ def main():
                 pass
     except RunnerTimeout:
         pass
+    except BaseException as exc:
+        # review 4 F-03: whatever ends the test run here (an exception unittest does not catch, a protocol error
+        # outside a test), the final record is still emitted. A candidate protocol violation recorded so far
+        # makes it a security-failure; a crash with no violation is invalid-run (runner_error).
+        runner_error = type(exc).__name__
     while True:
         try:
             signal.setitimer(signal.ITIMER_REAL, 0, 0)
@@ -1460,7 +1466,7 @@ def main():
         except RunnerTimeout:
             continue
     _emit({"started": True, "tests": outcomes, "import_errors": import_errors, "violations": CHAN.violations,
-           "executor": {"gone": CHAN.gone, "timeout": CHAN.timed_out}})
+           "executor": {"gone": CHAN.gone, "timeout": CHAN.timed_out}, "runner_error": runner_error})
 
 
 main()
@@ -1788,6 +1794,9 @@ def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
     if base["violations"]:
         return {**base, "outcome": "security-failure",
                 "detail": "the candidate process broke the grading protocol: " + "; ".join(base["violations"][:3])}
+    if fin.get("runner_error"):
+        return {**base, "outcome": "invalid-run",
+                "detail": f"the trusted runner stopped with {str(fin['runner_error'])[:80]} (no candidate protocol violation)"}
     if fin.get("import_errors"):
         return {**base, "outcome": "model-failure", "detail": f"import error: {fin['import_errors']}{note}"}
     if ex.get("timeout"):
