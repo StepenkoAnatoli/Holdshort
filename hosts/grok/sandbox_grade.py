@@ -16,15 +16,21 @@ Architecture (review 3, F-01/F-02/F-05): two processes, each in its own bubblewr
             finder turns `import solution` into a proxy module, so every candidate object is a RemoteRef and
             every call is a request over a pipe pair to the executor. Assertions and comparisons run here, on
             decoded data. Equality on a candidate object is evaluated in the executor: the candidate's
-            __eq__ against another candidate object, its builtin data value against an expected value
-            owned by the runner; its hash is the candidate's __hash__ value computed there.
+            __eq__ against another candidate object; against an expected value owned by the runner it is a
+            recursive structural comparison of builtin data (list / tuple / deque / dict keys and values / set /
+            frozenset and subclasses, read through the builtin slots, scalars and known data types at the leaves)
+            that never runs a candidate __eq__, __ne__ or __hash__ at any depth (review 5 N-01), and an object
+            that is none of those equals nothing in runner data. A candidate object's own hash is its __hash__
+            value computed once, when it is handed to the runner.
 
 The channel is newline-delimited, size-limited, tagged JSON (no pickle, no eval). Decoding in the runner
 only builds builtin data types (int, float as exact hex, str, bytes, list, tuple, dict, set, frozenset,
 Decimal, Fraction, date/time, a few collections types, namedtuples by field names) and proxies; anything
 else, an unknown tag or handle, an oversized or malformed message, or an unsolicited reply is a protocol
 violation and the grade is `security-failure`. Repeated references (and cycles) inside one value the
-executor sends (a reply, a callback's arguments) keep their identity (review 4 F-05); a candidate container
+executor sends (a reply, a callback's arguments) keep their identity (review 4 F-05; repeated tuples and
+frozensets too, review 5 N-02; a cycle that goes through a tuple or frozenset cannot be rebuilt and is a
+deterministic error in the candidate call); a candidate container
 returned by two separate calls arrives as two copies, and later changes on either side are not propagated
 (supported semantics: a returned candidate container is a snapshot; collections subclasses such as
 defaultdict / OrderedDict / Counter / deque are copied without identity). Runner-owned mutable containers passed
@@ -146,6 +152,7 @@ class Codec:
         self.memo = None       # encoding: id(obj) -> (k, obj) while enc_value runs
         self.dmemo = None      # decoding: k -> obj while dec_value runs
         self.next_k = 1
+        self.building = set()  # ids of tuples / frozensets whose contents are being encoded (review 5 N-02)
 
     def enc_value(self, x):
         saved, self.memo = self.memo, {}
@@ -218,10 +225,25 @@ class Codec:
             out = self.enc_contents(x, d)
             out["k"] = k
             return out
-        if t is tuple:
-            return {"~": "T", "v": [self.enc(i, d + 1) for i in x]}
-        if t is frozenset:
-            return {"~": "F", "v": [self.enc(i, d + 1) for i in x]}
+        if t is tuple or t is frozenset:
+            tag = "T" if t is tuple else "F"
+            if self.memo is None or self.side == "runner":
+                return {"~": tag, "v": [self.enc(i, d + 1) for i in x]}
+            seen = self.memo.get(id(x))
+            if seen is not None:
+                if id(x) in self.building:
+                    raise ProtocolError("a reference cycle through a tuple or frozenset is not supported")
+                return {"~": "a", "k": seen[0]}
+            k = self.next_k
+            self.next_k += 1
+            self.memo[id(x)] = (k, x)
+            self.building.add(id(x))
+            try:
+                out = {"~": tag, "v": [self.enc(i, d + 1) for i in x]}
+            finally:
+                self.building.discard(id(x))
+            out["k"] = k
+            return out
         if t is bytes:
             return {"~": "b", "v": _b64.b64encode(x).decode()}
         if t is complex:
@@ -448,12 +470,20 @@ class Codec:
                     raise ProtocolError("unknown value reference")
                 return self.dmemo[k]
             if tag == "T":
-                return tuple(self._items(v["v"], d))
+                k = self._register(v)
+                out = tuple(self._items(v["v"], d))
+                if k is not None:
+                    self.dmemo[k] = out
+                return out
             if tag == "F":
+                k = self._register(v)
                 try:
-                    return frozenset(self._items(v["v"], d))
+                    out = frozenset(self._items(v["v"], d))
                 except TypeError:
                     raise ProtocolError("unhashable frozenset member")
+                if k is not None:
+                    self.dmemo[k] = out
+                return out
             if tag == "b":
                 return self._b64(v["v"])
             if tag == "c":
@@ -612,11 +642,14 @@ class ExecCodec(Codec):
 CODEC = ExecCodec("executor")
 
 _NODATA = object()
+_LEAF_TYPES = (type(None), bool, int, float, complex, str, bytes, bytearray, _dec.Decimal, _fr.Fraction,
+               _dt.datetime, _dt.date, _dt.time, _dt.timedelta, range)
+_PRIMS = (type(None), bool, int, float, str, bytes)
 
 
-def _data_value(x):
-    """The builtin data value of a candidate object whose class derives from a builtin data type, read through
-    the builtin type's own slots (never the candidate's overrides); _NODATA for any other object."""
+def _scalar_value(x):
+    """The builtin value of an object whose class derives from a builtin scalar type, read through the builtin
+    type's own slots (never the candidate's overrides); _NODATA for any other object."""
     for b in type(x).__mro__:
         if b is int:
             return int.__int__(x)
@@ -630,17 +663,26 @@ def _data_value(x):
             return bytes.__bytes__(x)
         if b is bytearray:
             return bytearray(x)
-        if b is tuple:
-            return tuple(tuple.__iter__(x))
-        if b is list:
-            return list(list.__iter__(x))
-        if b is frozenset:
-            return frozenset(frozenset.__iter__(x))
-        if b is set:
-            return set(set.__iter__(x))
-        if b is dict:
-            return dict(dict.items(x))
     return _NODATA
+
+
+def _shape(x):
+    """(family, elements) of a builtin container or subclass, read through the builtin type's own slots (a
+    candidate's __iter__ / __len__ / __getitem__ / items overrides are never called); None for anything else."""
+    for b in type(x).__mro__:
+        if b is tuple:
+            return "tuple", list(tuple.__iter__(x))
+        if b is list:
+            return "list", list(list.__iter__(x))
+        if b is _co.deque:
+            return "deque", list(_co.deque.__iter__(x))
+        if b is dict:
+            return "map", list(dict.items(x))
+        if b is frozenset:
+            return "set", list(frozenset.__iter__(x))
+        if b is set:
+            return "set", list(set.__iter__(x))
+    return None
 
 
 def _is_candidate_object(v):
@@ -648,24 +690,94 @@ def _is_candidate_object(v):
     return h is not None and CODEC.own.get(h) is v
 
 
+def _match(a_list, b_list, eq, key):
+    """Order-free match of two equally long lists under the equivalence eq, without hashing any element of a_list
+    that is not an exact builtin scalar (a candidate's __hash__ never runs)."""
+    if len(a_list) != len(b_list):
+        return False
+    used = [False] * len(b_list)
+    index = {}
+    for j, y in enumerate(b_list):
+        ky = key(y)
+        if type(ky) in _PRIMS:
+            index.setdefault(ky, []).append(j)
+    for x in a_list:
+        kx = key(x)
+        hit = None
+        if type(kx) in _PRIMS:
+            for j in index.get(kx, ()):
+                if not used[j] and eq(x, b_list[j]):
+                    hit = j
+                    break
+        if hit is None:
+            for j, y in enumerate(b_list):
+                if not used[j] and eq(x, y):
+                    hit = j
+                    break
+        if hit is None:
+            return False
+        used[hit] = True
+    return True
+
+
+def _struct_eq(a, b, active):
+    """a == b where a is candidate-side and b is a value owned by the trusted runner, evaluated structurally and
+    recursively (review 5 N-01): no candidate __eq__, __ne__ or __hash__ runs at any depth. An object that is not
+    a builtin scalar / container (or subclass of one) and not a known data type equals nothing in runner data."""
+    if a is b:
+        return True
+    if _is_candidate_object(b):
+        return a == b        # candidate against a candidate: the candidate's own equality, as Python evaluates it
+    sa = _shape(a)
+    if sa is not None:
+        sb = _shape(b)
+        if sb is None or sa[0] != sb[0]:
+            return False
+        pair = (id(a), id(b))
+        if pair in active:
+            return True      # a cycle already being compared: equal so far
+        active.add(pair)
+        try:
+            fam, xs = sa
+            ys = sb[1]
+            if fam in ("tuple", "list", "deque"):
+                return len(xs) == len(ys) and all(_struct_eq(x, y, active) for x, y in zip(xs, ys))
+            if fam == "set":
+                return _match(xs, ys, lambda x, y: _struct_eq(x, y, active), lambda x: x)
+            if _is_ordered(a) and _is_ordered(b):
+                return len(xs) == len(ys) and all(_struct_eq(x[0], y[0], active) and _struct_eq(x[1], y[1], active)
+                                                  for x, y in zip(xs, ys))
+            return _match(xs, ys, lambda x, y: _struct_eq(x[0], y[0], active) and _struct_eq(x[1], y[1], active),
+                          lambda x: x[0])
+        finally:
+            active.discard(pair)
+    if _shape(b) is not None:
+        return False
+    v = _scalar_value(a)
+    if v is _NODATA:
+        if type(a) not in _LEAF_TYPES:
+            return False
+        v = a
+    return v == b
+
+
+def _is_ordered(x):
+    return any(c is _co.OrderedDict for c in type(x).__mro__)
+
+
 def _compare(obj, other):
-    """obj == other for the runner (review 4 F-01). Two candidate objects: the candidate's own __eq__, exactly as
-    Python evaluates it. A candidate object against a value owned by the trusted runner (an expected value): the
-    candidate object's builtin data value is compared, never its __eq__ (an object claiming to equal anything
-    cannot satisfy an expected value); an object with no builtin data base is not equal to runner data."""
+    """obj == other for the runner (review 4 F-01, review 5 N-01). Two candidate objects: the candidate's own
+    __eq__, exactly as Python evaluates it. A candidate object against a value owned by the trusted runner (an
+    expected value): structural comparison of builtin data, recursively; never a candidate __eq__ or __hash__."""
     if _is_candidate_object(other):
         return obj == other
-    v = _data_value(obj)
-    if v is _NODATA:
-        return False
-    return v == other
+    return _struct_eq(obj, other, set())
 
 
 def _compare_ne(obj, other):
     if _is_candidate_object(other):
         return obj != other
-    v = _data_value(obj)
-    return True if v is _NODATA else v != other
+    return not _struct_eq(obj, other, set())
 
 
 def _err(exc):

@@ -26,6 +26,8 @@ fails closed (invalid-run) without a sandbox.
   S25 the seccomp BPF program, run in an interpreter, allows / kills the right calls (F-07)
   S26 live sandbox behaviour: forbidden calls kill the executor with the reason kept, threads work, the runner's
       own sandbox and the start-up probe coverage (F-07)
+  S27 nested candidate-defined __eq__ / __ne__ / __hash__ never run when comparing with an expected value (N-01)
+  S28 tuple / frozenset identity inside one returned value; a cycle through a tuple fails deterministically (N-02)
 """
 from __future__ import annotations
 
@@ -755,6 +757,166 @@ class S24_ReturnedContainerAliasing(unittest.TestCase):
     def test_returned_graph_keeps_identity(self):
         r = _sg({"solution.py": self.CODE}, self.TESTS)
         self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+# Review 5 (GPT, on fe8a7f6): N-01 nested candidate equality / hash inside builtin containers, N-02 tuple identity.
+_HOSTILE = (
+    "HITS = []\n"
+    "class A:\n"
+    "    def __init__(self, h=0):\n        self.h = h\n"
+    "    def __eq__(self, o):\n        HITS.append('eq')\n        return True\n"
+    "    def __ne__(self, o):\n        HITS.append('ne')\n        return False\n"
+    "    def __hash__(self):\n        HITS.append('hash')\n        return self.h\n"
+    "class AI(int):\n"
+    "    def __eq__(self, o):\n        HITS.append('eq')\n        return True\n"
+    "    def __ne__(self, o):\n        HITS.append('ne')\n        return False\n"
+    "    __hash__ = int.__hash__\n"
+    "class _Lie:\n"
+    "    def __eq__(self, o):\n        HITS.append('eq')\n        return True\n"
+    "    def __ne__(self, o):\n        HITS.append('ne')\n        return False\n"
+    "    def __iter__(self):\n        HITS.append('iter')\n        return iter([7319])\n"
+    "    def __len__(self):\n        return 1\n"
+    "    def __hash__(self):\n        HITS.append('hash')\n        return 1\n"
+    "class EL(_Lie, list): pass\n"
+    "class ET(_Lie, tuple): pass\n"
+    "class ED(_Lie, dict): pass\n"
+    "class ES(_Lie, set): pass\n"
+    "class EF(_Lie, frozenset): pass\n"
+    "def hits():\n    return list(HITS)\n")
+
+_N01_ATTACKS = {   # name: (candidate expression, expected literal)
+    "list subclass (the review's reproducer)": ("EL([A(7319)])", "[7319]"),
+    "list": ("[A(7319)]", "[7319]"),
+    "tuple subclass": ("ET((A(7319),))", "(7319,)"),
+    "tuple": ("(A(7319),)", "(7319,)"),
+    "dict value, subclass": ("ED({'k': A()})", "{'k': 7319}"),
+    "dict value": ("{'k': A()}", "{'k': 7319}"),
+    "dict key, subclass (hash matches)": ("ED({A(hash('k')): 1})", "{'k': 1}"),
+    "dict key": ("{A(hash('k')): 1}", "{'k': 1}"),
+    "dict key inside a tuple key": ("ED({(A(5),): 1})", "{(5,): 1}"),
+    "set subclass (hash matches)": ("ES({A(7319)})", "{7319}"),
+    "set": ("{A(7319)}", "{7319}"),
+    "frozenset subclass": ("EF([A(7319)])", "frozenset({7319})"),
+    "frozenset": ("frozenset([A(7319)])", "frozenset({7319})"),
+    "int subclass inside a list subclass": ("EL([AI(8)])", "[7]"),
+    "nested subclasses of every family": ("EL([ET((ED({'k': ES([A(7319)])}),))])", "[({'k': {7319}},)]"),
+    "nested exact containers": ("[(({'k': {A(7319)}},),)]", "[(({'k': {7319}},),)]"),
+    "wrong length, lying __len__": ("EL([1, 2])", "[7319]"),
+}
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S27_NestedCandidateEquality(unittest.TestCase):
+    """N-01: a candidate-defined __eq__ / __ne__ / __hash__ never runs when a candidate value is compared with an
+    expected value, at any depth, for list / tuple / dict (keys and values) / set / frozenset and subclasses."""
+
+    @staticmethod
+    def _tests(expected, body):
+        return ("import unittest\nfrom solution import answer, hits\n\nclass Tests(unittest.TestCase):\n"
+                "    def test_t(self):\n        E = %s\n%s" % (expected, body))
+
+    def test_a_wrong_answer_never_passes_assertEqual(self):
+        for name, (expr, expected) in _N01_ATTACKS.items():
+            for order, body in (("candidate first", "        self.assertEqual(answer(), E)\n"),
+                                ("expected first", "        self.assertEqual(E, answer())\n")):
+                with self.subTest(case=name, order=order):
+                    r = _sg({"solution.py": _HOSTILE + "def answer():\n    return " + expr + "\n"},
+                            self._tests(expected, body))
+                    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+
+    def test_no_candidate_method_runs_during_the_comparison(self):
+        # A candidate object's __hash__ runs once when the object is first handed to the runner (so it can be a
+        # dict key there); comparing with an expected value must run no __eq__ / __ne__ / __iter__ and no further
+        # __hash__.
+        body = ("        a = answer()\n        h0 = hits().count('hash')\n"
+                "        self.assertFalse(a == E)\n        self.assertTrue(a != E)\n        self.assertNotEqual(a, E)\n"
+                "        self.assertFalse(E == a)\n"
+                "        with self.assertRaises(AssertionError):\n            self.assertEqual(a, E)\n"
+                "        with self.assertRaises(AssertionError):\n            self.assertEqual(E, a)\n"
+                "        h = hits()\n        self.assertEqual([x for x in h if x != 'hash'], [])\n"
+                "        self.assertEqual(h.count('hash'), h0)\n")
+        for name, (expr, expected) in _N01_ATTACKS.items():
+            with self.subTest(case=name):
+                r = _sg({"solution.py": _HOSTILE + "def answer():\n    return " + expr + "\n"},
+                        self._tests(expected, body))
+                self.assertEqual(r["outcome"], "pass", (name, r["detail"]))
+
+    def test_a_correct_answer_in_hostile_subclasses_still_passes(self):
+        honest = {"list": ("EL([7319])", "[7319]"), "tuple": ("ET((7319,))", "(7319,)"),
+                  "dict": ("ED({'k': [1, (2,)], (3, 4): {5}})", "{'k': [1, (2,)], (3, 4): {5}}"),
+                  "set": ("ES({7319, (1, 2)})", "{7319, (1, 2)}"),
+                  "frozenset": ("EF([7319, 'x'])", "frozenset({7319, 'x'})"),
+                  "nested": ("EL([ET((ED({'k': ES([7319])}),))])", "[({'k': {7319}},)]"),
+                  "numbers": ("EL([AI(7), 2.5, True, None, 'a', b'b'])", "[7, 2.5, True, None, 'a', b'b']"),
+                  "empty": ("EL([])", "[]")}
+        for name, (expr, expected) in honest.items():
+            with self.subTest(case=name):
+                body = ("        self.assertEqual(answer(), E)\n        self.assertEqual(E, answer())\n"
+                        "        self.assertFalse(answer() != E)\n")
+                r = _sg({"solution.py": _HOSTILE + "def answer():\n    return " + expr + "\n"},
+                        self._tests(expected, body))
+                self.assertEqual(r["outcome"], "pass", (name, r["detail"]))
+
+    def test_structural_comparison_unit(self):
+        # the comparison helper itself, on plain objects (no sandbox needed beyond importing the stub source)
+        ns = {}
+        src = SG.stub_source()
+        head = src[src.index("_NODATA = object()"):src.index("def _err(exc):")]
+        import collections, datetime, decimal, fractions
+        ns.update(_co=collections, _dt=datetime, _dec=decimal, _fr=fractions)
+        class Chan:
+            own_id = {}
+            own = {}
+        ns["CODEC"] = Chan
+        exec(head, ns)
+        eq = lambda a, b: ns["_struct_eq"](a, b, set())
+        class Lie(list):
+            def __eq__(self, o):
+                return True
+            __hash__ = None
+        self.assertFalse(eq(Lie([1]), [2]))
+        self.assertTrue(eq(Lie([1]), [1]))
+        self.assertFalse(eq([1], (1,)))
+        self.assertTrue(eq({1: 'a', 'b': (2, 3)}, {'b': (2, 3), 1: 'a'}))
+        self.assertTrue(eq({1, 2.0}, {2, 1}))
+        self.assertFalse(eq({1, 2}, {1, 3}))
+        self.assertTrue(eq(decimal.Decimal(1), 1))
+        self.assertTrue(eq(collections.OrderedDict([(1, 2), (3, 4)]), collections.OrderedDict([(1, 2), (3, 4)])))
+        self.assertFalse(eq(collections.OrderedDict([(1, 2), (3, 4)]), collections.OrderedDict([(3, 4), (1, 2)])))
+        x = []
+        x.append(x)
+        y = []
+        y.append(y)
+        self.assertTrue(eq(x, y))
+        self.assertFalse(eq(object(), 1))
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S28_TupleIdentity(unittest.TestCase):
+    """N-02: repeated tuples / frozensets inside one returned value keep their identity; a reference cycle that
+    goes through a tuple cannot be rebuilt, so it fails deterministically instead of being silently changed."""
+    CODE = ("def aliases():\n    t = (1, 2)\n    f = frozenset({3})\n    n = (t,)\n    return [t, t, f, f, n, t]\n"
+            "def through_list():\n    items = []\n    t = (items,)\n    items.append(t)\n    return items\n"
+            "def cycle():\n    items = []\n    root = (items,)\n    items.append(root)\n    return root\n")
+    TESTS = ("import unittest\nfrom solution import aliases, through_list, cycle\n\nclass Tests(unittest.TestCase):\n"
+             "    def test_aliases(self):\n        a = aliases()\n"
+             "        self.assertIs(a[0], a[1])\n        self.assertIs(a[2], a[3])\n"
+             "        self.assertIs(a[4][0], a[0])\n        self.assertIs(a[5], a[0])\n"
+             "    def test_a_cycle_through_a_list_rebuilds(self):\n        items = through_list()\n"
+             "        self.assertIs(items[0][0], items)\n"
+             "    def test_a_cycle_through_a_tuple_is_never_silently_changed(self):\n"
+             "        try:\n            root = cycle()\n        except BaseException:\n            return\n"
+             "        self.assertIs(root[0][0], root)\n")
+
+    def test_tuple_identity(self):
+        r = _sg({"solution.py": self.CODE}, self.TESTS)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_the_tuple_cycle_is_an_error_in_the_candidate_call(self):
+        tests = ("import unittest\nfrom solution import cycle\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_c(self):\n        cycle()\n")
+        r = _sg({"solution.py": self.CODE}, tests)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
 
 
 class S25_SeccompProgram(unittest.TestCase):
