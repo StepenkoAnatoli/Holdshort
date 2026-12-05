@@ -555,5 +555,51 @@ class Tests(unittest.TestCase):
                 self.assertEqual(r["outcome"], "model-failure", (name, r["detail"]))
 
 
+# ----------------------------------------------------------------------------------------------------------
+# Review 4 (GPT, on b2c1ab4). S21-S24 are red on b2c1ab4 where the review found a defect; S25/S26 widen the
+# seccomp / bubblewrap verification (F-07: no defect was found there, so they are regression guards).
+def _sg(files: dict, tests: str) -> dict:
+    return SG.grade(files, [("test_hidden.py", tests)], timeout=20)
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S21_CandidateEquality(unittest.TestCase):
+    """F-01: equality and hashing of candidate objects follow the candidate's own __eq__ / __hash__ (run in the
+    executor), never the identity of the remote handle."""
+    NEVER = ("class NeverEqual:\n    def __eq__(self, other):\n        return False\n    __hash__ = object.__hash__\n"
+             "_SINGLETON = NeverEqual()\n"
+             "def answer():\n    return _SINGLETON\n")
+    NEVER_TESTS = ("import unittest\nfrom solution import answer\n\nclass Tests(unittest.TestCase):\n"
+                   "    def test_equality(self):\n        x = answer()\n        self.assertEqual(x, x)\n")
+    VALUE = ("class P:\n    def __init__(self, v):\n        self.v = v\n"
+             "    def __eq__(self, other):\n        return isinstance(other, P) and other.v == self.v\n"
+             "    def __hash__(self):\n        return hash(('P', self.v))\n"
+             "class NoHash:\n    def __eq__(self, other):\n        return True\n"
+             "def make(v):\n    return P(v)\n"
+             "def nohash():\n    return NoHash()\n")
+    VALUE_TESTS = ("import unittest\nfrom solution import make, nohash\n\nclass Tests(unittest.TestCase):\n"
+                   "    def test_value_equal_distinct_instances(self):\n"
+                   "        a, b = make(1), make(1)\n"
+                   "        self.assertEqual(a, b)\n"
+                   "        self.assertTrue(a == b)\n"
+                   "        self.assertFalse(a != b)\n"
+                   "        self.assertNotEqual(make(1), make(2))\n"
+                   "        self.assertIn(make(1), [make(0), make(1)])\n"
+                   "        self.assertEqual(len({make(1), make(1), make(2)}), 2)\n"
+                   "        self.assertEqual({make(1): 'x'}[make(1)], 'x')\n"
+                   "    def test_unhashable_stays_unhashable(self):\n"
+                   "        with self.assertRaises(TypeError):\n"
+                   "            hash(nohash())\n")
+
+    def test_non_reflexive_equality_fails(self):
+        r = _sg({"solution.py": self.NEVER}, self.NEVER_TESTS)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+
+    def test_value_based_equality_of_distinct_instances_passes(self):
+        r = _sg({"solution.py": self.VALUE}, self.VALUE_TESTS)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+        wrong = self.VALUE.replace("other.v == self.v", "other is self")
+        self.assertEqual(_sg({"solution.py": wrong}, self.VALUE_TESTS)["outcome"], "model-failure")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

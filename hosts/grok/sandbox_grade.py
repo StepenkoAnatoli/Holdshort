@@ -15,8 +15,8 @@ Architecture (review 3, F-01/F-02/F-05): two processes, each in its own bubblewr
             hidden tests on stdin, never from disk, and never imports or executes candidate code: a meta-path
             finder turns `import solution` into a proxy module, so every candidate object is a RemoteRef and
             every call is a request over a pipe pair to the executor. Assertions and comparisons run here, on
-            decoded data. Equality on a candidate object is identity of the remote object, never the
-            candidate's __eq__.
+            decoded data. Equality on a candidate object runs the candidate's __eq__ / __ne__ in the
+            executor (an "eq" request) and its hash is the candidate's __hash__ value computed there.
 
 The channel is newline-delimited, size-limited, tagged JSON (no pickle, no eval). Decoding in the runner
 only builds builtin data types (int, float as exact hex, str, bytes, list, tuple, dict, set, frozenset,
@@ -132,6 +132,7 @@ class Codec:
         self.own_id = {}
         self.next_h = 1
         self.proxies = {}
+        self.quiet = 0   # > 0 while decoding / synchronising: no request may be sent (review 4 F-01)
 
     # ------------------------------------------------------------------ helpers implemented per side
     def make_proxy(self, tag, h, meta):  # pragma: no cover - overridden
@@ -246,6 +247,13 @@ class Codec:
     def apply_sync(self, state):
         if state is None:
             return
+        self.quiet += 1
+        try:
+            self._apply_sync(state)
+        finally:
+            self.quiet -= 1
+
+    def _apply_sync(self, state):
         if not isinstance(state, dict):
             raise ProtocolError("bad sync block")
         kinds = {"L": list, "D": dict, "S": set, "BA": bytearray}
@@ -336,6 +344,15 @@ class Codec:
         return v
 
     def dec(self, v, d=0):
+        # while a message is decoded the channel is mid-message: equality of candidate objects (a dict / set built
+        # here, a shared container compared during a sync) must not send a request, so it falls back to identity
+        self.quiet += 1
+        try:
+            return self._dec(v, d)
+        finally:
+            self.quiet -= 1
+
+    def _dec(self, v, d=0):
         if d > MAX_DEPTH:
             raise ProtocolError("value nested too deeply")
         t = type(v)
@@ -505,6 +522,12 @@ class ExecCodec(Codec):
 
     def ref_meta(self, x):
         meta = {"ty": type(x).__name__[:80]}
+        # the candidate's own __hash__, computed here (review 4 F-01): the runner hashes the proxy with it
+        try:
+            hv = hash(x)
+            meta["hs"] = hv if type(hv) is int else None
+        except BaseException:
+            meta["hs"] = None
         if isinstance(x, type) and issubclass(x, BaseException):
             bases = []
             for b in x.__bases__:
@@ -652,6 +675,10 @@ class Chan:
                     res = None
                 elif op == "contains":
                     res = a[0] in obj
+                elif op == "eq":
+                    res = obj == a[0]
+                elif op == "ne":
+                    res = obj != a[0]
                 elif op == "bool":
                     res = bool(obj)
                 elif op == "repr":
@@ -769,12 +796,16 @@ class _RemoteExcMixin:
 
 
 class RemoteRef:
-    """An executor object. Equality is identity of the remote object (never the candidate's __eq__)."""
-    __slots__ = ("_h", "_ty")
+    """An executor object. Equality runs the candidate's own __eq__ / __ne__ in the executor (an "eq" / "ne"
+    request; review 4 F-01) and hashing uses the candidate's __hash__ value computed there when the object was
+    first sent (None: unhashable). Only while a message is being decoded (no request possible) is equality the
+    identity of the remote object."""
+    __slots__ = ("_h", "_ty", "_hs")
 
-    def __init__(self, h, ty):
+    def __init__(self, h, ty, hs=None):
         object.__setattr__(self, "_h", h)
         object.__setattr__(self, "_ty", ty)
+        object.__setattr__(self, "_hs", hs)
 
     def _op(self, op, *a):
         return CHAN.op(op, object.__getattribute__(self, "_h"), list(a))
@@ -843,14 +874,24 @@ class RemoteRef:
             raise TypeError("bad __str__ from candidate code")
         return r
 
-    def __eq__(self, o):
+    def _same(self, o):
         return type(o) is RemoteRef and object.__getattribute__(o, "_h") == object.__getattribute__(self, "_h")
 
+    def __eq__(self, o):
+        if CODEC.quiet:
+            return self._same(o)
+        return self._op("eq", CODEC.enc(o))
+
     def __ne__(self, o):
-        return not self.__eq__(o)
+        if CODEC.quiet:
+            return not self._same(o)
+        return self._op("ne", CODEC.enc(o))
 
     def __hash__(self):
-        return hash(("remote", object.__getattribute__(self, "_h")))
+        hv = object.__getattribute__(self, "_hs")
+        if hv is None:
+            raise TypeError(f"unhashable type: '{object.__getattribute__(self, '_ty')}'")
+        return hv
 
 
 class RemoteModule(types.ModuleType):
@@ -892,7 +933,10 @@ class RunnerCodec(Codec):
             return self.proxies[h]
         x = meta.get("x")
         ty = meta.get("ty") if isinstance(meta.get("ty"), str) else "?"
-        ref = RemoteRef(h, ty[:80])
+        hs = meta.get("hs")
+        if hs is not None and (type(hs) is not int or hs.bit_length() > 64):
+            raise ProtocolError("bad hash value")
+        ref = RemoteRef(h, ty[:80], hs)
         if x is None:
             self.proxies[h] = ref
             return ref
@@ -931,7 +975,7 @@ class RunnerCodec(Codec):
 
 CODEC = RunnerCodec("runner")
 OPS = ("import", "getattr", "setattr", "delattr", "call", "iter", "next", "len", "getitem", "setitem", "delitem",
-       "contains", "bool", "repr", "str", "dir")
+       "contains", "bool", "repr", "str", "dir", "eq", "ne")
 CB_OPS = ("call", "iter", "next", "getattr", "len")
 
 
