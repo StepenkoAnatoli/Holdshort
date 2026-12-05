@@ -17,6 +17,15 @@ fails closed (invalid-run) without a sandbox.
   S10 without a usable sandbox the grade is invalid-run (fail closed), never pass
   S11 legacy (prepended-style) tasks get the same protection
   S12 correct and wrong solutions are still graded correctly; duplicate / unexpected reply paths are rejected
+  S13-S20 two-process grader (review 3): shared serializer, assertion internals, shared modules, process memory,
+          protocol forgery, legitimate runtime features, runner never imports candidate files, runner compatibility
+  S21 candidate equality / hashing run in the executor; expected values compare with the builtin data value (F-01)
+  S22 the candidate cannot change the trusted runner's environment (F-02)
+  S23 every candidate protocol violation ends in an authenticated security-failure record (F-03)
+  S24 repeated references and cycles inside a returned value keep their identity (F-05)
+  S25 the seccomp BPF program, run in an interpreter, allows / kills the right calls (F-07)
+  S26 live sandbox behaviour: forbidden calls kill the executor with the reason kept, threads work, the runner's
+      own sandbox and the start-up probe coverage (F-07)
 """
 from __future__ import annotations
 
@@ -836,6 +845,13 @@ class S26_SandboxBehaviourLive(unittest.TestCase):
         r = _sg({"solution.py": code}, self.TESTS)
         self.assertEqual(r["outcome"], "model-failure", r["detail"])
         self.assertIn("forbidden system call", r["detail"])
+
+    def test_the_forbidden_call_reason_survives_the_runner_finishing_first(self):
+        # The runner can finish (on EOF) before bubblewrap reports the SIGSYS; the reason must not depend on
+        # which process wins (it was lost in about 1 run in 3 before the executor got a grace period).
+        for i in range(10):
+            with self.subTest(run=i):
+                self._killed(self.KILLS["subprocess"])
 
     def test_forbidden_syscalls_kill_the_executor(self):
         cases = dict(self.KILLS)

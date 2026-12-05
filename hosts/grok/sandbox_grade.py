@@ -1752,6 +1752,13 @@ def _run_pair(files: dict, tests: list, *, legacy: bool, timeout: float, hashsee
             hung = True
             _kill_tree(rn)
             out, err = rn.communicate()
+        try:
+            # The executor exits by itself once the runner closes its pipe. Let bubblewrap report how its child
+            # ended (128 + SIGSYS for a forbidden system call) before the process tree is killed, or the SIGKILL
+            # below can win the race and hide the reason.
+            ex.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
         _kill_tree(ex)
         ex.wait()
         seconds = time.monotonic() - t0
