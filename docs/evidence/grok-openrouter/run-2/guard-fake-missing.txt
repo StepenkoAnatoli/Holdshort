@@ -1,0 +1,18 @@
+== route with policy-no-FAKE
+Route:             delegate
+Decision:          ec69c2aaa0004a2b31a05c370c0da60a1125fe6f0bc50026f7b99d753216ca35 (route.py sends nothing; hosts/grok/dispatch.py sends only on this decision: the loopback mock by default, OpenRouter only with --real-openrouter)
+Decision written: /workspace/holdshort-grok-runs/openrouter-run-2/guard-checks/no-FAKE.decision.json
+rc=0
+== dispatch --real-openrouter with policy-no-FAKE (decision: the route's if any, else the run's txn decision)
+REFUSED: real mode requires the policy to say "FAKE": false exactly (missing, null, true or a string is refused)
+No request sent; no process started.
+rc=3
+== route with policy-FAKE-string
+Route:             delegate
+Decision:          76790dd2f9fc3770fefc0f712c8e4ca1f3a1d529d4e83860c136d6f40978c73b (route.py sends nothing; hosts/grok/dispatch.py sends only on this decision: the loopback mock by default, OpenRouter only with --real-openrouter)
+Decision written: /workspace/holdshort-grok-runs/openrouter-run-2/guard-checks/FAKE-string.decision.json
+rc=0
+== dispatch --real-openrouter with policy-FAKE-string (decision: the route's if any, else the run's txn decision)
+REFUSED: real mode requires the policy to say "FAKE": false exactly (missing, null, true or a string is refused)
+No request sent; no process started.
+rc=3

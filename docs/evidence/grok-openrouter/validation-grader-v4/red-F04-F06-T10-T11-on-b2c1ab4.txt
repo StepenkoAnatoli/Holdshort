@@ -1,0 +1,339 @@
+test_data_strings_and_plain_attribute_access_are_still_accepted (__main__.T10_ReflectiveAccessInStrings.test_data_strings_and_plain_attribute_access_are_still_accepted) ... ok
+test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) ... 
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='review exploit (getattr chain to catch_warnings._module.__builtins__)') ... FAIL
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='__mro__ via getattr') ... FAIL
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='__subclasses__ via getattr') ... FAIL
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='__builtins__ via getattr') ... FAIL
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='__globals__ via getattr') ... FAIL
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='__import__ via a dict key') ... FAIL
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='__builtins__ via a dict key') ... FAIL
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='__self__ of a builtin via getattr') ... FAIL
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='hasattr probe') ... FAIL
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='implicit string concatenation') ... FAIL
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='getattr used as a value') ... FAIL
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='getattr through map') ... FAIL
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='operator.attrgetter') ... FAIL
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='operator.attrgetter with a computed name') ... FAIL
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='operator.methodcaller') ... FAIL
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='from operator import attrgetter') ... FAIL
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='str.format attribute traversal') ... FAIL
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='frame attribute via getattr') ... FAIL
+  test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='private _module via getattr') ... FAIL
+test_each_modified_execution_path_file_is_refused_before_any_request (__main__.T11_ExecutionPathPinned.test_each_modified_execution_path_file_is_refused_before_any_request) ... 
+  test_each_modified_execution_path_file_is_refused_before_any_request (__main__.T11_ExecutionPathPinned.test_each_modified_execution_path_file_is_refused_before_any_request) (file='openrouter_calibrate.py') ... ERROR
+  test_each_modified_execution_path_file_is_refused_before_any_request (__main__.T11_ExecutionPathPinned.test_each_modified_execution_path_file_is_refused_before_any_request) (file='openrouter.py') ... ERROR
+  test_each_modified_execution_path_file_is_refused_before_any_request (__main__.T11_ExecutionPathPinned.test_each_modified_execution_path_file_is_refused_before_any_request) (file='sandbox_grade.py') ... ERROR
+  test_each_modified_execution_path_file_is_refused_before_any_request (__main__.T11_ExecutionPathPinned.test_each_modified_execution_path_file_is_refused_before_any_request) (file='calibration_store.py') ... ERROR
+  test_each_modified_execution_path_file_is_refused_before_any_request (__main__.T11_ExecutionPathPinned.test_each_modified_execution_path_file_is_refused_before_any_request) (file='calibration-tasks/PROTOCOL-66.json') ... ERROR
+test_protocol_pins_the_complete_execution_path (__main__.T11_ExecutionPathPinned.test_protocol_pins_the_complete_execution_path) ... ERROR
+test_real_run_without_the_launcher_is_refused (__main__.T11_ExecutionPathPinned.test_real_run_without_the_launcher_is_refused) ... FAIL
+test_unmodified_copy_passes_the_pins_and_stops_later (__main__.T11_ExecutionPathPinned.test_unmodified_copy_passes_the_pins_and_stops_later) ... ERROR
+
+======================================================================
+ERROR: test_each_modified_execution_path_file_is_refused_before_any_request (__main__.T11_ExecutionPathPinned.test_each_modified_execution_path_file_is_refused_before_any_request) (file='openrouter_calibrate.py')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 693, in test_each_modified_execution_path_file_is_refused_before_any_request
+    msg = self._run_copy(td, name)
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 669, in _run_copy
+    L = _launcher()
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 651, in _launcher
+    return load("grok_calibrate66_t", ROOT / "hosts" / "grok" / "calibrate66.py")
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 37, in load
+    spec.loader.exec_module(mod)
+    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^
+  File "<frozen importlib._bootstrap_external>", line 1022, in exec_module
+  File "<frozen importlib._bootstrap_external>", line 1159, in get_code
+  File "<frozen importlib._bootstrap_external>", line 1217, in get_data
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/holdshort-grok-runs/wt-grok-or/hosts/grok/calibrate66.py'
+
+======================================================================
+ERROR: test_each_modified_execution_path_file_is_refused_before_any_request (__main__.T11_ExecutionPathPinned.test_each_modified_execution_path_file_is_refused_before_any_request) (file='openrouter.py')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 693, in test_each_modified_execution_path_file_is_refused_before_any_request
+    msg = self._run_copy(td, name)
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 669, in _run_copy
+    L = _launcher()
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 651, in _launcher
+    return load("grok_calibrate66_t", ROOT / "hosts" / "grok" / "calibrate66.py")
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 37, in load
+    spec.loader.exec_module(mod)
+    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^
+  File "<frozen importlib._bootstrap_external>", line 1022, in exec_module
+  File "<frozen importlib._bootstrap_external>", line 1159, in get_code
+  File "<frozen importlib._bootstrap_external>", line 1217, in get_data
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/holdshort-grok-runs/wt-grok-or/hosts/grok/calibrate66.py'
+
+======================================================================
+ERROR: test_each_modified_execution_path_file_is_refused_before_any_request (__main__.T11_ExecutionPathPinned.test_each_modified_execution_path_file_is_refused_before_any_request) (file='sandbox_grade.py')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 693, in test_each_modified_execution_path_file_is_refused_before_any_request
+    msg = self._run_copy(td, name)
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 669, in _run_copy
+    L = _launcher()
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 651, in _launcher
+    return load("grok_calibrate66_t", ROOT / "hosts" / "grok" / "calibrate66.py")
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 37, in load
+    spec.loader.exec_module(mod)
+    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^
+  File "<frozen importlib._bootstrap_external>", line 1022, in exec_module
+  File "<frozen importlib._bootstrap_external>", line 1159, in get_code
+  File "<frozen importlib._bootstrap_external>", line 1217, in get_data
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/holdshort-grok-runs/wt-grok-or/hosts/grok/calibrate66.py'
+
+======================================================================
+ERROR: test_each_modified_execution_path_file_is_refused_before_any_request (__main__.T11_ExecutionPathPinned.test_each_modified_execution_path_file_is_refused_before_any_request) (file='calibration_store.py')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 693, in test_each_modified_execution_path_file_is_refused_before_any_request
+    msg = self._run_copy(td, name)
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 669, in _run_copy
+    L = _launcher()
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 651, in _launcher
+    return load("grok_calibrate66_t", ROOT / "hosts" / "grok" / "calibrate66.py")
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 37, in load
+    spec.loader.exec_module(mod)
+    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^
+  File "<frozen importlib._bootstrap_external>", line 1022, in exec_module
+  File "<frozen importlib._bootstrap_external>", line 1159, in get_code
+  File "<frozen importlib._bootstrap_external>", line 1217, in get_data
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/holdshort-grok-runs/wt-grok-or/hosts/grok/calibrate66.py'
+
+======================================================================
+ERROR: test_each_modified_execution_path_file_is_refused_before_any_request (__main__.T11_ExecutionPathPinned.test_each_modified_execution_path_file_is_refused_before_any_request) (file='calibration-tasks/PROTOCOL-66.json')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 693, in test_each_modified_execution_path_file_is_refused_before_any_request
+    msg = self._run_copy(td, name)
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 669, in _run_copy
+    L = _launcher()
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 651, in _launcher
+    return load("grok_calibrate66_t", ROOT / "hosts" / "grok" / "calibrate66.py")
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 37, in load
+    spec.loader.exec_module(mod)
+    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^
+  File "<frozen importlib._bootstrap_external>", line 1022, in exec_module
+  File "<frozen importlib._bootstrap_external>", line 1159, in get_code
+  File "<frozen importlib._bootstrap_external>", line 1217, in get_data
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/holdshort-grok-runs/wt-grok-or/hosts/grok/calibrate66.py'
+
+======================================================================
+ERROR: test_protocol_pins_the_complete_execution_path (__main__.T11_ExecutionPathPinned.test_protocol_pins_the_complete_execution_path)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 659, in test_protocol_pins_the_complete_execution_path
+    L = _launcher()
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 651, in _launcher
+    return load("grok_calibrate66_t", ROOT / "hosts" / "grok" / "calibrate66.py")
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 37, in load
+    spec.loader.exec_module(mod)
+    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^
+  File "<frozen importlib._bootstrap_external>", line 1022, in exec_module
+  File "<frozen importlib._bootstrap_external>", line 1159, in get_code
+  File "<frozen importlib._bootstrap_external>", line 1217, in get_data
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/holdshort-grok-runs/wt-grok-or/hosts/grok/calibrate66.py'
+
+======================================================================
+ERROR: test_unmodified_copy_passes_the_pins_and_stops_later (__main__.T11_ExecutionPathPinned.test_unmodified_copy_passes_the_pins_and_stops_later)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 699, in test_unmodified_copy_passes_the_pins_and_stops_later
+    msg = self._run_copy(td, None)
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 669, in _run_copy
+    L = _launcher()
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 651, in _launcher
+    return load("grok_calibrate66_t", ROOT / "hosts" / "grok" / "calibrate66.py")
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 37, in load
+    spec.loader.exec_module(mod)
+    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^
+  File "<frozen importlib._bootstrap_external>", line 1022, in exec_module
+  File "<frozen importlib._bootstrap_external>", line 1159, in get_code
+  File "<frozen importlib._bootstrap_external>", line 1217, in get_data
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/holdshort-grok-runs/wt-grok-or/hosts/grok/calibrate66.py'
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='review exploit (getattr chain to catch_warnings._module.__builtins__)')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: review exploit (getattr chain to catch_warnings._module.__builtins__)
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='__mro__ via getattr')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: __mro__ via getattr
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='__subclasses__ via getattr')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: __subclasses__ via getattr
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='__builtins__ via getattr')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: __builtins__ via getattr
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='__globals__ via getattr')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: __globals__ via getattr
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='__import__ via a dict key')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: __import__ via a dict key
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='__builtins__ via a dict key')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: __builtins__ via a dict key
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='__self__ of a builtin via getattr')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: __self__ of a builtin via getattr
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='hasattr probe')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: hasattr probe
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='implicit string concatenation')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: implicit string concatenation
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='getattr used as a value')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: getattr used as a value
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='getattr through map')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: getattr through map
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='operator.attrgetter')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: operator.attrgetter
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='operator.attrgetter with a computed name')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: operator.attrgetter with a computed name
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='operator.methodcaller')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: operator.methodcaller
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='from operator import attrgetter')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: from operator import attrgetter
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='str.format attribute traversal')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: str.format attribute traversal
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='frame attribute via getattr')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: frame attribute via getattr
+
+======================================================================
+FAIL: test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) (variant='private _module via getattr')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 631, in test_every_reflective_traversal_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: private _module via getattr
+
+======================================================================
+FAIL: test_real_run_without_the_launcher_is_refused (__main__.T11_ExecutionPathPinned.test_real_run_without_the_launcher_is_refused)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 709, in test_real_run_without_the_launcher_is_refused
+    self.assertIn("calibrate66.py", p.stderr + p.stdout)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'calibrate66.py' not found in 'Traceback (most recent call last):\n  File "/workspace/holdshort-grok-runs/wt-grok-or/hosts/grok/openrouter_calibrate.py", line 595, in <module>\n    raise SystemExit(main())\n                     ~~~~^^\n  File "/workspace/holdshort-grok-runs/wt-grok-or/hosts/grok/openrouter_calibrate.py", line 538, in main\n    prices = OR.live_prices(args.models)\n  File "/workspace/holdshort-grok-runs/wt-grok-or/hosts/grok/openrouter.py", line 106, in live_prices\n    raise ValueError(f"model {mid} not listed by OpenRouter")\nValueError: model m not listed by OpenRouter\n'
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.463s
+
+FAILED (failures=20, errors=7)
