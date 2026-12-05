@@ -248,6 +248,10 @@ After the break test of #179 at 5753185 (its contract probes on that delta; test
     subprocess.run's own cleanup waited without limit; and a control that does not end within 30 s (pidfd_open
     held) means pidfds are not usable here, an unmet prerequisite (skip, or fail with HOLDSHORT_REQUIRE_SECCOMP=1),
     where B3 failed with the control's TimeoutExpired (H3)
+  - a probe that printed its marker and exited 0 under the installed filter (the call went through and succeeded:
+    the filter does not trap) fails B3 whatever HOLDSHORT_REQUIRE_SECCOMP says, as B1's check of its refusal does;
+    since c9d5db0 it skipped outside CI's watchdog job (H4: the filter's TRAP action made ALLOW). A probe that did
+    not print its marker, or ended otherwise, still skips (a refusal or handling before seccomp)
 """
 from __future__ import annotations
 
@@ -1778,11 +1782,18 @@ class GroupIdReuse(unittest.TestCase):
     def test_b3_linux_a_policy_that_traps_pidfd_send_signal_is_not_reached_when_nothing_is_left(self):
         r = self.case("send-trapped")
         # B3's prerequisites: a Python with pidfd_send_signal and a working pidfd_open before the filter (the call
-        # itself is not made there), a filter, and the filter shown in force (its probe child ends by SIGSYS). The last says nothing of the code under test, which has not run yet: where something refuses
-        # or handles the call before seccomp does (a shim, ptrace), the filter cannot be shown in force and B3 cannot
-        # test anything (the break test of c9d5db0, H1 on the delta). Each skips, or fails with HOLDSHORT_REQUIRE_SECCOMP=1
-        # (CI's Linux watchdog job), as B1's do.
+        # itself is not made there), a filter, and the filter shown in force (its probe child ends by SIGSYS). Each
+        # one unmet skips, or fails with HOLDSHORT_REQUIRE_SECCOMP=1 (CI's Linux watchdog job), as B1's first two do.
+        # The last says nothing of the code under test, which has not run yet: where something refuses or handles the
+        # call before seccomp does (a shim, ptrace), the filter cannot be shown in force and B3 cannot test anything
+        # (the break test of c9d5db0, H1 on the delta). But a probe that printed its marker and exited 0 made the call
+        # through the installed filter and saw it succeed: the filter did not trap, which is this file's own helper
+        # failing, not the environment. That fails, whatever the variable says, as B1's check that its refusal is in
+        # force does (the break test of 5753185, H4 on the delta).
         probe = r.get("trap_probe") or {}
+        went_through = (probe.get("marker"), probe.get("returncode")) == ("opened", 0)
+        if went_through and not (r.get("unusable") or r.get("filter")):
+            self.fail(f"the trapping filter is installed, but pidfd_send_signal succeeded under it: {r}")
         why = (r.get("unusable") or (r.get("filter") and f"no seccomp filter here: {r['filter']}")
                or (not r.get("trap_works") and "the trapping filter cannot be shown in force here: its probe child "
                    f"printed {probe.get('marker')!r} and ended with {probe.get('returncode')} (the marker 'opened' "
