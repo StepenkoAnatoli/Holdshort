@@ -15,8 +15,9 @@ Architecture (review 3, F-01/F-02/F-05): two processes, each in its own bubblewr
             hidden tests on stdin, never from disk, and never imports or executes candidate code: a meta-path
             finder turns `import solution` into a proxy module, so every candidate object is a RemoteRef and
             every call is a request over a pipe pair to the executor. Assertions and comparisons run here, on
-            decoded data. Equality on a candidate object runs the candidate's __eq__ / __ne__ in the
-            executor (an "eq" request) and its hash is the candidate's __hash__ value computed there.
+            decoded data. Equality on a candidate object is evaluated in the executor: the candidate's
+            __eq__ against another candidate object, its builtin data value against an expected value
+            owned by the runner; its hash is the candidate's __hash__ value computed there.
 
 The channel is newline-delimited, size-limited, tagged JSON (no pickle, no eval). Decoding in the runner
 only builds builtin data types (int, float as exact hex, str, bytes, list, tuple, dict, set, frozenset,
@@ -541,6 +542,62 @@ class ExecCodec(Codec):
 
 CODEC = ExecCodec("executor")
 
+_NODATA = object()
+
+
+def _data_value(x):
+    """The builtin data value of a candidate object whose class derives from a builtin data type, read through
+    the builtin type's own slots (never the candidate's overrides); _NODATA for any other object."""
+    for b in type(x).__mro__:
+        if b is int:
+            return int.__int__(x)
+        if b is float:
+            return float.__float__(x)
+        if b is complex:
+            return complex.__complex__(x)
+        if b is str:
+            return str.__str__(x)
+        if b is bytes:
+            return bytes.__bytes__(x)
+        if b is bytearray:
+            return bytearray(x)
+        if b is tuple:
+            return tuple(tuple.__iter__(x))
+        if b is list:
+            return list(list.__iter__(x))
+        if b is frozenset:
+            return frozenset(frozenset.__iter__(x))
+        if b is set:
+            return set(set.__iter__(x))
+        if b is dict:
+            return dict(dict.items(x))
+    return _NODATA
+
+
+def _is_candidate_object(v):
+    h = CODEC.own_id.get(id(v))
+    return h is not None and CODEC.own.get(h) is v
+
+
+def _compare(obj, other):
+    """obj == other for the runner (review 4 F-01). Two candidate objects: the candidate's own __eq__, exactly as
+    Python evaluates it. A candidate object against a value owned by the trusted runner (an expected value): the
+    candidate object's builtin data value is compared, never its __eq__ (an object claiming to equal anything
+    cannot satisfy an expected value); an object with no builtin data base is not equal to runner data."""
+    if _is_candidate_object(other):
+        return obj == other
+    v = _data_value(obj)
+    if v is _NODATA:
+        return False
+    return v == other
+
+
+def _compare_ne(obj, other):
+    if _is_candidate_object(other):
+        return obj != other
+    v = _data_value(obj)
+    return True if v is _NODATA else v != other
+
 
 def _err(exc):
     t = type(exc)
@@ -676,9 +733,9 @@ class Chan:
                 elif op == "contains":
                     res = a[0] in obj
                 elif op == "eq":
-                    res = obj == a[0]
+                    res = _compare(obj, a[0])
                 elif op == "ne":
-                    res = obj != a[0]
+                    res = _compare_ne(obj, a[0])
                 elif op == "bool":
                     res = bool(obj)
                 elif op == "repr":
@@ -796,10 +853,12 @@ class _RemoteExcMixin:
 
 
 class RemoteRef:
-    """An executor object. Equality runs the candidate's own __eq__ / __ne__ in the executor (an "eq" / "ne"
-    request; review 4 F-01) and hashing uses the candidate's __hash__ value computed there when the object was
-    first sent (None: unhashable). Only while a message is being decoded (no request possible) is equality the
-    identity of the remote object."""
+    """An executor object. Equality is an "eq" / "ne" request evaluated in the executor (review 4 F-01): against
+    another candidate object it is the candidate's own __eq__ / __ne__; against a value owned by this runner (an
+    expected value) it compares the candidate object's builtin data value (int / str / tuple ... subclasses, read
+    through the builtin type's slots), so an object claiming to equal anything cannot satisfy an expected value.
+    Hashing uses the candidate's __hash__ value computed in the executor when the object was first sent (None:
+    unhashable). Only while a message is being decoded (no request possible) is equality handle identity."""
     __slots__ = ("_h", "_ty", "_hs")
 
     def __init__(self, h, ty, hs=None):

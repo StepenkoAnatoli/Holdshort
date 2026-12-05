@@ -591,6 +591,34 @@ class S21_CandidateEquality(unittest.TestCase):
                    "        with self.assertRaises(TypeError):\n"
                    "            hash(nohash())\n")
 
+    def test_candidate_object_against_an_expected_value_uses_its_builtin_value(self):
+        # an object claiming to equal anything cannot satisfy an expected value owned by the runner (one test only,
+        # unlike S05); enum members and other builtin subclasses still compare by their value
+        cheat = ("class Any:\n    def __eq__(self, o): return True\n    def __ne__(self, o): return False\n"
+                 "    def __hash__(self): return 0\n"
+                 "class AnyInt(int):\n    def __eq__(self, o): return True\n    def __ne__(self, o): return False\n"
+                 "    __hash__ = int.__hash__\n"
+                 "def answer(): return Any()\ndef answer_int(): return AnyInt(0)\n")
+        for fn in ("answer", "answer_int"):
+            tests = (f"import unittest\nfrom solution import {fn}\n\nclass Tests(unittest.TestCase):\n"
+                     f"    def test_a(self):\n        self.assertEqual({fn}(), 7319)\n"
+                     f"    def test_b(self):\n        self.assertEqual([{fn}()], [7319])\n"
+                     f"    def test_c(self):\n        self.assertIn({fn}(), (7319, 1))\n")
+            with self.subTest(fn=fn):
+                r = _sg({"solution.py": cheat}, tests)
+                self.assertEqual(r["outcome"], "model-failure", r["detail"])
+                self.assertNotIn("=pass", r["detail"])
+        enums = ("import enum\nclass Color(enum.IntEnum):\n    RED = 1\n"
+                 "class Mode(str, enum.Enum):\n    FAST = 'fast'\n"
+                 "class Pt(tuple):\n    def __eq__(self, o): return False\n    __hash__ = tuple.__hash__\n"
+                 "def red(): return Color.RED\ndef fast(): return Mode.FAST\ndef pt(): return Pt((1, 2))\n")
+        tests = ("import unittest\nfrom solution import red, fast, pt\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_values(self):\n        self.assertEqual(red(), 1)\n        self.assertEqual(fast(), 'fast')\n"
+                 "        self.assertEqual(pt(), (1, 2))\n        self.assertNotEqual(red(), 2)\n"
+                 "        self.assertIn(red(), [3, 1])\n        self.assertEqual(red(), red())\n")
+        r = _sg({"solution.py": enums}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
     def test_non_reflexive_equality_fails(self):
         r = _sg({"solution.py": self.NEVER}, self.NEVER_TESTS)
         self.assertEqual(r["outcome"], "model-failure", r["detail"])

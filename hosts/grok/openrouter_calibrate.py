@@ -320,7 +320,7 @@ _cs_spec = importlib.util.spec_from_file_location("grok_calibration_store", HERE
 CS = importlib.util.module_from_spec(_cs_spec)
 _cs_spec.loader.exec_module(CS)
 PROTOCOL_66 = HERE / "calibration-tasks" / "PROTOCOL-66.json"
-PROTOCOL_66_SHA256 = "89301e8ee99212de9a0a09bd9b5e10bd690841044d3e695e86fcd6da1f608fe9"
+PROTOCOL_66_SHA256 = "de08b574d719595109a4bb2aab0e6df6b366bc6c6dd7f2f533656fb52ab17407"
 OUTCOMES = ("pass", "model-failure", "security-failure", "invalid-run")
 LABELS = ("smoke-qualified", "not-qualified", "invalid-run")
 # The grading implementation is part of the pre-registered protocol (review 3, F-07): PROTOCOL-66.json pins the
