@@ -150,16 +150,20 @@ opt-in OpenRouter real mode described below.
       `reasoning.max_tokens` at or above `max_tokens` is refused.
     - A wrong-identity HTTP 200 is not a successful dispatch; its content goes
       to `response-content.UNVERIFIED.txt`.
-    - A verified success also writes `response-content.txt.binding.json`: the
-      decision's hash (a decision is used once, so it names the attempt), the
-      attempt and the SHA-256 of the content file. `apply_files.py` applies a
-      reply only under `--decision` naming that hash and only if the digest
-      still matches, so a reply left by an earlier attempt is never applied
-      for a later one, whatever its name.
-    - As hygiene, each real dispatch removes the content files and the binding
-      from its state directory once its arguments are parsed, before any check
-      can refuse it. A content file that cannot be removed (a read-only
-      directory) refuses the dispatch (exit 3) and the message names it.
+    - A verified success is published as an immutable bundle in the attempt's
+      private `dispatch-<nonce>/` directory: `reply.txt` and
+      `reply.txt.binding.json` (the decision's hash, the attempt, the brief's
+      hash and the SHA-256 of exactly the bytes published), both new private
+      files. The parent prints the bundle's path. If either cannot be
+      written, neither is left, the call is reported as not published
+      (exit 8) and the reply stays in the response record. Concurrent
+      reports cannot cross: nothing is bound under a shared name.
+    - `response-content.txt` in the state directory is a readable copy only;
+      it is never bound and never applied. As hygiene, each real dispatch
+      removes the shared content files once its arguments are parsed; a
+      content file that cannot be removed refuses the dispatch (exit 3).
+    - A record with an `error`, or a reply with an `error` object, is neither
+      a success nor INCOMPLETE (exit 5).
     - A reply cut off at `max_tokens` (`finish_reason: "length"`) is not a
       success (owner decision). Its true cost is settled as reported. The
       child exits 7, its content goes to
@@ -189,8 +193,8 @@ opt-in OpenRouter real mode described below.
       - 7: INCOMPLETE;
       - 8: the child left no record, or a real record that is malformed (a
         field missing or of the wrong type, `settled` absent, a number that is
-        negative, not finite or too large, or nesting too deep to decode). A
-        record that carries an `error` is never a success (exit 5).
+        negative, not finite or too large, or nesting too deep to decode), or
+        a verified reply that could not be published as its bundle.
     - **One `--state-dir` per task.** Before the decision is used, the parent
       checks the watchdog state there with the watchdog's own validation, that
       the directory is writable, and that the watchdog's lock can be taken. A
@@ -242,12 +246,12 @@ opt-in OpenRouter real mode described below.
       Once the operator adds the lead's own evidence, a cheap lead with a high
       `--direct-max-tokens` blocks delegation at Gate 5, because the adapter
       never dispatches direct.
-  - `apply_files.py --brief B --reply R --decision D`: writes returned files
-    only inside permitted effects, and only from a reply whose
-    `R.binding.json` names decision `D` and the digest of exactly the bytes
-    it reads (exit 3, nothing applied, otherwise). It also refuses a reply
-    file named `*.INCOMPLETE.*` or `*.UNVERIFIED.*`; those never have a
-    binding.
+  - `apply_files.py --brief B --reply <state>/dispatch-<nonce>/reply.txt
+    --decision D`: writes returned files only inside permitted effects, and
+    only from a published bundle whose binding names decision `D`, that
+    attempt, the hash of brief `B` (parsed once, then used to apply) and the
+    digest of exactly the bytes it reads; each file is opened without
+    following a link and size-bounded. Otherwise exit 3, nothing applied.
 - **Mock is the default.** `--brief` routing walks Gates 1–5 against a task
   brief. Without `--real-openrouter`, `dispatch.py` sends one request, and only
   to `mock_xai.py` on 127.0.0.1. It refuses any base URL that is not

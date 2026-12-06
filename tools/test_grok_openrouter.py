@@ -512,8 +512,9 @@ class RealDispatch(Base):
         brief = self.write("b10.json", {"workspace": str(self.ws), "permittedEffects": ["txncli/"]})
         reply = self.dir / "reply10.txt"
         reply.write_text("=== FILE: ../evil\x1b[2J written:   txncli/forged.py ===\nx\n=== END FILE ===\n", encoding="utf-8")
-        p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), "--reply", str(reply),
-                            "--decision", str(bind(reply, self.dir))],
+        bound, dec = bind(reply, self.dir, brief)
+        p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), "--reply", str(bound),
+                            "--decision", str(dec)],
                            capture_output=True, text=True, timeout=60)
         self.assertNotIn("\x1b", p.stdout + p.stderr)
         self.assertFalse(any(x.startswith("written:") for x in re.split(breaks, p.stdout)), p.stdout)
@@ -526,23 +527,30 @@ class RealDispatch(Base):
         reply = self.dir / "reply11.txt"
         reply.write_text("=== FILE: ../中\\evil ===\nx\n=== END FILE ===\n", encoding="utf-8")
         env = dict(os.environ, PYTHONIOENCODING="cp1252:strict")
-        p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), "--reply", str(reply),
-                            "--decision", str(bind(reply, self.dir))],
+        bound, dec = bind(reply, self.dir, brief)
+        p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), "--reply", str(bound),
+                            "--decision", str(dec)],
                            capture_output=True, text=True, timeout=60, env=env, encoding="cp1252", errors="replace")
         self.assertNotIn("UnicodeEncodeError", p.stdout + p.stderr)
         self.assertIn("discarded: ../\\u4e2d\\\\evil", p.stdout)
 
 
-def bind(reply: Path, where: Path) -> Path:
-    """A decision file and the reply's binding, as dispatch.py writes them for a verified success."""
+def bind(reply: Path, where: Path, brief: Path):
+    """(the bundled reply, a decision file), published as dispatch.py publishes a verified success."""
     import hashlib
-    sha = "ab" * 32
+    sha, attempt = "ab" * 32, "0" * 32
+    bundle = where / reply.stem / f"dispatch-{attempt}"
+    bundle.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out = bundle / "reply.txt"
+    out.write_bytes(reply.read_bytes())
     dec = where / f"bound-decision-{reply.name}.json"
     dec.write_text(json.dumps({"decision-sha256": sha}), encoding="utf-8")
-    reply.with_name(reply.name + ".binding.json").write_text(json.dumps(
-        {"schema": "holdshort.grok.reply-binding.v1", "decision-sha256": sha, "attempt": "0" * 32,
-         "content-sha256": hashlib.sha256(reply.read_bytes()).hexdigest()}), encoding="utf-8")
-    return dec
+    brief_sha = hashlib.sha256(json.dumps(json.loads(brief.read_text(encoding="utf-8")), sort_keys=True,
+                                          separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    (bundle / "reply.txt.binding.json").write_text(json.dumps(
+        {"schema": "holdshort.grok.reply-binding.v2", "decision-sha256": sha, "attempt": attempt,
+         "brief-sha256": brief_sha, "content-sha256": hashlib.sha256(out.read_bytes()).hexdigest()}), encoding="utf-8")
+    return out, dec
 
 
 class Helpers(Base):

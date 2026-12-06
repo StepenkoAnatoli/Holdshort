@@ -60,15 +60,22 @@ def load(file: str):
     return m
 
 
-def bind(reply: Path, where: Path) -> Path:
-    """A decision file and the reply's binding, as dispatch.py writes them for a verified success."""
-    sha = "ab" * 32
+def bind(reply: Path, where: Path, brief: Path):
+    """(the bundled reply, a decision file): the reply's bytes published as dispatch.py publishes a verified success,
+    in a private attempt directory with its binding (decision, attempt, brief and content digests)."""
+    sha, attempt = "ab" * 32, "0" * 32
+    bundle = where / f"dispatch-{attempt}"
+    bundle.mkdir(mode=0o700, exist_ok=True)
+    out = bundle / "reply.txt"
+    out.write_bytes(reply.read_bytes())
     dec = where / "bound-decision.json"
     dec.write_text(json.dumps({"decision-sha256": sha}), encoding="utf-8")
-    reply.with_name(reply.name + ".binding.json").write_text(json.dumps(
-        {"schema": "holdshort.grok.reply-binding.v1", "decision-sha256": sha, "attempt": "0" * 32,
-         "content-sha256": hashlib.sha256(reply.read_bytes()).hexdigest()}), encoding="utf-8")
-    return dec
+    brief_sha = hashlib.sha256(json.dumps(json.loads(brief.read_text(encoding="utf-8")), sort_keys=True,
+                                          separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    (bundle / "reply.txt.binding.json").write_text(json.dumps(
+        {"schema": "holdshort.grok.reply-binding.v2", "decision-sha256": sha, "attempt": attempt,
+         "brief-sha256": brief_sha, "content-sha256": hashlib.sha256(out.read_bytes()).hexdigest()}), encoding="utf-8")
+    return out, dec
 
 
 def now_iso(delta_s: int = 0) -> str:
@@ -717,7 +724,10 @@ class F12_IncompleteReply(Base):
             with self.subTest(reply=name):
                 r = self.dir / name
                 r.write_text(text, encoding="utf-8")
-                dec = bind(r, self.dir)
+                if want_rc == 0:
+                    r, dec = bind(r, self.dir, brief)
+                else:
+                    dec = self.write("d12.json", {"decision-sha256": "ab" * 32})
                 target = self.ws / "txncli" / "a.py"
                 target.unlink(missing_ok=True)
                 p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), "--reply", str(r),
@@ -1953,8 +1963,8 @@ class GPT9_ReviewOfF99624a(Base):
         self.assertTrue((self.dir / "state" / "response-content.txt").exists())
         return bp, pp, dp
 
-    def apply_cli(self, reply: Path, decision: Path):
-        brief = self.write("apply-brief.json", {"workspace": str(self.ws), "permittedEffects": ["txncli/"]})
+    def apply_cli(self, reply: Path, decision: Path, brief: Path | None = None):
+        brief = brief or self.dispatched_brief  # the brief the decision was made for (its hash is bound)
         (self.ws / "txncli" / "a.py").unlink(missing_ok=True)
         return subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), "--reply",
                                str(reply), "--decision", str(decision)], capture_output=True, text=True, timeout=60)
@@ -1967,14 +1977,19 @@ class GPT9_ReviewOfF99624a(Base):
         bp, pp, dp = self.succeed()
         dp_a = self.dir / "decision-a.json"  # decided() rewrites decision.json: keep this one
         dp_a.write_bytes(dp.read_bytes())
+        self.dispatched_brief = self.dir / "brief-a.json"  # and brief.json too
+        self.dispatched_brief.write_bytes(bp.read_bytes())
         st = self.dir / "state"
-        reply = st / "response-content.txt"
-        binding = json.loads((st / "response-content.txt.binding.json").read_text())
+        self.assertFalse((st / "response-content.txt.binding.json").exists())  # the shared copy is never bound
+        reply = next(st.glob("dispatch-*/reply.txt"))
+        binding = json.loads((reply.parent / "reply.txt.binding.json").read_text())
         self.assertEqual(binding["decision-sha256"], json.loads(dp_a.read_text())["decision-sha256"])
         D = load("dispatch.py")
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):  # an argument error: no cleanup
             D.main(["--real-openrouter", "--state-dir", str(st), "--no-such-option"])
         self.assertTrue(reply.exists())
+        p = self.apply_cli(st / "response-content.txt", dp_a)  # the shared readable copy: no binding, never applied
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
         _, _, dp_b, _ = self.decided(self.brief(estimatedTokens=16001))
         p = self.apply_cli(reply, dp_b)  # another decision: the stale reply is not applied
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
@@ -1983,11 +1998,12 @@ class GPT9_ReviewOfF99624a(Base):
         p = self.apply_cli(reply, dp_a)  # its own decision: applied
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertTrue((self.ws / "txncli" / "a.py").exists())
+        os.chmod(reply, 0o600)
         reply.write_text(reply.read_text() + "\n=== FILE: txncli/b.py ===\nb=1\n=== END FILE ===\n")  # tampered
         p = self.apply_cli(reply, dp_a)
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
         self.assertIn("digest", p.stderr)
-        (st / "response-content.txt.binding.json").unlink()
+        (reply.parent / "reply.txt.binding.json").unlink()
         p = self.apply_cli(reply, dp_a)  # no binding: never applied
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
 
@@ -2401,6 +2417,139 @@ class GPT11_ReviewOfAa4e45d(Base):
         os.close(opened[0])
         self.fail("the log descriptor leaked when its identity check raised")
 
+
+
+class GPT11_ReviewOf7d7e519(Base):
+    """GPT review of 7d7e519: concurrent reports crossed bindings (P1); the brief is not bound (P2); publication
+    failures (P2); errors inside the reply (P2); the binding read follows links and reads unbounded (P3)."""
+
+    def record(self, content, finish="stop", **over):
+        r = dict(GPT8_ReviewOf2dcf97f.FULL, response={"choices": [{"finish_reason": finish,
+                                                                   "message": {"content": content}}]})
+        r.update(over)
+        return r
+
+    def attempt(self, st, name, rec):
+        priv = st / f"dispatch-{name * 32}"
+        priv.mkdir(mode=0o700, parents=True)
+        (priv / "response.json").write_text(json.dumps(rec))
+        return priv / "response.json"
+
+    def brief_file(self):
+        return self.write("apply-brief.json", {"workspace": str(self.ws), "permittedEffects": ["txncli/"]})
+
+    def dec(self, letter):
+        bp = self.brief_file()
+        b = json.loads(bp.read_text())
+        brief_sha = hashlib.sha256(json.dumps(b, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                                   .encode()).hexdigest()
+        d = {"decision-sha256": letter * 64, "brief-sha256": brief_sha}
+        return d, self.write(f"dec-{letter}.json", d)
+
+    def test_p1_interleaved_reports_never_bind_one_decision_to_another_reply(self):
+        D = load("dispatch.py")
+        st = self.dir / "st11"
+        text_a = "=== FILE: txncli/a.py ===\na = 'A'\n=== END FILE ==="
+        text_b = "=== FILE: txncli/a.py ===\na = 'B'\n=== END FILE ==="
+        resp_a, resp_b = self.attempt(st, "a", self.record(text_a)), self.attempt(st, "b", self.record(text_b))
+        (dec_a, _), (dec_b, _) = self.dec("a"), self.dec("b")
+        orig = D._content_file
+        state = {"inner": False}
+
+        def interleave(out, content):  # report B runs to completion between A's publication and A's binding
+            got = orig(out, content)
+            if not state["inner"]:
+                state["inner"] = True
+                D.report_real(SimpleNamespace(state_dir=st), 0, resp_b, dec_b)
+            return got
+        D._content_file = interleave
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(D.report_real(SimpleNamespace(state_dir=st), 0, resp_a, dec_a), 0)
+        D._content_file = orig
+        bindings = list(st.rglob("*.binding.json"))
+        self.assertTrue(bindings)
+        texts = {"a" * 64: text_a, "b" * 64: text_b}
+        for bfile in bindings:  # every binding names the bytes of its own decision's reply
+            b = json.loads(bfile.read_text())
+            reply = bfile.with_name(bfile.name[:-len(".binding.json")])
+            self.assertEqual(reply.read_text(), texts[b["decision-sha256"]], bfile)
+            self.assertEqual(b["content-sha256"], hashlib.sha256(reply.read_bytes()).hexdigest())
+
+    def apply(self, reply, decision, brief=None):
+        return subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief or self.brief_file()),
+                               "--reply", str(reply), "--decision", str(decision)], capture_output=True, text=True,
+                              timeout=60)
+
+    def publish(self, letter="a", text="=== FILE: txncli/a.py ===\na = 1\n=== END FILE ===", **over):
+        D = load("dispatch.py")
+        st = self.dir / f"st-{letter}"
+        resp = self.attempt(st, letter, self.record(text, **over))
+        dec, decp = self.dec(letter)
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+        return rc, resp.parent / "reply.txt", decp, buf.getvalue(), D
+
+    def test_p2_the_brief_is_bound_too(self):
+        rc, reply, decp, out, _ = self.publish()
+        self.assertEqual(rc, 0, out)
+        other = self.write("other-brief.json", {"workspace": str(self.dir / "elsewhere"), "permittedEffects": ["txncli/"]})
+        (self.dir / "elsewhere").mkdir()
+        p = self.apply(reply, decp, brief=other)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn("brief", p.stderr)
+        self.assertFalse((self.dir / "elsewhere" / "txncli").exists())
+        p = self.apply(reply, decp)  # control: its own brief
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_p2_a_failed_publication_is_a_controlled_failure(self):
+        for which in ("reply.txt", "reply.txt.binding.json"):
+            with self.subTest(failing=which):
+                D = load("dispatch.py")
+                st = self.dir / f"pub-{which}"
+                resp = self.attempt(st, "c", self.record("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ==="))
+                dec, _ = self.dec("c")
+                orig = D._write_private
+
+                def failing(path, data, *a, **k):
+                    if Path(path).name == which:
+                        raise OSError(28, "No space left on device")
+                    return orig(path, data, *a, **k)
+                D._write_private = failing
+                with contextlib.redirect_stdout(io.StringIO()) as buf:
+                    rc = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+                self.assertEqual(rc, D.NO_RECORD_RC, buf.getvalue())
+                self.assertIn("could not be published", buf.getvalue())
+                self.assertEqual(list(st.rglob("*.binding.json")), [])
+                self.assertFalse((resp.parent / "reply.txt").exists())
+                self.assertTrue(resp.exists())  # the record stays for recovery
+
+    def test_p2_an_error_inside_the_reply_or_with_a_cut_off_reply_is_not_verified(self):
+        cases = {"error object in the reply": dict(response={
+                     "choices": [{"finish_reason": "stop", "message": {"content": "x"}}], "error": {"code": 500}}),
+                 "outer error with length": dict(error="upstream reset")}
+        for name, over in cases.items():
+            with self.subTest(name):
+                finish = "length" if "length" in name else "stop"
+                rc, reply, _, out, D = self.publish(letter="e" if finish == "stop" else "f", finish=finish, **over)
+                self.assertEqual(rc, D.UNVERIFIED_RC, out)
+                self.assertFalse(reply.exists())
+
+    def test_p3_the_binding_is_never_read_through_a_link_or_unbounded(self):
+        rc, reply, decp, out, _ = self.publish()
+        self.assertEqual(rc, 0, out)
+        binding = reply.with_name("reply.txt.binding.json")
+        real = self.dir / "elsewhere-binding.json"
+        real.write_bytes(binding.read_bytes())
+        binding.unlink()
+        os.symlink(real, binding)
+        p = self.apply(reply, decp)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        binding.unlink()
+        big = json.loads(real.read_text())
+        big["pad"] = "x" * 10000
+        binding.write_text(json.dumps(big))
+        p = self.apply(reply, decp)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

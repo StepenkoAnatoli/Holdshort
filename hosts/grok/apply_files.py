@@ -18,8 +18,9 @@ cut short), a path given more than once (no copy is written), and a block that c
 unterminated block that ran into the next file; neither is written). Exit 0 when at least one file was written and none was
 discarded, 1 otherwise.
 
-A reply is applied only under --decision: its <reply>.binding.json, written by dispatch.py for a verified success, must
-name that decision's hash and the SHA-256 of exactly the bytes read; otherwise exit 3 and nothing is applied.
+A reply is applied only as the bundle dispatch.py publishes for a verified success: dispatch-<attempt>/reply.txt beside
+reply.txt.binding.json, which must name --decision's hash, that attempt, the --brief's hash and the SHA-256 of exactly
+the bytes read (each file opened without following a link, size-bounded); otherwise exit 3 and nothing is applied.
 """
 from __future__ import annotations
 
@@ -190,29 +191,69 @@ def shown(text) -> str:
                    for ch in str(text))
 
 
-BINDING_SCHEMA = "holdshort.grok.reply-binding.v1"
+BINDING_SCHEMA = "holdshort.grok.reply-binding.v2"
 MAX_BINDING_BYTES = 4096
+MAX_REPLY_BYTES = 16 * 1024 * 1024
+ATTEMPT_DIR = re.compile(r"dispatch-([0-9a-f]{32})")
+HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
-def bound_reply(reply: Path, decision: Path):
-    """(the reply's bytes, None) when <reply>.binding.json, written by dispatch.py for a verified success, names this
-    decision and the digest of exactly these bytes; else (None, why). A file name alone is not evidence: an earlier
-    attempt's reply that could not be removed is never applied for a later one (GPT review of ee8183b)."""
+def _read_nofollow(path: Path, limit: int) -> bytes:
+    """At most limit bytes of a regular file opened without following a link; more is an error, never truncated."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
-        want = json.loads(decision.read_text(encoding="utf-8")).get("decision-sha256")
-        binding = json.loads(reply.with_name(reply.name + ".binding.json").read_bytes()[:MAX_BINDING_BYTES + 1])
-        raw = reply.read_bytes()
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path} is not a regular file")
+        chunks, size = [], 0
+        while size <= limit:
+            chunk = os.read(fd, limit + 1 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    finally:
+        os.close(fd)
+    if size > limit:
+        raise ValueError(f"{path} exceeds {limit} bytes")
+    return b"".join(chunks)
+
+
+def bound_reply(reply: Path, decision: Path, brief: dict):
+    """(the reply's bytes, None) when it is a bundle dispatch.py published for a verified success of this decision:
+    reply.txt in its attempt's dispatch-<nonce>/ directory, beside reply.txt.binding.json naming this decision's hash,
+    that attempt, this brief's hash and the digest of exactly these bytes. Else (None, why). A file name alone is not
+    evidence (GPT reviews of ee8183b and 7d7e519)."""
+    br = _brief_route()
+    m = ATTEMPT_DIR.fullmatch(reply.parent.name)
+    if reply.name != "reply.txt" or m is None:
+        return None, f"{reply} is not a published reply (dispatch-<attempt>/reply.txt)"
+    try:
+        want = json.loads(_read_nofollow(decision, 1024 * 1024)).get("decision-sha256")
+        binding = json.loads(_read_nofollow(reply.with_name(reply.name + ".binding.json"), MAX_BINDING_BYTES))
+        raw = _read_nofollow(reply, MAX_REPLY_BYTES)
     except (OSError, ValueError, AttributeError, RecursionError) as exc:
         return None, f"no readable reply, decision or binding ({type(exc).__name__}: {exc})"
-    if not (isinstance(want, str) and re.fullmatch(r"[0-9a-f]{64}", want)):
+    if not (isinstance(want, str) and HEX64.fullmatch(want)):
         return None, f"{decision} has no decision-sha256"
     if not isinstance(binding, dict) or binding.get("schema") != BINDING_SCHEMA:
         return None, f"{reply.name}.binding.json is not a reply binding"
     if binding.get("decision-sha256") != want:
         return None, f"{reply} is not the reply of decision {want} (its binding names {binding.get('decision-sha256')!r})"
+    if binding.get("attempt") != m.group(1):
+        return None, f"{reply}'s binding names attempt {binding.get('attempt')!r}, not its directory's"
+    if binding.get("brief-sha256") != br.sha256_of(brief):
+        return None, "the brief given is not the brief this reply was dispatched for (brief-sha256 differs)"
     if binding.get("content-sha256") != hashlib.sha256(raw).hexdigest():
         return None, f"{reply} does not match the digest in its binding (changed after the dispatch wrote it)"
     return raw, None
+
+
+def _brief_route():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("grok_brief_route_apply", Path(__file__).resolve().parent / "brief_route.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def main() -> int:
@@ -231,11 +272,16 @@ def main() -> int:
         # names: it is never applied, not even its complete blocks
         print(shown(f"refused: {a.reply.name} is an incomplete or unverified reply; nothing applied"), file=sys.stderr)
         return 3
-    raw, why = bound_reply(a.reply, a.decision)
+    br = _brief_route()
+    try:  # parsed once: the same brief is hashed against the binding and used to apply (GPT review of 7d7e519)
+        brief = br.load_json_bounded(a.brief, "brief", br.BRIEF_MAX_BYTES)
+    except br.BriefError as exc:
+        print(shown(f"refused: {exc}; nothing applied"), file=sys.stderr)
+        return 3
+    raw, why = bound_reply(a.reply, a.decision, brief)
     if why:
         print(shown(f"refused: {why}; nothing applied"), file=sys.stderr)
         return 3
-    brief = json.loads(a.brief.read_text(encoding="utf-8"))
     written, discarded = apply(brief, raw.decode("utf-8"))
     for w in written:
         print(shown(f"written:   {w}"))

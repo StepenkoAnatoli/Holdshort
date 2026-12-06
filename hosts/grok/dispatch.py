@@ -840,13 +840,29 @@ def supervisor_problem(state_dir: Path, task_id: str):
     return None
 
 
-def _write_binding(out: Path, dec: dict, attempt: str) -> None:
-    """Bind a successful reply file to its decision and attempt (a decision is used once, so its hash names the attempt)
-    and to the bytes written: apply_files.py --decision applies it only under that decision and digest."""
-    data = out.read_bytes()
-    _replace_private(out.with_name(out.name + BINDING_SUFFIX), json.dumps(
-        {"schema": BINDING_SCHEMA, "decision-sha256": dec["decision-sha256"], "attempt": attempt,
-         "content-sha256": hashlib.sha256(data).hexdigest()}, sort_keys=True).encode())
+def _publish_bundle(priv: Path, dec: dict, data: bytes):
+    """Publish a verified reply as an immutable bundle in its attempt's private directory: reply.txt and
+    reply.txt.binding.json (decision hash, attempt nonce, brief hash, and the digest of exactly these bytes), both new
+    private files (O_EXCL, never through a link). Nothing is published under a shared name, so concurrent reports
+    cannot cross (GPT review of 7d7e519, P1). Returns (reply path, None), or (None, why) with nothing left behind."""
+    reply, binding = priv / BUNDLE_REPLY, priv / (BUNDLE_REPLY + BINDING_SUFFIX)
+    prob = _private_dir_problem(priv)
+    if prob:
+        return None, prob
+    doc = {"schema": BINDING_SCHEMA, "decision-sha256": dec["decision-sha256"],
+           "attempt": priv.name.removeprefix("dispatch-"), "brief-sha256": dec.get("brief-sha256"),
+           "content-sha256": hashlib.sha256(data).hexdigest()}
+    written = []
+    try:
+        for path, blob in ((reply, data), (binding, json.dumps(doc, sort_keys=True).encode())):
+            written.append(path)
+            _write_private(path, blob)
+    except OSError as exc:
+        for path in written:  # all or nothing: never a reply without its binding, or a partial file
+            with contextlib.suppress(OSError):
+                path.unlink()
+        return None, f"{exc.strerror or exc}"
+    return reply, None
 
 
 def _content_file(out: Path, content: str):
@@ -861,8 +877,9 @@ def _content_file(out: Path, content: str):
 
 
 CONTENT_FILES = ("response-content.txt", INCOMPLETE_CONTENT, "response-content.UNVERIFIED.txt")
-BINDING_SUFFIX = ".binding.json"  # response-content.txt.binding.json: the decision, attempt and digest of a success
-BINDING_SCHEMA = "holdshort.grok.reply-binding.v1"
+BINDING_SUFFIX = ".binding.json"  # <reply>.binding.json: the decision, attempt, brief and digest of a success
+BINDING_SCHEMA = "holdshort.grok.reply-binding.v2"
+BUNDLE_REPLY = "reply.txt"  # in the attempt's private dispatch-<nonce>/ directory, beside the response record
 
 
 def _clear_content(state_dir: Path):
@@ -956,7 +973,10 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None) -> int:
     content = content if isinstance(content, str) else ""  # any reply shape: the paid call is already settled
     finish = finish_reason(r.get("response"))
     settled = r["settled"]  # chat() keeps the reply when settling failed after the send (da52177); checked above
-    if settled and r.get("status") == 200 and r.get("identity-ok") is True and finish == "length":
+    # an error in the record, or an "error" object inside the reply itself, is never a success nor INCOMPLETE
+    # (GPT review of 7d7e519)
+    errored = bool(r.get("error")) or (isinstance(r.get("response"), dict) and bool(r["response"].get("error")))
+    if settled and not errored and r.get("status") == 200 and r.get("identity-ok") is True and finish == "length":
         out = _content_file(args.state_dir / INCOMPLETE_CONTENT, content)
         print(shown(f"INCOMPLETE: the reply was cut off at max_tokens (finish_reason length); cost "
                     f"${r['cost-usd']:.6f} ({r['cost-source']}) settled; tokens {r['prompt-tokens']}+"
@@ -966,19 +986,29 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None) -> int:
     # choices is UNVERIFIED, never response-content.txt
     # the record, not rc: one well-formed choice ("stop", a message object, string content), HTTP 200, the right
     # identity, and the call settled in the spend ledger
-    ok = (settled and r["status"] == 200 and r.get("identity-ok") is True and not r.get("error")
-          and success_content(r.get("response")) is not None)  # a record carrying an error is never a success
+    ok = (settled and not errored and r["status"] == 200 and r.get("identity-ok") is True
+          and success_content(r.get("response")) is not None)
+    bundle = None
+    if ok and dec is not None:
+        bundle, why = _publish_bundle(response.parent, dec, content.encode("utf-8", "replace"))
+        if why:  # never a success without a usable binding (GPT review of 7d7e519)
+            print(shown(f"Supervised real send failed: the verified reply could not be published ({why}); the call is "
+                        f"settled at ${r['cost-usd']:.6f} and the reply stays in {response}"))
+            return NO_RECORD_RC
+    # a readable copy under the shared name; never bound, never applied (apply_files.py takes only the bundle)
     out = _content_file(args.state_dir / CONTENT_FILES[0 if ok else 2], content)
-    if ok and out is not None and dec is not None:
-        _write_binding(out, dec, response.parent.name.removeprefix("dispatch-"))
     print(shown(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
           f"identity {'ok' if r.get('identity-ok') else 'NOT the requested model/provider'}, tokens {r['prompt-tokens']}+"
           f"{r['completion-tokens']} (reasoning {r['reasoning-tokens']}), cost ${r['cost-usd']:.6f} ({r['cost-source']}); "
           f"content {len(content)} chars -> {out}"))
+    if bundle is not None:
+        print(shown(f"Apply with: apply_files.py --brief <brief> --reply {bundle} --decision <decision>"))
     if r.get("error"):
         print(shown(f"Error: {r['error']}"))
     if not ok:
-        if r.get("status") == 200 and r.get("identity-ok") is True and finish != SUCCESS_FINISH:
+        if errored:
+            print("the record or the reply carries an error")
+        elif r.get("status") == 200 and r.get("identity-ok") is True and finish != SUCCESS_FINISH:
             print(shown(f"finish_reason {finish!r} is not 'stop' (or the reply does not have exactly one choice)"))
         elif r.get("status") == 200 and r.get("identity-ok") is True:
             print("the reply's choice has no message object with string content")
