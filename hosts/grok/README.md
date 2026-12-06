@@ -58,7 +58,9 @@ supervision. It does not call the xAI API and does not perform live routing.
   (over 32 levels) `--policy` file is also `blocked` / advisory-only, and the
   process exits non-zero. So is one with a duplicate key, an integer over 4300
   digits (on every Python, including 3.10.0-3.10.6, which have no built-in
-  limit), or a lone surrogate escape such as `"\ud800"`. At most 1 MiB + 1
+  limit; a lower limit set with `PYTHONINTMAXSTRDIGITS` or
+  `-X int_max_str_digits` refuses shorter integers too), or a lone surrogate
+  escape such as `"\ud800"`. At most 1 MiB + 1
   byte is ever read, whatever the file's size was a moment earlier, and the
   open never waits: a path that is not a regular file when it is opened (a
   FIFO swapped in after the check, say) is refused.
