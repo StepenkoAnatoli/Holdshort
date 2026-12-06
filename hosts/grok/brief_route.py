@@ -317,7 +317,9 @@ def gate1(ctx, pr, kind="delegate"):
     scope = a.get("scope") if isinstance(a.get("scope"), dict) else {}
     if b["taskId"] in _list(scope, "excluded-tasks"):
         return f"task '{b['taskId']}' is excluded by the authorization scope"
-    if b["taskId"] not in _list(scope, "tasks") and b["category"] not in _list(scope, "categories"):
+    # exact task grants by default; a category-wide grant counts only with "allow-category-grants": true
+    category_ok = scope.get("allow-category-grants") is True and b["category"] in _list(scope, "categories")
+    if b["taskId"] not in _list(scope, "tasks") and not category_ok:
         return f"task '{b['taskId']}' (category '{b['category']}') is outside the authorization scope (default deny)"
     if not isinstance(pr, dict):
         return "unknown profile (default deny)"
@@ -843,7 +845,8 @@ def decision_lines(dec: dict) -> list[str]:
                      + (f" [{f['profile']}]" if f.get("profile") else ""))
     else:
         lines.append(f"Decision:          {dec['decision-sha256']} (route.py sends nothing; "
-                     "hosts/grok/dispatch.py dispatches to a loopback mock only)")
+                     "hosts/grok/dispatch.py sends only on this decision: the loopback mock by default, "
+                     "OpenRouter only with --real-openrouter)")
     if dec["candidates"]:
         lines.append("Gate walk:")
         for pid, r in dec["candidates"].items():
