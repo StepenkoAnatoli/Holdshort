@@ -4,12 +4,14 @@
 Nothing here reaches the network: every subprocess case is refused before a request could be
 built, and the positive paths run in-process with hosts/grok/openrouter.py's OPENER_FACTORY
 replaced by a recorder. The key used is a dummy set only in the test's own environment.
+Real mode's per-user ledgers go to a temporary directory through openrouter.TEST_STATE_ROOT, set
+in-process (the subprocess cases start dispatch.py through LAUNCH); the user's state is never touched.
 
   O*. openrouter.py: reservation then settlement, cost from usage.cost or tokens, the stop-at,
       a redacted request log, xAI-only provider routing
   P*. dispatch.py --real-openrouter refusals (default off, URL, FAKE policy, destinations, key,
-      ledgers, budget, reservation, blocked briefs, replay) and an in-process issue + child send
-  Q*. run policy generator, apply_files and run_checks guards (checks run only inside the bubblewrap sandbox;
+      one spend and one replay ledger per user, budget, reservation, blocked briefs, replay) and an in-process issue + child send
+  Q*. run policy generator (Q6: one spend ledger per user), apply_files and run_checks guards (checks run only inside the bubblewrap sandbox;
       without one they are NOT RUN, so the positive halves of Q3 / Q5 need bubblewrap)
 """
 from __future__ import annotations
@@ -271,6 +273,19 @@ class OpenRouterTransport(Base):
                     OR.reserve(led, 1000, 4.5, {})
 
 
+# Runs dispatch.py main() in a fresh interpreter with openrouter.TEST_STATE_ROOT set in-process: real mode's per-user
+# ledgers then live under a temporary directory, never in the user's ~/.local/state. The hook has no flag or variable.
+LAUNCH = """
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("grok_dispatch_launch", sys.argv[1])
+D = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(D)
+D._load("grok_openrouter", "openrouter.py").TEST_STATE_ROOT = Path(sys.argv[2])
+sys.exit(D.main(sys.argv[3:]))
+"""
+
+
 class RealDispatch(Base):
     DISPATCH = GROK / "dispatch.py"
 
@@ -278,7 +293,9 @@ class RealDispatch(Base):
         super().setUp()
         self.route = load("grok_route_t", "route.py")
         self.br = load("grok_brief_route_t", "brief_route.py")
-        self.ledger, self.spend, self.log = self.dir / "used.txt", self.dir / "spend.jsonl", self.dir / "req.jsonl"
+        self.state_root = self.dir / "state-root"  # stands in for ~/.local/state
+        canon = self.state_root / "holdshort" / "grok"
+        self.ledger, self.spend, self.log = canon / "decisions-used.txt", canon / "spend.jsonl", canon / "requests.jsonl"
 
     def decided(self, brief: dict, policy: dict):
         bp, pp = self.write("brief.json", brief), self.write("policy.json", policy)
@@ -289,12 +306,14 @@ class RealDispatch(Base):
         env = {k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"}
         if env_key:
             env["OPENROUTER_API_KEY"] = DUMMY
-        cmd = [sys.executable, str(self.DISPATCH), "--brief", str(bp), "--policy", str(pp), "--decision", str(dp),
-               "--base-url", url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / "state")]
+        cmd = [sys.executable, "-c", LAUNCH, str(self.DISPATCH), str(self.state_root), "--brief", str(bp),
+               "--policy", str(pp), "--decision", str(dp), "--base-url", url, "--state-dir", str(self.dir / "state")]
         if real:
             cmd.append("--real-openrouter")
         if ledgers:
-            cmd += ["--spend-ledger", str(self.spend), "--request-log", str(self.log)]
+            cmd += ["--ledger", str(self.ledger), "--spend-ledger", str(self.spend), "--request-log", str(self.log)]
+        elif not real:
+            cmd += ["--ledger", str(self.ledger)]
         p = subprocess.run(cmd + list(extra), capture_output=True, text=True, timeout=60, env=env)
         return p
 
@@ -335,14 +354,32 @@ class RealDispatch(Base):
                 bp, pp, dp, _ = self.decided(self.brief(), pol)
                 self.assert_refused(self.run_dispatch(bp, pp, dp), want)
 
-    def test_p4_key_and_ledgers_are_required(self):
+    def test_p4_key_required_and_the_ledgers_are_this_users_one_pair(self):
         bp, pp, dp, _ = self.decided(self.brief(), self.real_policy())
         self.assert_refused(self.run_dispatch(bp, pp, dp, env_key=False), "OPENROUTER_API_KEY is not set")
-        self.assert_refused(self.run_dispatch(bp, pp, dp, ledgers=False), "real mode needs --spend-ledger and --request-log")
+        canon = self.spend.parent
+        self.assertEqual(os.stat(canon).st_mode & 0o777, 0o700, "the per-user state directory is private")
+        # without the options real mode uses the per-user ledgers: a spend recorded there refuses the call
+        OR = load("grok_openrouter_p4", "openrouter.py")
+        x = OR.reserve(self.spend, 4490000, 4.5, {})
+        OR.settle(self.spend, x, 4490000, {})
+        p = self.run_dispatch(bp, pp, dp, ledgers=False)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn("> stop-at $4.50", p.stdout)
+        self.assertFalse(self.log.exists() or (self.dir / "state" / "watchdog-state.json").exists())
+        # any other path is refused before the policy is even read
+        for flag, want in (("--spend-ledger", "real mode keeps one spend ledger per user"),
+                           ("--ledger", "real mode keeps one replay ledger per user")):
+            with self.subTest(flag=flag):
+                q = self.run_dispatch(bp, pp, dp, ledgers=False, extra=(flag, str(self.dir / "other.txt")))
+                self.assertEqual(q.returncode, 3, q.stdout + q.stderr)
+                self.assertIn("REFUSED: " + want, q.stdout)
+                self.assertFalse((self.dir / "other.txt").exists())
 
     def test_p5_budget_and_reservation_refuse_before_sending(self):
         bp, pp, dp, _ = self.decided(self.brief(), self.real_policy())
         OR = load("grok_openrouter_p5", "openrouter.py")
+        self.spend.parent.mkdir(parents=True, mode=0o700)
         x = OR.reserve(self.spend, 4450000, 4.5, {})
         OR.settle(self.spend, x, 4450000, {})
         p = self.run_dispatch(bp, pp, dp)
@@ -350,7 +387,7 @@ class RealDispatch(Base):
         self.assertIn("> stop-at $4.50", p.stdout)
         self.assertEqual(len(self.spend.read_text().splitlines()), 2)
         self.assertFalse(self.log.exists())
-        for f in self.dir.glob("spend.jsonl*"):
+        for f in self.spend.parent.glob("spend.jsonl*"):
             f.unlink()
         bp, pp, dp, _ = self.decided(self.brief(estimatedTokens=600), self.real_policy())
         self.assert_refused(self.run_dispatch(bp, pp, dp), "reservation $")
@@ -365,7 +402,7 @@ class RealDispatch(Base):
                 self.assert_refused(self.run_dispatch(bp, pp, good), "the current brief and policy decide blocked: Gate 1")
         bp = self.write("brief.json", self.brief())
         self.assert_refused(self.run_dispatch(bp, pp, self.write("t.json", dict(dec, profile="other"))), "decision hash does not match")
-        self.ledger.write_text(dec["decision-sha256"] + "\n")
+        self.ledger.write_text(dec["decision-sha256"] + "\n")  # the per-user replay ledger (created by the runs above)
         self.assert_refused(self.run_dispatch(bp, pp, good), f"decision {dec['decision-sha256']} was already used")
 
     def test_p7_secret_in_a_source_file_is_not_sent(self):
@@ -378,6 +415,7 @@ class RealDispatch(Base):
     def test_p8_in_process_send_reserves_settles_and_writes_the_reply(self):
         D = load("grok_dispatch_t", "dispatch.py")
         OR = D._load("grok_openrouter", "openrouter.py")
+        OR.TEST_STATE_ROOT = self.state_root
         rec = Recorder(payload=ok_payload(model="mock-grok-FAKE"))
         OR.OPENER_FACTORY = rec.factory
         bp, pp, dp, dec = self.decided(self.brief(), self.real_policy())
@@ -474,6 +512,28 @@ class Helpers(Base):
                                       "tests": "x"}]))
         with self.assertRaises(SystemExit):
             C.load_extra_tasks(tasks)
+
+    def test_q6_run_policy_reads_only_this_users_one_spend_ledger(self):
+        G = load("grok_run_policy_t5", "openrouter_run_policy.py")
+        G.OR.TEST_STATE_ROOT = self.dir / "state-root"
+        G.OR.live_prices = lambda ids: self.fail("refused before any price fetch")
+        out = self.dir / "run-policy.json"
+        argv = ["openrouter_run_policy.py", "--calibration", str(self.dir), "--workspace", str(self.ws), "--tasks", "t",
+                "--actor", "a", "--granted", "g", "--provenance", "p", "--out", str(out)]
+        for extra in (["--spend-ledger", str(self.dir / "s.jsonl")], ["--spend-ledger", str(self.dir / "link.jsonl")]):
+            with self.subTest(extra=extra[1]):
+                if extra[1].endswith("link.jsonl"):
+                    (self.dir / "link.jsonl").symlink_to(G.OR.spend_ledger_path())
+                err = io.StringIO()
+                saved, sys.argv = sys.argv, argv + extra
+                try:
+                    with contextlib.redirect_stderr(err):
+                        rc = G.main()
+                finally:
+                    sys.argv = saved
+                self.assertEqual(rc, 2, err.getvalue())
+                self.assertIn("one spend ledger per user" if "s.jsonl" in extra[1] else "symlink", err.getvalue())
+                self.assertFalse(out.exists())
 
     def test_q2_apply_files_writes_only_inside_permitted_effects(self):
         A = load("grok_apply_t", "apply_files.py")
