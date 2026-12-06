@@ -343,6 +343,10 @@ After the break test of #179 at 3667ff0 (its contract probes on that delta; test
   - B3's probe marker ("opened" and the run's token) is found anywhere in the probe's output, and an output cut to
     its last 64 KiB without it is unclear (skip), not "no marker": with a hook that wrote "[hook] " on the marker's
     line, or 70 KiB after it, the real filter failed B3 as one that "traps another call" (H4)
+  - /proc counts as this PID namespace's only when /proc/self/status's NSpid is getpid() alone, as production reads
+    it, not when /proc/self names getpid(): in an ancestor namespace's /proc where the case's pid was the same number
+    by chance, its control's group id was not, a sleeper the control left was neither seen nor (before F18) killed,
+    and B3 went on to a production result that this /proc could not give (H5)
 """
 from __future__ import annotations
 
@@ -1390,10 +1394,10 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         of its own) is not reached: only a PID namespace or a cgroup bounds that.
 
         An empty listing shows an empty group only where /proc shows every process of this case's PID namespace:
-        /proc/self names this process (not another namespace's /proc), the proc mount on /proc has no hidepid option
-        (which hides or locks other users' processes from this case), and every /proc/<pid>/stat listed can be read
-        (an LSM may refuse one). Where any of the three fails, or /proc itself cannot be read (the link, the mount
-        table or the listing refused), the group cannot be shown empty, an unmet prerequisite: with
+        /proc's NSpid for this process is its own pid alone (not another namespace's /proc), the proc mount on /proc
+        has no hidepid option (which hides or locks other users' processes from this case), and every /proc/<pid>/stat
+        listed can be read (an LSM may refuse one). Where any of the three fails, or /proc itself cannot be read (the
+        status, the mount table or the listing refused), the group cannot be shown empty, an unmet prerequisite: with
         hidepid=invisible or hidepid=noaccess, a setuid-root sleeper the control left (as uid 1000) ran on and B3
         passed (GPT's twentieth review).
 
@@ -1432,8 +1436,16 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         # /proc/self, of /proc/self/mountinfo or of the listing ended the case, and B3 failed with "1 != 0")
         def proc_blind():  # why /proc may not show every process of this case's PID namespace, or None
             try:
-                if os.readlink("/proc/self") != str(os.getpid()):
-                    return "this /proc is another PID namespace's"
+                # /proc/self/status's NSpid lists this process's pid in each PID namespace from /proc's own down to
+                # this process's: one entry, equal to getpid(), means /proc is this namespace's, as production's
+                # _proc_is_ours reads it. /proc/self naming getpid() does not show it: in an ancestor namespace's /proc
+                # the case's pid can be the same number by chance, while its children's are not, and a leftover went
+                # unseen (the break test of 3667ff0, H5)
+                with open("/proc/self/status", "rb") as f:
+                    nspid = [line.split()[1:] for line in f.read().splitlines() if line.startswith(b"NSpid:")]
+                if nspid != [[str(os.getpid()).encode()]]:
+                    return ("this /proc is another PID namespace's" if nspid
+                            else "/proc/self/status gives no NSpid, so whose PID namespace /proc shows is not known")
                 with open("/proc/self/mountinfo") as f:
                     mounts = [line.partition(" - ") for line in f.read().splitlines()]
                 opts = [after.split()[2] for before, _, after in mounts
