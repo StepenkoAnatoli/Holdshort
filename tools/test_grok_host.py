@@ -1517,6 +1517,13 @@ class BreakTest3d215f8(IncompleteMock):
                        encoding="utf-8")
         return bp, pol
 
+    def test_h6_a_cut_off_reply_from_another_model_is_not_verified(self):
+        # the length check ran before the model check: a wrong-model cut-off was INCOMPLETE (7), not 5
+        brief = self.fix / "brief-general.json"
+        p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve("length", model="other-model"), state="h6")
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        self.assertNotIn("INCOMPLETE", p.stdout)
+
 
 def TGH_load_dispatch():
     spec = importlib.util.spec_from_file_location(f"grok_dispatch_bt_{time.monotonic_ns()}", DISPATCH)

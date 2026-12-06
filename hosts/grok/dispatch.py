@@ -721,6 +721,13 @@ def main(argv=None) -> int:
     if isinstance(reply, dict) and "transport-error" in reply:
         print(shown(f"NOT a successful dispatch: {reply['transport-error']}"))
         return UNVERIFIED_RC
+    # identity before finish, as in real mode (INCOMPLETE needs the right identity): a cut-off reply from another
+    # model is not verified, never INCOMPLETE (break test of 3d215f8, H6)
+    if not isinstance(reply, dict) or reply.get("model") != dec["profile-model"]:
+        got = reply.get("model") if isinstance(reply, dict) else None
+        print(shown(f"NOT a successful dispatch: the MOCK reply's model is {got!r}, not the requested "
+                    f"{dec['profile-model']!r}"))
+        return UNVERIFIED_RC
     f = finish_reason(reply)
     if f == "length":
         print("INCOMPLETE: the MOCK reply was cut off at max_tokens (finish_reason length); not a successful dispatch")
@@ -731,10 +738,6 @@ def main(argv=None) -> int:
         return UNVERIFIED_RC
     if success_content(reply) is None:
         print("NOT a successful dispatch: the MOCK reply's choice has no message object with string content")
-        return UNVERIFIED_RC
-    if reply.get("model") != dec["profile-model"]:
-        print(shown(f"NOT a successful dispatch: the MOCK reply's model is {reply.get('model')!r}, not the requested "
-                    f"{dec['profile-model']!r}"))
         return UNVERIFIED_RC
     try:
         content = reply["choices"][0]["message"]["content"]
