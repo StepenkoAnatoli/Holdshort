@@ -11,9 +11,9 @@ itself. Every output it prints carries `Advisory: recommendation only — no dis
 
 | File | What it is |
 |---|---|
-| `host-policy.json` | The host's declared inputs: harness, authorization, accounting mode, prices, categories, profiles with qualification evidence, economics constants, opt-ins. Edited only by the lead. Current revision: `host-policy-9` (the four fable profiles re-bound to `claude-fable-5-2` on calibration-4, -9 and -10, the hold lifted for medium and high, review blocked for all four, and a 5-2 price row, section 'Fable re-bind on claude-fable-5-2 (host-policy-9)'; since `host-policy-8` calibration run 4's grade entries and the qualifications the rules allow on them, section 'Calibration run 4 (host-policy-8)', with the owner's amendment A1, section 'Amendment A1'; since `host-policy-7` `rate` reads a calibration task object's category and the gate task, section 'Calibration task categories'; calibration-first evidence since `host-policy-6`: every qualification backed by a typed evidence entry, section 'Calibration-first evidence'; difficulty tiers enforced since `host-policy-5`, section 'Difficulty tiers'). |
+| `host-policy.json` | The host's declared inputs: harness, authorization, accounting mode, prices, categories, profiles with qualification evidence, economics constants, opt-ins. Edited only by the lead. Current revision: `host-policy-10` (the `verification-contracts` block Gate 3 reads, section 'Verification contracts (host-policy-10)'; since `host-policy-9` the four fable profiles re-bound to `claude-fable-5-2` on calibration-4, -9 and -10, the hold lifted for medium and high, review blocked for all four, and a 5-2 price row, section 'Fable re-bind on claude-fable-5-2 (host-policy-9)'; since `host-policy-8` calibration run 4's grade entries and the qualifications the rules allow on them, section 'Calibration run 4 (host-policy-8)', with the owner's amendment A1, section 'Amendment A1'; since `host-policy-7` `rate` reads a calibration task object's category and the gate task, section 'Calibration task categories'; calibration-first evidence since `host-policy-6`: every qualification backed by a typed evidence entry, section 'Calibration-first evidence'; difficulty tiers enforced since `host-policy-5`, section 'Difficulty tiers'). |
 | `route.mjs` | The adapter: CLI plus named exports. Node built-ins only. |
-| `route.test.mjs` | `node --test` suite, one test per Holdshort fixture it mirrors, plus the three golden hand-walked decisions. The base tests and the goldens run on `host-policy-1`, the usage-window and host-policy-2 tests on `host-policy-2`, the host-policy-3 tests on `host-policy-3`, the host-policy-4 tests on `host-policy-4`, the host-policy-5 tests on `host-policy-5`, the host-policy-6 tests on `host-policy-6`, the host-policy-7 tests on `host-policy-7` (the fixtures below), the live policy on its own tests. Since host-policy-6 the tests write the live policy's derivatives beside a copy of the committed store, because its typed references resolve against the policy file's directory. |
+| `route.test.mjs` | `node --test` suite, one test per Holdshort fixture it mirrors, plus the three golden hand-walked decisions. The base tests and the goldens run on `host-policy-1`, the usage-window and host-policy-2 tests on `host-policy-2`, the host-policy-3 tests on `host-policy-3`, the host-policy-4 tests on `host-policy-4`, the host-policy-5 tests on `host-policy-5`, the host-policy-6 tests on `host-policy-6`, the host-policy-7 tests on `host-policy-7`, the host-policy-8 tests on `host-policy-8`, the host-policy-9 tests on `host-policy-9` (the fixtures below), the live policy on its own tests. Since host-policy-6 the tests write the live policy's derivatives beside a copy of the committed store, because its typed references resolve against the policy file's directory. Since host-policy-10 a copy or derivative of revisions 1-9 is written under a `trace/policies/` folder: an unchanged copy keeps the archived text rule of Gate 3 as its frozen copy does, and a changed one, which is read structurally, carries a contract per verification name (`run '<name>'`, expect `pass`) that the tests' checks satisfy (section 'Verification contracts (host-policy-10)'). |
 | `trace/ledger.jsonl` | The Outcome Ledger: spec-v2 §10.5 records, append-only, never rewritten. |
 | `trace/decisions/<task>-<seq>.json` | One file per decision: the request, input and policy digests, the per-candidate gate walkthrough with reasons, the chosen profile, estimates vs accounting, the Brief. `hand-*.json` are the lead's hand-walked decisions from before the adapter existed. |
 | `trace/policies/host-policy-1.json` | The policy before revision 2, byte-identical to the one the hand-walked decisions and `sr-policy-2-1` were decided under. A test fixture, never edited: the goldens decide against it with `--policy`. It lives apart from `trace/decisions/`, whose `<task>-<seq>.json` names belong to decisions (a fixture there would block a task named `host-policy` at seq 1). `sr-policy-2-1`'s Brief names the fixture's first path, `trace/decisions/host-policy-1.json`; the decision file is a record and is not rewritten. |
@@ -24,6 +24,7 @@ itself. Every output it prints carries `Advisory: recommendation only — no dis
 | `trace/policies/host-policy-6.json` | The policy before revision 7 (tiered, typed evidence, the renamed upstream block `holdshort`), byte-identical to the live policy when `sr-policy-7` started from it (sha256 `4dfbb063...`). A test fixture, never edited: the host-policy-6 assertions (its table, its typed support, its routing, the evidence section's routing consequence, ADR-0003's frozen copy) run on it. Its typed references resolve against the directory that holds `trace/` (the fixture-root rule, E1). |
 | `trace/policies/host-policy-7.json` | The policy before revision 8 (revision 6 plus the three G4 lines), byte-identical to the live policy when the host-policy-8 ratification started from it (sha256 `9ed52225...`). A test fixture, never edited: the host-policy-7 assertions (its diff from revision 6, its routing, G3's grade-entry support) run on it. Its typed references resolve against the directory that holds `trace/` (the fixture-root rule, E1). |
 | `trace/policies/host-policy-8.json` | The policy before revision 9 (revision 8 with amendment A1), byte-identical to the live policy when the host-policy-9 ratification started from it (sha256 `72c6714a...`). A test fixture, never edited: the host-policy-8 assertions (its diff from revision 7, A1, its grade entries, its routing, the fable hold, its table) and the runs-1-3 rate tests run on it. Its typed references resolve against the directory that holds `trace/` (the fixture-root rule, E1). |
+| `trace/policies/host-policy-9.json` | The policy before revision 10 (the Fable re-bind), byte-identical to the live policy when host-policy-10 started from it (sha256 `82f58ce6...`). A test fixture, never edited: the host-policy-9 assertions (its diff from revision 8, the 5-2 grade entries, its routing, the README section and table) run on it. It has no `verification-contracts`, so it keeps Gate 3's archived text rule. Its typed references resolve against the directory that holds `trace/` (the fixture-root rule, E1). |
 | `trace/outcomes/<task>-<seq>.json` | The §10.3 Outcome objects that outcome records point at. Since host-policy-6 also the outcome store the policy's typed production references resolve against (section 'Calibration-first evidence'). |
 | `trace/calibration-<n>/` | A graded calibration run: `observations.json` (per profile: the pin, fix and review grades, since run 4 a gate grade and each task's category, and the tokens used), `results-table.md`, the lead's notes. Evidence for the qualification rules, read by `rate`, never written to the ledger. |
 | `trace/usage.jsonl` | The usage readings (the subscription's five-hour and seven-day windows) pasted by the lead with `route.mjs usage`. Append-only, never rewritten, separate from the ledger. |
@@ -99,19 +100,63 @@ also take `--now <iso>`. `dispatch` requires `--project-stop <json>` and takes `
 
 Exit codes: 0 done; 2 invalid input, including a `now` earlier than the task's latest ledger event (the task clock
 is monotonic), a `difficultyTier` below the floor under an enforced policy, and a usage reading `usage` refuses; 3 refused; 4 ledger integrity (an unparseable or non-§10.5 line,
-a seq gap, or a last line with no trailing newline; the same for an unparseable or unterminated `usage.jsonl`).
-The adapter refuses to append to a ledger it cannot read; it never skips a line. When writing a
+a seq gap, or a last line with no trailing newline; the same for an unparseable or unterminated `usage.jsonl`; either file
+standing and unreadable, such as a folder of that name), a write or append that failed, and a trace lock that could not
+be taken or released (below).
+The adapter refuses to append to a ledger it cannot read; it never skips a line. An append that fails (a full disk,
+a ledger it cannot write) is exit 4 and leaves `ledger.jsonl` or `usage.jsonl` as it was: a part-written line is cut
+off when the file still begins with all it held and everything after is that line's own beginning, and a file the append
+created is removed even when nothing reached it (so a line another run appended meanwhile is never cut). The file is then
+read back, and is called restored only when it is byte for byte what it held, or absent as it was; only then is the
+decision or Outcome file written with that line removed again, so no file stands without its ledger line and the same
+command can run again (if the removal fails too, the message names the file to remove). When the whole line was written
+and could not be cut off, the message says it stands, and the decision or Outcome file is kept with it. When the file
+could not be restored or read back, the message says so and the decision or Outcome file is kept: the file may end with
+part of the line, which the next run refuses, or with all of it, and the lead removes the decision or Outcome file only
+if no whole ledger line records it. A file is
+written whole or not at all: a decision or Outcome file whose own write or close fails (a full disk, a file size limit)
+is removed again, exit 4, and `qualification-stats.json` is written beside itself and renamed over, so a failed write
+leaves it as it was. Any failure before the append (a folder that cannot be made, a decision or Outcome file that cannot
+be created, the ledger's read) is exit 4 the same way, and so is a trace folder the lock cannot make: the folders made
+for it before the failure are removed again, and one that cannot be is named. One run
+at a time holds a trace: every command creates `route.lock` in the trace folder (exclusively) before it reads the trace
+and removes it after its last write, so two runs never read the same ledger and append the same seq. A run that meets
+the lock waits up to 10 s, then refuses (exit 4) and writes nothing; it takes no lock once its wait is over, even one
+released during a pause that ended late. A run killed while holding it leaves it, and every
+later run refuses, naming the lock's pid, command and start time, until the lead removes it once no run is in progress.
+A run killed after creating a decision or Outcome file and before appending its line leaves that file too: the next run
+that records the same seq of that task refuses to overwrite it (exit 4), and the lead removes it (no ledger line names
+it). `rate` killed between writing its copy of `qualification-stats.json` and renaming it leaves
+`qualification-stats.json.<pid>.tmp` beside it: a later `rate` refuses it only when it runs under the same pid (exit 4),
+and otherwise the copy stays, unread, until the lead removes it.
+Never remove `route.lock` while a run may hold it: that lets two runs write the trace. The lock holds the run's pid,
+command, start time and an owner id, no credential-shaped line, and git ignores it (`.gitignore`), so `git clean -fd`,
+`git stash -u` and `git add -A` neither remove a lock a run holds nor commit a stale one. A run removes its lock only while
+its own owner id is in it, so a lock removed by hand and taken by another run is usually left, but `node:fs` has no atomic
+compare-and-remove, and a lock retaken between that check and the removal is removed too. A lock that could not be
+written or removed is named, for the lead to remove. `status` and the usage summary take no lock on a trace that does
+not exist, and create nothing; if a writer creates the trace meanwhile, they read it once more under the lock. Limits:
+the lock relies on the filesystem's exclusive create, which some network filesystems do not make atomic; `status` and
+the usage summary need write access to an existing trace (on a read-only one they refuse, exit 4, rather than read
+without the lock); on Windows a lock being removed while another process reads it can fail the next create with EPERM,
+which refuses (exit 4) rather than proceed; a policy's typed references read the outcome store beside the policy file
+without that store's lock when the command runs on another trace (`--trace`), so a run recording into that store at the
+same moment can make it unreadable for that instant, refused as an invalid policy (exit 2): run the command again; and a
+run waits with `Atomics.wait`, so a program that calls the exported functions in-process blocks for up to 10 s on a
+held lock (a `lockWaitMs` it passes must be a finite number of milliseconds, 0 or more, else exit 2; the wait is
+measured on a monotonic clock, so a step of the wall clock does not stretch it). When writing a
 ledger line by hand, end it with a newline: the adapter refuses an unterminated last line rather than append onto
-it, and the fix is to add the missing newline, which changes no record.
+it, and the fix is to add the missing newline, which changes no record; a last line an append failed to finish (its
+message says the file could not be restored) is removed instead.
 
 ## Enforced vs advisory in this host
 
 | Concern | Status | Where |
 |---|---|---|
-| Permissions, data classes, project stops | **enforced**: Gate 1 denies before anything else; a forbidden data class never reaches Gate 2. A request that declares no data class is invalid (exit 2): every dispatch transmits at least the objective and sources. `dispatch` re-walks Gate 1 with the project-stop state the lead passes as `--project-stop` (required), never with the snapshot taken at decide time | `decide`, `dispatch` |
+| Permissions, data classes, project stops | **enforced**: Gate 1 denies before anything else; a forbidden data class never reaches Gate 2. A request that declares no data class is invalid (exit 2): every dispatch transmits at least the objective and sources. A credential-shaped value anywhere in the request (the `tools/check_secrets.py` patterns, mirrored in `route.mjs` as `SECRET_PATTERNS` and drift-tested against it) denies every candidate at Gate 1 whatever data classes are declared: a brief never carries credentials. The scan finds never less than `check_secrets.py` finds, under any Python's Unicode version: the patterns are translated with Python's whitespace (JavaScript's, U+001C to U+001F and U+0085, and every code point this Node has unassigned), Python's two extra case partners of `i` under `(?i)` (U+0130, U+0131) and a word boundary wherever some Python's `\b` could be one; a construct the translation does not know is refused when `route.mjs` loads, and a test compares each piece with the python3 at hand over every code point. A key and its value are also read as the one line the decision file writes them on (`"password": "..."`), as `check_secrets.py` reads a line, and the unit as the Brief's branch hint it becomes (`build/<unit lower-cased>`). The reason names the pattern classes and the field paths, never the value (a path that is credential-shaped once its keys are joined is redacted); the decision file, stdout and the ledger keep a redacted copy of the request (`[redacted: <class>]`; two keys that redact alike are numbered, `#2`, so no entry is lost), and `inputs-sha256` is of that copy. A credential-shaped `taskId` or candidate id, a `taskId` that is credential-shaped once a sequence number follows it (it names `<id>-<seq>.json`) or a `difficultyTier` is exit 2 with the value redacted, since ids are printed and written as given; a policy, request or `--project-stop` that is not JSON is exit 2 without the text near the error, since a part of a credential matches no pattern and could not be redacted. `dispatch`, `status` and `outcome` refuse a credential-shaped task id, and `dispatch` a credential-shaped `--deviation` reason, which the ledger keeps as given. On the command line, any credential-shaped word (a file's path, an id, an option's name or value) is exit 2 before anything is read or written, since a word can be printed or written as given; every line `route.mjs` prints is redacted as `check_secrets.py` reads it (a path built from the working directory included), a file that cannot be read is named with its error code, not Node's message, which repeats the path, and an unexpected error is printed redacted with exit 1. An Outcome, a usage reading or a policy that holds a credential-shaped value is exit 2 and nothing is written: their fields are stored or printed as given (a policy's in a binding such as `harness: <id>@<version>`). And every file `route.mjs` writes (a decision file, `ledger.jsonl`, an Outcome's copy, `usage.jsonl`, `qualification-stats.json`) is checked line by line before anything of the operation is written, for a value no input check covers (a calibration run's `observations.json`) or a line joined from clean parts: one credential-shaped line is exit 2, nothing written; `route.lock` holds only a pid, a command, a time and an owner id, none credential-shaped. `dispatch` re-walks Gate 1 with the project-stop state the lead passes as `--project-stop` (required), never with the snapshot taken at decide time | `decide`, `dispatch` |
 | Capability qualification and fingerprint freshness | **enforced**: declared `qualified-for`, `qualified-at`, `expires`, `headroom-tested`; equality with `expires` is expiry | `decide` |
 | Difficulty tier (host-policy-5) | **enforced** under `"difficulty-tiers": "enforced"`: a declared `difficultyTier` below the mechanical floor is exit 2; Gate 2 passes a profile only at the request's tier or above; the required reviewer is walked at `review@T1`; the tier is printed (`DifficultyTier`) and recorded on the decision, the Brief and the ledger decision record, so `dispatch`'s recheck binds it. Whether the declared tier is honest is **the lead's duty** (the rubric in 'Difficulty tiers') | `decide`, `dispatch`, lead |
-| Verification prerequisites | **enforced**: every category check must be named in `acceptanceChecks`; a required review needs a reviewer drawn from the request's `candidates` (never the lead-direct profile) that passes Gate 1 and Gate 2 for the `review` category, with headroom checked against the review median, and has a price. The decision file lists each would-be reviewer's first failing gate under `review-candidates` | `decide` |
+| Verification prerequisites | **enforced** structurally (host-policy-10): the policy's `verification-contracts` gives each verification name a contract, and a name with no contract blocks Gate 3, as does a category with no verification. A command contract is one or more alternatives, each an argv prefix and the exact `expect`; a check satisfies it only when its `command` is one plain argv (no operator, redirection, expansion, unquoted pathname pattern, brace or tilde, comment or control character, as a POSIX shell would read it) that starts with an alternative's argv, the words after it are what may follow it (the alternative's `extra-args`: nothing, operands only, one or more operands, or anything; an option is never an operand), and its `expect` is that alternative's, character for character. Text that names the verification satisfies nothing (`echo unittest` does not satisfy `unittest`). A review contract is satisfied by the required reviewer. Only a frozen copy of revisions 1-9 (a policy under `trace/policies/` with no contracts, with the content it was frozen with: a relabelled or edited copy is structural) keeps the archived text rule, a case-insensitive match of the name in a check's command or expect, so its goldens stand. A required review needs a reviewer drawn from the request's `candidates` (never the lead-direct profile) that passes Gate 1 and Gate 2 for the `review` category, with headroom checked against the review median, and has a price. The decision file lists each would-be reviewer's first failing gate under `review-candidates` | `decide` |
 | Call slots (6 per task) | **enforced**: `used + 1 <= limit` in `decide` and again in `dispatch` | `decide`, `dispatch` |
 | Same-profile repairs (1 per task) | **enforced**: counted from the ledger by identity (harness, provider, model, effort, config); renaming a profile in the policy does not reset them | `decide`, `dispatch` |
 | Reconcile first | **enforced**: `dispatch` refuses while an earlier dispatch of the task has no later outcome naming its dispatch seq, whatever profile either names, so two workers never own one task and no provider switch follows effects of unknown acceptance (SKILL.md 'Hard prohibitions', spec-v2 §7, §12). The other members of the same speculative decision are the only exception | `dispatch` |
@@ -979,13 +1024,115 @@ are eligible. A `fix` declared `T1` (193000 tokens) still goes to `cc-haiku-high
   5-1 line left typed; medium's and high's `qualified-for` failing validation without their 5-2 calibration lines; the
   routing sweep above; max still held, red first; the table below; and `rate` on the committed trace.
 
+## Verification contracts (host-policy-10)
+
+Gate 3 (gates.md: required checks available before start) used to count a verification name as satisfied when the
+name appeared anywhere in a check's command or expect, so `{"command": "echo unittest", "expect": "done"}` satisfied
+`unittest`. From host-policy-10 the policy says what each name is, and `decide` checks the structure, not the words.
+
+**The contract.** `verification-contracts` follows `categories` and maps each verification name to one contract. Every
+key is named, so a misspelt one is refused (exit 2), and a contract for a name no category lists is refused too.
+
+```json
+"typecheck": {"kind": "command", "any-of": [
+  {"argv": ["npm", "run", "typecheck"], "expect": "exit 0", "extra-args": "none"},
+  {"argv": ["node", "--check"], "expect": "exit 0", "extra-args": "one-or-more-operands"}]},
+"refute-first review": {"kind": "review"}
+```
+
+- A **command contract** is satisfied by an acceptance check whose `command` is one plain argv that starts with an
+  alternative's `argv`, whose words after that argv are what the alternative's `"extra-args"` admits, and whose
+  `expect` is that alternative's, character for character. Plain means what a POSIX shell would run as one command
+  with the words as written: words split on spaces and tabs, quotes and backslashes removed as the shell removes them,
+  and no unquoted `; & | < > ( )`, no unquoted `* ? [ ] { } ~` (a pathname pattern, a brace or a tilde, which the shell
+  expands before the program sees its argv), no `$` or backtick outside single quotes, no comment, line break or other
+  control character, no unterminated quote. So `node --test a.test.mjs` with `"expect": "exit 0"` satisfies
+  `the new tests green`; `node --test || true`, `echo node --test`, `NODE_OPTIONS=x node --test`, `node --test *.mjs`
+  and `node --test a.test.mjs` with another expect do not.
+- **`"extra-args"`**, required in every alternative, says what may follow the argv: `"none"` (nothing: the argv is the
+  whole command), `"operands"` (words that are not options: none starts with `-`, none is empty and none holds
+  `* ? [ ] { }`, even quoted, nor an extglob's `@(`, `+(` or `!(`, since `node --test` expands such a word itself from
+  Node 22 on and one that matches no file runs no test and exits 0; a `(` alone is no pattern. So a file whose name holds
+  one of them, such as `sample@(v1).mjs`, cannot be named in such a check, which then satisfies nothing: rename the file),
+  `"one-or-more-operands"` (the same, and at least one) or `"any"`. An option that skips
+  or narrows the run satisfies nothing where the contract admits operands only: `npm run typecheck --if-present` (exit 0
+  when the script is missing), `node --test --test-name-pattern='^NEVER_MATCH$'`, `npx vitest run -t never`,
+  `--passWithNoTests`. A file checker or a new test needs its file: `node --check` alone exits 0 having checked nothing,
+  and `node --test` alone in a folder with no test file exits 0.
+- **`"not-operands"`**, optional with `"operands"` or `"one-or-more-operands"`, lists words that are no operand for that
+  alternative, in any letter case: `python3 -m unittest discover` is the runner alone, so the unittest alternatives list
+  `discover`.
+- A **review contract** is satisfied by the required independent reviewer (drawn from the candidates, never the lead),
+  never by a check.
+- A name with **no contract** blocks Gate 3: `<name> (no verification contract in the policy)`. A category with no
+  verification blocks too.
+
+**The contracts of host-policy-10** (a draft for the owner's ratification, from the commands the ledger's decisions
+record: they name their test files; the test runners are `npx vitest run`, `node --test` and `python3 -m unittest`):
+
+| Name | Alternatives (argv prefix) | After the argv | Expect |
+|---|---|---|---|
+| `typecheck` | `npm run typecheck` | nothing | `exit 0` |
+| | `node --check`, `python3 -m py_compile` | one or more operands | `exit 0` |
+| `lint` | `npm run lint`, `python3 tools/check_secrets.py` | nothing | `exit 0` |
+| | `npx eslint` | one or more operands | `exit 0` |
+| `unit tests red-first` | the three test runners | one or more operands | `red before the change, exit 0 after` |
+| `the new tests green, guard-removal proofs` | the three test runners | one or more operands | `exit 0; each guard removal turns a new test red` |
+| `full-suite comparison vs baseline` | `python3 tools/run_regression.py` | nothing | `REGRESSION GATE: all checks PASS` |
+| | the three test runners | nothing | `no test that passed on the baseline fails` |
+| `red-first pin per finding` | the three test runners | one or more operands | `each new test red before its fix, exit 0 after` |
+| `the new tests green` | the three test runners | one or more operands | `exit 0` |
+| `guard-removal proof` | the three test runners | one or more operands | `each guard removal turns a new test red` |
+| `refute-first review`, `fresh re-review` | review contract | | the required reviewer |
+
+Each `python3 -m unittest` alternative that takes one or more operands lists `"not-operands": ["discover"]`.
+
+No contract: `findings carry reproductions; proofs re-run`, `preflight PASS`, `handoff 0`, `refute-first verifier`,
+`lead reads the diff` and `the lead reads the diff`. They are not commands (a reading, a preflight, a handoff count, a
+verifier), so `review`, `research-collect`, `docs-mechanical` and `pin-tests` block at Gate 3 under the live policy
+until the owner defines them.
+
+**Frozen copies keep the old rule.** A policy loaded from `trace/policies/` (the fixture-root rule, E1) whose revision
+is `host-policy-1` to `host-policy-9`, that has no `verification-contracts`, and whose content is the content that
+revision was frozen with keeps the archived text rule, a case-insensitive match of the name in a check's command or
+expect, so the hand-walked goldens and every archived revision's tests stand unchanged. The content is the identity, not
+the folder or the label: the sha256 of the policy's canonical JSON must be its frozen copy's, or that copy's with the
+`usage-windows` block removed (the feature-off form the tests read); `route.mjs` holds the 18 digests as
+`ARCHIVED_CONTENT_SHA256` and a test pins them to `trace/policies/host-policy-<n>.json`. So a relabelled or edited copy
+is read structurally, wherever it is placed, as is every other policy: the live policy, a copy outside
+`trace/policies/`, any revision from 10, and any policy with contracts. The content is checked at each decision, so a
+loaded copy that a caller edits in memory is read structurally too. The folder is matched as spelled, `trace/policies`
+in lower case: on a case-insensitive filesystem another spelling opens the same file but is no frozen copy, so Gate 3
+reads it structurally (with no contracts every name blocks) or its references do not resolve. The tests' changed copies
+of revisions 1-9 carry a contract per name (`run '<name>'` with expect `pass`) so their checks still satisfy Gate 3.
+
+**The routing consequence.** A sweep of revision 9 (frozen copy) against revision 10 (every category, every tier and
+undeclared, every breakpoint; the default candidates and each profile alone) gives each request the revision-9 prose
+checks plus one check per command contract. `build-core`, `build-ui`, `build-tests` and `fix` decide exactly as under
+revision 9, candidate by candidate; `review`, `research-collect`, `docs-mechanical` and `pin-tests` are blocked, every
+candidate that passed Gates 1-2 failing Gate 3 on its uncontracted names; the prose checks alone block every category.
+The stored build request (`trace/decisions/hand-sr-host-build.json`) as written is blocked: its checks name the
+verification in prose, and expects such as `exit 0 (lint)` are not the contract's `exit 0`.
+
+### How host-policy-10 was applied
+
+- **J1.** Revision 9 is frozen as `trace/policies/host-policy-9.json`, the live policy's bytes when this revision
+  started (sha256 `82f58ce6...`). The revision-9 tests run on the fixture.
+- **J2.** The live policy is revision 9 plus `"policy-revision": "host-policy-10"` and the `verification-contracts`
+  block after `categories`. Nothing else changes: profiles, prices, categories and economics are revision 9's.
+- **J3.** `trace/qualification-stats.json` is regenerated by `rate`; only its `policy-revision` changes.
+- **J4.** The next Fable ratification, planned as host-policy-10, becomes host-policy-11 (docs/HANDOFF.md). The frozen
+  PLAN and LAUNCH packets keep the number they were written with.
+- **J5.** The tests pin these: the fixture's digest, the diff from revision 9 key by key, the contracts as drafted,
+  the sweep above, what satisfies a contract and what does not, and the frozen-copy rule (red first on the old code).
+
 ## Qualification table
 
 Status of every row: **host-declared, reviewer: lead, expires 2027-01-15**. None of this is an independent review.
 Qualification is declared by the host, never inferred from price or label (gates.md, 'Qualification, freshness and
 pre-dispatch binding').
 
-Each profile's `reviewer` and `qualified-at` under host-policy-9, the live policy (tested against it):
+Each profile's `reviewer` and `qualified-at` under host-policy-9, whose profiles the live policy (host-policy-10) keeps (tested against it):
 
 | reviewer | profiles (`qualified-at`) |
 |---|---|
@@ -1324,9 +1471,9 @@ evidence') under the lead's decisions, which bind where the proposal leaves a ch
   store <dir> is outside the policy file's directory <dir>, and a reference cannot leave it (E1)` and the proposal
   carries no `references`.
 
-### The table (host-policy-9, the live policy)
+### The table (host-policy-9, the live policy's profiles)
 
-Revision 9's profiles, in policy order (section 'Fable re-bind on claude-fable-5-2 (host-policy-9)'). Only the four
+Revision 9's profiles, in policy order; host-policy-10 keeps them unchanged (section 'Fable re-bind on claude-fable-5-2 (host-policy-9)'). Only the four
 fable rows change from the host-policy-8 table below; the calibration-1..3 grades of the fable profiles ran
 `claude-fable-5-1` and are history. A `-` is a cell the profile did not run.
 
@@ -1544,6 +1691,8 @@ writes the policy.
   `PROPOSAL qualify <id> for <category>[@T<k>]: 3 accepted while unqualified (host deviations: ...); not applied — the lead ratifies by editing host-policy.json; typed evidence to paste: "outcome: <task> <category>[@T<k>] accepted <YYYY-MM-DD> (<path>)", ...`.
   With `--trace` outside the policy file's directory there is nothing to paste: the line ends with
   `; no typed evidence to paste: the outcome store <dir> is outside the policy file's directory <dir>, and a reference cannot leave it (E1)`.
+  For a policy under `trace/policies/` that directory is the one holding `trace/`, where E1 resolves its references
+  (since host-policy-10; before, `rate` used the file's own folder and could offer lines E1 resolves elsewhere).
 - It proposes a **`headroom-tested` raise** when an accepted outcome (the latest per dispatch) completed more tokens
   than its profile's current value:
   `PROPOSAL profiles.<id>.headroom-tested: <current> -> <tokens rounded up to the next thousand> (accepted outcome <task> completed <tokens> tokens); not applied — the lead ratifies by editing host-policy.json`.
@@ -1758,6 +1907,39 @@ the three-in-a-row downward rule, so a ratified downward change is not followed 
 older history (re-review finding SW-5). Ratify by editing the coefficient and `ratified-at` together. Pairs
 of readings with a unit in flight at either reading are skipped as `spanning` (SW-8): a unit's tokens are
 recorded whole at its outcome, so such a pair cannot say what they cost.
+
+## Policy findings (host-policy-10)
+
+1. **A contract fixes the argv, what follows it and the expect; not which files.** Options are refused where an
+   alternative admits operands only, so `npm run typecheck --if-present` (no script: exit 0), a name filter that matches
+   nothing and `--passWithNoTests` satisfy nothing, and a file checker or a new test names its file. Which operands
+   remains open: `npx eslint` on a file the change did not touch, or `node --test` on a file that defines no test (node
+   runs it as one test, exit 0 if it loads), satisfy their contracts and check nothing of the change. The scope of a
+   check stays the brief's and the reviewer's to judge. The full suite is the runner alone, so a contract cannot tell
+   whether the runner finds the repository's tests: `node --test` where there is no node test file, or
+   `python3 -m unittest` where nothing is discovered (Python 3.10 and 3.11 exit 0 on `Ran 0 tests`; 3.12 exits 5),
+   satisfies the full-suite contract and compares nothing; the brief names the repository's runner.
+2. **An environment prefix satisfies nothing.** `NODE_OPTIONS=--max-old-space-size=2048 npm run typecheck` and
+   `TMPDIR=$(mktemp -d) npx vitest run` start with the assignment, not the command; the ledger records both. The
+   environment belongs to the harness, or the owner adds an alternative.
+3. **The expect is matched exactly.** The ledger's expects are prose (`exit 0 (lint)`, `lint exit 0`); a brief now
+   copies the contract's expect.
+4. **MoonAliza's full-suite comparison has no alternative.** It ran `bash <path>/gate.sh` with `compare.py`, a
+   machine-specific path and a pipeline; `npx vitest run` with `no test that passed on the baseline fails` stands for it.
+5. **Four categories block until the owner defines their names**: `review`, `research-collect`, `docs-mechanical` and
+   `pin-tests` (above).
+6. **The skill's text does not say it yet.** A brief never carries credentials, and Gate 1 here denies a
+   credential-shaped value whatever data classes are declared, but `skills/holdshort/SKILL.md` and
+   `references/gates.md` are unchanged: both are policy sources that the six frozen comparison manifests
+   (`tools/comparison/manifest-*.json`) and their task set pin by digest, and the harness refuses a changed source
+   (`policy source changed after freeze`). Adding the line needs the owner's decision on a new freeze.
+7. **Gate 1 denies a little more than `check_secrets.py`.** Where Pythons could differ, the scan takes the wider
+   reading: a position next to a non-ASCII letter or digit can be a word boundary, and a code point this Node has
+   unassigned counts as whitespace; U+FEFF is whitespace to JavaScript and not to Python. So `ésk-` followed by 24 key
+   characters, a key that ends in a non-ASCII letter, or `token` and U+FEFF before `=`, is denied here and passed by
+   `check_secrets.py` on this python3; the corpus test lists each such string for the python3 at hand (U+1E030, a letter
+   from Unicode 15.0, is unassigned to Python 3.10 and 3.11, so their `\b` reads a boundary next to it too). A brief
+   that puts a credential-shaped run of characters right after a non-ASCII letter is reworded.
 
 ## Policy findings (host-policy-9)
 

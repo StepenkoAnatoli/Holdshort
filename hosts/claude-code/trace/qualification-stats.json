@@ -530,7 +530,7 @@
   "ledger-sha256": "b8c5c213d952099929ed6490290770ecc8bcf77c3bcb2db4b3b00242332ebd2f",
   "outcome-records": 24,
   "outcomes-counted": 22,
-  "policy-revision": "host-policy-9",
+  "policy-revision": "host-policy-10",
   "proposals": [],
   "stats": {
     "cc-fable-high": {

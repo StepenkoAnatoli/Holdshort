@@ -36,3 +36,6 @@ tools/task_state/
 build/
 dist/
 *.egg-info/
+
+# --- Claude Code host: a run's trace lock (hosts/claude-code/route.mjs), held while a command runs; never committed ---
+route.lock

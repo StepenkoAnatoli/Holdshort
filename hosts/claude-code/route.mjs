@@ -12,7 +12,7 @@
 //       options: --trace <dir> --policy <file> --now <iso> --deviation <reason>
 // Exit: 0 done (any decided route, blocked included), 2 invalid input, 3 refused, 4 ledger integrity.
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -116,10 +116,178 @@ const isoOf = (ms) => new Date(ms).toISOString().replace('.000Z', 'Z');
 function slug(s) {
   return String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'unit';
 }
+// the Brief's branch hint for a unit
+const branchHint = (unit) => `build/${slug(unit)}`;
+// the parser's message without the text it quotes near a syntax error. That text may hold a credential, and the part
+// of one it shows (about ten characters either side) matches no pattern, so it could not be redacted; it is not shown
+// at all (break test of #193: H6, H7, H11)
+function jsonError(e) {
+  const kept = String(e.message).replace(/'"'/g, 'a double quote').split('"')[0].replace(/[,\s]*(\.\.\.)?$/, '');
+  return `${kept || 'a syntax error'} (the text near it is not shown)`;
+}
+// a file named on the command line or in the policy: a message names it redacted, with the error's code, never Node's
+// message, which repeats the path (GPT review of #193, round 3)
 function readJsonFile(path, what) {
   let text;
-  try { text = readFileSync(path, 'utf8'); } catch (e) { throw invalid(`cannot read ${what} ${path}: ${e.message}`); }
-  try { return JSON.parse(text); } catch (e) { throw invalid(`${what} ${path} is not JSON: ${e.message}`); }
+  try { text = readFileSync(path, 'utf8'); } catch (e) { throw invalid(`cannot read ${what} ${redactText(String(path))} (${e.code ?? 'unreadable'})`); }
+  try { return JSON.parse(text); } catch (e) { throw invalid(`${what} ${redactText(String(path))} is not JSON: ${jsonError(e)}`); }
+}
+
+// ---------------------------------------------------------------------------------------------
+// credential-shaped values (Gate 1)
+// ---------------------------------------------------------------------------------------------
+// tools/check_secrets.py's PATTERNS, held as their Python sources (this adapter is Node built-ins only) and translated so
+// that the JavaScript pattern matches every string Python's re matches, under any Python's Unicode version (GPT review of
+// #193): never less than check_secrets.py, a little more where Pythons could differ. A test checks every piece of every
+// pattern over all code points against the python3 at hand, and the matches on a corpus
+// - \s: JavaScript's \s with what Python's adds (U+001C-U+001F and U+0085, the Unicode B and S separators) and every code
+//   point this runtime has unassigned (a Python on a later Unicode could call one whitespace)
+// - (?i): the i flag with Python's two extra case partners of i (U+0130 and U+0131), in literals and in classes
+// - \b: Python's word characters (letters, numbers, '_') differ between Unicode versions, and any of them may be the
+//   Python at hand, so a position is a boundary when it is one for some set between the sure word characters (ASCII's)
+//   and the possible ones (those plus every non-ASCII code point): only more boundaries, so only more matches
+// - anything else that is not a literal, a class, a group, an alternation or a quantifier is refused at load, rather
+//   than read with JavaScript's meaning (., ^, $, other escapes)
+export const PY_WORD = Object.freeze({ sure: '[A-Za-z0-9_]', maybe: '[A-Za-z0-9_\\P{ASCII}]' });
+const PY_SPACE_ITEMS = '\\s\\x1c-\\x1f\\x85\\p{Cn}';
+const PY_BOUNDARY = `(?:(?<=${PY_WORD.maybe})(?!${PY_WORD.sure})|(?<!${PY_WORD.sure})(?=${PY_WORD.maybe}))`;
+const PY_I = '\\u0130\\u0131';
+export function pythonRegex(source) {
+  const fold = source.startsWith('(?i)');
+  const src = fold ? source.slice(4) : source;
+  const refuse = (why) => { throw new Error(`credential pattern ${JSON.stringify(source)}: ${why} is not translated`); };
+  let out = '';
+  let cls = null;   // the raw text of the class being read, or null outside one
+  for (let k = 0; k < src.length; k += 1) {
+    const ch = src[k];
+    if (ch === '\\') {
+      const e = src[k + 1];
+      k += 1;
+      if (e === undefined) refuse('a trailing backslash');
+      let piece;
+      if (e === 's') piece = cls === null ? `[${PY_SPACE_ITEMS}]` : PY_SPACE_ITEMS;
+      else if (e === 'b' && cls === null) piece = PY_BOUNDARY;
+      else if (/[A-Za-z0-9]/.test(e)) refuse(`\\${e}`);
+      else if ('^$\\.*+?()[]{}|/'.includes(e) || (e === '-' && cls !== null)) piece = `\\${e}`;
+      else piece = e;   // \" and the like: the character itself
+      if (cls === null) out += piece; else cls += piece;
+    } else if (cls !== null) {
+      if (ch === ']') {
+        out += `[${cls}${fold && /A-Z|a-z|[iI]/.test(cls) ? PY_I : ''}]`;
+        cls = null;
+      } else if (ch === '[') refuse('a nested [');
+      else cls += ch;
+    } else if (ch === '[') {
+      if (src[k + 1] === '^') refuse('a negated class');
+      cls = '';
+    } else if ('.^$'.includes(ch)) refuse(ch);
+    else if (ch === '(' && src[k + 1] === '?') refuse('a (? group');
+    else if (fold && (ch === 'i' || ch === 'I')) out += `[i${PY_I}]`;
+    else out += ch;
+  }
+  if (cls !== null) refuse('an unterminated class');
+  return new RegExp(out, fold ? 'iu' : 'u');
+}
+export const SECRET_PATTERNS = [
+  ['anthropic-key', 'sk-ant-[A-Za-z0-9_\\-]{20,}'],
+  ['openai-style-key', 'sk-proj-[A-Za-z0-9_\\-]{16,}'],
+  ['generic-sk-key', '\\bsk-[A-Za-z0-9_\\-]{24,}\\b'],
+  ['key-assignment', '(?i)\\b(api_?key|secret|token|password)\\b[\'"\\s]*[=:]\\s*["\']?[A-Za-z0-9_\\-]{12,}'],
+  ['bearer-token', '(?i)authorization[\'\\"]?\\s*[:=]\\s*[\'\\"]?bearer\\s+[A-Za-z0-9_\\-\\.]{16,}']
+].map(([name, python]) => Object.freeze({ name, python, re: pythonRegex(python) }));
+
+// the pattern names that match a string, in pattern order
+export const secretClassesOf = (s) => SECRET_PATTERNS.filter((p) => p.re.test(s)).map((p) => p.name);
+
+// the pattern names that match a key and its scalar value as the one line JSON.stringify(_, null, n) writes them on,
+// `"key": value`: check_secrets.py reads each line, and its key-assignment and bearer-token patterns span the two
+// (break test of #193: H1). An object or array value starts its own lines, so it has none
+const isScalar = (x) => x === null || ['string', 'number', 'boolean'].includes(typeof x);
+const pairClassesOf = (k, x) => (isScalar(x) ? secretClassesOf(`${JSON.stringify(k)}: ${JSON.stringify(x)}`) : []);
+
+// every credential-shaped string in a JSON value, keys included, and every key with a scalar value whose line is
+// credential-shaped when neither is: [{ path, classes }], each object in its key order (integer-like keys first). A key
+// is named '<key>' in a path when it matches itself, and a path that matches once its keys are joined is redacted, so a
+// path never carries a credential
+export function secretFindings(value) {
+  const found = [];
+  const add = (path, classes) => found.push({ path: redactText(path), classes });
+  const walk = (v, path) => {
+    if (typeof v === 'string') {
+      const classes = secretClassesOf(v);
+      if (classes.length) add(path, classes);
+    } else if (Array.isArray(v)) {
+      v.forEach((x, i) => walk(x, `${path}[${i}]`));
+    } else if (v && typeof v === 'object') {
+      for (const [k, x] of Object.entries(v)) {
+        const classes = secretClassesOf(k);
+        const at = classes.length ? '<key>' : k;
+        const child = path ? `${path}.${at}` : at;
+        if (classes.length) add(child, classes);
+        else if (!(typeof x === 'string' && secretClassesOf(x).length) && pairClassesOf(k, x).length) add(child, pairClassesOf(k, x));
+        walk(x, child);
+      }
+    }
+  };
+  walk(value, '');
+  return found;
+}
+
+// a string with every credential-shaped span replaced by '[redacted: <class>]'; a string that still matches after that
+// (a span only a later pattern's replacement exposes) is replaced whole
+export function redactText(s) {
+  let out = s;
+  for (const p of SECRET_PATTERNS) out = out.replace(new RegExp(p.re.source, `${p.re.flags}g`), `[redacted: ${p.name}]`);
+  return secretClassesOf(out).length ? '[redacted]' : out;
+}
+// a JSON value with every finding of secretFindings redacted: a scalar whose line with its key is credential-shaped is
+// replaced whole, and a redacted key takes the first of '<text>', '<text> #2', ... that no other key holds, so two keys
+// that redact alike both stay and no entry is lost (break test of #193: H14)
+function redactDeep(v) {
+  if (typeof v === 'string') return redactText(v);
+  if (Array.isArray(v)) return v.map(redactDeep);
+  if (v && typeof v === 'object') {
+    const entries = Object.entries(v);
+    const taken = new Set(entries.map(([k]) => k).filter((k) => !secretClassesOf(k).length));
+    return Object.fromEntries(entries.map(([k, x]) => {
+      let key = k;
+      if (secretClassesOf(k).length) {
+        const text = redactText(k);
+        key = text;
+        for (let n = 2; taken.has(key); n += 1) key = `${text} #${n}`;
+        taken.add(key);
+      }
+      const value = redactDeep(x);
+      const pair = pairClassesOf(key, value);
+      return [key, pair.length ? `[redacted: ${pair.join(', ')}]` : value];
+    }));
+  }
+  return v;
+}
+
+// findings as a reason names them: the classes and where, never the value
+const findingsText = (found) => found.map((f) => `${f.classes.join(', ')} at ${f.path}`).join('; ');
+
+// Gate 1's findings for a request: secretFindings, and the Brief's branch hint, which is built from the unit and can be
+// credential-shaped when the unit is not (lower-cased, each run of other characters a '-': break test of #193: H4)
+export function requestSecretFindings(req) {
+  const found = secretFindings(req);
+  if (isStr(req?.unit) && !secretClassesOf(req.unit).length) {
+    const classes = secretClassesOf(branchHint(req.unit));
+    if (classes.length) found.push({ path: "unit, as the Brief's branch hint", classes });
+  }
+  return found;
+}
+
+// a task id is printed and names files with its sequence number after it (<id>-<seq>.json, the outcome references):
+// the pattern names that match it alone or with any sequence number after it. The longest run a pattern needs is 24, so
+// '-' and 24 digits stand for every sequence number (break test of #193: H5)
+const taskIdClassesOf = (id) => [...new Set([...secretClassesOf(id), ...secretClassesOf(`${id}-${'0'.repeat(24)}`)])];
+// a task id given on the command line or in an Outcome, checked before it is printed or names a file (H11)
+function checkTaskId(taskId) {
+  if (!isStr(taskId) || !TASK_ID.test(taskId)) throw invalid(`invalid task id ${redactText(String(taskId))}`);
+  const classes = taskIdClassesOf(taskId);
+  if (classes.length) throw invalid(`invalid task id (shaped like a credential: ${classes.join(', ')})`);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -133,11 +301,43 @@ export function policyRoot(path) {
   return basename(dir) === 'policies' && basename(dirname(dir)) === 'trace' ? dirname(dirname(dir)) : dir;
 }
 
+// Gate 3's text rule (a verification name read as text in a check's command or expect) is kept only for an archived
+// revision, host-policy-1..9, loaded under <root>/trace/policies/ with the content it was frozen with, so the decisions
+// recorded under it are reproduced as they were made. The content is its identity, not the folder or the label (GPT
+// review of #193: a policy placed there with an archived label would otherwise switch structural Gate 3 off): the
+// sha256 of its canonical JSON must be its frozen copy's, or that copy's with the usage-windows block removed (the
+// feature-off form the tests read). Every other policy is read structurally (gate3). A test pins these digests to
+// trace/policies/host-policy-<n>.json
+export const ARCHIVED_REVISION = /^host-policy-[1-9]$/;
+export const ARCHIVED_CONTENT_SHA256 = Object.freeze({
+  'host-policy-1': ['851c04f96cd2c78a95306e2a2bf5fe500ab54189f6e5f4b79b61adc3e177993e', '2396b9171fbeba832691a982bac9862ae5306e2aba56aa7e61f0c46468613362'],
+  'host-policy-2': ['49ba688f29cc3c236b73bfae0a3528a723089f3416f6f20dfcfd5baed3557057', 'd521a4dd6dd689a725fc829c186ecf10344df33b8f6474b5994cdc1825bd7b34'],
+  'host-policy-3': ['ac98e2efeb9231e19a01b0f754ad54d0ea5a20abea18a63b640287677352af48', 'b86e18ae3d505d18c14aadc999bccca87e9d162f43952496860d541fcada3e48'],
+  'host-policy-4': ['43b07e6dbec99d52135c93e314b1051fab5436c1733fc1791b1269a6532f7d69', '1ca92be011395796174dfb55643effafa4a5b4255cec763436bbfb7939a2c312'],
+  'host-policy-5': ['254d6768c9ef6c5bcff809a03d3fcffd9dd2387a2708c1532a27b346096445e5', 'df8f2ab99381f415e38c31f92716ea28b9fa0a2048ae90fdfce72052bde23503'],
+  'host-policy-6': ['c3f8d567e3117ff275ecc236dc635fb92dfae4d88db49385aed37d863a2fcc52', 'da28f91d22a971bc1b547d96e9624be276c2f69c4d38677290f265a952de7829'],
+  'host-policy-7': ['0f9f3ed778fc1132f359b24b23db68f939f666ecfa6e6d2aa8787cd08bface3c', '0612a1012f43d8ea58246dd6add5e12ceb4eed61e57664cfad1ba19d2f6baec4'],
+  'host-policy-8': ['9953b19a876aeeecd9830cb48e73ae60c12a9ef7c142c3093938df1f90a74e08', '69369904ae4b9aa786f814a9d10a289f103339c504762ba583e9b0f96a2da216'],
+  'host-policy-9': ['4395af836ab63f4337aad7f827cd4037061ecdf5916a44e5eb84a7cb08e9e1b6', '6f75a91d7c30c7615e9b74dc4d4d85d5f211147de2d17fe32ccca0624914892f']
+});
+const ARCHIVED_TEXT_RULE = new WeakSet();
+const archivedContent = (p) => ARCHIVED_REVISION.test(p['policy-revision'] ?? '') && p['verification-contracts'] === undefined && ARCHIVED_CONTENT_SHA256[p['policy-revision']].includes(sha256(canonicalJson(p)));
+// whether Gate 3 reads a loaded policy by the archived text rule: loaded from <root>/trace/policies/, and its content
+// now is the frozen content. The content is checked at each call, since a caller may edit the loaded object (break
+// test of #193: H12)
+export const archivedTextRule = (policy) => ARCHIVED_TEXT_RULE.has(policy) && archivedContent(policy);
+
 export function loadPolicy(path = DEFAULT_POLICY) {
   const p = readJsonFile(path, 'policy');
+  // the policy's values are printed and written as given (a binding, a profile tuple, a reason): a credential-shaped one
+  // is refused before anything uses it (GPT review of #193, round 4)
+  const found = secretFindings(p);
+  if (found.length) throw invalid(`invalid policy: credential-shaped value (${findingsText(found)}); the policy's values are printed and written as given (value not shown)`);
   // typed production references resolve against the policy file's directory, never against --trace (E1)
   const root = policyRoot(path);
-  validatePolicy(p, root, root !== dirname(resolve(path)));
+  const frozen = root !== dirname(resolve(path));
+  validatePolicy(p, root, frozen);
+  if (frozen && archivedContent(p)) ARCHIVED_TEXT_RULE.add(p);
   return p;
 }
 
@@ -241,6 +441,7 @@ function validatePolicy(p, baseDir, frozen = false) {
   for (const [id, c] of Object.entries(p.categories)) {
     if (!isStrArray(c.verification) || !isStrArray(c['required-tools']) || !isInt(c['median-tokens'], 1) || !isStr(c.risk)) fail(`category ${id} incomplete`);
   }
+  if (p['verification-contracts'] !== undefined) validateContracts(p['verification-contracts'], p.categories, fail);
   if (!Array.isArray(p.profiles) || p.profiles.length === 0) fail('profiles missing');
   const ids = new Set();
   const stores = new Map();
@@ -304,6 +505,115 @@ function validatePolicy(p, baseDir, frozen = false) {
   }
   if (p['usage-windows'] !== undefined) validateUsageWindows(p['usage-windows'], fail);
 }
+
+// verification-contracts (Gate 3): for each verification name a category lists, how an acceptance check is known to run
+// it. A command contract is one or more alternatives, each an argv prefix, the exact expect and what may follow the
+// prefix (extra-args: "none", the argv exactly; "operands", words that are not options, so no flag can skip or narrow
+// the run; "any"); a check satisfies it when its command is a plain argv (plainArgv) that an alternative admits and its
+// expect is that alternative's. A review contract is satisfied by the required independent reviewer (reviewerFor),
+// never by a check. Every key is named, so a misspelt one is refused rather than ignored; a name with no contract
+// blocks at Gate 3
+function validateContracts(vc, categories, fail) {
+  const at = 'verification-contracts';
+  if (!vc || typeof vc !== 'object' || Array.isArray(vc)) fail(`${at} must be an object of verification names`);
+  const used = new Set(Object.values(categories).flatMap((c) => c.verification));
+  const isObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+  const extra = (o, keys) => Object.keys(o).filter((k) => !keys.includes(k));
+  for (const [name, c] of Object.entries(vc)) {
+    if (!used.has(name)) fail(`${at} names '${name}', which no category's verification lists`);
+    const here = `${at}.${name}`;
+    if (!isObj(c)) fail(`${here} must be an object`);
+    if (!['command', 'review'].includes(c.kind)) fail(`${here}.kind must be "command" or "review"`);
+    if (c.kind === 'review') {
+      if (extra(c, ['kind']).length) fail(`${here}: a review contract has no other key (${extra(c, ['kind']).join(', ')})`);
+      continue;
+    }
+    if (extra(c, ['kind', 'any-of']).length) fail(`${here}: unknown key ${extra(c, ['kind', 'any-of'])[0]}`);
+    if (!Array.isArray(c['any-of']) || c['any-of'].length === 0) fail(`${here}.any-of must be a non-empty array`);
+    c['any-of'].forEach((alt, i) => {
+      const ai = `${here}.any-of[${i}]`;
+      if (!isObj(alt)) fail(`${ai} must be an object`);
+      if (extra(alt, ['argv', 'expect', 'extra-args', 'not-operands']).length) fail(`${ai}: unknown key ${extra(alt, ['argv', 'expect', 'extra-args', 'not-operands'])[0]}`);
+      if (!Array.isArray(alt.argv) || alt.argv.length === 0 || !alt.argv.every(isStr)) fail(`${ai}.argv must be a non-empty array of non-empty strings`);
+      if (!isStr(alt.expect)) fail(`${ai}.expect must be a non-empty string`);
+      if (!EXTRA_ARGS.includes(alt['extra-args'])) fail(`${ai}.extra-args must be "none", "operands", "one-or-more-operands" or "any"`);
+      if (alt['not-operands'] !== undefined && !(OPERAND_MODES.includes(alt['extra-args']) && Array.isArray(alt['not-operands']) && alt['not-operands'].length && alt['not-operands'].every(isStr))) fail(`${ai}.not-operands must be a non-empty array of non-empty strings, with extra-args "operands" or "one-or-more-operands"`);
+    });
+  }
+}
+
+// the argv a POSIX shell would run for `command`, or null when the shell would do more than run one argv: an unquoted
+// operator, redirection or grouping (; & | < > ( )), an expansion ($ or ` outside single quotes; an unquoted pathname
+// pattern * ? [ ], brace { } or tilde ~, which bash expands before the program sees its argv: GPT review of #193), a
+// comment, a line break or another control character, or an unterminated quote or escape. Words are split on spaces and tabs; quotes
+// and backslashes are removed as the shell removes them. A command that is not one plain argv satisfies no contract:
+// `|| true` or `; echo` would decide the exit status its expect reports
+export function plainArgv(command) {
+  if (typeof command !== 'string' || /[\u0000-\u0008\u000a-\u001f\u007f]/.test(command)) return null;
+  const words = [];
+  let word = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (ch === ' ' || ch === '\t') {
+      if (word !== null) words.push(word);
+      word = null;
+    } else if (ch === "'") {
+      const end = command.indexOf("'", i + 1);
+      if (end === -1) return null;
+      word = (word ?? '') + command.slice(i + 1, end);
+      i = end;
+    } else if (ch === '"') {
+      let s = '';
+      let j = i + 1;
+      for (; j < command.length && command[j] !== '"'; j += 1) {
+        const c = command[j];
+        if (c === '$' || c === '`') return null;
+        if (c === '\\' && j + 1 < command.length && '"\\$`'.includes(command[j + 1])) { s += command[j + 1]; j += 1; } else s += c;
+      }
+      if (j >= command.length) return null;
+      word = (word ?? '') + s;
+      i = j;
+    } else if (ch === '\\') {
+      if (i + 1 >= command.length) return null;
+      word = (word ?? '') + command[i + 1];
+      i += 1;
+    } else if (';&|<>()$`*?[]{}~'.includes(ch) || (ch === '#' && word === null)) {
+      return null;
+    } else {
+      word = (word ?? '') + ch;
+    }
+  }
+  if (word !== null) words.push(word);
+  return words.length ? words : null;
+}
+
+// whether an acceptance check satisfies a command contract: its argv starts with an alternative's, what follows is what
+// the alternative admits, and its expect is the alternative's exactly. What may follow (GPT review of #193): nothing
+// ('none'), operands only ('operands'), at least one operand and operands only ('one-or-more-operands': a file checker
+// given no file checks nothing, and node --check alone exits 0), or anything ('any'). An operand is a non-empty word
+// that does not start with '-' and holds no * ? [ ] { } and no extglob @( +( !( (?( and *( hold ? and *): node --test
+// expands such a word itself, even quoted, and one that matches no file runs no test and exits 0 (break test of #193:
+// H8; second break test: H1, '@(x).test.mjs'). A ( alone is no pattern. An alternative's not-operands are words that
+// are no operand for it in any letter case: `python3 -m unittest discover` is the runner alone
+const EXTRA_ARGS = ['none', 'operands', 'one-or-more-operands', 'any'];
+const OPERAND_MODES = ['operands', 'one-or-more-operands'];
+function admits(alt, argv) {
+  if (alt.argv.length > argv.length || !alt.argv.every((t, i) => argv[i] === t)) return false;
+  const rest = argv.slice(alt.argv.length);
+  const extra = alt['extra-args'];
+  if (extra === 'any') return true;
+  if (extra === 'none') return rest.length === 0;
+  const not = (alt['not-operands'] ?? []).map((w) => w.toLowerCase());
+  return rest.every((w) => w !== '' && !w.startsWith('-') && !/[*?[\]{}]|[@+!]\(/.test(w) && !not.includes(w.toLowerCase())) && (extra === 'operands' || rest.length > 0);
+}
+function satisfies(check, contract) {
+  const argv = plainArgv(check.command);
+  return Boolean(argv) && contract['any-of'].some((alt) => check.expect === alt.expect && admits(alt, argv));
+}
+// how Gate 3 names an alternative no check satisfied
+const ALT_AFTER = { operands: ' then operands only (no option)', 'one-or-more-operands': ' then one or more operands (no option)', any: '' };
+const notText = (a) => (a['not-operands'] ? `, none of them ${a['not-operands'].map((w) => JSON.stringify(w)).join(' or ')}` : '');
+const altText = (a) => `an argv ${a['extra-args'] === 'none' ? `${JSON.stringify(a.argv)} exactly` : `starting ${JSON.stringify(a.argv)}${ALT_AFTER[a['extra-args']]}${notText(a)}`} and expect ${JSON.stringify(a.expect)}`;
 
 // the optional usage-windows block: when present it is required whole. Unknown is not allowed for a coefficient: a
 // window with no coefficient cannot be projected, so the lead declares one with its basis rather than gate blind
@@ -427,6 +737,14 @@ function validateRequest(r, policy) {
   const fail = (m) => { throw invalid(`invalid request: ${m}`); };
   if (!r || typeof r !== 'object' || Array.isArray(r)) fail('not an object');
   if (!isStr(r.taskId) || !TASK_ID.test(r.taskId)) fail('taskId must match [A-Za-z0-9][A-Za-z0-9._-]*');
+  // Gate 1 denies a credential-shaped value anywhere in the request, but these ids are printed and written as given (the
+  // task id names the decision file and every ledger record; a candidate id heads its gate-walk line), so they are refused
+  const shaped = (what, s, classes = secretClassesOf(s), when = '') => {
+    if (classes.length) fail(`${what} is shaped like a credential${when} (${classes.join(', ')}); ids are printed and written as given, so nothing is written`);
+  };
+  shaped('taskId', r.taskId);
+  shaped('taskId', r.taskId, taskIdClassesOf(r.taskId), ' once a sequence number follows it');
+  if (Array.isArray(r.candidates)) r.candidates.forEach((c, i) => { if (typeof c === 'string') shaped(`candidates[${i}]`, c); });
   for (const k of ['objective', 'category', 'unit']) if (!isStr(r[k])) fail(k);
   for (const k of ['permittedEffects', 'sources', 'nonGoals', 'dataClasses']) if (!isStrArray(r[k])) fail(`${k} must be an array of strings`);
   // Gate 1 is default-deny and a read-only call still transmits prompt bytes (gates.md Gate 1): every dispatch
@@ -452,7 +770,11 @@ function validateRequest(r, policy) {
   if (r.uncertainty !== undefined && typeof r.uncertainty !== 'string') fail('uncertainty');
   if (r.requiredIsolation !== undefined && !ISOLATION.includes(r.requiredIsolation)) fail('requiredIsolation');
   // D3: the form is checked under any policy; the floor only under an enforced one (requestTier)
-  if (r.difficultyTier !== undefined && !TIERS.includes(r.difficultyTier)) fail(`difficultyTier must be "T1", "T2" or "T3" when present (got ${JSON.stringify(r.difficultyTier)})`);
+  // the value is scanned as given, not as JSON writes it: an escaped tab or quote no longer matches (break test of #193: H3)
+  if (r.difficultyTier !== undefined && !TIERS.includes(r.difficultyTier)) {
+    const classes = [...new Set(secretFindings({ difficultyTier: r.difficultyTier }).flatMap((f) => f.classes))];
+    fail(`difficultyTier must be "T1", "T2" or "T3" when present (got ${classes.length ? `"[redacted: ${classes.join(', ')}]"` : JSON.stringify(r.difficultyTier)})`);
+  }
 }
 
 // the floor (D3, proposal Item 1 rule 1): the mechanical part of the tier predicates, from the request's structural
@@ -489,12 +811,182 @@ export function requestTier(r, policy) {
 // ---------------------------------------------------------------------------------------------
 const ledgerPath = (traceDir) => join(traceDir, 'ledger.jsonl');
 
+// one run at a time per trace (GPT review of #193, round 6: R5-2). A command reads the ledger, checks it and appends:
+// two at once read the same ledger and appended the same seq (two dispatches of one decision both recorded, and the
+// ledger no longer read). Every command holds the trace's lock, route.lock, created with 'wx', from before its first
+// read to after its last write. A run that meets it waits up to LOCK_WAIT_MS, then refuses (exit 4) and writes nothing.
+// A run killed while holding it leaves it: the next runs refuse rather than guess whether its owner is dead, and the
+// lead removes it once no run is in progress. Removing a lock a run still holds is unsupported: it lets two runs write
+// the trace (see unlock). A reader (status, the usage summary) of a trace that does not exist takes no lock and creates
+// nothing; a writer removes the folders the lock created when nothing was written into them. The lock holds the run's
+// pid, command, start time and an owner id (pid, time, random letters): no line of it is credential-shaped, as no line
+// of any file route.mjs writes is (second break test: H2, a field named token was). Limits: the lock is as atomic as the
+// filesystem's exclusive create (not on network filesystems without it); a reader needs write access to an existing
+// trace; a run waits with Atomics.wait, which blocks the thread, so a library caller blocks up to LOCK_WAIT_MS (a wait
+// that is not a finite number of milliseconds, 0 or more, is refused: Atomics.wait reads NaN as forever; second break
+// test: H14); the wait is measured on the monotonic clock, so a step of the wall clock does not stretch it (H15)
+export const LOCK_NAME = 'route.lock';
+export const LOCK_WAIT_MS = 10000;
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+// null when the lock is gone (its holder released it as this run's wait ended)
+function lockHolder(path) {
+  try {
+    const h = JSON.parse(readFileSync(path, 'utf8'));
+    if (isInt(h?.pid) && isStr(h.command) && isStr(h.since)) return `pid ${h.pid}, ${h.command}, since ${h.since}`;
+  } catch (e) {
+    if (e?.code === 'ENOENT') return null;
+  }
+  return 'unreadable';
+}
+// the holder removes its lock when its owner id is still in it: a lock the lead removed by hand while the run held it,
+// and another run then took, is left. That narrows the harm of removing a held lock and does not close it (GPT review
+// of #193, round 7): node:fs has no atomic compare-and-remove, so a lock removed and retaken between this read and the
+// unlink is removed too. Removing a lock a run still holds is therefore unsupported, and the refusal says so. Returns
+// null when the lock is gone, else why it stands
+function unlock(path, owner) {
+  try {
+    if (JSON.parse(readFileSync(path, 'utf8'))?.owner !== owner) return null;
+    unlinkSync(path);
+    return null;
+  } catch (e) {
+    return e?.code === 'ENOENT' ? null : `could not be removed (${e?.code ?? 'error'})`;
+  }
+}
+// the folders mkdirSync created for the lock (made: the first of them), removed again while empty; one already gone (the
+// trace folder, removed while this run waited) is passed over
+function removeMade(dir, made) {
+  if (!made) return;
+  for (let d = resolve(dir); ; d = dirname(d)) {
+    try { rmdirSync(d); } catch (e) { if (e?.code !== 'ENOENT') return; }
+    if (d === resolve(made) || d === dirname(d)) return;
+  }
+}
+// mkdirSync(dir, { recursive: true }) for the lock, whole or not at all: one that fails partway, having made some of the
+// missing folders, removes them again while empty, and a folder it made that stays is named (GPT review of #193, round 9:
+// a failure after an ancestor was made said nothing is read or written and left the ancestor). The folders it would
+// make are those missing before it (a link counts as present, even dangling: it is not removed)
+function makeTraceDir(dir) {
+  const present = (d) => { try { lstatSync(d); return true; } catch { return false; } };
+  const missing = [];
+  for (let d = dir; !present(d) && dirname(d) !== d; d = dirname(d)) missing.push(d);
+  try {
+    return mkdirSync(dir, { recursive: true });
+  } catch (e) {
+    for (const d of missing) { try { rmdirSync(d); } catch { /* one that stays is named below */ } }
+    const left = missing.findLast(present);
+    throw new RouterError(4, `cannot lock the trace: its folder cannot be made (${e?.code ?? 'error'}); nothing is read or written${left ? `, but ${left} was made and could not be removed: remove it` : ''}`);
+  }
+}
+function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false, again = false } = {}) {
+  // the folder as the commands' own paths name it (join reads '..' from the path's text, not from the disk), so the
+  // folders made for the lock are the ones removeMade walks back (second break test: H16: a path holding '..' made one
+  // chain of folders and removed another, which stood before the run)
+  const traceDir = resolve(dir);
+  if (!(Number.isFinite(waitMs) && waitMs >= 0)) throw invalid('lockWaitMs must be a finite number of milliseconds, 0 or more');
+  // a reader of a trace that does not exist has nothing to lock and nothing to read. A writer can create the trace
+  // meanwhile and be half-way through its record, so a reader that then finds the trace reads it once more under the
+  // lock (GPT review of #193, round 7)
+  const readAbsent = () => {
+    let result;
+    let failure = null;
+    try { result = fn(); } catch (e) { failure = e; }
+    if (!again && existsSync(traceDir)) return withTraceLock(traceDir, command, fn, { waitMs, reader, again: true });
+    if (failure !== null) throw failure;
+    return result;
+  };
+  let made;
+  if (!existsSync(traceDir)) {
+    if (reader) return readAbsent();
+    // a folder that cannot be made (a path through a file, a dangling link) is a lock not taken, exit 4 (second break
+    // test: H5; before, an unexpected error with exit 1)
+    made = makeTraceDir(traceDir);
+  }
+  const path = join(traceDir, LOCK_NAME);
+  const owner = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const clock = () => performance.now();
+  const deadline = clock() + waitMs;
+  const held = () => {
+    const holder = lockHolder(path);
+    if (holder === null) return new RouterError(4, `the trace was locked by another run until this run's wait was over; nothing is read or written: run the command again`);
+    return new RouterError(4, `the trace is locked by another run (${LOCK_NAME}: ${holder}); nothing is read or written. Remove ${LOCK_NAME} only if no run is in progress (a run was killed): removing a lock a run still holds lets two runs write the trace. Then run the command again`);
+  };
+  let fd;
+  for (;;) {
+    try {
+      fd = openSync(path, 'wx');
+      break;
+    } catch (e) {
+      // the folder went away while this run waited (a run that created it was refused and removed it again): a reader
+      // finds no trace, as when there was none; a writer creates it again
+      if (e?.code === 'ENOENT' && clock() < deadline) {
+        if (reader) return readAbsent();
+        try {
+          made = makeTraceDir(traceDir) ?? made;
+        } catch (m) {
+          removeMade(traceDir, made);
+          throw m;
+        }
+        continue;
+      }
+      if (e?.code !== 'EEXIST') {
+        removeMade(traceDir, made);
+        throw new RouterError(4, `cannot lock the trace: ${LOCK_NAME} (${e?.code ?? 'error'}); nothing is read or written`);
+      }
+      if (clock() >= deadline) throw held();
+      // a pause can end late (a busy machine): the deadline is checked again before the next try, so no run takes the
+      // lock after its wait is over (GPT review of #193, round 9: a 5 ms wait whose pause took 30 ms took the lock).
+      // The first try is made whatever the wait, so a wait of 0 still takes a free lock
+      pause(Math.max(1, Math.min(25, deadline - clock())));
+      if (clock() >= deadline) throw held();
+    }
+  }
+  let failure = null;
+  try { writeFileSync(fd, `${JSON.stringify({ pid: process.pid, command, since: new Date().toISOString(), owner })}\n`); } catch (e) { failure = e; }
+  try { closeSync(fd); } catch (e) { failure ??= e; }
+  if (failure !== null) {
+    // the lock was created and not written: it is this run's, and one left behind is named (GPT review of #193, round 7)
+    let left = '';
+    try { unlinkSync(path); } catch (r) { left = `; ${LOCK_NAME} could not be removed (${r?.code ?? 'error'}): remove it, then run the command again`; }
+    removeMade(traceDir, made);
+    throw new RouterError(4, `cannot lock the trace: ${LOCK_NAME} (${failure?.code ?? 'error'}); nothing is read or written${left}`);
+  }
+  let result;
+  try {
+    result = fn();
+  } catch (e) {
+    const left = unlock(path, owner);
+    removeMade(traceDir, made);
+    if (left) {
+      const note = `; ${LOCK_NAME} ${left}: remove it before the next run`;
+      if (e instanceof RouterError) throw new RouterError(e.code, `${e.message}${note}`);
+      // any other error (a file that stands, an unexpected one) names the lock too, through main (second break test: H11)
+      if (e instanceof Error) e.lockNote = note;
+    }
+    throw e;
+  }
+  const left = unlock(path, owner);
+  removeMade(traceDir, made);
+  if (left) throw new RouterError(4, `the command finished, but ${LOCK_NAME} ${left}: remove it before the next run`);
+  return result;
+}
+
+// a ledger or usage.jsonl that stands and cannot be read (a folder of that name, no permission) is refused, exit 4, as
+// an unreadable line is (GPT review of #193, round 9: a folder named ledger.jsonl was an unexpected error, exit 1)
+function readStore(path, name) {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch (e) {
+    throw new RouterError(4, `cannot read ${name} (${e?.code ?? 'error'}); refusing to read or append (${path})`);
+  }
+}
 export function readLedger(traceDir = DEFAULT_TRACE) {
   const path = ledgerPath(traceDir);
   if (!existsSync(path)) return [];
-  const text = readFileSync(path, 'utf8');
+  const text = readStore(path, 'ledger.jsonl');
   // an append onto an unterminated last line would itself write an unparseable line, repairable only by a rewrite
-  if (text.length && !text.endsWith('\n')) throw new RouterError(4, `ledger does not end with a newline (last line unterminated, probably hand-written); refusing to read or append (${path}); the lead terminates the last line, which changes no record`);
+  // a line written by hand without its newline is a whole record; a line an append failed to finish and could not cut
+  // off is not, and a newline added to it makes it unparseable (second break test: H7)
+  if (text.length && !text.endsWith('\n')) throw new RouterError(4, `ledger does not end with a newline (last line unterminated: written by hand, or part of a line an append failed to finish); refusing to read or append (${path}); the lead adds the missing newline if the last line is a whole record, which changes no record, and removes the line if it is part of one`);
   const lines = text.split('\n');
   lines.pop();
   const lastSeq = new Map();
@@ -516,15 +1008,158 @@ export function readLedger(traceDir = DEFAULT_TRACE) {
 export const ESTIMATE_ONLY = 'estimate-only';
 const estimateOnly = (policy) => policy.accounting?.mode === ESTIMATE_ONLY;
 
+// every file route.mjs writes, checked as check_secrets.py reads it (each line) before anything of the operation is
+// written: a credential-shaped line, from a value no input check covers (a calibration run's observations.json) or
+// joined from clean parts, is refused and nothing is written (GPT review of #193, round 4). writes: [{ name, text }]
+function checkWrites(writes) {
+  for (const { name, text } of writes) {
+    const classes = [...new Set(text.split('\n').flatMap(secretClassesOf))];
+    if (classes.length) throw invalid(`${name} would hold a credential-shaped line (${classes.join(', ')}); nothing is written (value not shown)`);
+  }
+}
+
 // every record goes through here, so every record of an estimate-only host carries the marker; decision files and
 // status keep §10.5's six counters (the marker is additive to records, spec-v2 §13). Lines already in the ledger are
-// never rewritten: those written before Item 4 stay unmarked
-function appendRecord(traceDir, policy, rec) {
+// never rewritten: those written before Item 4 stay unmarked. ledgerLine builds and validates the line; a caller that
+// writes another file first checks both before writing either
+function ledgerLine(policy, rec) {
   const marked = estimateOnly(policy) ? { ...rec, counters: { ...rec.counters, 'cash-basis': ESTIMATE_ONLY } } : rec;
   const why = validateLedgerRecord(marked);
   if (why) throw new RouterError(2, `refusing to append an invalid LedgerRecord (${why})`);
-  mkdirSync(traceDir, { recursive: true });
-  appendFileSync(ledgerPath(traceDir), `${JSON.stringify(marked)}\n`);
+  return { marked, line: { name: 'ledger.jsonl', text: `${JSON.stringify(marked)}\n` } };
+}
+// an append that fails leaves the file as it was (GPT review of #193, round 5): the part of the line it wrote is cut off,
+// and a file it created is removed, even when nothing reached it (second break test: H9). Only this run's own part is
+// cut: the file must still begin with all it held and everything after must be a beginning of the line, so a line
+// another run appended meanwhile is never cut. Nothing is called restored unless the file, read back, is byte for byte
+// what it held before the append, or absent as it was (GPT review of #193, round 9: a ledger one byte shorter was
+// called restored). The error's left says what the append left: 'restored'; 'whole', the file as it was with the whole
+// line after it, a line that stands (second break test: H8); or 'uncertain', anything else, or a file that could not be
+// read back: it may end with part of the line, which readLedger and readUsage refuse rather than append to (H7). What
+// comes before the append (its folder, the file's read) fails the same way, exit 4 (GPT review of #193, round 6), and
+// leaves the file as it was
+function appendWhole(path, text) {
+  const name = basename(path);
+  const read = () => {
+    try { return readFileSync(path); } catch (e) { if (e?.code === 'ENOENT') return null; throw e; }
+  };
+  let original;
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    original = read();
+  } catch (e) {
+    throw Object.assign(new RouterError(4, `cannot append to ${name} (${e?.code ?? 'error'})`), { left: 'restored' });
+  }
+  try {
+    appendFileSync(path, text);
+  } catch (e) {
+    const left = undoAppend(path, read, original, Buffer.from(text));
+    const why = {
+      restored: '',
+      whole: '; the whole line was written and could not be cut off, so it stands',
+      uncertain: `; ${name} could not be restored to what it held and may end with part or all of the line: check it before the next run`
+    }[left];
+    throw Object.assign(new RouterError(4, `cannot append to ${name} (${e?.code ?? 'error'})${why}`), { left });
+  }
+}
+function undoAppend(path, read, original, line) {
+  const base = original ?? Buffer.alloc(0);
+  const asBefore = (cur) => (original === null ? cur === null : cur !== null && cur.equals(original));
+  try {
+    let cur = read();
+    if (asBefore(cur)) return 'restored';
+    const own = cur !== null && cur.length >= base.length && cur.subarray(0, base.length).equals(base)
+      && line.subarray(0, cur.length - base.length).equals(cur.subarray(base.length));
+    if (own) {
+      try {
+        if (original === null) unlinkSync(path);
+        else truncateSync(path, base.length);
+      } catch { /* read back below */ }
+      cur = read();
+      if (asBefore(cur)) return 'restored';
+    }
+    return cur !== null && cur.equals(Buffer.concat([base, line])) ? 'whole' : 'uncertain';
+  } catch {
+    return 'uncertain';
+  }
+}
+function appendLine(traceDir, line) {
+  appendWhole(ledgerPath(traceDir), line.text);
+}
+// a new file is written whole or not at all (GPT review of #193, round 5: the same class as a failed append, met on a
+// file's own write, such as a full disk or a file size limit). It is created with 'wx', so it is this run's own, and a
+// write or close that fails after the create removes it again. EEXIST (a file already stands there) is thrown as it
+// is, and main refuses to overwrite; any other failure of the create is exit 4 (second break test: H5; before, an
+// unexpected error with exit 1). A removal that fails is named with the write's failure
+function writeNew(name, path, text, unchanged) {
+  let fd;
+  try {
+    fd = openSync(path, 'wx');
+  } catch (e) {
+    if (e?.code === 'EEXIST') throw e;
+    throw new RouterError(4, `cannot write ${name} (${e?.code ?? 'error'}); it was not created, so ${unchanged}`);
+  }
+  let failure = null;
+  try { writeFileSync(fd, text); } catch (e) { failure = e; }
+  try { closeSync(fd); } catch (e) { failure ??= e; }
+  if (failure === null) return;
+  try {
+    unlinkSync(path);
+  } catch (r) {
+    throw new RouterError(4, `cannot write ${name} (${failure.code ?? 'error'}); the part written could not be removed (${r.code ?? 'error'}): remove it, then run the command again`);
+  }
+  throw new RouterError(4, `cannot write ${name} (${failure.code ?? 'error'}); the part written was removed again, so ${unchanged}`);
+}
+// a file rewritten whole (qualification-stats.json) is written beside it and renamed over it, so a failed write leaves
+// the old file as it was
+function replaceWhole(path, text) {
+  const name = basename(path);
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeNew(basename(tmp), tmp, text, `${name} is as it was`);
+  try {
+    renameSync(tmp, path);
+  } catch (e) {
+    try {
+      unlinkSync(tmp);
+    } catch (r) {
+      throw new RouterError(4, `cannot replace ${name} (${e.code ?? 'error'}); it is as it was, but ${basename(tmp)} could not be removed (${r.code ?? 'error'}): remove it`);
+    }
+    throw new RouterError(4, `cannot replace ${name} (${e.code ?? 'error'}); it is as it was`);
+  }
+}
+// a decision or an Outcome file and its ledger line are one record: the file is created, then its line appended. When the
+// append fails and the ledger is as it was, the file is removed again, so no file stands without its line and the same
+// command can run again (GPT review of #193, round 5). The file is created with 'wx', so it is this run's own: the
+// removal never takes another run's. A removal that fails is named with the append's failure. The file is removed only
+// when the ledger was read back as it was (GPT review of #193, round 9: a whole line that could not be cut off left a
+// record whose file was removed, or which the lead was told to remove). When the ledger holds the whole line, the file
+// is kept with it: the record stands. When the ledger could not be restored or read back, the file is kept for the lead,
+// who removes it only if no whole line of the ledger records it
+function writeRecorded(name, path, text, traceDir, line) {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+  } catch (e) {
+    throw new RouterError(4, `cannot write ${name} (${e?.code ?? 'error'}): its folder cannot be made, so nothing is recorded`);
+  }
+  writeNew(name, path, text, 'nothing is recorded');
+  try {
+    appendLine(traceDir, line);
+  } catch (e) {
+    const failed = e instanceof RouterError ? e.message : `cannot append to ledger.jsonl (${e?.code ?? 'error'})`;
+    if (e?.left === 'whole') throw new RouterError(4, `${failed}; ${name} is kept with it`);
+    if (e?.left !== 'restored') throw new RouterError(4, `${failed}; ${name} is kept: remove it only if no whole line of ledger.jsonl records it`);
+    try {
+      unlinkSync(path);
+    } catch (r) {
+      throw new RouterError(4, `${failed}; ${name} could not be removed (${r?.code ?? 'error'}) and stands without its ledger line: remove it, then run the command again`);
+    }
+    throw new RouterError(4, `${failed}; ${name} was removed again, so nothing is recorded`);
+  }
+}
+function appendRecord(traceDir, policy, rec) {
+  const { marked, line } = ledgerLine(policy, rec);
+  checkWrites([line]);
+  appendLine(traceDir, line);
   return marked;
 }
 
@@ -547,7 +1182,7 @@ function usageConfig(policy) {
 export function readUsage(traceDir = DEFAULT_TRACE) {
   const path = usagePath(traceDir);
   if (!existsSync(path)) return [];
-  const text = readFileSync(path, 'utf8');
+  const text = readStore(path, 'usage.jsonl');
   if (text.length && !text.endsWith('\n')) throw new RouterError(4, `usage.jsonl does not end with a newline (last line unterminated); refusing to read or append (${path})`);
   const lines = text.split('\n');
   lines.pop();
@@ -591,7 +1226,14 @@ function normaliseReading(raw, cfg, ts) {
   return { windows, note };
 }
 
-export function recordUsage(raw, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
+export function recordUsage(raw, opts = {}) {
+  return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'usage', () => recordUsageLocked(raw, opts), { waitMs: opts.lockWaitMs });
+}
+function recordUsageLocked(raw, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
+  // the reading's note is written to usage.jsonl as given and its values are printed in messages (GPT review of #193,
+  // round 3)
+  const found = secretFindings(raw);
+  if (found.length) throw invalid(`credential-shaped value in the usage reading (${findingsText(found)}): its fields are written to the trace and printed as given, so nothing is written (value not shown)`);
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
   const cfg = usageConfig(loadPolicy(policyPath));
   const readings = readUsage(traceDir);
@@ -600,8 +1242,9 @@ export function recordUsage(raw, { policyPath = DEFAULT_POLICY, traceDir = DEFAU
   if (prev && !(isoMs(now) > isoMs(prev.ts))) throw invalid(`invalid usage reading: ts ${now} does not follow the previous reading's ts ${prev.ts} (readings are monotonic)`);
   const { windows, note } = normaliseReading(raw, cfg, now);
   const rec = { ts: now, windows, source: 'rate_limit_event', note };
-  mkdirSync(traceDir, { recursive: true });
-  appendFileSync(usagePath(traceDir), `${JSON.stringify(rec)}\n`);
+  const text = `${JSON.stringify(rec)}\n`;
+  checkWrites([{ name: 'usage.jsonl', text }]);
+  appendWhole(usagePath(traceDir), text);
   return rec;
 }
 
@@ -687,7 +1330,10 @@ function usageBlock(cfg, reading, nowMs, chosenProjected, since) {
   return { 'reading-ts': reading.ts, 'reading-age-minutes': minutesOf(nowMs - isoMs(reading.ts)), 'dispatched-not-in-reading-tokens': since.unknown ? null : since.tokens, windows };
 }
 
-export function usageSummary({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
+export function usageSummary(opts = {}) {
+  return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'usage summary', () => usageSummaryLocked(opts), { waitMs: opts.lockWaitMs, reader: true });
+}
+function usageSummaryLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
   const nowMs = isoMs(now);
   if (nowMs === null) throw invalid('--now must be ISO-8601');
   const cfg = usageConfig(loadPolicy(policyPath));
@@ -898,6 +1544,11 @@ function requiredIsolation(ctx, kind) {
 
 function gate1(ctx, pr, id, kind) {
   const a = ctx.policy.authorization;
+  // first, before any reason below names a value of the request: a brief never carries credentials, whatever data
+  // classes it declares (gates.md Gate 1, SKILL.md); the classes and fields are named, never the value
+  if (ctx.secrets.length) {
+    return `credential-shaped value in the request (${findingsText(ctx.secrets)}): a brief never carries credentials; denied before any transmission to ${PROVIDER} (value not shown)`;
+  }
   for (const c of ctx.req.dataClasses) {
     if (a['data-classes-forbidden'].includes(c)) return `data class '${c}' is forbidden (${a['data-classes-forbidden'].join(', ')}); denied before any transmission to ${PROVIDER}`;
   }
@@ -951,14 +1602,32 @@ function gate2(ctx, pr, id) {
   return capabilities(ctx, pr, id, { category: ctx.req.category, tokens: ctx.tokens, tools: ctx.requiredTools, tier: ctx.tier });
 }
 
+// gates.md Gate 3: objective checks, or capable independent review, available before start. Structurally (every policy
+// but an archived text-rule copy, loadPolicy): each verification name needs its contract (validateContracts), a command
+// contract a check that satisfies it, a review contract the required reviewer; a name with no contract blocks
 function gate3(ctx) {
   const checks = ctx.req.acceptanceChecks;
-  const has = (name) => checks.some((c) => c.command.toLowerCase().includes(name.toLowerCase()) || c.expect.toLowerCase().includes(name.toLowerCase()));
-  const missing = ctx.category.verification.filter((n) => !has(n));
+  const names = ctx.category.verification;
+  let missing;
+  if (ctx.textRule) {
+    const has = (name) => checks.some((c) => c.command.toLowerCase().includes(name.toLowerCase()) || c.expect.toLowerCase().includes(name.toLowerCase()));
+    missing = names.filter((n) => !has(n));
+  } else {
+    if (names.length === 0) return `verification prerequisite missing: category ${ctx.req.category} names no verification (blocked before start)`;
+    const contracts = ctx.policy['verification-contracts'] ?? {};
+    missing = [];
+    for (const n of names) {
+      const c = Object.hasOwn(contracts, n) ? contracts[n] : null;
+      if (!c) missing.push(`${n} (no verification contract in the policy)`);
+      else if (c.kind === 'command' && !checks.some((k) => satisfies(k, c))) {
+        missing.push(`${n} (no acceptance check has ${c['any-of'].map(altText).join(', or ')})`);
+      }
+    }
+  }
   if (missing.length) return `verification prerequisite missing: ${missing.join(', ')} (blocked before start)`;
-  if (ctx.reviewName && !ctx.reviewer) {
+  if (ctx.reviewNames.length && !ctx.reviewer) {
     const why = Object.entries(ctx.reviewWalk).map(([rid, r]) => `${rid}: ${r}`).join('; ') || 'no candidate other than the lead';
-    return `verification prerequisite missing: no candidate passes Gates 1-2 as reviewer for '${ctx.reviewName}' (${why}) (blocked before start)`;
+    return `verification prerequisite missing: no candidate passes Gates 1-2 as reviewer for ${ctx.reviewNames.map((n) => `'${n}'`).join(', ')} (${why}) (blocked before start)`;
   }
   return null;
 }
@@ -1096,20 +1765,26 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
   const capped = capMs < reqDeadlineMs;
   const deadlineMs = capped ? capMs : reqDeadlineMs;
   const deadlineIso = capped ? isoOf(capMs) : req.deadline;
-  const reviewName = category ? category.verification.find((v) => /review/i.test(v)) ?? null : null;
+  // the names a required independent reviewer satisfies: under the text rule the first that reads 'review', else every
+  // name whose contract is a review contract
+  const textRule = archivedTextRule(policy);
+  const contracts = policy['verification-contracts'] ?? {};
+  const reviewNames = !category ? []
+    : textRule ? category.verification.filter((v) => /review/i.test(v)).slice(0, 1)
+      : category.verification.filter((v) => Object.hasOwn(contracts, v) && contracts[v].kind === 'review');
   const ctx = {
-    req, policy, category, st, nowMs, deadlineMs, deadlineIso, leadRate, reviewName,
+    req, policy, category, st, nowMs, deadlineMs, deadlineIso, leadRate, reviewNames, textRule,
     tokens: req.estimatedTokens ?? category?.['median-tokens'] ?? 0,
     requiredTools: req.requiredTools ?? category?.['required-tools'] ?? [],
     reviewer: null, reviewWalk: {},
-    usage: null, tier: tiering.tier
+    usage: null, tier: tiering.tier, secrets: requestSecretFindings(req)
   };
   if (policy['usage-windows']) {
     const reading = latestReading(readings, nowMs);
     ctx.usage = { cfg: policy['usage-windows'], reading, since: dispatchedSince(records, reading, nowMs) };
   }
   const ids = req.candidates ?? policy.profiles.map((p) => p.id);
-  if (reviewName) ({ reviewer: ctx.reviewer, walk: ctx.reviewWalk } = reviewerFor(ctx, ids, leadId));
+  if (reviewNames.length) ({ reviewer: ctx.reviewer, walk: ctx.reviewWalk } = reviewerFor(ctx, ids, leadId));
   const results = ids.map((id) => evaluate(ctx, id, id === leadId ? 'direct' : 'delegate'));
   // a profile walked as a delegate without joining the route choice (the pre-dispatch recheck of a host deviation)
   const probed = probe ? evaluate(ctx, probe, 'delegate') : null;
@@ -1188,7 +1863,7 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
       'permitted-effects': [...req.permittedEffects],
       'non-goals': nonGoals,
       isolation,
-      'branch-hint': `build/${slug(req.unit)}`,
+      'branch-hint': branchHint(req.unit),
       allowance: { cash: route === 'speculative' ? specSet['shared-budget'].cash : chosen['all-in-bound-usd'], calls: st.callsLimit - st.callsUsed, deadline: deadlineIso, 'cash-basis': 'estimate-only' },
       attempts: st.repairsAllowed - st.repairsUsed - repair,
       'stop-triggers': [
@@ -1261,7 +1936,10 @@ function policyBindings(policy, policyPath) {
   };
 }
 
-export function decide(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE } = {}) {
+export function decide(req, opts = {}) {
+  return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'decide', () => decideLocked(req, opts), { waitMs: opts.lockWaitMs });
+}
+function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE } = {}) {
   const policy = loadPolicy(policyPath);
   const records = readLedger(traceDir);
   const readings = policy['usage-windows'] ? readUsage(traceDir) : [];
@@ -1269,9 +1947,12 @@ export function decide(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
   const st = taskState(records, req.taskId, policy);
   const seq = st.lastSeq + 1;
   const { text, brief, 'brief-fingerprint': fp, counters: ctr, ...decision } = d;
+  // a request Gate 1 denied for a credential-shaped value is stored with every such span redacted (gates.md Gate 1:
+  // checked before any cache write); its digest is of the stored copy, so the file stays self-consistent
+  const stored = requestSecretFindings(req).length ? redactDeep(req) : req;
   const file = {
-    request: req,
-    'inputs-sha256': sha256(canonicalJson(req)),
+    request: stored,
+    'inputs-sha256': sha256(canonicalJson(stored)),
     bindings: policyBindings(policy, policyPath),
     'ledger-before': { 'last-seq': st.lastSeq, ...ctr },
     decision,
@@ -1282,10 +1963,9 @@ export function decide(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
     'ledger-seq': seq
   };
   const dir = join(traceDir, 'decisions');
-  mkdirSync(dir, { recursive: true });
   const decisionPath = join(dir, `${req.taskId}-${seq}.json`);
-  writeFileSync(decisionPath, `${JSON.stringify(file, null, 1)}\n`, { flag: 'wx' });
-  const record = appendRecord(traceDir, policy, {
+  const decisionText = `${JSON.stringify(file, null, 1)}\n`;
+  const { marked: record, line } = ledgerLine(policy, {
     'task-id': req.taskId, seq, kind: 'decision', ts: req.now, profile: d['profile-tuple'], counters: ctr,
     deadline: d.deadline, 'brief-fingerprint': fp, detail: `route ${d.route}`,
     'outcome-ref': null,
@@ -1295,6 +1975,8 @@ export function decide(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
     ...('usage-tokens' in d ? { 'usage-tokens': d['usage-tokens'] } : {}),
     ...(d['speculative-set'] ? { 'speculative-profiles': d['speculative-set'].candidates.map((c) => c.profile), 'speculative-calls': d['speculative-set']['shared-budget'].calls } : {})
   });
+  checkWrites([{ name: `decision file ${req.taskId}-${seq}.json`, text: decisionText }, line]);
+  writeRecorded(`decision file ${req.taskId}-${seq}.json`, decisionPath, decisionText, traceDir, line);
   return { route: d.route, text, decision: d, brief, briefFingerprint: fp, decisionPath, record };
 }
 
@@ -1355,14 +2037,19 @@ function assertBriefUnchanged(stored, again, dec) {
   }
 }
 
-export function dispatch(taskId, profileId, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString(), deviation = null, projectStop = null } = {}) {
-  if (!isStr(taskId) || !TASK_ID.test(taskId)) throw invalid(`invalid task id ${taskId}`);
+export function dispatch(taskId, profileId, opts = {}) {
+  return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'dispatch', () => dispatchLocked(taskId, profileId, opts), { waitMs: opts.lockWaitMs });
+}
+function dispatchLocked(taskId, profileId, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString(), deviation = null, projectStop = null } = {}) {
+  checkTaskId(taskId);
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
+  // the reason is written to the ledger and printed as given (break test of #193: H11)
+  if (isStr(deviation) && secretClassesOf(deviation).length) throw invalid(`--deviation is shaped like a credential (${secretClassesOf(deviation).join(', ')}); it is written to the ledger as given, so nothing is written`);
   // gates.md binding item 3 rechecks current permission: Gate 1's project stops are part of it, so no default
   if (!isProjectStop(projectStop)) throw invalid(`dispatch needs the current project-stop state: ${PROJECT_STOP_USAGE} (missing or malformed; each of redSuite, gateOff, researchGateFailing a boolean)`);
   const policy = loadPolicy(policyPath);
   const pr = policy.profiles.find((p) => p.id === profileId);
-  if (!pr) throw invalid(`unknown profile ${profileId}`);
+  if (!pr) throw invalid(`unknown profile ${redactText(String(profileId))}`);
   const records = readLedger(traceDir);
   const st = taskState(records, taskId, policy);
   assertClock(st, now, taskId);
@@ -1439,13 +2126,20 @@ export function dispatch(taskId, profileId, { policyPath = DEFAULT_POLICY, trace
   });
 }
 
-export function recordOutcome(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
+export function recordOutcome(o, opts = {}) {
+  return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'outcome', () => recordOutcomeLocked(o, opts), { waitMs: opts.lockWaitMs });
+}
+function recordOutcomeLocked(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
   validateOutcome(o);
+  checkTaskId(o['task-id']);
+  // the Outcome is written to trace/outcomes/ as given (GPT review of #193, round 3)
+  const found = secretFindings(o);
+  if (found.length) throw invalid(`credential-shaped value in the Outcome (${findingsText(found)}): its fields are written to the trace as given, so nothing is written (value not shown)`);
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
   const policy = loadPolicy(policyPath);
   const ownerId = tupleId(o['owner-profile']);
   const pr = policy.profiles.find((p) => p.id === ownerId);
-  if (!pr) throw invalid(`owner-profile ${o['owner-profile']} is not a policy profile`);
+  if (!pr) throw invalid(`owner-profile ${redactText(String(o['owner-profile']))} is not a policy profile`);
   const records = readLedger(traceDir);
   const st = taskState(records, o['task-id'], policy);
   if (!st.records.length) throw refused(`unknown task ${o['task-id']}: no ledger records`);
@@ -1462,9 +2156,8 @@ export function recordOutcome(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAU
   const basis = supplied ?? (estimateOnly(policy) && o.evidence['actual-spend'] === null ? ESTIMATE_ONLY : undefined);
   const stored = basis === supplied ? o : { ...o, evidence: basis === undefined ? unbased : { ...unbased, 'actual-spend-basis': basis } };
   const dir = join(traceDir, 'outcomes');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, `${o['task-id']}-${seq}.json`), `${JSON.stringify(stored, null, 1)}\n`, { flag: 'wx' });
-  return appendRecord(traceDir, policy, {
+  const outcomeText = `${JSON.stringify(stored, null, 1)}\n`;
+  const { marked, line } = ledgerLine(policy, {
     'task-id': o['task-id'], seq, kind: 'outcome', ts: now, profile: profileTuple(policy, pr), counters: counters(st),
     deadline: st.lastDecision?.deadline ?? null, 'brief-fingerprint': FINGERPRINT.test(fp) ? fp : null,
     detail: `outcome ${o.outcome} (dispatch seq ${disp.seq})`, 'outcome-ref': o['task-id'], 'dispatch-seq': disp.seq,
@@ -1472,9 +2165,16 @@ export function recordOutcome(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAU
     // derived from the stored Outcome, like tokens: the basis of its actual-spend, when it has one
     ...(basis !== undefined ? { 'actual-spend-basis': basis } : {})
   });
+  checkWrites([{ name: `outcome ${o['task-id']}-${seq}.json`, text: outcomeText }, line]);
+  writeRecorded(`outcome ${o['task-id']}-${seq}.json`, join(dir, `${o['task-id']}-${seq}.json`), outcomeText, traceDir, line);
+  return marked;
 }
 
-export function status(taskId, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE } = {}) {
+export function status(taskId, opts = {}) {
+  return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'status', () => statusLocked(taskId, opts), { waitMs: opts.lockWaitMs, reader: true });
+}
+function statusLocked(taskId, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE } = {}) {
+  checkTaskId(taskId);
   const policy = loadPolicy(policyPath);
   const st = taskState(readLedger(traceDir), taskId, policy);
   if (!st.records.length) throw invalid(`unknown task ${taskId}: no ledger records`);
@@ -1655,12 +2355,16 @@ function calibrationEvidence(policy, traceDir) {
   return { doc: { runs, profiles }, lines };
 }
 
-export function rate({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
+export function rate(opts = {}) {
+  return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'rate', () => rateLocked(opts), { waitMs: opts.lockWaitMs });
+}
+function rateLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
   const policy = loadPolicy(policyPath);
   const records = readLedger(traceDir);
-  // E7: a typed reference to an outcome record, its path relative to the policy file's directory (where E1 resolves it)
-  const policyDir = dirname(resolve(policyPath));
+  // E7: a typed reference to an outcome record, its path relative to the directory E1 resolves it against: the policy
+  // file's own, or <root> for a copy under <root>/trace/policies/ (policyRoot)
+  const policyDir = policyRoot(policyPath);
   // F1: an outcome store outside the policy file's directory cannot be referenced, so nothing is offered to paste
   const storeInside = inside(policyDir, traceDir);
   const reference = (o, category) => {
@@ -1686,9 +2390,11 @@ export function rate({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, no
     ...(learned ? { usage: learned.usage, 'usage-proposals': usageProposals, 'usage-sha256': existsSync(usagePath(traceDir)) ? sha256(readFileSync(usagePath(traceDir))) : null } : {}),
     ...(calibration ? { calibration: calibration.doc } : {})
   };
-  mkdirSync(traceDir, { recursive: true });
   const statsPath = join(traceDir, 'qualification-stats.json');
-  writeFileSync(statsPath, `${JSON.stringify(sortKeys(doc), null, 2)}\n`);
+  const statsText = `${JSON.stringify(sortKeys(doc), null, 2)}\n`;
+  checkWrites([{ name: 'qualification-stats.json', text: statsText }]);
+  mkdirSync(traceDir, { recursive: true });
+  replaceWhole(statsPath, statsText);
   const flags = expiryFlags(policy, isoMs(now));
   const lines = [`${statsPath} regenerated (${doc['outcomes-counted']} outcomes)`];
   if (calibration) lines.push(...calibration.lines);
@@ -1722,8 +2428,22 @@ function parseArgs(argv) {
   return { pos, opt };
 }
 
+// a word of the command line can be printed or written as given (a path in a message, a task id, a --deviation reason, an
+// option's name), so a credential-shaped one is refused before anything is read (GPT review of #193, round 3)
+function checkArgv(argv) {
+  argv.forEach((a, i) => {
+    const classes = secretClassesOf(String(a));
+    if (classes.length) throw invalid(`command-line argument ${i + 1} is shaped like a credential (${classes.join(', ')}); an argument can be printed or written as given (a path in a message, a task id, a --deviation reason), so nothing is read or written`);
+  });
+}
+// what route.mjs prints, each line redacted as check_secrets.py reads it: text that is no command-line word (a path built
+// from the working directory, a value read from a file) is printed without a credential-shaped span (round 3)
+const print = (stream, text) => stream.write(String(text).split('\n').map(redactText).join('\n'));
+
 export function main(argv = process.argv.slice(2)) {
+  const out = (text) => print(process.stdout, text);
   try {
+    checkArgv(argv);
     const { pos, opt } = parseArgs(argv);
     const unknown = Object.keys(opt).filter((k) => !['trace', 'policy', 'now', 'deviation', 'project-stop'].includes(k));
     if (unknown.length) throw invalid(`unknown option --${unknown[0]}`);
@@ -1731,42 +2451,45 @@ export function main(argv = process.argv.slice(2)) {
     const now = opt.now ?? new Date().toISOString();
     const [cmd, a, b] = pos;
     if (cmd === 'decide' && a) {
-      process.stdout.write(decide(readJsonFile(a, 'request'), base).text);
+      out(decide(readJsonFile(a, 'request'), base).text);
     } else if (cmd === 'dispatch' && a && b) {
       let projectStop = null;
       if (opt['project-stop'] !== undefined) {
-        try { projectStop = JSON.parse(opt['project-stop']); } catch (e) { throw invalid(`--project-stop is not JSON (${e.message}); expected ${PROJECT_STOP_USAGE}`); }
+        try { projectStop = JSON.parse(opt['project-stop']); } catch (e) { throw invalid(`--project-stop is not JSON (${jsonError(e)}); expected ${PROJECT_STOP_USAGE}`); }
       }
       const r = dispatch(a, b, { ...base, now, deviation: opt.deviation ?? null, projectStop });
-      process.stdout.write(`dispatch recorded: ${r['task-id']} seq ${r.seq} ${r.profile} (calls ${r.counters['calls-used']} / ${r.counters['calls-limit']}, repairs ${r.counters['repairs-used']} / ${r.counters['repairs-allowed']})\n${r.detail}\n`);
+      out(`dispatch recorded: ${r['task-id']} seq ${r.seq} ${r.profile} (calls ${r.counters['calls-used']} / ${r.counters['calls-limit']}, repairs ${r.counters['repairs-used']} / ${r.counters['repairs-allowed']})\n${r.detail}\n`);
     } else if (cmd === 'outcome' && a) {
       const r = recordOutcome(readJsonFile(a, 'outcome'), { ...base, now });
-      process.stdout.write(`outcome recorded: ${r['task-id']} seq ${r.seq} ${r.detail}\n`);
+      out(`outcome recorded: ${r['task-id']} seq ${r.seq} ${r.detail}\n`);
     } else if (cmd === 'status' && a) {
-      process.stdout.write(status(a, base).text);
+      out(status(a, base).text);
     } else if (cmd === 'rate') {
-      process.stdout.write(rate({ ...base, now }).text);
+      out(rate({ ...base, now }).text);
     } else if (cmd === 'usage' && a) {
       const r = recordUsage(readJsonFile(a, 'usage reading'), { ...base, now });
-      process.stdout.write(`usage reading recorded: ${r.ts} ${Object.entries(r.windows).map(([w, x]) => `${w} ${x.utilization} (resets ${x['resets-at']})`).join(', ')}\n`);
+      out(`usage reading recorded: ${r.ts} ${Object.entries(r.windows).map(([w, x]) => `${w} ${x.utilization} (resets ${x['resets-at']})`).join(', ')}\n`);
       // ts is the observation time staleness is measured from; the paste can come long after the event (SW-4)
-      if (opt.now === undefined) process.stderr.write(`route.mjs: note: no --now, so the reading's ts is the clock (${r.ts}); pass --now <the rate_limit_event's own timestamp>, because staleness is measured from ts\n`);
+      if (opt.now === undefined) print(process.stderr, `route.mjs: note: no --now, so the reading's ts is the clock (${r.ts}); pass --now <the rate_limit_event's own timestamp>, because staleness is measured from ts\n`);
     } else if (cmd === 'usage') {
-      process.stdout.write(usageSummary({ ...base, now }).text);
+      out(usageSummary({ ...base, now }).text);
     } else {
       throw invalid('usage: route.mjs decide <request.json> | dispatch <task-id> <profile-id> --project-stop <json> | outcome <outcome.json> | status <task-id> | rate | usage [<reading.json>]  [--trace <dir>] [--policy <file>] [--now <iso>] [--deviation <reason>]');
     }
     return 0;
   } catch (e) {
     if (e instanceof RouterError) {
-      process.stderr.write(`route.mjs: ${e.message}\n`);
+      print(process.stderr, `route.mjs: ${e.message}\n`);
       return e.code;
     }
     if (e?.code === 'EEXIST') {
-      process.stderr.write(`route.mjs: refusing to overwrite ${e.path}\n`);
+      print(process.stderr, `route.mjs: refusing to overwrite ${e.path}${e.lockNote ?? ''}\n`);
       return 4;
     }
-    throw e;
+    // any other error is printed like every line, redacted (its message can carry a path), with the exit code an uncaught
+    // error has
+    print(process.stderr, `route.mjs: unexpected error: ${e?.stack ?? e}${e?.lockNote ?? ''}\n`);
+    return 1;
   }
 }
 
