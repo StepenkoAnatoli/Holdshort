@@ -19,7 +19,9 @@ opt-in OpenRouter real mode described below.
   true or a string is refused) whose authorization names destinations
   `openrouter` and `xai`, `OPENROUTER_API_KEY` in the environment (read in
   Python only, never printed or logged; request logs say `Bearer [REDACTED]`),
-  a spend ledger and a request log. Every mock-mode check still applies. In
+  a spend ledger and a request log. The watchdog `--timeout` defaults to, and
+  must be at least, 330 s (`chat()` waits up to 300 s for a reply). Redirects are
+  never followed (the key stays on openrouter.ai). Every mock-mode check still applies. In
   addition, `max_tokens` is set so the worst case fits the decision's
   reservation, and the call is refused when that worst case plus the spend
   ledger would pass `allowances.stop-at-usd`. That limit can never exceed
