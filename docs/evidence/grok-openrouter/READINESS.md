@@ -70,6 +70,19 @@ Do not start (c) until it is green. Cost: $0.
 | key usage | the script reads `GET /key` before and after and writes numbers only into `smoke-result.json`. |
 | evidence to save | `$RUN/smoke/smoke-result.json`, the ledger entries of this call, `requests.jsonl` (redacted). |
 
+**Result of step (a): DONE by the coordinating session on 2026-12-06 under the owner's "go for paid runs"; not to be repeated.** Reported by that session (numbers only; this session made no paid call and did not run `smoke_one_call.py`, so the run was not through that script):
+
+| item | value |
+|---|---|
+| code | `hosts/grok/openrouter.py` at `bbbc62b`, stop-at $0.10 |
+| call | one chat completion, `x-ai/grok-4.20`: HTTP 200, identity ok (model `x-ai/grok-4.20`, provider `xAI`), reply `OK` |
+| tokens | 191 prompt + 1 completion, reasoning 0 |
+| worst case reserved | $0.008485 |
+| ledger settled | $0.000483 (tokens x bound price; `usage.cost` reported $0.00010685, lower) |
+| key usage (USD) | $0.3962036 before; read again 1 minute after, which is too soon (OpenRouter's usage figure lags). The after figure was not supplied. |
+
+Against this runbook's plan the run came in far under: worst case $0.0085 against the $0.0129 planned (a smaller `max_tokens`), billed about $0.0001. Reasoning was 0 tokens, so the "few hundred reasoning tokens" assumed in the expected-cost row was too high for a trivial prompt.
+
 A `SMOKE FAIL` with status 200 and an empty reply usually means reasoning used all 1000 tokens. Raise `--max-tokens` (worst case at 2000: $0.0191) only with a new go.
 
 ### (c) 66-task calibration (grok-4.20 only)
@@ -105,6 +118,17 @@ A `SMOKE FAIL` with status 200 and an empty reply usually means reasoning used a
 | key usage | `key_usage.py` before and after, as above. |
 | evidence to save | `decision.json`, route output, dispatch output, the ledger entries, `response-content.txt`, `apply_files` and `run_checks` output, the two key snapshots, sha256 of brief, policy, decision and response. The `workspace` may be shared; the policy may be shared (it holds counts and hashes, not hidden material). |
 | refusals worth keeping | a replay of the same decision (rc 3), a call with no key (rc 3), both rehearsed. |
+
+### Claude (provider update, from the owner via the coordinating session)
+
+The owner's words, as relayed: "Claude can be tru antropic api, we have there 15$ / The rest do on openroute". So:
+
+- A Claude run (for example a Claude-as-host test that calls a model) goes straight to `api.anthropic.com`, with about $15 available there. Grok and every other model stay on OpenRouter. The Claude-host chat reworks its own transport; nothing in this runbook sends to Anthropic.
+- The key is the environment variable `Antropic_API` (spelled so). Read it only inside the code that sends; never print it, write it to a file, or pass it to model-written code.
+- The cold-cache rule still holds (`CLAUDE.md`): no `cache_control`, no `system` prompt, and a nonzero cache usage in a reply is refused, until the owner ratifies a cache-accounting amendment.
+- Every paid Claude step needs the owner's explicit go, like the OpenRouter ones. Before it, send the planned calls with their worst-case cost to the coordinating session and stop.
+- Part 2's consistency test in `docs/evidence/holdshort-on-claude/` made **no** Claude API call: it is a Claude session reading the skill text, which costs nothing here.
+- This session did not use `Antropic_API`.
 
 ## 3. Evidence rules
 
