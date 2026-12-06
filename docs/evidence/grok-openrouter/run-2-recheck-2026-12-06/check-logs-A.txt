@@ -1,0 +1,33 @@
+=== A check-1.log
+$ /usr/local/bin/python3 -m unittest discover -s tests -v  (sandboxed; /work is the workspace)
+exit 0
+--- stdout
+
+--- stderr
+test_calculate_category_totals (test_core.TestTransactionProcessing.test_calculate_category_totals) ... ok
+test_deduplicate_transactions (test_core.TestTransactionProcessing.test_deduplicate_transactions) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.000s
+
+OK
+
+=== A check-2.log
+$ /usr/local/bin/python3 -m txncli fixtures/transactions.csv -o report.txt  (sandboxed; /work is the workspace)
+exit 1
+--- stdout
+
+--- stderr
+Traceback (most recent call last):
+  File "<frozen runpy>", line 203, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/work/txncli/__main__.py", line 25, in <module>
+    main()
+    ~~~~^^
+  File "/work/txncli/__main__.py", line 17, in main
+    unique = deduplicate_transactions(transactions)
+  File "/work/txncli/core.py", line 18, in deduplicate_transactions
+    key = (trans['id'], trans['date'], trans['description'], trans['category'], trans['amount'])
+                        ~~~~~^^^^^^^^
+KeyError: 'date'
+

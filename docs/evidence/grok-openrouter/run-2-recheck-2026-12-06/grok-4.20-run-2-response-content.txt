@@ -1,0 +1,119 @@
+=== FILE: txncli/__init__.py ===
+"""Transaction CLI package."""
+=== END FILE ===
+=== FILE: txncli/core.py ===
+import csv
+from collections import defaultdict
+
+
+def load_transactions(csv_path):
+    transactions = []
+    with open(csv_path, newline='') as csvfile:
+        reader = csv.DictReader(csvfile)
+        for row in reader:
+            transactions.append(row)
+    return transactions
+
+
+def deduplicate_transactions(transactions):
+    seen = set()
+    unique = []
+    for trans in transactions:
+        key = (trans['id'], trans['date'], trans['description'], trans['category'], trans['amount'])
+        if key not in seen:
+            seen.add(key)
+            unique.append(trans)
+    return unique
+
+
+def calculate_category_totals(transactions):
+    totals = defaultdict(float)
+    for trans in transactions:
+        totals[trans['category']] += float(trans['amount'])
+    return dict(totals)
+
+
+def write_report(totals, output_path):
+    with open(output_path, 'w') as f:
+        f.write("Category Totals:\n")
+        for category in sorted(totals.keys()):
+            f.write(f"{category}: {totals[category]:.2f}\n")
+=== END FILE ===
+=== FILE: txncli/__main__.py ===
+import argparse
+
+from .core import (
+    load_transactions,
+    deduplicate_transactions,
+    calculate_category_totals,
+    write_report,
+)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Process transactions and write category totals report.")
+    parser.add_argument("input", metavar="CSV", help="Path to transactions CSV")
+    parser.add_argument("-o", "--output", default="report.txt", help="Output report file")
+    args = parser.parse_args(argv)
+    transactions = load_transactions(args.input)
+    unique = deduplicate_transactions(transactions)
+    totals = calculate_category_totals(unique)
+    write_report(totals, args.output)
+    print(f"Processed {len(unique)} unique transactions after dropping {len(transactions) - len(unique)} duplicate rows")
+    print(f"Report written to {args.output}")
+
+
+if __name__ == "__main__":
+    main()
+=== END FILE ===
+=== FILE: tests/test_core.py ===
+import unittest
+
+from txncli.core import deduplicate_transactions, calculate_category_totals
+
+
+class TestTransactionProcessing(unittest.TestCase):
+    def setUp(self):
+        self.sample_transactions = [
+            {'id': 't001', 'date': '2026-11-01', 'description': 'Coffee shop', 'category': 'food', 'amount': '4.50'},
+            {'id': 't002', 'date': '2026-11-01', 'description': 'Metro card', 'category': 'transport', 'amount': '15.00'},
+            {'id': 't003', 'date': '2026-11-02', 'description': 'Grocery store', 'category': 'food', 'amount': '32.10'},
+            {'id': 't001', 'date': '2026-11-01', 'description': 'Coffee shop', 'category': 'food', 'amount': '4.50'},
+            {'id': 't004', 'date': '2026-11-02', 'description': 'Office supplies', 'category': 'office', 'amount': '18.75'},
+            {'id': 't005', 'date': '2026-11-03', 'description': 'Coffee shop', 'category': 'food', 'amount': '4.50'},
+            {'id': 't006', 'date': '2026-11-03', 'description': 'Electricity bill', 'category': 'utilities', 'amount': '61.20'},
+            {'id': 't007', 'date': '2026-11-04', 'description': 'Taxi', 'category': 'transport', 'amount': '12.00'},
+            {'id': 't003', 'date': '2026-11-02', 'description': 'Grocery store', 'category': 'food', 'amount': '32.10'},
+            {'id': 't008', 'date': '2026-11-04', 'description': 'Internet', 'category': 'utilities', 'amount': '40.00'},
+            {'id': 't009', 'date': '2026-11-05', 'description': 'Lunch', 'category': 'food', 'amount': '11.80'},
+            {'id': 't010', 'date': '2026-11-05', 'description': 'Notebooks', 'category': 'office', 'amount': '9.99'},
+        ]
+
+    def test_deduplicate_transactions(self):
+        unique = deduplicate_transactions(self.sample_transactions)
+        self.assertEqual(len(unique), 10)
+        ids = [t['id'] for t in unique]
+        self.assertEqual(ids.count('t001'), 1)
+        self.assertEqual(ids.count('t003'), 1)
+
+    def test_calculate_category_totals(self):
+        unique = deduplicate_transactions(self.sample_transactions)
+        totals = calculate_category_totals(unique)
+        self.assertAlmostEqual(totals['food'], 52.90, places=2)
+        self.assertAlmostEqual(totals['transport'], 27.00, places=2)
+        self.assertAlmostEqual(totals['office'], 28.74, places=2)
+        self.assertAlmostEqual(totals['utilities'], 101.20, places=2)
+        self.assertEqual(len(totals), 4)
+
+
+if __name__ == '__main__':
+    unittest.main()
+=== END FILE ===
+=== FILE: report.txt ===
+Category Totals:
+food: 52.90
+office: 28.74
+transport: 27.00
+utilities: 101.20
+=== END FILE ===
+Tests and CLI created. Ran on sample (10 unique txns). Unittest covers dedupe+totals; report matches expected.

@@ -1,0 +1,23 @@
+=== B check-1.log
+$ /usr/local/bin/python3 -m unittest discover -s tests -v  (sandboxed; /work is the workspace)
+exit 0
+--- stdout
+
+--- stderr
+test_calculate_category_totals (test_core.TestTransactionProcessing.test_calculate_category_totals) ... ok
+test_deduplicate_transactions (test_core.TestTransactionProcessing.test_deduplicate_transactions) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.000s
+
+OK
+
+=== B check-2.log
+$ /usr/local/bin/python3 -m txncli fixtures/transactions.csv -o report.txt  (sandboxed; /work is the workspace)
+exit 0
+--- stdout
+Processed 10 unique transactions after dropping 2 duplicate rows
+Report written to report.txt
+
+--- stderr
+
