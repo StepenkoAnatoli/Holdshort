@@ -340,6 +340,9 @@ After the break test of #179 at 3667ff0 (its contract probes on that delta; test
   - a process of the group whose main thread has ended alone counts as live while any of its threads is (read from
     /proc/<pid>/task), as production's own scan does: as uid 1000, a setuid-root process the control left, whose
     main thread had ended, was neither reached by the kill nor seen by the check, and B3 passed with it running (H1)
+  - B3's probe marker ("opened" and the run's token) is found anywhere in the probe's output, and an output cut to
+    its last 64 KiB without it is unclear (skip), not "no marker": with a hook that wrote "[hook] " on the marker's
+    line, or 70 KiB after it, the real filter failed B3 as one that "traps another call" (H4)
 """
 from __future__ import annotations
 
@@ -1361,6 +1364,7 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # the delta). What was inherited is recorded, as B1 records SIGTERM's
     out["sigchld_ignored_at_start"] = signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    CUT = "[run_bounded: the output's start was cut; its last 64 KiB follow]\n"  # what a cut output starts with
     def run_bounded(argv, seconds):
         """B3's children (the control and the probe): both outputs written to temporary files of this case's own, the
         child waited for at most SECONDS, then killed and waited for at most 10 s more, so this case never waits without
@@ -1419,9 +1423,9 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 time.sleep(0.01)
 
         def tail(f, limit=65536):  # the output's last LIMIT bytes, so a flood of output cannot fill this case's memory
-            size = f.seek(0, os.SEEK_END)
+            size = f.seek(0, os.SEEK_END)  # a cut output starts with CUT, so a reader knows what it cannot see
             f.seek(max(0, size - limit))
-            return f.read().decode(errors="replace")
+            return (CUT if size > limit else "") + f.read().decode(errors="replace")
 
         # Both fail closed: a /proc that cannot be read or parsed is one that cannot show the group empty, never an
         # empty listing, and never an error that ends this case (GPT's twenty-first review: a refused read of
@@ -1581,8 +1585,15 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # Python child (a sitecustomize or .pth file) made a probe that went through a filter that does not trap read as
     # one without its marker, and B3 skipped where it should fail, and skipped with the real filter too (the break
     # test of e7eff8b, H6). The line must be the probe's own, "opened" and this run's token: a plain "opened" from a
-    # hook does not count (GPT's twentieth review). The output itself is kept for the diagnosis
-    marker = "opened" if f"opened {token}" in (line.strip() for line in opened.splitlines()) else ""
+    # hook does not count (GPT's twentieth review). The output itself is kept for the diagnosis.
+    # The marker is found anywhere in the output, not only as a whole line, and an output cut to its last 64 KiB
+    # without it is "unclear", never "no marker": only a complete output without it shows the probe trapped before
+    # its marker. A hook that wrote on the marker's line ("[hook] " with no newline), or more than 64 KiB after the
+    # marker, made the real filter fail B3 as one that "traps another call" (the break test of 3667ff0, H4)
+    if f"opened {token}" in opened:
+        marker = "opened"
+    else:
+        marker = "unclear" if opened.startswith(CUT) else ""
     out["trap_works"] = marker == "opened" and rc == -signal.SIGSYS
     out["trap_probe"] = {"marker": marker, "output": opened.strip()[-200:], "returncode": rc,
                          "stderr": probe_err.strip()[-200:]}
@@ -2087,7 +2098,7 @@ class GroupIdReuse(unittest.TestCase):
                or (r.get("probe_cleanup_refused")
                    and f"B3 cannot clean up after its probe child here: {r['probe_cleanup_refused']}: {r}")
                or (not r.get("trap_works") and "the trapping filter cannot be shown in force here: its probe child "
-                   f"printed {probe.get('output')!r} and ended with {probe.get('returncode')} (the marker line "
+                   f"printed {probe.get('output')!r} and ended with {probe.get('returncode')} (the marker "
                    f"'opened' with this run's token, and SIGSYS, -{int(signal.SIGSYS)}, expected); something may "
                    f"refuse or handle pidfd_send_signal before seccomp: {r}"))
         if why:
