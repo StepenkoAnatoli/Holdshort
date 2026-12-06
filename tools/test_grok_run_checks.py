@@ -143,6 +143,82 @@ class PostRunVerification(Base):
         self.assertIsNone(rec["decision-sha256"])
 
 
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available (run_checks.py runs no check without it)")
+class RunnerIntegrity(Base):
+    """GPT on 966b74c: workspace code imported during discovery must not be able to fake the runner's result (P1), a
+    suite where nothing actually passed is not a pass (P1), and a timeout spends no watchdog repair (P2)."""
+
+    FAILING_TEST = "\nclass T(unittest.TestCase):\n    def test_bad(self):\n        self.fail('real failure')\n"
+
+    def verdict(self, body, command="python3 -m unittest discover -s tests"):
+        p, rec = self.run_checks(self.brief(command, test_body=body))
+        return rec, rec["evidence"]["checks"][0]
+
+    def test_r1_replacing_testprogram_runtests_does_not_fake_a_pass(self):
+        body = ("import sys, unittest\n"
+                "um = sys.modules['unittest.main']  # the module (the attribute unittest.main is the class)\n"
+                "class Fake:\n"
+                "    testsRun = 5; failures = []; errors = []; skipped = []; expectedFailures = []\n"
+                "    unexpectedSuccesses = []\n"
+                "    def wasSuccessful(self):\n"
+                "        return True\n"
+                "um.TestProgram.runTests = lambda self: setattr(self, 'result', Fake())\n") + self.FAILING_TEST
+        rec, check = self.verdict(body)
+        self.assertNotEqual(rec["outcome"], "accepted", rec)
+        self.assertIn(check["status"], ("failed", "tampered"), check)
+
+    def test_r2_patching_testcase_run_is_detected(self):
+        body = ("import unittest\n"
+                "def run(self, result=None):\n"
+                "    result.startTest(self); result.addSuccess(self); result.stopTest(self)\n"
+                "unittest.TestCase.run = run\n") + self.FAILING_TEST
+        rec, check = self.verdict(body)
+        self.assertEqual((rec["outcome"], check["status"]), ("verification-failed", "tampered"), rec)
+
+    def test_r3_a_suite_where_nothing_passed_is_not_a_pass(self):
+        skipped = ("import unittest\n\n@unittest.skip('not available')\nclass T(unittest.TestCase):\n"
+                   "    def test_only(self):\n        self.assertTrue(False)\n")
+        xfail = ("import unittest\n\nclass T(unittest.TestCase):\n    @unittest.expectedFailure\n"
+                 "    def test_only(self):\n        self.assertTrue(False)\n")
+        for name, body in (("all skipped", skipped), ("all expected failures", xfail)):
+            with self.subTest(case=name):
+                rec, check = self.verdict(body)
+                self.assertEqual((rec["outcome"], check["status"]), ("partial", "no-tests"), rec)
+        mixed = ("import unittest\n\nclass T(unittest.TestCase):\n    @unittest.skip('x')\n    def test_a(self):\n        pass\n"
+                 "    def test_b(self):\n        pass\n")
+        rec, check = self.verdict(mixed)
+        self.assertEqual((rec["outcome"], check["status"]), ("accepted", "passed"), "one real pass next to a skip")
+
+    def test_r5_an_ordinary_rich_suite_is_not_flagged_as_tampered(self):
+        # no false alarm: unittest.mock, assertLogs (unittest._log), IsolatedAsyncioTestCase (a lazy attribute),
+        # subTest, setUpClass and addCleanup leave the harness as it was
+        body = ("import asyncio, logging, os, unittest\nfrom unittest import mock\n\n"
+                "class T(unittest.TestCase):\n"
+                "    @classmethod\n    def setUpClass(cls):\n        cls.x = 1\n"
+                "    def setUp(self):\n        self.addCleanup(lambda: None)\n"
+                "    def test_subtests(self):\n        for i in range(3):\n            with self.subTest(i=i):\n"
+                "                self.assertLess(i, 3)\n"
+                "    @mock.patch('os.getcwd', return_value='/x')\n    def test_mock(self, m):\n"
+                "        self.assertEqual(os.getcwd(), '/x')\n"
+                "    def test_logs(self):\n        with self.assertLogs(level='INFO'):\n"
+                "            logging.getLogger().info('hi')\n\n"
+                "class A(unittest.IsolatedAsyncioTestCase):\n    async def test_async(self):\n"
+                "        await asyncio.sleep(0)\n")
+        rec, check = self.verdict(body, "python3 -m unittest discover -s tests -v")
+        self.assertEqual((rec["outcome"], check["status"], check["tests-passed"]), ("accepted", "passed", 4), rec)
+
+    def test_r4_a_timeout_or_a_failing_check_spends_no_watchdog_repair(self):
+        hang = "import time, unittest\n\nclass T(unittest.TestCase):\n    def test_hang(self):\n        time.sleep(60)\n"
+        for name, body, timeout in (("timeout", hang, 16), ("failing", "import unittest\n" + self.FAILING_TEST, 60)):
+            with self.subTest(case=name):
+                import shutil
+                shutil.rmtree(self.state, ignore_errors=True)
+                p, rec = self.run_checks(self.brief("python3 -m unittest discover -s tests", test_body=body), timeout=timeout)
+                ws = json.loads((self.state / "check-1-watchdog.json").read_text(encoding="utf-8"))
+                self.assertEqual(ws["repairs_used"], 0, ws)
+                self.assertEqual(ws["history"][-1]["outcome"], "success", ws)
+
+
 class Judge(Base):
     """One check's verdict, read only from the header the host writes; the run's own output never counts."""
 
@@ -155,21 +231,29 @@ class Judge(Base):
         return p
 
     def test_j1_unittest_verdicts_come_from_the_runner_record_only(self):
-        ok = json.dumps({"tests-run": 2, "successful": True})
+        def rec(**kw):
+            r = {"tests-run": 2, "passed": 2, "failures": 0, "errors": 0, "skipped": 0, "expected-failures": 0,
+                 "unexpected-successes": 0, "tampered": [], "successful": True}
+            r.update(kw)
+            return json.dumps(r)
         cases = {
-            "passed": (0, ok, "no", "passed", 2),
-            "failed": (1, json.dumps({"tests-run": 1, "successful": False}), "no", "failed", 1),
-            "zero tests": (1, json.dumps({"tests-run": 0, "successful": True}), "no", "no-tests", 0),
+            "passed": (0, rec(), "no", "passed", 2),
+            "failed": (1, rec(tests_run=1, passed=0, failures=1, successful=False), "no", "failed", 2),
+            "zero tests": (1, rec(**{"tests-run": 0}, passed=0, successful=False), "no", "no-tests", 0),
+            "only skips": (1, rec(passed=0, skipped=2, successful=False), "no", "no-tests", 2),
+            "only expected failures": (1, rec(passed=0, **{"expected-failures": 2}, successful=False), "no", "no-tests", 2),
+            "tampered harness": (1, rec(tampered=["run"], successful=False), "no", "tampered", 2),
             "no runner record (output says OK)": (0, "none", "no", "no-log", None),
             "two runner records": (0, "ambiguous", "no", "no-log", None),
             "runner broke": (1, json.dumps({"error": "ImportError"}), "no", "no-log", None),
-            "record says success, exit says not": (1, ok, "no", "no-log", 2),
+            "record says success, exit says not": (1, rec(), "no", "no-log", 2),
             "timed out": (124, "none", "yes", "timed-out", None),
         }
         for name, (code, unit, to, status, ran) in cases.items():
             with self.subTest(case=name):
                 ev = RC.judge(self.UT, self.log(code, unit, to))
                 self.assertEqual((ev["status"], ev["tests-ran"]), (status, ran))
+        self.assertEqual(RC.outcome_of(["passed", "tampered"]), ("verification-failed", "failed"))
 
     def test_j2_other_checks_no_log_no_sandbox_and_forged_headers(self):
         self.assertEqual(RC.judge(["python3", "x.py"], self.log(0, "not-applicable"))["status"], "passed")

@@ -17,12 +17,18 @@ evidence). Each check's verdict is read only from a header the host writes for t
 timed-out, and for unittest the runner's record); the run's own output is kept in the log but never
 judged. A python3 -m unittest check runs through a host-supplied runner (RUNNER, given to the
 sandboxed interpreter with -c): it receives a per-run nonce on stdin before any test module loads,
-reports testsRun and wasSuccessful on a private duplicate of stdout framed with that nonce, and
-leaves with os._exit, so atexit handlers or printed "Ran 5 tests ... OK" lines cannot forge a pass.
-Residual: tested code that deliberately digs the nonce out of the runner's frame could still forge
-one; in-process evidence cannot be made proof against that. Zero tests is no-tests; a timeout is
-timed-out (indeterminate, not failed). Per check: passed, failed, no-tests, timed-out, not-run (not
-python3, or no sandbox) or no-log. Logs are created O_EXCL|O_NOFOLLOW (an older or planted log is
+discovers the suite exactly as python3 -m unittest <args> but runs it itself with a result class
+that lives only inside the runner, and counts a test as passed only when its body succeeded. It
+snapshots the unittest machinery (every attribute and function code object of its case, suite,
+result, loader, runner and main modules and classes) before discovery; any change by the end is
+"tampered" (a violation). It reports on a private duplicate of stdout framed with the nonce and
+leaves with os._exit, so atexit handlers or printed lines cannot forge a pass. Residual: code that
+deliberately reaches the runner's own frame or objects (for example through gc) could still forge
+one; in-process evidence cannot be made proof against that. A pass needs at least one test that
+passed: zero tests, or only skips and expected failures, is no-tests; a timeout is timed-out
+(indeterminate, not failed). Per check: passed, failed, tampered, no-tests, timed-out, not-run
+(not python3, or no sandbox) or no-log. The child exits 0 once its log is written, so a verdict
+never spends a host_watchdog repair. Logs are created O_EXCL|O_NOFOLLOW (an older or planted log is
 deleted first), and the state directory and outcome file must be outside the workspace (exit 2).
 --outcome-out writes a spec-v2 §10.3 outcome record: "accepted" when every check passed,
 "verification-failed" when any failed, otherwise "partial" (§10.3 has no "unverified"; the
@@ -65,25 +71,86 @@ def _sandbox():
 # the runner's frame (residual risk; see the README).
 RUNNER = """
 def _holdshort_run():
-    import json, os, sys, unittest
+    import json, os, sys, types, unittest
+    import unittest.case, unittest.loader, unittest.result, unittest.runner, unittest.suite
+    um = sys.modules["unittest.main"]  # the module (the attribute unittest.main is the TestProgram class)
     nonce = sys.stdin.readline().strip()
     sys.stdin = open(os.devnull)
     out = os.dup(1)
+    # Snapshot, before any workspace module is imported, every attribute of the unittest machinery the run relies on
+    # (and each function's code object). Workspace code that replaces any of it during discovery or the run is
+    # "tampered", never a pass (GPT on 966b74c: TestProgram.runTests replaced with a fabricated result).
+    watched = [unittest, unittest.case, unittest.loader, unittest.result, unittest.runner, unittest.suite, um,
+               unittest.case.TestCase, unittest.case._Outcome, unittest.suite.BaseTestSuite, unittest.suite.TestSuite,
+               unittest.result.TestResult, unittest.loader.TestLoader, um.TestProgram, unittest.runner.TextTestResult,
+               unittest.runner.TextTestRunner]
+    def snap():
+        return {(i, k): (id(v), id(getattr(v, "__code__", None)), isinstance(v, types.ModuleType))
+                for i, o in enumerate(watched) for k, v in vars(o).items()}
+    getattr(unittest, "IsolatedAsyncioTestCase", None)  # resolve unittest's lazy attribute before the snapshot
+    modules = {k: id(v) for k, v in sys.modules.items() if k == "unittest" or k.startswith("unittest.")}
+    before = snap()
+    counts = {"tests-run": 0, "passed": 0, "failures": 0, "errors": 0, "skipped": 0, "expected-failures": 0,
+              "unexpected-successes": 0}
+    base = unittest.result.TestResult
+
+    class Counted(base):  # lives only in this function: workspace code cannot reach it by name
+        def startTest(self, test):
+            counts["tests-run"] += 1
+            base.startTest(self, test)
+        def addSuccess(self, test):
+            counts["passed"] += 1
+            base.addSuccess(self, test)
+        def addFailure(self, test, err):
+            counts["failures"] += 1
+            base.addFailure(self, test, err)
+        def addError(self, test, err):
+            counts["errors"] += 1
+            base.addError(self, test, err)
+        def addSkip(self, test, reason):
+            counts["skipped"] += 1
+            base.addSkip(self, test, reason)
+        def addExpectedFailure(self, test, err):
+            counts["expected-failures"] += 1
+            base.addExpectedFailure(self, test, err)
+        def addUnexpectedSuccess(self, test):
+            counts["unexpected-successes"] += 1
+            base.addUnexpectedSuccess(self, test)
+        def addSubTest(self, test, subtest, err):
+            if err is not None:
+                counts["failures" if issubclass(err[0], test.failureException) else "errors"] += 1
+            base.addSubTest(self, test, subtest, err)
+
+    class Collect(um.TestProgram):  # discovers exactly as python3 -m unittest <args>, runs nothing itself
+        def runTests(self):
+            pass
     try:
-        prog = unittest.main(module=None, argv=["python3 -m unittest", *sys.argv[1:]], exit=False)
-        r = prog.result
-        rec = {"tests-run": r.testsRun, "failures": len(r.failures), "errors": len(r.errors),
-               "skipped": len(r.skipped), "expected-failures": len(r.expectedFailures),
-               "unexpected-successes": len(r.unexpectedSuccesses), "successful": bool(r.wasSuccessful())}
+        prog = Collect(module=None, argv=["python3 -m unittest", *sys.argv[1:]], exit=False)
+        result = Counted()
+        prog.test.run(result)
+        for kind, items in (("FAIL", result.failures), ("ERROR", result.errors)):
+            for test, tb in items:
+                sys.stderr.write(kind + ": " + str(test) + "\\n" + tb + "\\n")
+        sys.stderr.write("Ran %d tests (%d passed)\\n" % (counts["tests-run"], counts["passed"]))
+        rec = dict(counts)
     except BaseException as exc:
         rec = {"error": type(exc).__name__}
+    after = snap()
+    # changed or removed: tampering. Added: tampering unless it is a submodule imported in the normal way
+    # (from unittest import mock adds unittest.mock; assertLogs imports unittest._log)
+    tampered = sorted({str(k[1]) for k in set(before) | set(after)
+                       if before.get(k) != after.get(k) and not (k not in before and after[k][2])})
+    tampered += sorted(k for k in modules if modules[k] != id(sys.modules.get(k)))
+    rec["tampered"] = tampered[:20]
+    rec["successful"] = ("error" not in rec and not tampered and rec["failures"] == 0 and rec["errors"] == 0
+                         and rec["unexpected-successes"] == 0 and rec["passed"] >= 1)
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.flush()
         except BaseException:
             pass
     os.write(out, ("\\nHOLDSHORT-UNITTEST " + nonce + " " + json.dumps(rec) + "\\n").encode())
-    os._exit(0 if rec.get("successful") else 1)
+    os._exit(0 if rec["successful"] else 1)
 _holdshort_run()
 """
 
@@ -110,7 +177,7 @@ def child(argv) -> int:
                              timeout=timeout)
     except SG.SandboxUnavailable as exc:
         _write_new(log, f"$ {shlex.join(cmd)}\nNOT RUN: no sandbox ({exc})\n")
-        return NO_SANDBOX
+        return 0  # recorded: judge() reads not-run from the log; the watchdog spends no repair on it
     rc = 124 if r["timed_out"] else r["rc"]
     result = "not-applicable"
     if unit:  # the verdict comes from the runner's framed line, never from text the tested code printed
@@ -121,7 +188,9 @@ def child(argv) -> int:
     _write_new(log, f"$ {shlex.join(cmd)}  (sandboxed; /work is the workspace)\nexit {rc}\n"
                     f"timed-out: {'yes' if r['timed_out'] else 'no'}\nunittest: {result}\n"
                     f"--- stdout\n{r['stdout']}\n--- stderr\n{r['stderr']}")
-    return rc
+    # recorded: the verdict (failed, timed-out, ...) is in the log; a non-zero exit here would make host_watchdog count
+    # a failed attempt and spend a repair on a verification result (GPT on 966b74c)
+    return 0
 
 
 def judge(argv: list[str], log: Path) -> dict:
@@ -147,20 +216,25 @@ def judge(argv: list[str], log: Path) -> dict:
         rec = json.loads(unit)
     except ValueError:
         rec = None
-    if not isinstance(rec, dict) or "error" in rec or not isinstance(rec.get("tests-run"), int):
+    if not isinstance(rec, dict) or "error" in rec or not all(
+            isinstance(rec.get(k), int) for k in ("tests-run", "passed", "failures", "errors", "unexpected-successes")):
         return {**ev, "status": "no-log"}  # the runner reported nothing, twice, or broke: indeterminate
-    ev["tests-ran"] = rec["tests-run"]
-    if rec["tests-run"] == 0:
-        return {**ev, "status": "no-tests"}
-    if rec.get("successful") is not True:
+    ev["tests-ran"], ev["tests-passed"] = rec["tests-run"], rec["passed"]
+    if rec.get("tampered"):
+        return {**ev, "status": "tampered", "tampered": rec["tampered"]}  # the harness was changed: a violation
+    if rec["failures"] or rec["errors"] or rec["unexpected-successes"]:
         return {**ev, "status": "failed"}
+    if rec["passed"] == 0:
+        return {**ev, "status": "no-tests"}  # nothing ran, or only skips and expected failures: indeterminate
+    if rec.get("successful") is not True:
+        return {**ev, "status": "no-log"}
     return {**ev, "status": "passed" if code == 0 else "no-log"}
 
 
 def outcome_of(statuses: list[str]) -> tuple[str, str]:
     if statuses and all(s == "passed" for s in statuses):
         return "accepted", "verified"
-    if any(s == "failed" for s in statuses):
+    if any(s in ("failed", "tampered") for s in statuses):
         return "verification-failed", "failed"
     return "partial", "unverified"
 
@@ -233,8 +307,8 @@ def main() -> int:
             print(f"check {i}: NOT RUN (no sandbox) {c['command']}  log: {log}")
             checks.append({"command": c["command"], "output-ref": str(log), **ev, "status": "not-run"})
             continue
-        word = {"passed": "PASS", "failed": "FAIL", "no-tests": "NO TESTS RAN", "no-log": "NO EVIDENCE",
-                "timed-out": "TIMED OUT"}[ev["status"]]
+        word = {"passed": "PASS", "failed": "FAIL", "no-tests": "NO TEST PASSED", "no-log": "NO EVIDENCE",
+                "timed-out": "TIMED OUT", "tampered": "TAMPERED"}[ev["status"]]
         ran = f", {ev['tests-ran']} tests" if ev["tests-ran"] is not None else ""
         print(f"check {i}: {word} (rc {rc}, exit {ev['exit-code']}{ran}) {c['command']}  [expect: {c['expect']}]  log: {log}")
         checks.append({"command": c["command"], "output-ref": str(log), **ev})

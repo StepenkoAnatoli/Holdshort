@@ -185,16 +185,32 @@ opt-in OpenRouter real mode described below.
     verdict is read only from a header the host writes for this run: the exit
     code, whether it timed out, and for unittest the runner's own record. The
     run's output is kept in the log but never judged.
-    - **The unittest runner.** `python3 -m unittest …` runs through a runner
-      the host supplies. It gets a per-run nonce on stdin before any test
-      module loads, reports `testsRun` / `wasSuccessful` framed with that
-      nonce on a private copy of stdout, and leaves with `os._exit`. So an
-      `atexit` handler or a printed `Ran 5 tests … OK` cannot forge a pass.
-      Residual: code that deliberately digs the nonce out of the runner's
-      frame could still forge one. In-process evidence cannot be made proof
-      against that, so the diff still needs human review.
-    - **Verdicts.** Zero tests is `no-tests`. A timeout is `timed-out`,
-      which is indeterminate, not failed.
+    - **The unittest runner.**
+      - `python3 -m unittest …` runs through a runner the host supplies.
+        It gets a per-run nonce on stdin before any test module loads.
+      - It discovers the suite exactly as `python3 -m unittest <args>`
+        would, but runs it itself with a result class that lives only
+        inside the runner.
+      - Before discovery it snapshots the unittest machinery: every
+        attribute and function code object of `unittest`'s case, suite,
+        result, loader, runner and main modules and classes. Any change by
+        the end is `tampered`, a violation. One exception: a submodule
+        imported the normal way, such as `unittest.mock`, is not a change.
+      - It reports framed with the nonce on a private copy of stdout, then
+        leaves with `os._exit`. So a replaced `TestProgram.runTests`, a
+        patched `TestCase.run`, an `atexit` handler or a printed
+        `Ran 5 tests … OK` cannot forge a pass.
+      - Residual: code that deliberately reaches the runner's own frame or
+        objects (for example through `gc`) could still forge one. In-process
+        evidence cannot be made proof against that, so the diff still needs
+        human review.
+    - **Verdicts.** A pass needs at least one test that actually passed:
+      - zero tests, or only skips and expected failures: `no-tests`;
+      - a timeout: `timed-out`, which is indeterminate, not failed;
+      - a sandbox that cannot start: `not-run`.
+
+      The child exits 0 once its log is written, so a verdict never
+      counts as a failed `host_watchdog` attempt and never spends a repair.
     - **Where evidence lives.** The state directory and the outcome file
       must be outside the workspace (exit 2). Logs are created
       `O_EXCL|O_NOFOLLOW`, after any older or planted log is deleted, and
