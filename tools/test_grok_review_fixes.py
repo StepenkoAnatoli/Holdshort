@@ -1172,6 +1172,38 @@ class GPT5_ReviewOfE0d53ff(Base):
                 self.assertFalse((self.dir / "state").exists() and any((self.dir / "state").glob("dispatch-*")),
                                  "a child hand-off was issued")
 
+    def test_m1_a_hard_link_to_a_protected_state_file_is_refused(self):
+        # GPT on 166d941 (P2): realpath() does not see a hard link, so an alias elsewhere let the request log append
+        # JSONL to a ledger's inode. Every protected file is linked from outside the state directory and given as the log
+        aliases = self.dir / "aliases"
+        aliases.mkdir(mode=0o700)
+        for i, name in enumerate(("spend.jsonl", "spend.jsonl.head", "spend.jsonl.lock", "decisions-used.txt",
+                                  "decisions-used.txt.lock", "decisions-used.txt.auth", "decisions-used.txt.auth.lock")):
+            with self.subTest(name):
+                self.use_state_root(self.dir / f"root-{i}")  # each case on its own fresh ledgers
+                bp, pp, dp, _ = self.decided()
+                rc, _, _, _ = self.dispatch(bp, pp, dp)
+                self.assertEqual(rc, 0, self.out)
+                target = self.canon / name
+                self.assertTrue(target.is_file(), f"the dispatch did not create {name}; the probe is blind")
+                before = target.read_bytes()
+                self.log = aliases / f"log-{i}.jsonl"
+                os.link(target, self.log)
+                bp, pp, dp, _ = self.decided(self.brief(estimatedTokens=16001))  # a fresh decision
+                rc, rec, _, _ = self.dispatch(bp, pp, dp)
+                self.assertEqual((rc, rec.calls), (3, []), self.out)
+                self.assertIn("request log", self.out)
+                self.assertEqual(target.read_bytes(), before, f"{name} changed")
+
+    def test_m1_control_a_separate_request_log_outside_the_state_directory_still_works(self):
+        logs = self.dir / "logs"
+        logs.mkdir(mode=0o700)
+        self.log = logs / "requests.jsonl"
+        bp, pp, dp, _ = self.decided()
+        rc, rec, _, _ = self.dispatch(bp, pp, dp)
+        self.assertEqual((rc, len(rec.calls)), (0, 1), self.out)
+        self.assertTrue(self.log.read_text().strip())
+
     def test_coverage_the_real_opener_ignores_proxy_environment_variables(self):
         OR = load("openrouter.py")
         seen = []

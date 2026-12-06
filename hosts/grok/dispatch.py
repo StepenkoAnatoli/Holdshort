@@ -173,6 +173,15 @@ def real_timeout_problem(args):
     return None
 
 
+def _file_id(path):
+    """(device, inode) of an existing file, or None: two names with the same id are one file (a hard link)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
+
+
 def real_paths_problem(args):
     """Point args at this user's one spend ledger and one replay ledger, or say why not (BT4).
 
@@ -193,12 +202,13 @@ def real_paths_problem(args):
     if args.request_log is None:
         args.request_log = spend.parent / OR.REQUEST_LOG_NAME
     # the request log is appended to after the reservation; a protected state file there corrupts the ledger after a
-    # paid call (GPT review of e0d53ff, M1). Compared resolved, so another spelling or a symlink is caught too.
+    # paid call (GPT review of e0d53ff, M1). Compared resolved, so another spelling or a symlink is caught too, and by
+    # file identity (device, inode), so a hard link elsewhere is caught as well (GPT review of 166d941, P2).
     protected = [spend, spend.with_name(spend.name + ".head"), spend.with_name(spend.name + ".lock"), used,
                  used.with_name(used.name + ".lock"), used.with_name(used.name + ".auth"),
                  used.with_name(used.name + ".auth.lock")]
-    log_real = os.path.realpath(args.request_log)
-    if any(log_real == os.path.realpath(f) for f in protected):
+    log_real, log_id = os.path.realpath(args.request_log), _file_id(args.request_log)
+    if any(log_real == os.path.realpath(f) or (log_id is not None and log_id == _file_id(f)) for f in protected):
         return (f"the request log {args.request_log} is a protected state file (spend ledger, head, lock, replay or "
                 "authorization ledger); give it a separate file")
     return OR.own_file_problem(Path(args.request_log))
