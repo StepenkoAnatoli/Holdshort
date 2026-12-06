@@ -633,6 +633,77 @@ test('a decision or Outcome file never stands without its ledger line: a failed 
   assert.ok(existsSync(join(ct, 'decisions', 'pw-3-1.json')));
 });
 
+test('a file the adapter writes is written whole or not at all: a write that fails partway removes the part written, and qualification-stats.json is replaced only whole (GPT review of #193, round 5, the same class on the file\'s own write)', () => {
+  const trace = tmp();
+  run(req({ taskId: 'pf-0' }), { traceDir: trace });
+  const ledger = () => readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
+  const before = ledger();
+  // decide: the decision file's write fails partway or at once, or its close does (a close can report a write the system
+  // deferred). node:fs's own reads close through closeSync too, so only a file opened with 'wx' fails to close
+  const closeFailing = (code) => {
+    const created = new Set();
+    return {
+      openSync: (orig) => (path, flag, ...rest) => { const fd = orig(path, flag, ...rest); if (flag === 'wx') created.add(fd); return fd; },
+      closeSync: (orig) => (fd) => { orig(fd); if (created.delete(fd)) throw fsError(code); }
+    };
+  };
+  for (const [fs, code] of [[{ writeFileSync: failingHalfway('ENOSPC') }, 'ENOSPC'], [{ writeFileSync: failing('EFBIG') }, 'EFBIG'], [closeFailing('EIO'), 'EIO']]) {
+    assert.throws(() => withFs(fs, () => run(req({ taskId: 'pf-1' }), { traceDir: trace })), { code: 4, message: `cannot write decision file pf-1-1.json (${code}); the part written was removed again, so nothing is recorded` });
+    assert.deepEqual(readdirSync(join(trace, 'decisions')).filter((f) => f.startsWith('pf-1-')), [], code);
+    assert.equal(ledger(), before, code);
+  }
+  const d = run(req({ taskId: 'pf-1' }), { traceDir: trace });
+  assert.equal(d.record.seq, 1, 'the same seq is decided once the cause is gone');
+  // the removal fails too: both are named, and the part written is left for the lead to remove
+  assert.throws(() => withFs({ writeFileSync: failingHalfway('ENOSPC'), unlinkSync: failing('EPERM') }, () => run(req({ taskId: 'pf-2' }), { traceDir: trace })), { code: 4, message: 'cannot write decision file pf-2-1.json (ENOSPC); the part written could not be removed (EPERM): remove it, then run the command again' });
+  rmSync(join(trace, 'decisions', 'pf-2-1.json'));
+  // a file that already stands is never written over or removed: EEXIST is refused as before
+  writeFileSync(join(trace, 'decisions', 'pf-3-1.json'), '{}\n');
+  const r = cli(['decide', writeJson(req({ taskId: 'pf-3' })), '--trace', trace]);
+  assert.equal(r.code, 4);
+  assert.match(r.stderr, /^route\.mjs: refusing to overwrite .*pf-3-1\.json\n$/);
+  assert.equal(readFileSync(join(trace, 'decisions', 'pf-3-1.json'), 'utf8'), '{}\n');
+  rmSync(join(trace, 'decisions', 'pf-3-1.json'));
+  // outcome: the Outcome's copy
+  dispatch('pf-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+  const dispatched = ledger();
+  const o = outcome({ 'task-id': 'pf-1', 'original-brief-fingerprint': d.briefFingerprint });
+  assert.throws(() => withFs({ writeFileSync: failingHalfway('ENOSPC') }, () => recordOutcome(o, { traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot write outcome pf-1-3.json (ENOSPC); the part written was removed again, so nothing is recorded' });
+  assert.ok(!existsSync(join(trace, 'outcomes', 'pf-1-3.json')));
+  assert.equal(ledger(), dispatched);
+  assert.equal(recordOutcome(o, { traceDir: trace, policyPath: POLICY_PATH, now: NOW }).seq, 3);
+  // rate: qualification-stats.json is written beside itself and renamed over, so a failed write or rename leaves it as
+  // it was, with no copy left beside it
+  rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+  const stats = readFileSync(join(trace, 'qualification-stats.json'), 'utf8');
+  const tmpName = `qualification-stats.json.${process.pid}.tmp`;
+  const left = () => readdirSync(trace).filter((f) => f.endsWith('.tmp'));
+  assert.throws(() => withFs({ writeFileSync: failingHalfway('ENOSPC') }, () => rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: `cannot write ${tmpName} (ENOSPC); the part written was removed again, so qualification-stats.json is as it was` });
+  assert.equal(readFileSync(join(trace, 'qualification-stats.json'), 'utf8'), stats);
+  assert.deepEqual(left(), []);
+  assert.throws(() => withFs({ renameSync: failing('EXDEV') }, () => rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot replace qualification-stats.json (EXDEV); it is as it was' });
+  assert.equal(readFileSync(join(trace, 'qualification-stats.json'), 'utf8'), stats);
+  assert.deepEqual(left(), []);
+  assert.throws(() => withFs({ renameSync: failing('EXDEV'), unlinkSync: failing('EPERM') }, () => rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: `cannot replace qualification-stats.json (EXDEV); it is as it was, but ${tmpName} could not be removed (EPERM): remove it` });
+  assert.deepEqual(left(), [tmpName]);
+  rmSync(join(trace, tmpName));
+  rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+  assert.deepEqual(left(), []);
+  // the counterexample through the command line, under a real condition: a file size limit below the decision file's
+  // size (Node ignores SIGXFSZ, so the write fails with EFBIG). Before, the part written stood (exit 1) and the retry was
+  // refused as unparseable (exit 4)
+  if (process.platform !== 'win32') {
+    const ct = tmp();
+    const request = writeJson(req({ taskId: 'pf-4' }));
+    const limited = spawnSync('sh', ['-c', 'ulimit -f 1 && exec "$@"', 'sh', process.execPath, ROUTE, 'decide', request, '--trace', ct, '--policy', POLICY_PATH], { encoding: 'utf8' });
+    assert.equal(limited.status, 4, limited.stderr);
+    assert.equal(limited.stderr, 'route.mjs: cannot write decision file pf-4-1.json (EFBIG); the part written was removed again, so nothing is recorded\n');
+    assert.deepEqual(readdirSync(join(ct, 'decisions')), []);
+    assert.equal(cli(['decide', request, '--trace', ct]).code, 0);
+    assert.ok(existsSync(join(ct, 'decisions', 'pf-4-1.json')));
+  }
+});
+
 test('Gate 3: a loaded frozen copy edited in memory is read structurally; the content decides, at every decision (break test of #193: H12)', () => {
   const p = loadPolicy(HP9_POLICY_PATH);
   assert.equal(route.archivedTextRule(p), true);

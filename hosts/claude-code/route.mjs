@@ -12,7 +12,7 @@
 //       options: --trace <dir> --policy <file> --now <iso> --deviation <reason>
 // Exit: 0 done (any decided route, blocked included), 2 invalid input, 3 refused, 4 ledger integrity.
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -880,13 +880,47 @@ function appendLine(traceDir, line) {
   mkdirSync(traceDir, { recursive: true });
   appendWhole(ledgerPath(traceDir), line.text);
 }
+// a new file is written whole or not at all (GPT review of #193, round 5: the same class as a failed append, met on a
+// file's own write, such as a full disk or a file size limit). It is created with 'wx', so it is this run's own, and a
+// write or close that fails after the create removes it again. EEXIST (a file already stands there) is thrown as it
+// is, and main refuses to overwrite. A removal that fails is named with the write's failure
+function writeNew(name, path, text, unchanged) {
+  const fd = openSync(path, 'wx');
+  let failure = null;
+  try { writeFileSync(fd, text); } catch (e) { failure = e; }
+  try { closeSync(fd); } catch (e) { failure ??= e; }
+  if (failure === null) return;
+  try {
+    unlinkSync(path);
+  } catch (r) {
+    throw new RouterError(4, `cannot write ${name} (${failure.code ?? 'error'}); the part written could not be removed (${r.code ?? 'error'}): remove it, then run the command again`);
+  }
+  throw new RouterError(4, `cannot write ${name} (${failure.code ?? 'error'}); the part written was removed again, so ${unchanged}`);
+}
+// a file rewritten whole (qualification-stats.json) is written beside it and renamed over it, so a failed write leaves
+// the old file as it was
+function replaceWhole(path, text) {
+  const name = basename(path);
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeNew(basename(tmp), tmp, text, `${name} is as it was`);
+  try {
+    renameSync(tmp, path);
+  } catch (e) {
+    try {
+      unlinkSync(tmp);
+    } catch (r) {
+      throw new RouterError(4, `cannot replace ${name} (${e.code ?? 'error'}); it is as it was, but ${basename(tmp)} could not be removed (${r.code ?? 'error'}): remove it`);
+    }
+    throw new RouterError(4, `cannot replace ${name} (${e.code ?? 'error'}); it is as it was`);
+  }
+}
 // a decision or an Outcome file and its ledger line are one record: the file is created, then its line appended. When the
 // append fails the file is removed again, so no file stands without its line and the same command can run again (GPT
 // review of #193, round 5). The file is created with 'wx', so it is this run's own: the removal never takes another
 // run's. A removal that fails is named with the append's failure
 function writeRecorded(name, path, text, traceDir, line) {
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, text, { flag: 'wx' });
+  writeNew(name, path, text, 'nothing is recorded');
   try {
     appendLine(traceDir, line);
   } catch (e) {
@@ -2117,7 +2151,7 @@ export function rate({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, no
   const statsText = `${JSON.stringify(sortKeys(doc), null, 2)}\n`;
   checkWrites([{ name: 'qualification-stats.json', text: statsText }]);
   mkdirSync(traceDir, { recursive: true });
-  writeFileSync(statsPath, statsText);
+  replaceWhole(statsPath, statsText);
   const flags = expiryFlags(policy, isoMs(now));
   const lines = [`${statsPath} regenerated (${doc['outcomes-counted']} outcomes)`];
   if (calibration) lines.push(...calibration.lines);

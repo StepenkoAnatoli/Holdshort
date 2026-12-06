@@ -106,7 +106,10 @@ a ledger it cannot write) is exit 4 and leaves `ledger.jsonl` or `usage.jsonl` a
 off when everything after the old end is that line's own beginning (so a line another run appended meanwhile is never
 cut; a part that is not cut has no newline at its end, so the next run refuses the file), and the decision or Outcome
 file written with that line is removed again, so no file stands without its ledger
-line and the same command can run again; if the removal fails too, the message names the file to remove. When writing a
+line and the same command can run again; if the removal fails too, the message names the file to remove. A file is
+written whole or not at all: a decision or Outcome file whose own write or close fails (a full disk, a file size limit)
+is removed again, exit 4, and `qualification-stats.json` is written beside itself and renamed over, so a failed write
+leaves it as it was. When writing a
 ledger line by hand, end it with a newline: the adapter refuses an unterminated last line rather than append onto
 it, and the fix is to add the missing newline, which changes no record.
 
