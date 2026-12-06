@@ -33,7 +33,8 @@ reuse the repository's adapters instead of re-implementing them:
     private task set), with the `X-OpenRouter-Metadata: enabled` header (the
     router metadata names the serving endpoint) and `X-OpenRouter-Cache: false`
     (OpenRouter's response cache would replay one answer for identical prompts).
-    The slug is the model's maker (`comparison_manifest.guard_openrouter_route`),
+    The slug is the model's maker (`comparison_manifest.guard_openrouter_route`:
+    the namespace, or `xai` for `x-ai/...`),
     and `service_tier: "default"` pins the standard tier. Identity
     (`openrouter_identity`) needs all of: the observed model is the requested id
     (`exact`) or the endpoint's dated id from the route (`dated`); the router
