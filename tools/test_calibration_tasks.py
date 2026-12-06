@@ -1222,6 +1222,23 @@ class T17_BreakTestOfB4ac1f2(unittest.TestCase):
             rec, _saved = self._attempt("```python\nx = 1\n```\n")
         self.assertEqual(rec.get("decided-by"), "progress-records", rec)
 
+    @need_sandbox
+    def test_b7_the_validator_grades_the_reference_as_a_paid_run_does(self):
+        start = "CALLS = [0]\ndef add(a, b):\n    CALLS[0] += 1\n    return 0\ndef calls():\n    return CALLS[0]\n"
+        ref = start.replace("    return 0\n", "    return a + b\n")
+        vis = ("import unittest\nfrom solution import calls\nclass V(unittest.TestCase):\n"
+               "    def test_fresh(self):\n        self.assertEqual(calls(), 0)\n")
+        t = synth(id="reg_state", category="regression", files={"solution.py": start}, reference={"solution.py": ref},
+                  visible_tests=vis)
+        # the paid run grades a reply equal to the reference with hidden and visible tests in one runner
+        self.assertEqual(C.grade_reply({**t, "v2": True}, self.blk("solution.py", ref.rstrip("\n")))["outcome"],
+                         "model-failure")
+        p = " | ".join(V.run_task(t, 1)["problems"])
+        self.assertIn("the reference fails the hidden and visible tests graded together", p)
+        ok = synth(id="reg_ok", category="regression", files={"solution.py": start}, reference={"solution.py": ref},
+                   visible_tests=vis.replace("assertEqual(calls(), 0)", "assertGreaterEqual(calls(), 0)"))
+        self.assertEqual(V.run_task(ok, 1)["problems"], [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
