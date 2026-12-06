@@ -18,12 +18,16 @@ The policy carries what the Grok host's gates require (hosts/grok/README.md):
     and revision come from the calibration run (the requested model and what OpenRouter reported);
     the harness is the dispatcher that sends (HARNESS); config-revision hashes the request
     parameters, the absence of tools and dispatch.py's OUTPUT_CONTRACT, which is what it sends.
-  * verifiers (Gate 3): a contract for every verification name of the granted category, matching
+  * verifiers (Gate 3): for every verification name of the granted category, the complete permitted
+    invocations (whole-suite unittest runs; no filter or extra argument), matching
     hosts/grok/run_checks.py (python3 commands, run without a shell, pass on exit 0).
   * economics (Gate 5): the lead-direct profile that every delegation is compared against. The
     operator chooses it: --lead-model, --lead-input-per-mtok, --lead-output-per-mtok and
     --direct-max-tokens are required, with no defaults. A missing or invalid value, or a lead
     model that is also a calibrated model, refuses with exit 2 before any price fetch or write.
+    The lead profile is written without a capability fingerprint (nothing here measured it), so
+    Gate 5 finds direct *unavailable* (the lead fails Gates 1-4) and records that on the delegate;
+    a lead takes part in the comparison only once the operator adds its own evidence.
 """
 from __future__ import annotations
 
@@ -45,9 +49,16 @@ ROOT = HERE.parents[1]
 EXECUTION_PATH = ("openrouter_calibrate.py", "openrouter.py", "sandbox_grade.py", "calibration_store.py",
                   "openrouter_run_policy.py")
 HARNESS = "holdshort-grok-dispatch (hosts/grok/dispatch.py --real-openrouter, OpenRouter chat completions)"
-# Gate 3 contracts, as hosts/grok/run_checks.py runs a check: shlex-split, python3 only, no shell, pass on exit 0
-VERIFIERS = {"unittest": {"argv-prefix": ["python3", "-m", "unittest"], "expect": "exit 0",
-                          "note": "hosts/grok/run_checks.py runs python3 commands without a shell; exit 0 passes"}}
+# Gate 3 contracts: the complete permitted invocations (any extra argument, such as a -k filter, fails Gate 3),
+# as hosts/grok/run_checks.py runs a check: shlex-split, python3 only, no shell, pass on exit 0. Each runs the
+# whole discovered suite.
+VERIFIERS = {"unittest": {"argv": [["python3", "-m", "unittest"],
+                                   ["python3", "-m", "unittest", "discover"],
+                                   ["python3", "-m", "unittest", "discover", "-s", "tests"],
+                                   ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]],
+                          "expect": "exit 0",
+                          "note": "hosts/grok/run_checks.py runs python3 commands without a shell; exit 0 passes; "
+                                  "only these whole-suite invocations satisfy unittest"}}
 
 
 def sha(path: Path) -> str:

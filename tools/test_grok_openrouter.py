@@ -481,7 +481,7 @@ class RealDispatch(Base):
         self.assertEqual(D.send_child(["--send-child", str(auth)]), 3)
         self.assertEqual(rec.calls, [], "the real child sent after its recheck failed")
         self.assertFalse(self.spend.exists() and self.spend.read_text().strip(), "spend was reserved")
-        self.assertIn("deadline expired", json.loads((auth.parent / "response.json").read_text())["refused-in-child"])
+        self.assertIn("deadline expired", json.loads((auth.parent / "child-refusal.json").read_text())["refused-in-child"])
 
 
 class Helpers(Base):
@@ -583,7 +583,8 @@ class Helpers(Base):
         self.assertEqual(a["harness"], G.HARNESS)
         self.assertIn("x-ai/a", a["revision"])
         self.assertTrue(a["config-revision"].startswith("sha256:"))
-        self.assertEqual(doc["verifiers"]["unittest"]["argv-prefix"], ["python3", "-m", "unittest"])
+        self.assertIn(["python3", "-m", "unittest", "discover", "-s", "tests"], doc["verifiers"]["unittest"]["argv"])
+        self.assertNotIn("argv-prefix", doc["verifiers"]["unittest"])
         self.assertEqual(doc["economics"], {"delegate-overhead-usd": 0.0, "lead-direct-profile": "lead-x-ai-lead-FAKE",
                                             "direct-max-tokens": 4000})
         self.assertEqual(prof["lead-x-ai-lead-FAKE"]["model"], "x-ai/lead-FAKE")
@@ -599,14 +600,20 @@ class Helpers(Base):
         d = br.decide(brief, doc)
         self.assertEqual((d["route"], d["profile"]), ("delegate", "openrouter-x-ai-a"), d.get("first-failing-gate"))
         self.assertNotIn("lead-x-ai-lead-FAKE", d["candidates"])
-        cheap = json.loads(json.dumps(doc))  # direct suitable and cheaper: blocked at Gate 5, never routed direct
+        self.assertIn("direct unsuitable: 8000 tokens > direct-max-tokens 4000", d["candidates"]["openrouter-x-ai-a"]["direct"])
+        # direct suitable and cheaper, but the generated lead has no fingerprint: direct is unavailable, so it is
+        # not compared, and the delegate proceeds with the reason recorded
+        cheap = json.loads(json.dumps(doc))
         cheap["economics"]["direct-max-tokens"] = 10000
         cheap["prices"]["x-ai/lead-FAKE"].update({"input-per-mtok": 0.1, "output-per-mtok": 0.2})
         d = br.decide(brief, cheap)
-        self.assertEqual(d["route"], "blocked")
-        a = d["candidates"]["openrouter-x-ai-a"]
-        self.assertEqual(a["first-failing-gate"], 5, a)
-        self.assertIn("direct (in the lead, lead-x-ai-lead-FAKE) is cheaper", a["reason"])
+        self.assertEqual(d["route"], "delegate", "an unavailable lead is not compared")
+        self.assertIn("direct unavailable: lead-x-ai-lead-FAKE fails Gate", d["candidates"]["openrouter-x-ai-a"]["direct"])
+        filtered = dict(brief, acceptanceChecks=[{"command": "python3 -m unittest discover -s tests -k nothing",
+                                                  "expect": "exit 0"}])
+        br.validate_brief(filtered)
+        self.assertEqual(br.decide(filtered, doc)["candidates"]["openrouter-x-ai-a"]["first-failing-gate"], 3,
+                         "a filtered run is not the verifier")
 
     def test_q7_the_lead_is_the_operators_choice_with_no_defaults(self):
         G = load("grok_run_policy_t7", "openrouter_run_policy.py")
