@@ -1015,6 +1015,24 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertIn("host policy unreadable", err)
         self.assertEqual(len(closes), 1)
 
+    def test_grok_profiles_in_an_unusable_shape_are_not_reported_as_none_listed(self):
+        # break-test of 02dda0b: profiles written as names (["grok-4", "grok-3"]) or as a mapping keyed by id printed
+        # "no profiles listed; none are eligible", although the policy lists profiles; they are just not assessable
+        policy = self._template_policy()
+        for profiles, expected in ((["grok-4", "grok-3"], "2 listed profile entries are not objects; not assessed"),
+                                   ({"grok-4": {"model": "grok-4"}}, "profiles is not a list; not assessed"),
+                                   ([{"id": "grok-4"}, "grok-3"], "1 listed profile entry is not an object; not assessed")):
+            with self.subTest(profiles=profiles):
+                policy["profiles"] = profiles
+                proc = self._run_grok_route_with_policy(policy)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertNotIn("no profiles listed", proc.stdout)
+                self.assertIn(expected, proc.stdout)
+                self.assertIn("Route:             blocked", proc.stdout)
+        policy.pop("profiles")
+        proc = self._run_grok_route_with_policy(policy)
+        self.assertIn("no profiles listed; none are eligible", proc.stdout)
+
 
 
 if __name__ == "__main__":

@@ -263,7 +263,15 @@ def assess_policy(policy: dict) -> dict:
     """Fail-closed assessment. No profile is eligible in this skeleton."""
     missing = missing_host_inputs(policy)
     candidates = []
-    profiles = policy.get("profiles") if isinstance(policy.get("profiles"), list) else []
+    raw_profiles = policy.get("profiles")
+    profiles = raw_profiles if isinstance(raw_profiles, list) else []
+    # profiles that are there but cannot be assessed are said to be there, not reported as "none listed"
+    if raw_profiles is not None and not isinstance(raw_profiles, list):
+        profile_problem = "profiles is not a list; not assessed"
+    else:
+        skipped = sum(1 for p in profiles if not isinstance(p, dict))
+        profile_problem = (None if not skipped else "1 listed profile entry is not an object; not assessed"
+                           if skipped == 1 else f"{skipped} listed profile entries are not objects; not assessed")
     for profile in profiles:
         if not isinstance(profile, dict):
             continue
@@ -298,6 +306,7 @@ def assess_policy(policy: dict) -> dict:
         # The host's configured floor is reported separately, not as Isolation.
         "isolation_lower_bound": "none",
         "isolation_floor": isolation_floor,
+        "profile_problem": profile_problem,
         "candidates": candidates,
         "route": "blocked",
         "advisory": True,
@@ -396,8 +405,10 @@ def print_assessment(assessment: dict | None, policy_error: str | None) -> None:
         print(f"  host isolation floor: {shown(assessment['isolation_floor'])}")
     for candidate in assessment["candidates"]:
         print(f"  candidate {quoted(candidate['id'])}: not eligible — {shown(candidate['reason'])}")
+    if assessment.get("profile_problem"):
+        print(f"  {assessment['profile_problem']}")
     if not assessment["candidates"]:
-        print("  no profiles listed; none are eligible")
+        print("  none are eligible" if assessment.get("profile_problem") else "  no profiles listed; none are eligible")
 
     print("Difficulty:        high-or-ambiguous")
     print("Route:             blocked")
