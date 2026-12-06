@@ -465,10 +465,15 @@ test('Gate 1: no line route.mjs prints or writes holds a credential-shaped comma
   const cwd = join(tmp(), SECRET['anthropic-key']);
   mkdirSync(cwd);
   writeFileSync(join(cwd, 'afile'), '');
+  mkdirSync(join(cwd, 'filed'));
+  writeFileSync(join(cwd, 'filed', 'decisions'), '');
   for (const [args, code, re] of [
     [['decide', writeJson(req()), '--trace', 'trace', '--policy', 'missing.json'], 2, /^route\.mjs: cannot read policy \/.*\/\[redacted: anthropic-key\]\/missing\.json \(ENOENT\)$/m],
     [['decide', 'missing.json', '--trace', 'trace', '--policy', POLICY_PATH], 2, /^route\.mjs: cannot read request missing\.json \(ENOENT\)$/m],
-    [['decide', writeJson(req()), '--trace', 'afile/trace', '--policy', POLICY_PATH], 1, /^route\.mjs: unexpected error: .*ENOTDIR.*\[redacted: anthropic-key\]/m],
+    // a trace folder the lock cannot make is exit 4 (second break test of #193: H5); a decisions that is a file is an
+    // unexpected error, its message carrying the path
+    [['decide', writeJson(req()), '--trace', 'afile/trace', '--policy', POLICY_PATH], 4, /^route\.mjs: cannot lock the trace: its folder cannot be made \(ENOTDIR\); nothing is read or written$/m],
+    [['decide', writeJson(req()), '--trace', 'filed', '--policy', POLICY_PATH], 1, /^route\.mjs: unexpected error: .*ENOTDIR.*\[redacted: anthropic-key\]/m],
     [['rate', '--trace', 'trace', '--now', NOW, '--policy', POLICY_PATH], 0, /\/\[redacted: anthropic-key\]\/trace\/qualification-stats\.json regenerated/],
     [['usage', '--trace', 'trace', '--now', NOW, '--policy', USAGE_POLICY_PATH], 0, /^no usage reading recorded in \/.*\/\[redacted: anthropic-key\]\/trace\/usage\.jsonl;/m]
   ]) {
@@ -941,6 +946,22 @@ test('second break test of #193 (H2, H3): the lock holds no credential-shaped li
   assert.ok(readFileSync(join(repo, '.gitignore'), 'utf8').split('\n').includes('route.lock'), '.gitignore names route.lock');
   const ignored = spawnSync('git', ['-C', repo, 'check-ignore', '-q', join('hosts', 'claude-code', 'trace', 'route.lock')]);
   if (!ignored.error && ignored.status !== 128) assert.equal(ignored.status, 0, 'git ignores trace/route.lock');
+});
+
+test('second break test of #193 (H5): a trace folder, a decision file or its folder that cannot be made is exit 4, nothing recorded', () => {
+  const trace = tmp();
+  run(req({ taskId: 'bt-1' }), { traceDir: trace });
+  // H5: a trace folder that cannot be made (a dangling link), and a decision file or its folder that cannot be created,
+  // are exit 4 with nothing recorded; before, an unexpected error with exit 1
+  const base = tmp();
+  symlinkSync(join(base, 'missing'), join(base, 'dangling'));
+  assert.throws(() => run(req({ taskId: 'bt-2' }), { traceDir: join(base, 'dangling') }), { code: 4, message: 'cannot lock the trace: its folder cannot be made (ENOENT); nothing is read or written' });
+  const decisionsAt = (code) => (orig) => (path, ...rest) => { if (String(path) === join(trace, 'decisions') || (String(path).startsWith(join(trace, 'decisions')) && rest[0] === 'wx')) throw fsError(code); return orig(path, ...rest); };
+  const kept = readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
+  assert.throws(() => withFs({ openSync: decisionsAt('ENOSPC') }, () => run(req({ taskId: 'bt-3' }), { traceDir: trace })), { code: 4, message: 'cannot write decision file bt-3-1.json (ENOSPC); it was not created, so nothing is recorded' });
+  assert.throws(() => withFs({ mkdirSync: decisionsAt('EACCES') }, () => run(req({ taskId: 'bt-3' }), { traceDir: trace })), { code: 4, message: 'cannot write decision file bt-3-1.json (EACCES): its folder cannot be made, so nothing is recorded' });
+  assert.equal(readFileSync(join(trace, 'ledger.jsonl'), 'utf8'), kept);
+  assert.ok(!existsSync(join(trace, 'decisions', 'bt-3-1.json')) && !existsSync(join(trace, 'route.lock')));
 });
 
 test('Gate 3: a loaded frozen copy edited in memory is read structurally; the content decides, at every decision (break test of #193: H12)', () => {

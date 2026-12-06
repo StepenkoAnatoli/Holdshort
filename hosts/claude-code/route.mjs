@@ -870,7 +870,9 @@ function withTraceLock(traceDir, command, fn, { waitMs = LOCK_WAIT_MS, reader = 
   let made;
   if (!existsSync(traceDir)) {
     if (reader) return readAbsent();
-    made = mkdirSync(traceDir, { recursive: true });
+    // a folder that cannot be made (a path through a file, a dangling link) is a lock not taken, exit 4 (second break
+    // test: H5; before, an unexpected error with exit 1)
+    try { made = mkdirSync(traceDir, { recursive: true }); } catch (e) { throw new RouterError(4, `cannot lock the trace: its folder cannot be made (${e?.code ?? 'error'}); nothing is read or written`); }
   }
   const path = join(traceDir, LOCK_NAME);
   const owner = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -1002,9 +1004,16 @@ function appendLine(traceDir, line) {
 // a new file is written whole or not at all (GPT review of #193, round 5: the same class as a failed append, met on a
 // file's own write, such as a full disk or a file size limit). It is created with 'wx', so it is this run's own, and a
 // write or close that fails after the create removes it again. EEXIST (a file already stands there) is thrown as it
-// is, and main refuses to overwrite. A removal that fails is named with the write's failure
+// is, and main refuses to overwrite; any other failure of the create is exit 4 (second break test: H5; before, an
+// unexpected error with exit 1). A removal that fails is named with the write's failure
 function writeNew(name, path, text, unchanged) {
-  const fd = openSync(path, 'wx');
+  let fd;
+  try {
+    fd = openSync(path, 'wx');
+  } catch (e) {
+    if (e?.code === 'EEXIST') throw e;
+    throw new RouterError(4, `cannot write ${name} (${e?.code ?? 'error'}); it was not created, so ${unchanged}`);
+  }
   let failure = null;
   try { writeFileSync(fd, text); } catch (e) { failure = e; }
   try { closeSync(fd); } catch (e) { failure ??= e; }
@@ -1039,7 +1048,11 @@ function replaceWhole(path, text) {
 // run's. Any failure between the two removes it, whatever was thrown (GPT review of #193, round 6). A removal that fails
 // is named with the append's failure
 function writeRecorded(name, path, text, traceDir, line) {
-  mkdirSync(dirname(path), { recursive: true });
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+  } catch (e) {
+    throw new RouterError(4, `cannot write ${name} (${e?.code ?? 'error'}): its folder cannot be made, so nothing is recorded`);
+  }
   writeNew(name, path, text, 'nothing is recorded');
   try {
     appendLine(traceDir, line);
