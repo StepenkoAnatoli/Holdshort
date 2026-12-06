@@ -20,7 +20,17 @@ only over-count). Settlement never undercounts: missing, malformed or contradict
 HTTP error, a transport error, or a reply whose model or provider is not the requested one
 settles at the worst case; otherwise the cost is the larger of the reported usage.cost and
 tokens x the bound price (reasoning tokens beyond completion_tokens are added).
-HARD_CAP_USD and STOP_AT_USD are ceilings no policy or caller can raise.
+HARD_CAP_USD and STOP_AT_USD are ceilings no policy or argument can raise, and they bound the spend recorded in ONE
+ledger. The ledger functions take a path, so they hold for a user only when every real call uses that user's one
+ledger: hosts/grok/dispatch.py --real-openrouter uses only spend_ledger_path() and refuses any other path or a
+symlink (break test of #187, BT4). A direct caller of chat() must pass spend_ledger_path() too; nothing here can
+stop a caller that passes another file, and the OpenRouter key's own limit stays the global backstop.
+
+Per-user state directory: state_dir() is <home>/.local/state/holdshort/grok, where <home> is this user's home from
+the password database (pwd), not $HOME or $XDG_STATE_HOME, so a changed environment cannot give the same user a
+second ledger. ensure_state_dir() creates it 0700 and refuses it when it is a symlink, not owned by this user or open
+to group or others. Ledger files are created 0600 and never opened through a symlink. TEST_STATE_ROOT replaces
+<home>/.local/state for the offline tests; it is a module attribute set in-process, with no flag or variable for it.
 """
 from __future__ import annotations
 
@@ -31,6 +41,7 @@ import http.client
 import json
 import math
 import os
+import stat
 import urllib.error
 import urllib.request
 import uuid
@@ -53,6 +64,9 @@ PROVIDER_ONLY = ["xai"]              # xAI's own endpoints; no fallback to other
 EXPECTED_PROVIDER = "xAI"            # the provider name OpenRouter reports for those endpoints
 ROLES = ("system", "user", "assistant")
 GENESIS = "0" * 64
+SPEND_LEDGER_NAME = "spend.jsonl"     # in state_dir(); with .head and .lock beside it
+REQUEST_LOG_NAME = "requests.jsonl"   # the default request log in state_dir()
+TEST_STATE_ROOT = None                # tests only (in-process): replaces <home>/.local/state; nothing else should
 
 
 class BudgetError(Exception):
@@ -226,6 +240,110 @@ def prompt_tokens_estimate(body: dict) -> int:
     return n + PER_MESSAGE_TOKENS * len(msgs) + PROMPT_OVERHEAD_TOKENS
 
 
+# ---- per-user state directory -----------------------------------------------------------------
+
+def _home() -> Path:
+    try:
+        import pwd
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except (ImportError, KeyError) as exc:
+        raise LedgerError("the per-user state directory needs this user's home directory from the password "
+                          "database, and there is none; real mode fails closed") from exc
+    if not home or not os.path.isabs(home):
+        raise LedgerError(f"this user's home directory {home!r} is not an absolute path; real mode fails closed")
+    return Path(home)
+
+
+def state_dir() -> Path:
+    """Where this user's real-mode ledgers live (computed only; ensure_state_dir() creates and checks it)."""
+    base = Path(TEST_STATE_ROOT) if TEST_STATE_ROOT is not None else _home() / ".local" / "state"
+    return base / "holdshort" / "grok"
+
+
+def spend_ledger_path() -> Path:
+    return state_dir() / SPEND_LEDGER_NAME
+
+
+def _own_dir_problem(d: Path, private: bool):
+    st = os.lstat(d)
+    if stat.S_ISLNK(st.st_mode):
+        return f"{d} is a symlink"
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        return f"{d} is not a directory owned by this user"
+    if private and stat.S_IMODE(st.st_mode) & 0o077:
+        return f"{d} is not private (mode {stat.S_IMODE(st.st_mode):o}; chmod 700 it)"
+    return None
+
+
+def ensure_state_dir() -> Path:
+    """Create state_dir() (0700) if needed and check it: a real directory, owned by this user, private."""
+    d = state_dir()
+    try:
+        d.parent.parent.mkdir(parents=True, exist_ok=True)
+        for p, private in ((d.parent, False), (d, True)):
+            try:
+                os.mkdir(p, 0o700)
+                os.chmod(p, 0o700)
+            except FileExistsError:
+                pass
+            prob = _own_dir_problem(p, private)
+            if prob:
+                raise LedgerError(f"per-user state directory unusable: {prob}; real mode fails closed")
+    except OSError as exc:
+        raise LedgerError(f"per-user state directory {d} unusable: {exc}; real mode fails closed") from exc
+    return d
+
+
+def own_file_problem(path: Path):
+    """Why an existing per-user ledger file is unusable (a symlink, not a regular file, another owner), or None."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        return f"{path} is a symlink; real mode never uses a ledger through a symlink"
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        return f"{path} is not a regular file owned by this user"
+    return None
+
+
+def fixed_path_problem(given, canonical: Path, what: str):
+    """None when `given` is None or names the canonical file itself (not through a symlink), else why not."""
+    if given is None:
+        return None
+    given = Path(given)
+    if given.is_symlink():
+        return f"{what} {given} is a symlink; real mode never uses a ledger through a symlink"
+    if os.path.realpath(given) != os.path.realpath(canonical):
+        return (f"real mode keeps one {what} per user, at {canonical}; {given} is another file "
+                "(pass that path or leave the option out)")
+    return None
+
+
+def spend_ledger_problem(given=None):
+    """(path, None) with this user's one spend ledger (given must be it, or None), else (None, reason)."""
+    try:
+        led = ensure_state_dir() / SPEND_LEDGER_NAME
+    except LedgerError as exc:
+        return None, str(exc)
+    prob = fixed_path_problem(given, led, "spend ledger")
+    for f in (led, _head_path(led), led.with_name(led.name + ".lock")):
+        prob = prob or own_file_problem(f)
+    return (None, prob) if prob else (led, None)
+
+
+def _read_nofollow(path: Path) -> str | None:
+    """The file's text, None when it does not exist; never through a symlink (LedgerError)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise LedgerError(f"{path} cannot be opened without following a symlink ({exc.strerror})") from exc
+    with os.fdopen(fd, "rb") as fh:
+        return fh.read().decode("utf-8")
+
+
 # ---- hash-chained ledger ----------------------------------------------------------------------
 
 def _canon(obj) -> bytes:
@@ -261,12 +379,13 @@ def _micro(v, *, positive: bool = False) -> bool:
 
 def _verify(ledger: Path) -> list[dict]:
     head = _head_path(ledger)
-    if not ledger.exists():
-        if head.exists():
+    text = _read_nofollow(ledger)
+    if text is None:
+        if os.path.lexists(head):
             raise LedgerError(f"spend ledger {ledger} is missing but its head exists (deleted?)")
         return []
     entries, prev = [], GENESIS
-    for i, line in enumerate(ledger.read_text(encoding="utf-8").splitlines()):
+    for i, line in enumerate(text.splitlines()):
         try:
             e = json.loads(line)
         except ValueError as exc:
@@ -277,8 +396,13 @@ def _verify(ledger: Path) -> list[dict]:
         prev = e["hash"]
         entries.append(e)
     try:
-        h = json.loads(head.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        raw = _read_nofollow(head)  # a symlinked head raises LedgerError: fail closed
+        if raw is None:
+            raise ValueError("missing")
+        h = json.loads(raw)
+        if not isinstance(h, dict):
+            raise ValueError("not an object")
+    except ValueError as exc:
         if not entries:
             return entries
         raise LedgerError("spend ledger head missing or unreadable") from exc
