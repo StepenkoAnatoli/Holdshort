@@ -64,7 +64,8 @@ supervision. It does not call the xAI API and does not perform live routing.
   own or forge a decision field, and a literal `\n` in policy text never reads
   like an escaped newline.
 - A bare boolean or number, or a blank string, counts as a missing input (an
-  `"authorization": false` is no authorization: Gate 1).
+  `"authorization": false` is no authorization: Gate 1). So does an object or
+  list with nothing inside it but such values or `null` (`{"x": null}`).
 - Profile ids are printed in double quotes (a `"` inside one is escaped), so
   an id cannot reword the line it appears in.
 

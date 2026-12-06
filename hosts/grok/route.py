@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -82,10 +83,30 @@ def _present(value: object) -> bool:
     return True
 
 
+def _provided(value: object) -> bool:
+    """A required host input: _present(), and an object or list counts only if something inside it does
+    ({"x": null}, [null, " "] and {"a": {"b": false}} are missing). Inside one, a finite number is content."""
+    if isinstance(value, dict):
+        return any(_content(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_content(v) for v in value)
+    return _present(value)
+
+
+def _content(value: object) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return _provided(value)
+
+
 def _has_any(obj: object, keys: tuple[str, ...]) -> bool:
     if not isinstance(obj, dict):
         return False
-    return any(key in obj and _present(obj[key]) for key in keys)
+    return any(key in obj and _provided(obj[key]) for key in keys)
 
 
 POLICY_MAX_DEPTH = 32
