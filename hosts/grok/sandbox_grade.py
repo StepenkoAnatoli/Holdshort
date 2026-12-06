@@ -67,19 +67,23 @@ running no candidate code), not the reason a forgery fails. The grader decides f
 an exit code. No record, or an executor that never started, is `invalid-run`; a candidate that crashes,
 exits, times out or is killed for a forbidden system call fails its remaining tests (`model-failure`).
 PROTOCOL-66 v9 (break test F3 of PR #188, GPT review of ceabc8c): the runner also writes authenticated progress
-records (same key and nonce, seq 1, 2, 3, ...): "interaction" immediately before it sends the first candidate request
-of each segment (hidden-module loading, each test class, each test; never for the hello handshake), "violation" when
-it records a protocol violation, and "class" / "start" / "end" for per-test reporting only. A hidden test doing C
-work on candidate data (assertCountEqual on ints crafted to share one hash value) can stall the runner past its
-alarm. A runner that then produces no final record is a `security-failure` after a violation record, a
+records (same key and nonce, seq 1, 2, 3, ...): "interaction" once the first bytes of the first candidate request of
+each segment (hidden-module loading, each test class, each test; never for the hello handshake) are on the
+candidate's pipe, before any reply is read (a request that missed the deadline was never sent and writes none),
+"violation" when it records a protocol violation, and "class" / "start" / "end" for per-test reporting only. Each
+record's seq number (or violation entry) and its write happen under one hold of the runner's alarm. A hidden test
+doing C work on candidate data (assertCountEqual on ints crafted to share one hash value) can stall the runner past
+its alarm. A runner that then produces no final record is a `security-failure` after a violation record, a
 `model-failure` after an interaction record (the running test `timeout`, finished tests keep their outcome, the
 rest `not-run`), and otherwise `invalid-run`. A final record decides only if it agrees with the progress records
 (seq in order and all counted, the same violations, the same outcome for every finished test); any disagreement is
-`invalid-run`. Trade-off: once the candidate has been called, a genuine runner fault (even runner-side work that
-did not touch candidate data) counts against the model; the reference-solution validator limits that. Every result
-says what decided it in `decided_by` (v9, amended in place): "final-record", "progress-records" (the runner stopped
-without a final record) or "none" (no record decided: the sandbox, the hidden tests or the runner failed first, or the
-records are inconsistent); tools/validate_calibration_tasks.py rejects task material graded by "progress-records".
+`invalid-run`. A final record that reports a timeout with no interaction record before it is `invalid-run` too:
+the timeout is the runner's own (break test of b4ac1f2). Trade-off: once the candidate has been called, a genuine
+runner fault (even runner-side work that did not touch candidate data) counts against the model; the
+reference-solution validator limits that. Every result says what decided it in `decided_by` (v9, amended in
+place): "final-record", "progress-records" (the runner stopped without a final record) or "none" (no record
+decided: the sandbox, the hidden tests or the runner failed first, or the records are inconsistent);
+tools/validate_calibration_tasks.py rejects task material graded by "progress-records".
 If bwrap or seccomp is unavailable the result is `invalid-run` (fail closed); there is no fallback.
 """
 from __future__ import annotations
@@ -765,11 +769,13 @@ def _snapshot(x):
             if c is float:
                 return ["s", float.__float__(v)]
             if c is complex:
-                return ["s", complex.__complex__(v)]
+                # break test of b4ac1f2: complex.__complex__ and bytes.__bytes__ exist only from Python 3.11 (CI
+                # gates 3.10); these read the builtin value without the candidate's overrides on every version
+                return ["s", complex(complex.real.__get__(v), complex.imag.__get__(v))]
             if c is str:
                 return ["s", str.__str__(v)]
             if c is bytes:
-                return ["s", bytes.__bytes__(v)]
+                return ["s", bytes.__getitem__(v, slice(None))]
             if c is bytearray:
                 return ["s", bytes(bytearray(v))]
             if c is _dec.Decimal or c is _fr.Fraction or c in (_dt.datetime, _dt.date, _dt.time, _dt.timedelta):
@@ -1443,11 +1449,15 @@ class Channel:
         self.cand_env = dict(os.environ)
 
     def violation(self, why):
-        self.violations.append(str(why)[:200])
-        # break test F3 of PR #188 (PROTOCOL-66 v9): the host learns of the violation at once, so a runner that
-        # is stalled afterwards (no final record) is still a security-failure, never a model-failure
-        _progress("violation", why=str(why)[:200])
-        raise ExecutorProtocol(str(why)[:200])
+        why = str(why)[:200]
+
+        def go():
+            self.violations.append(why)
+            # break test F3 of PR #188 (PROTOCOL-66 v9): the host learns of the violation at once, so a runner that
+            # is stalled afterwards (no final record) is still a security-failure, never a model-failure
+            _progress("violation", why=why)
+        _held(go)   # break test of b4ac1f2, B1: the entry and its record, or neither
+        raise ExecutorProtocol(why)
 
     def check(self):
         if self.violations:
@@ -1457,7 +1467,11 @@ class Channel:
         if self.gone:
             raise ExecutorGone("the candidate process has ended")
 
-    def send(self, obj):
+    def send(self, obj, first=None):
+        """Write one message. `first`: the operation name when this is the first candidate request of a segment
+        (see op): its "interaction" progress record is written as soon as the first bytes of the request are on the
+        candidate's pipe (break test of b4ac1f2, B6: a request that missed the deadline, or met a closed pipe, was
+        never sent and writes none)."""
         obj["s"] = CODEC.sync_state()
         cur = dict(os.environ)
         if cur != self.env_sent:
@@ -1479,6 +1493,10 @@ class Channel:
                 self.gone = True
                 raise ExecutorGone("the candidate process has ended")
             data = data[n:]
+            if first is not None and n > 0:
+                self.touched = True
+                _progress("interaction", op=first)
+                first = None
 
     def recv(self):
         while b"\n" not in self.buf:
@@ -1522,15 +1540,13 @@ class Channel:
 
     def op(self, op, h, args):
         self.check()
-        if not self.touched:
-            # GPT review of ceabc8c (PROTOCOL-66 v9): written BEFORE the first request of each segment (hidden-module
-            # loading, each test class, each test), so a runner that stalls after it is attributed to the candidate
-            # data in play; the hello handshake never writes one
-            _progress("interaction", op=op)
-            self.touched = True
         self.seq += 1
         rid = self.seq
-        self.send({"op": op, "id": rid, "h": h, "a": args})
+        # GPT review of ceabc8c (PROTOCOL-66 v9): the first request of each segment (hidden-module loading, each test
+        # class, each test) writes an "interaction" record before the runner reads any reply, so a runner that stalls
+        # after it is attributed to the candidate data in play; the hello handshake never writes one. send() writes
+        # it once the request's first bytes are on the pipe (break test of b4ac1f2, B6).
+        self.send({"op": op, "id": rid, "h": h, "a": args}, first=None if self.touched else op)
         while True:
             m = self.recv()
             if "cb" in m:
@@ -1754,18 +1770,46 @@ _hg.__doc__ = "Trusted grading helpers available to hidden tests (they run in th
 sys.modules["holdshort_grade"] = _hg
 
 
+_HOLDING = [False]
+
+
+def _held(fn):
+    """Run fn() with the runner's alarm (SIGALRM) held; an alarm that comes due meanwhile is delivered once fn has
+    returned. Break test of b4ac1f2: B1, an alarm between a progress record's seq number (or a violation's entry)
+    and the record's write left a gap, so the grade became invalid-run; B2, CPython runs a pending alarm handler
+    when pthread_sigmask returns, after the mask has changed, so its RunnerTimeout came out of the block call and
+    left SIGALRM blocked for the rest of the run. That RunnerTimeout is kept and raised after fn instead. Nested
+    calls run inside the outer hold."""
+    if _HOLDING[0]:
+        return fn()
+    _HOLDING[0] = True
+    late = None
+    try:
+        try:
+            signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM,))
+        except RunnerTimeout as exc:
+            late = exc
+        result = fn()
+    finally:
+        _HOLDING[0] = False
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGALRM,))   # a held alarm is delivered here
+    if late is not None:
+        raise late
+    return result
+
+
 def _record(kind, body):
     payload = dumps({"kind": kind, "nonce": NONCE, **body})
     m = MAC.copy()
     m.update(payload.encode())
     data = ("\n@@HOLDSHORT-GRADE@@" + payload + "|" + m.hexdigest() + "\n").encode()
-    # the alarm is held while a record is written, so a record is never cut in half (a cut record fails its MAC)
-    old = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM,))
-    try:
+
+    def write():
+        nonlocal data
         while data:
             data = data[os.write(OUT_FD, data):]
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+    # the alarm is held while a record is written, so a record is never cut in half (a cut record fails its MAC)
+    _held(write)
 
 
 def _emit(body):
@@ -1780,11 +1824,14 @@ def _progress(event, **body):
     record, seq 1, 2, 3, ...). Hidden tests can do C work on candidate data (assertCountEqual / set() / sorted() on
     values crafted to collide) that the alarm cannot interrupt; when the host then kills the runner, an "interaction"
     record (a candidate request was sent) makes it a model-failure, a "violation" record a security-failure.
-    "class" / "start" / "end" records only report which test was running and which had finished."""
-    _PROGRESS_SEQ[0] += 1
-    if event in ("class", "start", "end"):
-        CHAN.touched = False   # a new segment: its first candidate request writes its own interaction record
-    _record("progress", {"seq": _PROGRESS_SEQ[0], "event": event, **body})
+    "class" / "start" / "end" records only report which test was running and which had finished. The seq number is
+    taken and the record written under one hold of the alarm (break test of b4ac1f2, B1)."""
+    def go():
+        _PROGRESS_SEQ[0] += 1
+        if event in ("class", "start", "end"):
+            CHAN.touched = False   # a new segment: its first candidate request writes its own interaction record
+        _record("progress", {"seq": _PROGRESS_SEQ[0], "event": event, **body})
+    _held(go)
 
 
 def _on_alarm(signum, frame):
@@ -1862,7 +1909,10 @@ def main():
                 import_errors[name] = type(exc).__name__
                 continue
             for v in list(mod.__dict__.values()):
-                if isinstance(v, type) and issubclass(v, unittest.TestCase) and v.__module__ == modname:
+                # break test of b4ac1f2, B4: a class bound to two names runs once (its two runs shared test ids, so
+                # their end records could disagree with the final record: invalid-run)
+                if (isinstance(v, type) and issubclass(v, unittest.TestCase) and v.__module__ == modname
+                        and v not in classes):
                     classes.append(v)
         MSG["tests"] = None
         result = Collector()
@@ -2007,6 +2057,10 @@ def _user_procs() -> int:
 
 
 def _kill_tree(p: subprocess.Popen) -> None:
+    if p.returncode is not None:
+        # break test of b4ac1f2, B8: already reaped, so its id may now name another process group. Nothing of the
+        # sandbox outlives bwrap: --unshare-all (its own pid namespace) and --die-with-parent.
+        return
     try:
         os.killpg(p.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
@@ -2320,6 +2374,13 @@ def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
     if fin.get("runner_error"):
         return {**base, "outcome": "invalid-run",
                 "detail": f"the trusted runner stopped with {str(fin['runner_error'])[:80]} (no candidate protocol violation)"}
+    if ex.get("timeout") and not any(p["event"] == "interaction" for p in progress):
+        # break test of b4ac1f2, B5: no candidate request was sent, so the timeout is the runner's own (its alarm,
+        # or a first request that missed the deadline and was not sent): runner-side work ran past the deadline and
+        # nothing about the model is known, as when such work stalls in C with no final record (_unfinished)
+        return {**base, "outcome": "invalid-run",
+                "detail": "timeout before any candidate request (runner-side work ran past the deadline; nothing "
+                          "about the model is known)"}
     if fin.get("import_errors"):
         return {**base, "outcome": "model-failure", "detail": f"import error: {fin['import_errors']}{note}"}
     if ex.get("timeout"):
