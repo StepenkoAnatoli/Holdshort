@@ -1308,5 +1308,38 @@ class T18_ReplyContentThatIsNotText(unittest.TestCase):
                 self.assertEqual((bad["passed"], C.probe_problems(bad)), (False, ["reply content that is not text"]))
 
 
+
+class T19_ReferenceAReplyCanReproduce(unittest.TestCase):
+    """Break test of d1e29df (#188 head), H9: the validator passed a reference that no reply could reproduce.
+    grade_reply refuses a reply that adds a test module, a non-.py file or a standard-library name, and a task with
+    no starting files is answered with one code block (solution.py)."""
+    START = {"solution.py": "def add(a, b):\n    return 0\n"}
+
+    def test_h9_the_validator_refuses_a_reference_no_reply_can_reproduce(self):
+        ok = "def add(a, b):\n    return a + b\n"
+        cases = {
+            "a test module": ({"solution.py": "from testkit import add\n", "testkit.py": ok}, self.START,
+                              "a reply may not add test or conftest modules"),
+            "a non-.py file": ({"solution.py": ok, "NOTE.txt": "ok\n"}, self.START, "only .py files may be added"),
+            "a standard-library name": ({"solution.py": "from graphlib import add\n", "graphlib.py": ok}, self.START,
+                                        "shadows a standard-library or harness module"),
+            "no starting files, two files": ({"solution.py": "from helpers import add\n", "helpers.py": ok}, {},
+                                             "answered with one code block (solution.py)"),
+        }
+        for name, (ref, start, why) in cases.items():
+            with self.subTest(case=name), mock.patch.object(C, "grade_files", side_effect=AssertionError("graded")):
+                t = synth(files=start, reference=ref)
+                self.assertIn(why, " | ".join(V.run_task(t, 1)["problems"]))
+                if start:   # what a paid run does with a reply equal to that reference
+                    reply = "".join(f"### {n}\n```\n{v.rstrip(chr(10))}\n```\n" for n, v in ref.items())
+                    self.assertEqual(C.grade_reply({**t, "v2": True}, reply)["outcome"], "model-failure")
+
+    @need_sandbox
+    def test_h9_a_reference_a_reply_can_write_still_validates(self):
+        ref = {"solution.py": "from helpers import add\n", "helpers.py": "def add(a, b):\n    return a + b\n"}
+        self.assertEqual(V.run_task(synth(files=self.START, reference=ref), 1)["problems"], [])
+        self.assertEqual(V.run_task(synth(files={}), 1)["problems"], [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

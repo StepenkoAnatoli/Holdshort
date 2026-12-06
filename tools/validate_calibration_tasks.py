@@ -305,6 +305,22 @@ def run_task(t: dict, repeat: int = 3) -> dict:
     except SystemExit as exc:
         bad(str(exc))
         return rec
+    if schema == "files":
+        # break test of d1e29df, H9: the reference passed while no reply could reproduce it, because a paid run takes
+        # a reply's files through grade_reply's rules: one code block (solution.py) when the task has no starting
+        # files, else starting files plus new .py modules that are not test, conftest, stdlib or harness names
+        if not files and set(ref) != {"solution.py"}:
+            bad("a task with no starting files is answered with one code block (solution.py), so its reference must "
+                "be reference['solution.py'] alone")
+            return rec
+        why = [C._reply_path_problem(name, files) for name in ref] if files else []
+        why = [f"no reply may write the reference's {w}" for w in why if w]
+        unusable = C.unwritable({**files, **ref})
+        if unusable:
+            why.append(f"the reference's files cannot be written: {unusable}")
+        if why:
+            rec["problems"].extend(why)
+            return rec
     try:
         n_assert = count_assertions(t["tests"])
     except SyntaxError as exc:
