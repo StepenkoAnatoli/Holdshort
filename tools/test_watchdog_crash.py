@@ -294,6 +294,13 @@ After GPT's eighteenth review of #179 (test code only):
   - the 1 MiB file limit is B3's case's own, soft and hard, set at its start: lowered only as the soft limit around
     each child's start, a child could raise it to the hard limit (unlimited) and write past it, and a probe that did
     wrote 50 MiB to its output. The limit bounds each file, not how many there are nor the disk they use in all
+
+After the break test of #179 at e7eff8b (its contract probes on that delta; test code only):
+  - B3's children's groups are shown empty from /proc after their kill, before the child is reaped, not assumed empty
+    from the kill's result: kill(2) on a group succeeds when it reaches any member, the child's own zombie included.
+    A setuid-root sleeper the control left (run as uid 1000) ran on and B3 passed (H1), and so did a sleeper when an
+    outer policy answered kill(2) with ESRCH (H2). A group that still holds a live process 10 s after the kill is an
+    unmet prerequisite, as a refused kill is
 """
 from __future__ import annotations
 
@@ -1323,16 +1330,22 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         cannot make a child that ended look like one that did not (the break test of c6aead8, H6 on the delta), and no
         pipe of case()'s is inherited.
 
-        The child leads a session and process group of its own, and what it leaves in that group is killed when it
-        ends, by SIGSYS, normally or at the timeout (GPT's sixteenth review). The child's exit is seen without reaping
-        it (waitid with WNOWAIT): until it is reaped, its pid, and with it the group's id, cannot name another process
-        or group, so the group signal reaches only the child's own group; the child is reaped after it. A descendant
-        that left the group (setsid or setpgid of its own) is not reached: only a PID namespace or a cgroup bounds that.
+        The child leads a session and process group of its own, and what it leaves in that group is sent SIGKILL when
+        it ends, by SIGSYS, normally or at the timeout (GPT's sixteenth review). The child's exit is seen without
+        reaping it (waitid with WNOWAIT): until it is reaped, its pid, and with it the group's id, cannot name another
+        process or group, so the group signal reaches only the child's own group; the child is reaped after it. Then
+        the group is shown empty, not assumed so from the kill's result: kill(2) on a group succeeds when it reaches any
+        member, the child's own zombie included, so a member it may not signal (a setuid program the child started)
+        ran on unseen, and an ESRCH answered by a sandbox read as nothing left (the break test of e7eff8b, H1 and H2
+        on the delta). /proc is read, while the child is still unreaped, until the group holds no live process, for
+        at most 10 s. A descendant that left the group (setsid or setpgid of its own) is not reached: only a PID
+        namespace or a cgroup bounds that.
 
         Returns (returncode, stdout, stderr, timed_out, refused): returncode is None when the child ran past SECONDS,
-        and timed_out is then its TimeoutExpired (else None); refused is the group kill's error, or None when the kill
-        was sent or found nothing to signal. A refused kill means what the child left may run on, so the callers
-        treat it as an unmet prerequisite of their own, never as a clean end (GPT's seventeenth review). Each output is
+        and timed_out is then its TimeoutExpired (else None); refused says why the group is not shown empty (the kill
+        refused, a live process left in it, or a /proc that does not show this case's processes), or is None. Either
+        way the callers treat it as an unmet prerequisite of their own, never as a clean end (GPT's seventeenth
+        review). Each output is
         its last 64 KiB, and each output file is bounded too: the child and what it starts write at most 1 MiB to any
         one file (this case's RLIMIT_FSIZE, soft and hard, inherited: a write beyond it fails with EFBIG, or SIGXFSZ
         ends a writer that does not ignore it), so a flood fills neither this case's memory nor a file of its (GPT's
@@ -1357,6 +1370,20 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             f.seek(max(0, size - limit))
             return f.read().decode(errors="replace")
 
+        def live_members(pgid):  # the group's live processes, from /proc (a zombie is not one)
+            found = []
+            for name in os.listdir("/proc"):
+                if name.isdigit():
+                    try:
+                        with open(f"/proc/{name}/stat", "rb") as f:
+                            stat = f.read()
+                    except OSError:  # gone meanwhile
+                        continue
+                    state, _, pgrp = stat[stat.rindex(b")") + 2:].split()[:3]
+                    if int(pgrp) == pgid and state not in (b"Z", b"X"):
+                        found.append(int(name))
+            return found
+
         with tempfile.TemporaryFile() as child_out, tempfile.TemporaryFile() as child_err:
             child = subprocess.Popen(argv, stdout=child_out, stderr=child_err, start_new_session=True)
             exited, in_time = ended(child.pid, time.monotonic() + seconds)
@@ -1366,12 +1393,21 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             except ProcessLookupError:
                 pass
             except OSError as e:
-                refused = e
+                refused = f"the kill of its group was refused ({e!r})"
             timed_out = None if in_time else subprocess.TimeoutExpired(argv, seconds)
             if not exited:
                 exited, _ = ended(child.pid, time.monotonic() + 10)  # bounded: after a refused kill it may never end
+            if os.readlink("/proc/self") != str(os.getpid()):  # another PID namespace's /proc: its ids are not ours
+                left = "this /proc does not show this case's processes, so its group cannot be shown empty"
+            else:  # still unreaped, so the group's id is the child's own; bounded, as a member may never end
+                deadline = time.monotonic() + 10
+                while (members := live_members(child.pid)) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                left = members and f"its group still held live processes {members} after the kill"
+            if left:
+                refused = f"{refused}; {left}" if refused else left
             if exited:
-                child.wait()  # reaped only now, after the group signal
+                child.wait()  # reaped only now, after the group signal and the check that the group is empty
             return (None if timed_out else child.returncode), tail(child_out), tail(child_err), timed_out, refused
 
     # The positive control the filter's check needs. It shows only that this Python exposes pidfd_send_signal (the
@@ -1389,13 +1425,14 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                                                      30)
     if timed_out is not None:
         out["unusable"] = ("the control child did not end within 30 s (pidfd_open held?)"
-                           + (f"; killing it was refused ({refused!r}), so it may run on" if refused else ""))
+                           + (f"; {refused}, so it may run on" if refused else ""))
     elif refused is not None:
-        # The control ended, but the kill of its group was refused: what it left there may run on, and this case
-        # cannot clean up after its children here, so nothing it runs next would start clean (GPT's seventeenth
-        # review: B3 went on as if the control had ended clean)
-        out["unusable"] = (f"the control child ended with {rc}, but the kill of its group was refused ({refused!r}): "
-                           "what it left may run on, and B3 cannot clean up after its children here")
+        # The control ended, but its group is not shown empty (its kill refused, or a live process left in it): what
+        # it left may run on, and this case cannot clean up after its children here, so nothing it runs next would
+        # start clean (GPT's seventeenth review: B3 went on as if the control had ended clean; the break test of
+        # e7eff8b, H1 and H2: so did it when the kill reached only some of the group)
+        out["unusable"] = (f"the control child ended with {rc}, but {refused}: what it left may run on, and B3 cannot "
+                           "clean up after its children here")
     elif rc != 0:  # no pidfd_send_signal in this Python, or pidfd_open missing, refused or trapped
         out["unusable"] = ("this Python lacks pidfd_send_signal, or pidfd_open does not work here (the control child "
                            f"ended with {rc}): {ctl_err.strip()[-200:]}")
@@ -1419,7 +1456,7 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         # force, an unmet prerequisite like a refusal there, as the control's own stall is (the break test of
         # c6aead8, H3 on the delta). The timeout and a refused kill are in the reason, so neither is masked (GPT's
         # thirteenth review)
-        killing = f"; killing it was refused ({refused!r}), so it may run on" if refused else ""
+        killing = f"; {refused}, so it may run on" if refused else ""
         so_far = (f"; its output so far: {opened.strip()[-80:]!r}, {probe_err.strip()[-120:]!r}"
                   if opened.strip() or probe_err.strip() else "")
         out["probe_stalled"] = ("its probe child did not end within 30 s (its call held before seccomp?)"
@@ -1431,11 +1468,11 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     out["trap_probe"] = {"marker": opened.strip()[-200:], "returncode": rc,  # for the skip's diagnosis (the
                          "stderr": probe_err.strip()[-200:]}                  # marker's end: "opened" alone or not)
     if refused is not None:
-        # The probe ended, but the kill of its group was refused: what it left may run on, so B3 cannot show that
-        # its own children are gone, and the cleanup under test does not run (GPT's seventeenth review: a probe ended
-        # by SIGSYS passed B3 here). What the probe showed of the filter is kept for the test's own checks
-        out["probe_cleanup_refused"] = (f"its probe child ended with {rc}, but the kill of its group was refused "
-                                        f"({refused!r}): what it left may run on")
+        # The probe ended, but its group is not shown empty (its kill refused, or a live process left in it): what it
+        # left may run on, so B3 cannot show that its own children are gone, and the cleanup under test does not run
+        # (GPT's seventeenth review: a probe ended by SIGSYS passed B3 here). What the probe showed of the filter is
+        # kept for the test's own checks
+        out["probe_cleanup_refused"] = f"its probe child ended with {rc}, but {refused}: what it left may run on"
         print(json.dumps(out))
         sys.exit(0)
     he._become_subreaper()
@@ -1910,9 +1947,10 @@ class GroupIdReuse(unittest.TestCase):
         # A limit remains: under an outer policy that refuses pidfd_send_signal with an errno, a filter that does not
         # trap ends the probe as a refusal before seccomp would (marker, exit 1), and B3 skips; CI's watchdog job,
         # with the variable, still fails there (the break test of c6aead8, H4).
-        # B3's own cleanup is a prerequisite too: when the kill of the control's or the probe's group is refused, what
-        # that child left may run on, and B3 skips, or fails with the variable (GPT's seventeenth review). The two
-        # checks above still apply to what the probe showed before its group kill was refused.
+        # B3's own cleanup is a prerequisite too: when the control's or the probe's group is not shown empty after its
+        # kill (the kill refused, or a live process left in the group), what that child left may run on, and B3
+        # skips, or fails with the variable (GPT's seventeenth review; the break test of e7eff8b, H1 and H2). The two
+        # checks above still apply to what the probe showed before its group was found not empty.
         probe = r.get("trap_probe") or {}
         went_through = (probe.get("marker"), probe.get("returncode")) == ("opened", 0)
         trapped_early = (probe.get("marker"), probe.get("returncode")) == ("", -int(signal.SIGSYS))
