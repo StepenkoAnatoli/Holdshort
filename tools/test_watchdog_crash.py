@@ -372,6 +372,14 @@ After GPT's twenty-fourth review of #179 (test code only):
     group kill could not reach forked past the listing and ended, and a root member reaped a zombie of the group and
     forked a child onto its pid between the zombie's stat and status reads, and ended; B3 passed both times with the
     new process running
+
+After GPT's twenty-fifth review of #179 (test code only):
+  - B3's case sets PR_SET_NO_NEW_PRIVS before its first child, so no child or descendant gains a privilege the case
+    lacks (a setuid or file-capability program keeps its caller's credentials): as uid 1000, a setuid-root member the
+    group kill could not reach forked a child, wrote ns_last_pid back to what the scan had read and ended, and B3
+    passed with the child running. A member that outlives the kill and keeps the counter unchanged now needs
+    privileges the case holds itself. The case reads the flag back and B3 checks it (a case without it fails B3)
+  - the docstring says the 10 s bound the retries of the scan, not one scan: at most 10 s and one scan
 """
 from __future__ import annotations
 
@@ -1393,7 +1401,25 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # the delta). What was inherited is recorded, as B1 records SIGTERM's
     out["sigchld_ignored_at_start"] = signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-    CUT = "[run_bounded: the output's start was cut; its last 64 KiB follow]\n"  # what a cut output starts with
+    # No child of this case can gain a privilege this case lacks: PR_SET_NO_NEW_PRIVS is set before the first child
+    # starts, every descendant inherits it, and none can unset it, so a setuid or file-capability program they run
+    # keeps their credentials. A member of a child's group that outlives the group kill and hides from the scan below
+    # then needs privileges this case itself holds: to escape the kill (CAP_SETUID to change its uid, or an LSM that
+    # refuses the signal), and to keep ns_last_pid unchanged while it starts a process (CAP_SYS_ADMIN or
+    # CAP_CHECKPOINT_RESTORE over this PID namespace, to write the counter back or to choose the pid with clone3's
+    # set_tid, which does not move it). Without this, as uid 1000, a setuid-root member the kill could not reach forked
+    # a child, put ns_last_pid back to what the scan had read and ended; the scan read as settled and empty, and B3
+    # passed with the child running (GPT's twenty-fifth review). Run as root, a member holds both, but cannot outlive
+    # the kill unless an LSM refuses it the signal. What is in force is read back and recorded, and B3 checks it
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
+        out["unusable"] = ("B3's children could gain privileges here: PR_SET_NO_NEW_PRIVS: "
+                           f"{os.strerror(ctypes.get_errno())}")
+        print(json.dumps(out))
+        sys.exit(0)
+    out["no_new_privs"] = libc.prctl(39, 0, 0, 0, 0) == 1  # PR_GET_NO_NEW_PRIVS: what every child inherits
+    CUT ="[run_bounded: the output's start was cut; its last 64 KiB follow]\n"  # what a cut output starts with
     def run_bounded(argv, seconds):
         """B3's children (the control and the probe): both outputs written to temporary files of this case's own, the
         child waited for at most SECONDS, then killed and waited for at most 10 s more, so this case never waits without
@@ -1425,9 +1451,14 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         status, the mount table or the listing refused), the group cannot be shown empty, an unmet prerequisite: with
         hidepid=invisible or hidepid=noaccess, a setuid-root sleeper the control left (as uid 1000) ran on and B3
         passed (GPT's twentieth review). And an empty scan counts only when no pid was given out in this namespace
-        while it ran (ns_last_pid unchanged), else /proc is read again, for at most 10 s: a process started during
-        the scan, or onto a pid the scan had already read, was not seen (GPT's twenty-fourth review). The counter is
-        cyclic, so only a full cycle, or a privileged write to ns_last_pid itself, could bring it back unchanged.
+        while it ran (ns_last_pid unchanged), else /proc is read again: a process started during the scan, or onto a
+        pid the scan had already read, was not seen (GPT's twenty-fourth review). The 10 s bound the retries, not one
+        scan: the deadline is read between scans, so a scan that has started runs to its end (milliseconds here; with
+        very many processes, longer), and the wait is at most 10 s and one scan. The counter is cyclic, so only a full
+        cycle brings it back unchanged, or a process with CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE over this PID
+        namespace (it can write the counter back, or choose a new process's pid with clone3's set_tid, which does not
+        move it); no child gains those here, as this case sets PR_SET_NO_NEW_PRIVS before its first child (GPT's
+        twenty-fifth review).
 
         Returns (returncode, stdout, stderr, timed_out, refused): returncode is None when the child ran past SECONDS,
         and timed_out is then its TimeoutExpired (else None); refused says why the group is not shown empty (the kill
@@ -1563,7 +1594,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             # process ran (GPT's twenty-fourth review: a root fork-hopper, and a root member that reaped a zombie of
             # the group and forked a child onto its pid between the zombie's stat and status reads; B3 passed both
             # times). An empty scan counts only when this namespace gave out no pid while it ran (ns_last_pid the
-            # same before and after): then every process alive at its end was listed, under the pid it was read by
+            # same before and after): then every process alive at its end was listed, under the pid it was read by.
+            # The deadline bounds the retries: it is read between scans, so the wait is at most 10 s and one scan
             deadline = time.monotonic() + 10
             while True:
                 try:
@@ -2177,6 +2209,9 @@ class GroupIdReuse(unittest.TestCase):
             if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
                 self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
             self.skipTest(why)
+        # B3's children cannot gain privileges (PR_SET_NO_NEW_PRIVS in force before the first): without it, a
+        # setuid-root member left by the control hid a child from the group's scan (GPT's twenty-fifth review)
+        self.assertIs(r.get("no_new_privs"), True, f"B3's children could gain privileges: {r}")
         self.assertEqual(r["timeout"], ["verified", ""], r)
         self.assertEqual(r["exit"], ["none-left", ""], r)
 
