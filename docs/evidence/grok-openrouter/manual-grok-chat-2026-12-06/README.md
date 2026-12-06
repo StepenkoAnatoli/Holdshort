@@ -1,6 +1,7 @@
 # Manual Grok chat run of the txn-report task (2026-12-06)
 
-**What this is:** the owner pasted [`../readiness/grok-prompt-txn-report.md`](../readiness/grok-prompt-txn-report.md) into a Grok
+**What this is:** the owner pasted [`../readiness/grok-prompt-txn-report.md`](../readiness/grok-prompt-txn-report.md), in its first
+version (commit `90e294d`, the 3-column `id,category,amount` CSV; its sha256 is in `hashes.txt`), into a Grok
 chat and pasted Grok's reply back into the testing session, which checked it offline.
 
 **What this is not: step (b).** The reply did not come through `hosts/grok/dispatch.py`, so there is no decision hash, no
@@ -35,3 +36,7 @@ prompt, not that it would pass a private grader.
 Reproduce: `make_txn_brief.py --workspace W --out B`, then `apply_files.py --brief B --reply grok-reply.txt`, then
 `run_checks.py --brief B --state-dir S` (bubblewrap installed). The brief's `now`/`deadline` differ on every run; nothing
 else does.
+
+**Later (same day):** the prompt and `make_txn_brief.py` switched to the 5-column CSV of the original run (see
+`../run-2-recheck-2026-12-06/`). This reply was re-checked against the new CSV as well: it keys on `id` only, so both
+checks still pass and the report is the same four lines. `brief.json` here is the 3-column brief it was first checked with.

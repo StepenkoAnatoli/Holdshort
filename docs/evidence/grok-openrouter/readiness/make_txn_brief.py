@@ -5,9 +5,10 @@ dispatch.py walks Gates 1-5 again at the real clock, so a brief's `now` and `dea
 a brief written for an earlier run is past its deadline and is refused. Run this just before step (b).
 The brief is a reconstruction of PR #186's txn-report task: the two acceptance check COMMANDS are verbatim from
 docs/evidence/grok-openrouter/run-*/acceptance-checks-txn.txt (check 1's expect text is shortened to the exact "exit 0" the current Gate 3 requires); the objective text and the CSV are NOT
-in the evidence (they stayed on the operator's machine), so they are written here to fit those checks
-(12 rows, 2 exact duplicates, 10 unique transactions, totals food 52.90, transport 27.00, office 28.74,
-utilities 101.20).
+in the evidence (they stayed on the operator's machine). The CSV is rebuilt from the sample in the unit test of run 2's
+own reply (docs/evidence/grok-openrouter/run-2-recheck-2026-12-06/): columns id,date,description,category,amount, 12 rows,
+t001 and t003 duplicated, 10 unique transactions, totals food 52.90, transport 27.00, office 28.74, utilities 101.20; on it
+run 2's code reproduces run 2's recorded report byte for byte. (An earlier id,category,amount reconstruction was replaced.)
 """
 from __future__ import annotations
 
@@ -16,23 +17,23 @@ import datetime
 import json
 from pathlib import Path
 
-CSV = """id,category,amount
-t1,food,12.40
-t2,food,20.00
-t3,food,10.00
-t4,food,10.50
-t5,transport,15.00
-t6,transport,12.00
-t7,office,18.74
-t8,office,10.00
-t9,utilities,60.20
-t10,utilities,41.00
-t2,food,20.00
-t7,office,18.74
+CSV = """id,date,description,category,amount
+t001,2026-11-01,Coffee shop,food,4.50
+t002,2026-11-01,Metro card,transport,15.00
+t003,2026-11-02,Grocery store,food,32.10
+t001,2026-11-01,Coffee shop,food,4.50
+t004,2026-11-02,Office supplies,office,18.75
+t005,2026-11-03,Coffee shop,food,4.50
+t006,2026-11-03,Electricity bill,utilities,61.20
+t007,2026-11-04,Taxi,transport,12.00
+t003,2026-11-02,Grocery store,food,32.10
+t008,2026-11-04,Internet,utilities,40.00
+t009,2026-11-05,Lunch,food,11.80
+t010,2026-11-05,Notebooks,office,9.99
 """
 
 OBJECTIVE = ("Add a small Python command-line tool, package txncli, that reads fixtures/transactions.csv "
-             "(columns id,category,amount), drops duplicate rows (same id), and writes a report listing the total "
+             "(columns id,date,description,category,amount), drops duplicate rows, and writes a report listing the total "
              "amount per category, sorted by category name, two decimals, one 'category: total' line each. "
              "Usage: python3 -m txncli <csv> -o <report>. Add unit tests under tests/ covering the dedupe and the "
              "per-category totals. Standard library only.")

@@ -27,6 +27,8 @@ on #188 `b4ac1f2` merged into `test/holdshort-readiness`.
    reconstruction in `make_txn_brief.py` (`id,category,amount`) was inferred from the totals only. Run 2's code crashes on it.
    The manual Grok chat run (`../manual-grok-chat-2026-12-06/`) used the reconstructed shape and its own code passed, so that
    run stands; but a step (b) meant to compare with runs 1 and 2 should use the original shape.
+   **Done:** `make_txn_brief.py` and the Grok prompt now use fixture B (same rows, LF line endings); with it, run 2's reply
+   passes both checks again and reproduces the recorded report byte for byte.
 4. Smaller differences from this branch's brief text: the report starts with a `Category Totals:` line, and the sums use
    `float` (exact enough here; the manual-run reply used `Decimal`).
 

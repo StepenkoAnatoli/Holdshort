@@ -1,6 +1,7 @@
 # Offline rehearsal transcript, 2026-12-06. Head: #188 b4ac1f2 (merged into test/holdshort-readiness; no F1, so the bound is the old one). No network, no key, no paid call.
 # Command: env -u OPENROUTER_API_KEY python3 docs/evidence/grok-openrouter/readiness/rehearse_offline.py
 # The 'model' is a hand-written canned reply; prices are a slice of the 2026-12-06 key-less GET /models payloads, including conditional tiers; the per-user ledger directory is redirected to a temp root in-process; the lead model and prices are rehearsal placeholders.
+# Re-run after the switch to the 5-column CSV (id,date,description,category,amount) rebuilt from run 2's reply.
 work dir: <work>
 [0] bubblewrap sandbox: ready
 [1] brief written (brief.json) and fixture (12 rows, 2 duplicate ids)
@@ -13,7 +14,7 @@ work dir: <work>
       Route:             delegate
       Profile:           openrouter-x-ai-grok-4.20 (xai/x-ai/grok-4.20)
       Reservations:      $0.080000 conservative all-in bound (tokens x max rate + delegate overhead)
-      Decision:          ccba4b4b6817abcbfb0611b841681978d8276bf5dfdb0dbdc1e0cb312914aa30 (route.py sends nothing; hosts/grok/dispatch.py sends only on this decision: the loopback mock by default, OpenRouter only with --real-openrouter)
+      Decision:          9e6c1dcf9d558b40b8bbb6e12b14761e0a7e971983da49a99efcea3f149172ad (route.py sends nothing; hosts/grok/dispatch.py sends only on this decision: the loopback mock by default, OpenRouter only with --real-openrouter)
         openrouter-x-ai-grok-4.20: eligible, all-in $0.080000
         openrouter-x-ai-grok-4.7: eligible, all-in $0.192000
 [4] smoke_one_call.py: dry run rc=0 (no request), --go rc=0; plan: model x-ai/grok-4.20 (xAI endpoints only), max_tokens 1000, prompt upper bound 2119, bound price $2.5/$5.0 per MTok (x1.25 margin), worst case $0.012872, ledger spent $0.000000, stop-at $0.100000
@@ -22,9 +23,9 @@ work dir: <work>
 [4d] first use of a fresh per-user state dir: calibration order 0o700, accepted=True; chat() first 0o700, accepted=True; a ledger reader first 0o700, accepted=True (reported only)
      reserve() on another path refused: True; state dir created by that refusal: False
 [5] dispatch.py --real-openrouter rc=0, transport saw 1 request(s) to ['https://openrouter.ai/api/v1/chat/completions']
-      Dispatching decision ccba4b4b6817abcbfb0611b841681978d8276bf5dfdb0dbdc1e0cb312914aa30 for txn-report to https://openrouter.ai/api/v1 (REAL, model x-ai/grok-4.20, provider xAI only; max_tokens 10956 (prompt upper bound 3687); worst case $0.079997 (prices x1.25) within the reservation $0.080000; spent so far $0.000500)
+      Dispatching decision 9e6c1dcf9d558b40b8bbb6e12b14761e0a7e971983da49a99efcea3f149172ad for txn-report to https://openrouter.ai/api/v1 (REAL, model x-ai/grok-4.20, provider xAI only; max_tokens 10800 (prompt upper bound 3998); worst case $0.079994 (prices x1.25) within the reservation $0.080000; spent so far $0.000500)
       Response (REAL OpenRouter): HTTP 200, model x-ai/grok-4.20, provider xAI, identity ok, tokens 788+7787 (reasoning 6544), cost $0.040905 (tokens x bound price (usage.cost was lower)); content 2042 chars -> <work>/state/response-content.txt
-    replay of the same decision: rc=3; REFUSED: decision ccba4b4b6817abcbfb0611b841681978d8276bf5dfdb0dbdc1e0cb312914aa30 was already used (replay refused); requests still 1
+    replay of the same decision: rc=3; REFUSED: decision 9e6c1dcf9d558b40b8bbb6e12b14761e0a7e971983da49a99efcea3f149172ad was already used (replay refused); requests still 1
     no key in the environment: rc=3; REFUSED: OPENROUTER_API_KEY is not set; requests still 1
     spend ledger (shared by the smoke call and the dispatch) total $0.041405; entries 4
 [6] apply_files.py rc=0: written:   txncli/__init__.py; written:   txncli/report.py; written:   txncli/__main__.py; written:   tests/test_txncli.py
