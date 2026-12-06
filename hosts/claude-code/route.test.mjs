@@ -6654,7 +6654,7 @@ test('host-policy-10 contracts: what satisfies them - a plain argv starting with
   const rest = contractChecks(live, 'fix').slice(1);   // fix: red-first pin per finding, full-suite comparison vs baseline
   const pin = (check) => computeDecision(req({ category: 'fix', difficultyTier: 'T1', acceptanceChecks: [check, ...rest] }), live, []).route;
   const expect = 'each new test red before its fix, exit 0 after';
-  for (const command of ['npx vitest run tests/a.test.ts', 'node --test hosts/claude-code/route.test.mjs', 'python3 -m unittest tools/test_redact_text.py', "node --test 'a b.test.mjs'", 'python3 -m unittest tests.test_discover', 'npx vitest run discover']) {
+  for (const command of ['npx vitest run tests/a.test.ts', 'node --test hosts/claude-code/route.test.mjs', 'python3 -m unittest tools/test_redact_text.py', "node --test 'a b.test.mjs'", 'python3 -m unittest tests.test_discover', 'npx vitest run discover', "node --test 'a(b).test.mjs'"]) {
     assert.equal(pin({ command, expect }), 'delegate', command);
   }
   for (const [command, e] of [
@@ -6670,6 +6670,8 @@ test('host-policy-10 contracts: what satisfies them - a plain argv starting with
     // runs no test and exits 0
     ["node --test 'nomatch-*.test.mjs'", expect], ["node --test 'a?.test.mjs'", expect], ["node --test '[ab].test.mjs'", expect],
     ["npx vitest run 'x{a,b}.test.ts'", expect], ['node --test a.test.mjs b\\*.test.mjs', expect],
+    // second break test of #193 (H1): an extglob is a pattern too, and node --test '@(x).test.mjs' runs nothing, exit 0
+    ["node --test '@(x).test.mjs'", expect], ["node --test '+(x).test.mjs'", expect], ["node --test '!(x).test.mjs'", expect],
     // and `python3 -m unittest discover` is the runner alone, in any letter case, with or without its folder
     ['python3 -m unittest discover', expect], ['python3 -m unittest Discover', expect], ['python3 -m unittest discover tests', expect], ['python3 -m unittest tests.test_a DISCOVER', expect]
   ]) assert.equal(pin({ command, expect: e }), 'blocked', `${command} / ${e}`);
@@ -6711,7 +6713,7 @@ test('README: Verification contracts (host-policy-10) - the old text match and w
     // GPT review of #193: expansions (finding 3), what may follow the argv (finding 4), content identity (finding 2)
     'no unquoted `* ? [ ] { } ~`', '`"extra-args"`', '`"one-or-more-operands"`', 'a relabelled or edited copy is read structurally',
     // the break test of #193: quoted patterns and discover (H8), an edited loaded copy (H12), the folder's spelling (H13)
-    'none holds `* ? [ ] { }`, even quoted', '`"not-operands"`', 'Each `python3 -m unittest` alternative that takes one or more operands lists `"not-operands": ["discover"]`',
+    'none holds `* ? [ ] { }`, even quoted', "nor an extglob's `@(`, `+(` or `!(`", '`"not-operands"`', 'Each `python3 -m unittest` alternative that takes one or more operands lists `"not-operands": ["discover"]`',
     'a loaded copy that a caller edits in memory is read structurally too', '`trace/policies` in lower case'
   ]) assert.ok(flat.includes(s), `the section lacks: ${s}`);
   // the contracts table: one row per contract (the two review names share one), each alternative, what may follow its argv

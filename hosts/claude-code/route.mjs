@@ -591,8 +591,9 @@ export function plainArgv(command) {
 // the alternative admits, and its expect is the alternative's exactly. What may follow (GPT review of #193): nothing
 // ('none'), operands only ('operands'), at least one operand and operands only ('one-or-more-operands': a file checker
 // given no file checks nothing, and node --check alone exits 0), or anything ('any'). An operand is a non-empty word
-// that does not start with '-' and holds no * ? [ ] { }: node --test expands such a word itself, even quoted, and one
-// that matches no file runs no test and exits 0 (break test of #193: H8). An alternative's not-operands are words that
+// that does not start with '-' and holds no * ? [ ] { } and no extglob @( +( !( (?( and *( hold ? and *): node --test
+// expands such a word itself, even quoted, and one that matches no file runs no test and exits 0 (break test of #193:
+// H8; second break test: H1, '@(x).test.mjs'). A ( alone is no pattern. An alternative's not-operands are words that
 // are no operand for it in any letter case: `python3 -m unittest discover` is the runner alone
 const EXTRA_ARGS = ['none', 'operands', 'one-or-more-operands', 'any'];
 const OPERAND_MODES = ['operands', 'one-or-more-operands'];
@@ -603,7 +604,7 @@ function admits(alt, argv) {
   if (extra === 'any') return true;
   if (extra === 'none') return rest.length === 0;
   const not = (alt['not-operands'] ?? []).map((w) => w.toLowerCase());
-  return rest.every((w) => w !== '' && !w.startsWith('-') && !/[*?[\]{}]/.test(w) && !not.includes(w.toLowerCase())) && (extra === 'operands' || rest.length > 0);
+  return rest.every((w) => w !== '' && !w.startsWith('-') && !/[*?[\]{}]|[@+!]\(/.test(w) && !not.includes(w.toLowerCase())) && (extra === 'operands' || rest.length > 0);
 }
 function satisfies(check, contract) {
   const argv = plainArgv(check.command);

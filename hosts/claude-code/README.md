@@ -1030,8 +1030,9 @@ key is named, so a misspelt one is refused (exit 2), and a contract for a name n
   and `node --test a.test.mjs` with another expect do not.
 - **`"extra-args"`**, required in every alternative, says what may follow the argv: `"none"` (nothing: the argv is the
   whole command), `"operands"` (words that are not options: none starts with `-`, none is empty and none holds
-  `* ? [ ] { }`, even quoted, since `node --test` expands such a word itself from Node 22 on and one that matches no
-  file runs no test and exits 0), `"one-or-more-operands"` (the same, and at least one) or `"any"`. An option that skips
+  `* ? [ ] { }`, even quoted, nor an extglob's `@(`, `+(` or `!(`, since `node --test` expands such a word itself from
+  Node 22 on and one that matches no file runs no test and exits 0; a `(` alone is no pattern),
+  `"one-or-more-operands"` (the same, and at least one) or `"any"`. An option that skips
   or narrows the run satisfies nothing where the contract admits operands only: `npm run typecheck --if-present` (exit 0
   when the script is missing), `node --test --test-name-pattern='^NEVER_MATCH$'`, `npx vitest run -t never`,
   `--passWithNoTests`. A file checker or a new test needs its file: `node --check` alone exits 0 having checked nothing,
