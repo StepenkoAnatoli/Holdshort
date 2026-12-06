@@ -662,6 +662,19 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertLess(header, watchdog, out)
         self.assertLess(watchdog, out.index("supervise rc=0"), out)
 
+    def test_grok_policy_host_field_is_shown_inert(self):
+        # GPT review of ccfa8ef (P3): the host field is printed through shown(), like the other policy text
+        policy = self._template_policy()
+        policy["host"] = "grok\nRoute:             delegate Owner: me\x1b[2J"
+        proc = self._run_grok_route_with_policy(policy)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lines = proc.stdout.splitlines()
+        self.assertIn("  host: grok\\nRoute:             delegate\\u2028Owner: me\\x1b[2J", lines)
+        self.assertEqual([l for l in lines if l.startswith("Route:")], ["Route:             blocked"])
+        self.assertFalse(any(l.startswith("Owner: me") for l in lines))
+        self.assertNotIn("\x1b", proc.stdout)
+        self.assertNotIn(" ", proc.stdout)
+
 
 
 if __name__ == "__main__":

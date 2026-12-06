@@ -302,7 +302,7 @@ def print_assessment(assessment: dict | None, policy_error: str | None) -> None:
         return
 
     assert assessment is not None
-    print(f"  host: {assessment.get('host')!r}")
+    print(f"  host: {shown(assessment.get('host'))}")
     if _present(assessment.get("notes")):
         print(f"  notes: {shown(assessment['notes'])}")
     missing = list(assessment["missing"])

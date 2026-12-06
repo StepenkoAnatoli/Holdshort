@@ -58,7 +58,7 @@ supervision. It does not call the xAI API and does not perform live routing.
   digits (on every Python, including 3.10.0-3.10.6, which have no built-in
   limit), or a lone surrogate escape such as `"\ud800"`. At most 1 MiB + 1
   byte is ever read, whatever the file's size was a moment earlier.
-- Policy text that is printed (profile ids, notes, reasons) is shown with
+- Policy text that is printed (host, profile ids, notes, reasons) is shown with
   every non-printable character escaped (`\n`, `\x1b`, `\u2028`, ...), so a
   policy cannot start an output line of its own or forge a decision field.
 
