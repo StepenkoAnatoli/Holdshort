@@ -402,6 +402,27 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertIn("FirstFailingGate:  Gate 1 (permissions/privacy): host policy is missing or invalid", proc.stdout)
         self.assertIn("No dispatch. No profile is eligible.", proc.stdout)
 
+    def test_grok_route_ambiguous_or_unusable_policy_values_are_blocked(self):
+        # break test of 740bc21: each case was accepted (duplicate key, last one silently won), crashed with a
+        # traceback (5000-digit integer), or passed the loader and crashed later on Python 3.10 (990 levels deep)
+        template = json.loads((ROOT / "hosts" / "grok" / "host-policy.json").read_text(encoding="utf-8"))
+        body = json.dumps(template)[1:-1]
+        cases = {
+            "dup": ('{"host": "grok", ' + body + "}", "duplicate JSON key 'host'"),
+            "huge-int": ("{" + body + ', "n": ' + "9" * 5000 + "}", "unusable value"),
+            "depth": ("{" + body + ', "n": ' + "[" * 100 + "]" * 100 + "}", "too deeply nested"),
+        }
+        for name, (text, want) in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "p.json"
+                path.write_text(text, encoding="utf-8")
+                proc = subprocess.run([sys.executable, str(GROK_ROUTE), "--policy", str(path)],
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+                self.assertIn(want, proc.stdout)
+                self.assertIn("Route:             blocked", proc.stdout)
+
     @unittest.skipUnless(LINUX, "normal-exit descendant cleanup is verified through the Linux subreaper")
     def test_grok_supervise_cleanup_on_exit_kills_a_background_child(self):
         grok = _load(GROK_ROUTE, "grok_route")
