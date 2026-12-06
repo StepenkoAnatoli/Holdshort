@@ -364,6 +364,14 @@ After GPT's twenty-third review of #179 (test code only):
     raised out of the case, and B3 failed with "1 != 0"
   - a comment states the assumption behind reading hidepid from the first mountinfo line with /proc's device number:
     lines that share it are bind mounts of one proc instance, and share its options
+
+After GPT's twenty-fourth review of #179 (test code only):
+  - an empty /proc scan of a child's group counts only when this PID namespace gave out no pid while it ran
+    (/proc/sys/kernel/ns_last_pid the same before and after); otherwise the scan is read again, for at most 10 s, and
+    then the group cannot be shown empty. A scan is not one snapshot: as uid 1000, a setuid-root fork-hopper the
+    group kill could not reach forked past the listing and ended, and a root member reaped a zombie of the group and
+    forked a child onto its pid between the zombie's stat and status reads, and ended; B3 passed both times with the
+    new process running
 """
 from __future__ import annotations
 
@@ -1416,7 +1424,10 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         listed can be read (an LSM may refuse one). Where any of the three fails, or /proc itself cannot be read (the
         status, the mount table or the listing refused), the group cannot be shown empty, an unmet prerequisite: with
         hidepid=invisible or hidepid=noaccess, a setuid-root sleeper the control left (as uid 1000) ran on and B3
-        passed (GPT's twentieth review).
+        passed (GPT's twentieth review). And an empty scan counts only when no pid was given out in this namespace
+        while it ran (ns_last_pid unchanged), else /proc is read again, for at most 10 s: a process started during
+        the scan, or onto a pid the scan had already read, was not seen (GPT's twenty-fourth review). The counter is
+        cyclic, so only a full cycle, or a privileged write to ns_last_pid itself, could bring it back unchanged.
 
         Returns (returncode, stdout, stderr, timed_out, refused): returncode is None when the child ran past SECONDS,
         and timed_out is then its TimeoutExpired (else None); refused says why the group is not shown empty (the kill
@@ -1503,6 +1514,10 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 raise ValueError(f"/proc/{name}/status gives no Threads count")
             return int(counts[0][0]) > 1
 
+        def last_pid():  # the last pid this PID namespace gave out: any new process or thread in it moves it
+            with open("/proc/sys/kernel/ns_last_pid", "rb") as f:
+                return int(f.read())
+
         def live_members(pgid):  # the group's live processes from /proc (a zombie is not one), and why may be short
             try:
                 names = os.listdir("/proc")
@@ -1542,11 +1557,22 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             timed_out = None if in_time else subprocess.TimeoutExpired(argv, seconds)
             if not exited:
                 exited, _ = ended(child.pid, time.monotonic() + 10)  # bounded: after a refused kill it may never end
-            # still unreaped, so the group's id is the child's own; bounded, as a member may never end
+            # still unreaped, so the group's id is the child's own; bounded, as a member may never end. A scan of /proc
+            # is not one snapshot: a member the kill could not reach could start a process the listing did not hold,
+            # or take a freed pid between two reads of it, and end, so the scan read the group as empty while that
+            # process ran (GPT's twenty-fourth review: a root fork-hopper, and a root member that reaped a zombie of
+            # the group and forked a child onto its pid between the zombie's stat and status reads; B3 passed both
+            # times). An empty scan counts only when this namespace gave out no pid while it ran (ns_last_pid the
+            # same before and after): then every process alive at its end was listed, under the pid it was read by
             deadline = time.monotonic() + 10
             while True:
-                members, unknown = live_members(child.pid)
-                if not members or time.monotonic() >= deadline:
+                try:
+                    before = last_pid()
+                    members, unknown = live_members(child.pid)
+                    settled = last_pid() == before
+                except (OSError, ValueError) as e:
+                    members, unknown, settled = [], f"/proc/sys/kernel/ns_last_pid could not be read ({e!r})", False
+                if (not members and settled) or time.monotonic() >= deadline:
                     break
                 time.sleep(0.01)
             if blind:
@@ -1555,6 +1581,9 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 left = f"its group still held live processes {members} after the kill"
             elif unknown:
                 left = f"{unknown}, so its group cannot be shown empty"
+            elif not settled:
+                left = ("processes kept starting in this PID namespace while its group was read, for 10 s, so its "
+                        "group cannot be shown empty")
             else:
                 left = None
             if left:
