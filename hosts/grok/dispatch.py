@@ -579,7 +579,8 @@ def send_child(argv) -> int:
             _report_refusal(auth_path.parent, why)
             return REFUSED
         _write_private(response, json.dumps(r).encode())
-        return 0 if r["status"] == 200 and r["identity-ok"] and r.get("settled", True) else 5
+        ok = r["status"] == 200 and r["identity-ok"] and r.get("settled", True)
+        return 0 if ok and completion_problem(r.get("response")) is None else 5
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy
@@ -666,6 +667,24 @@ def main(argv=None) -> int:
     return 0 if reply.get("mock") is True else 4
 
 
+def completion_problem(reply) -> str | None:
+    """Why a settled, identity-matching HTTP 200 is still not a usable completion, or None. The accounting settlement
+    does not depend on this; only the dispatch verdict does (GPT review of 78a99a4, F4)."""
+    if not isinstance(reply, dict):
+        return "no readable reply"
+    if reply.get("error") is not None:
+        return "the reply carries an error"
+    choices = reply.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return "the reply has no completion choice"
+    message = choices[0].get("message")
+    if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+        return "the completion has no text content"
+    if choices[0].get("finish_reason") in ("length", "error", "content_filter"):
+        return f"the completion is incomplete (finish_reason {choices[0]['finish_reason']})"
+    return None
+
+
 def report_real(args, rc: int, response: Path) -> int:
     try:
         r = json.loads(response.read_text(encoding="utf-8"))
@@ -679,7 +698,9 @@ def report_real(args, rc: int, response: Path) -> int:
         return rc or 6
     content = _load("grok_openrouter", "openrouter.py").content_of(r.get("response"))
     content = content if isinstance(content, str) else ""  # any reply shape: the paid call is already settled
-    ok = rc == 0 and r["status"] == 200 and r.get("identity-ok") is True and r.get("settled", True) is not False
+    incomplete = completion_problem(r.get("response"))
+    ok = (rc == 0 and r["status"] == 200 and r.get("identity-ok") is True and r.get("settled", True) is not False
+          and incomplete is None)
     out = args.state_dir / ("response-content.txt" if ok else "response-content.UNVERIFIED.txt")
     # a new private file renamed over the name: never written through a symlink or hard link (break test of 4addb7d)
     tmp = out.with_name(f".{out.name}.{secrets.token_hex(8)}")
@@ -696,8 +717,10 @@ def report_real(args, rc: int, response: Path) -> int:
           f"content {len(content)} chars -> {out}")
     if r.get("error"):
         print(f"Error: {r['error']}")
+    if incomplete:
+        print(f"Completion: {incomplete}")
     if not ok:
-        print("NOT an authorized successful dispatch (the reservation is kept at its worst case).")
+        print("NOT an authorized successful dispatch (the call is settled as recorded in the spend ledger).")
         return rc or 5
     return 0
 

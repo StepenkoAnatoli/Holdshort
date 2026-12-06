@@ -14,7 +14,12 @@ opt-in OpenRouter real mode described below.
 - **Real mode (opt-in, OpenRouter only).** `dispatch.py --real-openrouter` sends one
   chat completion to `https://openrouter.ai/api/v1` (no other real host is
   accepted), routed to xAI's own endpoints only (`provider.only: ["xai"]`, no
-  fallbacks). It needs a policy with `"FAKE": false` exactly (missing, null,
+  fallbacks). Every request sends `plugins: [{"id": "web", "enabled": false}]`,
+  so an account or organization default cannot add a web search the
+  reservation does not cover; an admin's "Prevent overrides" setting on the
+  web plugin would defeat this, so check the OpenRouter plugin settings before
+  a live run (owner check). A model slug with a variant suffix (`:online`,
+  `:nitro`, any `:`) is refused. It needs a policy with `"FAKE": false` exactly (missing, null,
   true or a string is refused) whose authorization names destinations
   `openrouter` and `xai`, and `OPENROUTER_API_KEY` in the environment (read in
   Python only, never printed or logged; request logs say `Bearer [REDACTED]`,
@@ -28,7 +33,8 @@ opt-in OpenRouter real mode described below.
   a DNS lookup or TCP connect still running at the deadline is abandoned and
   its socket closed unused, and at 300 s the call's connections are shut down
   (through a duplicate of each descriptor, so this reaches the TLS socket too),
-  so nothing is sent after the deadline, a reply dripped slowly cannot outlast
+  and the deadline is checked again after connecting and before every send, so
+  a late timer cannot let the POST start: nothing is sent after the deadline, a reply dripped slowly cannot outlast
   the watchdog, and the call settles at its worst case. A body shorter than
   its `Content-Length`, or larger than 16 MiB, is a transport failure and
   settles at the worst case, never as a complete reply). Redirects are
@@ -149,7 +155,10 @@ opt-in OpenRouter real mode described below.
       cost, but that one call can pass its reservation. A profile's
       `reasoning.max_tokens` at or above `max_tokens` is refused.
     - A wrong-identity HTTP 200 is not a successful dispatch; its content goes
-      to `response-content.UNVERIFIED.txt`.
+      to `response-content.UNVERIFIED.txt`. Neither is an HTTP 200 without a
+      usable completion: no choice, non-string content, an `error` in the
+      body, or `finish_reason` `length`, `error` or `content_filter`. The
+      settlement does not depend on this verdict.
   - **Exact task grants.** A policy grants specific tasks by default. A
     category-wide grant counts only with `"allow-category-grants": true` in
     the authorization scope.
@@ -161,7 +170,8 @@ opt-in OpenRouter real mode described below.
     resolved once and opened from `/` without following any symlink, so a
     symlinked ancestor swapped after the check cannot redirect a write.
     A header with no parsed block (unterminated, CRLF line ends), an END line
-    outside any block (content cut short), a path given twice (no copy is
+    outside any block (some block was cut short and which one cannot be told,
+    so nothing at all is written), a path given twice (no copy is
     written, counting every header, parsed or not) and a block that contains
     another FILE header (an unterminated block that ran into the next file;
     neither file is written) are listed as discarded, so the exit code is then

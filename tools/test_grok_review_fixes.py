@@ -1952,5 +1952,115 @@ class GPT11_ReviewOfAa4e45d(Base):
         self.fail("the log descriptor leaked when its identity check raised")
 
 
+class GPT12_ReviewOf78a99a4(Base):
+    """GPT review of 78a99a4: account-default web search, a POST after a late timer, a log close error after the send,
+    an HTTP 200 with no completion reported as success, a stray END line that still overwrote a file."""
+
+    def test_f1_every_request_disables_web_search_and_refuses_search_variants(self):
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                ledger=self.spend, request_log=self.log, kind="t", label="t")
+        sent = json.loads(rec.calls[0].data)
+        self.assertEqual(sent.get("plugins"), [{"id": "web", "enabled": False}],
+                         "an account default could add a web search the reservation does not cover")
+        for variant in (MODEL + ":online", MODEL + ":nitro"):
+            with self.subTest(variant):
+                rec = Recorder(payload=reply())
+                OR.OPENER_FACTORY = rec.factory
+                with self.assertRaises(OR.BudgetError):
+                    OR.chat({"model": variant, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100},
+                            PRICE, ledger=self.spend, request_log=self.log, kind="t", label="t")
+                self.assertEqual(rec.calls, [])
+
+    def test_f2_nothing_is_sent_after_the_deadline_even_when_the_timer_is_late(self):
+        import http.client as _hc
+        import threading as _th
+        OR = load("openrouter.py")
+        port, got = GPT10_ReviewOf5184083._answering_server(self)
+
+        class LateTimer:  # the timer callback is delayed past the whole call
+            def __init__(self, *a, **k):
+                self.daemon = True
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                pass
+        OR.threading = SimpleNamespace(Timer=LateTimer, Lock=_th.Lock, Thread=_th.Thread, local=_th.local)
+        real_connect = _hc.HTTPConnection.connect
+
+        def slow_connect(conn):  # connected (and registered) in time, then delayed before the first send
+            real_connect(conn)
+            time.sleep(1.5)
+        _hc.HTTPConnection.connect = slow_connect
+        try:
+            OR.OPENROUTER_BASE = f"http://127.0.0.1:{port}/api/v1"
+            OR.OPENER_FACTORY = OR._opener
+            r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                        ledger=self.spend, request_log=self.log, kind="t", label="t", timeout=1.0)
+        finally:
+            _hc.HTTPConnection.connect = real_connect
+            OR.threading = _th
+        time.sleep(0.5)
+        self.assertEqual([g for g in got if g], [], "the POST started after the deadline")
+        self.assertEqual(r["cost-micro"], r["worst-case-micro"])
+        self.assertIn("deadline", r["error"] or "")
+
+    def test_f3_a_log_close_error_after_the_send_keeps_the_settled_reply(self):
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Recorder(payload=reply()).factory
+        fds = []
+        real_open_log = OR._open_log
+        OR._open_log = lambda *a, **k: fds.append(real_open_log(*a, **k)) or fds[-1]
+
+        def close(fd):
+            os.close(fd)
+            if fds and fd == fds[0]:
+                raise OSError(5, "Input/output error")
+        fake = SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")})
+        fake.close = close
+        OR.os = fake
+        try:
+            r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                        ledger=self.spend, request_log=self.log, kind="t", label="t")
+        except OSError:
+            self.fail("a request-log close error after the send discarded the settled reply")
+        finally:
+            OR.os = os
+        self.assertTrue(r["settled"])
+        self.assertEqual(OR.content_of(r["response"]), OR.content_of(reply()))
+
+    def test_f4_an_http_200_with_no_completion_is_not_a_successful_dispatch(self):
+        for name, mutate in (("no choices", lambda d: d.update(choices=[])),
+                             ("non-string content", lambda d: d["choices"][0]["message"].update(content=None)),
+                             ("cut at max_tokens", lambda d: d["choices"][0].update(finish_reason="length")),
+                             ("error in the body", lambda d: d.update(error={"message": "upstream failed"}))):
+            with self.subTest(name):
+                doc = reply()
+                mutate(doc)
+                self.use_state_root(self.dir / f"root-{name.replace(' ', '-')}")  # fresh ledgers: no replay refusal
+                bp, pp, dp, _ = self.decided()
+                state = self.dir / "state"
+                if state.exists():
+                    shutil.rmtree(state)
+                rc, rec, D, _ = self.dispatch(bp, pp, dp, rec=Recorder(payload=doc))
+                self.assertEqual(len(rec.calls), 1)
+                self.assertNotEqual(rc, 0, f"{name}: reported as a successful dispatch\n{self.out}")
+                self.assertFalse((state / "response-content.txt").exists())
+
+    def test_f5_a_stray_end_line_writes_nothing_and_leaves_the_file_intact(self):
+        A = load("apply_files.py")
+        (self.ws / "txncli").mkdir()
+        target = self.ws / "txncli" / "note.txt"
+        target.write_text("orig\n", encoding="utf-8")
+        text = "=== FILE: txncli/note.txt ===\nfirst\n=== END FILE ===\nsecond\n=== END FILE ===\n"
+        written, discarded = A.apply(self.brief(permittedEffects=["txncli/"]), text)
+        self.assertEqual(written, [])
+        self.assertEqual(target.read_text(encoding="utf-8"), "orig\n", "an ambiguous reply overwrote the file")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -198,6 +198,32 @@ class _Tracked:
             return _deadline_connect(create, call, ca, ck)
         self._create_connection = tracked
 
+    # the timer only interrupts I/O in progress, and its callback can run late: the absolute deadline is also
+    # checked after connecting (TCP, and TLS for HTTPS) and before every send (GPT review of 78a99a4, F2)
+    def connect(self):
+        why = _deadline_problem()
+        if why:
+            raise TimeoutError(why)
+        super().connect()
+        why = _deadline_problem()
+        if why:
+            self.close()
+            raise TimeoutError(why)
+
+    def send(self, data):
+        why = _deadline_problem()
+        if why:
+            self.close()
+            raise TimeoutError(why)
+        return super().send(data)
+
+
+def _deadline_problem():
+    call = getattr(_CALL, "deadline", None)
+    if call is not None and (call.expired or time.monotonic() >= call.at):
+        return "overall deadline passed before sending"
+    return None
+
 
 class _HTTPConnection(_Tracked, http.client.HTTPConnection):
     pass
@@ -882,8 +908,16 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     if not has_key():
         raise BudgetError(f"{KEY_ENV} is not set")
     body = dict(body)
+    if not isinstance(body.get("model"), str) or ":" in body["model"]:
+        # a variant suffix (":online" turns on web search; others change routing or pricing) is outside the reservation
+        raise BudgetError(f"model {body.get('model')!r} is a variant (':' suffix) or not a string; only a plain model "
+                          "slug is sent")
     body["usage"] = {"include": True}
     body["provider"] = {"only": PROVIDER_ONLY, "allow_fallbacks": False}
+    # an account or organization can enable web search by default for every request; it would add a search charge
+    # the reservation does not cover, so every request turns it off (GPT review of 78a99a4, F1). An admin's
+    # "Prevent overrides" setting would defeat this; the README says so.
+    body["plugins"] = [{"id": "web", "enabled": False}]
     mt = body.get("max_tokens")
     if isinstance(mt, bool) or not isinstance(mt, int) or mt <= 0:
         raise BudgetError("max_tokens must be a positive integer")
@@ -906,7 +940,10 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     try:
         return _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, expected_provider, est, mt, worst)
     finally:
-        os.close(log_fd)
+        try:  # a close error never replaces the result or the primary exception (GPT review of 78a99a4, F3)
+            os.close(log_fd)
+        except OSError:
+            pass
 
 
 def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, expected_provider, est, mt, worst) -> dict:
