@@ -514,6 +514,49 @@ test('Gate 1: no line route.mjs prints or writes holds a credential-shaped comma
   assert.equal(cli(['outcome', writeJson(outcome({ 'task-id': 'oc-1', 'original-brief-fingerprint': d.briefFingerprint })), '--trace', trace, '--now', NOW]).code, 0);
 });
 
+// GPT review of #193, round 4: a credential-shaped policy value reached the decision file through a binding the adapter
+// builds from it (`harness: <id>@<version>`). The policy is refused like the request, the Outcome and the reading; and
+// every file route.mjs writes is checked as check_secrets.py reads it, each line, before anything of the operation is
+// written, for a value no input check covers (a calibration run's observations.json) or a line joined from clean parts
+test('Gate 1: no file route.mjs writes holds a credential-shaped line - a policy value is refused, and each file is checked before anything is written, so a calibration observation cannot reach qualification-stats.json (GPT review of #193, round 4)', () => {
+  const shaped = `${TOK}=${'Ab'.repeat(6)}`;
+  const clean = (r, name, dir) => {
+    assert.deepEqual(shapedLines(r.stdout + r.stderr), [], `${name}: printed`);
+    for (const f of filesUnder(dir)) assert.deepEqual(shapedLines(readFileSync(f, 'utf8')), [], `${name}: ${f}`);
+  };
+  // the counterexample: a credential-shaped harness version, and a key with a value that is one on its line
+  for (const [mutate, where] of [
+    [(p) => { p.harness.version = shaped; }, 'key-assignment at harness.version'],
+    [(p) => { p.harness[PW] = `correct${'horsebatterystaple'}`; }, `key-assignment at harness.${PW}`],
+    [(p) => { p.profiles[0].note = `see ${SECRET['anthropic-key']}`; }, 'anthropic-key, generic-sk-key at profiles[0].note']
+  ]) {
+    const policy = policyWith(mutate);
+    for (const args of [['decide', writeJson(req({ taskId: 'pv-1' }))], ['status', 'pv-1'], ['rate', '--now', NOW]]) {
+      const trace = tmp();
+      const r = cli([...args, '--trace', trace, '--policy', policy]);
+      assert.equal(r.code, 2, `${where} ${args[0]}: ${r.stdout}`);
+      assert.equal(r.stderr, `route.mjs: invalid policy: credential-shaped value (${where}); the policy's values are printed and written as given (value not shown)\n`, `${where} ${args[0]}`);
+      clean(r, `${where} ${args[0]}`, trace);
+      assert.deepEqual(filesUnder(trace), [], `${where} ${args[0]}: nothing written`);
+    }
+    assert.throws(() => loadPolicy(policy), { code: 2, message: `invalid policy: credential-shaped value (${where}); the policy's values are printed and written as given (value not shown)` });
+  }
+  // observations.json is no input any check reads: an observation's profile name becomes a key of qualification-stats.json
+  const cal = JSON.parse(readFileSync(join(HERE, 'trace', 'calibration-1', 'observations.json'), 'utf8'));
+  const [key] = Object.keys(cal);
+  const trace = tmp();
+  mkdirSync(join(trace, 'calibration-1'));
+  writeFileSync(join(trace, 'calibration-1', 'observations.json'), JSON.stringify({ ...cal, [key]: { ...cal[key], profile: shaped } }, null, 1));
+  const r = cli(['rate', '--trace', trace, '--now', NOW, '--policy', HP2_POLICY_PATH]);
+  assert.equal(r.code, 2, r.stdout);
+  assert.equal(r.stderr, 'route.mjs: qualification-stats.json would hold a credential-shaped line (key-assignment); nothing is written (value not shown)\n');
+  assert.deepEqual(shapedLines(r.stdout + r.stderr), [], 'calibration: printed');
+  assert.deepEqual(filesUnder(trace), [join(trace, 'calibration-1', 'observations.json')], 'no stats written, only the planted input');
+  // the same observations with a clean name are rated
+  writeFileSync(join(trace, 'calibration-1', 'observations.json'), JSON.stringify(cal, null, 1));
+  assert.equal(cli(['rate', '--trace', trace, '--now', NOW, '--policy', HP2_POLICY_PATH]).code, 0);
+});
+
 test('Gate 3: a loaded frozen copy edited in memory is read structurally; the content decides, at every decision (break test of #193: H12)', () => {
   const p = loadPolicy(HP9_POLICY_PATH);
   assert.equal(route.archivedTextRule(p), true);

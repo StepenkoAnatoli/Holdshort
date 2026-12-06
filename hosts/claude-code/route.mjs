@@ -329,6 +329,10 @@ export const archivedTextRule = (policy) => ARCHIVED_TEXT_RULE.has(policy) && ar
 
 export function loadPolicy(path = DEFAULT_POLICY) {
   const p = readJsonFile(path, 'policy');
+  // the policy's values are printed and written as given (a binding, a profile tuple, a reason): a credential-shaped one
+  // is refused before anything uses it (GPT review of #193, round 4)
+  const found = secretFindings(p);
+  if (found.length) throw invalid(`invalid policy: credential-shaped value (${findingsText(found)}); the policy's values are printed and written as given (value not shown)`);
   // typed production references resolve against the policy file's directory, never against --trace (E1)
   const root = policyRoot(path);
   const frozen = root !== dirname(resolve(path));
@@ -833,15 +837,34 @@ export function readLedger(traceDir = DEFAULT_TRACE) {
 export const ESTIMATE_ONLY = 'estimate-only';
 const estimateOnly = (policy) => policy.accounting?.mode === ESTIMATE_ONLY;
 
+// every file route.mjs writes, checked as check_secrets.py reads it (each line) before anything of the operation is
+// written: a credential-shaped line, from a value no input check covers (a calibration run's observations.json) or
+// joined from clean parts, is refused and nothing is written (GPT review of #193, round 4). writes: [{ name, text }]
+function checkWrites(writes) {
+  for (const { name, text } of writes) {
+    const classes = [...new Set(text.split('\n').flatMap(secretClassesOf))];
+    if (classes.length) throw invalid(`${name} would hold a credential-shaped line (${classes.join(', ')}); nothing is written (value not shown)`);
+  }
+}
+
 // every record goes through here, so every record of an estimate-only host carries the marker; decision files and
 // status keep §10.5's six counters (the marker is additive to records, spec-v2 §13). Lines already in the ledger are
-// never rewritten: those written before Item 4 stay unmarked
-function appendRecord(traceDir, policy, rec) {
+// never rewritten: those written before Item 4 stay unmarked. ledgerLine builds and validates the line; a caller that
+// writes another file first checks both before writing either
+function ledgerLine(policy, rec) {
   const marked = estimateOnly(policy) ? { ...rec, counters: { ...rec.counters, 'cash-basis': ESTIMATE_ONLY } } : rec;
   const why = validateLedgerRecord(marked);
   if (why) throw new RouterError(2, `refusing to append an invalid LedgerRecord (${why})`);
+  return { marked, line: { name: 'ledger.jsonl', text: `${JSON.stringify(marked)}\n` } };
+}
+function appendLine(traceDir, line) {
   mkdirSync(traceDir, { recursive: true });
-  appendFileSync(ledgerPath(traceDir), `${JSON.stringify(marked)}\n`);
+  appendFileSync(ledgerPath(traceDir), line.text);
+}
+function appendRecord(traceDir, policy, rec) {
+  const { marked, line } = ledgerLine(policy, rec);
+  checkWrites([line]);
+  appendLine(traceDir, line);
   return marked;
 }
 
@@ -921,8 +944,10 @@ export function recordUsage(raw, { policyPath = DEFAULT_POLICY, traceDir = DEFAU
   if (prev && !(isoMs(now) > isoMs(prev.ts))) throw invalid(`invalid usage reading: ts ${now} does not follow the previous reading's ts ${prev.ts} (readings are monotonic)`);
   const { windows, note } = normaliseReading(raw, cfg, now);
   const rec = { ts: now, windows, source: 'rate_limit_event', note };
+  const text = `${JSON.stringify(rec)}\n`;
+  checkWrites([{ name: 'usage.jsonl', text }]);
   mkdirSync(traceDir, { recursive: true });
-  appendFileSync(usagePath(traceDir), `${JSON.stringify(rec)}\n`);
+  appendFileSync(usagePath(traceDir), text);
   return rec;
 }
 
@@ -1635,10 +1660,9 @@ export function decide(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
     'ledger-seq': seq
   };
   const dir = join(traceDir, 'decisions');
-  mkdirSync(dir, { recursive: true });
   const decisionPath = join(dir, `${req.taskId}-${seq}.json`);
-  writeFileSync(decisionPath, `${JSON.stringify(file, null, 1)}\n`, { flag: 'wx' });
-  const record = appendRecord(traceDir, policy, {
+  const decisionText = `${JSON.stringify(file, null, 1)}\n`;
+  const { marked: record, line } = ledgerLine(policy, {
     'task-id': req.taskId, seq, kind: 'decision', ts: req.now, profile: d['profile-tuple'], counters: ctr,
     deadline: d.deadline, 'brief-fingerprint': fp, detail: `route ${d.route}`,
     'outcome-ref': null,
@@ -1648,6 +1672,10 @@ export function decide(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
     ...('usage-tokens' in d ? { 'usage-tokens': d['usage-tokens'] } : {}),
     ...(d['speculative-set'] ? { 'speculative-profiles': d['speculative-set'].candidates.map((c) => c.profile), 'speculative-calls': d['speculative-set']['shared-budget'].calls } : {})
   });
+  checkWrites([{ name: `decision file ${req.taskId}-${seq}.json`, text: decisionText }, line]);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(decisionPath, decisionText, { flag: 'wx' });
+  appendLine(traceDir, line);
   return { route: d.route, text, decision: d, brief, briefFingerprint: fp, decisionPath, record };
 }
 
@@ -1821,9 +1849,8 @@ export function recordOutcome(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAU
   const basis = supplied ?? (estimateOnly(policy) && o.evidence['actual-spend'] === null ? ESTIMATE_ONLY : undefined);
   const stored = basis === supplied ? o : { ...o, evidence: basis === undefined ? unbased : { ...unbased, 'actual-spend-basis': basis } };
   const dir = join(traceDir, 'outcomes');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, `${o['task-id']}-${seq}.json`), `${JSON.stringify(stored, null, 1)}\n`, { flag: 'wx' });
-  return appendRecord(traceDir, policy, {
+  const outcomeText = `${JSON.stringify(stored, null, 1)}\n`;
+  const { marked, line } = ledgerLine(policy, {
     'task-id': o['task-id'], seq, kind: 'outcome', ts: now, profile: profileTuple(policy, pr), counters: counters(st),
     deadline: st.lastDecision?.deadline ?? null, 'brief-fingerprint': FINGERPRINT.test(fp) ? fp : null,
     detail: `outcome ${o.outcome} (dispatch seq ${disp.seq})`, 'outcome-ref': o['task-id'], 'dispatch-seq': disp.seq,
@@ -1831,6 +1858,11 @@ export function recordOutcome(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAU
     // derived from the stored Outcome, like tokens: the basis of its actual-spend, when it has one
     ...(basis !== undefined ? { 'actual-spend-basis': basis } : {})
   });
+  checkWrites([{ name: `outcome ${o['task-id']}-${seq}.json`, text: outcomeText }, line]);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${o['task-id']}-${seq}.json`), outcomeText, { flag: 'wx' });
+  appendLine(traceDir, line);
+  return marked;
 }
 
 export function status(taskId, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE } = {}) {
@@ -2047,9 +2079,11 @@ export function rate({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, no
     ...(learned ? { usage: learned.usage, 'usage-proposals': usageProposals, 'usage-sha256': existsSync(usagePath(traceDir)) ? sha256(readFileSync(usagePath(traceDir))) : null } : {}),
     ...(calibration ? { calibration: calibration.doc } : {})
   };
-  mkdirSync(traceDir, { recursive: true });
   const statsPath = join(traceDir, 'qualification-stats.json');
-  writeFileSync(statsPath, `${JSON.stringify(sortKeys(doc), null, 2)}\n`);
+  const statsText = `${JSON.stringify(sortKeys(doc), null, 2)}\n`;
+  checkWrites([{ name: 'qualification-stats.json', text: statsText }]);
+  mkdirSync(traceDir, { recursive: true });
+  writeFileSync(statsPath, statsText);
   const flags = expiryFlags(policy, isoMs(now));
   const lines = [`${statsPath} regenerated (${doc['outcomes-counted']} outcomes)`];
   if (calibration) lines.push(...calibration.lines);
