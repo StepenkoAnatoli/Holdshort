@@ -1243,6 +1243,37 @@ class GenericHostSmoke(unittest.TestCase):
                     self.assertIn("No space left on device", out.getvalue())
                     self.assertIn("Route:             blocked", out.getvalue())
 
+    def test_grok_oversized_result_survives_a_failing_close(self):
+        # GPT review of f8662ea (P2): a policy that grew past the bound after stat() was read up to the cap, then
+        # `quiet` turned off, so a close that failed (EIO) replaced "exceeds" with "unreadable ... I/O error". The
+        # refusal stands and the descriptor is closed exactly once.
+        import errno
+        from unittest import mock
+        grok = _load(GROK_ROUTE, "grok_route")
+        real_open, real_close, opened, closes = os.open, os.close, [], []
+
+        def spy_open(*a, **k):
+            fd = real_open(*a, **k)
+            opened.append(fd)
+            return fd
+
+        def failing_close(fd):
+            closes.append(fd)
+            real_close(fd)
+            raise OSError(errno.EIO, "Input/output error")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "grown.json"
+            path.write_bytes(b" " * (2 * grok.POLICY_MAX_BYTES))
+            real_stat = Path.stat
+            small = real_stat(GROK_ROUTE)  # a stale stat() from before the file grew
+            with mock.patch.object(Path, "stat", lambda self_, *a, **k: small if self_ == path else real_stat(self_)), \
+                    mock.patch.object(os, "open", spy_open), mock.patch.object(os, "close", failing_close):
+                policy, err = grok.load_host_policy(path)
+        self.assertIsNone(policy)
+        self.assertIn(f"host policy exceeds {grok.POLICY_MAX_BYTES} bytes", err)
+        self.assertEqual(closes, opened)
+        self.assertEqual(len(opened), 1)
+
 
 
 if __name__ == "__main__":

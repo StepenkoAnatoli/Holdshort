@@ -187,12 +187,12 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
         # No file object: this function alone owns fd, and the finally below is its one close, on every path. The
         # open is inside the try, so an exception or interrupt on any later line still reaches that close; fd stays
         # -1 until os.open() has returned, so nothing unacquired is closed. `quiet` says whether a failed close is
-        # ignored: it is, unless the policy was read in full, because an early result (not a regular file, would
-        # block) or an exception in flight matters more than a close that fails too (EIO on a network or FUSE file
-        # system); after a full read, a failed close is reported (as unreadable, below). Not closed: an interrupt
-        # handled between os.open() returning and the store into fd, or inside the finally before its close runs,
-        # leaks the descriptor (pure Python cannot close those windows; the CLI exits on the interrupt and the OS
-        # reclaims it).
+        # ignored: it is, unless the policy was read in full and within the bound, because an early result (not a
+        # regular file, would block, too large) or an exception in flight matters more than a close that fails too
+        # (EIO on a network or FUSE file system); after a full read, a failed close is reported (as unreadable,
+        # below). Not closed: an interrupt handled between os.open() returning and the store into fd, or inside the
+        # finally before its close runs, leaks the descriptor (pure Python cannot close those windows; the CLI exits
+        # on the interrupt and the OS reclaims it).
         fd, quiet = -1, True
         try:
             # O_NONBLOCK: if the path became a FIFO after the checks above, open() must not wait for a writer. The
@@ -208,6 +208,8 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
                 chunks.append(chunk)
                 left -= len(chunk)
             raw = b"".join(chunks)
+            if len(raw) > POLICY_MAX_BYTES:  # grew past the bound after stat(): a refusal, like the early results
+                return None, f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path}"
             quiet = False
         except BlockingIOError:  # O_NONBLOCK: an open (Linux: a write lease held elsewhere) or a read (a FUSE or /proc
             # file) that would have to wait
@@ -218,8 +220,6 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
                     _close_quietly(fd)
                 else:
                     os.close(fd)
-        if len(raw) > POLICY_MAX_BYTES:
-            return None, f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path}"
         policy = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys,
                             parse_int=_bounded_int)
     except OSError as exc:
