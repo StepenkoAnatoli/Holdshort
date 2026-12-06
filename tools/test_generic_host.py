@@ -742,6 +742,17 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertTrue(proc.stdout.startswith("True host policy is not a regular file"), proc.stdout + proc.stderr)
 
+    def test_grok_supervise_demo_rc_line_does_not_claim_verified_cleanup(self):
+        # break-test follow-up on ccfa8ef: "supervise rc=0" read as success of the cleanup too, but host_watchdog returns
+        # 0 for a completed command whatever its exit cleanup could verify (it says that on stderr)
+        proc = subprocess.run(
+            [sys.executable, str(GROK_ROUTE), "--supervise-demo"],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("  supervise rc=0 (the command completed; host_watchdog's \"after the command exited\" line "
+                      "on stderr says whether its cleanup was verified)", proc.stdout)
+        self.assertIn("host_watchdog: after the command exited", proc.stderr)
+
 
 
 if __name__ == "__main__":

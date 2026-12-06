@@ -54,7 +54,9 @@ supervision. It does not call the xAI API and does not perform live routing.
 - `python3 hosts/grok/route.py --supervise-demo` — the same check, then a
   harmless local command (`python3 -c "print('ok')"`) under
   `tools/host_watchdog.py --cleanup-on-exit`. That is not a model call and
-  does not make a profile eligible.
+  does not make a profile eligible. `supervise rc=0` means the command
+  completed; host_watchdog returns 0 whatever its exit cleanup could verify,
+  and its own `after the command exited` line on stderr says which.
 - A missing, invalid, non-UTF-8, oversized (over 1 MiB), or too-deeply-nested
   (over 32 levels) `--policy` file is also `blocked` / advisory-only, and the
   process exits non-zero. So is one with a duplicate key, an integer over 4300
