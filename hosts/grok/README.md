@@ -49,7 +49,7 @@ supervision. It does not call the xAI API and does not perform live routing.
   Exit 0 means the skeleton ran and refused honestly, not that a profile is
   usable.
 - `python3 hosts/grok/route.py --supervise-demo` — the same check, then a
-  harmless local command (`python3 -c "print('ok')"`) under
+  harmless local command (`print('ok')` in the Python running the route) under
   `tools/host_watchdog.py --cleanup-on-exit`. That is not a model call and
   does not make a profile eligible. `supervise rc=0` means the command
   completed; host_watchdog returns 0 whatever its exit cleanup could verify,
@@ -59,10 +59,11 @@ supervision. It does not call the xAI API and does not perform live routing.
   (over 32 levels) `--policy` file is also `blocked` / advisory-only, and the
   process exits non-zero. So is one with a duplicate key, an integer over 4300
   digits (on every Python, including 3.10.0-3.10.6, which have no built-in
-  limit; a lower limit set with `PYTHONINTMAXSTRDIGITS` or
+  limit; from 3.10.7, a lower limit set with `PYTHONINTMAXSTRDIGITS` or
   `-X int_max_str_digits` refuses shorter integers too), or a lone surrogate
-  escape such as `"\ud800"`. At most 1 MiB + 1
-  byte is ever read, whatever the file's size was a moment earlier, and the
+  escape such as `"\ud800"`. At most 1 MiB + 1 byte is kept (Python's read
+  buffer may take a few KiB more from the file), whatever the file's size
+  was a moment earlier, and the
   open never waits: a path that is not a regular file when it is opened (a
   FIFO swapped in after the check, say) is refused.
 - Policy text that is printed (host, profile ids, notes, reasons) is shown with
@@ -72,7 +73,9 @@ supervision. It does not call the xAI API and does not perform live routing.
   like an escaped newline.
 - A bare boolean or number, or a blank string, counts as a missing input (an
   `"authorization": false` is no authorization: Gate 1). So does an object or
-  list with nothing inside it but such values or `null` (`{"x": null}`).
+  list with no content inside it: only `null`, booleans, `NaN` or blank
+  strings (`{"x": null}`). Inside an object or list, a finite number or a
+  non-blank string is content (`{"limit": 5}` is provided).
 - Profile ids are printed in double quotes (a `"` inside one is escaped), so
   an id cannot reword the line it appears in.
 
