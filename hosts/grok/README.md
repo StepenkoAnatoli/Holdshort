@@ -54,7 +54,8 @@ supervision. It does not call the xAI API and does not perform live routing.
   does not make a profile eligible. `supervise rc=0` means the command
   completed; host_watchdog returns 0 whatever its exit cleanup could verify,
   and its own `after the command exited` line on stderr says which.
-- A missing, invalid, non-UTF-8, oversized (over 1 MiB), or too-deeply-nested
+- A missing, not-a-regular-file (a directory, a device), invalid, non-UTF-8,
+  oversized (over 1 MiB), or too-deeply-nested
   (over 32 levels) `--policy` file is also `blocked` / advisory-only, and the
   process exits non-zero. So is one with a duplicate key, an integer over 4300
   digits (on every Python, including 3.10.0-3.10.6, which have no built-in

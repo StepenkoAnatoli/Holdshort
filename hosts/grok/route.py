@@ -166,8 +166,8 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
         return None, f"host policy unreadable: {path}: {exc}"
     except ValueError:  # an embedded NUL
         return None, f"host policy missing: {path}"
-    if not stat.S_ISREG(st.st_mode):
-        return None, f"host policy missing: {path}"
+    if not stat.S_ISREG(st.st_mode):  # it exists: a directory, a device, a FIFO, a socket
+        return None, f"host policy is not a regular file: {path}"
     size = st.st_size
     if size > POLICY_MAX_BYTES:
         return None, (

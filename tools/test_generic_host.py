@@ -849,6 +849,17 @@ class GenericHostSmoke(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 grok.load_host_policy(ROOT / "hosts" / "grok" / "host-policy.json")
 
+    def test_grok_policy_that_exists_but_is_not_a_regular_file_says_so(self):
+        # break-test of 39dfc8a: a directory or /dev/null was reported as "host policy missing" although it exists,
+        # while the same object swapped in after the check was reported as "not a regular file"
+        grok = _load(GROK_ROUTE, "grok_route")
+        paths = [ROOT / "hosts" / "grok"] + ([Path(os.devnull)] if os.name == "posix" else [])
+        for path in paths:
+            with self.subTest(path=str(path)):
+                policy, err = grok.load_host_policy(path)
+                self.assertIsNone(policy)
+                self.assertIn("host policy is not a regular file", err)
+
 
 
 if __name__ == "__main__":
