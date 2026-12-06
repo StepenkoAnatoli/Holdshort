@@ -102,10 +102,15 @@ def write_nofollow(ws: Path, rel: str, data: bytes) -> None:
 
 def shown(text) -> str:
     """Model-reply text printed on one line: every non-printable character escaped (as brief_route.shown())."""
-    return "".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in str(text))
+    return "".join("\\\\" if ch == "\\" else ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii")
+                   for ch in str(text))
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):  # as route.py: a cp1252 console gets escapes, never an error mid-output
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="backslashreplace")
     ap = argparse.ArgumentParser()
     ap.add_argument("--brief", type=Path, required=True)
     ap.add_argument("--reply", type=Path, required=True)

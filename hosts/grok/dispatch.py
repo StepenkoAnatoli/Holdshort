@@ -590,8 +590,17 @@ def send_child(argv) -> int:
     return INCOMPLETE_RC if cut else 0
 
 
+def _console_safe() -> None:
+    """As route.py main(): a console that cannot encode a character (cp1252) gets its escape, never an error."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="backslashreplace")
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    _console_safe()
     if argv[:1] == ["--send-child"]:
         return send_child(argv)
     ap = argparse.ArgumentParser(description="Dispatch one bound decision to a loopback MOCK endpoint (default) or, with --real-openrouter, to OpenRouter.")

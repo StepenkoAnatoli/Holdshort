@@ -514,6 +514,19 @@ class RealDispatch(Base):
         self.assertNotIn("\x1b", p.stdout + p.stderr)
         self.assertFalse(any(x.startswith("written:") for x in re.split(breaks, p.stdout)), p.stdout)
 
+    def test_p11_apply_files_is_console_safe_and_doubles_backslashes(self):
+        # as #184 (81d4016): cp1252 consoles get escapes, never UnicodeEncodeError; a backslash is doubled
+        A = load("grok_apply_t11", "apply_files.py")
+        self.assertEqual(A.shown("a\\nb"), "a\\\\nb")
+        brief = self.write("b11.json", {"workspace": str(self.ws), "permittedEffects": ["txncli/"]})
+        reply = self.dir / "reply11.txt"
+        reply.write_text("=== FILE: ../中\\evil ===\nx\n=== END FILE ===\n", encoding="utf-8")
+        env = dict(os.environ, PYTHONIOENCODING="cp1252:strict")
+        p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), "--reply", str(reply)],
+                           capture_output=True, text=True, timeout=60, env=env, encoding="cp1252", errors="replace")
+        self.assertNotIn("UnicodeEncodeError", p.stdout + p.stderr)
+        self.assertIn("discarded: ../\\u4e2d\\\\evil", p.stdout)
+
 
 class Helpers(Base):
     def test_q1_run_policy_refuses_the_repo_and_qualifies_only_measured_passes(self):

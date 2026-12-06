@@ -1151,6 +1151,31 @@ class OutputForging(Base):
                     self.assert_no_forgery(r.stdout + r.stderr)
 
 
+class ConsoleSafety(Dispatch):
+    """As #184 (81d4016): shown() doubles backslashes; every CLI writes backslashreplace on a cp1252 console."""
+
+    def test_c1_shown_doubles_backslashes(self):
+        D = _load(DISPATCH, "grok_dispatch_c1")
+        for f in (BR.shown, D.shown):
+            self.assertEqual(f("a\\nb"), "a\\\\nb")      # a literal backslash-n never reads like an escaped newline
+            self.assertEqual(f("a\nb"), "a\\nb")
+
+    def test_c2_a_cp1252_console_never_raises_mid_output(self):
+        env = dict(os.environ, PYTHONIOENCODING="cp1252:strict")
+        b = self.live("brief-general.json")
+        b["category"] = "general-coding 中文"  # printable, but not encodable in cp1252
+        brief = self.write("cp1252-brief.json", b)
+        p, st = self.dispatch(brief, self.decision_for(self.fix / "brief-general.json"), env=env)
+        self.assertNotIn("UnicodeEncodeError", p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn("\\u4e2d", p.stdout)
+        weird = self.dir / "中" / "auth.json"
+        p = subprocess.run([sys.executable, str(DISPATCH), "--send-child", str(weird)], capture_output=True,
+                           text=True, timeout=60, env=env, encoding="cp1252", errors="replace")
+        self.assertNotIn("UnicodeEncodeError", p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+
+
 class GptRound2(Dispatch):
     """GPT review round 2 of 8173337 (dispatch side): the child is a single-use, authorized step."""
 
@@ -1276,6 +1301,7 @@ for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
     setattr(GptRound2, _name, None)
+    setattr(ConsoleSafety, _name, None)
     setattr(OutputForgingDispatch, _name, None)
     setattr(IncompleteMock, _name, None)
 

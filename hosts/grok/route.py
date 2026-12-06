@@ -53,6 +53,7 @@ def run_policy_check() -> int:
 
 def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30) -> int:
     """Run a bounded command under the local supervisor (no model call)."""
+    sys.stdout.flush()  # the supervisor writes to the same stdout: what was printed before it must come out first
     return subprocess.call(
         [
             sys.executable,
@@ -71,7 +72,11 @@ def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30) 
 
 
 def _present(value: object) -> bool:
-    if value is None or value == "":
+    # a bare boolean or number is not an authorization, fingerprint, price list or allowance, and a blank
+    # string says nothing: all count as missing (fail-closed; break test of ccfa8ef, residual 3)
+    if value is None or isinstance(value, (bool, int, float)):
+        return False
+    if isinstance(value, str) and not value.strip():
         return False
     if isinstance(value, (dict, list, tuple)) and len(value) == 0:
         return False
@@ -127,9 +132,9 @@ def _depth(obj) -> int:
 
 def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
     """Return (policy, None) on success, or (None, error) if unusable."""
-    if not path.is_file():
-        return None, f"host policy missing: {path}"
-    try:
+    try:  # is_file() re-raises OSErrors other than ENOENT/ENOTDIR/EBADF/ELOOP (ENAMETOOLONG, EACCES on a parent)
+        if not path.is_file():
+            return None, f"host policy missing: {path}"
         size = path.stat().st_size
     except OSError as exc:
         return None, f"host policy unreadable: {path}: {exc}"
@@ -239,7 +244,9 @@ def shown(value: object) -> str:
     tabs, terminal escape sequences, Unicode line or paragraph separators, format characters) is written as its
     escape, so policy content can never start a line of its own or forge a decision field."""
     text = str(value)
-    return "".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in text)
+    # the backslash itself is escaped too, so a literal "\\n" in policy text never reads like an escaped newline
+    return "".join("\\\\" if ch == "\\" else ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii")
+                   for ch in text)
 
 
 def ineligible_closing_line(profile_ids: list[str]) -> str:
@@ -302,7 +309,7 @@ def print_assessment(assessment: dict | None, policy_error: str | None) -> None:
         return
 
     assert assessment is not None
-    print(f"  host: {assessment.get('host')!r}")
+    print(f"  host: {shown(assessment.get('host'))}")
     if _present(assessment.get("notes")):
         print(f"  notes: {shown(assessment['notes'])}")
     missing = list(assessment["missing"])
@@ -412,6 +419,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.decision_out is not None and args.brief is None:
         parser.error("--decision-out requires --brief")
+
+    # Printed policy text can hold characters the stdout encoding lacks (a piped stdout on Windows without
+    # PYTHONUTF8 is cp1252): write those as escapes instead of failing in the middle of the decision block.
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(errors="backslashreplace")
 
     print("Grok / xAI host adapter skeleton.", flush=True)
     print("Implement model calls via the xAI API or Grok agent here.", flush=True)
