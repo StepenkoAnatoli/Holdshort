@@ -834,6 +834,21 @@ class GenericHostSmoke(unittest.TestCase):
         ids = [c["id"] for c in grok.assess_policy(policy)["candidates"]]
         self.assertEqual(ids, ["4", "0", "unknown", "unknown"])
 
+    def test_grok_policy_loader_does_not_swallow_an_interrupt_after_fdopen(self):
+        # break-test of 39dfc8a: an interrupt after os.fdopen() took the descriptor ran `except BaseException:
+        # os.close(fd)` on a descriptor the file object owned; that close failed with EBADF, the OSError replaced the
+        # KeyboardInterrupt and the loader reported "unreadable ... Bad file descriptor" instead of stopping
+        grok = _load(GROK_ROUTE, "grok_route")
+        from unittest import mock
+        real_fdopen = os.fdopen
+
+        def fdopen_then_interrupt(fd, *a, **k):
+            real_fdopen(fd, *a, **k)  # the file object owns fd, and closes it when it is dropped here
+            raise KeyboardInterrupt
+        with mock.patch.object(os, "fdopen", fdopen_then_interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                grok.load_host_policy(ROOT / "hosts" / "grok" / "host-policy.json")
+
 
 
 if __name__ == "__main__":

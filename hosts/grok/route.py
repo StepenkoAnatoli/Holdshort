@@ -177,16 +177,16 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
         # O_NONBLOCK: if the path became a FIFO after the checks above, open() must not wait for a writer. The
         # descriptor's own fstat() then decides whether this is a regular file.
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
-        try:  # check the raw descriptor: fdopen() of a directory raises and would leave it open
+        try:  # check the raw descriptor first: fdopen() of a directory raises and would leave it open
             regular = stat.S_ISREG(os.fstat(fd).st_mode)
-            fh = os.fdopen(fd, "rb") if regular else None
         except BaseException:
             os.close(fd)
             raise
-        if fh is None:
+        if not regular:
             os.close(fd)
             return None, f"host policy is not a regular file: {path}"
-        with fh:  # stat() above can be stale: never read past the bound
+        # From here the file object owns the descriptor; nothing else closes it.
+        with os.fdopen(fd, "rb") as fh:  # stat() above can be stale: never read past the bound
             raw = fh.read(POLICY_MAX_BYTES + 1)
         if raw is None:  # O_NONBLOCK: a file whose read would block (a FUSE or /proc file) gives no data
             return None, f"host policy unreadable: {path}: the read would block"
