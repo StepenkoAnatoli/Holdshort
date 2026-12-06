@@ -60,6 +60,11 @@ def _load(name: str, file: str):
     return module
 
 
+def shown(text) -> str:
+    """brief_route.shown(): brief-, policy- and reply-derived text printed on one line, controls escaped."""
+    return _load("grok_brief_route", "brief_route.py").shown(text)
+
+
 def loopback_problem(url: str):
     try:
         u = urllib.parse.urlsplit(url)
@@ -351,7 +356,7 @@ def send_child(argv) -> int:
     auth_path = Path(argv[1])
     args, brief, dec, body, why = child_verify(auth_path)
     if why:
-        print(f"REFUSED in child: {why}; nothing sent", file=sys.stderr)
+        print(shown(f"REFUSED in child: {why}; nothing sent"), file=sys.stderr)
         _report_refusal(auth_path.parent, why)
         return REFUSED
     response = auth_path.parent / "response.json"
@@ -390,19 +395,20 @@ def main(argv=None) -> int:
     except OSError as exc:
         why = f"{type(exc).__name__}: {exc}"
     if why is not None:
-        print(f"REFUSED: {why}")
+        print(shown(f"REFUSED: {why}"))
         print("No request sent; no process started.")
         return REFUSED
 
     route = _load("grok_route", "route.py")
     auth = issue(args, dec, payload_for(brief, dec))
-    print(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} (MOCK only)", flush=True)
+    print(shown(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} (MOCK only)"),
+          flush=True)
     rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(auth)],
                          f"grok-dispatch-{dec['task-id']}", args.state_dir / "watchdog-state.json", args.timeout)
     response = auth.parent / "response.json"
     refused = _child_refusal(auth.parent)
     if refused is not None:
-        print(f"REFUSED in the sending child, immediately before the send: {refused}")
+        print(shown(f"REFUSED in the sending child, immediately before the send: {refused}"))
         print("No request sent (the decision hash stays recorded as used).")
         return REFUSED
     if rc != 0:
@@ -412,9 +418,9 @@ def main(argv=None) -> int:
         reply = json.loads(response.read_text(encoding="utf-8"))
         content = reply["choices"][0]["message"]["content"]
     except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
-        print(f"Response unreadable: {exc}")
+        print(shown(f"Response unreadable: {exc}"))
         return 4
-    print(f"Response ({'MOCK' if reply.get('mock') is True else 'NOT marked MOCK'}): {content}")
+    print(f"Response ({'MOCK' if reply.get('mock') is True else 'NOT marked MOCK'}): {shown(content)}")
     return 0 if reply.get("mock") is True else 4
 
 

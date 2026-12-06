@@ -355,17 +355,17 @@ def run_brief(policy: dict, brief_path: Path, decision_out: Path | None) -> int:
     try:
         brief = br.load_brief(brief_path)
     except br.BriefError as exc:
-        print(f"  error: {exc}")
+        print(br.shown(f"  error: {exc}"))
         for line in br.decision_lines(br.blocked_for_brief_error(str(exc))):
             print(line)
         print(ineligible_closing_line([]))
         return 1
-    print(f"  task: {brief['taskId']} (category {brief['category']}), workspace {brief['workspace']}")
+    print(br.shown(f"  task: {brief['taskId']} (category {brief['category']}), workspace {brief['workspace']}"))
     dec = br.decide(brief, policy)
     for line in br.decision_lines(dec):
         print(line)
     if dec["route"] == "blocked":
-        print(ineligible_closing_line(list(dec["candidates"])))
+        print(br.shown(ineligible_closing_line(list(dec["candidates"]))))
     elif decision_out is not None:
         decision_out.write_text(json.dumps(dec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(f"Decision written: {decision_out}")

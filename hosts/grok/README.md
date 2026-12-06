@@ -162,7 +162,14 @@ supervision. It does not call the xAI API and does not perform live routing.
   it after the gate walk. It is inside the bound decision, not beside it:
   `decision-sha256` covers exactly what the worker is given, and the
   dispatcher's comparison with a fresh decision refuses an edited Brief. The
-  Brief is validated before it is emitted (spec-v2 §14). The mock payload does
+  Brief is validated before it is emitted (spec-v2 §14).
+  Every brief-, policy- or reply-derived string that `route.py --brief` and
+  `dispatch.py` print (gate reasons, task, category, workspace, candidate
+  and profile ids, error and `REFUSED` text, child refusals, the mock's
+  reply) goes through `brief_route.shown()`. That function escapes every
+  non-printable character (newline, CR, NEL, U+2028/9, ESC and other
+  controls), so input cannot forge an output line or drive the terminal.
+  The printed Brief is ASCII JSON. The mock payload does
   not carry the Brief yet. Without `--brief` the output is
   unchanged.
 - `python3 hosts/grok/mock_xai.py --log mock.jsonl --port-file port`, then

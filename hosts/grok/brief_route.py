@@ -68,6 +68,14 @@ def _load_patterns():
 SECRET_PATTERNS = _load_patterns()
 
 
+def shown(text) -> str:
+    """Text safe to print on one line: every non-printable character (line and paragraph separators, CR,
+    NEL, escape and other controls, lone surrogates) as its Python escape, so brief or policy text cannot
+    forge an output line or drive the terminal."""
+    return "".join(ch if ch.isprintable() else ch.encode("unicode_escape", "backslashreplace").decode("ascii")
+                   for ch in str(text))
+
+
 def canonical(obj) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -851,8 +859,9 @@ def decision_lines(dec: dict) -> list[str]:
                                          else f"gate {r['first-failing-gate']}: {r['reason']}"))
     if dec.get("brief"):
         lines.append("Brief (spec-v2 §10.1):")
-        lines.extend(json.dumps(dec["brief"], indent=2, ensure_ascii=False).splitlines())
-    return lines
+        # ASCII JSON: every control and non-ASCII character is a \u escape, and the text parses back unchanged
+        lines.extend(json.dumps(dec["brief"], indent=2, ensure_ascii=True).splitlines())
+    return [shown(x) for x in lines]  # brief- and policy-derived text, one line each
 
 
 def load_brief(path: Path) -> dict:
