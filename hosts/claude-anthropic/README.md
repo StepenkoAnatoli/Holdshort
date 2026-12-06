@@ -38,7 +38,9 @@ Every paid run needs the owner's explicit go, each time.
     - integer microdollars;
     - the prompt upper bound and `PRICE_MARGIN` (1.25);
     - the hash-chained, `flock`ed ledger;
-    - `STOP_AT_USD` $4.50 and `HARD_CAP_USD` $5.00.
+    - `STOP_AT_USD` $4.50 and `HARD_CAP_USD` $5.00. These bound the spend recorded in **one ledger**, so they hold
+      per account: up to $4.50 on the Anthropic ledger and, separately, up to $4.50 on the OpenRouter ledger, $9.00
+      for one user in all (break test of #192, H-7; the owner decides whether a joint cap is wanted).
 
 ## Guarantees (each tested in `tools/test_claude_anthropic.py`)
 
@@ -67,8 +69,12 @@ Every paid run needs the owner's explicit go, each time.
   - `dispatch.py --real` uses only that file for a Claude decision. A given `--spend-ledger` must be that file; the
     other account's ledger or any other path is refused (C7d).
   - The replay ledger (`grok/decisions-used.txt`) is one per user for both providers.
-  - Reservations also carry `"account": "anthropic-api"`. A Claude call refuses a ledger with any other account's
-    entry, and an OpenRouter call refuses an Anthropic ledger (A6, C7d).
+  - Reservations also carry `"account": "anthropic-api"`. A Claude call (`claude_anthropic.chat()`) refuses a
+    ledger with any other account's entry, and `dispatch.py` refuses to put an OpenRouter call into an Anthropic
+    ledger (A6, C7d). `hosts/grok/openrouter.py`'s `chat()` itself does not check the account (it is pinned by
+    PROTOCOL-66): a direct caller that passes the Anthropic ledger to it, such as the calibration runner given that
+    path, writes OpenRouter entries there, after which Claude calls refuse that ledger until it is repaired (break
+    test of #192, H-5).
   - The `smoke` CLI uses the same per-user ledger by default and refuses another path.
 - **Key.** It is read only inside `chat()`: `ANTHROPIC_API_KEY` first, then `Antropic_API`. It is sent only in
   `x-api-key` by the adapter, with `anthropic-version: 2023-06-01`. It is never logged: logs say
