@@ -780,7 +780,7 @@ test('one run at a time per trace: a run that meets another run\'s lock waits, t
   assert.deepEqual(seqs, ['1 decision', '2 dispatch'], 'one dispatch, and the ledger reads');
   assert.ok(!existsSync(lockFile), 'released after dispatch');
   // a stale lock (a run killed while holding it) fails closed for every command, writes nothing and is left as it is
-  const stale = `${JSON.stringify({ pid: 999999, command: 'decide', since: '2026-10-17T18:00:00Z', token: 'x' })}\n`;
+  const stale = `${JSON.stringify({ pid: 999999, command: 'decide', since: '2026-10-17T18:00:00Z', owner: 'x' })}\n`;
   writeFileSync(lockFile, stale);
   const kept = ledger();
   const o = outcome({ 'task-id': 'pl-1', 'original-brief-fingerprint': d.briefFingerprint });
@@ -810,7 +810,7 @@ test('one run at a time per trace: a run that meets another run\'s lock waits, t
   assert.ok(!existsSync(lockFile), 'released after a failed append');
   assert.equal(recordOutcome(o, opts).seq, 3);
   // only this run's own lock is removed: one the lead removed while it ran, and another run took, is left
-  const theirs = `${JSON.stringify({ pid: 999998, command: 'dispatch', since: NOW, token: 'theirs' })}\n`;
+  const theirs = `${JSON.stringify({ pid: 999998, command: 'dispatch', since: NOW, owner: 'theirs' })}\n`;
   let swapped = false;
   const swap = (orig) => (path, ...rest) => {
     const text = orig(path, ...rest);
@@ -821,12 +821,12 @@ test('one run at a time per trace: a run that meets another run\'s lock waits, t
   assert.equal(readFileSync(lockFile, 'utf8'), theirs, "another run's lock is left");
   rmSync(lockFile);
   // the limit of that check (GPT review of #193, round 7: F1): node:fs has no atomic compare-and-remove, so a lock
-  // removed by hand and retaken between the holder's read of its token and its unlink is removed with it. Removing a
+  // removed by hand and retaken between the holder's read of its owner id and its unlink is removed with it. Removing a
   // lock a run still holds is unsupported, and the refusal says so; this pins the documented behaviour
   let raced = false;
   const between = (orig) => (path, ...rest) => {
     const text = orig(path, ...rest);
-    if (!raced && String(path) === lockFile && JSON.parse(text).token !== 'theirs') { raced = true; rmSync(lockFile); writeFileSync(lockFile, theirs); }
+    if (!raced && String(path) === lockFile && JSON.parse(text).owner !== 'theirs') { raced = true; rmSync(lockFile); writeFileSync(lockFile, theirs); }
     return text;
   };
   withFs({ readFileSync: between }, () => status('pl-1', opts), { lockToo: true });
@@ -909,7 +909,7 @@ test('one run at a time per trace, through the command line: two dispatches of o
   }
   // a run that meets the lock waits: the lock is removed while it waits, and it records
   const trace = tmp();
-  writeFileSync(join(trace, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, token: 'x' })}\n`);
+  writeFileSync(join(trace, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`);
   const waiting = go(['decide', writeJson(req({ taskId: 'pc-2' })), '--trace', trace]);
   await new Promise((r) => setTimeout(r, 400));
   assert.ok(!existsSync(join(trace, 'ledger.jsonl')), 'nothing recorded while the lock is held');
@@ -918,6 +918,29 @@ test('one run at a time per trace, through the command line: two dispatches of o
   assert.equal(r.code, 0, r.stderr);
   assert.deepEqual(readLedger(trace).map((x) => `${x.seq} ${x.kind}`), ['1 decision']);
   assert.ok(!existsSync(join(trace, 'route.lock')));
+});
+
+// second break test of #193 (at 56ce0ac): each case below was reproduced against that commit. H1 is in the host-policy-10
+// contracts test, H5's trace folder under a file in the Gate 1 test; H6 and H12 are README limits; H10 and H13 are reported
+test('second break test of #193 (H2, H3): the lock holds no credential-shaped line, and git ignores it', () => {
+  // H2: the lock's own line, read while a command holds it, is checked like every line route.mjs writes. Its owner id was
+  // a field named token, and a key-assignment line is what tools/check_secrets.py refuses in any tracked file
+  const trace = tmp();
+  run(req({ taskId: 'bt-1' }), { traceDir: trace });
+  let held = null;
+  const peek = (orig) => (path, ...rest) => {
+    if (held === null && String(path) === join(trace, 'ledger.jsonl')) held = orig(join(trace, 'route.lock'), 'utf8');
+    return orig(path, ...rest);
+  };
+  withFs({ readFileSync: peek }, () => dispatch('bt-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW }));
+  assert.match(held, /^\{"pid":\d+,"command":"dispatch","since":"[^"]+","owner":"\d+-\d+-[0-9a-z]+"\}\n$/);
+  assert.deepEqual(held.split('\n').flatMap(route.secretClassesOf), [], 'no line of the lock is credential-shaped');
+  // H3: the lock stands in the committed trace while a command runs, and a run killed leaves it there: git ignores it, so
+  // git add -A, git stash -u and git clean -fd neither commit it nor take it from under a run
+  const repo = join(HERE, '..', '..');
+  assert.ok(readFileSync(join(repo, '.gitignore'), 'utf8').split('\n').includes('route.lock'), '.gitignore names route.lock');
+  const ignored = spawnSync('git', ['-C', repo, 'check-ignore', '-q', join('hosts', 'claude-code', 'trace', 'route.lock')]);
+  if (!ignored.error && ignored.status !== 128) assert.equal(ignored.status, 0, 'git ignores trace/route.lock');
 });
 
 test('Gate 3: a loaded frozen copy edited in memory is read structurally; the content decides, at every decision (break test of #193: H12)', () => {

@@ -818,10 +818,11 @@ const ledgerPath = (traceDir) => join(traceDir, 'ledger.jsonl');
 // A run killed while holding it leaves it: the next runs refuse rather than guess whether its owner is dead, and the
 // lead removes it once no run is in progress. Removing a lock a run still holds is unsupported: it lets two runs write
 // the trace (see unlock). A reader (status, the usage summary) of a trace that does not exist takes no lock and creates
-// nothing; a writer removes the folders the lock created when nothing was written into them. Limits: the lock is as
-// atomic as the filesystem's exclusive create (not on network filesystems without it); a reader needs write access to
-// an existing trace; a run waits with Atomics.wait, which blocks the thread, so a library caller blocks up to
-// LOCK_WAIT_MS
+// nothing; a writer removes the folders the lock created when nothing was written into them. The lock holds the run's
+// pid, command, start time and an owner id (pid, time, random letters): no line of it is credential-shaped, as no line
+// of any file route.mjs writes is (second break test: H2, a field named token was). Limits: the lock is as atomic as the
+// filesystem's exclusive create (not on network filesystems without it); a reader needs write access to an existing
+// trace; a run waits with Atomics.wait, which blocks the thread, so a library caller blocks up to LOCK_WAIT_MS
 export const LOCK_NAME = 'route.lock';
 export const LOCK_WAIT_MS = 10000;
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -832,14 +833,14 @@ function lockHolder(path) {
   } catch { /* described as unreadable */ }
   return 'unreadable';
 }
-// the holder removes its lock when its token is still in it: a lock the lead removed by hand while the run held it,
+// the holder removes its lock when its owner id is still in it: a lock the lead removed by hand while the run held it,
 // and another run then took, is left. That narrows the harm of removing a held lock and does not close it (GPT review
 // of #193, round 7): node:fs has no atomic compare-and-remove, so a lock removed and retaken between this read and the
 // unlink is removed too. Removing a lock a run still holds is therefore unsupported, and the refusal says so. Returns
 // null when the lock is gone, else why it stands
-function unlock(path, token) {
+function unlock(path, owner) {
   try {
-    if (JSON.parse(readFileSync(path, 'utf8'))?.token !== token) return null;
+    if (JSON.parse(readFileSync(path, 'utf8'))?.owner !== owner) return null;
     unlinkSync(path);
     return null;
   } catch (e) {
@@ -872,7 +873,7 @@ function withTraceLock(traceDir, command, fn, { waitMs = LOCK_WAIT_MS, reader = 
     made = mkdirSync(traceDir, { recursive: true });
   }
   const path = join(traceDir, LOCK_NAME);
-  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const owner = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const deadline = Date.now() + waitMs;
   let fd;
   for (;;) {
@@ -898,7 +899,7 @@ function withTraceLock(traceDir, command, fn, { waitMs = LOCK_WAIT_MS, reader = 
     }
   }
   let failure = null;
-  try { writeFileSync(fd, `${JSON.stringify({ pid: process.pid, command, since: new Date().toISOString(), token })}\n`); } catch (e) { failure = e; }
+  try { writeFileSync(fd, `${JSON.stringify({ pid: process.pid, command, since: new Date().toISOString(), owner })}\n`); } catch (e) { failure = e; }
   try { closeSync(fd); } catch (e) { failure ??= e; }
   if (failure !== null) {
     // the lock was created and not written: it is this run's, and one left behind is named (GPT review of #193, round 7)
@@ -911,12 +912,12 @@ function withTraceLock(traceDir, command, fn, { waitMs = LOCK_WAIT_MS, reader = 
   try {
     result = fn();
   } catch (e) {
-    const left = unlock(path, token);
+    const left = unlock(path, owner);
     removeMade(traceDir, made);
     if (left && e instanceof RouterError) throw new RouterError(e.code, `${e.message}; ${LOCK_NAME} ${left}: remove it before the next run`);
     throw e;
   }
-  const left = unlock(path, token);
+  const left = unlock(path, owner);
   removeMade(traceDir, made);
   if (left) throw new RouterError(4, `the command finished, but ${LOCK_NAME} ${left}: remove it before the next run`);
   return result;
