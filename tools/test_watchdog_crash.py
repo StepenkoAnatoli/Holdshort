@@ -337,6 +337,9 @@ After the break test of #179 at 3667ff0 (its contract probes on that delta; test
     member that forked between the listing and the read (B3 passed with a fork-hopper running, H2), and the
     docstrings said no kill was sent where a blind /proc sent one (H3). Under a policy that traps kill(2), B3 fails
     again (-31): a failure there, never a pass
+  - a process of the group whose main thread has ended alone counts as live while any of its threads is (read from
+    /proc/<pid>/task), as production's own scan does: as uid 1000, a setuid-root process the control left, whose
+    main thread had ended, was neither reached by the kill nor seen by the check, and B3 passed with it running (H1)
 """
 from __future__ import annotations
 
@@ -1442,6 +1445,17 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 return f"/proc is mounted with hidepid={hidepid[0]}, which hides or locks other users' processes"
             return None
 
+        def thread_live(name):  # whether a thread of process NAME has not ended; a refused read raises to the caller
+            for tid in os.listdir(f"/proc/{name}/task"):
+                try:
+                    with open(f"/proc/{name}/task/{tid}/stat", "rb") as f:
+                        stat = f.read()
+                except (FileNotFoundError, ProcessLookupError):  # that thread is gone
+                    continue
+                if stat[stat.rindex(b")") + 2:].split()[0] not in (b"Z", b"X"):
+                    return True
+            return False
+
         def live_members(pgid):  # the group's live processes from /proc (a zombie is not one), and why may be short
             try:
                 names = os.listdir("/proc")
@@ -1455,12 +1469,15 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                             stat = f.read()
                         state, _, pgrp = stat[stat.rindex(b")") + 2:].split()[:3]
                         pgrp = int(pgrp)
+                        # a process whose main thread ended alone reads Z in its stat while another thread runs on:
+                        # it is live while any of its threads is (the break test of 3667ff0, H1)
+                        live = pgrp == pgid and (state not in (b"Z", b"X") or thread_live(name))
                     except (FileNotFoundError, ProcessLookupError):  # gone meanwhile
                         continue
                     except (OSError, ValueError):  # refused, or not a stat line: it could be one of the group's
                         unreadable.append(int(name))
                         continue
-                    if pgrp == pgid and state not in (b"Z", b"X"):
+                    if live:
                         found.append(int(name))
             return found, (f"/proc refused to show processes {unreadable[:10]}" if unreadable else None)
 
