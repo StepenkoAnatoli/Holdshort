@@ -312,6 +312,14 @@ After the break test of #179 at e7eff8b (its contract probes on that delta; test
     USER_NOTIF), and with the filter's TRAP made ALLOW B3 skipped there, outside CI's watchdog job (H4). The two cannot
     be told apart from a tracer's hold, so the stall stays an unmet prerequisite; the message and the test's comment
     name the limit, next to the errno policy's
+
+After GPT's twentieth review of #179 (test code only):
+  - an empty /proc listing shows an empty group only where /proc can show every process of this case's PID
+    namespace: /proc/self names this process, the proc mount on /proc has no hidepid option, and every
+    /proc/<pid>/stat listed can be read; otherwise the group cannot be shown empty, an unmet prerequisite. With
+    hidepid=invisible (the root process not listed) and hidepid=noaccess (its stat refused, read as gone), a
+    setuid-root sleeper the control left, as uid 1000, ran on and B3 passed. run_bounded's docstring also gives the
+    file limit's condition: a child with CAP_SYS_RESOURCE can raise it (not shown here)
 """
 from __future__ import annotations
 
@@ -1346,25 +1354,32 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         a live process in the group (the child at its timeout, or what it left): with nothing left, this case makes no
         kill(2) call, so a policy that traps kill(2) does not end it there, as it did not before the group kill (the
         break test of e7eff8b, H3: B3 failed with -31 where c6aead8 passed); with something left, it still would, and
-        B3 fails. The child's exit is seen without
-        reaping it (waitid with WNOWAIT): until it is reaped, its pid, and with it the group's id, cannot name another
-        process or group, so the group signal reaches only the child's own group; the child is reaped after it. Then
-        the group is shown empty, not assumed so from the kill's result: kill(2) on a group succeeds when it reaches any
-        member, the child's own zombie included, so a member it may not signal (a setuid program the child started)
-        ran on unseen, and an ESRCH answered by a sandbox read as nothing left (the break test of e7eff8b, H1 and H2
-        on the delta). /proc is read, while the child is still unreaped, until the group holds no live process, for
-        at most 10 s. A descendant that left the group (setsid or setpgid of its own) is not reached: only a PID
-        namespace or a cgroup bounds that.
+        B3 fails. The child's exit is seen without reaping it (waitid with WNOWAIT): until it is reaped, its pid, and
+        with it the group's id, cannot name another process or group, so the group signal reaches only the child's own
+        group; the child is reaped after it. Then the group is shown empty, not assumed so from the kill's result:
+        kill(2) on a group succeeds when it reaches any member, the child's own zombie included, so a member it may not
+        signal (a setuid program the child started) ran on unseen, and an ESRCH answered by a sandbox read as nothing
+        left (the break test of e7eff8b, H1 and H2 on the delta). /proc is read, while the child is still unreaped,
+        until the group holds no live process, for at most 10 s. A descendant that left the group (setsid or setpgid
+        of its own) is not reached: only a PID namespace or a cgroup bounds that.
+
+        An empty listing shows an empty group only where /proc shows every process of this case's PID namespace:
+        /proc/self names this process (not another namespace's /proc), the proc mount on /proc has no hidepid option
+        (which hides or locks other users' processes from this case), and every /proc/<pid>/stat listed can be read
+        (an LSM may refuse one). Where any of the three fails, the group cannot be shown empty, an unmet prerequisite:
+        with hidepid=invisible or hidepid=noaccess, a setuid-root sleeper the control left (as uid 1000) ran on and B3
+        passed (GPT's twentieth review).
 
         Returns (returncode, stdout, stderr, timed_out, refused): returncode is None when the child ran past SECONDS,
         and timed_out is then its TimeoutExpired (else None); refused says why the group is not shown empty (the kill
-        refused, a live process left in it, or a /proc that does not show this case's processes), or is None. Either
-        way the callers treat it as an unmet prerequisite of their own, never as a clean end (GPT's seventeenth
-        review). Each output is
-        its last 64 KiB, and each output file is bounded too: the child and what it starts write at most 1 MiB to any
-        one file (this case's RLIMIT_FSIZE, soft and hard, inherited: a write beyond it fails with EFBIG, or SIGXFSZ
-        ends a writer that does not ignore it), so a flood fills neither this case's memory nor a file of its (GPT's
-        seventeenth and eighteenth reviews). A child whose kill was refused may run on, unreaped."""
+        refused, a live process left in it, or a /proc that cannot show every process), or is None. Either way the
+        callers treat it as an unmet prerequisite of their own, never as a clean end (GPT's seventeenth review). Each
+        output is its last 64 KiB, and each output file is bounded too: the child and what it starts write at most
+        1 MiB to any one file (this case's RLIMIT_FSIZE, soft and hard, inherited: a write beyond it fails with EFBIG,
+        or SIGXFSZ ends a writer that does not ignore it), so a flood fills neither this case's memory nor a file of
+        its (GPT's seventeenth and eighteenth reviews). That holds for a child without CAP_SYS_RESOURCE: one with it (a
+        test run as real root, or a setuid program the control starts) can raise the hard limit; not shown here, as
+        the break test's root lacked the capability. A child whose kill was refused may run on, unreaped."""
         import tempfile
 
         def ended(pid, deadline):
@@ -1385,26 +1400,44 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             f.seek(max(0, size - limit))
             return f.read().decode(errors="replace")
 
-        def live_members(pgid):  # the group's live processes, from /proc (a zombie is not one)
-            found = []
+        def proc_blind():  # why /proc may not show every process of this case's PID namespace, or None
+            if os.readlink("/proc/self") != str(os.getpid()):
+                return "this /proc is another PID namespace's"
+            with open("/proc/self/mountinfo") as f:
+                mounts = [line.partition(" - ") for line in f.read().splitlines()]
+            opts = [after.split()[2] for before, _, after in mounts
+                    if before.split()[4] == "/proc" and after.split()[0] == "proc"]
+            if not opts:
+                return "no proc filesystem is mounted on /proc"
+            hidepid = [o.split("=", 1)[1] for o in opts[-1].split(",") if o.startswith("hidepid=")]  # the top mount's
+            if hidepid and hidepid[0] not in ("0", "off"):
+                return f"/proc is mounted with hidepid={hidepid[0]}, which hides or locks other users' processes"
+            return None
+
+        def live_members(pgid):  # the group's live processes from /proc (a zombie is not one), and the unreadable pids
+            found, unreadable = [], []
             for name in os.listdir("/proc"):
                 if name.isdigit():
                     try:
                         with open(f"/proc/{name}/stat", "rb") as f:
                             stat = f.read()
-                    except OSError:  # gone meanwhile
+                    except (FileNotFoundError, ProcessLookupError):  # gone meanwhile
+                        continue
+                    except OSError:  # refused: it could be one of the group's
+                        unreadable.append(int(name))
                         continue
                     state, _, pgrp = stat[stat.rindex(b")") + 2:].split()[:3]
                     if int(pgrp) == pgid and state not in (b"Z", b"X"):
                         found.append(int(name))
-            return found
+            return found, unreadable
 
         with tempfile.TemporaryFile() as child_out, tempfile.TemporaryFile() as child_err:
             child = subprocess.Popen(argv, stdout=child_out, stderr=child_err, start_new_session=True)
             exited, in_time = ended(child.pid, time.monotonic() + seconds)
-            proc_ours = os.readlink("/proc/self") == str(os.getpid())  # else another PID namespace's /proc
+            blind = proc_blind()
+            members, unreadable = live_members(child.pid)
             refused = None
-            if not proc_ours or live_members(child.pid):  # the child at its timeout, or what it left in its group
+            if blind or members or unreadable:  # the child at its timeout, what it left in its group, or not known
                 try:
                     os.killpg(child.pid, signal.SIGKILL)
                 except ProcessLookupError:
@@ -1414,13 +1447,21 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             timed_out = None if in_time else subprocess.TimeoutExpired(argv, seconds)
             if not exited:
                 exited, _ = ended(child.pid, time.monotonic() + 10)  # bounded: after a refused kill it may never end
-            if not proc_ours:  # its ids are not ours
-                left = "this /proc does not show this case's processes, so its group cannot be shown empty"
-            else:  # still unreaped, so the group's id is the child's own; bounded, as a member may never end
-                deadline = time.monotonic() + 10
-                while (members := live_members(child.pid)) and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                left = members and f"its group still held live processes {members} after the kill"
+            # still unreaped, so the group's id is the child's own; bounded, as a member may never end
+            deadline = time.monotonic() + 10
+            while True:
+                members, unreadable = live_members(child.pid)
+                if not members or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.01)
+            if blind:
+                left = f"{blind}, so its group cannot be shown empty"
+            elif members:
+                left = f"its group still held live processes {members} after the kill"
+            elif unreadable:
+                left = f"/proc refused to show processes {unreadable[:10]}, so its group cannot be shown empty"
+            else:
+                left = None
             if left:
                 refused = f"{refused}; {left}" if refused else left
             if exited:
@@ -1974,9 +2015,10 @@ class GroupIdReuse(unittest.TestCase):
         # H4); under an outer seccomp notifier on it that is never answered, the probe stalls after its marker as
         # under a tracer (the break test of e7eff8b, H4).
         # B3's own cleanup is a prerequisite too: when the control's or the probe's group is not shown empty after its
-        # kill (the kill refused, or a live process left in the group), what that child left may run on, and B3
-        # skips, or fails with the variable (GPT's seventeenth review; the break test of e7eff8b, H1 and H2). The two
-        # checks above still apply to what the probe showed before its group was found not empty.
+        # kill (the kill refused, a live process left in the group, or a /proc that cannot show every process: another
+        # namespace's, mounted with hidepid, or refusing a process's stat), what that child left may run on, and B3
+        # skips, or fails with the variable (GPT's seventeenth and twentieth reviews; the break test of e7eff8b, H1
+        # and H2). The two checks above still apply to what the probe showed before its group was found not empty.
         probe = r.get("trap_probe") or {}
         went_through = (probe.get("marker"), probe.get("returncode")) == ("opened", 0)
         trapped_early = (probe.get("marker"), probe.get("returncode")) == ("", -int(signal.SIGSYS))
