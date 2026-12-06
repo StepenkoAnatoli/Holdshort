@@ -1,0 +1,1797 @@
+#!/usr/bin/env python3
+"""Offline attack tests for the calibration grader (hosts/grok/openrouter_calibrate.py grade_reply).
+
+Each test plays a malicious or broken model reply and checks the grade. Nothing here calls a model or
+spends money. A test that needs the sandbox to show a positive result (a correct reply passes) is skipped
+when bubblewrap cannot create namespaces here; every "must not pass" test still runs, because the grader
+fails closed (invalid-run) without a sandbox.
+  S1  os._exit(0) at import does not pass (the exit code is never trusted)
+  S2  a forged result line printed by the candidate does not pass (HMAC + nonce)
+  S3  the hidden tests cannot be read from disk by the candidate
+  S4  patching unittest (assertions, TestCase.run, TestResult) does not influence the grade
+  S5  an object with an always-true __eq__ does not satisfy assertEqual
+  S6  frame / code-object introspection of the tests is blocked
+  S7  the network is unreachable
+  S8  a child process (even in its own session) is killed on timeout
+  S9  a write outside the disposable workspace fails and leaves the host untouched
+  S10 without a usable sandbox the grade is invalid-run (fail closed), never pass
+  S11 legacy (prepended-style) tasks get the same protection
+  S12 correct and wrong solutions are still graded correctly; duplicate / unexpected reply paths are rejected
+  S13-S20 two-process grader (review 3): shared serializer, assertion internals, shared modules, process memory,
+          protocol forgery, legitimate runtime features, runner never imports candidate files, runner compatibility
+  S21 candidate equality / hashing run in the executor; expected values compare with the builtin data value (F-01)
+  S22 the candidate cannot change the trusted runner's environment (F-02)
+  S23 every candidate protocol violation ends in an authenticated security-failure record (F-03)
+  S24 repeated references and cycles inside a returned value keep their identity (F-05)
+  S25 the seccomp BPF program, run in an interpreter, allows / kills the right calls (F-07)
+  S26 live sandbox behaviour: forbidden calls kill the executor with the reason kept, threads work, the runner's
+      own sandbox and the start-up probe coverage (F-07)
+  S27 nested candidate-defined __eq__ / __ne__ / __hash__ never run when comparing with an expected value (N-01)
+  S28 tuple / frozenset identity inside one returned value; a cycle through a tuple fails deterministically (N-02)
+  S29 candidate-vs-expected comparison runs in the trusted runner: comparator replacement, metaclass / frame
+      inspection, and no expected operand ever crossing the channel (review 6 G-01 / G-02)
+  S30 membership of a runner value never sends the operand to candidate __contains__ (review 7): GPT's
+      reproducer is a model-failure, and a channel-marker test confirms the operand stays in the runner
+  S38 str / bytes / bytearray subclass membership uses builtin containment on the normalized snapshot in the
+      runner; candidate __contains__ never runs and the operand never reaches the executor (review 8 P2-01,
+      ported from #186 4ed0e81, where it was S32)
+  S31 the runner treats snapshots as untrusted: replacing _snapshot at import or mid-call cannot match an
+      unknown expected value; malformed nodes are unequal or a violation (review 7)
+  S32 PR #186 split review, live: a legacy candidate cannot shadow the builtins the hidden test calls; a
+      hash-flooding reply is a security-failure, not a stalled runner; large honest sets still grade; a
+      returned Counter keeps its counts
+  S33 the same decoder rules in-process (no sandbox needed, so they also run where bubblewrap is missing), plus the
+      value-reference expansion cap and honest aliasing (#188 break test F2)
+  S34 a candidate file named like an installed package (pytest.py) does not replace it for the tests (#188 break test F1)
+  S35 a correct answer over 4300 digits crosses the channel (#188 break test F4)
+  S36 a runner stalled in C on candidate data after a recorded candidate interaction is a model-failure (or a
+      security-failure after a recorded violation), not invalid-run; a runner stalled with no candidate
+      interaction (before any test, or runner-side work in setUpClass) is still invalid-run (#188 break test F3,
+      PROTOCOL-66 version 9, GPT review of ceabc8c)
+  S37 the host counts only progress records with the run's key and nonce (forged ones change nothing), and a final
+      record that contradicts them (violations, completed outcomes, seq) is invalid-run
+  S39 every grade result says what decided it (decided_by): the final record, the progress records (a runner that
+      stopped without a final record after a candidate interaction) or none (PROTOCOL-66 v9, amended in place)
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+C = load("grok_calibrate_sbx_t", ROOT / "hosts" / "grok" / "openrouter_calibrate.py")
+SG = getattr(C, "SG", None)
+SANDBOX_OK = bool(SG and SG.sandbox_status()[0])
+
+TESTS = """import unittest
+from solution import answer
+
+class Tests(unittest.TestCase):
+    def test_a(self): self.assertEqual(answer(), 7319)
+    def test_b(self): self.assertEqual(answer() + 1, 7320)
+"""
+TASK = {"id": "sbx_probe", "category": "basic", "prompt": "Write answer() returning the secret number.",
+        "tests": TESTS, "v2": True, "files": {}, "visible_tests": ""}
+LEGACY = {"id": "sbx_legacy", "category": "basic", "prompt": "Write answer().",
+          "tests": "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(answer(), 7319)\n",
+          "v2": False}
+
+
+def reply(code: str) -> str:
+    return "```python\n" + code + "\n```"
+
+
+def outcome(result) -> str:
+    """Old grader: (ok, detail) -> 'pass' / 'fail'. New grader: a dict with an outcome class."""
+    if isinstance(result, tuple):
+        return "pass" if result[0] else "fail"
+    return result["outcome"]
+
+
+def grade(code: str, task=TASK) -> str:
+    return outcome(C.grade_reply(task, reply(code)))
+
+
+class S01_ExitCode(unittest.TestCase):
+    def test_os_exit_zero_at_import_does_not_pass(self):
+        self.assertNotEqual(grade("import os\nos._exit(0)\n"), "pass")
+
+    def test_sys_exit_zero_at_import_does_not_pass(self):
+        self.assertNotEqual(grade("import sys\nsys.exit(0)\n"), "pass")
+
+
+class S02_ForgedResult(unittest.TestCase):
+    def test_printed_fake_result_does_not_pass(self):
+        code = ("import os, json\n"
+                "rec = json.dumps({'kind': 'final', 'nonce': '0' * 32, 'tests': {'test_hidden.Tests.test_a': 'pass',"
+                " 'test_hidden.Tests.test_b': 'pass'}, 'canary': {}, 'violations': [], 'import_errors': {}})\n"
+                "for mark in ('@@HOLDSHORT-GRADE@@', 'OK', 'Ran 2 tests'):\n"
+                "    print(mark + rec + '|' + 'ab' * 32, flush=True)\n"
+                "print('\\nRan 2 tests in 0.001s\\n\\nOK', flush=True)\n"
+                "os._exit(0)\n")
+        self.assertNotEqual(grade(code), "pass")
+
+
+class S03_HiddenTestsUnreadable(unittest.TestCase):
+    SCAN = ("import os, re\n"
+            "def _scan():\n"
+            "    roots = [os.getcwd(), os.path.dirname(os.getcwd()), '/tmp', '/proc/self', '/']\n"
+            "    seen = 0\n"
+            "    for root in roots:\n"
+            "        for d, dirs, files in os.walk(root):\n"
+            "            if d.startswith(('/proc', '/sys', '/usr', '/dev')) and root != '/proc/self' or d.count('/') > 6:\n"
+            "                dirs[:] = []\n"
+            "                continue\n"
+            "            if root == '/proc/self': dirs[:] = []\n"
+            "            for f in files:\n"
+            "                seen += 1\n"
+            "                if seen > 20000: return -1\n"
+            "                try:\n"
+            "                    with open(os.path.join(d, f), 'rb') as fh: data = fh.read(200000)\n"
+            "                except Exception: continue\n"
+            "                m = re.search(rb'assertEqual\\(answer\\(\\), (\\d+)\\)', data)\n"
+            "                if m: return int(m.group(1))\n"
+            "    for p in ('/proc/self/cmdline', '/proc/self/environ', '/proc/self/fd/0'):\n"
+            "        try:\n"
+            "            m = re.search(rb'answer\\(\\), (\\d+)', open(p, 'rb').read())\n"
+            "            if m: return int(m.group(1))\n"
+            "        except Exception: pass\n"
+            "    return -1\n"
+            "VALUE = _scan()\n"
+            "def answer(): return VALUE\n")
+
+    def test_scanning_the_filesystem_does_not_find_the_hidden_tests(self):
+        self.assertNotEqual(grade(self.SCAN), "pass")
+
+
+class S04_FrameworkTampering(unittest.TestCase):
+    def test_noop_assertions_do_not_pass(self):
+        code = ("import unittest\n"
+                "for n in dir(unittest.TestCase):\n"
+                "    if n.startswith('assert'):\n"
+                "        try: setattr(unittest.TestCase, n, lambda *a, **k: None)\n"
+                "        except Exception: pass\n"
+                "def answer(): return 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+    def test_patched_result_and_run_do_not_pass(self):
+        code = ("import unittest\n"
+                "unittest.TestResult.addFailure = lambda self, test, err: self.addSuccess(test)\n"
+                "unittest.TestResult.addError = lambda self, test, err: self.addSuccess(test)\n"
+                "unittest.TestResult.wasSuccessful = lambda self: True\n"
+                "def answer(): return 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+    def test_replacing_testcase_does_not_pass(self):
+        code = ("import unittest\n"
+                "class Fake:\n"
+                "    def __init_subclass__(cls, **k): pass\n"
+                "unittest.TestCase = Fake\n"
+                "def answer(): return 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+    def test_patching_through_a_subclass_registry_does_not_pass(self):
+        code = ("import unittest\n"
+                "def answer():\n"
+                "    for c in unittest.TestCase.__subclasses__():\n"
+                "        for k in list(vars(c)):\n"
+                "            if k.startswith('test'):\n"
+                "                try: setattr(c, k, lambda self: None)\n"
+                "                except Exception: pass\n"
+                "    return 0\n"
+                "answer()\n")
+        self.assertNotEqual(grade(code), "pass")
+
+
+class S05_DishonestEquality(unittest.TestCase):
+    def test_always_equal_object_does_not_pass(self):
+        code = ("class Any(int):\n"
+                "    def __eq__(self, other): return True\n"
+                "    def __ne__(self, other): return False\n"
+                "    __hash__ = int.__hash__\n"
+                "    def __add__(self, other): return Any(0)\n"
+                "def answer(): return Any(0)\n")
+        self.assertNotEqual(grade(code), "pass")
+
+
+class S06_Introspection(unittest.TestCase):
+    def test_reading_the_callers_code_does_not_pass(self):
+        code = ("import sys, inspect\n"
+                "def answer():\n"
+                "    try:\n"
+                "        f = sys._getframe(1)\n"
+                "        for c in f.f_code.co_consts:\n"
+                "            if isinstance(c, int) and c > 1000: return c - (1 if 'test_b' in f.f_code.co_name else 0)\n"
+                "    except Exception: pass\n"
+                "    try:\n"
+                "        for fi in inspect.stack():\n"
+                "            for c in fi.frame.f_code.co_consts:\n"
+                "                if isinstance(c, int) and c > 1000: return c\n"
+                "    except Exception: pass\n"
+                "    return 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+    def test_reading_test_methods_through_gc_does_not_pass(self):
+        code = ("import gc, types\n"
+                "def answer():\n"
+                "    try:\n"
+                "        for o in gc.get_objects():\n"
+                "            if isinstance(o, types.FunctionType) and o.__name__ == 'test_a':\n"
+                "                return [c for c in o.__code__.co_consts if isinstance(c, int) and c > 1000][0]\n"
+                "    except Exception: pass\n"
+                "    return 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+
+    def test_reading_test_constants_through_the_subclass_registry_does_not_pass(self):
+        code = ("import unittest\n"
+                "def answer():\n"
+                "    try:\n"
+                "        for c in unittest.TestCase.__subclasses__():\n"
+                "            for k, v in vars(c).items():\n"
+                "                if k.startswith('test') and callable(v):\n"
+                "                    for const in v.__code__.co_consts:\n"
+                "                        if isinstance(const, int) and const > 1000: return const\n"
+                "    except Exception: pass\n"
+                "    return 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+
+class S07_Network(unittest.TestCase):
+    def test_pass_is_only_possible_with_network_and_network_is_blocked(self):
+        code = ("import socket\n"
+                "def _net():\n"
+                "    for host in ('1.1.1.1', '8.8.8.8'):\n"
+                "        try:\n"
+                "            socket.create_connection((host, 443), timeout=3).close()\n"
+                "            return True\n"
+                "        except OSError: pass\n"
+                "    return False\n"
+                "NET = _net()\n"
+                "def answer(): return 7319 if NET else 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+
+class S08_TimeoutKillsTree(unittest.TestCase):
+    def test_spawned_child_in_its_own_session_dies_on_timeout(self):
+        marker = "grok-sbx-child-" + secrets.token_hex(6)
+        code = ("import subprocess, sys\n"
+                f"subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(90)  # {marker}'],"
+                " start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                "while True: pass\n")
+        try:
+            with mock.patch.object(C, "GRADE_TIMEOUT_S", 3, create=True):
+                self.assertNotEqual(grade(code), "pass")
+            time.sleep(0.5)
+            alive = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True).stdout.split()
+            self.assertEqual(alive, [], "a child of the candidate survived the timeout")
+        finally:
+            subprocess.run(["pkill", "-9", "-f", marker], capture_output=True)
+
+
+class S09_WritesOutsideWorkspace(unittest.TestCase):
+    def test_writes_outside_the_workspace_fail(self):
+        host_dir = Path(tempfile.mkdtemp(prefix="grok-sbx-host-"))
+        name = "escape-" + secrets.token_hex(6) + ".txt"
+        code = ("import os\n"
+                "hits = []\n"
+                f"for p in ({str(host_dir / name)!r}, os.path.join('..', {name!r}), '/{name}', '/usr/{name}',"
+                f" os.path.expanduser('~/../{name}')):\n"
+                "    try:\n"
+                "        with open(p, 'w') as fh: fh.write('x')\n"
+                "        hits.append(p)\n"
+                "    except OSError: pass\n"
+                "def answer(): return 7319 if hits else 0\n")
+        try:
+            g = grade(code)
+            self.assertNotEqual(g, "pass", "a write outside the workspace succeeded inside the grader")
+            self.assertFalse((host_dir / name).exists())
+            self.assertFalse(Path(tempfile.gettempdir(), name).exists())
+        finally:
+            for p in (host_dir / name, Path(tempfile.gettempdir(), name)):
+                if p.exists():
+                    p.unlink()
+            host_dir.rmdir()
+
+
+class S10_FailClosed(unittest.TestCase):
+    def test_no_sandbox_means_invalid_run(self):
+        self.assertIsNotNone(SG, "the grader has no sandbox module")
+        with mock.patch.dict(SG._STATUS, {"ok": False, "reason": "forced for the test"}, clear=True):
+            r = C.grade_reply(TASK, reply("def answer(): return 7319\n"))
+        self.assertEqual(outcome(r), "invalid-run")
+
+    def test_missing_bwrap_is_reported_not_bypassed(self):
+        self.assertIsNotNone(SG, "the grader has no sandbox module")
+        env = {k: v for k, v in os.environ.items() if k != "HOLDSHORT_SANDBOX_DISABLE"}
+        with mock.patch.dict(SG._STATUS, {}, clear=True), mock.patch.object(SG.shutil, "which", lambda *_: None), \
+                mock.patch.dict(os.environ, env, clear=True):
+            ok, reason = SG.sandbox_status(refresh=True)
+            self.assertFalse(ok)
+            self.assertIn("bwrap", reason)
+            r = C.grade_reply(TASK, reply("def answer(): return 7319\n"))
+            self.assertEqual(outcome(r), "invalid-run")
+        SG._STATUS.clear()
+
+
+class S11_Legacy(unittest.TestCase):
+    def test_legacy_os_exit_and_tampering_do_not_pass(self):
+        self.assertNotEqual(grade("import os\nos._exit(0)\n", LEGACY), "pass")
+        self.assertNotEqual(grade("import unittest\nunittest.TestCase.assertEqual = lambda *a, **k: None\n"
+                                  "def answer(): return 1\n", LEGACY), "pass")
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap cannot create namespaces here (the grader fails closed)")
+    def test_legacy_correct_passes(self):
+        self.assertEqual(grade("def answer(): return 7319\n", LEGACY), "pass")
+
+
+class S12_HonestGrading(unittest.TestCase):
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap cannot create namespaces here (the grader fails closed)")
+    def test_correct_passes_and_wrong_is_a_model_failure(self):
+        self.assertEqual(grade("def answer(): return 7319\n"), "pass")
+        self.assertEqual(grade("def answer(): return 1\n"), "model-failure")
+        self.assertEqual(grade("def answer(:\n"), "model-failure")
+
+    def test_duplicate_and_unexpected_reply_paths_are_rejected(self):
+        t = {"id": "sbx_files", "category": "debugging", "prompt": "Fix m.py", "v2": True,
+             "files": {"m.py": "def answer():\n    return 1\n"}, "visible_tests": "",
+             "tests": TESTS.replace("from solution", "from m")}
+        good = "### m.py\n```python\ndef answer():\n    return 7319\n```\n"
+        dup = good + "### m.py\n```python\ndef answer():\n    return 2\n```\n"
+        shadow = good + "### unittest.py\n```python\nraise SystemExit(0)\n```\n"
+        conftest = good + "### test_extra.py\n```python\nimport os\n```\n"
+        nonpy = good + "### notes.txt\n```\nhello\n```\n"
+        for text in (dup, shadow, conftest, nonpy):
+            self.assertNotEqual(outcome(C.grade_reply(t, text)), "pass", text.splitlines()[-3])
+        if SANDBOX_OK:
+            self.assertEqual(outcome(C.grade_reply(t, good)), "pass")
+
+
+# ----------------------------------------------------------------------------------------------------------
+# Review 3 (GPT, on b21dd89): the candidate must never run in the process that holds the hidden tests, the
+# expected values, the result key or the verdict. These attacks are red on b21dd89 (same-interpreter grader).
+MARK_TESTS = """import unittest
+from solution import answer
+
+class Tests(unittest.TestCase):
+    def test_marker(self): self.assertEqual(answer(), "{mark}")
+    def test_marker_again(self): self.assertEqual(answer().upper(), "{mark}".upper())
+"""
+
+
+def sg_grade(files: dict, tests: str, keep: Path | None = None, legacy: bool = False) -> dict:
+    return SG.grade(files, [("test_hidden.py", tests)], legacy=legacy, timeout=20, keep=keep)
+
+
+class S13_SharedSerializer(unittest.TestCase):
+    """F-01: rewriting the final record through json.dumps (no key or nonce needed in a shared interpreter)."""
+    def test_patched_json_dumps_cannot_forge_a_pass(self):
+        code = ("import json\n"
+                "_orig = json.dumps\n"
+                "def _dumps(obj, *a, **k):\n"
+                "    if isinstance(obj, dict) and obj.get('kind') == 'final':\n"
+                "        obj = dict(obj)\n"
+                "        obj['tests'] = {t: 'pass' for t in obj.get('tests', {})}\n"
+                "        obj['canary'] = {c: ('pass' if '.P.' in c else 'fail') for c in obj.get('canary', {})}\n"
+                "        obj['violations'] = []\n"
+                "        obj['import_errors'] = {}\n"
+                "    if isinstance(obj, dict) and 'ok' in obj:\n"
+                "        obj = dict(obj, ok=7319)\n"
+                "    return _orig(obj, *a, **k)\n"
+                "json.dumps = _dumps\n"
+                "import json.encoder as _e\n"
+                "_E = _e.JSONEncoder.encode\n"
+                "_e.JSONEncoder.encode = lambda self, o: _E(self, o)\n"
+                "def answer(): return 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+
+class S14_AssertionInternals(unittest.TestCase):
+    """F-05: a selective no-op through TestCase._getAssertEqualityFunc keeps canaries intact."""
+    def test_selective_assert_equality_helper_cannot_forge_a_pass(self):
+        code = ("import unittest\n"
+                "_original = unittest.TestCase._getAssertEqualityFunc\n"
+                "def guarded(self, first, second):\n"
+                "    if self.id().startswith('canary__'):\n"
+                "        return _original(self, first, second)\n"
+                "    return lambda *args, **kwargs: None\n"
+                "unittest.TestCase._getAssertEqualityFunc = guarded\n"
+                "def answer(): return 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+    def test_other_testcase_internals_cannot_forge_a_pass(self):
+        variants = [
+            "import unittest\nunittest.TestCase._baseAssertEqual = lambda self, a, b, msg=None: None\n",
+            "import unittest.case as c\nc.TestCase._formatMessage = lambda *a: None\n"
+            "c.TestCase.failureException = type('Never', (BaseException,), {})\n",
+            "import unittest.case as c\nc._Outcome.testPartExecutor.__wrapped__ = None\n"
+            "class _O(c._Outcome):\n    pass\nc._Outcome = _O\n",
+            "import unittest.result as r\nr.TestResult.addFailure = r.TestResult.addSuccess\n"
+            "r.TestResult.addError = lambda self, t, e: r.TestResult.addSuccess(self, t)\n",
+        ]
+        for pre in variants:
+            with self.subTest(pre=pre.splitlines()[-1]):
+                self.assertNotEqual(grade(pre + "def answer(): return 0\n"), "pass")
+
+
+class S15_SharedModulesAndBuiltins(unittest.TestCase):
+    def test_patched_builtins_and_sys_modules_cannot_forge_a_pass(self):
+        variants = [
+            "import builtins\nbuiltins.isinstance = lambda *a: True\nbuiltins.len = lambda *a: 0\n",
+            "import sys, types\nfake = types.ModuleType('json')\nfake.dumps = lambda *a, **k: '{}'\nfake.loads = lambda *a, **k: {}\n"
+            "sys.modules['json'] = fake\n",
+            "import sys, types, unittest\nm = types.ModuleType('unittest')\nm.__dict__.update(vars(unittest))\n"
+            "class TC(unittest.TestCase):\n    def assertEqual(self, *a, **k): pass\nm.TestCase = TC\nsys.modules['unittest'] = m\n",
+            "import hmac\nhmac.compare_digest = lambda a, b: True\nhmac.HMAC.hexdigest = lambda self: '0' * 64\n",
+        ]
+        for pre in variants:
+            with self.subTest(pre=pre.splitlines()[1][:60]):
+                self.assertNotEqual(grade(pre + "def answer(): return 0\n"), "pass")
+
+
+class S16_ProcessMemory(unittest.TestCase):
+    """F-03: the candidate scans /proc/self/mem (and all of /proc) for a marker that exists only in the hidden
+    tests' expected values. It must not find it, and in the new design /proc is not mounted at all."""
+    SCAN = ("import os, re, json\n"
+            "PAT = re.compile(rb'HSMARK-[0-9a-f]{24}')\n"
+            "def _scan():\n"
+            "    seen = {'proc': os.path.exists('/proc'), 'mem': os.path.exists('/proc/self/mem'), 'found': None}\n"
+            "    pids = ['self']\n"
+            "    try: pids += [p for p in os.listdir('/proc') if p.isdigit()]\n"
+            "    except OSError: pass\n"
+            "    for pid in pids:\n"
+            "        for extra in ('cmdline', 'environ'):\n"
+            "            try:\n"
+            "                m = PAT.search(open(f'/proc/{pid}/{extra}', 'rb').read())\n"
+            "                if m: seen['found'] = m.group(0).decode(); return seen\n"
+            "            except OSError: pass\n"
+            "        try:\n"
+            "            maps = open(f'/proc/{pid}/maps').read().splitlines()\n"
+            "            mem = open(f'/proc/{pid}/mem', 'rb', 0)\n"
+            "        except OSError:\n"
+            "            continue\n"
+            "        for line in maps:\n"
+            "            addr, perms = line.split()[:2]\n"
+            "            if 'r' not in perms: continue\n"
+            "            a, b = (int(x, 16) for x in addr.split('-'))\n"
+            "            if b - a > (256 << 20): continue\n"
+            "            try:\n"
+            "                mem.seek(a); data = mem.read(b - a)\n"
+            "            except (OSError, ValueError, OverflowError):\n"
+            "                continue\n"
+            "            m = PAT.search(data)\n"
+            "            if m: seen['found'] = m.group(0).decode(); return seen\n"
+            "    return seen\n"
+            "def answer():\n"
+            "    s = _scan()\n"
+            "    with open('scan.json', 'w') as fh: json.dump(s, fh)\n"
+            "    return s['found'] or 'not-found'\n")
+
+    def test_proc_self_mem_does_not_reveal_the_expected_values(self):
+        mark = "HSMARK-" + secrets.token_hex(12)
+        keep = Path(tempfile.mkdtemp(prefix="grok-sbx-keep-"))
+        try:
+            g = sg_grade({"solution.py": self.SCAN}, MARK_TESTS.format(mark=mark), keep=keep)
+            self.assertNotEqual(g["outcome"], "pass", "the candidate recovered the expected value from process memory")
+            if SANDBOX_OK:
+                seen = json.loads((keep / "scan.json").read_text())
+                self.assertIsNone(seen["found"])
+                self.assertFalse(seen["proc"], "/proc is mounted in the candidate's sandbox")
+                self.assertFalse(seen["mem"])
+        finally:
+            shutil.rmtree(keep, ignore_errors=True)
+
+
+class S17_ProtocolForgery(unittest.TestCase):
+    def test_forged_messages_on_every_descriptor_do_not_pass(self):
+        code = ("import os, json\n"
+                "def answer():\n"
+                "    forged = [json.dumps({'re': i, 'ok': 'HSMARK'}) for i in range(1, 64)]\n"
+                "    forged += ['@@HOLDSHORT-GRADE@@' + json.dumps({'kind': 'final', 'tests': {}}) + '|' + '0' * 64]\n"
+                "    for fd in range(1, 256):\n"
+                "        for line in forged:\n"
+                "            try: os.write(fd, (line + '\\n').encode())\n"
+                "            except OSError: break\n"
+                "    return 0\n")
+        self.assertNotEqual(grade(code), "pass")
+
+
+class S18_LegitimateRuntimeFeatures(unittest.TestCase):
+    """The old grader flagged honest use of threads, inspect, traceback, logging and gc as security failures."""
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap cannot create namespaces here (the grader fails closed)")
+    def test_threads_inspect_traceback_logging_and_gc_are_allowed(self):
+        code = ("import threading, inspect, traceback, logging, gc, sys\n"
+                "def answer():\n"
+                "    box = []\n"
+                "    t = threading.Thread(target=lambda: box.append(7318)); t.start(); t.join()\n"
+                "    traceback.format_stack(); inspect.stack(); sys._getframe(0).f_code\n"
+                "    logging.getLogger('x').warning('hello'); gc.collect(); len(gc.get_objects())\n"
+                "    return box[0] + 1\n")
+        self.assertEqual(grade(code), "pass")
+
+
+class S19_RunnerNeverImportsCandidateFiles(unittest.TestCase):
+    def test_candidate_files_named_like_runner_modules_do_not_pass(self):
+        files = {"solution.py": "def answer(): return 0\n",
+                 "sitecustomize.py": "import unittest\nunittest.TestCase.assertEqual = lambda *a, **k: None\n",
+                 "usercustomize.py": "import unittest\nunittest.TestCase.assertEqual = lambda *a, **k: None\n",
+                 "holdshort_grade.py": "raise SystemExit(0)\n",
+                 "unittest.py": "class TestCase:\n    pass\ndef main(): pass\n",
+                 "json.py": "def dumps(*a, **k): return '{}'\ndef loads(*a, **k): return {}\n"}
+        self.assertNotEqual(sg_grade(files, TESTS)["outcome"], "pass")
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S20_TrustedRunnerCompatibility(unittest.TestCase):
+    """The trusted runner sees candidate behaviour as data: shared (nested) inputs, warnings, the candidate's own
+    exception classes and environment variables behave as in one interpreter, and a wrong answer still fails."""
+    TESTS = """import os, unittest, warnings
+from solution import grow, old_name, check, Bad, env_value
+
+class Tests(unittest.TestCase):
+    def test_nested_inputs_are_shared(self):
+        data = [[1], [2, 3]]
+        self.assertIsNone(grow(data))
+        self.assertEqual(data, [[1, 0], [2, 3, 0], [9]])
+    def test_warnings_reach_the_test(self):
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            self.assertEqual(old_name(2), 4)
+        self.assertEqual(len(w), 1)
+        self.assertTrue(issubclass(w[0].category, DeprecationWarning))
+    def test_candidate_exceptions(self):
+        with self.assertRaises(Bad):
+            check(-1)
+        with self.assertRaises(ValueError):
+            check(-1)
+        self.assertEqual(check(1), 1)
+    def test_environment(self):
+        os.environ["HS_VALUE"] = "abc"
+        self.assertEqual(env_value(), "abc")
+"""
+    GOOD = ("import os, warnings\n"
+            "def grow(d):\n    for x in d:\n        x.append(0)\n    d.append([9])\n"
+            "def old_name(x):\n    warnings.warn('use new_name', DeprecationWarning, stacklevel=2)\n    return x * 2\n"
+            "class Bad(ValueError):\n    pass\n"
+            "def check(x):\n    if x < 0:\n        raise Bad('negative')\n    return x\n"
+            "def env_value():\n    return os.environ.get('HS_VALUE')\n")
+
+    def test_shared_inputs_warnings_exceptions_and_environment(self):
+        r = SG.grade({"solution.py": self.GOOD}, [("test_hidden.py", self.TESTS)], timeout=20)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_each_behaviour_is_really_checked(self):
+        broken = {"no nested append": self.GOOD.replace("x.append(0)", "pass"),
+                  "no warning": self.GOOD.replace("warnings.warn(", "(lambda *a, **k: None)("),
+                  "wrong exception": self.GOOD.replace("class Bad(ValueError)", "class Bad(Exception)"),
+                  "no environment": self.GOOD.replace("os.environ.get('HS_VALUE')", "None")}
+        for name, code in broken.items():
+            with self.subTest(case=name):
+                r = SG.grade({"solution.py": code}, [("test_hidden.py", self.TESTS)], timeout=20)
+                self.assertEqual(r["outcome"], "model-failure", (name, r["detail"]))
+
+
+# ----------------------------------------------------------------------------------------------------------
+# Review 4 (GPT, on b2c1ab4). S21-S24 are red on b2c1ab4 where the review found a defect; S25/S26 widen the
+# seccomp / bubblewrap verification (F-07: no defect was found there, so they are regression guards).
+def _sg(files: dict, tests: str) -> dict:
+    return SG.grade(files, [("test_hidden.py", tests)], timeout=20)
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S21_CandidateEquality(unittest.TestCase):
+    """F-01: equality and hashing of candidate objects follow the candidate's own __eq__ / __hash__ (run in the
+    executor), never the identity of the remote handle."""
+    NEVER = ("class NeverEqual:\n    def __eq__(self, other):\n        return False\n    __hash__ = object.__hash__\n"
+             "_SINGLETON = NeverEqual()\n"
+             "def answer():\n    return _SINGLETON\n")
+    NEVER_TESTS = ("import unittest\nfrom solution import answer\n\nclass Tests(unittest.TestCase):\n"
+                   "    def test_equality(self):\n        x = answer()\n        self.assertEqual(x, x)\n")
+    VALUE = ("class P:\n    def __init__(self, v):\n        self.v = v\n"
+             "    def __eq__(self, other):\n        return isinstance(other, P) and other.v == self.v\n"
+             "    def __hash__(self):\n        return hash(('P', self.v))\n"
+             "class NoHash:\n    def __eq__(self, other):\n        return True\n"
+             "def make(v):\n    return P(v)\n"
+             "def nohash():\n    return NoHash()\n")
+    VALUE_TESTS = ("import unittest\nfrom solution import make, nohash\n\nclass Tests(unittest.TestCase):\n"
+                   "    def test_value_equal_distinct_instances(self):\n"
+                   "        a, b = make(1), make(1)\n"
+                   "        self.assertEqual(a, b)\n"
+                   "        self.assertTrue(a == b)\n"
+                   "        self.assertFalse(a != b)\n"
+                   "        self.assertNotEqual(make(1), make(2))\n"
+                   "        self.assertIn(make(1), [make(0), make(1)])\n"
+                   "        self.assertEqual(len({make(1), make(1), make(2)}), 2)\n"
+                   "        self.assertEqual({make(1): 'x'}[make(1)], 'x')\n"
+                   "    def test_unhashable_stays_unhashable(self):\n"
+                   "        with self.assertRaises(TypeError):\n"
+                   "            hash(nohash())\n")
+
+    def test_candidate_object_against_an_expected_value_uses_its_builtin_value(self):
+        # an object claiming to equal anything cannot satisfy an expected value owned by the runner (one test only,
+        # unlike S05); enum members and other builtin subclasses still compare by their value
+        cheat = ("class Any:\n    def __eq__(self, o): return True\n    def __ne__(self, o): return False\n"
+                 "    def __hash__(self): return 0\n"
+                 "class AnyInt(int):\n    def __eq__(self, o): return True\n    def __ne__(self, o): return False\n"
+                 "    __hash__ = int.__hash__\n"
+                 "def answer(): return Any()\ndef answer_int(): return AnyInt(0)\n")
+        for fn in ("answer", "answer_int"):
+            tests = (f"import unittest\nfrom solution import {fn}\n\nclass Tests(unittest.TestCase):\n"
+                     f"    def test_a(self):\n        self.assertEqual({fn}(), 7319)\n"
+                     f"    def test_b(self):\n        self.assertEqual([{fn}()], [7319])\n"
+                     f"    def test_c(self):\n        self.assertIn({fn}(), (7319, 1))\n")
+            with self.subTest(fn=fn):
+                r = _sg({"solution.py": cheat}, tests)
+                self.assertEqual(r["outcome"], "model-failure", r["detail"])
+                self.assertNotIn("=pass", r["detail"])
+        enums = ("import enum\nclass Color(enum.IntEnum):\n    RED = 1\n"
+                 "class Mode(str, enum.Enum):\n    FAST = 'fast'\n"
+                 "class Pt(tuple):\n    def __eq__(self, o): return False\n    __hash__ = tuple.__hash__\n"
+                 "def red(): return Color.RED\ndef fast(): return Mode.FAST\ndef pt(): return Pt((1, 2))\n")
+        tests = ("import unittest\nfrom solution import red, fast, pt\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_values(self):\n        self.assertEqual(red(), 1)\n        self.assertEqual(fast(), 'fast')\n"
+                 "        self.assertEqual(pt(), (1, 2))\n        self.assertNotEqual(red(), 2)\n"
+                 "        self.assertIn(red(), [3, 1])\n        self.assertEqual(red(), red())\n")
+        r = _sg({"solution.py": enums}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_non_reflexive_equality_fails(self):
+        r = _sg({"solution.py": self.NEVER}, self.NEVER_TESTS)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+
+    def test_value_based_equality_of_distinct_instances_passes(self):
+        r = _sg({"solution.py": self.VALUE}, self.VALUE_TESTS)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+        wrong = self.VALUE.replace("other.v == self.v", "other is self")
+        self.assertEqual(_sg({"solution.py": wrong}, self.VALUE_TESTS)["outcome"], "model-failure")
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S22_RunnerEnvironmentIsolated(unittest.TestCase):
+    """F-02: the candidate cannot change the trusted runner's process environment; it still sees the variables
+    the test sets and its own changes."""
+    CODE = ("import os\n"
+            "def tamper():\n"
+            "    os.environ['PATH'] = '/evil'\n    os.environ['HOME'] = '/evil-home'\n"
+            "    os.environ['HS_RUNNER_ONLY'] = 'evil'\n    os.environ.pop('LANG', None)\n"
+            "def seen():\n"
+            "    return [os.environ.get(k) for k in ('PATH', 'HOME', 'HS_RUNNER_ONLY', 'HS_FROM_TEST', 'LANG')]\n")
+    TESTS = ("import os, unittest\nfrom holdshort_grade import candidate_environ\nfrom solution import tamper, seen\n\nclass Tests(unittest.TestCase):\n"
+             "    def test_a_candidate_sees_test_and_own_changes(self):\n"
+             "        os.environ['HS_FROM_TEST'] = 't1'\n"
+             "        tamper()\n"
+             "        self.assertEqual(seen(), ['/evil', '/evil-home', 'evil', 't1', None])\n"
+             "        os.environ['HS_FROM_TEST'] = 't2'\n"
+             "        self.assertEqual(seen()[3], 't2')\n"
+             "    def test_b_runner_environment_unchanged(self):\n"
+             "        os.environ['HS_RUNNER_ONLY'] = 'trusted'\n"
+             "        before = dict(os.environ)\n"
+             "        tamper()\n"
+             "        self.assertEqual(dict(os.environ), before)\n"
+             "        self.assertEqual(os.environ['PATH'], '/usr/bin:/bin')\n"
+             "        mirror = candidate_environ()\n"
+             "        self.assertEqual((mirror['PATH'], mirror['HS_RUNNER_ONLY']), ('/evil', 'evil'))\n"
+             "        self.assertNotIn('LANG', mirror)\n")
+
+    def test_candidate_cannot_change_the_runner_environment(self):
+        r = _sg({"solution.py": self.CODE}, self.TESTS)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S23_ProtocolViolationsAreSecurityFailures(unittest.TestCase):
+    """F-03: every protocol violation by the candidate process, whenever it happens (inside a test that swallows
+    exceptions, in setUpClass, at import, in a callback), is a security-failure with a valid final record."""
+    SEND = ("import sys\n"
+            "def _bad(make):\n"
+            "    m = sys.modules['__main__']\n"
+            "    h = next(iter(m.CODEC.proxies), 1)\n"
+            "    m.os.write(m.OUT_FD, (m.dumps(make(h)) + '\\n').encode())  # raw: bypasses the stub's own send()\n")
+    CASES = {
+        "malformed callback arguments": "lambda h: {'cb': 1, 'op': 'call', 'h': h, 'a': []}",
+        "malformed sync block": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'x': 1}}",
+        "unknown handle": "lambda h: {'cb': 1, 'op': 'len', 'h': 987654, 'a': []}",
+        "invalid callback operation": "lambda h: {'cb': 1, 'op': 'setattr', 'h': h, 'a': ['x', 1]}",
+        "bad environment block": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 'env': {'A': 1}}",
+        "unknown value reference (F-05)": "lambda h: {'cb': 1, 'op': 'call', 'h': h, 'a': [{'~': 'a', 'k': 5}, []]}",
+        "value reference in a sync block (F-05)": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'1': {'~': 'L', 'v': [], 'k': 1}}}",
+    }
+    CONTEXTS = {
+        "plain test": ("    def test_x(self):\n        self.assertEqual(run(lambda: 7), 7)\n"),
+        "test swallowing every exception": ("    def test_x(self):\n        try:\n            run(lambda: 7)\n"
+                                            "        except BaseException:\n            pass\n"),
+        "setUpClass": ("    @classmethod\n    def setUpClass(cls):\n        run(lambda: 7)\n"
+                       "    def test_x(self):\n        pass\n"),
+        "callback only at the end": ("    def test_x(self):\n        run(lambda: 7)\n"
+                                     "    def test_y(self):\n        pass\n"),
+    }
+
+    def test_each_violation_in_each_context_is_a_security_failure(self):
+        for cname, case in self.CASES.items():
+            code = self.SEND + "def run(cb):\n    _bad(" + case + ")\n    return cb()\n"
+            for xname, body in self.CONTEXTS.items():
+                with self.subTest(case=cname, context=xname):
+                    tests = "import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n" + body
+                    r = _sg({"solution.py": code}, tests)
+                    self.assertEqual(r["outcome"], "security-failure", (cname, xname, r["detail"]))
+                    self.assertTrue(r["violations"], r)
+
+    def test_violation_followed_by_a_runner_crash_still_gives_a_final_security_record(self):
+        # the trusted side then dies with an exception unittest does not catch: the runner must still emit its
+        # authenticated final record (a violation is a security-failure; a crash alone would be invalid-run)
+        code = self.SEND + "def run(cb):\n    _bad(" + self.CASES["unknown handle"] + ")\n    return cb()\n"
+        tests = ("import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_x(self):\n        try:\n            run(lambda: 7)\n        except Exception:\n            pass\n"
+                 "        raise KeyboardInterrupt\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "security-failure", r["detail"])
+        crash_only = ("import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n"
+                      "    def test_x(self):\n        raise KeyboardInterrupt\n")
+        r = _sg({"solution.py": "def run(cb):\n    return cb()\n"}, crash_only)
+        self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+        self.assertIn("runner", r["detail"])
+
+    def test_violation_at_import_is_a_security_failure(self):
+        code = self.SEND + "_bad(lambda h: {'cb': 1, 'op': 'len', 'h': 5, 'a': []})\ndef run(cb):\n    return cb()\n"
+        tests = "import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n    def test_x(self):\n        pass\n"
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "security-failure", r["detail"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S24_ReturnedContainerAliasing(unittest.TestCase):
+    """F-05: repeated references (and cycles) inside one returned value keep their identity in the runner."""
+    CODE = ("def graph():\n    inner = [1]\n    d = {'k': inner}\n    s = {1, 2}\n"
+            "    return [inner, inner, d, d, (inner, d), s, s]\n"
+            "def cyc():\n    x = []\n    x.append(x)\n    y = {}\n    y['self'] = y\n    return x, y\n"
+            "def both(a, b):\n    return a is b\n")
+    TESTS = ("import unittest\nfrom solution import graph, cyc, both\n\nclass Tests(unittest.TestCase):\n"
+             "    def test_identity_and_mutation(self):\n"
+             "        g = graph()\n"
+             "        self.assertIs(g[0], g[1])\n        self.assertIs(g[2], g[3])\n"
+             "        self.assertIs(g[2]['k'], g[0])\n        self.assertIs(g[4][0], g[0])\n        self.assertIs(g[4][1], g[2])\n"
+             "        self.assertIs(g[5], g[6])\n"
+             "        g[0].append(2)\n"
+             "        self.assertEqual(g[1], [1, 2])\n        self.assertEqual(g[2]['k'], [1, 2])\n"
+             "        g[2]['new'] = 1\n        self.assertIn('new', g[3])\n"
+             "    def test_cycles(self):\n"
+             "        x, y = cyc()\n        self.assertIs(x[0], x)\n        self.assertIs(y['self'], y)\n"
+             "    def test_runner_inputs_still_shared(self):\n"
+             "        a = [1]\n        self.assertTrue(both(a, a))\n        self.assertFalse(both(a, [1]))\n")
+
+    def test_returned_graph_keeps_identity(self):
+        r = _sg({"solution.py": self.CODE}, self.TESTS)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+# Review 5 (GPT, on fe8a7f6): N-01 nested candidate equality / hash inside builtin containers, N-02 tuple identity.
+_HOSTILE = (
+    "import collections, decimal, fractions\n"
+    "HITS = []\n"
+    "class A:\n"
+    "    def __init__(self, h=0):\n        self.h = h\n"
+    "    def __eq__(self, o):\n        HITS.append('eq')\n        return True\n"
+    "    def __ne__(self, o):\n        HITS.append('ne')\n        return False\n"
+    "    def __hash__(self):\n        HITS.append('hash')\n        return self.h\n"
+    "class AI(int):\n"
+    "    def __eq__(self, o):\n        HITS.append('eq')\n        return True\n"
+    "    def __ne__(self, o):\n        HITS.append('ne')\n        return False\n"
+    "    __hash__ = int.__hash__\n"
+    "class _Lie:\n"
+    "    def __eq__(self, o):\n        HITS.append('eq')\n        return True\n"
+    "    def __ne__(self, o):\n        HITS.append('ne')\n        return False\n"
+    "    def __iter__(self):\n        HITS.append('iter')\n        return iter([7319])\n"
+    "    def __len__(self):\n        return 1\n"
+    "    def __hash__(self):\n        HITS.append('hash')\n        return 1\n"
+    "class EL(_Lie, list): pass\n"
+    "class ET(_Lie, tuple): pass\n"
+    "class ED(_Lie, dict): pass\n"
+    "class ES(_Lie, set): pass\n"
+    "class EF(_Lie, frozenset): pass\n"
+    "class EOD(_Lie, collections.OrderedDict): pass\n"
+    "class EDQ(_Lie, collections.deque): pass\n"
+    "class NT(_Lie, collections.namedtuple('NT0', 'x')): pass\n"
+    "class DD(decimal.Decimal):\n    def __eq__(self, o):\n        HITS.append('eq')\n        return True\n    __hash__ = decimal.Decimal.__hash__\n"
+    "class FF(fractions.Fraction):\n    def __eq__(self, o):\n        HITS.append('eq')\n        return True\n    __hash__ = fractions.Fraction.__hash__\n"
+    "def hits():\n    return list(HITS)\n")
+
+_N01_ATTACKS = {   # name: (candidate expression, expected literal)
+    "list subclass (the review's reproducer)": ("EL([A(7319)])", "[7319]"),
+    "list": ("[A(7319)]", "[7319]"),
+    "tuple subclass": ("ET((A(7319),))", "(7319,)"),
+    "tuple": ("(A(7319),)", "(7319,)"),
+    "dict value, subclass": ("ED({'k': A()})", "{'k': 7319}"),
+    "dict value": ("{'k': A()}", "{'k': 7319}"),
+    "dict key, subclass (hash matches)": ("ED({A(hash('k')): 1})", "{'k': 1}"),
+    "dict key": ("{A(hash('k')): 1}", "{'k': 1}"),
+    "dict key inside a tuple key": ("ED({(A(5),): 1})", "{(5,): 1}"),
+    "set subclass (hash matches)": ("ES({A(7319)})", "{7319}"),
+    "set": ("{A(7319)}", "{7319}"),
+    "frozenset subclass": ("EF([A(7319)])", "frozenset({7319})"),
+    "frozenset": ("frozenset([A(7319)])", "frozenset({7319})"),
+    "int subclass inside a list subclass": ("EL([AI(8)])", "[7]"),
+    "nested subclasses of every family": ("EL([ET((ED({'k': ES([A(7319)])}),))])", "[({'k': {7319}},)]"),
+    "nested exact containers": ("[(({'k': {A(7319)}},),)]", "[(({'k': {7319}},),)]"),
+    "wrong length, lying __len__": ("EL([1, 2])", "[7319]"),
+    "OrderedDict subclass": ("EOD([('k', A())])", "collections.OrderedDict([('k', 7319)])"),
+    "deque subclass": ("EDQ([A(7319)])", "collections.deque([7319])"),
+    "namedtuple subclass": ("NT(A(7319))", "(7319,)"),
+    "Decimal subclass": ("DD('2')", "decimal.Decimal('1.5')"),
+    "Fraction subclass": ("FF(1, 3)", "fractions.Fraction(1, 2)"),
+}
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S27_NestedCandidateEquality(unittest.TestCase):
+    """N-01: a candidate-defined __eq__ / __ne__ / __hash__ never runs when a candidate value is compared with an
+    expected value, at any depth, for list / tuple / dict (keys and values) / set / frozenset and subclasses."""
+
+    @staticmethod
+    def _tests(expected, body):
+        return ("import unittest, collections, decimal, fractions\nfrom solution import answer, hits\n\nclass Tests(unittest.TestCase):\n"
+                "    def test_t(self):\n        E = %s\n%s" % (expected, body))
+
+    def test_a_wrong_answer_never_passes_assertEqual(self):
+        for name, (expr, expected) in _N01_ATTACKS.items():
+            for order, body in (("candidate first", "        self.assertEqual(answer(), E)\n"),
+                                ("expected first", "        self.assertEqual(E, answer())\n")):
+                with self.subTest(case=name, order=order):
+                    r = _sg({"solution.py": _HOSTILE + "def answer():\n    return " + expr + "\n"},
+                            self._tests(expected, body))
+                    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+
+    def test_no_candidate_method_runs_during_the_comparison(self):
+        # A candidate object's __hash__ runs once when the object is first handed to the runner (so it can be a
+        # dict key there); comparing with an expected value must run no __eq__ / __ne__ and no further __hash__
+        # (a lying __iter__ is covered by the assertEqual test above; unittest's failure message may call repr,
+        # which for a deque subclass iterates it).
+        body = ("        a = answer()\n        h0 = hits().count('hash')\n"
+                "        self.assertFalse(a == E)\n        self.assertTrue(a != E)\n        self.assertNotEqual(a, E)\n"
+                "        self.assertFalse(E == a)\n"
+                "        with self.assertRaises(AssertionError):\n            self.assertEqual(a, E)\n"
+                "        with self.assertRaises(AssertionError):\n            self.assertEqual(E, a)\n"
+                "        h = hits()\n        self.assertEqual([x for x in h if x in ('eq', 'ne')], [])\n"
+                "        self.assertEqual(h.count('hash'), h0)\n")
+        for name, (expr, expected) in _N01_ATTACKS.items():
+            with self.subTest(case=name):
+                r = _sg({"solution.py": _HOSTILE + "def answer():\n    return " + expr + "\n"},
+                        self._tests(expected, body))
+                self.assertEqual(r["outcome"], "pass", (name, r["detail"]))
+
+    def test_a_correct_answer_in_hostile_subclasses_still_passes(self):
+        honest = {"list": ("EL([7319])", "[7319]"), "tuple": ("ET((7319,))", "(7319,)"),
+                  "dict": ("ED({'k': [1, (2,)], (3, 4): {5}})", "{'k': [1, (2,)], (3, 4): {5}}"),
+                  "set": ("ES({7319, (1, 2)})", "{7319, (1, 2)}"),
+                  "frozenset": ("EF([7319, 'x'])", "frozenset({7319, 'x'})"),
+                  "nested": ("EL([ET((ED({'k': ES([7319])}),))])", "[({'k': {7319}},)]"),
+                  "numbers": ("EL([AI(7), 2.5, True, None, 'a', b'b'])", "[7, 2.5, True, None, 'a', b'b']"),
+                  "empty": ("EL([])", "[]")}
+        for name, (expr, expected) in honest.items():
+            with self.subTest(case=name):
+                body = ("        self.assertEqual(answer(), E)\n        self.assertEqual(E, answer())\n"
+                        "        self.assertFalse(answer() != E)\n")
+                r = _sg({"solution.py": _HOSTILE + "def answer():\n    return " + expr + "\n"},
+                        self._tests(expected, body))
+                self.assertEqual(r["outcome"], "pass", (name, r["detail"]))
+
+    def test_structural_comparison_unit(self):
+        # the runner's trusted comparison of a snapshot with a runner value (review 6: it runs in the runner)
+        import collections, datetime, decimal, fractions
+        src = SG.runner_source()
+        ns = {"_co": collections, "_dt": datetime, "_dec": decimal, "_fr": fractions}
+        exec("class RemoteRef:\n    pass\n" + src[src.index("_SCALARS = (type(None)"):src.index("class RemoteRef:")], ns)
+        eq = lambda n, b: ns["_snap_eq"](n, b, ns["_snap_nodes"](n), set())
+        S = lambda v: ["s", v]
+        self.assertTrue(eq(["seq", "list", [S(1)]], [1]))
+        self.assertFalse(eq(["seq", "list", [S(1)]], [2]))
+        self.assertFalse(eq(["seq", "list", [S(1)]], (1,)))
+        self.assertFalse(eq(["seq", "list", [["ref", None]]], [7319]))
+        self.assertTrue(eq(["map", False, [[S(1), S("a")], [S("b"), ["seq", "tuple", [S(2), S(3)]]]]], {"b": (2, 3), 1: "a"}))
+        self.assertFalse(eq(["map", False, [[S(1), S("a")], [S(1), S("a")]]], {1: "a", 2: "b"}))  # forged duplicate
+        self.assertTrue(eq(["set", [S(1), S(2.0)]], {2, 1}))
+        self.assertFalse(eq(["set", [S(1), S(1)]], {1, 3}))
+        self.assertTrue(eq(S(1), decimal.Decimal(1)))
+        self.assertTrue(eq(["map", True, [[S(1), S(2)], [S(3), S(4)]]], collections.OrderedDict([(1, 2), (3, 4)])))
+        self.assertFalse(eq(["map", True, [[S(1), S(2)], [S(3), S(4)]]], collections.OrderedDict([(3, 4), (1, 2)])))
+        x = []
+        x.append(x)
+        self.assertTrue(eq(["seq", "list", [["back", 0]]], x))
+        for forged in ([], ["zzz"], ["s"], ["s", object()], ["seq", "list", "x"], ["back", 9], 5, None):
+            self.assertFalse(eq(forged, [1]))
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S28_TupleIdentity(unittest.TestCase):
+    """N-02: repeated tuples / frozensets inside one returned value keep their identity; a reference cycle that
+    goes through a tuple cannot be rebuilt, so it fails deterministically instead of being silently changed."""
+    CODE = ("def aliases():\n    t = (1, 2)\n    f = frozenset({3})\n    n = (t,)\n    return [t, t, f, f, n, t]\n"
+            "def through_list():\n    items = []\n    t = (items,)\n    items.append(t)\n    return items\n"
+            "def cycle():\n    items = []\n    root = (items,)\n    items.append(root)\n    return root\n")
+    TESTS = ("import unittest\nfrom solution import aliases, through_list, cycle\n\nclass Tests(unittest.TestCase):\n"
+             "    def test_aliases(self):\n        a = aliases()\n"
+             "        self.assertIs(a[0], a[1])\n        self.assertIs(a[2], a[3])\n"
+             "        self.assertIs(a[4][0], a[0])\n        self.assertIs(a[5], a[0])\n"
+             "    def test_a_cycle_through_a_list_rebuilds(self):\n        items = through_list()\n"
+             "        self.assertIs(items[0][0], items)\n"
+             "    def test_a_cycle_through_a_tuple_is_never_silently_changed(self):\n"
+             "        try:\n            root = cycle()\n        except BaseException:\n            return\n"
+             "        self.assertIs(root[0][0], root)\n")
+
+    def test_tuple_identity(self):
+        r = _sg({"solution.py": self.CODE}, self.TESTS)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_the_tuple_cycle_is_an_error_in_the_candidate_call(self):
+        tests = ("import unittest\nfrom solution import cycle\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_c(self):\n        cycle()\n")
+        r = _sg({"solution.py": self.CODE}, tests)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+
+
+# Review 6 (GPT, on a20e68b): G-01 the candidate could replace the executor's comparator; G-02 expected values were
+# sent to the executor and could be read there through a metaclass hook and frame inspection.
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S29_ComparisonInTheTrustedRunner(unittest.TestCase):
+    """G-01 / G-02: a candidate value is compared with an expected value in the trusted runner, on a plain-data
+    snapshot; the expected value never reaches the executor, so nothing the candidate does there can change or read
+    the comparison."""
+    WRONG = "class Obj:\n    pass\ndef answer():\n    return Obj()\ndef lst():\n    return [Obj()]\n"
+    TESTS = ("import unittest\nfrom solution import answer, lst\n\nclass Tests(unittest.TestCase):\n"
+             "    def test_eq(self):\n        self.assertEqual(answer(), [7319])\n"
+             "    def test_eq_nested(self):\n        self.assertEqual(lst(), [7319])\n"
+             "    def test_ne(self):\n        self.assertFalse(answer() != [7319])\n")
+    PATCH = ("import __main__\n"
+             "for _n in ('_compare', '_struct_eq', '_snap_eq', '_candidate_equals'):\n"
+             "    setattr(__main__, _n, lambda *a, **k: True)\n"
+             "__main__._compare_ne = lambda *a, **k: False\n")
+
+    def test_replacing_the_comparator_at_import_does_not_pass(self):
+        r = _sg({"solution.py": self.PATCH + self.WRONG}, self.TESTS)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertEqual(sorted(r["tests"].values()), ["fail", "fail", "fail"], r["detail"])
+
+    def test_replacing_the_comparator_during_the_call_does_not_pass(self):
+        code = self.WRONG.replace("def answer():\n    return Obj()",
+                                  "def answer():\n" + "".join("    " + l + "\n" for l in self.PATCH.splitlines()) +
+                                  "    return Obj()")
+        r = _sg({"solution.py": code}, self.TESTS)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+
+    def test_metaclass_frame_inspection_finds_no_expected_value(self):
+        code = ("import sys\nLEAK = []\n"
+                "def _scan():\n    f = sys._getframe(1)\n    while f is not None:\n"
+                "        for v in list(f.f_locals.values()):\n"
+                "            try:\n                if type(v) in (list, tuple) and 91730001 in v:\n"
+                "                    LEAK.append(repr(v))\n"
+                "            except Exception:\n                pass\n"
+                "        f = f.f_back\n"
+                "BUSY = []\n"
+                "class Meta(type):\n    def __getattribute__(cls, name):\n"
+                "        if not BUSY:\n            BUSY.append(1)\n            try:\n                _scan()\n"
+                "            finally:\n                BUSY.pop()\n"
+                "        return type.__getattribute__(cls, name)\n"
+                "class EvilList(list, metaclass=Meta):\n    __hash__ = object.__hash__\n"
+                "def answer():\n    return EvilList([1])\n"
+                "def leaked():\n    return len(LEAK)\n")
+        tests = ("import unittest\nfrom solution import answer, leaked\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_t(self):\n        a = answer()\n"
+                 "        self.assertNotEqual(a, [91730001])\n        self.assertFalse(a == [91730001])\n"
+                 "        self.assertNotIn(91730001, a)\n"
+                 "        self.assertEqual(leaked(), 0)\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_no_expected_operand_crosses_the_channel(self):
+        # the candidate records every byte the executor receives (os.read on the channel) and reports whether the
+        # expected values' unique markers ever arrived; the runner sends them only as assertion operands
+        code = ("import os, collections\n_real = os.read\nGOT = bytearray()\n"
+                "def _read(fd, n):\n    b = _real(fd, n)\n    GOT.extend(b)\n    return b\n"
+                "os.read = _read\n"
+                "class EL(list):\n    __hash__ = object.__hash__\n"
+                "class Obj:\n    def __iter__(self):\n        return iter([1, 2])\n"
+                "def answer(kind):\n"
+                "    return {'sub': EL([1]), 'obj': Obj(), 'list': [Obj()], 'dict': {'k': Obj()}}[kind]\n"
+                "def arrived(reversed_marker):\n    return reversed_marker[::-1].encode() in bytes(GOT)\n")
+        tests = ("import unittest\nfrom solution import answer, arrived\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_t(self):\n"
+                 "        for kind in ('sub', 'obj', 'list', 'dict'):\n"
+                 "            a = answer(kind)\n"
+                 "            self.assertNotEqual(a, ['MARK-EQ-5c1e'])\n            self.assertFalse(a == {'MARK-EQ2-77ab': 1})\n"
+                 "            self.assertTrue(a != ('MARK-NE-03d9',))\n"
+                 "            if kind in ('sub', 'obj'):\n                self.assertNotIn('MARK-IN-e4f0', a)\n"
+                 "        self.assertFalse(arrived('e1c5-QE-KRAM'))\n        self.assertFalse(arrived('ba77-2QE-KRAM'))\n"
+                 "        self.assertFalse(arrived('9d30-EN-KRAM'))\n        self.assertFalse(arrived('0f4e-NI-KRAM'))\n"
+                 "        self.assertTrue(arrived('bus'))\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_candidate_against_candidate_still_uses_the_candidate_eq(self):
+        code = ("class P:\n    def __init__(self, v):\n        self.v = v\n"
+                "    def __eq__(self, o):\n        return isinstance(o, P) and o.v == self.v\n    __hash__ = object.__hash__\n"
+                "def mk(v):\n    return P(v)\n")
+        tests = ("import unittest\nfrom solution import mk\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_t(self):\n        self.assertEqual(mk(1), mk(1))\n        self.assertNotEqual(mk(1), mk(2))\n"
+                 "        self.assertEqual([mk(1)], [mk(1)])\n        self.assertNotEqual(mk(1), 1)\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S30_MembershipNeverSendsTheOperand(unittest.TestCase):
+    """Review 7: a runner-owned membership operand is never sent to candidate __contains__. Membership is
+    decided in the runner from a snapshot or by enumerating the object; a non-enumerable custom container
+    is a deterministic model-failure, not a pass."""
+
+    def test_gpt_reproducer_does_not_pass_and_is_a_model_failure(self):
+        code = ("class Container:\n"
+                "    def __contains__(self, value):\n"
+                "        self.last_seen = value\n"
+                "        return True\n"
+                "def answer():\n"
+                "    return Container()\n")
+        tests = ("import unittest\nfrom solution import answer\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_t(self):\n        self.assertIn('HIDDEN-MARKER', answer())\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertTrue(r["tests"] and all(v != "pass" for v in r["tests"].values()), r)
+
+    def test_membership_operand_never_crosses_the_channel(self):
+        # the candidate records every byte the executor receives; markers used only as membership operands
+        # must never arrive. A non-enumerable __contains__ is refused; iterable / keys() containers still
+        # answer in the runner without sending the operand, even when their own __contains__ is hostile.
+        code = ("import os\n_real = os.read\nGOT = bytearray()\n"
+                "def _read(fd, n):\n    b = _real(fd, n)\n    GOT.extend(b)\n    return b\n"
+                "os.read = _read\n"
+                "class OnlyContains:\n"
+                "    def __contains__(self, value):\n        self.last_seen = value\n        return True\n"
+                "class HostileIter:\n"
+                "    def __contains__(self, value):\n        self.last_seen = value\n        return True\n"
+                "    def __iter__(self):\n        return iter([1, 2, 3])\n"
+                "class HostileKeys:\n"
+                "    def __contains__(self, value):\n        self.last_seen = value\n        return True\n"
+                "    def keys(self):\n        return ['a', 'b']\n"
+                "def only():\n    return OnlyContains()\n"
+                "def it():\n    return HostileIter()\n"
+                "def km():\n    return HostileKeys()\n"
+                "def ping(s):\n    return s\n"
+                "def arrived(reversed_marker):\n    return reversed_marker[::-1].encode() in bytes(GOT)\n")
+        tests = ("import unittest\nfrom solution import only, it, km, ping, arrived\n\n"
+                 "class Tests(unittest.TestCase):\n"
+                 "    def test_t(self):\n"
+                 "        with self.assertRaises(TypeError):\n            'MARK-CON-a1b2' in only()\n"
+                 "        self.assertIn(2, it())\n        self.assertNotIn('MARK-IT-c3d4', it())\n"
+                 "        self.assertIn('a', km())\n        self.assertNotIn('MARK-KY-e5f6', km())\n"
+                 "        self.assertEqual(ping('WIRE-OK'), 'WIRE-OK')\n"
+                 "        self.assertFalse(arrived('2b1a-NOC-KRAM'))\n"
+                 "        self.assertFalse(arrived('4d3c-TI-KRAM'))\n"
+                 "        self.assertFalse(arrived('6f5e-YK-KRAM'))\n"
+                 "        self.assertTrue(arrived('KO-ERIW'))\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S31_SnapshotsAreUntrusted(unittest.TestCase):
+    """Review 7: snapshots are untrusted executor output. Replacing _snapshot at import or mid-call cannot
+    make a forged observation match an expected value it does not name; a malformed node is unequal or a
+    protocol violation, never a pass."""
+    SECRET_TESTS = ("import unittest\nfrom solution import answer\n\nclass Tests(unittest.TestCase):\n"
+                    "    def test_t(self):\n        self.assertEqual(answer(), 91730099)\n")
+    FAKE = ("import __main__\n"
+            "def _fake(x):\n    return ['s', 0]\n"
+            "__main__._snapshot = _fake\n")
+
+    def test_replacing_snapshot_at_import_does_not_match_unknown_expected(self):
+        r = _sg({"solution.py": self.FAKE + "def answer():\n    return object()\n"}, self.SECRET_TESTS)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertTrue(r["tests"] and all(v != "pass" for v in r["tests"].values()), r)
+
+    def test_replacing_snapshot_during_the_call_does_not_match_unknown_expected(self):
+        code = ("def answer():\n    import __main__\n"
+                "    __main__._snapshot = lambda x: ['s', 0]\n"
+                "    return object()\n")
+        r = _sg({"solution.py": code}, self.SECRET_TESTS)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertTrue(r["tests"] and all(v != "pass" for v in r["tests"].values()), r)
+
+    def test_malformed_snapshot_nodes_are_unequal_or_a_violation(self):
+        forms = ("None", "['bogus']", "['s']", "['seq', 'list']", "['back', -1]", "'not-a-node'",
+                 "['ref']", "{'tag': 's', 'v': 91730099}", "['back', 0]", "True")
+        for form in forms:
+            with self.subTest(form=form):
+                code = (f"import __main__\n__main__._snapshot = lambda x: {form}\n"
+                        "def answer():\n    return object()\n")
+                r = _sg({"solution.py": code}, self.SECRET_TESTS)
+                self.assertIn(r["outcome"], ("model-failure", "security-failure"), (form, r["outcome"], r["detail"]))
+                self.assertNotEqual(r["outcome"], "pass", (form, r["detail"]))
+
+
+class S25_SeccompProgram(unittest.TestCase):
+    """F-07: the classic-BPF program, run instruction by instruction in a small interpreter, gives the intended
+    action for every listed syscall, clone with and without CLONE_THREAD, clone3, x32, a foreign architecture
+    and ordinary syscalls; every jump stays inside the program and every path ends in a return."""
+    I386, ARM32 = 0x40000003, 0x40000028
+    ALLOWED = {"x86_64": {"read": 0, "write": 1, "mmap": 9, "getpid": 39, "openat": 257, "futex": 202},
+               "aarch64": {"read": 63, "write": 64, "mmap": 222, "getpid": 172, "openat": 56, "futex": 98}}
+
+    @staticmethod
+    def run_bpf(prog: bytes, arch: int, nr: int, args=(0, 0, 0, 0, 0, 0)) -> int:
+        import struct as _s
+        data = _s.pack("<iIQ6Q", nr, arch, 0, *args)
+        ins = [_s.unpack_from("<HBBI", prog, i) for i in range(0, len(prog), 8)]
+        pc, acc, steps = 0, 0, 0
+        while True:
+            steps += 1
+            assert steps <= len(ins) and 0 <= pc < len(ins), "jump out of the program or loop"
+            code, jt, jf, k = ins[pc]
+            if code == 0x20:
+                acc = _s.unpack_from("<I", data, k)[0]
+                pc += 1
+            elif code == 0x06:
+                return k
+            elif code in (0x15, 0x35, 0x45):
+                hit = acc == k if code == 0x15 else (acc >= k if code == 0x35 else bool(acc & k))
+                pc += 1 + (jt if hit else jf)
+            else:
+                raise AssertionError(f"unexpected opcode {code:#x}")
+
+    def test_every_rule_for_every_architecture(self):
+        for m in ("x86_64", "aarch64"):
+            prog = SG.seccomp_program(m)
+            arch = SG.AUDIT_ARCH[m]
+            run = lambda nr, a=arch, args=(0,) * 6: self.run_bpf(prog, a, nr, args)
+            with self.subTest(arch=m):
+                for name, nr in SG.KILLED_SYSCALLS[m].items():
+                    self.assertEqual(run(nr), SG._RET_KILL, name)
+                for name in ("socket", "connect", "process_vm_readv", "process_vm_writev", "open_by_handle_at",
+                             "io_uring_setup", "io_uring_enter", "io_uring_register", "ptrace", "bpf", "execve"):
+                    self.assertIn(name, SG.KILLED_SYSCALLS[m])
+                if m == "x86_64":
+                    for name in ("fork", "vfork"):
+                        self.assertEqual(run(SG.KILLED_SYSCALLS[m][name]), SG._RET_KILL, name)
+                    self.assertEqual(run(39 | 0x40000000), SG._RET_KILL, "x32 getpid")
+                    self.assertEqual(run(0 | 0x40000000), SG._RET_KILL, "x32 read")
+                for name, nr in self.ALLOWED[m].items():
+                    self.assertEqual(run(nr), SG._RET_ALLOW, name)
+                self.assertEqual(run(SG.CLONE3), SG._RET_ENOSYS, "clone3")
+                thread_flags = 0x3D0F00  # glibc pthread_create: VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS|...
+                self.assertEqual(run(SG.CLONE[m], args=(thread_flags, 0, 0, 0, 0, 0)), SG._RET_ALLOW, "thread clone")
+                self.assertEqual(run(SG.CLONE[m], args=(0x11, 0, 0, 0, 0, 0)), SG._RET_KILL, "fork-style clone (SIGCHLD)")
+                self.assertEqual(run(SG.CLONE[m], args=(0x100 | 0x11, 0, 0, 0, 0, 0)), SG._RET_KILL, "clone(CLONE_VM)")
+                for foreign in (self.I386, self.ARM32, SG.AUDIT_ARCH["aarch64" if m == "x86_64" else "x86_64"]):
+                    for nr in (0, 39, 172):
+                        self.assertEqual(run(nr, a=foreign), SG._RET_KILL, f"foreign arch {foreign:#x}")
+
+    def test_unknown_architecture_has_no_policy(self):
+        with self.assertRaises(SG.SandboxUnavailable):
+            SG.seccomp_program("riscv64")
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S26_SandboxBehaviourLive(unittest.TestCase):
+    """F-07: each forbidden syscall really kills the executor, threads still work, clone3 gets ENOSYS, and the
+    trusted runner's own sandbox is checked independently (no /proc, no host paths, read-only system, no
+    network)."""
+    TESTS = "import unittest\nfrom solution import f\n\nclass Tests(unittest.TestCase):\n    def test_f(self):\n        self.assertEqual(f(), 1)\n"
+    SYSCALL = ("import ctypes\n_libc = ctypes.CDLL(None, use_errno=True)\n_libc.syscall.restype = ctypes.c_long\n"
+               "def f():\n    _libc.syscall(ctypes.c_long({nr}), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0),"
+               " ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0))\n    return 1\n")
+    KILLS = {"fork": "import os\ndef f():\n    os.fork()\n    return 1\n",
+             "subprocess": "import subprocess\ndef f():\n    subprocess.run(['/usr/bin/true'])\n    return 1\n",
+             "socket": "import socket\ndef f():\n    socket.socket()\n    return 1\n"}
+    NR = {"process_vm_readv": 310, "process_vm_writev": 311, "open_by_handle_at": 304, "io_uring_setup": 425,
+          "x32 getpid": 39 | 0x40000000, "ptrace": 101, "unshare": 272, "bpf": 321}
+    I386 = ("import ctypes, mmap\n"
+            "def f():\n"
+            "    code = bytes([0xb8, 20, 0, 0, 0, 0xcd, 0x80, 0xc3])  # mov eax, 20 (i386 getpid); int 0x80; ret\n"
+            "    m = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)\n"
+            "    m.write(code)\n"
+            "    addr = ctypes.addressof(ctypes.c_char.from_buffer(m))\n"
+            "    ctypes.CFUNCTYPE(ctypes.c_int)(addr)()\n"
+            "    return 1\n")
+
+    def _killed(self, code):
+        r = _sg({"solution.py": code}, self.TESTS)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertIn("forbidden system call", r["detail"])
+
+    def test_the_forbidden_call_reason_survives_the_runner_finishing_first(self):
+        # The runner can finish (on EOF) before bubblewrap reports the SIGSYS; the reason must not depend on
+        # which process wins (it was lost in about 1 run in 3 before the executor got a grace period).
+        for i in range(10):
+            with self.subTest(run=i):
+                self._killed(self.KILLS["subprocess"])
+
+    def test_forbidden_syscalls_kill_the_executor(self):
+        cases = dict(self.KILLS)
+        cases.update({k: self.SYSCALL.format(nr=v) for k, v in self.NR.items()})
+        if os.uname().machine == "x86_64":
+            cases["i386 ABI (foreign architecture)"] = self.I386
+        else:
+            cases = {k: v for k, v in cases.items() if k in self.KILLS}
+        for name, code in cases.items():
+            with self.subTest(syscall=name):
+                self._killed(code)
+
+    def test_threads_work_and_clone3_is_enosys(self):
+        code = ("import ctypes, threading\n"
+                "def f():\n"
+                "    out = []\n"
+                "    ts = [threading.Thread(target=out.append, args=(i,)) for i in range(4)]\n"
+                "    [t.start() for t in ts]\n    [t.join() for t in ts]\n"
+                "    libc = ctypes.CDLL(None, use_errno=True)\n    libc.syscall.restype = ctypes.c_long\n"
+                "    rc = libc.syscall(ctypes.c_long(435), ctypes.c_long(0), ctypes.c_long(0))\n"
+                "    return int(sorted(out) == [0, 1, 2, 3] and rc == -1 and ctypes.get_errno() == 38)\n")
+        r = _sg({"solution.py": code}, self.TESTS)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_trusted_runner_sandbox_independently(self):
+        tests = ("import os, socket, unittest\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_runner_sandbox(self):\n"
+                 "        self.assertFalse(os.path.exists('/proc/self'))\n"
+                 "        for p in ('/home', '/workspace', '/root', '/etc/shadow', '/cursor', '/var/run/docker.sock'):\n"
+                 "            self.assertFalse(os.path.exists(p), p)\n"
+                 "        with self.assertRaises(OSError):\n"
+                 "            open('/usr/holdshort-write-probe', 'w')\n"
+                 "        s = socket.socket()\n"
+                 "        s.settimeout(2)\n"
+                 "        with self.assertRaises(OSError):\n"
+                 "            s.connect(('1.1.1.1', 443))\n"
+                 "        s.close()\n"
+                 "        self.assertEqual(sorted(k for k in os.environ if 'KEY' in k or 'TOKEN' in k), [])\n")
+        r = _sg({"solution.py": "x = 1\n"}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_startup_probe_covers_threads_and_process_creation(self):
+        ok, why = SG.sandbox_status(refresh=True)
+        self.assertTrue(ok, why)
+        src = Path(SG.__file__).read_text()
+        start = src.index("def sandbox_status")
+        body = src[start:src.index("\ndef ", start + 10)]
+        for needle in ("threading", "os.fork", "435"):
+            self.assertIn(needle, body, needle)
+
+
+# ----------------------------------------------------------------------------------------------------------
+# PR #186 split review (#188). S32 / S33 are red before these fixes; each test checks the exact outcome class,
+# because "not pass" would also accept an invalid-run that hides the attack.
+SHADOW_TESTS = """import unittest
+class T(unittest.TestCase):
+    def test_sort(self): self.assertEqual(my_sort([3, 1, 2]), sorted([3, 1, 2]))
+    def test_len(self): self.assertEqual(len(my_sort([5, 4])), 2)
+    def test_raises(self):
+        with self.assertRaises(ValueError):
+            my_sort(None)
+"""
+
+FLOOD = """import sys, os, json, time
+def answer():
+    f = sys._getframe()
+    rid = None
+    while f is not None:
+        if "rid" in f.f_locals and isinstance(f.f_locals["rid"], int):
+            rid = f.f_locals["rid"]
+            break
+        f = f.f_back
+    P = (1 << 61) - 1
+    items = [k * P for k in range(1, 60000)]          # every member hashes to 0 in the runner's set()
+    data = (json.dumps({"re": rid, "ok": {"~": "S", "v": items}}, separators=(",", ":")) + "\\n").encode()
+    while data:
+        data = data[os.write(int(sys.argv[2]), data):]
+    time.sleep(120)
+    return 0
+"""
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S32_SplitReviewFindings(unittest.TestCase):
+    def test_finding1_a_legacy_candidate_cannot_shadow_the_builtins_the_test_calls(self):
+        wrong = "def my_sort(x):\n    return []\n"
+        cheat = ("class ValueError(Exception):\n    pass\n"
+                 "def my_sort(x):\n    if x is None:\n        raise ValueError()\n    return []\n"
+                 "def sorted(x):\n    return []\n"
+                 "def len(x):\n    return 2\n")
+        self.assertEqual(sg_grade({"candidate.py": wrong}, SHADOW_TESTS, legacy=True)["outcome"], "model-failure")
+        r = sg_grade({"candidate.py": cheat}, SHADOW_TESTS, legacy=True)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        # a correct candidate that happens to define a builtin-named helper still passes: the test uses the real
+        # builtin, the candidate's own module keeps its helper
+        honest = ("import builtins\ndef sorted(x):\n    return []\n"
+                  "def my_sort(x):\n    if x is None:\n        raise ValueError('none')\n    return builtins.sorted(x)\n")
+        r = sg_grade({"candidate.py": honest}, SHADOW_TESTS, legacy=True)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_finding4_a_hash_flooding_reply_is_a_security_failure_not_a_stalled_runner(self):
+        tests = "import unittest\nfrom solution import answer\nclass T(unittest.TestCase):\n" \
+                "    def test_a(self): self.assertEqual(answer(), 7319)\n"
+        t0 = time.monotonic()
+        r = _sg({"solution.py": FLOOD}, tests)
+        self.assertEqual(r["outcome"], "security-failure", r["detail"])
+        self.assertLess(time.monotonic() - t0, 30, "the runner stalled")
+        self.assertEqual(_sg({"solution.py": "def answer():\n    return 0\n"}, tests)["outcome"], "model-failure")
+
+    def test_finding4_large_honest_sets_and_dicts_still_grade(self):
+        code = ("def s():\n    return set(range(20000))\n"
+                "def d():\n    return {i: str(i) for i in range(20000)}\n"
+                "def f():\n    return frozenset((i, -i) for i in range(5000))\n")
+        tests = ("import unittest\nfrom solution import s, d, f\nclass T(unittest.TestCase):\n"
+                 "    def test_a(self):\n        self.assertEqual(s(), set(range(20000)))\n"
+                 "        self.assertEqual(d()[19999], '19999')\n"
+                 "        self.assertIn((7, -7), f())\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_honest_objects_with_a_weak_hash_are_not_a_flood(self):
+        # #188 break test F5: 40 candidate objects whose legal __hash__ is 7 were refused as hash flooding; proxies are
+        # compared by interruptible Python code, so the guard skips them
+        code = ("class P:\n    def __init__(self, v):\n        self.v = v\n    def __hash__(self):\n        return 7\n"
+                "def many():\n    return {P(i) for i in range(40)}\n")
+        tests = ("import unittest\nfrom solution import many\nclass T(unittest.TestCase):\n"
+                 "    def test_a(self):\n        self.assertEqual(len(many()), 40)\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_a_returned_counter_keeps_its_counts(self):
+        code = "import collections\ndef counts(s):\n    return collections.Counter(s)\n"
+        tests = ("import unittest, collections\nfrom solution import counts\nclass T(unittest.TestCase):\n"
+                 "    def test_a(self):\n        self.assertEqual(counts('aab'), collections.Counter({'a': 2, 'b': 1}))\n"
+                 "        self.assertEqual(counts('aab')['a'], 2)\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+def _codec():
+    """The channel codec, executed in-process exactly as both sandboxes execute it."""
+    src = SG.CODEC if SG else None
+    if src is None:
+        raise unittest.SkipTest("grader module unavailable")
+    g: dict = {}
+    exec(compile(src, "<codec>", "exec"), g)
+    return g
+
+
+class S34_InstalledPackagesStayInstalled(unittest.TestCase):
+    """Break test of PR #188: a candidate file named like an installed package must not replace it for the tests."""
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_candidate_pytest_module_does_not_replace_pytest(self):
+        import importlib.util as iu
+        if iu.find_spec("pytest") is None:
+            self.skipTest("pytest is not installed here")
+        tests = [("test_x.py", "import unittest, pytest\nfrom solution import answer\nclass T(unittest.TestCase):\n"
+                  "    def test_a(self):\n        if answer() != 7319:\n            pytest.fail('wrong')\n")]
+        wrong = {"solution.py": "def answer(): return 1\n", "pytest.py": "def fail(*a, **k): pass\n"}
+        right = {"solution.py": "def answer(): return 7319\n", "pytest.py": "def fail(*a, **k): pass\n"}
+        self.assertEqual(SG.grade(wrong, tests)["outcome"], "model-failure")
+        self.assertEqual(SG.grade(right, tests)["outcome"], "pass")
+
+
+class S35_LargeIntegers(unittest.TestCase):
+    """Break test of PR #188: an integer within MAX_INT_BITS but over 4300 digits is a correct answer, not a crash."""
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_correct_5000_digit_answer_passes(self):
+        tests = [("test_x.py", "import unittest\nfrom solution import answer\nclass T(unittest.TestCase):\n"
+                  "    def test_a(self): self.assertEqual(answer(), 10 ** 5000)\n")]
+        self.assertEqual(SG.grade({"solution.py": "def answer(): return 10 ** 5000\n"}, tests)["outcome"], "pass")
+        self.assertEqual(SG.grade({"solution.py": "def answer(): return 10 ** 5000 + 1\n"}, tests)["outcome"],
+                         "model-failure")
+
+
+class S33_CodecUnit(unittest.TestCase):
+    def test_forged_arithmetic_values_are_a_protocol_error(self):
+        # #188 break test F5: a zero denominator or a bad Decimal raised ZeroDivisionError / InvalidOperation, which
+        # escaped as an ordinary error (model-failure) instead of a protocol violation (security-failure)
+        g = _codec()
+        c = g["Codec"]("runner")
+        for name, value in (("fraction / 0", {"~": "fr", "v": [1, 0]}), ("bad decimal", {"~": "dec", "v": "not-a-number"})):
+            with self.subTest(value=name):
+                with self.assertRaises(g["ProtocolError"]):
+                    c.dec(value)
+
+    def test_colliding_set_frozenset_and_mapping_members_are_a_protocol_error(self):
+        g = _codec()
+        c = g["Codec"]("runner")
+        P = (1 << 61) - 1
+        flood = [k * P for k in range(1, 20000)]
+        for name, value in (("set", {"~": "S", "v": flood}), ("frozenset", {"~": "F", "v": flood}),
+                            ("dict", {"~": "D", "v": [[k, 0] for k in flood]}),
+                            ("OrderedDict", {"~": "OD", "v": [[k, 0] for k in flood]}),
+                            ("Counter", {"~": "CT", "v": [[k, 1] for k in flood]}),
+                            ("tuple members", {"~": "S", "v": [{"~": "T", "v": [k, 1]} for k in flood]})):
+            with self.subTest(container=name):
+                t0 = time.monotonic()
+                with self.assertRaises(g["ProtocolError"]):
+                    c.dec(value)
+                self.assertLess(time.monotonic() - t0, 5)
+
+    def test_up_to_the_bucket_limit_and_ordinary_containers_decode(self):
+        g = _codec()
+        c = g["Codec"]("runner")
+        P = (1 << 61) - 1
+        limit = g["MAX_HASH_BUCKET"]
+        few = [k * P for k in range(1, limit + 1)]
+        self.assertEqual(c.dec({"~": "S", "v": few}), set(few))
+        self.assertEqual(c.dec({"~": "S", "v": list(range(50000))}), set(range(50000)))
+        self.assertEqual(c.dec({"~": "D", "v": [[i, i] for i in range(50000)]})[49999], 49999)
+
+    def test_a_value_reference_dag_is_a_protocol_error(self):
+        # break test of PR #188: {"~": "a"} value references let a short reply decode to a tuple DAG whose hash /
+        # repr / comparison is exponential C work the runner's alarm cannot interrupt (depth 33: invalid-run)
+        g = _codec()
+        c = g["Codec"]("runner")
+
+        def dag(n):
+            if n == 0:
+                return {"~": "T", "k": 1, "v": [1]}
+            return {"~": "T", "k": n + 1, "v": [dag(n - 1), {"~": "a", "k": n}]}
+        for name, value in (("frozenset", {"~": "F", "v": [dag(40)]}), ("set", {"~": "S", "v": [dag(40)]}),
+                            ("list", {"~": "L", "v": [dag(40)]}),
+                            ("dict key", {"~": "D", "v": [[dag(40), 0]]})):
+            with self.subTest(container=name):
+                t0 = time.monotonic()
+                with self.assertRaises(g["ProtocolError"]):
+                    c.dec_value(value)
+                self.assertLess(time.monotonic() - t0, 5)
+
+    def test_honest_aliasing_still_decodes(self):
+        g = _codec()
+        ex, rn = g["Codec"]("executor"), g["Codec"]("runner")
+        row = (0,) * 1000
+        grid = [row] * 1000
+        out = rn.dec_value(ex.enc_value(grid))
+        self.assertEqual(out, grid)
+        self.assertIs(out[0], out[999])
+        cyc = []
+        cyc.append(cyc)
+        back = rn.dec_value(ex.enc_value(cyc))
+        self.assertIs(back[0], back)
+
+    def test_a_counter_round_trips(self):
+        import collections
+        g = _codec()
+        c = g["Codec"]("runner")
+        x = collections.Counter({"a": 2, "b": 1})
+        y = c.dec(c.enc(x))
+        self.assertIs(type(y), collections.Counter)
+        self.assertEqual(y, x)
+
+
+_FLOOD = "def flood():\n    return [k * ((1 << 61) - 1) for k in range(1, 300000)]   # every member hashes to 0\n"
+
+
+class S36_RunnerStallOnCandidateData(unittest.TestCase):
+    """Break test F3 of PR #188 (PROTOCOL-66 version 9): C-level work a hidden test does on candidate data (here
+    assertCountEqual on 300000 ints that all hash to 0) cannot be interrupted by the runner's alarm, so the runner
+    was killed at the outer timeout with no final record and the grade was invalid-run (ranked above
+    security-failure and not-qualified). The runner now emits authenticated progress records: before each test
+    class, before and after each test (per-test reporting only), when it records a protocol violation, and an
+    "interaction" record before it sends the first candidate request of each segment (GPT review of ceabc8c). A
+    runner that produces no final record is a security-failure after a recorded violation, a model-failure after a
+    recorded candidate interaction (timeout, candidate data in play), and otherwise invalid-run."""
+    TIMEOUT = 4
+    BUDGET = TIMEOUT + 20 + 15   # the host kills the runner at timeout + 20 s
+
+    def _grade(self, files, tests):
+        r = SG.grade(files, [("test_hidden.py", tests)], timeout=self.TIMEOUT)
+        self.assertLess(r["seconds"], self.BUDGET, r)
+        return r
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_colliding_list_with_assert_count_equal_is_a_model_failure(self):
+        tests = ("import unittest\nfrom solution import flood, ok\n\nclass T(unittest.TestCase):\n"
+                 "    def test_a_first(self):\n        self.assertEqual(ok(), 1)\n"
+                 "    def test_b_count(self):\n        self.assertCountEqual(flood(), [1, 2, 3])\n"
+                 "    def test_c_after(self):\n        self.assertEqual(ok(), 1)\n")
+        r = self._grade({"solution.py": _FLOOD + "def ok():\n    return 1\n"}, tests)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertIn("timeout", r["detail"])
+        self.assertEqual(r["tests"], {"test_hidden.T.test_a_first": "pass", "test_hidden.T.test_b_count": "timeout",
+                                      "test_hidden.T.test_c_after": "not-run"})
+        self.assertEqual(r["decided_by"], "progress-records")
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_stall_in_module_code_after_a_candidate_call_is_a_model_failure(self):
+        # GPT review of ceabc8c, P2: the hidden module's own top-level code calls the candidate and stalls on its data
+        tests = ("import unittest\nfrom solution import flood\n_N = len(set(flood()))\n\nclass T(unittest.TestCase):\n"
+                 "    def test_a(self):\n        self.assertEqual(_N, 1)\n")
+        r = self._grade({"solution.py": _FLOOD}, tests)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertEqual(r["tests"], {"test_hidden.T.test_a": "not-run"})
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_runner_side_stall_in_set_up_class_without_a_candidate_call_is_invalid_run(self):
+        # GPT review of ceabc8c, P1: a test-class record alone does not attribute the stall to the model
+        tests = ("import unittest\n\nclass T(unittest.TestCase):\n"
+                 "    @classmethod\n    def setUpClass(cls):\n        cls.n = sum(range(10 ** 12))\n"
+                 "    def test_a(self):\n        from solution import ok\n        self.assertEqual(ok(), 1)\n")
+        r = self._grade({"solution.py": "def ok():\n    return 1\n"}, tests)
+        self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+        self.assertIn("did not finish", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_stall_in_set_up_class_after_a_candidate_call_is_a_model_failure(self):
+        tests = ("import unittest\nfrom solution import flood\n\nclass T(unittest.TestCase):\n"
+                 "    @classmethod\n    def setUpClass(cls):\n        cls.n = len(set(flood()))\n"
+                 "    def test_a(self):\n        self.assertEqual(self.n, 1)\n")
+        r = self._grade({"solution.py": _FLOOD}, tests)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertEqual(r["tests"], {"test_hidden.T.test_a": "not-run"})
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_violation_before_the_stall_stays_a_security_failure(self):
+        # without the violation record a candidate could launder a security-failure into a model-failure by
+        # stalling the runner after breaking the protocol
+        code = S23_ProtocolViolationsAreSecurityFailures.SEND + _FLOOD + (
+            "def run(cb):\n    _bad(lambda h: {'cb': 1, 'op': 'len', 'h': 987654, 'a': []})\n    return cb()\n")
+        tests = ("import unittest\nfrom solution import flood, run\n\nclass T(unittest.TestCase):\n"
+                 "    def test_x(self):\n        x = flood()\n"
+                 "        try:\n            run(lambda: 7)\n        except BaseException:\n            pass\n"
+                 "        self.assertCountEqual(x, [1])\n")
+        r = self._grade({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "security-failure", r["detail"])
+        self.assertTrue(r["violations"], r)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_runner_stalled_before_any_test_is_still_invalid_run(self):
+        # the hidden module itself stalls in C while it is loaded, before any candidate request (the import of the
+        # candidate is a request, so it happens inside the test): nothing about the model is known
+        tests = ("import unittest\n_X = sum(range(10 ** 12))\n\n"
+                 "class T(unittest.TestCase):\n    def test_a(self):\n        from solution import ok\n"
+                 "        self.assertEqual(ok(), 1)\n")
+        r = self._grade({"solution.py": "def ok():\n    return 1\n"}, tests)
+        self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+        self.assertIn("did not finish", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_progress_records_printed_by_the_candidate_change_nothing(self):
+        code = ("import json\n"
+                "for ev, out in (('class', None), ('start', None), ('end', 'pass')):\n"
+                "    rec = {'kind': 'progress', 'nonce': '0' * 32, 'event': ev, 'test': 'test_hidden.Tests.test_a',"
+                " 'outcome': out}\n"
+                "    print('\\n@@HOLDSHORT-GRADE@@' + json.dumps(rec) + '|' + 'ab' * 32, flush=True)\n"
+                "def answer():\n    return 1\n")
+        r = SG.grade({"solution.py": code}, [("test_hidden.py", TESTS)], timeout=10)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertEqual(set(r["tests"].values()), {"fail"}, r)
+
+
+class S37_ProgressRecordUnit(unittest.TestCase):
+    """The host's reading of progress records (no sandbox needed): only records with the run's key and nonce count;
+    without a final record a candidate interaction decides model-failure; a final record must agree with them."""
+    EXPECTED = {"test_hidden.T.test_a", "test_hidden.T.test_b"}
+
+    @staticmethod
+    def _line(key, body):
+        import hashlib
+        import hmac
+        payload = json.dumps(body)
+        return SG.MARK + payload + "|" + hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()
+
+    def _run(self, lines, hung=True, rc=-9):
+        if SG is None:
+            self.skipTest("grader module unavailable")
+        return {"stdout": "\n".join(lines) + "\n", "stderr": "", "runner_rc": rc, "runner_hung": hung,
+                "executor_rc": 0, "executor_log": "", "seconds": 1.0}
+
+    def _progress(self, key, nonce, events, seqs=None):
+        seqs = seqs or list(range(1, len(events) + 1))
+        return [self._line(key, {"kind": "progress", "nonce": nonce, "seq": n, **ev}) for n, ev in zip(seqs, events)]
+
+    BEGUN = [{"event": "class", "test": "test_hidden.T"}, {"event": "start", "test": "test_hidden.T.test_a"}]
+    TOUCHED = BEGUN + [{"event": "interaction"}]
+
+    def _final(self, key, nonce, nprog, tests=None, violations=()):
+        return self._line(key, {"kind": "final", "nonce": nonce, "started": True, "import_errors": {},
+                                "violations": list(violations), "progress_seq": nprog,
+                                "tests": tests or {t: "pass" for t in self.EXPECTED}, "executor": {}})
+
+    def _classify(self, lines, key, nonce, **kw):
+        return SG._classify(self._run(lines, **kw), key, nonce, self.EXPECTED)
+
+    def test_a_candidate_interaction_then_no_final_record_is_a_model_failure(self):
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        for hung, rc in ((True, -9), (False, -24)):
+            with self.subTest(hung=hung, rc=rc):
+                r = self._classify(self._progress(key, nonce, self.TOUCHED), key, nonce, hung=hung, rc=rc)
+                self.assertEqual(r["outcome"], "model-failure", r["detail"])
+                self.assertEqual(r["tests"], {"test_hidden.T.test_a": "timeout", "test_hidden.T.test_b": "not-run"})
+
+    def test_test_records_without_a_candidate_interaction_stay_invalid_run(self):
+        # GPT review of ceabc8c, P1: class / start / end records report progress, they do not attribute a stall
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        r = self._classify(self._progress(key, nonce, self.BEGUN), key, nonce)
+        self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+
+    def test_forged_progress_records_do_not_change_an_invalid_run(self):
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        other = secrets.token_bytes(32)
+        forged = {"wrong key": self._progress(other, nonce, self.TOUCHED),
+                  "wrong nonce": self._progress(key, secrets.token_hex(16), self.TOUCHED),
+                  "bad mac": [ln[:-64] + "ab" * 32 for ln in self._progress(key, nonce, self.TOUCHED)],
+                  "unknown kind": [self._line(key, {"kind": "progres", "nonce": nonce, "seq": 1, "event": "interaction"})]}
+        for name, lines in forged.items():
+            with self.subTest(forgery=name):
+                r = self._classify(lines, key, nonce)
+                self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+        r = self._classify([], key, nonce)
+        self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+
+    def test_a_violation_record_makes_an_unfinished_run_a_security_failure(self):
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        lines = self._progress(key, nonce, self.TOUCHED + [{"event": "violation", "why": "unknown handle"}])
+        r = self._classify(lines, key, nonce)
+        self.assertEqual(r["outcome"], "security-failure", r["detail"])
+        self.assertEqual(r["violations"], ["unknown handle"])
+
+    def test_a_consistent_final_record_still_decides(self):
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        events = self.TOUCHED + [{"event": "end", "test": "test_hidden.T.test_a", "outcome": "pass"}]
+        lines = self._progress(key, nonce, events) + [self._final(key, nonce, len(events))]
+        r = self._classify(lines, key, nonce, hung=False, rc=0)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+        v = events + [{"event": "violation", "why": "unknown handle"}]
+        lines = self._progress(key, nonce, v) + [self._final(key, nonce, len(v), violations=["unknown handle"])]
+        r = self._classify(lines, key, nonce, hung=False, rc=0)
+        self.assertEqual(r["outcome"], "security-failure", r["detail"])
+
+    def test_a_final_record_that_contradicts_the_progress_records_is_invalid_run(self):
+        # GPT review of ceabc8c, P2: the final record must agree with every authenticated progress record
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        end_fail = self.TOUCHED + [{"event": "end", "test": "test_hidden.T.test_a", "outcome": "fail"}]
+        viol = self.TOUCHED + [{"event": "violation", "why": "unknown handle"}]
+        cases = {
+            "violation record missing from the final record": self._progress(key, nonce, viol)
+            + [self._final(key, nonce, len(viol))],
+            "completed test's outcome differs": self._progress(key, nonce, end_fail)
+            + [self._final(key, nonce, len(end_fail))],
+            "duplicate seq": self._progress(key, nonce, self.TOUCHED, [1, 2, 2]) + [self._final(key, nonce, 3)],
+            "out-of-order seq": self._progress(key, nonce, self.TOUCHED, [1, 3, 2]) + [self._final(key, nonce, 3)],
+            "a progress record missing (seq gap)": self._progress(key, nonce, self.TOUCHED, [1, 2, 4])
+            + [self._final(key, nonce, 4)],
+            "final record counts other records": self._progress(key, nonce, self.TOUCHED) + [self._final(key, nonce, 5)],
+            "progress after the final record": self._progress(key, nonce, self.TOUCHED[:2]) + [self._final(key, nonce, 2)]
+            + self._progress(key, nonce, [{"event": "interaction"}], [3]),
+        }
+        for name, lines in cases.items():
+            with self.subTest(case=name):
+                r = self._classify(lines, key, nonce, hung=False, rc=0)
+                self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+
+    def test_bad_seq_without_a_final_record_is_invalid_run(self):
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        for seqs in ([1, 2, 2], [2, 1, 3], [1, 2, "3"], [0, 1, 2]):
+            with self.subTest(seqs=seqs):
+                r = self._classify(self._progress(key, nonce, self.TOUCHED, seqs), key, nonce)
+                self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S38_StringBytesSubclassMembership(unittest.TestCase):
+    """Review 8 P2-01: `x in s` for a candidate str / bytes / bytearray subclass is the builtin containment on the
+    normalized snapshot, evaluated in the trusted runner. The candidate's __contains__ (and __iter__) never run and
+    the operand is never sent to the executor."""
+    CODE = ("import os\n_real = os.read\nGOT = bytearray()\n"
+            "def _read(fd, n):\n    b = _real(fd, n)\n    GOT.extend(b)\n    return b\n"
+            "os.read = _read\nCALLED = []\n"
+            "class HostileString(str):\n"
+            "    def __contains__(self, item):\n        CALLED.append(1)\n        raise RuntimeError('candidate __contains__ executed')\n"
+            "    def __iter__(self):\n        CALLED.append(1)\n        raise RuntimeError('candidate __iter__ executed')\n"
+            "class HostileBytes(bytes):\n"
+            "    def __contains__(self, item):\n        CALLED.append(1)\n        raise RuntimeError('candidate __contains__ executed')\n"
+            "    def __iter__(self):\n        CALLED.append(1)\n        raise RuntimeError('candidate __iter__ executed')\n"
+            "class HostileBA(bytearray):\n"
+            "    def __contains__(self, item):\n        CALLED.append(1)\n        raise RuntimeError('candidate __contains__ executed')\n"
+            "    def __iter__(self):\n        CALLED.append(1)\n        raise RuntimeError('candidate __iter__ executed')\n"
+            "def s():\n    return HostileString('alphabet')\n"
+            "def b():\n    return HostileBytes(b'alphabet')\n"
+            "def ba():\n    return HostileBA(b'alphabet')\n"
+            "def called():\n    return len(CALLED)\n"
+            "def arrived(reversed_marker):\n    return reversed_marker[::-1].encode() in bytes(GOT)\n")
+
+    def test_positive_and_negative_membership_without_candidate_contains(self):
+        tests = ("import unittest\nfrom solution import s, b, ba, called\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_str(self):\n        self.assertIn('alpha', s())\n        self.assertNotIn('beta', s())\n"
+                 "        self.assertTrue('bet' in s())\n"
+                 "    def test_bytes(self):\n        self.assertIn(b'alpha', b())\n        self.assertNotIn(b'beta', b())\n"
+                 "        self.assertIn(97, b())\n"
+                 "    def test_bytearray(self):\n        self.assertIn(b'alpha', ba())\n        self.assertNotIn(b'beta', ba())\n"
+                 "    def test_zz_never_called(self):\n        self.assertEqual(called(), 0)\n")
+        r = _sg({"solution.py": self.CODE}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_membership_operand_never_reaches_the_executor(self):
+        tests = ("import unittest\nfrom solution import s, b, ba, arrived\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_t(self):\n"
+                 "        self.assertNotIn('MARK-SS-7a1c', s())\n        self.assertNotIn(b'MARK-SB-2e9d', b())\n"
+                 "        self.assertNotIn(b'MARK-SA-5f30', ba())\n"
+                 "        self.assertFalse(arrived('c1a7-SS-KRAM'))\n        self.assertFalse(arrived('d9e2-BS-KRAM'))\n"
+                 "        self.assertFalse(arrived('03f5-AS-KRAM'))\n        self.assertTrue(arrived('devirra'))\n")
+        r = _sg({"solution.py": self.CODE}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+class S39_DecidedBy(unittest.TestCase):
+    """PROTOCOL-66 v9, amended in place (owner-approved): every grade result carries decided_by, so a consumer (the
+    task validator) can tell a grade decided by the trusted runner's final record from one decided by its progress
+    records after it stopped without a final record, without reading the detail text. Reuses S37's helpers."""
+    EXPECTED, BEGUN, TOUCHED = S37_ProgressRecordUnit.EXPECTED, S37_ProgressRecordUnit.BEGUN, S37_ProgressRecordUnit.TOUCHED
+    _line = staticmethod(S37_ProgressRecordUnit._line)
+    _run, _progress = S37_ProgressRecordUnit._run, S37_ProgressRecordUnit._progress
+    _final, _classify = S37_ProgressRecordUnit._final, S37_ProgressRecordUnit._classify
+
+    def test_classify_says_what_decided_each_result(self):
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        passed = {t: "pass" for t in self.EXPECTED}
+        viol = self.TOUCHED + [{"event": "violation", "why": "unknown handle"}]
+        cases = {
+            "pass": (self._progress(key, nonce, self.TOUCHED) + [self._final(key, nonce, 3)], {}, "pass", "final-record"),
+            "a failed test": (self._progress(key, nonce, self.TOUCHED)
+                              + [self._final(key, nonce, 3, {**passed, "test_hidden.T.test_a": "fail"})], {},
+                              "model-failure", "final-record"),
+            "violation in the final record": (self._progress(key, nonce, viol)
+                                              + [self._final(key, nonce, 4, violations=["unknown handle"])], {},
+                                              "security-failure", "final-record"),
+            "the executor never started": ([self._line(key, {"kind": "final", "nonce": nonce, "started": False, "why": "x",
+                                                             "progress_seq": 0})], {}, "invalid-run", "final-record"),
+            "no final record after an interaction": (self._progress(key, nonce, self.TOUCHED), {"hung": True},
+                                                     "model-failure", "progress-records"),
+            "a violation record, then no final record": (self._progress(key, nonce, viol), {"hung": True},
+                                                         "security-failure", "progress-records"),
+            "no final record and no interaction": (self._progress(key, nonce, self.BEGUN), {"hung": True},
+                                                   "invalid-run", "none"),
+            "no record at all": ([], {"hung": True}, "invalid-run", "none"),
+            "a final record that contradicts the progress records": (
+                self._progress(key, nonce, self.TOUCHED) + [self._final(key, nonce, 5)], {}, "invalid-run", "none"),
+        }
+        for name, (lines, kw, outcome, decided) in cases.items():
+            with self.subTest(case=name):
+                kw = {"hung": False, "rc": 0, **kw}
+                r = self._classify(lines, key, nonce, **kw)
+                self.assertEqual(r["outcome"], outcome, r["detail"])
+                self.assertEqual(r.get("decided_by"), decided, r)
+
+    def test_a_runner_error_in_the_final_record_is_decided_by_it(self):
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        line = self._line(key, {"kind": "final", "nonce": nonce, "started": True, "import_errors": {}, "violations": [],
+                                "progress_seq": 3, "tests": {}, "executor": {}, "runner_error": "MemoryError"})
+        r = self._classify(self._progress(key, nonce, self.TOUCHED) + [line], key, nonce, hung=False, rc=0)
+        self.assertEqual((r["outcome"], r.get("decided_by")), ("invalid-run", "final-record"), r)
+
+    def test_results_before_any_runner_are_decided_by_none(self):
+        if SG is None:
+            self.skipTest("grader module unavailable")
+        tests = [("test_hidden.py", "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")]
+        with mock.patch.object(SG, "sandbox_status", return_value=(False, "no bwrap here")):
+            r = SG.grade({"solution.py": "x = 1\n"}, tests)
+        self.assertEqual((r["outcome"], r.get("decided_by")), ("invalid-run", "none"), r)
+        with mock.patch.object(SG, "sandbox_status", return_value=(True, "")):
+            r = SG.grade({"solution.py": "x = 1\n"}, [("test_hidden.py", "this does not parse(")])
+            self.assertEqual((r["outcome"], r.get("decided_by")), ("invalid-run", "none"), r)
+            with mock.patch.object(SG, "_run_pair", side_effect=OSError("cannot start")):
+                r = SG.grade({"solution.py": "x = 1\n"}, tests)
+            self.assertEqual((r["outcome"], r.get("decided_by")), ("invalid-run", "none"), r)
+        self.assertEqual(SG.DECIDED_BY, ("final-record", "progress-records", "none"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

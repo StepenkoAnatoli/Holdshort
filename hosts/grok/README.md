@@ -50,14 +50,21 @@ opt-in OpenRouter real mode described below.
     there); it spends nothing.
   - `openrouter_run_policy.py` reads the same spend ledger for the allowance
     (`--spend-ledger` optional, and must be that file when given).
-  - Limits: a direct caller of `openrouter.chat()` that passes another file is
-    not stopped (dispatch and the run-policy generator are the callers here);
-    deleting the per-user ledger together with its `.head` resets it; another OS
-    user has their own ledger. The OpenRouter key's own limit stays the global
-    backstop.
+  - The calibration (`calibrate66.py` / `openrouter_calibrate.py`) spends
+    against the same ledger: `--ledger` defaults to it, and another path or a
+    symlink is refused before the provider check, the output folder, prices or
+    any request.
+  - Every writer is held to it: `openrouter.reserve()` (and so `chat()`) and
+    `settle()` refuse any other path or a symlink before anything is created
+    or sent. Readers (`spent_micro`, `read_ledger`) accept a path.
+  - Limits: deleting the per-user ledger together with its `.head` resets it;
+    another OS user has their own ledger. The OpenRouter key's own limit stays
+    the external backstop.
   - Tests set `openrouter.TEST_STATE_ROOT` in-process (the subprocess cases
-    start `dispatch.py` through a small launcher that sets it), so they never
-    touch the user's state. No flag or environment variable reaches it.
+    start `dispatch.py` or the ledger child through a small launcher that sets
+    it), so they never touch the user's state. No flag or environment variable
+    reaches it, and it only moves the per-user location: the one-ledger check
+    still applies under it.
 - **Hardening after the PR #186 review:**
   - **Child authorization.** The send child accepts only
     `--send-child <auth.json>` issued by a dispatching parent. The parent
@@ -79,8 +86,21 @@ opt-in OpenRouter real mode described below.
       `system`/`user`/`assistant` messages are accepted.
   - **Spend ledger.** Entries are hash-chained, with a `.head` file. Truncation,
     edits or deletion make every reader fail closed (deleting both the ledger
-    and its head is not detectable). Each reservation is checked and appended
-    in one transaction under `fcntl.flock`; with no flock, real mode refuses.
+    and its head is not detectable: a fresh ledger starts; this is a same-user
+    tampering limit, out of reach of candidate code, which runs only in the
+    sandboxed executor). Each reservation is checked and appended in one
+    transaction under `fcntl.flock`; with no flock, real mode refuses. An
+    unsettled reservation left by an earlier process counts at its worst case;
+    two processes cannot jointly reserve past the stop-at; a settlement above
+    its reservation is recorded at the larger amount (tests `SpendGuard` A-E).
+  - **Provider-side limit (operator action).** The local ledger is not an
+    external ceiling. Before a paid calibration the operator must set a
+    spending limit on the OpenRouter key in the OpenRouter account; this repo
+    cannot set it and cannot verify account settings beyond what `GET /key`
+    reports. `openrouter_calibrate.py` (through `calibrate66.py`) refuses to
+    start paid requests unless `GET /key` reports a finite positive `limit`
+    and `limit_remaining`; `--allow-no-provider-limit` waives this, and the
+    run records which applied (`provider-limit-check` in `run.json`).
   - **Settlement.**
     - Unsettled reservations count at their worst case.
     - Missing, invalid or contradictory usage, any HTTP or transport error,
@@ -97,6 +117,40 @@ opt-in OpenRouter real mode described below.
     `O_NOFOLLOW` at every component, so a symlink swapped in after the check
     cannot redirect a write outside the workspace.
 - **Real-run helpers (operator tools, not run by the regression gate):**
+  - `openrouter_calibrate.py`: a small measured smoke calibration on the 66
+    `public-smoke` tasks (labels `smoke-qualified` / `not-qualified` /
+    `invalid-run`; never a kit qualification). A real run starts only through
+    `calibrate66.py`, the trusted launcher: it checks
+    `calibration-tasks/PROTOCOL-66.json` against its pinned
+    `PROTOCOL_66_SHA256` (per-category thresholds, a 12-task repeat panel, the
+    outcome classes, no silent retries), verifies every execution-path file
+    against the protocol's `execution-path-sha256` and runs exactly those
+    verified bytes. Raw replies are saved under the run's
+    `--out` directory so they can be re-graded later.
+  - `sandbox_grade.py`: two sandboxed processes. Candidate code runs only in
+    an executor (bubblewrap: no network, no `/proc`, read-only system, a
+    seccomp filter that kills network / process-creation / tracing syscalls,
+    rlimits, process-tree kill) that holds no test, expected value, key or
+    verdict. A separate trusted runner receives the hidden tests over stdin,
+    never imports candidate code, and evaluates every assertion on
+    observations returned over a size-limited, schema-checked JSON channel.
+    The grade comes from one HMAC-authenticated final record (a dict of
+    per-test outcomes) written by the runner, never from an exit code. No
+    sandbox means `invalid-run`. Its sha256, with `calibration_store.py`,
+    `openrouter_calibrate.py` and `openrouter.py`, is pinned in
+    `PROTOCOL-66.json` (`execution-path-sha256`) and checked by
+    `calibrate66.py` before any request. `openrouter_run_policy.py` (also
+    pinned) hashes the actual execution-path files itself, runs
+    `openrouter.py` from the bytes it verified, and re-verifies immediately
+    before writing a policy.
+  - `calibration-tasks/` + `calibration_store.py`: the repo keeps prompts,
+    starting files, visible tests and `MANIFEST.json` (sha256 of every public
+    file and every private artifact). Hidden tests, references and injection
+    overlays live in a private folder (`--private-dir`, default
+    `/workspace/holdshort-private/calibration`); a missing or changed artifact
+    fails closed. `tools/validate_calibration_tasks.py` (default `--repeat 3`)
+    and `tools/test_calibration_tasks.py` / `tools/test_grading_sandbox.py`
+    run in the regression gate. See `calibration-tasks/PROVENANCE.md`.
   - `openrouter_run_policy.py`: writes an untracked run policy outside the
     repo. It holds live prices (the dearest xAI endpoint as the bound, with a
     fetched-at stamp), profiles that get the category only when that
@@ -122,6 +176,10 @@ opt-in OpenRouter real mode described below.
       `--direct-max-tokens` blocks delegation at Gate 5, because the adapter
       never dispatches direct.
   - `apply_files.py`: writes returned files only inside permitted effects.
+  - `run_checks.py`: runs the brief's `python3` acceptance checks under the
+    watchdog, each inside the grader's bubblewrap sandbox (the workspace is
+    the only writable path; no network, no `/proc`, cleared environment).
+    Without a working sandbox no check runs.
 - **Mock is the default.** `--brief` routing walks Gates 1–5 against a task
   brief. Without `--real-openrouter`, `dispatch.py` sends one request, and only
   to `mock_xai.py` on 127.0.0.1. It refuses any base URL that is not

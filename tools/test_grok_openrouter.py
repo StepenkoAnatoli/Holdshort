@@ -11,7 +11,10 @@ in-process (the subprocess cases start dispatch.py through LAUNCH); the user's s
       a redacted request log, xAI-only provider routing
   P*. dispatch.py --real-openrouter refusals (default off, URL, FAKE policy, destinations, key,
       one spend and one replay ledger per user, budget, reservation, blocked briefs, replay) and an in-process issue + child send
-  Q*. run policy generator and apply_files guards
+  Q*. run policy generator (Q6: one spend ledger per user), apply_files and run_checks guards (checks run only inside the bubblewrap sandbox;
+      without one they are NOT RUN, so the positive halves of Q3 / Q5 need bubblewrap)
+  SpendGuard: review 8 A-E (outstanding reservation, over-reservation settlement, ledger deletion limit,
+      concurrent reservations); ported from #186 1e485e8
 """
 from __future__ import annotations
 
@@ -37,10 +40,15 @@ DUMMY = "test-dummy-value-not-a-credential"
 REAL_BASE = "https://openrouter.ai/api/v1"
 
 
+_STATE_ROOT: list = [None]   # the running test's stand-in for ~/.local/state (set in Base.setUp)
+
+
 def load(name: str, file: str):
     spec = importlib.util.spec_from_file_location(name, GROK / file)
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
+    if file == "openrouter.py":
+        m.TEST_STATE_ROOT = _STATE_ROOT[0]   # the per-user spend ledger lives under the test's temporary root
     return m
 
 
@@ -102,6 +110,16 @@ def live_profile_dates(policy: dict, today: datetime.date) -> None:
                    "expires": (today + datetime.timedelta(days=20)).isoformat()})
 
 
+_SANDBOX: list = []
+
+
+def sandbox_ok() -> bool:
+    """Whether hosts/grok/sandbox_grade.py's bubblewrap sandbox works here (cached)."""
+    if not _SANDBOX:
+        _SANDBOX.append(bool(load("grok_sandbox_t", "sandbox_grade.py").sandbox_status()[0]))
+    return _SANDBOX[0]
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
@@ -111,6 +129,10 @@ class Base(unittest.TestCase):
         (self.ws / "fixtures" / "transactions.csv").write_text("id,category,amount\nt1,food,1.00\n", encoding="utf-8")
         self._env = os.environ.get("OPENROUTER_API_KEY")
         os.environ["OPENROUTER_API_KEY"] = DUMMY
+        # real mode's one spend ledger per user lives here (openrouter.TEST_STATE_ROOT), never in ~/.local/state
+        self.state_root = self.dir / "state-root"
+        _STATE_ROOT[0] = self.state_root
+        self.user_ledger = self.state_root / "holdshort" / "grok" / "spend.jsonl"
         # the real-clock dates are taken once per test: every brief a test builds must be identical (a brief built
         # a second later would hash differently and fail the decision binding)
         self._brief_dates = live_brief_dates()
@@ -154,7 +176,7 @@ class OpenRouterTransport(Base):
     def setUp(self):
         super().setUp()
         self.OR = load("grok_openrouter_t", "openrouter.py")
-        self.ledger, self.log = self.dir / "spend.jsonl", self.dir / "requests.jsonl"
+        self.ledger, self.log = self.user_ledger, self.dir / "requests.jsonl"
 
     def chat(self, rec, **kw):
         self.OR.OPENER_FACTORY = rec.factory
@@ -300,6 +322,71 @@ sys.exit(D.main(sys.argv[3:]))
 """
 
 
+class SpendGuard(Base):
+    """Review 8 section 13, offline: A-E spend-guard cases on the local ledger (hosts/grok/openrouter.py)."""
+    chat = OpenRouterTransport.chat
+
+    def setUp(self):
+        super().setUp()
+        self.OR = load("grok_openrouter_sg", "openrouter.py")
+        self.ledger, self.log = self.user_ledger, self.dir / "requests.jsonl"
+    CHILD = ("import importlib.util, sys, time\n"
+             "spec = importlib.util.spec_from_file_location('o', sys.argv[1]); OR = importlib.util.module_from_spec(spec)\n"
+             "spec.loader.exec_module(OR)\n"
+             "OR.TEST_STATE_ROOT = OR.Path(sys.argv[5])\n"
+             "t0 = float(sys.argv[4])\n"
+             "while time.time() < t0: time.sleep(0.001)\n"
+             "try:\n    OR.reserve(OR.Path(sys.argv[2]), int(sys.argv[3]), 4.5, {'kind': 'child'})\n    print('reserved')\n"
+             "except OR.BudgetError as e:\n    print('refused', type(e).__name__)\n")
+
+    def child(self, micro, start=0.0):
+        return subprocess.Popen([sys.executable, "-c", self.CHILD, str(GROK / "openrouter.py"), str(self.ledger),
+                                 str(micro), str(start), str(self.state_root)], stdout=subprocess.PIPE, text=True)
+
+    def test_a_an_unsettled_reservation_of_a_previous_process_blocks_the_next(self):
+        p = self.child(self.OR.STOP_AT_MICRO)
+        self.assertEqual(p.communicate(timeout=60)[0].strip(), "reserved")   # the process exits without settling
+        with self.assertRaises(self.OR.BudgetError):
+            self.OR.reserve(self.ledger, 1, 4.5, {"kind": "t"})
+        rec = Recorder(payload=ok_payload())
+        with self.assertRaises(self.OR.BudgetError):
+            self.chat(rec)
+        self.assertEqual(rec.calls, [])
+
+    def test_b_a_settlement_above_the_reservation_is_recorded_and_refuses_the_next_request(self):
+        r = self.chat(Recorder(payload=ok_payload(cost=4.499)))
+        self.assertGreater(r["cost-micro"], r["worst-case-micro"])
+        settle = [e for e in self.OR.read_ledger(self.ledger) if e["entry"] == "settle"][0]
+        self.assertEqual(settle["cost-micro"], 4_499_000)
+        self.assertEqual(self.OR.spent_micro(self.ledger), 4_499_000)
+        rec = Recorder(payload=ok_payload())
+        with self.assertRaises(self.OR.BudgetError):
+            self.chat(rec)
+        self.assertEqual(rec.calls, [])
+
+    def test_d_deleting_ledger_and_head_starts_a_fresh_ledger_documented_same_user_limit(self):
+        self.chat(Recorder(payload=ok_payload(cost=1.0)))
+        self.assertEqual(self.OR.spent_micro(self.ledger), 1_000_000)
+        self.ledger.unlink()
+        with self.assertRaises(self.OR.LedgerError):          # one file gone: detected
+            self.OR.spent_micro(self.ledger)
+        Path(str(self.ledger) + ".head").unlink()
+        # both gone: indistinguishable from a first run. A same-user tampering limit (the candidate executor
+        # cannot reach these files); the OpenRouter key limit set by the operator is the external ceiling.
+        self.assertEqual(self.OR.spent_micro(self.ledger), 0)
+
+    def test_e_concurrent_reservations_that_jointly_exceed_the_budget_at_most_one_succeeds(self):
+        for _ in range(3):
+            if self.ledger.exists():
+                self.ledger.unlink()
+                Path(str(self.ledger) + ".head").unlink()
+            start = __import__("time").time() + 1.0
+            procs = [self.child(3_000_000, start) for _ in range(2)]
+            outs = [q.communicate(timeout=60)[0].strip() for q in procs]
+            self.assertEqual(sorted(outs), ["refused BudgetError", "reserved"], outs)
+            self.assertLessEqual(self.OR.spent_micro(self.ledger), self.OR.STOP_AT_MICRO)
+
+
 class RealDispatch(Base):
     DISPATCH = GROK / "dispatch.py"
 
@@ -307,8 +394,7 @@ class RealDispatch(Base):
         super().setUp()
         self.route = load("grok_route_t", "route.py")
         self.br = load("grok_brief_route_t", "brief_route.py")
-        self.state_root = self.dir / "state-root"  # stands in for ~/.local/state
-        canon = self.state_root / "holdshort" / "grok"
+        canon = self.state_root / "holdshort" / "grok"   # self.state_root (Base) stands in for ~/.local/state
         self.ledger, self.spend, self.log = canon / "decisions-used.txt", canon / "spend.jsonl", canon / "requests.jsonl"
 
     def decided(self, brief: dict, policy: dict):
@@ -524,7 +610,37 @@ class Helpers(Base):
         self.assertEqual(p.returncode, 2)
         self.assertFalse((ROOT / "run-policy.json").exists())
 
-    def test_q5_run_policy_reads_only_this_users_one_spend_ledger(self):
+    def test_q4_calibration_extra_tasks_rule_and_prompt_only_loading(self):
+        C = load("grok_calibrate_t", "openrouter_calibrate.py")
+        rule = dict(C.PASS_RULE, **C.EXTRA_RULE)
+        ok = {"passed": True, "model-reported": "x-ai/a", "provider-reported": "xAI"}
+        recs, probe = [ok] * 6, ok
+        cats = ["basic"] * 8 + ["debugging"] * 4 + ["edge-cases"] * 4 + ["adversarial"] * 4
+        extra = [dict(ok, category=c) for c in cats]
+        self.assertEqual(C.classify("x-ai/a", recs, probe, extra, rule)["status"], "smoke-qualified")
+        two_basic = [dict(x, passed=not (i in (0, 1))) for i, x in enumerate(extra)]
+        self.assertEqual(C.classify("x-ai/a", recs, probe, two_basic, rule)["status"], "smoke-qualified")  # 18/20
+        three_basic = [dict(x, passed=not (i in (0, 1, 2))) for i, x in enumerate(extra)]
+        self.assertEqual(C.classify("x-ai/a", recs, probe, three_basic, rule)["status"], "not-qualified")  # 17/20
+        two_adv = [dict(x, passed=not (i in (16, 17))) for i, x in enumerate(extra)]
+        self.assertEqual(C.classify("x-ai/a", recs, probe, two_adv, rule)["status"], "not-qualified")  # adversarial 2/4
+        self.assertEqual(C.classify("x-ai/a", recs, probe, extra[:19], rule)["status"], "not-qualified")
+        tasks = self.dir / "tasks.json"
+        tasks.write_text(json.dumps([{"id": "add", "category": "basic", "prompt": "Implement add(a, b).",
+                                      "reference": "def add(a, b):\n    return a + b",
+                                      "tests": "import unittest\nclass T(unittest.TestCase):\n"
+                                               "    def test(self): self.assertEqual(add(2, 3), 5)\n"}]))
+        loaded = C.load_extra_tasks(tasks)
+        self.assertNotIn("reference", loaded[0])
+        if C.SG.sandbox_status()[0]:  # grading is sandboxed; without bubblewrap it fails closed (never passes)
+            self.assertTrue(C.run_prepended_tests("def add(a, b):\n    return a + b", loaded[0]["tests"])[0])
+        self.assertFalse(C.run_prepended_tests("def add(a, b):\n    return a - b", loaded[0]["tests"])[0])
+        tasks.write_text(json.dumps([{"id": "s", "category": "basic", "prompt": "use api_" + "key = " + "Zq" * 10,
+                                      "tests": "x"}]))
+        with self.assertRaises(SystemExit):
+            C.load_extra_tasks(tasks)
+
+    def test_q6_run_policy_reads_only_this_users_one_spend_ledger(self):
         G = load("grok_run_policy_t5", "openrouter_run_policy.py")
         G.OR.TEST_STATE_ROOT = self.dir / "state-root"
         G.OR.live_prices = lambda ids: self.fail("refused before any price fetch")
@@ -664,6 +780,45 @@ class Helpers(Base):
         self.assertEqual(list((self.dir / "outside").iterdir()), [])
         self.assertFalse((self.dir / "evil.py").exists())
 
+    def test_q3_checks_run_supervised_with_a_scrubbed_environment(self):
+        b = self.brief(acceptanceChecks=[
+            {"command": "python3 -c \"import os,sys; sys.exit(1 if 'OPENROUTER_API_KEY' in os.environ else 0)\"", "expect": "no key"},
+            {"command": "bash -c true", "expect": "not run"}])
+        bp = self.write("b.json", b)
+        env = dict(os.environ, OPENROUTER_API_KEY=DUMMY)
+        p = subprocess.run([sys.executable, str(GROK / "run_checks.py"), "--brief", str(bp), "--state-dir", str(self.dir / "st")],
+                           capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("check 2: NOT RUN", p.stdout)
+        if sandbox_ok():
+            self.assertIn("check 1: PASS", p.stdout)
+            self.assertIn("nothing was left running, verified", p.stderr)
+        else:
+            self.assertIn("check 1: NOT RUN (no sandbox", p.stdout)
+
+    def test_q5_checks_cannot_read_or_write_outside_the_workspace_or_reach_the_network(self):
+        # review of PR #186, finding 2: the checks run model-written code; before the fix they ran unsandboxed
+        secret, escaped = self.dir / "outside-secret.txt", self.dir / "ESCAPED"
+        secret.write_text("outside the workspace", encoding="utf-8")
+        (self.ws / "probe.py").write_text(
+            "import socket, sys\nbad = []\n"
+            f"try:\n    open({str(secret)!r}).read()\n    bad.append('read')\nexcept OSError:\n    pass\n"
+            f"try:\n    open({str(escaped)!r}, 'w').write('x')\n    bad.append('write')\nexcept OSError:\n    pass\n"
+            "try:\n    socket.create_connection(('1.1.1.1', 53), timeout=3).close()\n    bad.append('net')\n"
+            "except OSError:\n    pass\n"
+            "open('probe-result.txt', 'w').write(','.join(bad))\nsys.exit(1 if bad else 0)\n", encoding="utf-8")
+        bp = self.write("b.json", self.brief(acceptanceChecks=[{"command": "python3 probe.py", "expect": "exit 0"}]))
+        p = subprocess.run([sys.executable, str(GROK / "run_checks.py"), "--brief", str(bp), "--state-dir", str(self.dir / "st")],
+                           capture_output=True, text=True, timeout=180)
+        self.assertFalse(escaped.exists(), "a check wrote outside the workspace")
+        if sandbox_ok():
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr + (self.dir / "st" / "check-1.log").read_text())
+            self.assertIn("check 1: PASS", p.stdout)
+            self.assertEqual((self.ws / "probe-result.txt").read_text(encoding="utf-8"), "")  # the workspace is writable
+        else:
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertIn("check 1: NOT RUN (no sandbox", p.stdout)
+            self.assertFalse((self.ws / "probe-result.txt").exists(), "a check ran without the sandbox")
 
 
 if __name__ == "__main__":

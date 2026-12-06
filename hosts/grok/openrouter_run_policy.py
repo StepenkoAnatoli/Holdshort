@@ -42,9 +42,14 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+SELF = Path(__file__).resolve()
+# review 8: the bytes this generator consumes are read once and verified against the calibration's pins in
+# build(): openrouter.py is executed from _OR_BYTES (never re-read), and this file's bytes are captured here
+_SELF_BYTES = SELF.read_bytes()
+_OR_BYTES = (HERE / "openrouter.py").read_bytes()
 spec = importlib.util.spec_from_file_location("grok_openrouter", HERE / "openrouter.py")
 OR = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(OR)
+exec(compile(_OR_BYTES, str(HERE / "openrouter.py"), "exec"), OR.__dict__)
 ROOT = HERE.parents[1]
 EXECUTION_PATH = ("openrouter_calibrate.py", "openrouter.py", "sandbox_grade.py", "calibration_store.py",
                   "openrouter_run_policy.py")
@@ -63,6 +68,26 @@ VERIFIERS = {"unittest": {"argv": [["python3", "-m", "unittest"],
 
 def sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def verify_execution_path(pins: dict) -> None:
+    """Review 8: the pinned dicts agreeing with each other is not enough. Hash the actual execution-path files
+    independently and refuse on any mismatch. For the two files this process executes (this file and
+    openrouter.py) the bytes checked are the bytes consumed, and the file on disk must still be those bytes."""
+    consumed = {"openrouter_run_policy.py": _SELF_BYTES, "openrouter.py": _OR_BYTES}
+    bad = []
+    for name in EXECUTION_PATH:
+        try:
+            disk = (HERE / name).read_bytes()
+        except OSError:
+            bad.append(name)
+            continue
+        data = consumed.get(name, disk)
+        if hashlib.sha256(data).hexdigest() != pins.get(name) or data != disk:
+            bad.append(name)
+    if bad:
+        raise SystemExit(f"refusing: {', '.join(bad)} not the file(s) pinned by the calibration's protocol "
+                         "(execution-path-sha256), or changed since verification")
 
 
 def lead_args_problem(args):
@@ -118,9 +143,7 @@ def build(args) -> dict:
         raise SystemExit("refusing: execution-path-sha256 has a missing or empty entry")
     if res_pins != proto_pins:
         raise SystemExit("refusing: results.json and protocol.json execution-path-sha256 differ")
-    if res_pins["openrouter_run_policy.py"] != sha(Path(__file__).resolve()):
-        raise SystemExit("refusing: openrouter_run_policy.py is not the file pinned by the calibration's protocol "
-                         "(execution-path-sha256)")
+    verify_execution_path(res_pins)
     rule = protocol["pass-rule"]
     finished = datetime.datetime.strptime(results["finished-at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
     models = list(results["models"])
@@ -181,6 +204,7 @@ def build(args) -> dict:
                                "source": "operator: --lead-input-per-mtok / --lead-output-per-mtok"}
     spent = OR.spent_usd(args.spend_ledger)
     stop = OR.STOP_AT_USD
+    verify_execution_path(res_pins)   # again, immediately before the policy is produced (TOCTOU, review 8)
     return {
         "host": "grok",
         "FAKE": False,
