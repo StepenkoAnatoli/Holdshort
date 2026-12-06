@@ -549,6 +549,15 @@ INCOMPLETE_CONTENT = "response-content.INCOMPLETE.txt"
 SUCCESS_FINISH = "stop"  # the only finish_reason that is a success; anything else is INCOMPLETE ("length") or UNVERIFIED
 
 
+def choice_content(reply):
+    """The string content of the reply's one choice's message object, whatever its finish_reason, or None."""
+    if finish_reason(reply) is None:
+        return None
+    message = reply["choices"][0].get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return content if isinstance(content, str) else None
+
+
 def success_content(reply):
     """The content of a well-formed successful reply, or None: exactly one choice, finish_reason "stop", a message
     object and string content (an empty string counts). Anything else is never a success (GPT on 7316871)."""
@@ -842,27 +851,54 @@ def supervisor_problem(state_dir: Path, task_id: str):
 
 def _publish_bundle(priv: Path, dec: dict, data: bytes):
     """Publish a verified reply as an immutable bundle in its attempt's private directory: reply.txt and
-    reply.txt.binding.json (decision hash, attempt nonce, brief hash, and the digest of exactly these bytes), both new
-    private files (O_EXCL, never through a link). Nothing is published under a shared name, so concurrent reports
-    cannot cross (GPT review of 7d7e519, P1). Returns (reply path, None), or (None, why) with nothing left behind."""
+    reply.txt.binding.json (decision hash, attempt nonce, brief hash, and the digest of exactly these bytes). Nothing
+    is bound under a shared name, so concurrent reports cannot cross (GPT review of 7d7e519, P1).
+
+    Both files are first written and synced under new private temporary names, then given their final names with
+    link(), which never replaces an existing name, the binding last: a reader that finds the binding finds both files
+    durable (GPT review of 11f931c, P1). Only names this call created are ever removed: a bundle already published
+    for the attempt is left as it is, and this call fails (P2). Returns (reply path, None), or (None, why)."""
     reply, binding = priv / BUNDLE_REPLY, priv / (BUNDLE_REPLY + BINDING_SUFFIX)
     prob = _private_dir_problem(priv)
     if prob:
         return None, prob
+    if os.path.lexists(reply) or os.path.lexists(binding):
+        return None, "a bundle is already published for this attempt"
     doc = {"schema": BINDING_SCHEMA, "decision-sha256": dec["decision-sha256"],
            "attempt": priv.name.removeprefix("dispatch-"), "brief-sha256": dec.get("brief-sha256"),
            "content-sha256": hashlib.sha256(data).hexdigest()}
-    written = []
+    created, staged = [], []  # names this call created: the only ones it may remove
     try:
-        for path, blob in ((reply, data), (binding, json.dumps(doc, sort_keys=True).encode())):
-            written.append(path)
-            _write_private(path, blob)
+        for final, blob in ((reply, data), (binding, json.dumps(doc, sort_keys=True).encode())):
+            tmp = priv / f".{final.name}.{secrets.token_hex(8)}"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+            created.append(tmp)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(blob)
+                fh.flush()
+                os.fsync(fh.fileno())
+            staged.append((tmp, final))
+        for tmp, final in staged:  # reply first; the binding's name appears last and commits the bundle
+            os.link(tmp, final)
+            created.append(final)
+        for tmp, _ in staged:
+            os.unlink(tmp)
+            created.remove(tmp)
+        _fsync_dir(priv)
     except OSError as exc:
-        for path in written:  # all or nothing: never a reply without its binding, or a partial file
+        for path in reversed(created):  # the binding first: never a binding without its reply
             with contextlib.suppress(OSError):
                 path.unlink()
         return None, f"{exc.strerror or exc}"
     return reply, None
+
+
+def _fsync_dir(d: Path) -> None:
+    fd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _content_file(out: Path, content: str):
@@ -976,7 +1012,12 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None) -> int:
     # an error in the record, or an "error" object inside the reply itself, is never a success nor INCOMPLETE
     # (GPT review of 7d7e519)
     errored = bool(r.get("error")) or (isinstance(r.get("response"), dict) and bool(r["response"].get("error")))
-    if settled and not errored and r.get("status") == 200 and r.get("identity-ok") is True and finish == "length":
+    # the identity chat() checked, and the record's reported model and provider against this decision (GPT, 11f931c)
+    identity = r.get("identity-ok") is True and (dec is None or (
+        r["model-reported"] == dec.get("profile-model")
+        and r["provider-reported"] == _load("grok_openrouter", "openrouter.py").EXPECTED_PROVIDER))
+    if (settled and not errored and r.get("status") == 200 and identity and finish == "length"
+            and choice_content(r.get("response")) is not None):  # a cut-off reply still has a message with text
         out = _content_file(args.state_dir / INCOMPLETE_CONTENT, content)
         print(shown(f"INCOMPLETE: the reply was cut off at max_tokens (finish_reason length); cost "
                     f"${r['cost-usd']:.6f} ({r['cost-source']}) settled; tokens {r['prompt-tokens']}+"
@@ -986,7 +1027,7 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None) -> int:
     # choices is UNVERIFIED, never response-content.txt
     # the record, not rc: one well-formed choice ("stop", a message object, string content), HTTP 200, the right
     # identity, and the call settled in the spend ledger
-    ok = (settled and not errored and r["status"] == 200 and r.get("identity-ok") is True
+    ok = (settled and not errored and r["status"] == 200 and identity
           and success_content(r.get("response")) is not None)
     bundle = None
     if ok and dec is not None:
@@ -1002,12 +1043,16 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None) -> int:
           f"{r['completion-tokens']} (reasoning {r['reasoning-tokens']}), cost ${r['cost-usd']:.6f} ({r['cost-source']}); "
           f"content {len(content)} chars -> {out}"))
     if bundle is not None:
-        print(shown(f"Apply with: apply_files.py --brief <brief> --reply {bundle} --decision <decision>"))
+        print(shown(f"Apply with: apply_files.py --brief <brief> --decision <decision> --state-dir {args.state_dir} "
+                    f"--attempt {bundle.parent.name.removeprefix('dispatch-')}"))
     if r.get("error"):
         print(shown(f"Error: {r['error']}"))
     if not ok:
         if errored:
             print("the record or the reply carries an error")
+        elif r.get("identity-ok") is True and not identity:
+            print(shown(f"the reported model or provider is not this decision's ({r['model-reported']!r}, "
+                        f"{r['provider-reported']!r})"))
         elif r.get("status") == 200 and r.get("identity-ok") is True and finish != SUCCESS_FINISH:
             print(shown(f"finish_reason {finish!r} is not 'stop' (or the reply does not have exactly one choice)"))
         elif r.get("status") == 200 and r.get("identity-ok") is True:

@@ -18,9 +18,10 @@ cut short), a path given more than once (no copy is written), and a block that c
 unterminated block that ran into the next file; neither is written). Exit 0 when at least one file was written and none was
 discarded, 1 otherwise.
 
-A reply is applied only as the bundle dispatch.py publishes for a verified success: dispatch-<attempt>/reply.txt beside
-reply.txt.binding.json, which must name --decision's hash, that attempt, the --brief's hash and the SHA-256 of exactly
-the bytes read (each file opened without following a link, size-bounded); otherwise exit 3 and nothing is applied.
+A reply is applied only as the bundle dispatch.py publishes for a verified success (--state-dir, --attempt): read from
+the attempt's private directory without following any link, the reply single-linked, every read size-bounded. The
+--decision file is the trusted record: its hash must be the one the attempt's auth.json and binding name, its
+brief-sha256 the hash of --brief, and the binding's digest that of exactly the bytes read; else exit 3, nothing applied.
 """
 from __future__ import annotations
 
@@ -194,16 +195,20 @@ def shown(text) -> str:
 BINDING_SCHEMA = "holdshort.grok.reply-binding.v2"
 MAX_BINDING_BYTES = 4096
 MAX_REPLY_BYTES = 16 * 1024 * 1024
-ATTEMPT_DIR = re.compile(r"dispatch-([0-9a-f]{32})")
+ATTEMPT = re.compile(r"[0-9a-f]{32}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
-def _read_nofollow(path: Path, limit: int) -> bytes:
-    """At most limit bytes of a regular file opened without following a link; more is an error, never truncated."""
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+def _read_at(dir_fd: int, name: str, limit: int, single_link: bool = False) -> bytes:
+    """At most limit bytes of the regular file name in the directory dir_fd, opened without following a link; more is
+    an error, never truncated. single_link: a file with a second name (a hard link) is refused."""
+    fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError(f"{path} is not a regular file")
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{name} is not a regular file")
+        if single_link and st.st_nlink != 1:
+            raise ValueError(f"{name} has {st.st_nlink} names (a hard link); a published reply has one")
         chunks, size = [], 0
         while size <= limit:
             chunk = os.read(fd, limit + 1 - size)
@@ -214,38 +219,66 @@ def _read_nofollow(path: Path, limit: int) -> bytes:
     finally:
         os.close(fd)
     if size > limit:
-        raise ValueError(f"{path} exceeds {limit} bytes")
+        raise ValueError(f"{name} exceeds {limit} bytes")
     return b"".join(chunks)
 
 
-def bound_reply(reply: Path, decision: Path, brief: dict):
-    """(the reply's bytes, None) when it is a bundle dispatch.py published for a verified success of this decision:
-    reply.txt in its attempt's dispatch-<nonce>/ directory, beside reply.txt.binding.json naming this decision's hash,
-    that attempt, this brief's hash and the digest of exactly these bytes. Else (None, why). A file name alone is not
-    evidence (GPT reviews of ee8183b and 7d7e519)."""
+def bound_reply(state_dir: Path, attempt: str, decision: Path, brief: dict):
+    """(the reply's bytes, None) when attempt's bundle in state_dir is the verified reply of this decision and brief;
+    else (None, why). Every read is anchored: the state directory is opened without following a final link, the
+    attempt's directory and its files relative to it without following any link; the attempt directory must be this
+    user's and private, the reply single-linked. The decision file is the trusted record: its decision-sha256 and
+    brief-sha256 must match the attempt's authorization (auth.json: nonce and decision) and its binding (decision,
+    attempt, brief and the digest of exactly the bytes read). A file name or path alone is never evidence (GPT reviews
+    of ee8183b, 7d7e519 and 11f931c)."""
     br = _brief_route()
-    m = ATTEMPT_DIR.fullmatch(reply.parent.name)
-    if reply.name != "reply.txt" or m is None:
-        return None, f"{reply} is not a published reply (dispatch-<attempt>/reply.txt)"
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if not ATTEMPT.fullmatch(attempt or ""):
+        return None, f"--attempt {attempt!r} is not an attempt id (32 hex digits)"
     try:
-        want = json.loads(_read_nofollow(decision, 1024 * 1024)).get("decision-sha256")
-        binding = json.loads(_read_nofollow(reply.with_name(reply.name + ".binding.json"), MAX_BINDING_BYTES))
-        raw = _read_nofollow(reply, MAX_REPLY_BYTES)
+        dec = json.loads(_read_path(decision, 1024 * 1024))
+        want, brief_sha = dec.get("decision-sha256"), dec.get("brief-sha256")
+        sfd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | nofollow)
+        try:
+            afd = os.open(f"dispatch-{attempt}", os.O_RDONLY | os.O_DIRECTORY | nofollow, dir_fd=sfd)
+        finally:
+            os.close(sfd)
+        try:
+            st = os.fstat(afd)
+            if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) & 0o077:
+                raise ValueError("the attempt directory is not this user's private directory")
+            auth = json.loads(_read_at(afd, "auth.json", 64 * 1024))
+            binding = json.loads(_read_at(afd, "reply.txt.binding.json", MAX_BINDING_BYTES))
+            raw = _read_at(afd, "reply.txt", MAX_REPLY_BYTES, single_link=True)
+        finally:
+            os.close(afd)
     except (OSError, ValueError, AttributeError, RecursionError) as exc:
-        return None, f"no readable reply, decision or binding ({type(exc).__name__}: {exc})"
-    if not (isinstance(want, str) and HEX64.fullmatch(want)):
-        return None, f"{decision} has no decision-sha256"
+        return None, f"no published reply for attempt {attempt} ({type(exc).__name__}: {exc})"
+    if not (isinstance(want, str) and HEX64.fullmatch(want)) or not isinstance(brief_sha, str):
+        return None, f"{decision} has no decision-sha256 or brief-sha256"
+    if brief_sha != br.sha256_of(brief):
+        return None, "the brief given is not the brief this decision was made for (brief-sha256 differs)"
+    if not isinstance(auth, dict) or auth.get("nonce") != attempt or auth.get("decision-sha256") != want:
+        return None, f"attempt {attempt} was not authorized for decision {want}"
     if not isinstance(binding, dict) or binding.get("schema") != BINDING_SCHEMA:
-        return None, f"{reply.name}.binding.json is not a reply binding"
-    if binding.get("decision-sha256") != want:
-        return None, f"{reply} is not the reply of decision {want} (its binding names {binding.get('decision-sha256')!r})"
-    if binding.get("attempt") != m.group(1):
-        return None, f"{reply}'s binding names attempt {binding.get('attempt')!r}, not its directory's"
-    if binding.get("brief-sha256") != br.sha256_of(brief):
-        return None, "the brief given is not the brief this reply was dispatched for (brief-sha256 differs)"
+        return None, "reply.txt.binding.json is not a reply binding"
+    if (binding.get("decision-sha256"), binding.get("attempt"), binding.get("brief-sha256")) != (want, attempt, brief_sha):
+        return None, f"the binding does not name decision {want}, attempt {attempt} and this brief"
     if binding.get("content-sha256") != hashlib.sha256(raw).hexdigest():
-        return None, f"{reply} does not match the digest in its binding (changed after the dispatch wrote it)"
+        return None, "reply.txt does not match the digest in its binding (changed after the dispatch wrote it)"
     return raw, None
+
+
+def _read_path(path: Path, limit: int) -> bytes:
+    """A trusted input file named by the operator (the decision), read bounded without following a final link."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        data = os.read(fd, limit + 1)
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        raise ValueError(f"{path} exceeds {limit} bytes")
+    return data
 
 
 def _brief_route():
@@ -263,22 +296,17 @@ def main() -> int:
             reconfigure(errors="backslashreplace")
     ap = argparse.ArgumentParser()
     ap.add_argument("--brief", type=Path, required=True)
-    ap.add_argument("--reply", type=Path, required=True)
-    ap.add_argument("--decision", type=Path, required=True,
-                    help="the decision the reply must belong to (its <reply>.binding.json must name it)")
+    ap.add_argument("--decision", type=Path, required=True, help="the decision the reply must belong to")
+    ap.add_argument("--state-dir", type=Path, required=True, help="dispatch.py's --state-dir for that decision")
+    ap.add_argument("--attempt", required=True, help="the attempt id dispatch.py printed (dispatch-<attempt>)")
     a = ap.parse_args()
-    if ".INCOMPLETE." in a.reply.name or ".UNVERIFIED." in a.reply.name:
-        # dispatch.py writes a reply cut off at max_tokens, or one not verified as the requested model's, under these
-        # names: it is never applied, not even its complete blocks
-        print(shown(f"refused: {a.reply.name} is an incomplete or unverified reply; nothing applied"), file=sys.stderr)
-        return 3
     br = _brief_route()
     try:  # parsed once: the same brief is hashed against the binding and used to apply (GPT review of 7d7e519)
         brief = br.load_json_bounded(a.brief, "brief", br.BRIEF_MAX_BYTES)
     except br.BriefError as exc:
         print(shown(f"refused: {exc}; nothing applied"), file=sys.stderr)
         return 3
-    raw, why = bound_reply(a.reply, a.decision, brief)
+    raw, why = bound_reply(a.state_dir, a.attempt, a.decision, brief)
     if why:
         print(shown(f"refused: {why}; nothing applied"), file=sys.stderr)
         return 3

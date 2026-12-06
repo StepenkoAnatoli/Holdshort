@@ -153,17 +153,23 @@ opt-in OpenRouter real mode described below.
     - A verified success is published as an immutable bundle in the attempt's
       private `dispatch-<nonce>/` directory: `reply.txt` and
       `reply.txt.binding.json` (the decision's hash, the attempt, the brief's
-      hash and the SHA-256 of exactly the bytes published), both new private
-      files. The parent prints the bundle's path. If either cannot be
-      written, neither is left, the call is reported as not published
-      (exit 8) and the reply stays in the response record. Concurrent
-      reports cannot cross: nothing is bound under a shared name.
+      hash and the SHA-256 of exactly the bytes published). Both are written
+      and synced under new private temporary names, then linked to their
+      final names (never replacing one), the binding last: a reader that
+      finds the binding finds both durable. If anything fails, only the
+      names this report created are removed (a bundle already published for
+      the attempt is kept), the call is reported as not published (exit 8)
+      and the reply stays in the response record. The parent prints the
+      `apply_files.py` command for the bundle. Concurrent reports cannot
+      cross: nothing is bound under a shared name.
     - `response-content.txt` in the state directory is a readable copy only;
       it is never bound and never applied. As hygiene, each real dispatch
       removes the shared content files once its arguments are parsed; a
       content file that cannot be removed refuses the dispatch (exit 3).
-    - A record with an `error`, or a reply with an `error` object, is neither
-      a success nor INCOMPLETE (exit 5).
+    - A record with an `error`, or a reply with an `error` object, a reported
+      model or provider other than the decision's, or a choice without a
+      message object with string content is neither a success nor INCOMPLETE
+      (exit 5).
     - A reply cut off at `max_tokens` (`finish_reason: "length"`) is not a
       success (owner decision). Its true cost is settled as reported. The
       child exits 7, its content goes to
@@ -246,12 +252,15 @@ opt-in OpenRouter real mode described below.
       Once the operator adds the lead's own evidence, a cheap lead with a high
       `--direct-max-tokens` blocks delegation at Gate 5, because the adapter
       never dispatches direct.
-  - `apply_files.py --brief B --reply <state>/dispatch-<nonce>/reply.txt
-    --decision D`: writes returned files only inside permitted effects, and
-    only from a published bundle whose binding names decision `D`, that
-    attempt, the hash of brief `B` (parsed once, then used to apply) and the
-    digest of exactly the bytes it reads; each file is opened without
-    following a link and size-bounded. Otherwise exit 3, nothing applied.
+  - `apply_files.py --brief B --decision D --state-dir S --attempt N`:
+    writes returned files only inside permitted effects, and only from
+    attempt `N`'s published bundle in `S`. The attempt's directory and files
+    are opened relative to `S` without following any link; the directory
+    must be this user's and private, the reply single-linked, every read
+    size-bounded. Decision `D` is the trusted record: its hash must be the
+    one the attempt's `auth.json` and binding name, its `brief-sha256` the
+    hash of `B` (parsed once, then used to apply), and the binding's digest
+    that of exactly the bytes read. Otherwise exit 3, nothing applied.
 - **Mock is the default.** `--brief` routing walks Gates 1–5 against a task
   brief. Without `--real-openrouter`, `dispatch.py` sends one request, and only
   to `mock_xai.py` on 127.0.0.1. It refuses any base URL that is not

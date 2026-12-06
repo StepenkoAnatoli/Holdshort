@@ -513,8 +513,7 @@ class RealDispatch(Base):
         reply = self.dir / "reply10.txt"
         reply.write_text("=== FILE: ../evil\x1b[2J written:   txncli/forged.py ===\nx\n=== END FILE ===\n", encoding="utf-8")
         bound, dec = bind(reply, self.dir, brief)
-        p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), "--reply", str(bound),
-                            "--decision", str(dec)],
+        p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), *apply_argv(bound, dec)],
                            capture_output=True, text=True, timeout=60)
         self.assertNotIn("\x1b", p.stdout + p.stderr)
         self.assertFalse(any(x.startswith("written:") for x in re.split(breaks, p.stdout)), p.stdout)
@@ -528,29 +527,38 @@ class RealDispatch(Base):
         reply.write_text("=== FILE: ../中\\evil ===\nx\n=== END FILE ===\n", encoding="utf-8")
         env = dict(os.environ, PYTHONIOENCODING="cp1252:strict")
         bound, dec = bind(reply, self.dir, brief)
-        p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), "--reply", str(bound),
-                            "--decision", str(dec)],
+        p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), *apply_argv(bound, dec)],
                            capture_output=True, text=True, timeout=60, env=env, encoding="cp1252", errors="replace")
         self.assertNotIn("UnicodeEncodeError", p.stdout + p.stderr)
         self.assertIn("discarded: ../\\u4e2d\\\\evil", p.stdout)
 
 
 def bind(reply: Path, where: Path, brief: Path):
-    """(the bundled reply, a decision file), published as dispatch.py publishes a verified success."""
+    """(the bundled reply, a decision file): the reply's bytes published as dispatch.py publishes a verified success, in
+    an attempt directory with its authorization record and binding (decision, attempt, brief and content digests)."""
     import hashlib
     sha, attempt = "ab" * 32, "0" * 32
-    bundle = where / reply.stem / f"dispatch-{attempt}"
+    brief_sha = hashlib.sha256(json.dumps(json.loads(brief.read_text(encoding="utf-8")), sort_keys=True,
+                                          separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    state = where / f"state-{reply.stem}"
+    bundle = state / f"dispatch-{attempt}"
     bundle.mkdir(mode=0o700, parents=True, exist_ok=True)
     out = bundle / "reply.txt"
     out.write_bytes(reply.read_bytes())
+    (bundle / "auth.json").write_text(json.dumps({"nonce": attempt, "decision-sha256": sha}), encoding="utf-8")
     dec = where / f"bound-decision-{reply.name}.json"
-    dec.write_text(json.dumps({"decision-sha256": sha}), encoding="utf-8")
-    brief_sha = hashlib.sha256(json.dumps(json.loads(brief.read_text(encoding="utf-8")), sort_keys=True,
-                                          separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    dec.write_text(json.dumps({"decision-sha256": sha, "brief-sha256": brief_sha}), encoding="utf-8")
     (bundle / "reply.txt.binding.json").write_text(json.dumps(
         {"schema": "holdshort.grok.reply-binding.v2", "decision-sha256": sha, "attempt": attempt,
          "brief-sha256": brief_sha, "content-sha256": hashlib.sha256(out.read_bytes()).hexdigest()}), encoding="utf-8")
     return out, dec
+
+
+def apply_argv(reply: Path, decision: Path) -> list:
+    """apply_files.py's bundle arguments for a reply path <state>/dispatch-<attempt>/reply.txt."""
+    name = reply.parent.name
+    attempt = name[len("dispatch-"):] if name.startswith("dispatch-") else "not-an-attempt"
+    return ["--state-dir", str(reply.parent.parent), "--attempt", attempt, "--decision", str(decision)]
 
 
 class Helpers(Base):

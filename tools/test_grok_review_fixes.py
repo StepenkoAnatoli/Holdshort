@@ -61,21 +61,31 @@ def load(file: str):
 
 
 def bind(reply: Path, where: Path, brief: Path):
-    """(the bundled reply, a decision file): the reply's bytes published as dispatch.py publishes a verified success,
-    in a private attempt directory with its binding (decision, attempt, brief and content digests)."""
+    """(the bundled reply, a decision file): the reply's bytes published as dispatch.py publishes a verified success, in
+    an attempt directory with its authorization record and binding (decision, attempt, brief and content digests)."""
+    import hashlib
     sha, attempt = "ab" * 32, "0" * 32
-    bundle = where / f"dispatch-{attempt}"
-    bundle.mkdir(mode=0o700, exist_ok=True)
-    out = bundle / "reply.txt"
-    out.write_bytes(reply.read_bytes())
-    dec = where / "bound-decision.json"
-    dec.write_text(json.dumps({"decision-sha256": sha}), encoding="utf-8")
     brief_sha = hashlib.sha256(json.dumps(json.loads(brief.read_text(encoding="utf-8")), sort_keys=True,
                                           separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    state = where / f"state-{reply.stem}"
+    bundle = state / f"dispatch-{attempt}"
+    bundle.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out = bundle / "reply.txt"
+    out.write_bytes(reply.read_bytes())
+    (bundle / "auth.json").write_text(json.dumps({"nonce": attempt, "decision-sha256": sha}), encoding="utf-8")
+    dec = where / f"bound-decision-{reply.name}.json"
+    dec.write_text(json.dumps({"decision-sha256": sha, "brief-sha256": brief_sha}), encoding="utf-8")
     (bundle / "reply.txt.binding.json").write_text(json.dumps(
         {"schema": "holdshort.grok.reply-binding.v2", "decision-sha256": sha, "attempt": attempt,
          "brief-sha256": brief_sha, "content-sha256": hashlib.sha256(out.read_bytes()).hexdigest()}), encoding="utf-8")
     return out, dec
+
+
+def apply_argv(reply: Path, decision: Path) -> list:
+    """apply_files.py's bundle arguments for a reply path <state>/dispatch-<attempt>/reply.txt."""
+    name = reply.parent.name
+    attempt = name[len("dispatch-"):] if name.startswith("dispatch-") else "not-an-attempt"
+    return ["--state-dir", str(reply.parent.parent), "--attempt", attempt, "--decision", str(decision)]
 
 
 def now_iso(delta_s: int = 0) -> str:
@@ -730,8 +740,7 @@ class F12_IncompleteReply(Base):
                     dec = self.write("d12.json", {"decision-sha256": "ab" * 32})
                 target = self.ws / "txncli" / "a.py"
                 target.unlink(missing_ok=True)
-                p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), "--reply", str(r),
-                                    "--decision", str(dec)], capture_output=True, text=True, timeout=60)
+                p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), *apply_argv(r, dec)], capture_output=True, text=True, timeout=60)
                 self.assertEqual(p.returncode, want_rc, p.stdout + p.stderr)
                 self.assertEqual(target.exists(), want_rc == 0)
 
@@ -1966,8 +1975,8 @@ class GPT9_ReviewOfF99624a(Base):
     def apply_cli(self, reply: Path, decision: Path, brief: Path | None = None):
         brief = brief or self.dispatched_brief  # the brief the decision was made for (its hash is bound)
         (self.ws / "txncli" / "a.py").unlink(missing_ok=True)
-        return subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), "--reply",
-                               str(reply), "--decision", str(decision)], capture_output=True, text=True, timeout=60)
+        return subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief),
+                               *apply_argv(reply, decision)], capture_output=True, text=True, timeout=60)
 
     def test_binding_a_reply_is_applied_only_under_its_own_decision(self):
         # GPT on ee8183b (P2): applying depended on a shared file name, so a stale success that could not be removed
@@ -1993,7 +2002,6 @@ class GPT9_ReviewOfF99624a(Base):
         _, _, dp_b, _ = self.decided(self.brief(estimatedTokens=16001))
         p = self.apply_cli(reply, dp_b)  # another decision: the stale reply is not applied
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
-        self.assertIn("not the reply of decision", p.stderr)
         self.assertFalse((self.ws / "txncli" / "a.py").exists())
         p = self.apply_cli(reply, dp_a)  # its own decision: applied
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -2433,6 +2441,7 @@ class GPT11_ReviewOf7d7e519(Base):
         priv = st / f"dispatch-{name * 32}"
         priv.mkdir(mode=0o700, parents=True)
         (priv / "response.json").write_text(json.dumps(rec))
+        (priv / "auth.json").write_text(json.dumps({"nonce": name * 32, "decision-sha256": name * 64}))
         return priv / "response.json"
 
     def brief_file(self):
@@ -2443,7 +2452,7 @@ class GPT11_ReviewOf7d7e519(Base):
         b = json.loads(bp.read_text())
         brief_sha = hashlib.sha256(json.dumps(b, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
                                    .encode()).hexdigest()
-        d = {"decision-sha256": letter * 64, "brief-sha256": brief_sha}
+        d = {"decision-sha256": letter * 64, "brief-sha256": brief_sha, "profile-model": MODEL}
         return d, self.write(f"dec-{letter}.json", d)
 
     def test_p1_interleaved_reports_never_bind_one_decision_to_another_reply(self):
@@ -2477,8 +2486,7 @@ class GPT11_ReviewOf7d7e519(Base):
 
     def apply(self, reply, decision, brief=None):
         return subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief or self.brief_file()),
-                               "--reply", str(reply), "--decision", str(decision)], capture_output=True, text=True,
-                              timeout=60)
+                               *apply_argv(reply, decision)], capture_output=True, text=True, timeout=60)
 
     def publish(self, letter="a", text="=== FILE: txncli/a.py ===\na = 1\n=== END FILE ===", **over):
         D = load("dispatch.py")
@@ -2502,26 +2510,30 @@ class GPT11_ReviewOf7d7e519(Base):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
     def test_p2_a_failed_publication_is_a_controlled_failure(self):
-        for which in ("reply.txt", "reply.txt.binding.json"):
+        if not os.path.isdir("/proc/self/fd"):
+            self.skipTest("needs /proc/self/fd to name the file being synced")
+        for which in ("reply.txt.", "reply.txt.binding.json"):
             with self.subTest(failing=which):
                 D = load("dispatch.py")
                 st = self.dir / f"pub-{which}"
                 resp = self.attempt(st, "c", self.record("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ==="))
                 dec, _ = self.dec("c")
-                orig = D._write_private
+                orig = os.fsync
 
-                def failing(path, data, *a, **k):
-                    if Path(path).name == which:
+                def failing(fd):  # ENOSPC while that file's bytes are synced
+                    name = os.path.basename(os.readlink(f"/proc/self/fd/{fd}"))
+                    if name.startswith("." + which) and (which.endswith("json") or "binding" not in name):
                         raise OSError(28, "No space left on device")
-                    return orig(path, data, *a, **k)
-                D._write_private = failing
-                with contextlib.redirect_stdout(io.StringIO()) as buf:
-                    rc = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+                    return orig(fd)
+                os.fsync = failing
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()) as buf:
+                        rc = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+                finally:
+                    os.fsync = orig
                 self.assertEqual(rc, D.NO_RECORD_RC, buf.getvalue())
                 self.assertIn("could not be published", buf.getvalue())
-                self.assertEqual(list(st.rglob("*.binding.json")), [])
-                self.assertFalse((resp.parent / "reply.txt").exists())
-                self.assertTrue(resp.exists())  # the record stays for recovery
+                self.assertEqual(sorted(f.name for f in resp.parent.iterdir()), ["auth.json", "response.json"])
 
     def test_p2_an_error_inside_the_reply_or_with_a_cut_off_reply_is_not_verified(self):
         cases = {"error object in the reply": dict(response={
@@ -2550,6 +2562,83 @@ class GPT11_ReviewOf7d7e519(Base):
         binding.write_text(json.dumps(big))
         p = self.apply(reply, decp)
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+
+
+class GPT12_ReviewOf11f931c(GPT11_ReviewOf7d7e519):
+    """GPT review of 11f931c: a reader before the bundle is durable (P1); a repeated publication deleting the original
+    (P2); provenance from the path (P2); a reported model or a choice shape that contradicts the verdict (P2)."""
+
+    def test_p1_no_reader_accepts_a_bundle_before_it_is_durable(self):
+        if not os.path.isdir("/proc/self/fd"):
+            self.skipTest("needs /proc/self/fd to name the file being synced")
+        D = load("dispatch.py")
+        st = self.dir / "durable"
+        resp = self.attempt(st, "d", self.record("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ==="))
+        dec, decp = self.dec("d")
+        seen = {}
+        orig = os.fsync
+
+        def fsync(fd):  # a reader arrives while the binding's bytes are written but not yet synced; then the sync fails
+            name = os.readlink(f"/proc/self/fd/{fd}") if fd >= 0 else ""
+            if "binding" in name and "reader" not in seen:
+                seen["reader"] = self.apply(resp.parent / "reply.txt", decp).returncode
+                raise OSError(5, "Input/output error")
+            return orig(fd)
+        os.fsync = fsync
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                rc = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+        finally:
+            os.fsync = orig
+        self.assertEqual(seen.get("reader"), 3, "a reader accepted the bundle before it was durable")
+        self.assertEqual(rc, D.NO_RECORD_RC, buf.getvalue())
+        self.assertEqual(sorted(f.name for f in resp.parent.iterdir()), ["auth.json", "response.json"])
+
+    def test_p2_a_repeated_publication_keeps_the_first_bundle(self):
+        rc, reply, decp, out, D = self.publish(letter="c")  # attempt ids are hex
+        self.assertEqual(rc, 0, out)
+        dec, _ = self.dec("c")
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc2 = D.report_real(SimpleNamespace(state_dir=reply.parent.parent), 0, reply.parent / "response.json", dec)
+        self.assertEqual(rc2, D.NO_RECORD_RC, buf.getvalue())
+        self.assertTrue(reply.exists())
+        self.assertEqual(self.apply(reply, decp).returncode, 0)
+
+    def test_p2_provenance_comes_from_the_attempt_directory_not_a_path(self):
+        rc, reply, decp, out, _ = self.publish(letter="b")
+        self.assertEqual(rc, 0, out)
+        alias = self.dir / "alias-state"  # a directory alias for the attempt
+        alias.mkdir()
+        os.symlink(reply.parent, alias / reply.parent.name)
+        p = self.apply(alias / reply.parent.name / "reply.txt", decp)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        extra = self.dir / "extra-link.txt"  # a second name for the reply's inode
+        os.link(reply, extra)
+        p = self.apply(reply, decp)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        extra.unlink()
+        self.assertEqual(self.apply(reply, decp).returncode, 0, "control: the bundle itself applies")
+        auth = reply.parent / "auth.json"  # the attempt's authorization names another decision
+        auth.write_text(json.dumps({"nonce": "b" * 32, "decision-sha256": "f" * 64}))
+        p = self.apply(reply, decp)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+
+    def test_p2_a_reported_model_or_a_choice_shape_that_contradicts_the_verdict(self):
+        rc, reply, _, out, D = self.publish(letter="m", **{"model-reported": "x-ai/another-model"})
+        self.assertEqual(rc, D.UNVERIFIED_RC, out)
+        self.assertFalse(reply.exists())
+        D = load("dispatch.py")
+        st = self.dir / "noshape"
+        rec = self.record("x", finish="length")
+        rec["response"] = {"choices": [{"finish_reason": "length"}]}
+        resp = self.attempt(st, "n", rec)
+        dec, _ = self.dec("n")
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec), D.UNVERIFIED_RC, buf.getvalue())
+
+
+for _name in [n for n in vars(GPT11_ReviewOf7d7e519) if n.startswith("test_")]:
+    setattr(GPT12_ReviewOf11f931c, _name, None)  # GPT11's own tests run once, in GPT11
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
