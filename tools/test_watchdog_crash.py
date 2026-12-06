@@ -1461,11 +1461,12 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         A descendant that left the session (setsid), which it cannot come back into, is neither reached nor seen: only
         a PID namespace or a cgroup bounds that.
 
-        An empty listing shows an empty group only where /proc shows every process of this case's PID namespace:
+        An empty listing shows an empty session only where /proc shows every process of this case's PID namespace:
         /proc's NSpid for this process is its own pid alone (not another namespace's /proc), the proc mount on /proc
-        has no hidepid option (which hides or locks other users' processes from this case), and every /proc/<pid>/stat
-        listed can be read (an LSM may refuse one). Where any of the three fails, or /proc itself cannot be read (the
-        status, the mount table or the listing refused), the group cannot be shown empty, an unmet prerequisite: with
+        has no hidepid option (which hides or locks other users' processes from this case), and every
+        /proc/<pid>/status listed can be read (an LSM may refuse one). Where any of the three fails, or /proc itself
+        cannot be read (the status, the mount table or the listing refused), the session cannot be shown empty, an
+        unmet prerequisite: with
         hidepid=invisible or hidepid=noaccess, a setuid-root sleeper the control left (as uid 1000) ran on and B3
         passed (GPT's twentieth review). And an empty scan counts only when no pid was given out in this namespace
         while it ran (ns_last_pid unchanged), else /proc is read again: a process started during the scan, or onto a
@@ -1547,21 +1548,6 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 return f"/proc is mounted with hidepid={hidepid[0]}, which hides or locks other users' processes"
             return None
 
-        def threads_left(name):
-            """Whether process NAME, whose main thread has ended (its stat reads Z), still has another thread. Read
-            from the kernel's own count, /proc/<pid>/status's Threads, in one read: it counts every thread of the
-            process not yet released, the ended main thread included, so 1 means none other is left, and none can
-            start again, as only a live thread of the process could start one. A listing of /proc/<pid>/task read
-            thread by thread was not one snapshot: a thread could start a successor and end between the listing and
-            the reads, and the process read as gone while the successor ran (GPT's twenty-third review). A record
-            without a Threads count raises ValueError, and a refused read OSError, both for the caller to count the
-            process as unreadable."""
-            with open(f"/proc/{name}/status", "rb") as f:
-                counts = [line.split()[1:2] for line in f.read().splitlines() if line.startswith(b"Threads:")]
-            if len(counts) != 1 or len(counts[0]) != 1:
-                raise ValueError(f"/proc/{name}/status gives no Threads count")
-            return int(counts[0][0]) > 1
-
         def last_pid():  # the last pid this PID namespace gave out: any new process or thread in it moves it
             with open("/proc/sys/kernel/ns_last_pid", "rb") as f:
                 return int(f.read())
@@ -1576,17 +1562,27 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             for name in names:
                 if name.isdigit():
                     try:
-                        with open(f"/proc/{name}/stat", "rb") as f:
-                            stat = f.read()
-                        state, _, _, session = stat[stat.rindex(b")") + 2:].split()[:4]
-                        session = int(session)
-                        # a process whose main thread ended alone reads Z in its stat while another thread runs on:
-                        # it is live while it has another thread (the break test of 3667ff0, H1)
-                        live = (session == sid or int(name) in seen) and (state not in (b"Z", b"X")
-                                                                         or threads_left(name))
+                        # The state, the thread count and the session, from one read of /proc/<pid>/status, so of one
+                        # task: read from stat and then from status, they could be two. A process whose main thread
+                        # had ended (stat Z) had its last other thread exec between the reads; the exec moved that
+                        # thread onto the process's pid, status then gave "Threads: 1", and the process, running the
+                        # new program, read as gone, with no pid given out (the break test of 71dbfc5, H4).
+                        # A process whose main thread ended alone reads Z while another thread runs on: it is live
+                        # while it has another (the break test of 3667ff0, H1). Threads is the kernel's own count of
+                        # the process's threads not yet released, the ended main thread included, so 1 means none
+                        # other is left, and none can start again, as only a live thread of the process could start
+                        # one; a listing of /proc/<pid>/task read thread by thread was not one snapshot (GPT's
+                        # twenty-third review). NSsid's first entry is the session in /proc's PID namespace, as
+                        # stat's session field is
+                        with open(f"/proc/{name}/status", "rb") as f:
+                            fields = dict(line.split(b":", 1) for line in f.read().splitlines() if b":" in line)
+                        state = fields[b"State"].split()[0]
+                        session = int(fields[b"NSsid"].split()[0])
+                        threads = int(fields[b"Threads"].split()[0])
+                        live = (session == sid or int(name) in seen) and (state not in (b"Z", b"X") or threads > 1)
                     except (FileNotFoundError, ProcessLookupError):  # gone meanwhile
                         continue
-                    except (OSError, ValueError, IndexError):  # refused, or no record: it may be the session's
+                    except (OSError, ValueError, IndexError, KeyError):  # refused, or no record: may be the session's
                         unreadable.append(int(name))
                         continue
                     if live:
