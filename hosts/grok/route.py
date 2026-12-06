@@ -175,11 +175,11 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
             f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path} ({size} bytes)"
         )
     try:
-        # No file object: this function alone owns fd, and the finally below is its only close. The open is inside the
-        # try, so an exception or interrupt on any line after it still reaches that close, and fd stays -1 until
-        # os.open() has returned, so nothing unacquired is closed. Not closed: an interrupt handled between os.open()
-        # returning and the store into fd leaks the descriptor (pure Python cannot close that window; the CLI exits
-        # on the interrupt and the OS reclaims it).
+        # No file object: this function alone owns fd and closes it once, in the except or the finally below. The
+        # open is inside the try, so an exception or interrupt on any line after it still reaches a close, and fd
+        # stays -1 until os.open() has returned, so nothing unacquired is closed. Not closed: an interrupt handled
+        # between os.open() returning and the store into fd, or between a `fd >= 0` check and its close, leaks the
+        # descriptor (pure Python cannot close those windows; the CLI exits on the interrupt and the OS reclaims it).
         fd = -1
         try:
             # O_NONBLOCK: if the path became a FIFO after the checks above, open() must not wait for a writer. The
@@ -198,8 +198,18 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
         except BlockingIOError:  # O_NONBLOCK: an open (Linux: a write lease held elsewhere) or a read (a FUSE or /proc
             # file) that would have to wait
             return None, f"host policy unreadable: {path}: the open or read would block"
-        finally:
+        except BaseException:
+            # Whatever got here (an interrupt, MemoryError, an OSError from fstat or read) matters more than a close
+            # that fails too (EIO on a network or FUSE file system): close quietly, then let it go on.
             if fd >= 0:
+                fd, owned = -1, fd
+                try:
+                    os.close(owned)
+                except OSError:
+                    pass
+            raise
+        finally:
+            if fd >= 0:  # no exception: a failed close is reported (as unreadable, below)
                 os.close(fd)
         if len(raw) > POLICY_MAX_BYTES:
             return None, f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path}"

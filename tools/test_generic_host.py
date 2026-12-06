@@ -986,6 +986,35 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertIn("host policy unreadable", err)
         self.assertIn("the open or read would block", err)
 
+    def test_grok_policy_close_failure_does_not_hide_the_original_exception(self):
+        # break-test of 02dda0b: when os.read raised (an interrupt) and the close in the finally then failed (EIO on a
+        # network or FUSE file system), the close's OSError replaced the interrupt and the loader reported "unreadable
+        # ... I/O error". The original exception must go on, and the descriptor is still closed once. A failed close on
+        # its own is still reported.
+        import errno
+        from unittest import mock
+        grok = _load(GROK_ROUTE, "grok_route")
+        policy_path = ROOT / "hosts" / "grok" / "host-policy.json"
+        real_close, closes = os.close, []
+
+        def failing_close(fd):
+            closes.append(fd)
+            real_close(fd)
+            raise OSError(errno.EIO, "Input/output error")
+
+        def interrupted(fd, n):
+            raise KeyboardInterrupt
+        with mock.patch.object(os, "read", interrupted), mock.patch.object(os, "close", failing_close):
+            with self.assertRaises(KeyboardInterrupt):
+                grok.load_host_policy(policy_path)
+        self.assertEqual(len(closes), 1)
+        closes.clear()
+        with mock.patch.object(os, "close", failing_close):
+            policy, err = grok.load_host_policy(policy_path)
+        self.assertIsNone(policy)
+        self.assertIn("host policy unreadable", err)
+        self.assertEqual(len(closes), 1)
+
 
 
 if __name__ == "__main__":
