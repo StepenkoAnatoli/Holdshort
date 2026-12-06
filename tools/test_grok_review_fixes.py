@@ -1156,5 +1156,57 @@ class BT187_BreakTestOf4addb7d(Base):
         self.assertEqual(len(discarded), 2)
 
 
+
+class GPT5_ReviewOfE0d53ff(Base):
+    """GPT review of e0d53ff: the request log could be a protected state file (M1); plus two coverage gaps it named."""
+
+    def test_m1_a_request_log_that_is_a_protected_state_file_is_refused_before_anything_starts(self):
+        bp, pp, dp, _ = self.decided()
+        for name in ("spend.jsonl", "spend.jsonl.head", "spend.jsonl.lock", "decisions-used.txt",
+                     "decisions-used.txt.lock", "decisions-used.txt.auth", "decisions-used.txt.auth.lock"):
+            with self.subTest(name):
+                self.log = self.canon / name
+                rc, rec, _, _ = self.dispatch(bp, pp, dp)
+                self.assertEqual((rc, rec.calls), (3, []), self.out)
+                self.assertIn("request log", self.out)
+                self.assertFalse((self.dir / "state").exists() and any((self.dir / "state").glob("dispatch-*")),
+                                 "a child hand-off was issued")
+
+    def test_coverage_the_real_opener_ignores_proxy_environment_variables(self):
+        OR = load("openrouter.py")
+        seen = []
+        orig = urllib.request.HTTPSHandler.https_open
+
+        def https_open(handler, req):
+            seen.append(req.host)
+            r = urllib.response.addinfourl(io.BytesIO(b'{"data": []}'), http.client.HTTPMessage(), req.full_url, 200)
+            r.msg = "OK"
+            return r
+        keys = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+        saved = {k: os.environ.get(k) for k in keys}
+        urllib.request.HTTPSHandler.https_open = https_open
+        try:
+            os.environ.update({k: "http://127.0.0.1:9" for k in keys})
+            OR._get_json("/models", auth=False)
+            urllib.request.build_opener().open("https://openrouter.ai/api/v1/models")  # control: a default opener
+        finally:
+            urllib.request.HTTPSHandler.https_open = orig
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(seen[0], "openrouter.ai", "the real opener went through the proxy")
+        self.assertEqual(seen[1], "127.0.0.1:9", "control: a default opener should use the proxy (probe is blind)")
+
+    def test_coverage_both_reasoning_conventions_settle_at_no_less_than_the_billed_tokens(self):
+        OR = load("openrouter.py")
+        price = {"input-per-mtok": 1, "output-per-mtok": 1}
+        included = {"prompt_tokens": 0, "completion_tokens": 1000, "completion_tokens_details": {"reasoning_tokens": 400}}
+        separate = {"prompt_tokens": 0, "completion_tokens": 100, "completion_tokens_details": {"reasoning_tokens": 400}}
+        self.assertEqual(OR.settlement(200, {"usage": included}, price, 1, 1, True)[0], 1000)
+        self.assertEqual(OR.settlement(200, {"usage": separate}, price, 1, 1, True)[0], 500)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

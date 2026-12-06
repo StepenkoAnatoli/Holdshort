@@ -50,8 +50,9 @@ opt-in OpenRouter real mode described below.
     each must resolve to that same file and must not be a symlink. A ledger
     file in the directory that is a symlink is refused too. The check runs
     before any request or process, in the parent and again in the child.
-  - `--request-log` defaults to `requests.jsonl` there and may be any path (it
-    carries no guarantee). The mock keeps a caller-chosen `--ledger` (required
+  - `--request-log` defaults to `requests.jsonl` there and may be any other path
+    (it carries no guarantee), except the spend ledger, its head or lock, or the
+    replay or authorization ledger or their locks, which are refused. The mock keeps a caller-chosen `--ledger` (required
     there); it spends nothing.
   - `openrouter_run_policy.py` reads the same spend ledger for the allowance
     (`--spend-ledger` optional, and must be that file when given).
