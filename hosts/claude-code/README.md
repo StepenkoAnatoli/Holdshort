@@ -128,7 +128,9 @@ the lock relies on the filesystem's exclusive create, which some network filesys
 the usage summary need write access to an existing trace (on a read-only one they refuse, exit 4, rather than read
 without the lock); on Windows a lock being removed while another process reads it can fail the next create with EPERM,
 which refuses (exit 4) rather than proceed; and a run waits with `Atomics.wait`, so a program that calls the exported
-functions in-process blocks for up to 10 s on a held lock. When writing a
+functions in-process blocks for up to 10 s on a held lock (a `lockWaitMs` it passes must be a finite number of
+milliseconds, 0 or more, else exit 2; the wait is measured on a monotonic clock, so a step of the wall clock does not
+stretch it). When writing a
 ledger line by hand, end it with a newline: the adapter refuses an unterminated last line rather than append onto
 it, and the fix is to add the missing newline, which changes no record; a last line an append failed to finish (its
 message says the line could not be cut off) is removed instead.

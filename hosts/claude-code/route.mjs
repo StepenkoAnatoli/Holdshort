@@ -822,7 +822,9 @@ const ledgerPath = (traceDir) => join(traceDir, 'ledger.jsonl');
 // pid, command, start time and an owner id (pid, time, random letters): no line of it is credential-shaped, as no line
 // of any file route.mjs writes is (second break test: H2, a field named token was). Limits: the lock is as atomic as the
 // filesystem's exclusive create (not on network filesystems without it); a reader needs write access to an existing
-// trace; a run waits with Atomics.wait, which blocks the thread, so a library caller blocks up to LOCK_WAIT_MS
+// trace; a run waits with Atomics.wait, which blocks the thread, so a library caller blocks up to LOCK_WAIT_MS (a wait
+// that is not a finite number of milliseconds, 0 or more, is refused: Atomics.wait reads NaN as forever; second break
+// test: H14); the wait is measured on the monotonic clock, so a step of the wall clock does not stretch it (H15)
 export const LOCK_NAME = 'route.lock';
 export const LOCK_WAIT_MS = 10000;
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -856,6 +858,7 @@ function removeMade(dir, made) {
   }
 }
 function withTraceLock(traceDir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false, again = false } = {}) {
+  if (!(Number.isFinite(waitMs) && waitMs >= 0)) throw invalid('lockWaitMs must be a finite number of milliseconds, 0 or more');
   // a reader of a trace that does not exist has nothing to lock and nothing to read. A writer can create the trace
   // meanwhile and be half-way through its record, so a reader that then finds the trace reads it once more under the
   // lock (GPT review of #193, round 7)
@@ -876,7 +879,8 @@ function withTraceLock(traceDir, command, fn, { waitMs = LOCK_WAIT_MS, reader = 
   }
   const path = join(traceDir, LOCK_NAME);
   const owner = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const deadline = Date.now() + waitMs;
+  const clock = () => performance.now();
+  const deadline = clock() + waitMs;
   let fd;
   for (;;) {
     try {
@@ -885,7 +889,7 @@ function withTraceLock(traceDir, command, fn, { waitMs = LOCK_WAIT_MS, reader = 
     } catch (e) {
       // the folder went away while this run waited (a run that created it was refused and removed it again): a reader
       // finds no trace, as when there was none; a writer creates it again
-      if (e?.code === 'ENOENT' && Date.now() < deadline) {
+      if (e?.code === 'ENOENT' && clock() < deadline) {
         if (reader) return readAbsent();
         try {
           made = mkdirSync(traceDir, { recursive: true }) ?? made;
@@ -896,8 +900,8 @@ function withTraceLock(traceDir, command, fn, { waitMs = LOCK_WAIT_MS, reader = 
         removeMade(traceDir, made);
         throw new RouterError(4, `cannot lock the trace: ${LOCK_NAME} (${e?.code ?? 'error'}); nothing is read or written`);
       }
-      if (Date.now() >= deadline) throw new RouterError(4, `the trace is locked by another run (${LOCK_NAME}: ${lockHolder(path)}); nothing is read or written. Remove ${LOCK_NAME} only if no run is in progress (a run was killed): removing a lock a run still holds lets two runs write the trace. Then run the command again`);
-      pause(Math.max(1, Math.min(25, deadline - Date.now())));
+      if (clock() >= deadline) throw new RouterError(4, `the trace is locked by another run (${LOCK_NAME}: ${lockHolder(path)}); nothing is read or written. Remove ${LOCK_NAME} only if no run is in progress (a run was killed): removing a lock a run still holds lets two runs write the trace. Then run the command again`);
+      pause(Math.max(1, Math.min(25, deadline - clock())));
     }
   }
   let failure = null;

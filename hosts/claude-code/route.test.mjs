@@ -1012,6 +1012,33 @@ test('second break test of #193 (H11): a lock left after an error that is no ref
   assert.ok(existsSync(join(h11, 'route.lock')));
 });
 
+// H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,
+// a wait of NaN or '50' never ended (Atomics.wait reads NaN as forever; Date.now() + '50' is a string), and a wall clock
+// stepped back an hour stretched a 100 ms wait by that hour. Each case runs in a child, so one that never ends is killed
+// and fails rather than hanging the suite
+test('second break test of #193 (H14, H15): the wait for a held lock is a finite number of milliseconds, 0 or more, measured on the monotonic clock', () => {
+  const trace = tmp();
+  writeFileSync(join(trace, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`);
+  const waited = (wait, stepBack) => spawnSync(process.execPath, ['--input-type=module', '-e', `
+    const { status } = await import(${JSON.stringify(ROUTE)});
+    if (${stepBack}) { const real = Date.now; let n = 0; Date.now = () => (++n > 2 ? real() - 3600000 : real()); }
+    const t0 = performance.now();
+    try { status('bt-14', { traceDir: ${JSON.stringify(trace)}, policyPath: ${JSON.stringify(POLICY_PATH)}, lockWaitMs: ${wait} }); console.log('returned'); }
+    catch (e) { console.log(e.code, Math.round(performance.now() - t0) < 3000 ? 'soon' : 'late', e.message.slice(0, 34)); }
+  `], { encoding: 'utf8', timeout: 8000 });
+  for (const wait of ['NaN', "'50'", '-1', 'Infinity', 'null']) {
+    const r = waited(wait, false);
+    assert.equal(r.signal, null, `lockWaitMs ${wait}: ended`);
+    assert.equal(r.stdout, '2 soon lockWaitMs must be a finite number\n', `lockWaitMs ${wait}: ${r.stderr}`);
+  }
+  for (const [wait, stepBack] of [['50', false], ['100', true], ['0', false]]) {
+    const r = waited(wait, stepBack);
+    assert.equal(r.signal, null, `lockWaitMs ${wait}${stepBack ? ', the clock stepped back' : ''}: ended`);
+    assert.equal(r.stdout, '4 soon the trace is locked by another run\n', `${wait}: ${r.stderr}`);
+  }
+  assert.ok(existsSync(join(trace, 'route.lock')), 'the stale lock is left');
+});
+
 test('Gate 3: a loaded frozen copy edited in memory is read structurally; the content decides, at every decision (break test of #193: H12)', () => {
   const p = loadPolicy(HP9_POLICY_PATH);
   assert.equal(route.archivedTextRule(p), true);
