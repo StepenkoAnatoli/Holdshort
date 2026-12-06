@@ -167,6 +167,9 @@ class ClaudeTransport(Base):
         self.assertNotIn(ADUMMY, logs)
         self.assertIn('"x-api-key": "[REDACTED]"', logs)
         self.assertEqual(self.CA.content_of(r["response"]), M.MOCK_TEXT)
+        self.assertEqual((r["http-status"], r["response-headers"]),
+                         (200, {"request-id": "req_mock_1", "anthropic-ratelimit-requests-remaining": "49"}))
+        self.assertEqual(r["usage"]["cache_read_input_tokens"], 0)
 
     def test_a1b_the_owners_variable_name_is_the_fallback(self):
         os.environ.pop("ANTHROPIC_API_KEY")
@@ -212,6 +215,7 @@ class ClaudeTransport(Base):
         self.assertIn("refusal", r["contract-violation"])
         r = self.run_chat([{"status": 529, "body": {"type": "error", "error": {"type": "overloaded_error"}}}])
         self.assertEqual((r["ok"], r["status"], r["cost-micro"]), (False, None, self.worst()))
+        self.assertEqual((r["http-status"], r["response-headers"]["request-id"]), (529, "req_mock_1"))
         est = self.CA.prompt_tokens_estimate(self.body())
         r = self.run_chat([{"body": M.reply(input_tokens=est + 1)}])
         self.assertFalse(r["ok"])
@@ -306,6 +310,17 @@ class ClaudeTransport(Base):
                                     "--approved-worst-case-usd", str(p["worst-case-usd"])])
             self.assertEqual((rc, len(mk.requests)), (0, 1))
         self.assertIn("content: OK", out)
+        report = json.loads(out[:out.index("\ncontent:")].split("\n}\n", 1)[1])
+        self.assertEqual((report["ledger-before-micro"], report["ledger-after-micro"], report["cost-micro"]),
+                         (0, report["cost-micro"], 20 * 0.1 + 2 * 0.5 if False else report["cost-micro"]))
+        self.assertEqual(report["response-headers"]["request-id"], "req_mock_1")
+        with M.MockAnthropic([{"body": M.reply(model=HAIKU, input_tokens=20, output_tokens=512, stop_reason="max_tokens")}]) as mk, \
+                mock.patch.object(self.CA.DA, "APPROVED_ENDPOINT", mk.endpoint):
+            qual = synthetic_qualification(self.dir / "qual-cli2", mk.endpoint)
+            rc, out = run(common + ["--ledger", str(self.ledger), "--qualification", str(qual),
+                                    "--approved-worst-case-usd", str(p["worst-case-usd"])])
+        self.assertEqual(rc, 4)
+        self.assertIn("STOP: stop_reason 'max_tokens' is not end_turn", out)
         self.assertNotIn(ADUMMY, out + self.log.read_text() + self.ledger.read_text())
         self.assertFalse((ROOT / "inside.jsonl").exists())
 

@@ -222,6 +222,27 @@ def content_of(response) -> str:
         return ""
 
 
+class _HeaderRecorder:
+    """Wraps the adapter's opener for one call: records the HTTP status and the response's anthropic-ratelimit-* and
+    request-id headers (never a request header, so never the key). Redirect refusal stays the adapter's."""
+
+    def __init__(self, inner):
+        self.inner, self.seen = inner, {}
+
+    def _keep(self, status, headers):
+        self.seen = {"http-status": status, "headers": {k.lower(): v for k, v in (headers or {}).items()
+                                                        if k.lower().startswith("anthropic-ratelimit") or k.lower() == "request-id"}}
+
+    def open(self, req, *a, **k):
+        try:
+            resp = self.inner.open(req, *a, **k)
+        except DA.urllib.error.HTTPError as exc:
+            self._keep(exc.code, dict(exc.headers.items()) if exc.headers else {})
+            raise
+        self._keep(getattr(resp, "status", None), dict(resp.headers.items()) if getattr(resp, "headers", None) else {})
+        return resp
+
+
 def _log(path: Path, entry: dict) -> None:
     OR._log(path, entry)
 
@@ -269,12 +290,16 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
                        "headers": {"x-api-key": "[REDACTED]", "anthropic-version": "2023-06-01",
                                    "content-type": "application/json"}, "body": sent})
     doc, error = None, None
+    recorder, opener = _HeaderRecorder(DA._HTTP_OPENER), DA._HTTP_OPENER
+    DA._HTTP_OPENER = recorder  # this module's private adapter instance only
     try:
         doc = fn.complete(pid, body["messages"][0]["content"])
     except DA.DispatchRefused as exc:  # HTTP, identity, cache or scope refusal: what was billed is unknown
         error = f"refused: {exc}"
     except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
         error = f"{type(exc).__name__}: {exc}"
+    finally:
+        DA._HTTP_OPENER = opener
     del key
     usage = doc.get("usage") if isinstance(doc, dict) else None
     stop = doc.get("stop_reason") if isinstance(doc, dict) else None
@@ -299,7 +324,8 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
             doc.get("id") if isinstance(doc, dict) else None, "stop-reason": stop, "identity-ok": doc is not None,
             "contract-ok": ok, "contract-violation": violation, "prompt-tokens": (usage or {}).get("input_tokens"),
             "completion-tokens": (usage or {}).get("output_tokens"), "reasoning-tokens": thinking,
-            "cost-source": source, "worst-case-micro": worst, "error": (error or "")[:500] or None}
+            "cost-source": source, "worst-case-micro": worst, "error": (error or "")[:500] or None,
+            "http-status": recorder.seen.get("http-status"), "response-headers": recorder.seen.get("headers")}
     settle(ledger, call_id, cost, meta)
     _log(request_log, {"ts": now_iso(), "call-id": call_id, "ok": ok, "stop-reason": stop, "contract-violation": violation,
                        "model-reported": meta["model-reported"], "usage": usage, "error": meta["error"]})
@@ -308,7 +334,9 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
             "cost-usd": micro_to_usd(cost), "worst-case-micro": worst, "worst-case-usd": micro_to_usd(worst),
             "cost-source": source, "max-tokens": mt, "prompt-estimate": est, "model-reported": meta["model-reported"],
             "provider-reported": PROVIDER_LABEL if doc is not None else None, "prompt-tokens": meta["prompt-tokens"],
-            "completion-tokens": meta["completion-tokens"], "reasoning-tokens": thinking}
+            "completion-tokens": meta["completion-tokens"], "reasoning-tokens": thinking,
+            "http-status": meta["http-status"], "response-headers": meta["response-headers"],
+            "usage": usage}
 
 
 def success(r: dict) -> bool:
@@ -371,17 +399,25 @@ def main(argv=None) -> int:
               f"${p['worst-case-usd']:.6f}")
         return 3
     try:
+        before = spent_micro(args.ledger)
         r = chat(_smoke_body(args.model, args.max_tokens), p["price-per-mtok"], ledger=args.ledger,
                  request_log=args.request_log, kind="smoke", label="claude-anthropic-smoke", stop_at=args.stop_at,
                  qualification_path=args.qualification)
     except BudgetError as exc:
         print(f"REFUSED: {exc}; nothing sent")
         return 3
-    keep = ("ok", "stop-reason", "model-reported", "prompt-tokens", "completion-tokens", "reasoning-tokens",
-            "cost-usd", "worst-case-usd", "cost-source", "contract-violation")
-    print(json.dumps({k: r[k] for k in keep}, indent=2))
+    after = spent_micro(args.ledger)
+    keep = ("ok", "http-status", "stop-reason", "model-reported", "usage", "prompt-tokens", "completion-tokens",
+            "reasoning-tokens", "cost-micro", "cost-usd", "worst-case-micro", "worst-case-usd", "cost-source",
+            "contract-violation", "response-headers")
+    print(json.dumps({**{k: r[k] for k in keep}, "ledger-before-micro": before, "ledger-after-micro": after}, indent=2))
     print("content:", content_of(r["response"])[:200])
-    return 0 if r["ok"] else 5
+    if not r["ok"]:
+        return 5
+    if r["stop-reason"] != "end_turn":
+        print(f"STOP: stop_reason {r['stop-reason']!r} is not end_turn")
+        return 4
+    return 0
 
 
 if __name__ == "__main__":
