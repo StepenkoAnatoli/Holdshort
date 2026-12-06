@@ -66,13 +66,17 @@ does not have. That HMAC is defence in depth (the trust anchor is that the recor
 running no candidate code), not the reason a forgery fails. The grader decides from that record, never from
 an exit code. No record, or an executor that never started, is `invalid-run`; a candidate that crashes,
 exits, times out or is killed for a forbidden system call fails its remaining tests (`model-failure`).
-PROTOCOL-66 v9 (break test F3 of PR #188): the runner also writes authenticated progress records (same key and
-nonce) before each test class, before and after each test, and when it records a protocol violation. A hidden test
-doing C work on candidate data (assertCountEqual on ints crafted to share one hash value) can stall the runner past
-its alarm; a runner that then produces no final record is a `model-failure` (the running test `timeout`, the later
-ones `not-run`) once a test class or test has begun, a `security-failure` if a violation was recorded first, and
-still `invalid-run` if it stopped before any test began. Trade-off: a genuine runner fault during a test now counts
-against the model; the reference-solution validator (every reference must pass) is what catches such faults.
+PROTOCOL-66 v9 (break test F3 of PR #188, GPT review of ceabc8c): the runner also writes authenticated progress
+records (same key and nonce, seq 1, 2, 3, ...): "interaction" immediately before it sends the first candidate request
+of each segment (hidden-module loading, each test class, each test; never for the hello handshake), "violation" when
+it records a protocol violation, and "class" / "start" / "end" for per-test reporting only. A hidden test doing C
+work on candidate data (assertCountEqual on ints crafted to share one hash value) can stall the runner past its
+alarm. A runner that then produces no final record is a `security-failure` after a violation record, a
+`model-failure` after an interaction record (the running test `timeout`, finished tests keep their outcome, the
+rest `not-run`), and otherwise `invalid-run`. A final record decides only if it agrees with the progress records
+(seq in order and all counted, the same violations, the same outcome for every finished test); any disagreement is
+`invalid-run`. Trade-off: once the candidate has been called, a genuine runner fault (even runner-side work that
+did not touch candidate data) counts against the model; the reference-solution validator limits that.
 If bwrap or seccomp is unavailable the result is `invalid-run` (fail closed); there is no fallback.
 """
 from __future__ import annotations
@@ -1422,6 +1426,7 @@ class Channel:
         self.deadline = time.monotonic() + deadline_s
         self.gone = self.timed_out = False
         self.started = False
+        self.touched = False   # an "interaction" progress record was written in this segment (see op)
         self.violations = []
         # review 4 F-02: this process's os.environ belongs to the tests. The executor receives only the changes a
         # test makes (a delta); the candidate's own environment comes back into cand_env, a mirror that hidden
@@ -1509,6 +1514,12 @@ class Channel:
 
     def op(self, op, h, args):
         self.check()
+        if not self.touched:
+            # GPT review of ceabc8c (PROTOCOL-66 v9): written BEFORE the first request of each segment (hidden-module
+            # loading, each test class, each test), so a runner that stalls after it is attributed to the candidate
+            # data in play; the hello handshake never writes one
+            _progress("interaction", op=op)
+            self.touched = True
         self.seq += 1
         rid = self.seq
         self.send({"op": op, "id": rid, "h": h, "a": args})
@@ -1750,7 +1761,7 @@ def _record(kind, body):
 
 
 def _emit(body):
-    _record("final", body)
+    _record("final", {**body, "progress_seq": _PROGRESS_SEQ[0]})   # the host checks it saw every progress record
 
 
 _PROGRESS_SEQ = [0]
@@ -1758,10 +1769,13 @@ _PROGRESS_SEQ = [0]
 
 def _progress(event, **body):
     """Break test F3 of PR #188 (PROTOCOL-66 v9): an authenticated progress record (same key and nonce as the final
-    record). Hidden tests can do C work on candidate data (assertCountEqual / set() / sorted() on values crafted to
-    collide) that the alarm cannot interrupt; when the host then kills the runner, these records tell it the test
-    run had begun (model-failure, timeout) or that a protocol violation was recorded (security-failure)."""
+    record, seq 1, 2, 3, ...). Hidden tests can do C work on candidate data (assertCountEqual / set() / sorted() on
+    values crafted to collide) that the alarm cannot interrupt; when the host then kills the runner, an "interaction"
+    record (a candidate request was sent) makes it a model-failure, a "violation" record a security-failure.
+    "class" / "start" / "end" records only report which test was running and which had finished."""
     _PROGRESS_SEQ[0] += 1
+    if event in ("class", "start", "end"):
+        CHAN.touched = False   # a new segment: its first candidate request writes its own interaction record
     _record("progress", {"seq": _PROGRESS_SEQ[0], "event": event, **body})
 
 
@@ -2185,22 +2199,51 @@ def expected_test_ids(tests: list[tuple[str, str]]) -> set[str] | None:
     return ids
 
 
+PROGRESS_EVENTS = ("class", "start", "end", "interaction", "violation")
+
+
+def _progress_problem(progress: list[dict], fin: dict | None, after_final: bool) -> str:
+    """Why the authenticated progress records are inconsistent (with each other or with the final record), or ''.
+    GPT review of ceabc8c: the runner writes them, so a disagreement means the record stream is not trustworthy."""
+    for i, rec in enumerate(progress, 1):
+        if type(rec.get("seq")) is not int or rec["seq"] != i:
+            return f"progress record {i} has seq {str(rec.get('seq'))[:20]} (not 1, 2, 3, ... in order)"
+        if rec.get("event") not in PROGRESS_EVENTS:
+            return f"progress record {i} has an unknown event"
+    if fin is None:
+        return ""
+    if after_final:
+        return "a progress record follows the final record"
+    if fin.get("progress_seq") != len(progress):
+        return f"the final record counts {str(fin.get('progress_seq'))[:20]} progress records, {len(progress)} were read"
+    whys = [str(r.get("why"))[:200] for r in progress if r["event"] == "violation"]
+    if whys != list(fin.get("violations") or []):
+        return "the final record's violations differ from the violation records"
+    tests = fin.get("tests") or {}
+    for r in progress:
+        if r["event"] == "end" and tests.get(r.get("test")) != r.get("outcome"):
+            return f"the final record's outcome for {str(r.get('test'))[:120]} differs from its end record"
+    return ""
+
+
 def _unfinished(base: dict, progress: list[dict], expected: set[str], why: str) -> dict | None:
-    """PROTOCOL-66 v9 (break test F3 of PR #188): the runner produced no final record. Decided from its authenticated
-    progress records: a recorded protocol violation is a security-failure; a test run that had begun (a test class
-    or a test started) is a model-failure, the running test `timeout` and the tests after it `not-run`: hidden tests
-    are validated against their reference solutions, so a stall in C code the alarm cannot interrupt is taken to
-    come from the candidate data the test is working on. None (invalid-run) when the runner stopped before any test
-    began."""
-    violations, done, current, began = [], {}, None, False
+    """PROTOCOL-66 v9 (break test F3 of PR #188, GPT review of ceabc8c): the runner produced no final record.
+    Decided from its authenticated progress records: a recorded protocol violation is a security-failure; a recorded
+    candidate interaction (the runner sent the candidate a request: during hidden-module loading, a fixture or a
+    test) is a model-failure, with the running test `timeout`, finished tests keeping their outcome and the rest
+    `not-run`; C work on candidate data can stall the runner past its alarm, and the candidate cannot write these
+    records. None (invalid-run) when no candidate interaction was recorded: nothing about the model is known."""
+    violations, done, current, phase, touched = [], {}, None, "while the hidden tests were loading", False
     for rec in progress:
         ev, tid = rec.get("event"), rec.get("test")
         if ev == "violation":
             violations.append(str(rec.get("why"))[:200])
+        elif ev == "interaction":
+            touched = True
         elif ev == "class":
-            began, current = True, None
+            current, phase = None, "in a test fixture between tests"
         elif ev == "start" and isinstance(tid, str):
-            began, current = True, tid
+            current = tid
         elif ev == "end" and isinstance(tid, str):
             out = rec.get("outcome")
             done[tid] = out if isinstance(out, str) else "?"
@@ -2209,22 +2252,23 @@ def _unfinished(base: dict, progress: list[dict], expected: set[str], why: str) 
     if violations:
         return {**base, "violations": violations, "outcome": "security-failure",
                 "detail": f"the candidate process broke the grading protocol, then {why}: " + "; ".join(violations[:3])}
-    if not began:
+    if not touched:
         return None
     tests = {t: done[t] for t in done if t in expected}
     if current is not None and current in expected:
         tests[current] = "timeout"
     for t in expected:
         tests.setdefault(t, "not-run")
-    where = f"while {current.split('.')[-1]} was running" if current else "in a test fixture between tests"
+    where = f"while {current.split('.')[-1]} was running" if current else phase
     return {**base, "tests": tests, "outcome": "model-failure",
-            "detail": f"timeout: {why} {where} (candidate data in play; PROTOCOL-66 v9)"}
+            "detail": f"timeout: {why} {where}, after a candidate interaction (candidate data in play; PROTOCOL-66 v9)"}
 
 
 def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
     base = {"tests": {}, "violations": [], "seconds": round(r["seconds"], 3)}
     fin = None
     progress = []
+    after_final = False
     for line in r["stdout"].splitlines():
         if not line.startswith(MARK):
             continue
@@ -2239,8 +2283,14 @@ def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
             continue
         if rec.get("kind") == "final" and fin is None:
             fin = rec
-        elif rec.get("kind") == "progress" and fin is None:
-            progress.append(rec)
+        elif rec.get("kind") == "progress":
+            if fin is None:
+                progress.append(rec)
+            else:
+                after_final = True
+    problem = _progress_problem(progress, fin, after_final)
+    if problem:
+        return {**base, "outcome": "invalid-run", "detail": f"inconsistent records from the trusted runner: {problem}"}
     if fin is None:
         why = "the trusted runner did not finish" if r["runner_hung"] else f"the trusted runner failed (rc {r['runner_rc']})"
         decided = _unfinished(base, progress, expected or set(), why)
