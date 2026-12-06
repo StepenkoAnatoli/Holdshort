@@ -145,7 +145,12 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertNotEqual(br.decide(brief, full)["route"], "blocked")
         for p in full["profiles"]:
             p.pop("headroom-tested", None)
-        self.assertEqual(br.decide(brief, full)["route"], "blocked")
+        decision = br.decide(brief, full)
+        self.assertEqual(decision["route"], "blocked")
+        self.assertEqual(decision["first-failing-gate"]["gate"], 2)
+        self.assertIn("context headroom untested", decision["first-failing-gate"]["reason"])
+        # GPT review of 6772bbc: calibration is a real path without Gate 1, and the README says so
+        self.assertIn("Calibration has no brief and no Gate 1", readme)
 
     def test_grok_supervise_demo_runs_a_local_command_without_dispatching(self):
         proc = subprocess.run(

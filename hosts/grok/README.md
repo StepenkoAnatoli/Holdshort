@@ -211,8 +211,12 @@ opt-in OpenRouter real mode described below.
    acceptance checks, price bounds, and remaining allowances.
 3. Supervise bounded commands via `tools/host_watchdog.py`.
 4. Send real model calls only through OpenRouter: `dispatch.py
-   --real-openrouter` for tasks, `calibrate66.py` for a calibration run. Never
-   send credentials or private data until Gate 1 passes.
+   --real-openrouter` for tasks, `calibrate66.py` for a calibration run.
+   - Task dispatch sends credentials and workspace data only after Gate 1
+     passes for that brief.
+   - Calibration has no brief and no Gate 1. It runs only through
+     `calibrate66.py`, the trusted launcher of the opt-in calibration protocol
+     described above, and sends the key and the protocol's task prompts.
 5. Record decisions/outcomes per `spec-v2.md`.
 
 ## Files
