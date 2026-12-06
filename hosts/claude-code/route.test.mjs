@@ -774,7 +774,7 @@ test('one run at a time per trace: a run that meets another run\'s lock waits, t
   const first = withFs({ readFileSync: during }, () => dispatch('pl-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW }));
   assert.ok(second instanceof RouterError, `the second dispatch is refused, not recorded: ${second?.seq ?? second}`);
   assert.equal(second.code, 4);
-  assert.match(second.message, /^the trace is locked by another run \(route\.lock: pid \d+, dispatch, since \S+\); nothing is read or written\. If no run is in progress \(a run was killed\), remove route\.lock, then run the command again$/);
+  assert.match(second.message, /^the trace is locked by another run \(route\.lock: pid \d+, dispatch, since \S+\); nothing is read or written\. Remove route\.lock only if no run is in progress \(a run was killed\): removing a lock a run still holds lets two runs write the trace\. Then run the command again$/);
   assert.equal(first.seq, 2);
   const seqs = readLedger(trace).filter((r) => r['task-id'] === 'pl-1').map((r) => `${r.seq} ${r.kind}`);
   assert.deepEqual(seqs, ['1 decision', '2 dispatch'], 'one dispatch, and the ledger reads');
@@ -795,7 +795,7 @@ test('one run at a time per trace: a run that meets another run\'s lock waits, t
     ['usage', () => route.recordUsage(reading, { ...opts, policyPath: USAGE_POLICY_PATH })],
     ['usage summary', () => route.usageSummary({ ...opts, policyPath: USAGE_POLICY_PATH })]
   ]) {
-    assert.throws(call, { code: 4, message: 'the trace is locked by another run (route.lock: pid 999999, decide, since 2026-10-17T18:00:00Z); nothing is read or written. If no run is in progress (a run was killed), remove route.lock, then run the command again' }, what);
+    assert.throws(call, { code: 4, message: 'the trace is locked by another run (route.lock: pid 999999, decide, since 2026-10-17T18:00:00Z); nothing is read or written. Remove route.lock only if no run is in progress (a run was killed): removing a lock a run still holds lets two runs write the trace. Then run the command again' }, what);
     assert.equal(readFileSync(lockFile, 'utf8'), stale, `${what}: the lock is left`);
   }
   assert.equal(ledger(), kept);
@@ -820,6 +820,18 @@ test('one run at a time per trace: a run that meets another run\'s lock waits, t
   withFs({ readFileSync: swap }, () => status('pl-1', opts));
   assert.equal(readFileSync(lockFile, 'utf8'), theirs, "another run's lock is left");
   rmSync(lockFile);
+  // the limit of that check (GPT review of #193, round 7: F1): node:fs has no atomic compare-and-remove, so a lock
+  // removed by hand and retaken between the holder's read of its token and its unlink is removed with it. Removing a
+  // lock a run still holds is unsupported, and the refusal says so; this pins the documented behaviour
+  let raced = false;
+  const between = (orig) => (path, ...rest) => {
+    const text = orig(path, ...rest);
+    if (!raced && String(path) === lockFile && JSON.parse(text).token !== 'theirs') { raced = true; rmSync(lockFile); writeFileSync(lockFile, theirs); }
+    return text;
+  };
+  withFs({ readFileSync: between }, () => status('pl-1', opts), { lockToo: true });
+  assert.ok(raced);
+  assert.ok(!existsSync(lockFile), 'the lock retaken in that gap is removed: the documented limit');
   // a lock that cannot be removed is named: the command's work is done, and the lead removes it
   const unremovable = (orig) => (path) => { if (String(path) === lockFile) throw fsError('EPERM'); return orig(path); };
   assert.throws(() => withFs({ unlinkSync: unremovable }, () => decide(req({ taskId: 'pl-4' }), opts), { lockToo: true }), { code: 4, message: 'the command finished, but route.lock could not be removed (EPERM): remove it before the next run' });
@@ -836,6 +848,13 @@ test('one run at a time per trace: a run that meets another run\'s lock waits, t
     assert.ok(!existsSync(join(trace, 'decisions', 'pl-5-1.json')), code);
     assert.equal(ledger(), ledgerNow, code);
   }
+  // the lock's write fails and its removal fails too: the lock left behind is named (GPT review of #193, round 7: F2)
+  const lockGone = (orig) => (path, ...rest) => { if (String(path) === lockFile) throw fsError('EPERM'); return orig(path, ...rest); };
+  assert.throws(() => withFs({ writeFileSync: firstWrite('ENOSPC'), unlinkSync: lockGone }, () => decide(req({ taskId: 'pl-5' }), opts), { lockToo: true }), { code: 4, message: 'cannot lock the trace: route.lock (ENOSPC); nothing is read or written; route.lock could not be removed (EPERM): remove it, then run the command again' });
+  assert.ok(existsSync(lockFile), 'the empty lock is left, and named');
+  assert.ok(!existsSync(join(trace, 'decisions', 'pl-5-1.json')));
+  assert.equal(ledger(), ledgerNow);
+  rmSync(lockFile);
   // the folder goes away while a run waits for its lock (a run that created it was refused and removed it again): a writer
   // creates it again and records, a reader answers as for a trace that does not exist
   const gone = join(tmp(), 'gone', 'trace');
@@ -858,6 +877,19 @@ test('one run at a time per trace: a run that meets another run\'s lock waits, t
   const afile = join(tmp(), 'afile');
   writeFileSync(afile, 'x');
   assert.throws(() => status('pl-3', { traceDir: join(afile, 'trace'), policyPath: POLICY_PATH }), { code: 2, message: 'unknown task pl-3: no ledger records' });
+  // a writer creates the trace while a reader reads it without a lock (it did not exist): the reader reads it again under
+  // the lock, so it never answers from a trace a writer was half-way through (GPT review of #193, round 7)
+  const late = join(tmp(), 'late', 'trace');
+  let created = false;
+  const meanwhile = (orig) => (path, ...rest) => {
+    const seen = orig(path, ...rest);
+    if (!created && String(path) === join(late, 'ledger.jsonl')) { created = true; decide(req({ taskId: 'pl-7' }), { traceDir: late, policyPath: POLICY_PATH }); }
+    return seen;
+  };
+  const answer = withFs({ existsSync: meanwhile }, () => status('pl-7', { traceDir: late, policyPath: POLICY_PATH }));
+  assert.ok(created);
+  assert.match(answer.text, /pl-7/, 'answered from the trace the writer created');
+  assert.ok(!existsSync(join(late, 'route.lock')));
 });
 
 test('one run at a time per trace, through the command line: two dispatches of one decision started together record one dispatch, and a run that meets the lock waits for it (GPT review of #193, round 6: R5-2)', async () => {

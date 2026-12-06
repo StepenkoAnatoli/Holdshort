@@ -815,8 +815,12 @@ const ledgerPath = (traceDir) => join(traceDir, 'ledger.jsonl');
 // ledger no longer read). Every command holds the trace's lock, route.lock, created with 'wx', from before its first
 // read to after its last write. A run that meets it waits up to LOCK_WAIT_MS, then refuses (exit 4) and writes nothing.
 // A run killed while holding it leaves it: the next runs refuse rather than guess whether its owner is dead, and the
-// lead removes it once no run is in progress. A reader (status, the usage summary) of a trace that does not exist takes
-// no lock and creates nothing; a writer removes the folders the lock created when nothing was written into them
+// lead removes it once no run is in progress. Removing a lock a run still holds is unsupported: it lets two runs write
+// the trace (see unlock). A reader (status, the usage summary) of a trace that does not exist takes no lock and creates
+// nothing; a writer removes the folders the lock created when nothing was written into them. Limits: the lock is as
+// atomic as the filesystem's exclusive create (not on network filesystems without it); a reader needs write access to
+// an existing trace; a run waits with Atomics.wait, which blocks the thread, so a library caller blocks up to
+// LOCK_WAIT_MS
 export const LOCK_NAME = 'route.lock';
 export const LOCK_WAIT_MS = 10000;
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -827,8 +831,11 @@ function lockHolder(path) {
   } catch { /* described as unreadable */ }
   return 'unreadable';
 }
-// only this run's own lock is removed (one the lead removed and another run took is left); null when it is gone, else
-// why it stands
+// the holder removes its lock when its token is still in it: a lock the lead removed by hand while the run held it,
+// and another run then took, is left. That narrows the harm of removing a held lock and does not close it (GPT review
+// of #193, round 7): node:fs has no atomic compare-and-remove, so a lock removed and retaken between this read and the
+// unlink is removed too. Removing a lock a run still holds is therefore unsupported, and the refusal says so. Returns
+// null when the lock is gone, else why it stands
 function unlock(path, token) {
   try {
     if (JSON.parse(readFileSync(path, 'utf8'))?.token !== token) return null;
@@ -846,10 +853,21 @@ function removeMade(dir, made) {
     if (d === resolve(made) || d === dirname(d)) return;
   }
 }
-function withTraceLock(traceDir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false } = {}) {
+function withTraceLock(traceDir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false, again = false } = {}) {
+  // a reader of a trace that does not exist has nothing to lock and nothing to read. A writer can create the trace
+  // meanwhile and be half-way through its record, so a reader that then finds the trace reads it once more under the
+  // lock (GPT review of #193, round 7)
+  const readAbsent = () => {
+    let result;
+    let failure = null;
+    try { result = fn(); } catch (e) { failure = e; }
+    if (!again && existsSync(traceDir)) return withTraceLock(traceDir, command, fn, { waitMs, reader, again: true });
+    if (failure !== null) throw failure;
+    return result;
+  };
   let made;
   if (!existsSync(traceDir)) {
-    if (reader) return fn();
+    if (reader) return readAbsent();
     made = mkdirSync(traceDir, { recursive: true });
   }
   const path = join(traceDir, LOCK_NAME);
@@ -864,7 +882,7 @@ function withTraceLock(traceDir, command, fn, { waitMs = LOCK_WAIT_MS, reader = 
       // the folder went away while this run waited (a run that created it was refused and removed it again): a reader
       // finds no trace, as when there was none; a writer creates it again
       if (e?.code === 'ENOENT' && Date.now() < deadline) {
-        if (reader) return fn();
+        if (reader) return readAbsent();
         try {
           made = mkdirSync(traceDir, { recursive: true }) ?? made;
           continue;
@@ -874,7 +892,7 @@ function withTraceLock(traceDir, command, fn, { waitMs = LOCK_WAIT_MS, reader = 
         removeMade(traceDir, made);
         throw new RouterError(4, `cannot lock the trace: ${LOCK_NAME} (${e?.code ?? 'error'}); nothing is read or written`);
       }
-      if (Date.now() >= deadline) throw new RouterError(4, `the trace is locked by another run (${LOCK_NAME}: ${lockHolder(path)}); nothing is read or written. If no run is in progress (a run was killed), remove ${LOCK_NAME}, then run the command again`);
+      if (Date.now() >= deadline) throw new RouterError(4, `the trace is locked by another run (${LOCK_NAME}: ${lockHolder(path)}); nothing is read or written. Remove ${LOCK_NAME} only if no run is in progress (a run was killed): removing a lock a run still holds lets two runs write the trace. Then run the command again`);
       pause(Math.max(1, Math.min(25, deadline - Date.now())));
     }
   }
@@ -882,9 +900,11 @@ function withTraceLock(traceDir, command, fn, { waitMs = LOCK_WAIT_MS, reader = 
   try { writeFileSync(fd, `${JSON.stringify({ pid: process.pid, command, since: new Date().toISOString(), token })}\n`); } catch (e) { failure = e; }
   try { closeSync(fd); } catch (e) { failure ??= e; }
   if (failure !== null) {
-    try { unlinkSync(path); } catch { /* the next run names it */ }
+    // the lock was created and not written: it is this run's, and one left behind is named (GPT review of #193, round 7)
+    let left = '';
+    try { unlinkSync(path); } catch (r) { left = `; ${LOCK_NAME} could not be removed (${r?.code ?? 'error'}): remove it, then run the command again`; }
     removeMade(traceDir, made);
-    throw new RouterError(4, `cannot lock the trace: ${LOCK_NAME} (${failure?.code ?? 'error'}); nothing is read or written`);
+    throw new RouterError(4, `cannot lock the trace: ${LOCK_NAME} (${failure?.code ?? 'error'}); nothing is read or written${left}`);
   }
   let result;
   try {

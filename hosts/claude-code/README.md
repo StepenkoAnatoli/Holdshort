@@ -100,7 +100,8 @@ also take `--now <iso>`. `dispatch` requires `--project-stop <json>` and takes `
 
 Exit codes: 0 done; 2 invalid input, including a `now` earlier than the task's latest ledger event (the task clock
 is monotonic), a `difficultyTier` below the floor under an enforced policy, and a usage reading `usage` refuses; 3 refused; 4 ledger integrity (an unparseable or non-§10.5 line,
-a seq gap, or a last line with no trailing newline; the same for an unparseable or unterminated `usage.jsonl`).
+a seq gap, or a last line with no trailing newline; the same for an unparseable or unterminated `usage.jsonl`), a write
+or append that failed, and a trace lock that could not be taken or released (below).
 The adapter refuses to append to a ledger it cannot read; it never skips a line. An append that fails (a full disk,
 a ledger it cannot write) is exit 4 and leaves `ledger.jsonl` or `usage.jsonl` as it was: a part-written line is cut
 off when everything after the old end is that line's own beginning (so a line another run appended meanwhile is never
@@ -114,7 +115,16 @@ at a time holds a trace: every command creates `route.lock` in the trace folder 
 and removes it after its last write, so two runs never read the same ledger and append the same seq. A run that meets
 the lock waits up to 10 s, then refuses (exit 4) and writes nothing. A run killed while holding it leaves it, and every
 later run refuses, naming the lock's pid, command and start time, until the lead removes it once no run is in progress.
-`status` and the usage summary take no lock on a trace that does not exist, and create nothing. When writing a
+Never remove `route.lock` while a run may hold it: that lets two runs write the trace. A run removes its lock only while
+its own token is in it, so a lock removed by hand and taken by another run is usually left, but `node:fs` has no atomic
+compare-and-remove, and a lock retaken between that check and the removal is removed too. A lock that could not be
+written or removed is named, for the lead to remove. `status` and the usage summary take no lock on a trace that does
+not exist, and create nothing; if a writer creates the trace meanwhile, they read it once more under the lock. Limits:
+the lock relies on the filesystem's exclusive create, which some network filesystems do not make atomic; `status` and
+the usage summary need write access to an existing trace (on a read-only one they refuse, exit 4, rather than read
+without the lock); on Windows a lock being removed while another process reads it can fail the next create with EPERM,
+which refuses (exit 4) rather than proceed; and a run waits with `Atomics.wait`, so a program that calls the exported
+functions in-process blocks for up to 10 s on a held lock. When writing a
 ledger line by hand, end it with a newline: the adapter refuses an unterminated last line rather than append onto
 it, and the fix is to add the missing newline, which changes no record.
 
