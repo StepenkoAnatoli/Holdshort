@@ -668,6 +668,33 @@ class F12_IncompleteReply(Base):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(D.report_real(SimpleNamespace(state_dir=st), 0, resp), 0, "control: an empty string is content")
 
+    def test_f12_a_reply_of_the_wrong_shape_is_never_a_success_and_never_raises(self):
+        # GPT on 166d941 (P3): the shapes above are all an object with a list of objects; these are not
+        D = load("dispatch.py")
+        st = self.dir / "st12s"
+        st.mkdir()
+        base = {"status": 200, "identity-ok": True, "model-reported": MODEL, "provider-reported": "xAI",
+                "prompt-tokens": 1, "completion-tokens": 1, "reasoning-tokens": 0, "cost-usd": 0.0123,
+                "cost-source": "usage.cost"}
+        shapes = [None, [], "stop", 7, {}, {"choices": None}, {"choices": {}}, {"choices": "stop"}, {"choices": []},
+                  {"choices": [None]}, {"choices": ["stop"]}, {"choices": [[]]}, {"choices": [{"finish_reason": "stop"}] * 2},
+                  {"choices": [{"finish_reason": "stop", "message": None}]},
+                  {"choices": [{"finish_reason": "stop", "message": []}]}]
+        for shape in shapes:
+            with self.subTest(shape=shape):
+                self.assertIsNone(D.success_content(shape))
+                for f in st.glob("response-content*"):
+                    f.unlink()
+                resp = st / "r.json"
+                resp.write_text(json.dumps(dict(base, response=shape)))
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    got = D.report_real(SimpleNamespace(state_dir=st), 0, resp)
+                self.assertEqual(got, 5, buf.getvalue())
+                self.assertFalse((st / "response-content.txt").exists())
+        ok = {"choices": [{"finish_reason": "stop", "message": {"content": "x"}}]}
+        self.assertEqual(D.success_content(ok), "x", "control")
+
     def test_f12_apply_files_refuses_an_incomplete_reply(self):
         brief = self.write("b12.json", {"workspace": str(self.ws), "permittedEffects": ["txncli/"]})
         text = "=== FILE: txncli/a.py ===\nx = 1\n=== END FILE ===\n"
@@ -1303,6 +1330,38 @@ class GPT5_ReviewOfE0d53ff(Base):
                 self.assertIn("request log", self.out)
                 self.assertFalse((self.dir / "state").exists() and any((self.dir / "state").glob("dispatch-*")),
                                  "a child hand-off was issued")
+
+    def test_m1_a_hard_link_to_a_protected_state_file_is_refused(self):
+        # GPT on 166d941 (P2): realpath() does not see a hard link, so an alias elsewhere let the request log append
+        # JSONL to a ledger's inode. Every protected file is linked from outside the state directory and given as the log
+        aliases = self.dir / "aliases"
+        aliases.mkdir(mode=0o700)
+        for i, name in enumerate(("spend.jsonl", "spend.jsonl.head", "spend.jsonl.lock", "decisions-used.txt",
+                                  "decisions-used.txt.lock", "decisions-used.txt.auth", "decisions-used.txt.auth.lock")):
+            with self.subTest(name):
+                self.use_state_root(self.dir / f"root-{i}")  # each case on its own fresh ledgers
+                bp, pp, dp, _ = self.decided()
+                rc, _, _, _ = self.dispatch(bp, pp, dp)
+                self.assertEqual(rc, 0, self.out)
+                target = self.canon / name
+                self.assertTrue(target.is_file(), f"the dispatch did not create {name}; the probe is blind")
+                before = target.read_bytes()
+                self.log = aliases / f"log-{i}.jsonl"
+                os.link(target, self.log)
+                bp, pp, dp, _ = self.decided(self.brief(estimatedTokens=16001))  # a fresh decision
+                rc, rec, _, _ = self.dispatch(bp, pp, dp)
+                self.assertEqual((rc, rec.calls), (3, []), self.out)
+                self.assertIn("request log", self.out)
+                self.assertEqual(target.read_bytes(), before, f"{name} changed")
+
+    def test_m1_control_a_separate_request_log_outside_the_state_directory_still_works(self):
+        logs = self.dir / "logs"
+        logs.mkdir(mode=0o700)
+        self.log = logs / "requests.jsonl"
+        bp, pp, dp, _ = self.decided()
+        rc, rec, _, _ = self.dispatch(bp, pp, dp)
+        self.assertEqual((rc, len(rec.calls)), (0, 1), self.out)
+        self.assertTrue(self.log.read_text().strip())
 
     def test_coverage_the_real_opener_ignores_proxy_environment_variables(self):
         OR = load("openrouter.py")

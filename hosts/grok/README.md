@@ -52,7 +52,9 @@ opt-in OpenRouter real mode described below.
     before any request or process, in the parent and again in the child.
   - `--request-log` defaults to `requests.jsonl` there and may be any other path
     (it carries no guarantee), except the spend ledger, its head or lock, or the
-    replay or authorization ledger or their locks, which are refused. The mock keeps a caller-chosen `--ledger` (required
+    replay or authorization ledger or their locks, which are refused under any
+    name: another spelling, a symlink or a hard link (compared by device and
+    inode). The mock keeps a caller-chosen `--ledger` (required
     there); it spends nothing.
   - `openrouter_run_policy.py` reads the same spend ledger for the allowance
     (`--spend-ledger` optional, and must be that file when given).
