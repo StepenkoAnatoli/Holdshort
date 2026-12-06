@@ -1419,7 +1419,7 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         print(json.dumps(out))
         sys.exit(0)
     out["no_new_privs"] = libc.prctl(39, 0, 0, 0, 0) == 1  # PR_GET_NO_NEW_PRIVS: what every child inherits
-    CUT ="[run_bounded: the output's start was cut; its last 64 KiB follow]\n"  # what a cut output starts with
+    CUT = "[run_bounded: the output's start was cut; its last 64 KiB follow]\n"  # what a cut output starts with
     def run_bounded(argv, seconds):
         """B3's children (the control and the probe): both outputs written to temporary files of this case's own, the
         child waited for at most SECONDS, then killed and waited for at most 10 s more, so this case never waits without
