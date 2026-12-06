@@ -398,6 +398,16 @@ After the break test of #179 at 71dbfc5 (its contract probes on that delta; test
     first made a filter that traps pidfd_open skip B3 instead of failing it (H5); a cut output without the marker
     has its own skip reason, not one that blames something before seccomp (H3); the reason given when the last scan
     was not settled says what that scan saw (H6)
+
+After GPT's twenty-seventh review of #179 (test code only):
+  - what a scan of a child's session saw is kept when a read of ns_last_pid fails: a failed second read discarded the
+    live process the scan had found, and once the failures stopped it had left, and B3 passed
+  - a status record whose thread count is below 1 (and which does not read X) is unreadable, not a process gone: a
+    record rewritten to "Z" and "-1" took a live process for gone, and B3 passed
+  - tail() reads at most its limit, and an output that grew while it was read counts as cut: a file that grew between
+    the size and the read gave more than the limit, marked not cut
+  - the comment on B3's privilege boundary names the capabilities a run that trusts its children holds, rather than
+    uid 0
 """
 from __future__ import annotations
 
@@ -1431,8 +1441,9 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # this case: it is made non-dumpable (PR_SET_DUMPABLE 0), so tracing it takes CAP_SYS_PTRACE. Without that, as
     # uid 1000 where no Yama policy restricts ptrace, a member traced the case, skipped its kill(2) of the member's
     # group (returning 0), left the session while the case was stopped, and B3 passed with it running (the break test
-    # of 71dbfc5, H8). Run as root, a member holds all of these, so such a run trusts its children. What is in force is
-    # read back and recorded, and B3 checks it
+    # of 71dbfc5, H8). A run that itself holds these capabilities (CAP_SETUID, CAP_SYS_PTRACE, CAP_SYS_ADMIN or
+    # CAP_CHECKPOINT_RESTORE: a run as root normally does, though uid 0 alone does not give them) leaves them to its
+    # children, so such a run trusts its children. What is in force is read back and recorded, and B3 checks it
     import ctypes
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
