@@ -1637,13 +1637,22 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             deadline = time.monotonic() + 10
             seen = set()  # every process seen live in the session after the kill: it counts while it lives
             while True:
+                # What a scan saw is kept whatever the counter's reads give: a failed read makes the scan unsettled,
+                # never empty. A failed second read discarded the live process the scan had just found, and once the
+                # failures stopped it had left, and B3 passed (GPT's twenty-seventh review)
+                counter = None
                 try:
                     before = last_pid()
-                    members, unknown = live_members(child.pid, seen)
-                    settled = last_pid() == before
                 except (OSError, ValueError) as e:
-                    members, unknown, settled = [], f"/proc/sys/kernel/ns_last_pid could not be read ({e!r})", False
+                    before, counter = None, e
+                members, unknown = live_members(child.pid, seen)
                 seen.update(members)
+                try:
+                    settled = before is not None and last_pid() == before
+                except (OSError, ValueError) as e:
+                    settled, counter = False, e
+                if counter is not None and unknown is None:
+                    unknown = f"/proc/sys/kernel/ns_last_pid could not be read ({counter!r})"
                 if (not members and settled) or time.monotonic() >= deadline:
                     break
                 time.sleep(0.01)
