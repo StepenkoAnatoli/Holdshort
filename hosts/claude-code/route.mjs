@@ -857,7 +857,11 @@ function removeMade(dir, made) {
     if (d === resolve(made) || d === dirname(d)) return;
   }
 }
-function withTraceLock(traceDir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false, again = false } = {}) {
+function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false, again = false } = {}) {
+  // the folder as the commands' own paths name it (join reads '..' from the path's text, not from the disk), so the
+  // folders made for the lock are the ones removeMade walks back (second break test: H16: a path holding '..' made one
+  // chain of folders and removed another, which stood before the run)
+  const traceDir = resolve(dir);
   if (!(Number.isFinite(waitMs) && waitMs >= 0)) throw invalid('lockWaitMs must be a finite number of milliseconds, 0 or more');
   // a reader of a trace that does not exist has nothing to lock and nothing to read. A writer can create the trace
   // meanwhile and be half-way through its record, so a reader that then finds the trace reads it once more under the

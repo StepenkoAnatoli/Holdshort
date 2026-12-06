@@ -1012,6 +1012,15 @@ test('second break test of #193 (H11): a lock left after an error that is no ref
   assert.ok(existsSync(join(h11, 'route.lock')));
 });
 
+test('second break test of #193 (H16): a trace path holding .. removes only the folders its run made', () => {
+  // H16: a trace path holding '..' (a library caller's; the command line resolves --trace) is resolved before its folders
+  // are made, so the run removes the folders it made and no other: before, it made E/n and removed P2, which stood
+  const h16 = tmp();
+  mkdirSync(join(h16, 'P2'));
+  assert.throws(() => run(req({ taskId: 'bt-16', objective: '' }), { traceDir: `${h16}/E/n/../../P2/t` }), { code: 2 });
+  assert.deepEqual(readdirSync(h16, { recursive: true }), ['P2']);
+});
+
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,
 // a wait of NaN or '50' never ended (Atomics.wait reads NaN as forever; Date.now() + '50' is a string), and a wall clock
 // stepped back an hour stretched a 100 ms wait by that hour. Each case runs in a child, so one that never ends is killed
