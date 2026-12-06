@@ -1,0 +1,26 @@
+Grok / xAI host adapter skeleton.
+Implement model calls via the xAI API or Grok agent here.
+Policy check:
+OK: 3 skill(s) validated:
+ - holdshort: SKILL.md + 24 reference file(s)
+ - holdshort-eval-prep: SKILL.md + 1 reference file(s)
+ - holdshort-review: SKILL.md + 2 reference file(s)
+Task brief:
+  task: read-only-task (category read-only), workspace /tmp/holdshort-grok-FAKE-workspace
+Difficulty:        trivial
+Route:             delegate
+Profile:           mock-grok-FAKE (xai/mock-grok-FAKE)
+Isolation:         directory
+IsolationReason:   Gate 1: concurrent workers never share a tree; Gate 5: the delegated unit owns its directory
+Owner:             worker
+HumanGate:         none
+NestedAllowed:     no
+MaxNestingDepth:   0
+Reservations:      $0.005000 conservative all-in bound (tokens x max rate + delegate overhead)
+Calls:             0 / 3
+Deadline:          open until 2026-12-05T18:00:00Z
+Uncertainty:       direct, speculative and nested routes are not modeled by this adapter; fingerprints, prices and allowances come from the host policy as given
+Decision:          20744996427dd41ea04940b086b5a8f6bf2450fd8d0ef28587132c7dae29c1b5 (route.py sends nothing; hosts/grok/dispatch.py sends only on this decision: the loopback mock by default, OpenRouter only with --real-openrouter)
+Gate walk:
+  mock-grok-FAKE: eligible, all-in $0.005000
+Decision written: <tmp>/orig/read-only.decision.json

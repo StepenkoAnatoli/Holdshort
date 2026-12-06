@@ -1,0 +1,25 @@
+Grok / xAI host adapter skeleton.
+Implement model calls via the xAI API or Grok agent here.
+Policy check:
+OK: 3 skill(s) validated:
+ - holdshort: SKILL.md + 24 reference file(s)
+ - holdshort-eval-prep: SKILL.md + 1 reference file(s)
+ - holdshort-review: SKILL.md + 2 reference file(s)
+Task brief:
+  error: contradictory brief: readOnly is true but permittedEffects is not empty
+Difficulty:        high-or-ambiguous
+Route:             blocked
+Profile:           none — blocked
+Isolation:         none
+IsolationReason:   blocked: nothing is dispatched, nothing to isolate
+Owner:             none
+HumanGate:         none
+NestedAllowed:     no
+MaxNestingDepth:   0
+Reservations:      unknown/blocked
+Calls:             unknown / unknown
+Deadline:          unknown
+Uncertainty:       direct, speculative and nested routes are not modeled by this adapter; fingerprints, prices and allowances come from the host policy as given
+Advisory: recommendation only — no dispatch performed or claimed
+FirstFailingGate:  Gate 1 (permissions/privacy): brief unusable: contradictory brief: readOnly is true but permittedEffects is not empty
+No dispatch. No profile is eligible.

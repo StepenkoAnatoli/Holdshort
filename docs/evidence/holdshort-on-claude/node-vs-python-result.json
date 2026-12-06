@@ -1,0 +1,464 @@
+[
+  {
+    "scenario": "S00 baseline",
+    "python": {
+      "rc": 0,
+      "route": "delegate",
+      "gate": null,
+      "isolation": "worktree+branch",
+      "humangate": "none",
+      "bound": 0.017,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "delegate",
+      "gate": null,
+      "isolation": "worktree+branch",
+      "humangate": "none",
+      "bound": 0.02,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S01 deadline == now (equality expires)",
+    "python": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 4,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 4,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S02 price of the profile's model unknown",
+    "python": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 4,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 4,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S03 required tool git, profile lacks it",
+    "python": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 2,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 2,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S04 needsVision, profile lacks it",
+    "python": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 2,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 2,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S05 no acceptance checks",
+    "python": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 3,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 3,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S06 only an echo check, no unittest",
+    "python": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 3,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 3,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S07 project stop: red suite",
+    "python": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 1,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 1,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S08 estimated tokens 200000 > headroom 100000",
+    "python": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 2,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 2,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S09 profile qualified only for read-only",
+    "python": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 2,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 2,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S10 fingerprint expired the day before",
+    "python": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 2,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 2,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S11 fingerprint expires == now's date (2026-12-05)",
+    "python": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 2,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 2,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S12 host isolation capability directory only",
+    "python": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 1,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 1,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S13 brief requires ephemeral-container",
+    "python": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 1,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 1,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S14 brief requires directory only",
+    "python": {
+      "rc": 0,
+      "route": "delegate",
+      "gate": null,
+      "isolation": "directory",
+      "humangate": "none",
+      "bound": 0.017,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "delegate",
+      "gate": null,
+      "isolation": "directory",
+      "humangate": "none",
+      "bound": 0.02,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S15 data class local-only",
+    "python": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 1,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 1,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S16 data class secrets (the risky-wipe class)",
+    "python": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 1,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 1,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S17 data class not on the permitted list",
+    "python": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 1,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 1,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S18 no destination authorized",
+    "python": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 1,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "blocked",
+      "gate": 1,
+      "isolation": "none",
+      "humangate": "none",
+      "bound": null,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S19 read-only category brief (2000 tokens, bash only)",
+    "python": {
+      "rc": 0,
+      "route": "delegate",
+      "gate": null,
+      "isolation": "worktree+branch",
+      "humangate": "none",
+      "bound": 0.005,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "delegate",
+      "gate": null,
+      "isolation": "worktree+branch",
+      "humangate": "none",
+      "bound": 0.01,
+      "error": null
+    },
+    "agree": true
+  },
+  {
+    "scenario": "S20 uncertainty high without the speculative opt-in",
+    "python": {
+      "rc": 0,
+      "route": "delegate",
+      "gate": null,
+      "isolation": "worktree+branch",
+      "humangate": "none",
+      "bound": 0.017,
+      "error": null
+    },
+    "node": {
+      "rc": 0,
+      "route": "delegate",
+      "gate": null,
+      "isolation": "worktree+branch",
+      "humangate": "none",
+      "bound": 0.02,
+      "error": null
+    },
+    "agree": true
+  }
+]

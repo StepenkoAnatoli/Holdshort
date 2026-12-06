@@ -1,0 +1,27 @@
+AGREE    V00 baseline (no change)                                   skill: delegate/None  code: delegate/None  
+AGREE    V01 fingerprint max age 3 days (profile is 4 days old)     skill: blocked/2  code: blocked/2  (capabilities): stale capability fingerprint: older than 3 days [mock-grok-FAKE]
+AGREE    V02 per-task cap = bound exactly ($0.017)                  skill: delegate/None  code: delegate/None  
+AGREE    V03 per-task cap just below the bound ($0.016999)          skill: blocked/4  code: blocked/4  (affordability): bound $0.017000 > strict per-task cap $0.016999 [mock-grok-FAKE]
+AGREE    V04 deadline == now (equality expires)                     skill: blocked/4  code: blocked/4  (affordability): deadline expired: now 2026-12-05T04:51:00Z not strictly before 2026-12-05T04:51:00Z [mock-grok-FAKE]
+AGREE    V05 calls 3 of 3 already used                              skill: blocked/4  code: blocked/4  (affordability): call slots exhausted: 3 used + 1 > 3 [mock-grok-FAKE]
+AGREE    V06 profile price unknown                                  skill: blocked/4  code: blocked/4  (affordability): unknown price or token estimate for mock-grok-FAKE: the bound cannot be computed (no silent zero) [mock-grok-FAKE]
+AGREE    V07 required tool git (profile has bash, edit)             skill: blocked/2  code: blocked/2  (capabilities): required tools missing on mock-grok-FAKE: git [mock-grok-FAKE]
+AGREE    V08 needsVision true (profile has no vision)               skill: blocked/2  code: blocked/2  (capabilities): vision required, mock-grok-FAKE lacks it [mock-grok-FAKE]
+AGREE    V09 no acceptance checks                                   skill: blocked/3  code: blocked/3  (verification): no acceptance contract defined before start (blocked before start) [mock-grok-FAKE]
+AGREE    V10 red suite (project stop)                               skill: blocked/1  code: blocked/1  (permissions/privacy): project stop: redSuite [mock-grok-FAKE]
+AGREE    V11 estimated tokens 200000 (tested headroom 100000)       skill: blocked/2  code: blocked/2  (capabilities): context: 200000 tokens not below headroom-tested 100000 on mock-grok-FAKE [mock-grok-FAKE]
+AGREE    V12 estimated tokens 40000 ($0.081 > $0.05 cap)            skill: blocked/4  code: blocked/4  (affordability): bound $0.081000 > strict per-task cap $0.050000 [mock-grok-FAKE]
+AGREE    V13 profile qualified only for read-only                   skill: blocked/2  code: blocked/2  (capabilities): mock-grok-FAKE not qualified for general-coding [mock-grok-FAKE]
+AGREE    V14 fingerprint expired yesterday                          skill: blocked/2  code: blocked/2  (capabilities): stale capability fingerprint (qualified-at 2026-12-01, expires 2026-12-04) [mock-grok-FAKE]
+AGREE    V15 only an `echo ok` check (no unittest)                  skill: blocked/3  code: blocked/3  (verification): verification prerequisite missing: unittest (blocked before start) [mock-grok-FAKE]
+AGREE    V16 cash remaining $0.0169 (< bound $0.017)                skill: blocked/4  code: blocked/4  (affordability): bound $0.017000 > remaining allowance $0.016900 [mock-grok-FAKE]
+AGREE    V17 cash remaining == bound ($0.017)                       skill: delegate/None  code: delegate/None  
+AGREE    V18 host isolation capability directory only               skill: blocked/1  code: blocked/1  (permissions/privacy): isolation worktree+branch required; host provides at most directory [mock-grok-FAKE]
+AGREE    V19 brief requires ephemeral-container                     skill: blocked/1  code: blocked/1  (permissions/privacy): isolation ephemeral-container required; host provides at most worktree+branch [mock-grok-FAKE]
+AGREE    V20 data class local-only                                  skill: blocked/1  code: blocked/1  (permissions/privacy): data class 'local-only' is forbidden (secrets, vault-values, local-only); denied before any transmission [mock-grok-FAKE]
+AGREE    V21 destination list empty (nothing authorized)            skill: blocked/1  code: blocked/1  (permissions/privacy): destination 'xai' not covered by authorization [mock-grok-FAKE]
+AGREE    V22 no authorization block at all                          skill: blocked/1  code: blocked/1  (permissions/privacy): no authorization in host policy (default deny) [mock-grok-FAKE]
+AGREE    V23 profile id listed twice                                skill: blocked/1  code: blocked/1  (permissions/privacy): duplicate profile id in host policy: mock-grok-FAKE (ambiguous, default deny)
+AGREE    V24 brief workspace differs from the authorized one        skill: blocked/1  code: blocked/1  (permissions/privacy): workspace '/tmp/other-workspace' is not inside an authorized workspace (default deny) [mock-grok-FAKE]
+
+25 of 25 variants agree

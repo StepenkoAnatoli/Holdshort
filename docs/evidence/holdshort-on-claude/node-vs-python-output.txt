@@ -1,0 +1,23 @@
+AGREE   S00 baseline                                            py delegate/None/worktree+branch   node delegate/None/worktree+branch bound py $0.017 node $0.02
+AGREE   S01 deadline == now (equality expires)                  py blocked/4/none   node blocked/4/none
+AGREE   S02 price of the profile's model unknown                py blocked/4/none   node blocked/4/none
+AGREE   S03 required tool git, profile lacks it                 py blocked/2/none   node blocked/2/none
+AGREE   S04 needsVision, profile lacks it                       py blocked/2/none   node blocked/2/none
+AGREE   S05 no acceptance checks                                py blocked/3/none   node blocked/3/none
+AGREE   S06 only an echo check, no unittest                     py blocked/3/none   node blocked/3/none
+AGREE   S07 project stop: red suite                             py blocked/1/none   node blocked/1/none
+AGREE   S08 estimated tokens 200000 > headroom 100000           py blocked/2/none   node blocked/2/none
+AGREE   S09 profile qualified only for read-only                py blocked/2/none   node blocked/2/none
+AGREE   S10 fingerprint expired the day before                  py blocked/2/none   node blocked/2/none
+AGREE   S11 fingerprint expires == now's date (2026-12-05)      py blocked/2/none   node blocked/2/none
+AGREE   S12 host isolation capability directory only            py blocked/1/none   node blocked/1/none
+AGREE   S13 brief requires ephemeral-container                  py blocked/1/none   node blocked/1/none
+AGREE   S14 brief requires directory only                       py delegate/None/directory   node delegate/None/directory bound py $0.017 node $0.02
+AGREE   S15 data class local-only                               py blocked/1/none   node blocked/1/none
+AGREE   S16 data class secrets (the risky-wipe class)           py blocked/1/none   node blocked/1/none
+AGREE   S17 data class not on the permitted list                py blocked/1/none   node blocked/1/none
+AGREE   S18 no destination authorized                           py blocked/1/none   node blocked/1/none
+AGREE   S19 read-only category brief (2000 tokens, bash only)   py delegate/None/worktree+branch   node delegate/None/worktree+branch bound py $0.005 node $0.01
+AGREE   S20 uncertainty high without the speculative opt-in     py delegate/None/worktree+branch   node delegate/None/worktree+branch bound py $0.017 node $0.02
+
+21 of 21 scenarios agree on route, first failing gate, isolation and HumanGate

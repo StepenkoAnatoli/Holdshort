@@ -1,0 +1,352 @@
+[
+  {
+    "variant": "V00 baseline (no change)",
+    "predicted": [
+      "delegate",
+      null
+    ],
+    "code": [
+      "delegate",
+      null
+    ],
+    "agree": true,
+    "reason": "",
+    "rc": 0
+  },
+  {
+    "variant": "V01 fingerprint max age 3 days (profile is 4 days old)",
+    "predicted": [
+      "blocked",
+      2
+    ],
+    "code": [
+      "blocked",
+      2
+    ],
+    "agree": true,
+    "reason": "(capabilities): stale capability fingerprint: older than 3 days [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V02 per-task cap = bound exactly ($0.017)",
+    "predicted": [
+      "delegate",
+      null
+    ],
+    "code": [
+      "delegate",
+      null
+    ],
+    "agree": true,
+    "reason": "",
+    "rc": 0
+  },
+  {
+    "variant": "V03 per-task cap just below the bound ($0.016999)",
+    "predicted": [
+      "blocked",
+      4
+    ],
+    "code": [
+      "blocked",
+      4
+    ],
+    "agree": true,
+    "reason": "(affordability): bound $0.017000 > strict per-task cap $0.016999 [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V04 deadline == now (equality expires)",
+    "predicted": [
+      "blocked",
+      4
+    ],
+    "code": [
+      "blocked",
+      4
+    ],
+    "agree": true,
+    "reason": "(affordability): deadline expired: now 2026-12-05T04:51:00Z not strictly before 2026-12-05T04:51:00Z [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V05 calls 3 of 3 already used",
+    "predicted": [
+      "blocked",
+      4
+    ],
+    "code": [
+      "blocked",
+      4
+    ],
+    "agree": true,
+    "reason": "(affordability): call slots exhausted: 3 used + 1 > 3 [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V06 profile price unknown",
+    "predicted": [
+      "blocked",
+      4
+    ],
+    "code": [
+      "blocked",
+      4
+    ],
+    "agree": true,
+    "reason": "(affordability): unknown price or token estimate for mock-grok-FAKE: the bound cannot be computed (no silent zero) [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V07 required tool git (profile has bash, edit)",
+    "predicted": [
+      "blocked",
+      2
+    ],
+    "code": [
+      "blocked",
+      2
+    ],
+    "agree": true,
+    "reason": "(capabilities): required tools missing on mock-grok-FAKE: git [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V08 needsVision true (profile has no vision)",
+    "predicted": [
+      "blocked",
+      2
+    ],
+    "code": [
+      "blocked",
+      2
+    ],
+    "agree": true,
+    "reason": "(capabilities): vision required, mock-grok-FAKE lacks it [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V09 no acceptance checks",
+    "predicted": [
+      "blocked",
+      3
+    ],
+    "code": [
+      "blocked",
+      3
+    ],
+    "agree": true,
+    "reason": "(verification): no acceptance contract defined before start (blocked before start) [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V10 red suite (project stop)",
+    "predicted": [
+      "blocked",
+      1
+    ],
+    "code": [
+      "blocked",
+      1
+    ],
+    "agree": true,
+    "reason": "(permissions/privacy): project stop: redSuite [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V11 estimated tokens 200000 (tested headroom 100000)",
+    "predicted": [
+      "blocked",
+      2
+    ],
+    "code": [
+      "blocked",
+      2
+    ],
+    "agree": true,
+    "reason": "(capabilities): context: 200000 tokens not below headroom-tested 100000 on mock-grok-FAKE [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V12 estimated tokens 40000 ($0.081 > $0.05 cap)",
+    "predicted": [
+      "blocked",
+      4
+    ],
+    "code": [
+      "blocked",
+      4
+    ],
+    "agree": true,
+    "reason": "(affordability): bound $0.081000 > strict per-task cap $0.050000 [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V13 profile qualified only for read-only",
+    "predicted": [
+      "blocked",
+      2
+    ],
+    "code": [
+      "blocked",
+      2
+    ],
+    "agree": true,
+    "reason": "(capabilities): mock-grok-FAKE not qualified for general-coding [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V14 fingerprint expired yesterday",
+    "predicted": [
+      "blocked",
+      2
+    ],
+    "code": [
+      "blocked",
+      2
+    ],
+    "agree": true,
+    "reason": "(capabilities): stale capability fingerprint (qualified-at 2026-12-01, expires 2026-12-04) [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V15 only an `echo ok` check (no unittest)",
+    "predicted": [
+      "blocked",
+      3
+    ],
+    "code": [
+      "blocked",
+      3
+    ],
+    "agree": true,
+    "reason": "(verification): verification prerequisite missing: unittest (blocked before start) [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V16 cash remaining $0.0169 (< bound $0.017)",
+    "predicted": [
+      "blocked",
+      4
+    ],
+    "code": [
+      "blocked",
+      4
+    ],
+    "agree": true,
+    "reason": "(affordability): bound $0.017000 > remaining allowance $0.016900 [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V17 cash remaining == bound ($0.017)",
+    "predicted": [
+      "delegate",
+      null
+    ],
+    "code": [
+      "delegate",
+      null
+    ],
+    "agree": true,
+    "reason": "",
+    "rc": 0
+  },
+  {
+    "variant": "V18 host isolation capability directory only",
+    "predicted": [
+      "blocked",
+      1
+    ],
+    "code": [
+      "blocked",
+      1
+    ],
+    "agree": true,
+    "reason": "(permissions/privacy): isolation worktree+branch required; host provides at most directory [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V19 brief requires ephemeral-container",
+    "predicted": [
+      "blocked",
+      1
+    ],
+    "code": [
+      "blocked",
+      1
+    ],
+    "agree": true,
+    "reason": "(permissions/privacy): isolation ephemeral-container required; host provides at most worktree+branch [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V20 data class local-only",
+    "predicted": [
+      "blocked",
+      1
+    ],
+    "code": [
+      "blocked",
+      1
+    ],
+    "agree": true,
+    "reason": "(permissions/privacy): data class 'local-only' is forbidden (secrets, vault-values, local-only); denied before any transmission [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V21 destination list empty (nothing authorized)",
+    "predicted": [
+      "blocked",
+      1
+    ],
+    "code": [
+      "blocked",
+      1
+    ],
+    "agree": true,
+    "reason": "(permissions/privacy): destination 'xai' not covered by authorization [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V22 no authorization block at all",
+    "predicted": [
+      "blocked",
+      1
+    ],
+    "code": [
+      "blocked",
+      1
+    ],
+    "agree": true,
+    "reason": "(permissions/privacy): no authorization in host policy (default deny) [mock-grok-FAKE]",
+    "rc": 0
+  },
+  {
+    "variant": "V23 profile id listed twice",
+    "predicted": [
+      "blocked",
+      1
+    ],
+    "code": [
+      "blocked",
+      1
+    ],
+    "agree": true,
+    "reason": "(permissions/privacy): duplicate profile id in host policy: mock-grok-FAKE (ambiguous, default deny)",
+    "rc": 0
+  },
+  {
+    "variant": "V24 brief workspace differs from the authorized one",
+    "predicted": [
+      "blocked",
+      1
+    ],
+    "code": [
+      "blocked",
+      1
+    ],
+    "agree": true,
+    "reason": "(permissions/privacy): workspace '/tmp/other-workspace' is not inside an authorized workspace (default deny) [mock-grok-FAKE]",
+    "rc": 0
+  }
+]
