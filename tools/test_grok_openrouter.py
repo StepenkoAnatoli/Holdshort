@@ -80,6 +80,11 @@ def ok_payload(cost=0.0123, model="x-ai/grok-4.20"):
 
 
 PRICE = {"input-per-mtok": 2.5, "output-per-mtok": 5.0}
+# the operator's Gate 5 lead for a generated run policy (FAKE values; required arguments, no defaults)
+LEAD_ARGS = {"lead_model": "x-ai/lead-FAKE", "lead_input_per_mtok": 3.0, "lead_output_per_mtok": 15.0,
+             "direct_max_tokens": 4000}
+LEAD_ARGV = ["--lead-model", "x-ai/lead-FAKE", "--lead-input-per-mtok", "3.0", "--lead-output-per-mtok", "15.0",
+             "--direct-max-tokens", "4000"]
 
 
 def live_brief_dates() -> dict:
@@ -480,7 +485,8 @@ class Helpers(Base):
         (cal / "results.json").write_text(json.dumps(res))
         G.OR.live_prices = lambda ids: {"fetched-at": "t", **{i: dict(PRICE) for i in ids}}
         args = SimpleNamespace(calibration=cal, spend_ledger=self.dir / "s.jsonl", workspace=[self.ws], tasks=["general-task"],
-                               excluded=[], actor="a", granted="g", provenance="p", per_task_cap=0.5, calls_limit=3)
+                               excluded=[], actor="a", granted="g", provenance="p", per_task_cap=0.5, calls_limit=3,
+                               **LEAD_ARGS)
         doc = G.build(args)
         prof = {p["model"]: p for p in doc["profiles"]}
         self.assertEqual(prof["x-ai/a"]["qualified-for"], ["general-coding"])
@@ -504,7 +510,7 @@ class Helpers(Base):
         G.OR.live_prices = lambda ids: self.fail("refused before any price fetch")
         out = self.dir / "run-policy.json"
         argv = ["openrouter_run_policy.py", "--calibration", str(self.dir), "--workspace", str(self.ws), "--tasks", "t",
-                "--actor", "a", "--granted", "g", "--provenance", "p", "--out", str(out)]
+                "--actor", "a", "--granted", "g", "--provenance", "p", "--out", str(out), *LEAD_ARGV]
         for extra in (["--spend-ledger", str(self.dir / "s.jsonl")], ["--spend-ledger", str(self.dir / "link.jsonl")]):
             with self.subTest(extra=extra[1]):
                 if extra[1].endswith("link.jsonl"):
@@ -519,6 +525,105 @@ class Helpers(Base):
                 self.assertEqual(rc, 2, err.getvalue())
                 self.assertIn("one spend ledger per user" if "s.jsonl" in extra[1] else "symlink", err.getvalue())
                 self.assertFalse(out.exists())
+
+    def _calibration(self, G):
+        """A FAKE calibration directory: x-ai/a smoke-qualified, x-ai/b not (as test_q1)."""
+        import hashlib
+        cal = self.dir / "cal"
+        cal.mkdir()
+        rule = {"category": "general-coding", "coding-min-pass": 5, "validity-days": 30, "reasoning": {"effort": "low"}}
+        pins = {n: hashlib.sha256((GROK / n).read_bytes()).hexdigest() if (GROK / n).exists() else "0" * 64
+                for n in G.EXECUTION_PATH}
+        (cal / "protocol.json").write_text(json.dumps({"pass-rule": rule, "execution-path-sha256": pins}))
+        psha = hashlib.sha256((cal / "protocol.json").read_bytes()).hexdigest()
+        res = {"protocol-sha256": psha, "execution-path-sha256": pins, "finished-at": "2026-12-05T05:00:00Z", "models": {
+            "x-ai/a": {"status": "smoke-qualified", "coding-passed": 6, "coding-total": 6, "reported-models": ["x-ai/a"],
+                       "identity-ok": True, "tokens": 10, "cost-usd": 0.01,
+                       "headroom": {"passed": True, "prompt-tokens": 20000, "completion-tokens": 100}},
+            "x-ai/b": {"status": "not-qualified", "coding-passed": 3, "coding-total": 6, "reported-models": ["x-ai/b"],
+                       "identity-ok": True, "tokens": 10, "cost-usd": 0.01, "headroom": {"passed": False}}}}
+        (cal / "results.json").write_text(json.dumps(res))
+        G.OR.live_prices = lambda ids: {"fetched-at": "t", **{i: dict(PRICE) for i in ids}}
+        return cal
+
+    def test_q6_the_run_policy_carries_identity_verifiers_and_the_operators_lead(self):
+        # GPT round 1 on #185 (items 1-3): a generated real policy must satisfy the new Gates 2, 3 and 5
+        G = load("grok_run_policy_t6", "openrouter_run_policy.py")
+        br = load("grok_brief_route_t6", "brief_route.py")
+        cal = self._calibration(G)
+        args = SimpleNamespace(calibration=cal, spend_ledger=self.dir / "s.jsonl", workspace=[self.ws], tasks=["general-task"],
+                               excluded=[], actor="a", granted="g", provenance="p", per_task_cap=0.5, calls_limit=3,
+                               **LEAD_ARGS)
+        doc = G.build(args)
+        prof = {p["id"]: p for p in doc["profiles"]}
+        a = prof["openrouter-x-ai-a"]
+        self.assertEqual(a["qualified-identity"], {"host-profile-id": a["id"], "harness": a["harness"], "provider": "xai",
+                                                   "model-id": "x-ai/a", "revision": a["revision"],
+                                                   "config-revision": a["config-revision"]})
+        self.assertEqual(a["harness"], G.HARNESS)
+        self.assertIn("x-ai/a", a["revision"])
+        self.assertTrue(a["config-revision"].startswith("sha256:"))
+        self.assertEqual(doc["verifiers"]["unittest"]["argv-prefix"], ["python3", "-m", "unittest"])
+        self.assertEqual(doc["economics"], {"delegate-overhead-usd": 0.0, "lead-direct-profile": "lead-x-ai-lead-FAKE",
+                                            "direct-max-tokens": 4000})
+        self.assertEqual(prof["lead-x-ai-lead-FAKE"]["model"], "x-ai/lead-FAKE")
+        self.assertEqual((doc["prices"]["x-ai/lead-FAKE"]["input-per-mtok"], doc["prices"]["x-ai/lead-FAKE"]["output-per-mtok"]),
+                         (3.0, 15.0))
+        brief = {"taskId": "general-task", "objective": "FAKE task", "category": "general-coding", "workspace": str(self.ws),
+                 "permittedEffects": ["txncli/"], "sources": [], "nonGoals": ["No network"], "dataClasses": ["user-workspace"],
+                 "acceptanceChecks": [{"command": "python3 -m unittest discover -s tests", "expect": "exit 0"}],
+                 "needsVision": False, "projectStop": {"redSuite": False, "gateOff": False, "researchGateFailing": False},
+                 "deadline": "2026-12-06T12:00:00Z", "now": "2026-12-06T00:00:00Z", "estimatedTokens": 8000,
+                 "requiredIsolation": "directory"}
+        br.validate_brief(brief)
+        d = br.decide(brief, doc)
+        self.assertEqual((d["route"], d["profile"]), ("delegate", "openrouter-x-ai-a"), d.get("first-failing-gate"))
+        self.assertNotIn("lead-x-ai-lead-FAKE", d["candidates"])
+        cheap = json.loads(json.dumps(doc))  # direct suitable and cheaper: blocked at Gate 5, never routed direct
+        cheap["economics"]["direct-max-tokens"] = 10000
+        cheap["prices"]["x-ai/lead-FAKE"].update({"input-per-mtok": 0.1, "output-per-mtok": 0.2})
+        d = br.decide(brief, cheap)
+        self.assertEqual(d["route"], "blocked")
+        a = d["candidates"]["openrouter-x-ai-a"]
+        self.assertEqual(a["first-failing-gate"], 5, a)
+        self.assertIn("direct (in the lead, lead-x-ai-lead-FAKE) is cheaper", a["reason"])
+
+    def test_q7_the_lead_is_the_operators_choice_with_no_defaults(self):
+        G = load("grok_run_policy_t7", "openrouter_run_policy.py")
+        G.OR.TEST_STATE_ROOT = self.dir / "state-root"
+        G.OR.live_prices = lambda ids: self.fail("refused before any price fetch")
+        out = self.dir / "run-policy.json"
+        base = ["openrouter_run_policy.py", "--calibration", str(self.dir), "--workspace", str(self.ws), "--tasks", "t",
+                "--actor", "a", "--granted", "g", "--provenance", "p", "--out", str(out)]
+        lead = dict(zip(LEAD_ARGV[::2], LEAD_ARGV[1::2]))
+        cases = {f"missing {k}": [x for kv in lead.items() if kv[0] != k for x in kv] for k in lead}
+        bad = {"--lead-input-per-mtok": ["-1", "nan", "inf"], "--lead-output-per-mtok": ["-0.5", "nan"],
+               "--direct-max-tokens": ["-1", "1.5"], "--lead-model": ["", " x", "a b"]}
+        for k, values in bad.items():
+            for v in values:
+                cases[f"{k}={v!r}"] = [x for kv in {**lead, k: v}.items() for x in kv]
+        for name, extra in cases.items():
+            with self.subTest(case=name):
+                err = io.StringIO()
+                saved, sys.argv = sys.argv, base + extra
+                try:
+                    with contextlib.redirect_stderr(err):
+                        try:
+                            rc = G.main()
+                        except SystemExit as exc:
+                            rc = exc.code
+                finally:
+                    sys.argv = saved
+                self.assertEqual(rc, 2, err.getvalue())
+                self.assertFalse(out.exists())
+        G2 = load("grok_run_policy_t7b", "openrouter_run_policy.py")
+        cal = self._calibration(G2)
+        args = SimpleNamespace(calibration=cal, spend_ledger=self.dir / "s.jsonl", workspace=[self.ws], tasks=["t"],
+                               excluded=[], actor="a", granted="g", provenance="p", per_task_cap=0.5, calls_limit=3,
+                               **dict(LEAD_ARGS, lead_model="x-ai/a"))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            G2.build(args)
+        self.assertEqual(cm.exception.code, 2, "a lead that is also a calibrated model is refused")
 
     def test_q2_apply_files_writes_only_inside_permitted_effects(self):
         A = load("grok_apply_t", "apply_files.py")

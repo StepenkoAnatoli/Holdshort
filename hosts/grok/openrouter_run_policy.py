@@ -11,6 +11,19 @@ ledger (openrouter.spend_ledger_path(), the one dispatch.py --real-openrouter us
 time; --spend-ledger may be left out, and a given path must be that file. Authorization text is
 supplied on the command line by the operator (it records the user's grant); nothing here invents
 it. Write the output outside the repository.
+
+The policy carries what the Grok host's gates require (hosts/grok/README.md):
+  * identity (Gate 2): each profile declares id, harness, provider, model, revision and
+    config-revision, and its fingerprint records the same tuple as qualified-identity. The model
+    and revision come from the calibration run (the requested model and what OpenRouter reported);
+    the harness is the dispatcher that sends (HARNESS); config-revision hashes the request
+    parameters, the absence of tools and dispatch.py's OUTPUT_CONTRACT, which is what it sends.
+  * verifiers (Gate 3): a contract for every verification name of the granted category, matching
+    hosts/grok/run_checks.py (python3 commands, run without a shell, pass on exit 0).
+  * economics (Gate 5): the lead-direct profile that every delegation is compared against. The
+    operator chooses it: --lead-model, --lead-input-per-mtok, --lead-output-per-mtok and
+    --direct-max-tokens are required, with no defaults. A missing or invalid value, or a lead
+    model that is also a calibrated model, refuses with exit 2 before any price fetch or write.
 """
 from __future__ import annotations
 
@@ -19,6 +32,8 @@ import datetime
 import hashlib
 import importlib.util
 import json
+import math
+import re
 import sys
 from pathlib import Path
 
@@ -29,10 +44,48 @@ spec.loader.exec_module(OR)
 ROOT = HERE.parents[1]
 EXECUTION_PATH = ("openrouter_calibrate.py", "openrouter.py", "sandbox_grade.py", "calibration_store.py",
                   "openrouter_run_policy.py")
+HARNESS = "holdshort-grok-dispatch (hosts/grok/dispatch.py --real-openrouter, OpenRouter chat completions)"
+# Gate 3 contracts, as hosts/grok/run_checks.py runs a check: shlex-split, python3 only, no shell, pass on exit 0
+VERIFIERS = {"unittest": {"argv-prefix": ["python3", "-m", "unittest"], "expect": "exit 0",
+                          "note": "hosts/grok/run_checks.py runs python3 commands without a shell; exit 0 passes"}}
 
 
 def sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def lead_args_problem(args):
+    """Why the operator's lead choice is unusable, or None. Checked before any price fetch or write."""
+    m = args.lead_model
+    if not isinstance(m, str) or not m.strip() or m != m.strip() or any(c.isspace() for c in m):
+        return "--lead-model must be a non-empty model id without spaces"
+    for name in ("lead_input_per_mtok", "lead_output_per_mtok"):
+        v = getattr(args, name)
+        if not (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0):
+            return f"--{name.replace('_', '-')} must be a finite price >= 0 (USD per million tokens)"
+    d = args.direct_max_tokens
+    if not (isinstance(d, int) and not isinstance(d, bool) and d >= 0):
+        return "--direct-max-tokens must be an integer >= 0"
+    return None
+
+
+def _config_revision(params: dict) -> str:
+    """What the dispatcher sends besides the prompt: request parameters, no tools, the output contract."""
+    spec_d = importlib.util.spec_from_file_location("grok_dispatch_for_policy", HERE / "dispatch.py")
+    D = importlib.util.module_from_spec(spec_d)
+    spec_d.loader.exec_module(D)
+    cfg = {"request-params": params, "tools": [], "output-contract": D.OUTPUT_CONTRACT}
+    return "sha256:" + hashlib.sha256(json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def identity_fields(pid: str, mid: str, reported, finished: str, params: dict) -> dict:
+    """The profile's declared identity and the fingerprint's qualified-identity (the same tuple at generation)."""
+    rev = "openrouter-reported " + (",".join(reported) if isinstance(reported, list) and reported else "nothing") \
+          + f" at calibration {finished}"
+    ident = {"harness": HARNESS, "revision": rev, "config-revision": _config_revision(params)}
+    return {**ident, "qualified-identity": {"host-profile-id": pid, "harness": HARNESS, "provider": "xai",
+                                            "model-id": mid, "revision": rev,
+                                            "config-revision": ident["config-revision"]}}
 
 
 def build(args) -> dict:
@@ -60,6 +113,10 @@ def build(args) -> dict:
     rule = protocol["pass-rule"]
     finished = datetime.datetime.strptime(results["finished-at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
     models = list(results["models"])
+    if args.lead_model in models:
+        print(f"refusing: --lead-model {args.lead_model} is also a calibrated model; the lead works direct only and "
+              "its operator price would replace the live one", file=sys.stderr)
+        raise SystemExit(2)
     prices = OR.live_prices(models)
     profiles = []
     for mid, r in results["models"].items():
@@ -68,8 +125,10 @@ def build(args) -> dict:
         smoke = (r.get("status") == "smoke-qualified" or (legacy and r.get("qualified") is True)) \
             and r.get("reported-models") == [mid] and r.get("identity-ok") is True
         level = "smoke-qualified" if smoke else "not-qualified"
+        pid = "openrouter-" + mid.replace("/", "-")
+        params = {"reasoning": rule["reasoning"], "temperature": 0}
         profiles.append({
-            "id": "openrouter-" + mid.replace("/", "-"),
+            "id": pid,
             "provider": "xai",
             "route-via": "openrouter",
             "model": mid,
@@ -98,9 +157,17 @@ def build(args) -> dict:
             "tools": [],
             "vision": False,
             "headroom-tested": ((head.get("prompt-tokens") or 0) + (head.get("completion-tokens") or 0)) if head.get("passed") else 0,
-            "request-params": {"reasoning": rule["reasoning"], "temperature": 0},
+            "request-params": params,
+            **identity_fields(pid, mid, r.get("reported-models"), results["finished-at"], params),
             "notes": "text-only chat completion; the host applies returned files inside permitted effects",
         })
+    lead_id = "lead-" + re.sub(r"[^A-Za-z0-9._-]+", "-", args.lead_model)
+    profiles.append({"id": lead_id, "provider": args.lead_model.split("/")[0] if "/" in args.lead_model else "operator",
+                     "model": args.lead_model,
+                     "notes": "lead-direct profile chosen by the operator (Gate 5 compares every delegation against "
+                              "direct in it); never a delegate candidate, never dispatched"})
+    prices[args.lead_model] = {"input-per-mtok": args.lead_input_per_mtok, "output-per-mtok": args.lead_output_per_mtok,
+                               "source": "operator: --lead-input-per-mtok / --lead-output-per-mtok"}
     spent = OR.spent_usd(args.spend_ledger)
     stop = OR.STOP_AT_USD
     return {
@@ -120,6 +187,7 @@ def build(args) -> dict:
         },
         "isolation": {"capability": "directory"},
         "categories": {rule["category"]: {"risk": "low", "verification": ["unittest"], "median-tokens": 12000}},
+        "verifiers": VERIFIERS,
         "profiles": profiles,
         "prices": prices,
         "accounting": {"mode": "strict", "note": "usage.cost from every OpenRouter response, reserved at worst case "
@@ -133,7 +201,8 @@ def build(args) -> dict:
             "calls-limit": args.calls_limit,
             "calls-used": 0,
         },
-        "economics": {"delegate-overhead-usd": 0.0},
+        "economics": {"delegate-overhead-usd": 0.0, "lead-direct-profile": lead_id,
+                      "direct-max-tokens": args.direct_max_tokens},
         "fingerprint-max-age-days": rule["validity-days"],
         "human_gate": "none",
         "isolation_lower_bound": "directory",
@@ -154,7 +223,17 @@ def main() -> int:
     ap.add_argument("--per-task-cap", type=float, default=0.50)
     ap.add_argument("--calls-limit", type=int, default=3)
     ap.add_argument("--out", type=Path, required=True)
+    # Gate 5's lead: the operator's choice at run time, no defaults (exit 2 when missing or invalid)
+    ap.add_argument("--lead-model", required=True, help="model id of the lead that would work direct")
+    ap.add_argument("--lead-input-per-mtok", type=float, required=True, help="the lead's input price, USD per MTok")
+    ap.add_argument("--lead-output-per-mtok", type=float, required=True, help="the lead's output price, USD per MTok")
+    ap.add_argument("--direct-max-tokens", type=int, required=True,
+                    help="tokens up to which direct in the lead is suitable (Gate 5)")
     args = ap.parse_args()
+    prob = lead_args_problem(args)
+    if prob:
+        print(f"refusing: {prob}", file=sys.stderr)
+        return 2
     if args.out.resolve().is_relative_to(ROOT):
         print("refusing to write a run policy inside the repository; keep it untracked elsewhere", file=sys.stderr)
         return 2
@@ -166,6 +245,10 @@ def main() -> int:
     args.out.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     print(f"run policy written: {args.out} (sha256 {sha(args.out)})")
     for p in doc["profiles"]:
+        if p["id"] == doc["economics"]["lead-direct-profile"]:
+            print(f"  {p['id']}: lead-direct ({p['model']}), operator price in/out ${args.lead_input_per_mtok}/"
+                  f"${args.lead_output_per_mtok} per MTok, direct-max-tokens {args.direct_max_tokens}")
+            continue
         print(f"  {p['id']}: {p['qualification-level']} for {p['qualified-for']}, headroom-tested {p['headroom-tested']}, "
               f"price in/out ${doc['prices'][p['model']]['input-per-mtok']}/${doc['prices'][p['model']]['output-per-mtok']} per MTok (bound)")
     print(f"  allowance: ${doc['allowances']['cash-remaining-usd']} remaining of stop-at ${doc['allowances']['stop-at-usd']}")

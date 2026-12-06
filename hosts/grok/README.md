@@ -102,7 +102,20 @@ opt-in OpenRouter real mode described below.
     fetched-at stamp), profiles that get the category only when that
     calibration says `smoke-qualified` (`qualification-level` records it),
     authorization text supplied by the operator, and the remaining budget as
-    the allowance.
+    the allowance. It also writes what the gates need:
+    - each profile's identity (`harness`, `revision` from what OpenRouter
+      reported in the calibration, and `config-revision`, a hash of the request
+      parameters, no tools and dispatch.py's output contract), with the same
+      tuple as `qualified-identity` (Gate 2);
+    - `verifiers.unittest`, `["python3", "-m", "unittest"]` expecting
+      `exit 0`, as `run_checks.py` runs a check (Gate 3);
+    - `economics` with the operator's lead (Gate 5). `--lead-model`,
+      `--lead-input-per-mtok`, `--lead-output-per-mtok` and
+      `--direct-max-tokens` are required and have no defaults. Missing or
+      invalid values, or a lead that is also a calibrated model, refuse with
+      exit 2 before any price fetch or write. A cheap lead with a high
+      `--direct-max-tokens` blocks delegation at Gate 5, because the adapter
+      never dispatches direct.
   - `apply_files.py`: writes returned files only inside permitted effects.
 - **Mock is the default.** `--brief` routing walks Gates 1–5 against a task
   brief. Without `--real-openrouter`, `dispatch.py` sends one request, and only
