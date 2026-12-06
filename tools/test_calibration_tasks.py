@@ -28,6 +28,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+# Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
+_git_env_spec = importlib.util.spec_from_file_location(
+    "git_env", Path(__file__).resolve().parent / "git_env.py")
+_git_env = importlib.util.module_from_spec(_git_env_spec)
+_git_env_spec.loader.exec_module(_git_env)
+_git_env.isolate_git_config()
+
 ROOT = Path(__file__).resolve().parent.parent
 TASKS = ROOT / "hosts" / "grok" / "calibration-tasks"
 GROK = ROOT / "hosts" / "grok"
@@ -1238,6 +1245,22 @@ class T17_BreakTestOfB4ac1f2(unittest.TestCase):
         ok = synth(id="reg_ok", category="regression", files={"solution.py": start}, reference={"solution.py": ref},
                    visible_tests=vis.replace("assertEqual(calls(), 0)", "assertGreaterEqual(calls(), 0)"))
         self.assertEqual(V.run_task(ok, 1)["problems"], [])
+
+    def test_the_hashed_grok_files_check_out_with_lf_everywhere(self):
+        # a core.autocrlf=true checkout rewrote them with CRLF, so every pin failed (the run fails closed)
+        proto = json.loads((TASKS / "PROTOCOL-66.json").read_text())
+        files = ["hosts/grok/calibrate66.py", "hosts/grok/calibration-tasks/PROTOCOL-66.json",
+                 "hosts/grok/calibration-tasks/MANIFEST.json"]
+        files += [f"hosts/grok/{n}" for n in proto["execution-path-sha256"]]
+        files += [str(p.relative_to(ROOT)) for p in sorted(TASKS.glob("*.json"))]
+        try:
+            out = subprocess.run(["git", "-C", str(ROOT), "check-attr", "eol", "--", *files], capture_output=True,
+                                 text=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("not a git checkout")
+        self.assertEqual(len(out.splitlines()), len(files), out)
+        for line in out.splitlines():
+            self.assertTrue(line.endswith(": eol: lf"), line)
 
 
 if __name__ == "__main__":
