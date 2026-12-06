@@ -1033,6 +1033,40 @@ class GenericHostSmoke(unittest.TestCase):
         proc = self._run_grok_route_with_policy(policy)
         self.assertIn("no profiles listed; none are eligible", proc.stdout)
 
+    def test_grok_policy_would_block_result_survives_a_failing_close(self):
+        # GPT review of e83f55d (P2): the BlockingIOError branch returned through the finally, so a close that failed
+        # there (EIO) replaced "the open or read would block" with "unreadable ... I/O error". The descriptor is closed
+        # once and the would-block result stands; an open that would block closes nothing.
+        import errno
+        from unittest import mock
+        grok = _load(GROK_ROUTE, "grok_route")
+        policy_path = ROOT / "hosts" / "grok" / "host-policy.json"
+        real_open, real_close, opened, closes = os.open, os.close, [], []
+
+        def spy_open(*a, **k):
+            fd = real_open(*a, **k)
+            opened.append(fd)
+            return fd
+
+        def failing_close(fd):
+            closes.append(fd)
+            real_close(fd)
+            raise OSError(errno.EIO, "Input/output error")
+
+        def would_block(*a, **k):
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+        with mock.patch.object(os, "open", spy_open), mock.patch.object(os, "read", would_block), \
+                mock.patch.object(os, "close", failing_close):
+            policy, err = grok.load_host_policy(policy_path)
+        self.assertIsNone(policy)
+        self.assertIn("the open or read would block", err)
+        self.assertEqual(closes, opened)
+        closes.clear()
+        with mock.patch.object(os, "open", would_block), mock.patch.object(os, "close", failing_close):
+            policy, err = grok.load_host_policy(policy_path)
+        self.assertIn("the open or read would block", err)
+        self.assertEqual(closes, [])
+
 
 
 if __name__ == "__main__":

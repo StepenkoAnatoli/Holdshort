@@ -155,6 +155,16 @@ def _depth(obj) -> int:
     return deepest
 
 
+def _close_quietly(fd: int) -> None:
+    """Close fd if it is a descriptor, ignoring a failed close. The caller sets its own fd to -1 first, so its finally
+    does not close the descriptor a second time."""
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
     """Return (policy, None) on success, or (None, error) if unusable."""
     # One stat(), not Path.is_file(): on 3.10-3.13 is_file() returns False for ENOENT/ENOTDIR/EBADF/ELOOP and raises
@@ -197,17 +207,16 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
                 left -= len(chunk)
             raw = b"".join(chunks)
         except BlockingIOError:  # O_NONBLOCK: an open (Linux: a write lease held elsewhere) or a read (a FUSE or /proc
-            # file) that would have to wait
+            # file) that would have to wait. This result, like any exception below, matters more than a close that
+            # fails too: close quietly.
+            owned, fd = fd, -1
+            _close_quietly(owned)
             return None, f"host policy unreadable: {path}: the open or read would block"
         except BaseException:
             # Whatever got here (an interrupt, MemoryError, an OSError from fstat or read) matters more than a close
             # that fails too (EIO on a network or FUSE file system): close quietly, then let it go on.
-            if fd >= 0:
-                fd, owned = -1, fd
-                try:
-                    os.close(owned)
-                except OSError:
-                    pass
+            owned, fd = fd, -1
+            _close_quietly(owned)
             raise
         finally:
             if fd >= 0:  # no exception: a failed close is reported (as unreadable, below)
