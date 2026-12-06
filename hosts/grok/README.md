@@ -17,7 +17,9 @@ opt-in OpenRouter real mode described below.
   fallbacks). It needs a policy with `"FAKE": false` exactly (missing, null,
   true or a string is refused) whose authorization names destinations
   `openrouter` and `xai`, and `OPENROUTER_API_KEY` in the environment (read in
-  Python only, never printed or logged; request logs say `Bearer [REDACTED]`).
+  Python only, never printed or logged; request logs say `Bearer [REDACTED]`,
+  and an error body that echoes the key or a bearer token is redacted before it
+  reaches the ledger, the log or the response file).
   The watchdog `--timeout` defaults to, and
   must be at least, 330 s (`chat()` waits up to 300 s for a reply). Redirects are
   never followed (the key stays on openrouter.ai). Every mock-mode check still applies. In
@@ -40,7 +42,8 @@ opt-in OpenRouter real mode described below.
   give the same user a second ledger; this works on Linux and macOS. The
   directory is created 0700 and refused when it is a symlink, not owned by the
   user, or open to group or others; the files are 0600 and never opened
-  through a symlink.
+  through a symlink. An existing ledger, head, lock, replay or request-log file
+  that group or others can read or write is refused (chmod 600 it).
   - `--spend-ledger` and `--ledger` may be left out in real mode. When given,
     each must resolve to that same file and must not be a symlink. A ledger
     file in the directory that is a symlink is refused too. The check runs
@@ -106,10 +109,13 @@ opt-in OpenRouter real mode described below.
     the authorization scope.
   - **File writes.** `apply_files.py` writes through directory descriptors with
     `O_NOFOLLOW` at every component, so a symlink swapped in after the check
-    cannot redirect a write outside the workspace.
+    cannot redirect a write outside the workspace. Each file is written to a new
+    temporary file and renamed over the name, so a hard link to a file outside
+    the workspace is replaced, never written through.
 - **Real-run helpers (operator tools, not run by the regression gate):**
   - `openrouter_run_policy.py`: writes an untracked run policy outside the
-    repo. It holds live prices (the dearest xAI endpoint as the bound, with a
+    repo. It holds live prices (the dearest xAI endpoint as the bound, conditional
+    tiers such as long-context prices included, with a
     fetched-at stamp), profiles that get the category only when that
     calibration says `smoke-qualified` (`qualification-level` records it),
     authorization text supplied by the operator, and the remaining budget as

@@ -847,5 +847,85 @@ class BT4_PerUserLedgers(Base):
             OR.spent_micro(link)
 
 
+class GPT1_ReviewOfF07cc92(Base):
+    """GPT review of f07cc92: long-context price overrides, a reflected key, hard links, ledger file modes."""
+
+    def models_api(self, model_pricing, endpoint_pricing):
+        def get_json(path, auth, timeout=30):
+            if path == "/models":
+                return {"data": [{"id": MODEL, "pricing": model_pricing}]}
+            return {"data": {"endpoints": [{"tag": "xai", "pricing": endpoint_pricing}]}}
+        return get_json
+
+    def test_g1_a_price_override_raises_the_bound(self):
+        OR = load("openrouter.py")
+        base = {"prompt": "0.000001", "completion": "0.000002"}
+        dear = dict(base, overrides=[{"min_prompt_tokens": 200000, "prompt": "0.000004", "completion": "0.000008"}])
+        for label, model_p, ep_p in (("model override", dear, base), ("endpoint override", base, dear)):
+            with self.subTest(label):
+                OR._get_json = self.models_api(model_p, ep_p)
+                got = OR.live_prices([MODEL])[MODEL]
+                self.assertEqual((got["input-per-mtok"], got["output-per-mtok"]), (4.0, 8.0),
+                                 "the reservation price ignores a dearer conditional tier")
+
+    def test_g1_an_override_that_cannot_be_read_fails_closed(self):
+        OR = load("openrouter.py")
+        base = {"prompt": "0.000001", "completion": "0.000002"}
+        for bad in ([{"when": {"prompt_tokens": {"gte": 1}}}], ["x"], 3, [{"prompt": "nan"}], [{"prompt": "-1"}]):
+            with self.subTest(bad=bad):
+                OR._get_json = self.models_api(dict(base, overrides=bad), base)
+                with self.assertRaises(ValueError):
+                    OR.live_prices([MODEL])
+
+    def test_g2_a_key_echoed_in_an_http_error_body_is_never_persisted(self):
+        OR = load("openrouter.py")
+        body = f"Authorization: Bearer {DUMMY} rejected; key {DUMMY}".encode()
+        err = urllib.error.HTTPError("https://openrouter.ai/api/v1/chat/completions", 401, "Unauthorized", http.client.HTTPMessage(),
+                                     io.BytesIO(body))
+        OR.OPENER_FACTORY = Recorder(error=err).factory
+        r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                    ledger=self.spend, request_log=self.log, kind="t", label="t")
+        self.assertEqual(r["status"], 401)
+        self.assertEqual(r["cost-micro"], r["worst-case-micro"])
+        for where, text in (("returned result", json.dumps(r)), ("spend ledger", self.spend.read_text()),
+                            ("request log", self.log.read_text())):
+            self.assertNotIn(DUMMY, text, f"the key reached the {where}")
+
+    def test_g3_a_hard_link_to_a_file_outside_the_workspace_is_not_written_through(self):
+        A = load("apply_files.py")
+        outside = self.dir / "important.txt"
+        outside.write_text("original data\n", encoding="utf-8")
+        (self.ws / "txncli").mkdir()
+        os.link(outside, self.ws / "txncli" / "a.py")
+        written, discarded = A.apply(self.brief(), "=== FILE: txncli/a.py ===\noverwritten\n=== END FILE ===\n")
+        self.assertEqual(outside.read_text(encoding="utf-8"), "original data\n", "the outside file was overwritten")
+        self.assertEqual((written, discarded), (["txncli/a.py"], []))
+        self.assertEqual((self.ws / "txncli" / "a.py").read_text(encoding="utf-8"), "overwritten\n")
+
+    def test_g4_an_existing_ledger_file_readable_by_others_is_refused(self):
+        OR = load("openrouter.py")
+        OR.TEST_STATE_ROOT = self.state_root
+        for name in ("spend.jsonl", "spend.jsonl.head", "spend.jsonl.lock"):
+            with self.subTest(name):
+                f = self.canon / name
+                f.write_text("", encoding="utf-8")
+                os.chmod(f, 0o644)
+                led, prob = OR.spend_ledger_problem()
+                self.assertIsNone(led)
+                self.assertIn("0600", prob or "")
+                f.unlink()
+
+    def test_g4_a_replay_ledger_or_request_log_readable_by_others_refuses_before_sending(self):
+        bp, pp, dp, _ = self.decided()
+        for f in (self.used, self.log):
+            with self.subTest(f.name):
+                f.write_text("", encoding="utf-8")
+                os.chmod(f, 0o640)
+                rc, rec, _, _ = self.dispatch(bp, pp, dp)
+                self.assertEqual((rc, rec.calls), (3, []), self.out)
+                self.assertIn("0600", self.out)
+                f.unlink()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

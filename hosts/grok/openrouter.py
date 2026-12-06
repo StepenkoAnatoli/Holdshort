@@ -4,7 +4,8 @@
 Real mode is off by default (hosts/grok/dispatch.py needs --real-openrouter). The only real host
 accepted anywhere is OPENROUTER_BASE. The key is read from the OPENROUTER_API_KEY environment
 variable inside this process only; it is never printed, logged, written or put in argv or a URL.
-Request logs carry a redacted Authorization marker, never the value.
+Request logs carry a redacted Authorization marker, never the value; HTTP error text is redacted (the key and any
+bearer token) before it is logged, settled or returned.
 
 Money is integer microdollars (1 USD = 1_000_000), computed with Decimal and rounded UP.
 A price "per MTok" in USD is numerically microdollars per token.
@@ -15,7 +16,9 @@ hash, so truncation, edits, reordering or deletion are detected and every reader
 Reserve-check-append is one transaction under an exclusive fcntl.flock on <ledger>.lock; with no
 flock the module refuses (fail closed). A reservation is written before each real call at its
 worst case (prompt upper bound x input price + max_tokens x output price, both x PRICE_MARGIN)
-and settled after. An unsettled reservation counts at its worst case forever (a killed child can
+and settled after. The bound price is the dearest of the listed price, every xAI endpoint's price and every
+conditional tier (pricing overrides: long-context or time-of-day), whatever the tier's condition; an override
+that cannot be read refuses. An unsettled reservation counts at its worst case forever (a killed child can
 only over-count). Settlement never undercounts: missing, malformed or contradictory usage, any
 HTTP error, a transport error, or a reply whose model or provider is not the requested one
 settles at the worst case; otherwise the cost is the larger of the reported usage.cost and
@@ -29,7 +32,8 @@ stop a caller that passes another file, and the OpenRouter key's own limit stays
 Per-user state directory: state_dir() is <home>/.local/state/holdshort/grok, where <home> is this user's home from
 the password database (pwd), not $HOME or $XDG_STATE_HOME, so a changed environment cannot give the same user a
 second ledger. ensure_state_dir() creates it 0700 and refuses it when it is a symlink, not owned by this user or open
-to group or others. Ledger files are created 0600 and never opened through a symlink. TEST_STATE_ROOT replaces
+to group or others. Ledger files are created 0600 and never opened through a symlink; an existing one open to group
+or others is refused. TEST_STATE_ROOT replaces
 <home>/.local/state for the offline tests; it is a module attribute set in-process, with no flag or variable for it.
 """
 from __future__ import annotations
@@ -41,6 +45,7 @@ import http.client
 import json
 import math
 import os
+import re
 import stat
 import urllib.error
 import urllib.request
@@ -120,6 +125,29 @@ def key_status() -> dict:
     return {k: d.get(k) for k in ("limit", "limit_remaining", "usage", "usage_daily", "usage_weekly", "usage_monthly", "limit_reset")}
 
 
+def _override_rates(pricing: dict) -> tuple[list[float], list[float]]:
+    """Every conditional tier's per-token prompt and completion price (GPT review F1).
+
+    OpenRouter can charge a dearer tier above a prompt-token threshold or at certain UTC times. The bound takes the
+    dearest tier whatever its condition, so the reservation covers it. An override that cannot be read fails closed."""
+    ov = pricing.get("overrides") if isinstance(pricing, dict) else None
+    if ov is None or ov == [] or ov == {}:
+        return [], []
+    ins, outs = [], []
+    for o in (ov if isinstance(ov, list) else [ov]):
+        found = False
+        for key, acc in (("prompt", ins), ("completion", outs)):
+            if isinstance(o, dict) and key in o:
+                v = float(o[key])
+                if not math.isfinite(v) or v < 0:
+                    raise ValueError(f"price override {key} {o[key]!r} is not a finite non-negative price")
+                acc.append(v)
+                found = True
+        if not found:
+            raise ValueError("a price override names no prompt or completion price; the bound cannot be established")
+    return ins, outs
+
+
 def live_prices(model_ids: list[str]) -> dict:
     """Per-model USD per MTok from GET /models (no key), plus the highest xAI-endpoint price as the bound."""
     out = {"source": OPENROUTER_BASE + "/models and /models/<id>/endpoints", "fetched-at": now_iso()}
@@ -130,19 +158,23 @@ def live_prices(model_ids: list[str]) -> dict:
             raise ValueError(f"model {mid} not listed by OpenRouter")
         p = m["pricing"]
         listed_in, listed_out = float(p["prompt"]) * 1e6, float(p["completion"]) * 1e6
+        tier_in, tier_out = _override_rates(p)
         eps = _get_json(f"/models/{mid}/endpoints", auth=False)["data"]["endpoints"]
         xai = [e for e in eps if str(e.get("tag", "")).split("/")[0] in PROVIDER_ONLY]
         if not xai:
             raise ValueError(f"model {mid} has no xAI endpoint")
-        max_in = max(float(e["pricing"]["prompt"]) for e in xai) * 1e6
-        max_out = max(float(e["pricing"]["completion"]) for e in xai) * 1e6
+        for e in xai:
+            ei, eo = _override_rates(e["pricing"])
+            tier_in, tier_out = tier_in + ei, tier_out + eo
+        max_in = max([float(e["pricing"]["prompt"]) for e in xai] + tier_in) * 1e6
+        max_out = max([float(e["pricing"]["completion"]) for e in xai] + tier_out) * 1e6
         out[mid] = {
             "input-per-mtok": round(max(listed_in, max_in), 6),
             "output-per-mtok": round(max(listed_out, max_out), 6),
             "listed-input-per-mtok": round(listed_in, 6),
             "listed-output-per-mtok": round(listed_out, 6),
             "xai-endpoints": sorted(str(e.get("tag")) for e in xai),
-            "long-context-override": p.get("overrides"),
+            "long-context-override": p.get("overrides"),   # already in the bound above (dearest tier)
         }
     return out
 
@@ -305,7 +337,8 @@ def ensure_parent(path: Path) -> None:
 
 
 def own_file_problem(path: Path):
-    """Why an existing per-user ledger file is unusable (a symlink, not a regular file, another owner), or None."""
+    """Why an existing per-user ledger file is unusable (a symlink, not a regular file, another owner, or readable or
+    writable by group or others: GPT review F4), or None."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -314,6 +347,9 @@ def own_file_problem(path: Path):
         return f"{path} is a symlink; real mode never uses a ledger through a symlink"
     if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
         return f"{path} is not a regular file owned by this user"
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        return (f"{path} is mode {stat.S_IMODE(st.st_mode):04o}; a ledger or log file must be 0600 "
+                "(chmod 600 it, or remove it if it is not the real ledger)")
     return None
 
 
@@ -583,6 +619,7 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
             error = f"HTTP {exc.code}"
     except (OSError, ValueError, http.client.HTTPException) as exc:  # IncompleteRead, BadStatusLine are not OSError
         error = f"{type(exc).__name__}: {exc}"
+    error = _redact(error)
     p = parsed if isinstance(parsed, dict) else {}
     identity_ok = status == 200 and p.get("model") == body["model"] and p.get("provider") == expected_provider
     cost, source = settlement(status, parsed, price, worst, mt, identity_ok)
@@ -602,6 +639,16 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
             "cost-source": source, "max-tokens": mt, "prompt-estimate": est,
             **{k: meta[k] for k in ("model-reported", "provider-reported", "prompt-tokens", "completion-tokens",
                                     "reasoning-tokens")}}
+
+
+def _redact(text: str | None) -> str | None:
+    """Error text with the key and any bearer token removed (GPT review F2: a reply can echo the request)."""
+    if text is None:
+        return None
+    key = os.environ.get(KEY_ENV, "").strip()
+    if key:
+        text = text.replace(key, "[REDACTED]")
+    return re.sub(r"(?i)(bearer\s+)(?!\[REDACTED\])\S+", r"\1[REDACTED]", text)
 
 
 def _log(path: Path, entry: dict) -> None:

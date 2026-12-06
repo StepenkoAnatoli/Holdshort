@@ -197,7 +197,7 @@ def real_paths_problem(args):
     args.spend_ledger, args.ledger = spend, used
     if args.request_log is None:
         args.request_log = spend.parent / OR.REQUEST_LOG_NAME
-    return None
+    return OR.own_file_problem(Path(args.request_log))
 
 
 def real_policy_problem(policy: dict):
