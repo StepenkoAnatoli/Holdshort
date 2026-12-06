@@ -1067,6 +1067,25 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertIn("the open or read would block", err)
         self.assertEqual(closes, [])
 
+    def test_grok_explicit_null_profiles_are_not_reported_as_none_listed(self):
+        # GPT review of e83f55d (P2): "profiles": null was treated like a missing key and printed "no profiles listed";
+        # the policy names the field, so its unusable value is reported. A missing key or an empty list is unchanged.
+        grok = _load(GROK_ROUTE, "grok_route")
+        policy = self._template_policy()
+        policy["profiles"] = None
+        self.assertEqual(grok.assess_policy(policy)["profile_problem"], "profiles is not a list; not assessed")
+        proc = self._run_grok_route_with_policy(policy)
+        self.assertNotIn("no profiles listed", proc.stdout)
+        self.assertIn("profiles is not a list; not assessed", proc.stdout)
+        for absent in ("missing", []):
+            with self.subTest(profiles=absent):
+                policy = self._template_policy()
+                if absent == "missing":
+                    policy.pop("profiles")
+                else:
+                    policy["profiles"] = absent
+                self.assertIsNone(grok.assess_policy(policy)["profile_problem"])
+
 
 
 if __name__ == "__main__":
