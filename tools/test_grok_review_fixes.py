@@ -1591,6 +1591,23 @@ class BT_BreakTestOf3d215f8(Base):
         self.assertFalse((self.dir / "state" / "response-content.txt").exists())
         self.assertTrue((self.dir / "state" / "response-content.UNVERIFIED.txt").exists())
 
+    def test_h3b_a_log_alias_made_during_the_send_is_not_a_budget_refusal(self):
+        # chat() checks the opened log against the ledger files before each write and raises LedgerError; after the
+        # send that escaped the best-effort handler, and the child recorded the sent, settled call as a refusal
+        bp, pp, dp, _ = self.decided()
+        log = self.log
+
+        class Linking(Recorder):  # after the request was logged, the log name becomes a hard link to the ledger
+            def open(rec, req, timeout=None):
+                os.unlink(log)
+                os.link(self.spend, log)
+                return super().open(req, timeout)
+        rc, rec, D, OR = self.dispatch(bp, pp, dp, rec=Linking(payload=reply()))
+        self.assertEqual(len(rec.calls), 1)
+        self.assertNotIn("REFUSED", self.out)
+        self.assertEqual(rc, 0, self.out)
+        OR._verify(self.spend)  # the ledger is intact: nothing was appended through the alias
+
     def test_h8_a_failed_dispatch_leaves_no_earlier_success_content_beside_it(self):
         # an INCOMPLETE or UNVERIFIED dispatch left an earlier decision's response-content.txt in the state dir,
         # where apply_files.py would take it

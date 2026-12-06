@@ -763,8 +763,8 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
         _log(request_log, {"ts": now_iso(), "call-id": call_id, "response-status": status, "identity-ok": identity_ok,
                            "model-reported": meta["model-reported"], "provider-reported": meta["provider-reported"],
                            "usage": usage or None, "error": meta["error"]}, protected)
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError, LedgerError):  # LedgerError: the log became a ledger file; it is not written
+        pass  # the request has gone out: never a refusal (break test of 3d215f8, H3b)
     return {"status": status, "response": parsed, "error": error, "identity-ok": identity_ok, "settled": settled,
             "cost-micro": cost,
             "cost-usd": micro_to_usd(cost), "worst-case-micro": worst, "worst-case-usd": micro_to_usd(worst),
