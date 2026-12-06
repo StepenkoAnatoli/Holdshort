@@ -2,8 +2,10 @@
 
 Skeleton for integrating Holdshort into a host that routes tasks to Grok
 models. Per the owner's provider decision, real calls go only through
-OpenRouter (model slugs such as `x-ai/grok-4.20` and `x-ai/grok-4.7`, routed
-to xAI's own endpoints); nothing here calls the xAI API directly.
+OpenRouter (model slugs such as `x-ai/grok-4.20` and `x-ai/grok-4.7`,
+requested from xAI's own endpoints only, with no fallback; a reply that
+reports another model or provider is recorded and settled at the worst case,
+not counted as a success); nothing here calls the xAI API directly.
 
 This is a starting point only. The policy and tools live in `skills/` and
 `tools/`; this adapter shows where to wire model calls, billing, and
@@ -216,7 +218,9 @@ opt-in OpenRouter real mode described below.
      passes for that brief.
    - Calibration has no brief and no Gate 1. It runs only through
      `calibrate66.py`, the trusted launcher of the opt-in calibration protocol
-     described above, and sends the key and the protocol's task prompts.
+     described above. It sends the key to OpenRouter with the protocol's task
+     prompts and with `GET /key` (the provider-side limit check), and reads
+     prices from `GET /models` and `/endpoints` without the key.
 5. Record decisions/outcomes per `spec-v2.md`.
 
 ## Files
@@ -238,7 +242,9 @@ opt-in OpenRouter real mode described below.
   `qualified-for`, `qualified-at`, `expires`, `qualified-identity`,
   `evidence` and `headroom-tested`, and `tools` / `vision` when a brief needs
   them), `prices`, `accounting`, `allowances`, `economics` and
-  `fingerprint-max-age-days`. For real runs,
+  `fingerprint-max-age-days`, plus `"FAKE": false` for real mode (which also
+  needs authorization destinations `openrouter` and `xai`). `route-via` is a
+  label only; no code reads it. For real runs,
   `openrouter_run_policy.py` generates that shape outside the repository.
   `human_gate` is not a policy input: no code reads it, and HumanGate comes
   only from the task brief's `humanGate` (the generator and the FAKE fixture
@@ -398,7 +404,8 @@ opt-in OpenRouter real mode described below.
 - Live routing remains experimental (see README current-status note). The
   regression gate exercises the brief-aware route and dispatcher against the
   loopback mock and a patched transport only. Real OpenRouter calls happen only
-  when an operator runs `--real-openrouter` with an approved budget.
+  when an operator runs `dispatch.py --real-openrouter` or `calibrate66.py`
+  with an approved budget.
 - Start with the local checks (`validate_skills`, `host_watchdog`, dry-run
   dispatch) before any real model calls.
 - Keep project-specific credentials and consumer code outside this repository.

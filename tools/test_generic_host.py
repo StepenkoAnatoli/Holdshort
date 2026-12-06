@@ -152,6 +152,32 @@ class GenericHostSmoke(unittest.TestCase):
         # GPT review of 6772bbc: calibration is a real path without Gate 1, and the README says so
         self.assertIn("Calibration has no brief and no Gate 1", readme)
 
+
+    def test_grok_docs_match_what_the_code_reads_and_sends(self):
+        # break test of 6903460 (PR #191), hypotheses from a fresh reviewer
+        raw = (ROOT / "hosts" / "grok" / "README.md").read_text(encoding="utf-8")
+        readme = " ".join(raw.split())  # phrases may wrap across lines
+        policy = self._template_policy()
+        # H3: openrouter.py only requests provider.only=xai; a reply from another provider is detected, not prevented
+        self.assertNotIn("routed to xAI's own endpoints)", readme)
+        self.assertIn("requested from xAI's own endpoints only", readme)
+        # H2: calibration also sends the key to OpenRouter's GET /key, and reads prices without it
+        self.assertIn("GET /key", readme)
+        # H4: real mode also needs "FAKE": false, which the shape list must name
+        self.assertIn('`"FAKE": false` for real mode', readme)
+        # H5: route-via is a label only
+        self.assertIn("`route-via` is a label", readme)
+        self.assertIn("route-via is a label", policy["notes"])
+        # the code facts the docs state, checked in the code rather than only as text
+        grok = ROOT / "hosts" / "grok"
+        for f in grok.glob("*.py"):
+            src = f.read_text(encoding="utf-8")
+            if f.name != "openrouter_run_policy.py":  # the generator writes these keys; nothing reads them
+                self.assertNotIn('"human_gate")', src, f.name)
+                self.assertNotIn('"route-via")', src, f.name)
+            if f.name not in ("route.py", "openrouter_run_policy.py"):
+                self.assertNotIn("isolation_lower_bound", src, f.name)
+
     def test_grok_supervise_demo_runs_a_local_command_without_dispatching(self):
         proc = subprocess.run(
             [sys.executable, str(GROK_ROUTE), "--supervise-demo"],
