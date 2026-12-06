@@ -14,10 +14,15 @@ swapped between the parent's verification and the child's send. The key is a dum
   F05 integer money, settlement, price checks
   L   spend-ledger integrity (hash chain)
   BT  break test of #187: no redirect (the key stays on openrouter.ai), HTTPException settles, odd reply shapes,
-      a real-mode watchdog long enough for chat()
+      a real-mode watchdog long enough for chat(); BT4: one spend ledger and one replay ledger per user
+
+Real mode keeps its ledgers in the per-user state directory (openrouter.state_dir()). Here every test points
+openrouter.TEST_STATE_ROOT (an in-process module attribute, not reachable from the command line or the environment)
+at a temporary directory, so no test touches the user's real state.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
 import hashlib
 import http.client
@@ -133,11 +138,19 @@ class Base(unittest.TestCase):
         (self.ws / "fixtures" / "transactions.csv").write_text("id,category,amount\nt1,food,1.00\n", encoding="utf-8")
         self._env = os.environ.get("OPENROUTER_API_KEY")
         os.environ["OPENROUTER_API_KEY"] = DUMMY
-        self.spend, self.log, self.used = self.dir / "spend.jsonl", self.dir / "req.jsonl", self.dir / "used.txt"
+        self.use_state_root(self.dir / "state-root")
         # real-clock dates taken once per test, so every brief a test builds is identical (dispatch.py judges the
         # real time; a brief rebuilt a second later would hash differently)
         self._brief_dates = {"now": now_iso(-60), "deadline": now_iso(7200)}
         self._today = datetime.datetime.now(datetime.timezone.utc).date()
+
+    def use_state_root(self, root: Path) -> None:
+        """The stand-in for ~/.local/state: real mode's per-user ledgers live in <root>/holdshort/grok."""
+        self.state_root, self.canon = root, root / "holdshort" / "grok"
+        self.canon.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.canon, 0o700)
+        self.spend, self.log = self.canon / "spend.jsonl", self.canon / "requests.jsonl"
+        self.used = self.canon / "decisions-used.txt"
 
     def tearDown(self):
         if self._env is None:
@@ -175,10 +188,11 @@ class Base(unittest.TestCase):
         dec = br.decide(json.loads(bp.read_text()), json.loads(pp.read_text()))
         return bp, pp, self.write("decision.json", dec), dec
 
-    def dispatch(self, bp, pp, dp, rec=None, mutate=None, live=None):
-        """dispatch.py main() in-process: supervise() runs the child in-process (after mutate)."""
+    def dispatch(self, bp, pp, dp, rec=None, mutate=None, live=None, used=None, spend=None):
+        """dispatch.py main() in-process: supervise() runs the child in-process (after mutate). Output: self.out."""
         D = load("dispatch.py")
         OR = D._load("grok_openrouter", "openrouter.py")
+        OR.TEST_STATE_ROOT = self.state_root
         route = D._load("grok_route", "route.py")
         rec = rec or Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
@@ -195,12 +209,16 @@ class Base(unittest.TestCase):
 
         route.supervise = fake_supervise
         argv = ["--real-openrouter", "--base-url", "https://openrouter.ai/api/v1", "--brief", str(bp), "--policy", str(pp),
-                "--decision", str(dp), "--ledger", str(self.used), "--state-dir", str(self.dir / "state"),
-                "--spend-ledger", str(self.spend), "--request-log", str(self.log)]
+                "--decision", str(dp), "--ledger", str(used or self.used), "--state-dir", str(self.dir / "state"),
+                "--spend-ledger", str(spend or self.spend), "--request-log", str(self.log)]
+        buf = io.StringIO()
         try:
-            rc = D.main(argv)
+            with contextlib.redirect_stdout(buf):
+                rc = D.main(argv)
         except SystemExit as exc:
             rc = exc.code if isinstance(exc.code, int) else 2
+        finally:
+            self.out = buf.getvalue()
         return rc, rec, D, OR
 
 
@@ -623,7 +641,7 @@ class BT_BreakTest187(Base):
         for i, doc in enumerate(({"choices": [None]}, {"choices": [{"message": None}]},
                                  {"choices": [{"message": {"content": 123}}]}, ["not", "a", "dict"])):
             with self.subTest(shape=i):
-                self.used, self.spend = self.dir / f"u{i}.txt", self.dir / f"s{i}.jsonl"
+                self.use_state_root(self.dir / f"root{i}")  # a fresh user's state: one dispatch each
                 rec = Recorder(payload=dict(reply(), **doc) if isinstance(doc, dict) else doc)
                 try:
                     rc, *_ = self.dispatch(bp, pp, dp, rec=rec)
@@ -647,6 +665,110 @@ class BT_BreakTest187(Base):
                 self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
                 self.assertIn(f"real mode needs --timeout of at least {OR.CHAT_TIMEOUT_S + 30} s", p.stdout)
                 self.assertFalse(self.spend.exists() or self.log.exists(), "something was reserved or logged")
+
+
+
+# ---- break test of #187, BT4 (2026-12-06): the stop-at and the replay refusal held per path, and the caller chose the
+# paths. Real mode now keeps one spend ledger and one replay ledger per user. The first three are red on a146697.
+class BT4_PerUserLedgers(Base):
+    def test_bt4_a_second_spend_ledger_cannot_split_the_stop_at(self):
+        OR = load("openrouter.py")
+        call = OR.reserve(self.spend, 4_490_000, 4.5, {})  # $4.49 spent: no dispatch fits under the $4.50 stop-at
+        OR.settle(self.spend, call, 4_490_000, {})
+        bp, pp, dp, _ = self.decided()
+        rc, rec, _, _ = self.dispatch(bp, pp, dp)
+        self.assertEqual((rc, rec.calls), (3, []), self.out)
+        self.assertIn("> stop-at $4.50", self.out)
+        other = self.dir / "elsewhere" / "spend.jsonl"
+        other.parent.mkdir()
+        rc, rec, _, _ = self.dispatch(bp, pp, dp, spend=other)
+        self.assertEqual(rec.calls, [], "a second spend ledger let the call through ($4.49 already spent)")
+        self.assertEqual(rc, 3, self.out)
+        self.assertIn("one spend ledger per user", self.out)
+        self.assertFalse(other.exists() or Path(str(other) + ".lock").exists(), "the other ledger was used")
+
+    def test_bt4_the_same_decision_with_a_second_replay_ledger_is_sent_once(self):
+        bp, pp, dp, dec = self.decided()
+        rc, rec, _, _ = self.dispatch(bp, pp, dp)
+        self.assertEqual((rc, len(rec.calls)), (0, 1), self.out)
+        other = self.dir / "elsewhere-used.txt"
+        rc, rec2, _, _ = self.dispatch(bp, pp, dp, used=other)
+        self.assertEqual(rec2.calls, [], "the same decision was sent twice")
+        self.assertEqual(rc, 3, self.out)
+        self.assertIn("one replay ledger per user", self.out)
+        rc, rec3, _, _ = self.dispatch(bp, pp, dp)
+        self.assertEqual((rc, rec3.calls), (3, []))
+        self.assertIn(f"decision {dec['decision-sha256']} was already used", self.out)
+
+    def test_bt4_a_symlinked_ledger_is_refused(self):
+        bp, pp, dp, _ = self.decided()
+        away = self.dir / "away"
+        away.mkdir()
+
+        def spend_flag_is_link(i):
+            link = away / f"spend-link{i}.jsonl"
+            link.symlink_to(self.spend)
+            return {"spend": link}
+
+        def canonical_spend_is_link(i):
+            (away / f"spend{i}.jsonl").touch()
+            self.spend.symlink_to(away / f"spend{i}.jsonl")
+            return {}
+
+        def ledger_flag_is_link(i):
+            self.used.touch()
+            link = away / f"used-link{i}.txt"
+            link.symlink_to(self.used)
+            return {"used": link}
+
+        def canonical_ledger_is_link(i):
+            (away / f"used{i}.txt").touch()
+            self.used.symlink_to(away / f"used{i}.txt")
+            return {}
+
+        for i, case in enumerate((spend_flag_is_link, canonical_spend_is_link, ledger_flag_is_link, canonical_ledger_is_link)):
+            with self.subTest(case=case.__name__):
+                self.use_state_root(self.dir / f"root{i}")
+                rc, rec, _, _ = self.dispatch(bp, pp, dp, **case(i))
+                self.assertEqual(rec.calls, [])
+                self.assertEqual(rc, 3, self.out)
+                self.assertIn("symlink", self.out)
+                self.assertFalse((self.dir / "state" / "watchdog-state.json").exists(), "a process was started")
+
+    def test_bt4_the_state_directory_is_per_user_private_and_ignores_home_and_xdg(self):
+        OR = load("openrouter.py")
+        import pwd
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        saved = {k: os.environ.get(k) for k in ("HOME", "XDG_STATE_HOME")}
+        try:
+            os.environ.update({"HOME": str(self.dir / "h"), "XDG_STATE_HOME": str(self.dir / "x")})
+            self.assertEqual(OR.state_dir(), home / ".local" / "state" / "holdshort" / "grok")  # computed, not created
+        finally:
+            for k, v in saved.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        OR.TEST_STATE_ROOT = self.dir / "fresh"
+        d = OR.ensure_state_dir()
+        self.assertEqual(d, self.dir / "fresh" / "holdshort" / "grok")
+        self.assertEqual(os.stat(d).st_mode & 0o777, 0o700)
+        os.chmod(d, 0o750)
+        with self.assertRaisesRegex(OR.LedgerError, "not private"):
+            OR.ensure_state_dir()
+        os.chmod(d, 0o700)
+        OR.TEST_STATE_ROOT = self.dir / "linked"
+        (self.dir / "linked" / "holdshort").mkdir(parents=True)
+        (self.dir / "linked" / "holdshort" / "grok").symlink_to(d)
+        with self.assertRaisesRegex(OR.LedgerError, "symlink"):
+            OR.ensure_state_dir()
+
+    def test_bt4_the_spend_ledger_itself_is_never_read_through_a_symlink(self):
+        OR = load("openrouter.py")
+        real = self.dir / "real.jsonl"
+        call = OR.reserve(real, 1000, 4.5, {})
+        OR.settle(real, call, 1000, {})
+        link = self.dir / "link.jsonl"
+        link.symlink_to(real)
+        with self.assertRaisesRegex(OR.LedgerError, "symlink|without following"):
+            OR.spent_micro(link)
 
 
 if __name__ == "__main__":

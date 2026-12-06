@@ -6,9 +6,11 @@ Profiles come only from a measured calibration (hosts/grok/openrouter_calibrate.
 a model gets the category only when that run labelled it "smoke-qualified" (older results with
 "qualified": true are read as that label) and every reply reported exactly the requested model;
 its fingerprint is the run's own measurements and file hashes. The label stays "smoke-qualified":
-this is never a full qualification. The cash allowance is the stop-at minus the spend
-ledger at generation time. Authorization text is supplied on the command line by the operator
-(it records the user's grant); nothing here invents it. Write the output outside the repository.
+this is never a full qualification. The cash allowance is the stop-at minus this user's one spend
+ledger (openrouter.spend_ledger_path(), the one dispatch.py --real-openrouter uses) at generation
+time; --spend-ledger may be left out, and a given path must be that file. Authorization text is
+supplied on the command line by the operator (it records the user's grant); nothing here invents
+it. Write the output outside the repository.
 """
 from __future__ import annotations
 
@@ -142,7 +144,7 @@ def build(args) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--calibration", type=Path, required=True)
-    ap.add_argument("--spend-ledger", type=Path, required=True)
+    ap.add_argument("--spend-ledger", type=Path, help="this user's one spend ledger (the default; a given path must be it)")
     ap.add_argument("--workspace", type=Path, nargs="+", required=True)
     ap.add_argument("--tasks", nargs="+", required=True)
     ap.add_argument("--excluded", nargs="*", default=[])
@@ -155,6 +157,10 @@ def main() -> int:
     args = ap.parse_args()
     if args.out.resolve().is_relative_to(ROOT):
         print("refusing to write a run policy inside the repository; keep it untracked elsewhere", file=sys.stderr)
+        return 2
+    args.spend_ledger, prob = OR.spend_ledger_problem(args.spend_ledger)
+    if prob:
+        print(f"refusing: {prob}", file=sys.stderr)
         return 2
     doc = build(args)
     args.out.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
