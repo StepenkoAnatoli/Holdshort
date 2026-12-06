@@ -14,7 +14,7 @@ temporary file renamed over the name, so an existing inode (a hard link to a fil
 replaced, never truncated or written in place. The workspace path is resolved once and opened from "/" one
 component at a time with O_NOFOLLOW, so a symlinked ancestor swapped after the check cannot redirect a write.
 Everything else is listed as discarded: a header with no parsed block, an END line outside any block (content
-cut short), a path given more than once (no copy is written), and a block that contains another FILE header (an
+cut short; then nothing at all is written), a path given more than once (no copy is written), and a block that contains another FILE header (an
 unterminated block that ran into the next file; neither is written). Exit 0 when at least one file was written and none was
 discarded, 1 otherwise.
 
@@ -94,7 +94,13 @@ def apply(brief: dict, reply: str) -> tuple[list[str], list[tuple[str, str]]]:
         # a string would be iterated per character, permitting one-letter paths (break test of bfc09fa, H8)
         return [], [(rel, "permittedEffects is not a list of strings") for rel, _ in parse(reply)]
     blocks = parse(reply)
-    discarded += unparsed(reply, blocks)
+    extra = unparsed(reply, blocks)
+    discarded += extra
+    if any(rel == "(reply)" for rel, _ in extra):
+        # an END line no block used means some block's content was cut short, and which one cannot be told: write
+        # nothing, so an existing file is never overwritten with a truncated copy (GPT review of 78a99a4, F5)
+        return [], discarded + [(rel, "reply has an END FILE line outside any block: ambiguous, nothing written")
+                                for rel, _ in blocks]
     counts = {}  # every header counts, parsed or not: a path repeated in a malformed block is ambiguous too (F4)
     for m in HEADER.finditer(reply):
         rel = m.group("path").strip()
