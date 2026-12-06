@@ -634,6 +634,40 @@ class F12_IncompleteReply(Base):
                     if want == 5:
                         self.assertIn("settled at $0.012300 (usage.cost)", buf.getvalue())
 
+    def test_f12_a_malformed_stop_reply_is_unverified(self):
+        # GPT on 7316871 (P2): {"choices": [{"finish_reason": "stop"}]} (no message) was a verified success with empty
+        # content. A success needs one choice, "stop", a message object and string content
+        D = load("dispatch.py")
+        st = self.dir / "st12m"
+        st.mkdir()
+        base = {"status": 200, "identity-ok": True, "model-reported": MODEL, "provider-reported": "xAI",
+                "prompt-tokens": 1, "completion-tokens": 1, "reasoning-tokens": 0, "cost-usd": 0.0123,
+                "cost-source": "usage.cost"}
+        cases = {
+            "no message": [{"finish_reason": "stop"}],
+            "message not an object": [{"finish_reason": "stop", "message": "hi"}],
+            "content missing": [{"finish_reason": "stop", "message": {"role": "assistant"}}],
+            "content null": [{"finish_reason": "stop", "message": {"content": None}}],
+            "content not a string": [{"finish_reason": "stop", "message": {"content": ["x"]}}],
+        }
+        for name, choices in cases.items():
+            with self.subTest(case=name):
+                for f in st.glob("response-content*"):
+                    f.unlink()
+                resp = st / "r.json"
+                resp.write_text(json.dumps(dict(base, response={"choices": choices})))
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    got = D.report_real(SimpleNamespace(state_dir=st), 0, resp)
+                self.assertEqual(got, 5, buf.getvalue())
+                self.assertFalse((st / "response-content.txt").exists())
+                self.assertTrue((st / "response-content.UNVERIFIED.txt").exists())
+        resp = st / "r.json"
+        resp.write_text(json.dumps(dict(base, response={"choices": [{"finish_reason": "stop",
+                                                                      "message": {"content": ""}}]})))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(D.report_real(SimpleNamespace(state_dir=st), 0, resp), 0, "control: an empty string is content")
+
     def test_f12_apply_files_refuses_an_incomplete_reply(self):
         brief = self.write("b12.json", {"workspace": str(self.ws), "permittedEffects": ["txncli/"]})
         text = "=== FILE: txncli/a.py ===\nx = 1\n=== END FILE ===\n"

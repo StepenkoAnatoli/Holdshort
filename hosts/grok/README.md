@@ -119,11 +119,13 @@ opt-in OpenRouter real mode described below.
       `response-content.INCOMPLETE.txt`, and the parent prints
       `INCOMPLETE: …` and exits 7. This is #192's convention. A mock reply
       cut off the same way is INCOMPLETE too.
-    - A success needs the reply's one choice to finish with `"stop"`. A
-      missing, null, non-string or unknown `finish_reason`, or a reply with
-      more than one choice, is UNVERIFIED: its cost is settled, its content
-      goes to `response-content.UNVERIFIED.txt`, and it exits 5. The mock
-      prints `NOT a successful dispatch` and exits 5.
+    - A success needs exactly one choice that finishes with `"stop"` and
+      holds a `message` object whose `content` is a string (an empty string
+      counts). A missing, null, non-string or unknown `finish_reason`, more
+      than one choice, a missing or non-object `message`, or missing, null or
+      non-string `content` is UNVERIFIED: its cost is settled, what content
+      there is goes to `response-content.UNVERIFIED.txt`, and it exits 5. The
+      mock prints `NOT a successful dispatch` and exits 5.
     - The mock reply's `model` must equal the requested model; otherwise it is
       `NOT a successful dispatch` (exit 5).
     - **Exit codes.** The sending child exits 0 whenever it has recorded an

@@ -527,6 +527,16 @@ INCOMPLETE_CONTENT = "response-content.INCOMPLETE.txt"
 SUCCESS_FINISH = "stop"  # the only finish_reason that is a success; anything else is INCOMPLETE ("length") or UNVERIFIED
 
 
+def success_content(reply):
+    """The content of a well-formed successful reply, or None: exactly one choice, finish_reason "stop", a message
+    object and string content (an empty string counts). Anything else is never a success (GPT on 7316871)."""
+    if finish_reason(reply) != SUCCESS_FINISH:
+        return None
+    message = reply["choices"][0].get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return content if isinstance(content, str) else None
+
+
 def finish_reason(reply):
     """The finish_reason of the reply's one choice. None when the reply does not have exactly one choice, or the
     choice has none (missing, null or not a string): such a reply is never a success."""
@@ -699,6 +709,9 @@ def main(argv=None) -> int:
         print(shown(f"NOT a successful dispatch: the MOCK reply's finish_reason is {f!r}, not 'stop' "
                     "(or it does not have exactly one choice)"))
         return UNVERIFIED_RC
+    if success_content(reply) is None:
+        print("NOT a successful dispatch: the MOCK reply's choice has no message object with string content")
+        return UNVERIFIED_RC
     if reply.get("model") != dec["profile-model"]:
         print(shown(f"NOT a successful dispatch: the MOCK reply's model is {reply.get('model')!r}, not the requested "
                     f"{dec['profile-model']!r}"))
@@ -742,7 +755,8 @@ def report_real(args, rc: int, response: Path) -> int:
         return INCOMPLETE_RC
     # a success needs the one choice to have finished with "stop": missing, null, non-string, unknown or several
     # choices is UNVERIFIED, never response-content.txt
-    ok = r["status"] == 200 and r.get("identity-ok") is True and finish == SUCCESS_FINISH  # the record, not rc
+    # the record, not rc: one well-formed choice ("stop", a message object, string content), HTTP 200, the right identity
+    ok = r["status"] == 200 and r.get("identity-ok") is True and success_content(r.get("response")) is not None
     out = args.state_dir / ("response-content.txt" if ok else "response-content.UNVERIFIED.txt")
     _replace_private(out, content.encode("utf-8"))
     print(shown(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
@@ -754,6 +768,8 @@ def report_real(args, rc: int, response: Path) -> int:
     if not ok:
         if r.get("status") == 200 and r.get("identity-ok") is True and finish != SUCCESS_FINISH:
             print(shown(f"finish_reason {finish!r} is not 'stop' (or the reply does not have exactly one choice)"))
+        elif r.get("status") == 200 and r.get("identity-ok") is True:
+            print("the reply's choice has no message object with string content")
         # the ledger has settled the call (chat() settles every reply): say what it settled, and from what
         print(shown(f"NOT an authorized successful dispatch; the call is settled at ${r['cost-usd']:.6f} "
                     f"({r['cost-source']})."))

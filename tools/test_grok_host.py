@@ -1326,7 +1326,7 @@ class GptRound2(Dispatch):
 class IncompleteMock(Dispatch):
     """Owner decision: a reply with finish_reason "length" is INCOMPLETE in mock mode too (exit 7)."""
 
-    def serve(self, finish, model=None):
+    def serve(self, finish, model=None, choice=None):
         import http.server
         import threading
 
@@ -1336,8 +1336,9 @@ class IncompleteMock(Dispatch):
 
             def do_POST(self):
                 req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                one = choice if choice is not None else {"finish_reason": finish, "message": {"content": "MOCK cut"}}
                 body = json.dumps({"mock": True, "model": model if model is not None else req.get("model"),
-                                   "choices": [{"finish_reason": finish, "message": {"content": "MOCK cut"}}]}).encode()
+                                   "choices": [one]}).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -1392,6 +1393,35 @@ class IncompleteMock(Dispatch):
                 self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
                 self.assertNotIn("Response (MOCK)", p.stdout)
                 self.assertIn("NOT a successful dispatch", p.stdout)
+
+    def test_i5_a_malformed_stop_mock_reply_is_not_a_success(self):
+        # GPT on 7316871 (P2), mock side: a "stop" choice without a message object and string content
+        brief = self.fix / "brief-general.json"
+        for name, choice in (("no message", {"finish_reason": "stop"}),
+                             ("content null", {"finish_reason": "stop", "message": {"content": None}})):
+            with self.subTest(case=name):
+                self.ledger.unlink(missing_ok=True)
+                p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve("stop", choice=choice),
+                                     state=f"mal-{name}")
+                self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+                self.assertNotIn("Response (MOCK)", p.stdout)
+
+    def test_i6_a_transport_error_is_recorded_spends_no_repair_and_exits_5(self):
+        # GPT on 7316871 (test gap): the child records the transport error and exits 0; the watchdog spends no
+        # repair; the parent returns 5 from the record
+        import socket
+        with socket.socket() as sock:  # a loopback port with nothing listening
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        brief = self.fix / "brief-general.json"
+        p, st = self.dispatch(brief, self.decision_for(brief), url=f"http://127.0.0.1:{port}", state="transport")
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        self.assertIn("NOT a successful dispatch", p.stdout)
+        ws = self.watchdog_state(st)
+        self.assertEqual((ws["repairs_used"], ws["history"][-1]["outcome"]), (0, "success"), ws)
+        recs = [json.loads(f.read_text()) for f in st.glob("dispatch-*/response.json")]
+        self.assertEqual(len(recs), 1)
+        self.assertIn("transport-error", recs[0])
 
     def test_i1_control_a_stop_mock_reply_is_a_success(self):
         brief = self.fix / "brief-general.json"
