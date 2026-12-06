@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Step (a): ONE real chat completion through hosts/grok/openrouter.py chat(), to prove the transport end to end.
 
-Without --go it makes no request and never reads or tests the key: it prints the plan and the worst case.
+The ledger is this user's one spend ledger (BT4), created with the state directory 0700. Without --go it makes no request and never reads or tests the key: it prints the plan and the worst case.
 With --go it needs OPENROUTER_API_KEY, reads the key's usage before and after (GET /key, free, numbers only),
 makes exactly one POST, and writes sanitized evidence into --out. The call goes through chat(): xAI endpoints
 only, no fallback, no redirect, reserve-before-send and settle in the hash-chained spend ledger, redacted
@@ -40,8 +40,8 @@ def plan(model: str, price: dict, ledger: Path, cap_usd: float, max_tokens: int)
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="x-ai/grok-4.20")
-    ap.add_argument("--ledger", type=Path, required=True)
-    ap.add_argument("--request-log", type=Path, required=True)
+    ap.add_argument("--ledger", type=Path, help="default and only sensible value: this user's one spend ledger (openrouter.spend_ledger_path())")
+    ap.add_argument("--request-log", type=Path, help="default: requests.jsonl in the per-user state directory")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--cap-usd", type=float, default=MAX_CAP_USD)
     ap.add_argument("--max-tokens", type=int, default=1000)
@@ -50,6 +50,14 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if not (0 < a.cap_usd <= MAX_CAP_USD):
         raise SystemExit(f"--cap-usd must be in (0, {MAX_CAP_USD}]")
+    if a.ledger is None:   # BT4: one spend ledger per user, so the stop-at counts every step
+        a.ledger = OR.ensure_state_dir() / OR.SPEND_LEDGER_NAME
+    else:
+        prob = OR.fixed_path_problem(a.ledger, OR.state_dir() / OR.SPEND_LEDGER_NAME, "spend ledger")
+        if prob:
+            raise SystemExit(f"refusing: {prob}")
+    if a.request_log is None:
+        a.request_log = a.ledger.parent / OR.REQUEST_LOG_NAME
     price = json.loads(a.prices_file.read_text()) if a.prices_file else OR.live_prices([a.model])[a.model]
     p = plan(a.model, price, a.ledger, a.cap_usd, a.max_tokens)
     print(f"plan: model {a.model} (xAI endpoints only), max_tokens {a.max_tokens}, prompt upper bound {p['prompt-estimate']}, "

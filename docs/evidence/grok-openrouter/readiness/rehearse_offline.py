@@ -241,7 +241,16 @@ def main() -> int:
               for m in LIVE}
     (cal / "results.json").write_text(json.dumps({"protocol-sha256": sha(cal / "protocol.json"), "execution-path-sha256": pins,
                                                   "finished-at": finished, "models": models, "SYNTHETIC": "rehearsal only"}))
-    spend, reqlog, used = work / "spend.jsonl", work / "requests.jsonl", work / "used-decisions.txt"
+    # v9 / BT4: real mode keeps ONE spend ledger and ONE replay ledger per user in <home>/.local/state/holdshort/grok.
+    # The offline rehearsal points that at a private root inside the work dir (TEST_STATE_ROOT, set in-process only)
+    # in every module instance it loads, so it never touches the real user's state.
+    state_root = work / "user-state"
+    state_root.mkdir(exist_ok=True)
+    for mod in (OR, RP.OR):
+        mod.TEST_STATE_ROOT = state_root
+    spend = OR.ensure_state_dir() / OR.SPEND_LEDGER_NAME
+    reqlog = spend.parent / OR.REQUEST_LOG_NAME
+    say(f"[2a] per-user ledger directory (test root): {OR.state_dir().relative_to(work)}, mode {oct(os.stat(OR.state_dir()).st_mode & 0o777)}")
     args = SimpleNamespace(calibration=cal, spend_ledger=spend, workspace=[ws], tasks=["txn-report"], excluded=[],
                            actor="rehearsal", granted="REHEARSAL ONLY: no paid call authorized", provenance="offline rehearsal",
                            per_task_cap=0.50, calls_limit=3)
@@ -273,13 +282,13 @@ def main() -> int:
     pf = work / "price-4.20.json"
     pf.write_text(json.dumps({"input-per-mtok": doc["prices"]["x-ai/grok-4.20"]["input-per-mtok"],
                               "output-per-mtok": doc["prices"]["x-ai/grok-4.20"]["output-per-mtok"]}))
-    sled, slog = work / "smoke-spend.jsonl", work / "smoke-requests.jsonl"
+    S.OR.TEST_STATE_ROOT = state_root
     S.OR.OPENER_FACTORY = Transport([reply("OK", "x-ai/grok-4.20", usage(15, 90, 80, 0.0005))]).factory
     S.OR.key_status = lambda: {"limit": 25, "limit_remaining": 24.9, "usage": 0.1}  # no GET /key in the rehearsal
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        rc_dry = S.main(["--ledger", str(sled), "--request-log", str(slog), "--out", str(work / "smoke"), "--prices-file", str(pf)])
-        rc_go = S.main(["--ledger", str(sled), "--request-log", str(slog), "--out", str(work / "smoke"), "--prices-file", str(pf), "--go"])
+        rc_dry = S.main(["--out", str(work / "smoke"), "--prices-file", str(pf)])
+        rc_go = S.main(["--out", str(work / "smoke"), "--prices-file", str(pf), "--go"])
     plan_line = next(l for l in buf.getvalue().splitlines() if l.startswith("plan:"))
     say(f"[4] smoke_one_call.py: dry run rc={rc_dry} (no request), --go rc={rc_go}; {plan_line}")
     results["smoke"] = {"dry-rc": rc_dry, "go-rc": rc_go, "plan": plan_line}
@@ -302,10 +311,25 @@ def main() -> int:
     assert "HIDDEN" not in summ and "t1" in summ, summ
     say("[4c] summarize_calibration.py drops detail/want/got (checked with planted marker strings)")
 
+    # a calibration-first machine: calibrate66.py takes any --ledger and locked() creates the directory with the default
+    # mode, which dispatch/run-policy then refuse. Shown so the runbook's "create the state directory first" step is evidenced.
+    hazard_root = work / "hazard-root"
+    hazard_root.mkdir(exist_ok=True)
+    HZ = load("rh_hazard_or", "openrouter.py")
+    HZ.TEST_STATE_ROOT = hazard_root
+    with HZ.locked(HZ.spend_ledger_path()):
+        pass
+    mode = oct(os.stat(HZ.state_dir()).st_mode & 0o777)
+    _, why_hz = HZ.spend_ledger_problem()
+    say(f"[4d] state dir first created by a ledger lock: mode {mode}; dispatch/run-policy then say: {str(why_hz).replace(str(hazard_root), '<root>')[:120]}")
+    os.chmod(HZ.state_dir(), 0o700)
+    say(f"     after chmod 700: {'usable' if HZ.spend_ledger_problem()[1] is None else 'still refused'}")
+
     # ---- 5. dispatch --real-openrouter (patched transport, patched live price check), like test_grok_review_fixes
     D = load("rh_dispatch", "dispatch.py")
     DOR = D._load("grok_openrouter", "openrouter.py")
     DOR._get_json = fake_get_json
+    DOR.TEST_STATE_ROOT = state_root
     rt = D._load("grok_route", "route.py")
     tr = Transport([reply(CANNED, dec["profile-model"], usage(788, 7787, 6544, 0.0204))])
     DOR.OPENER_FACTORY = tr.factory
@@ -318,7 +342,7 @@ def main() -> int:
     rt.supervise = fake_supervise
     state = work / "state"
     argv = ["--real-openrouter", "--base-url", BASE, "--brief", str(bp), "--policy", str(pp), "--decision", str(dp),
-            "--ledger", str(used), "--state-dir", str(state), "--spend-ledger", str(spend), "--request-log", str(reqlog)]
+            "--state-dir", str(state)]   # no --ledger / --spend-ledger / --request-log: real mode uses the per-user files
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         rc_d = D.main(argv)
@@ -339,7 +363,7 @@ def main() -> int:
     say(f"    no key in the environment: rc={rc_nokey}; {buf.getvalue().splitlines()[0]}; requests still {len(tr.calls)}")
     results["dispatch"] = {"rc": rc_d, "replay-rc": rc_replay, "nokey-rc": rc_nokey, "requests": len(tr.calls),
                            "ledger-spent-usd": DOR.spent_usd(spend)}
-    say(f"    spend ledger total ${DOR.spent_usd(spend):.6f}; entries {len(DOR.read_ledger(spend))}")
+    say(f"    spend ledger (shared by the smoke call and the dispatch) total ${DOR.spent_usd(spend):.6f}; entries {len(DOR.read_ledger(spend))}")
 
     # ---- 6. apply files
     reply_path = state / "response-content.txt"
