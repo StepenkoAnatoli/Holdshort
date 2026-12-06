@@ -22,7 +22,7 @@ counting as input and internal_reasoning as output; a fixed per-request charge (
 is added to the worst case and to the token-priced settlement. A price field or override that cannot be read refuses. An unsettled reservation counts at its worst case forever (a killed child can
 only over-count). Settlement never undercounts: missing, malformed or contradictory usage, any
 HTTP error, a transport error, or a reply whose model or provider is not the requested one
-settles at the worst case; otherwise the cost is the larger of the reported usage.cost and
+settles at the worst case (a mismatched reply whose own usage proves more settles at that); otherwise the cost is the larger of the reported usage.cost and
 tokens x the bound price (reasoning tokens beyond completion_tokens are added).
 HARD_CAP_USD and STOP_AT_USD are ceilings no policy or argument can raise, and they bound the spend recorded in ONE
 ledger. The ledger functions take a path, so they hold for a user only when every real call uses that user's one
@@ -596,32 +596,45 @@ def _count(v):
     return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
 
 
-def settlement(status, parsed, price: dict, worst_micro: int, max_tokens: int, identity_ok: bool):
-    """(cost_micro, source): never below what the reply proves was used; unknown => worst case."""
-    if status != 200 or not isinstance(parsed, dict):
-        return worst_micro, f"HTTP {status} or unreadable reply: kept at worst case"
-    if not identity_ok:
-        return worst_micro, "model or provider is not the requested one: kept at worst case"
+def _proven_cost(parsed: dict, price: dict):
+    """(cost_micro, source) the reply's usage proves, or (None, why) when usage is missing or unreadable."""
     usage = parsed.get("usage")
     if not isinstance(usage, dict):
-        return worst_micro, "usage missing: kept at worst case"
+        return None, "usage missing"
     pt, ct = _count(usage.get("prompt_tokens")), _count(usage.get("completion_tokens"))
     rt = _count((usage.get("completion_tokens_details") or {}).get("reasoning_tokens")) if isinstance(
         usage.get("completion_tokens_details") or {}, dict) else None
     if pt is None or ct is None:
-        return worst_micro, "usage token counts missing or invalid: kept at worst case"
+        return None, "usage token counts missing or invalid"
     out_tokens = ct + rt if rt is not None and rt > ct else ct
     computed = _ceil(Decimal(pt) * _rate(price, "input-per-mtok") + Decimal(out_tokens) * _rate(price, "output-per-mtok")
                      + _request_micro(price))
     rep = usage.get("cost")
     if rep is not None and (isinstance(rep, bool) or not isinstance(rep, (int, float)) or not math.isfinite(rep) or rep < 0):
-        return worst_micro, "usage.cost invalid: kept at worst case"
+        return None, "usage.cost invalid"
     reported = usd_to_micro(rep) if rep is not None else None
     if reported is None:
         return computed, "tokens x bound price (no usage.cost)"
     if reported >= computed:
         return reported, "usage.cost"
     return computed, "tokens x bound price (usage.cost was lower)"
+
+
+def settlement(status, parsed, price: dict, worst_micro: int, max_tokens: int, identity_ok: bool):
+    """(cost_micro, source): never below what the reply proves was used; unknown => worst case.
+
+    A reply from another model or provider is never booked below the worst case, nor below what its own usage
+    proves: the worst case is priced for xAI, and another provider can cost more (break test of e761da9 via #191)."""
+    if status != 200 or not isinstance(parsed, dict):
+        return worst_micro, f"HTTP {status} or unreadable reply: kept at worst case"
+    proven, why = _proven_cost(parsed, price)
+    if not identity_ok:
+        if proven is not None and proven > worst_micro:
+            return proven, f"model or provider is not the requested one: {why}, above the worst case"
+        return worst_micro, "model or provider is not the requested one: kept at worst case"
+    if proven is None:
+        return worst_micro, f"{why}: kept at worst case"
+    return proven, why
 
 
 def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str, label: str,

@@ -913,5 +913,42 @@ class GPT2_ReviewOfDe8987a(Base):
         self.assertLessEqual(r["cost-micro"], r["worst-case-micro"])
 
 
+class BT191_SettleOnIdentityMismatch(Base):
+    """#191's break test on e761da9: a wrong model or provider settled at the xAI worst case even when the reply's
+    usage proved a higher cost."""
+
+    PRICE = {"input-per-mtok": 3, "output-per-mtok": 15}
+
+    def test_bt191_a_mismatched_reply_settles_at_no_less_than_its_proven_cost(self):
+        OR = load("openrouter.py")
+        usage = {"prompt_tokens": 1000, "completion_tokens": 100, "cost": 5.0}
+        cost, src = OR.settlement(200, {"usage": usage}, self.PRICE, 5625, 100, False)
+        self.assertEqual(cost, 5_000_000, src)
+        self.assertIn("not the requested one", src)
+        # tokens x price above the worst case, no usage.cost
+        cost, _ = OR.settlement(200, {"usage": {"prompt_tokens": 10_000, "completion_tokens": 0}}, self.PRICE, 5625, 100,
+                                False)
+        self.assertEqual(cost, 30_000)
+
+    def test_bt191_a_mismatched_reply_never_settles_below_the_worst_case(self):
+        OR = load("openrouter.py")
+        for usage in ({"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.000001}, None, {"cost": "x"},
+                      {"prompt_tokens": 1, "completion_tokens": 1, "cost": float("nan")}, {"prompt_tokens": -1}):
+            with self.subTest(usage=usage):
+                doc = {} if usage is None else {"usage": usage}
+                cost, src = OR.settlement(200, doc, self.PRICE, 5625, 100, False)
+                self.assertEqual(cost, 5625, src)
+
+    def test_bt191_chat_books_a_dearer_mismatched_reply_at_its_reported_cost(self):
+        OR = load("openrouter.py")
+        doc = reply(provider="SomeoneElse", usage={"prompt_tokens": 10, "completion_tokens": 10, "cost": 2.0})
+        OR.OPENER_FACTORY = Recorder(payload=doc).factory
+        r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                    ledger=self.spend, request_log=self.log, kind="t", label="t")
+        self.assertFalse(r["identity-ok"])
+        self.assertEqual(r["cost-micro"], 2_000_000)
+        self.assertEqual(OR.spent_micro(self.spend), 2_000_000)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
