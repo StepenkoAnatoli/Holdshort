@@ -22,10 +22,11 @@ counting as input and internal_reasoning as output; a fixed per-request charge (
 is added to the worst case and to the token-priced settlement. A price field or override that cannot be read refuses. An unsettled reservation counts at its worst case forever (a killed child can
 only over-count). Settlement never undercounts: missing, malformed or contradictory usage, any
 HTTP error, a transport error, or a reply whose model or provider is not the requested one
-settles at the worst case (a mismatched reply whose own usage proves more settles at that); otherwise the cost is the larger of the reported usage.cost and
+settles at the worst case, or at what its readable usage proves when that is more; otherwise the cost is the larger of the reported usage.cost and
 tokens x the bound price (reasoning tokens beyond completion_tokens are added).
-HARD_CAP_USD and STOP_AT_USD are ceilings no policy or argument can raise, and they bound the spend recorded in ONE
-ledger. The ledger functions take a path, so they hold for a user only when every real call uses that user's one
+HARD_CAP_USD and STOP_AT_USD are ceilings no policy or argument can raise. They bound every reservation in ONE
+ledger; the recorded spend can still pass them by one call when a reply proves more than its worst case (the
+max_tokens/reasoning risk in the README), and then every later reservation is refused. The ledger functions take a path, so they hold for a user only when every real call uses that user's one
 ledger: hosts/grok/dispatch.py --real-openrouter uses only spend_ledger_path() and refuses any other path or a
 symlink (break test of #187, BT4). A direct caller of chat() must pass spend_ledger_path() too; nothing here can
 stop a caller that passes another file, and the OpenRouter key's own limit stays the global backstop.
@@ -176,6 +177,11 @@ def _override_rates(pricing: dict) -> tuple[list[float], list[float], list[float
     return ins, outs, reqs
 
 
+def _ceil6(x: float) -> float:
+    """x rounded UP to 6 decimals: the bound is never below the listed price (break test of 4addb7d)."""
+    return float(Decimal(repr(x)).quantize(Decimal("0.000001"), rounding=ROUND_CEILING))
+
+
 def live_prices(model_ids: list[str]) -> dict:
     """Per-model USD per MTok from GET /models (no key), plus the highest xAI-endpoint price as the bound."""
     out = {"source": OPENROUTER_BASE + "/models and /models/<id>/endpoints", "fetched-at": now_iso()}
@@ -197,8 +203,8 @@ def live_prices(model_ids: list[str]) -> dict:
         max_in = max([float(e["pricing"]["prompt"]) for e in xai] + all_in) * 1e6
         max_out = max([float(e["pricing"]["completion"]) for e in xai] + all_out) * 1e6
         out[mid] = {
-            "input-per-mtok": round(max(listed_in, max_in), 6),
-            "output-per-mtok": round(max(listed_out, max_out), 6),
+            "input-per-mtok": _ceil6(max(listed_in, max_in)),
+            "output-per-mtok": _ceil6(max(listed_out, max_out)),
             "request-usd": max(all_req),
             "listed-input-per-mtok": round(listed_in, 6),
             "listed-output-per-mtok": round(listed_out, 6),
@@ -349,6 +355,9 @@ def _own_dir_problem(d: Path, private: bool):
         return f"{d} is not a directory owned by this user"
     if private and stat.S_IMODE(st.st_mode) & 0o077:
         return f"{d} is not private (mode {stat.S_IMODE(st.st_mode):o}; chmod 700 it)"
+    if stat.S_IMODE(st.st_mode) & 0o022:
+        # another user who can write here can rename the ledger directory away and reset the recorded spend
+        return f"{d} is writable by group or others (mode {stat.S_IMODE(st.st_mode):o}; chmod go-w it)"
     return None
 
 
@@ -432,7 +441,11 @@ def _read_nofollow(path: Path) -> str | None:
     except OSError as exc:
         raise LedgerError(f"{path} cannot be opened without following a symlink ({exc.strerror})") from exc
     with os.fdopen(fd, "rb") as fh:
-        return fh.read().decode("utf-8")
+        data = fh.read()
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise LedgerError(f"{path} is not UTF-8 text; real mode fails closed") from exc
 
 
 # ---- hash-chained ledger ----------------------------------------------------------------------
@@ -481,6 +494,8 @@ def _verify(ledger: Path) -> list[dict]:
             e = json.loads(line)
         except ValueError as exc:
             raise LedgerError(f"spend ledger line {i + 1} is not JSON") from exc
+        if not isinstance(e, dict):
+            raise LedgerError(f"spend ledger line {i + 1} is not a JSON object")
         body = {k: v for k, v in e.items() if k != "hash"}
         if e.get("seq") != i or e.get("prev") != prev or e.get("hash") != hashlib.sha256(_canon(body)).hexdigest():
             raise LedgerError(f"spend ledger chain broken at line {i + 1} (edited, reordered or inserted)")
@@ -593,49 +608,75 @@ def settle(ledger: Path, call_id: str, cost_micro: int, meta: dict) -> dict:
                                          "cost-micro": cost_micro})
 
 
+MAX_TOKEN_COUNT = 10 ** 12   # a usage count above this is not a measurement; it proves nothing
+MAX_COST_USD = 10 ** 6       # a usage.cost above this is not a measurement either
+
+
 def _count(v):
-    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= MAX_TOKEN_COUNT else None
+
+
+def _reported_micro(rep):
+    """usage.cost as microdollars, or None when it is not a finite, non-negative, plausible number."""
+    if isinstance(rep, bool) or not isinstance(rep, (int, float)):
+        return None
+    try:
+        f = float(rep)
+    except OverflowError:
+        return None
+    if not math.isfinite(f) or f < 0 or f > MAX_COST_USD:
+        return None
+    return usd_to_micro(rep)
 
 
 def _proven_cost(parsed: dict, price: dict):
-    """(cost_micro, source) the reply's usage proves, or (None, why) when usage is missing or unreadable."""
+    """(cost_micro or None, source, complete): what the reply's usage proves.
+
+    Each readable proof counts on its own: a valid usage.cost proves a cost even when the token counts are missing,
+    and valid token counts prove one even when usage.cost is unreadable (break test of 4addb7d, H1/H2). complete is
+    False when any field present was unreadable; settlement then never goes below the worst case."""
     usage = parsed.get("usage")
     if not isinstance(usage, dict):
-        return None, "usage missing"
+        return None, "usage missing", False
     pt, ct = _count(usage.get("prompt_tokens")), _count(usage.get("completion_tokens"))
-    rt = _count((usage.get("completion_tokens_details") or {}).get("reasoning_tokens")) if isinstance(
-        usage.get("completion_tokens_details") or {}, dict) else None
-    if pt is None or ct is None:
-        return None, "usage token counts missing or invalid"
-    out_tokens = ct + rt if rt is not None and rt > ct else ct
-    computed = _ceil(Decimal(pt) * _rate(price, "input-per-mtok") + Decimal(out_tokens) * _rate(price, "output-per-mtok")
-                     + _request_micro(price))
+    details = usage.get("completion_tokens_details")
+    rt = _count(details.get("reasoning_tokens")) if isinstance(details, dict) else None
+    computed = None
+    if pt is not None and ct is not None:
+        out_tokens = ct + rt if rt is not None and rt > ct else ct
+        computed = _ceil(Decimal(pt) * _rate(price, "input-per-mtok") + Decimal(out_tokens) * _rate(price, "output-per-mtok")
+                         + _request_micro(price))
     rep = usage.get("cost")
-    if rep is not None and (isinstance(rep, bool) or not isinstance(rep, (int, float)) or not math.isfinite(rep) or rep < 0):
-        return None, "usage.cost invalid"
-    reported = usd_to_micro(rep) if rep is not None else None
+    reported = _reported_micro(rep) if rep is not None else None
+    cost_bad = rep is not None and reported is None
+    if computed is None and reported is None:
+        why = "usage.cost invalid" if cost_bad else "usage token counts missing or invalid"
+        return None, why, False
+    complete = computed is not None and not cost_bad
     if reported is None:
-        return computed, "tokens x bound price (no usage.cost)"
+        src = "tokens x bound price (no usage.cost)" if not cost_bad else "tokens x bound price (usage.cost invalid)"
+        return computed, src, complete
+    if computed is None:
+        return reported, "usage.cost (token counts missing or invalid)", False
     if reported >= computed:
-        return reported, "usage.cost"
-    return computed, "tokens x bound price (usage.cost was lower)"
+        return reported, "usage.cost", complete
+    return computed, "tokens x bound price (usage.cost was lower)", complete
 
 
 def settlement(status, parsed, price: dict, worst_micro: int, max_tokens: int, identity_ok: bool):
     """(cost_micro, source): never below what the reply proves was used; unknown => worst case.
 
-    A reply from another model or provider is never booked below the worst case, nor below what its own usage
-    proves: the worst case is priced for xAI, and another provider can cost more (break test of e761da9 via #191)."""
+    A reply from another model or provider, or one whose usage is only partly readable, is never booked below the
+    worst case, nor below what its readable usage proves (break tests of e761da9 via #191 and of 4addb7d)."""
     if status != 200 or not isinstance(parsed, dict):
         return worst_micro, f"HTTP {status} or unreadable reply: kept at worst case"
-    proven, why = _proven_cost(parsed, price)
-    if not identity_ok:
-        if proven is not None and proven > worst_micro:
-            return proven, f"model or provider is not the requested one: {why}, above the worst case"
-        return worst_micro, "model or provider is not the requested one: kept at worst case"
-    if proven is None:
-        return worst_micro, f"{why}: kept at worst case"
-    return proven, why
+    proven, why, complete = _proven_cost(parsed, price)
+    if identity_ok and complete:
+        return proven, why
+    label = "model or provider is not the requested one" if not identity_ok else why
+    if proven is not None and proven > worst_micro:
+        return proven, f"{label}: {why}, above the worst case"
+    return worst_micro, f"{label}: kept at worst case"
 
 
 def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str, label: str,
@@ -673,12 +714,18 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     except urllib.error.HTTPError as exc:
         status = exc.code
         try:
-            error = exc.read(4096).decode("utf-8", "replace")
+            # read past the cut, redact, then cut: a key straddling the cut never leaks a prefix (break test of 4addb7d)
+            error = _redact(exc.read(4096 + 8192).decode("utf-8", "replace"))[:4096]
         except Exception:
             error = f"HTTP {exc.code}"
     except (OSError, ValueError, http.client.HTTPException) as exc:  # IncompleteRead, BadStatusLine are not OSError
         error = f"{type(exc).__name__}: {exc}"
     error = _redact(error)
+    if parsed is not None:
+        try:
+            json.dumps(parsed)  # anything written later must serialise: a 4300+ digit integer does not (3.11+)
+        except (ValueError, RecursionError) as exc:
+            parsed, error = None, f"reply cannot be re-serialised ({type(exc).__name__})"
     parsed = _redact_key(parsed)  # a reply echoing the key never reaches response.json (GPT review of e761da9)
     p = parsed if isinstance(parsed, dict) else {}
     identity_ok = status == 200 and p.get("model") == body["model"] and p.get("provider") == expected_provider
@@ -687,13 +734,17 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
     meta = {"kind": kind, "label": label, "model-requested": body["model"], "model-reported": p.get("model"),
             "provider-reported": p.get("provider"), "generation-id": p.get("id"), "http-status": status,
-            "identity-ok": identity_ok, "prompt-tokens": usage.get("prompt_tokens"),
-            "completion-tokens": usage.get("completion_tokens"), "reasoning-tokens": details.get("reasoning_tokens"),
+            "identity-ok": identity_ok, "prompt-tokens": _count(usage.get("prompt_tokens")),
+            "completion-tokens": _count(usage.get("completion_tokens")),
+            "reasoning-tokens": _count(details.get("reasoning_tokens")),
             "cost-source": source, "worst-case-micro": worst, "error": (error or "")[:500] or None}
     settle(ledger, call_id, cost, meta)
-    _log(request_log, {"ts": now_iso(), "call-id": call_id, "response-status": status, "identity-ok": identity_ok,
-                       "model-reported": meta["model-reported"], "provider-reported": meta["provider-reported"],
-                       "usage": usage or None, "error": meta["error"]})
+    try:  # best effort: the call is settled; a failing log must not lose the paid reply (break test of 4addb7d, H20)
+        _log(request_log, {"ts": now_iso(), "call-id": call_id, "response-status": status, "identity-ok": identity_ok,
+                           "model-reported": meta["model-reported"], "provider-reported": meta["provider-reported"],
+                           "usage": usage or None, "error": meta["error"]})
+    except (OSError, ValueError):
+        pass
     return {"status": status, "response": parsed, "error": error, "identity-ok": identity_ok, "cost-micro": cost,
             "cost-usd": micro_to_usd(cost), "worst-case-micro": worst, "worst-case-usd": micro_to_usd(worst),
             "cost-source": source, "max-tokens": mt, "prompt-estimate": est,
@@ -713,17 +764,31 @@ def _redact(text: str | None) -> str | None:
 
 def _redact_key(obj):
     """obj with every occurrence of the exact key removed from its strings. Only the key itself: a successful reply is
-    model output, and text that merely says "Bearer" (code that builds a header) must stay as written."""
+    model output, and text that merely says "Bearer" (code that builds a header) must stay as written. Iterative, so
+    no nesting depth can raise RecursionError between the paid call and its settlement (break test of 4addb7d)."""
     key = os.environ.get(KEY_ENV, "").strip()
     if not key:
         return obj
-    if isinstance(obj, str):
-        return obj.replace(key, "[REDACTED]")
-    if isinstance(obj, list):
-        return [_redact_key(v) for v in obj]
-    if isinstance(obj, dict):
-        return {_redact_key(k): _redact_key(v) for k, v in obj.items()}
-    return obj
+
+    def leaf(v):
+        return v.replace(key, "[REDACTED]") if isinstance(v, str) else v
+    if not isinstance(obj, (dict, list)):
+        return leaf(obj)
+    root = {} if isinstance(obj, dict) else []
+    stack = [(obj, root)]
+    while stack:
+        src, dst = stack.pop()
+        for k, v in (src.items() if isinstance(src, dict) else enumerate(src)):
+            if isinstance(v, (dict, list)):
+                nv = {} if isinstance(v, dict) else []
+                stack.append((v, nv))
+            else:
+                nv = leaf(v)
+            if isinstance(dst, dict):
+                dst[leaf(k)] = nv
+            else:
+                dst.append(nv)
+    return root
 
 
 def _log(path: Path, entry: dict) -> None:

@@ -42,7 +42,8 @@ opt-in OpenRouter real mode described below.
   database, not `$HOME` or `$XDG_STATE_HOME`, so a changed environment cannot
   give the same user a second ledger; this works on Linux and macOS. The
   directory is created 0700 and refused when it is a symlink, not owned by the
-  user, or open to group or others; the files are 0600 and never opened
+  user, or open to group or others (its parent `holdshort/` must not be
+  writable by group or others); the files are 0600 and never opened
   through a symlink. An existing ledger, head, lock, replay or request-log file
   that group or others can read or write is refused (chmod 600 it).
   - `--spend-ledger` and `--ledger` may be left out in real mode. When given,
@@ -87,20 +88,29 @@ opt-in OpenRouter real mode described below.
       `system`/`user`/`assistant` messages are accepted.
   - **Spend ledger.** Entries are hash-chained, with a `.head` file. Truncation,
     edits or deletion make every reader fail closed (deleting both the ledger
-    and its head is not detectable). Each reservation is checked and appended
+    and its head, or rolling both back to an earlier consistent pair, is not
+    detectable by code running as the same user). Each reservation is checked and appended
     in one transaction under `fcntl.flock`; with no flock, real mode refuses.
   - **Settlement.**
     - Unsettled reservations count at their worst case.
-    - Missing, invalid or contradictory usage, any HTTP or transport error,
-      or a reply whose model or provider is not exactly the requested one,
+    - Any HTTP or transport error, and missing or wholly unreadable usage,
       settles at the worst case.
+    - A reply whose model or provider is not exactly the requested one, or
+      whose usage is only partly readable, settles at the larger of the worst
+      case and what its readable usage proves (a valid `usage.cost` alone, or
+      valid token counts alone, counts as proof). Absurd values (a cost above
+      $1,000,000 or a count above 10^12) prove nothing.
     - Otherwise the cost is the larger of `usage.cost` and tokens × price,
       with reasoning tokens beyond `completion_tokens` added.
+    - The recorded spend can therefore pass the stop-at by one call when a
+      reply proves more than its worst case; every later reservation is then
+      refused.
     - Open risk (owner decision): the worst case assumes `max_tokens` caps
       reasoning plus visible output for xAI models through OpenRouter.
       OpenRouter documents this for "most providers"; it is not yet confirmed
       for xAI. A reply that used more is still settled at its full reported
-      cost, but that one call can pass its reservation.
+      cost, but that one call can pass its reservation. A profile's
+      `reasoning.max_tokens` at or above `max_tokens` is refused.
     - A wrong-identity HTTP 200 is not a successful dispatch; its content goes
       to `response-content.UNVERIFIED.txt`.
     - A reply cut off at `max_tokens` (`finish_reason: "length"`) is not a

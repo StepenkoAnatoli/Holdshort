@@ -357,6 +357,12 @@ def real_plan(args, brief: dict, dec: dict, live_check: bool = True):
             return None, None, (f"reservation ${reservation / OR.MICRO:.6f} leaves {body['max_tokens']} completion tokens "
                                 f"after a {est}-token prompt upper bound (< {MIN_COMPLETION_TOKENS})")
         worst = OR.worst_case_micro(est, body["max_tokens"], price)
+        rsn = body.get("reasoning")
+        rmt = rsn.get("max_tokens") if isinstance(rsn, dict) else None
+        if rmt is not None and (isinstance(rmt, bool) or not isinstance(rmt, int) or not 0 < rmt < body["max_tokens"]):
+            # the worst case covers max_tokens of output; a reasoning budget at or above it is not covered
+            return None, None, (f"request-params reasoning.max_tokens {rmt!r} must be a positive integer below "
+                                f"max_tokens {body['max_tokens']} (the worst case covers max_tokens only)")
         prob = OR.budget_problem(args.spend_ledger, worst, policy["allowances"]["stop-at-usd"])
     except OR.BudgetError as exc:
         return None, None, str(exc)
@@ -706,6 +712,13 @@ def main(argv=None) -> int:
     return 0 if reply.get("mock") is True else 4
 
 
+def _replace_private(out: Path, data: bytes) -> None:
+    """A new private file renamed over the name: never written through a symlink or hard link (break test of 4addb7d)."""
+    tmp = out.with_name(f".{out.name}.{secrets.token_hex(8)}")
+    _write_private(tmp, data)
+    os.replace(tmp, out)
+
+
 def report_real(args, rc: int, response: Path) -> int:
     try:
         r = json.loads(response.read_text(encoding="utf-8"))
@@ -722,7 +735,7 @@ def report_real(args, rc: int, response: Path) -> int:
     finish = finish_reason(r.get("response"))
     if r.get("status") == 200 and r.get("identity-ok") is True and finish == "length":
         out = args.state_dir / INCOMPLETE_CONTENT
-        out.write_text(content, encoding="utf-8")
+        _replace_private(out, content.encode("utf-8"))
         print(shown(f"INCOMPLETE: the reply was cut off at max_tokens (finish_reason length); cost "
                     f"${r['cost-usd']:.6f} ({r['cost-source']}) settled; tokens {r['prompt-tokens']}+"
                     f"{r['completion-tokens']}; content {len(content)} chars -> {out} (never applied)"))
@@ -731,7 +744,7 @@ def report_real(args, rc: int, response: Path) -> int:
     # choices is UNVERIFIED, never response-content.txt
     ok = r["status"] == 200 and r.get("identity-ok") is True and finish == SUCCESS_FINISH  # the record, not rc
     out = args.state_dir / ("response-content.txt" if ok else "response-content.UNVERIFIED.txt")
-    out.write_text(content, encoding="utf-8")
+    _replace_private(out, content.encode("utf-8"))
     print(shown(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
           f"identity {'ok' if r.get('identity-ok') else 'NOT the requested model/provider'}, tokens {r['prompt-tokens']}+"
           f"{r['completion-tokens']} (reasoning {r['reasoning-tokens']}), cost ${r['cost-usd']:.6f} ({r['cost-source']}); "
