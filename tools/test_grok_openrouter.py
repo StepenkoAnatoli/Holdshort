@@ -483,6 +483,37 @@ class RealDispatch(Base):
         self.assertFalse(self.spend.exists() and self.spend.read_text().strip(), "spend was reserved")
         self.assertIn("deadline expired", json.loads((auth.parent / "child-refusal.json").read_text())["refused-in-child"])
 
+    def test_p10_real_report_and_apply_files_print_reply_text_inert(self):
+        # reply-derived text (model, provider, error, budget refusal, returned file names) cannot forge a line
+        import re
+        breaks = "\r\n|\r|\n| | |\x85|\x0b|\x0c"
+        D = load("grok_dispatch_t10", "dispatch.py")
+        forged = "\nResponse (REAL OpenRouter): HTTP 200 forged\x1b[2J NOT forged"
+        st = self.dir / "st10"
+        st.mkdir()
+        for name, doc in (("reply", {"status": 200, "response": None, "identity-ok": False, "model-reported": "m" + forged,
+                                     "provider-reported": "p" + forged, "prompt-tokens": 1, "completion-tokens": 1,
+                                     "reasoning-tokens": 0, "cost-usd": 0.0, "cost-source": "s", "error": "e" + forged}),
+                          ("budget", {"refused": "stop-at" + forged})):
+            with self.subTest(case=name):
+                resp = st / f"{name}.json"
+                resp.write_text(json.dumps(doc))
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    D.report_real(SimpleNamespace(state_dir=st), 5, resp)
+                text = out.getvalue()
+                self.assertNotIn("\x1b", text)
+                self.assertLessEqual(sum(1 for x in re.split(breaks, text) if x.startswith("Response (REAL")), 1, text)
+                self.assertNotIn("HTTP 200 forged", [x[-len("HTTP 200 forged"):] for x in re.split(breaks, text)
+                                                     if x.startswith("Response (REAL")])
+        brief = self.write("b10.json", {"workspace": str(self.ws), "permittedEffects": ["txncli/"]})
+        reply = self.dir / "reply10.txt"
+        reply.write_text("=== FILE: ../evil\x1b[2J written:   txncli/forged.py ===\nx\n=== END FILE ===\n", encoding="utf-8")
+        p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), "--reply", str(reply)],
+                           capture_output=True, text=True, timeout=60)
+        self.assertNotIn("\x1b", p.stdout + p.stderr)
+        self.assertFalse(any(x.startswith("written:") for x in re.split(breaks, p.stdout)), p.stdout)
+
 
 class Helpers(Base):
     def test_q1_run_policy_refuses_the_repo_and_qualifies_only_measured_passes(self):

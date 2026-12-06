@@ -100,6 +100,11 @@ def write_nofollow(ws: Path, rel: str, data: bytes) -> None:
         os.close(fd)
 
 
+def shown(text) -> str:
+    """Model-reply text printed on one line: every non-printable character escaped (as brief_route.shown())."""
+    return "".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in str(text))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--brief", type=Path, required=True)
@@ -108,9 +113,9 @@ def main() -> int:
     brief = json.loads(a.brief.read_text(encoding="utf-8"))
     written, discarded = apply(brief, a.reply.read_text(encoding="utf-8"))
     for w in written:
-        print(f"written:   {w}")
+        print(shown(f"written:   {w}"))
     for rel, why in discarded:
-        print(f"discarded: {rel} ({why})")
+        print(shown(f"discarded: {rel} ({why})"))
     return 0 if written and not discarded else 1
 
 

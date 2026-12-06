@@ -93,6 +93,11 @@ def _load(name: str, file: str):
     return _MODULES[name]
 
 
+def shown(text) -> str:
+    """brief_route.shown(): brief-, policy- and reply-derived text printed on one line, controls escaped."""
+    return _load("grok_brief_route", "brief_route.py").shown(text)
+
+
 def loopback_problem(url: str):
     try:
         u = urllib.parse.urlsplit(url)
@@ -537,7 +542,7 @@ def send_child(argv) -> int:
     # or an expired fingerprint through
     args, brief, dec, body, price, why = child_verify(auth_path)
     if why:
-        print(f"REFUSED in child: {why}; nothing sent", file=sys.stderr)
+        print(shown(f"REFUSED in child: {why}; nothing sent"), file=sys.stderr)
         _report_refusal(auth_path.parent, why)
         return REFUSED
     response = auth_path.parent / "response.json"
@@ -604,7 +609,7 @@ def main(argv=None) -> int:
     except OSError as exc:
         why = f"{type(exc).__name__}: {exc}"
     if why is not None:
-        print(f"REFUSED: {why}")
+        print(shown(f"REFUSED: {why}"))
         print("No request sent; no process started.")
         return REFUSED
 
@@ -613,13 +618,14 @@ def main(argv=None) -> int:
         body = payload_for(brief, dec)
     auth = issue(args, dec, body, price)
     mode = f"REAL, model {dec['profile-model']}, provider xAI only; {args.plan_note}" if args.real_openrouter else "MOCK only"
-    print(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} ({mode})", flush=True)
+    print(shown(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} ({mode})"),
+          flush=True)
     rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(auth)],
                          f"grok-dispatch-{dec['task-id']}", args.state_dir / "watchdog-state.json", args.timeout)
     response = auth.parent / "response.json"
     refused = _child_refusal(auth.parent)
     if refused is not None:
-        print(f"REFUSED in the sending child, immediately before the send: {refused}")
+        print(shown(f"REFUSED in the sending child, immediately before the send: {refused}"))
         print("No request sent (the decision hash stays recorded as used).")
         return REFUSED
     if args.real_openrouter:
@@ -631,9 +637,9 @@ def main(argv=None) -> int:
         reply = json.loads(response.read_text(encoding="utf-8"))
         content = reply["choices"][0]["message"]["content"]
     except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
-        print(f"Response unreadable: {exc}")
+        print(shown(f"Response unreadable: {exc}"))
         return 4
-    print(f"Response ({'MOCK' if reply.get('mock') is True else 'NOT marked MOCK'}): {content}")
+    print(f"Response ({'MOCK' if reply.get('mock') is True else 'NOT marked MOCK'}): {shown(content)}")
     return 0 if reply.get("mock") is True else 4
 
 
@@ -646,19 +652,19 @@ def report_real(args, rc: int, response: Path) -> int:
         print(f"Supervised real send failed: rc={rc}; no response ({type(exc).__name__}); see the spend ledger")
         return rc or 4
     if "refused" in r:
-        print(f"REFUSED in child (budget): {r['refused']}")
+        print(shown(f"REFUSED in child (budget): {r['refused']}"))
         return rc or 6
     content = _load("grok_openrouter", "openrouter.py").content_of(r.get("response"))
     content = content if isinstance(content, str) else ""  # any reply shape: the paid call is already settled
     ok = rc == 0 and r["status"] == 200 and r.get("identity-ok") is True
     out = args.state_dir / ("response-content.txt" if ok else "response-content.UNVERIFIED.txt")
     out.write_text(content, encoding="utf-8")
-    print(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
+    print(shown(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
           f"identity {'ok' if r.get('identity-ok') else 'NOT the requested model/provider'}, tokens {r['prompt-tokens']}+"
           f"{r['completion-tokens']} (reasoning {r['reasoning-tokens']}), cost ${r['cost-usd']:.6f} ({r['cost-source']}); "
-          f"content {len(content)} chars -> {out}")
+          f"content {len(content)} chars -> {out}"))
     if r.get("error"):
-        print(f"Error: {r['error']}")
+        print(shown(f"Error: {r['error']}"))
     if not ok:
         print("NOT an authorized successful dispatch (the reservation is kept at its worst case).")
         return rc or 5
