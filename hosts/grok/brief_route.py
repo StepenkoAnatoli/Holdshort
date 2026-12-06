@@ -858,11 +858,14 @@ def decision_lines(dec: dict) -> list[str]:
         for pid, r in dec["candidates"].items():
             lines.append(f"  {pid}: " + (f"eligible, all-in ${r['bound']:.6f}" if r["eligible"]
                                          else f"gate {r['first-failing-gate']}: {r['reason']}"))
+    out = [shown(x) for x in lines]  # brief- and policy-derived text, one line each
     if dec.get("brief"):
-        lines.append("Brief (spec-v2 §10.1):")
-        # ASCII JSON: every control and non-ASCII character is a \u escape, and the text parses back unchanged
-        lines.extend(json.dumps(dec["brief"], indent=2, ensure_ascii=True).splitlines())
-    return [shown(x) for x in lines]  # brief- and policy-derived text, one line each
+        out.append("Brief (spec-v2 §10.1):")
+        # ASCII JSON, inert by itself and parsing back unchanged: ensure_ascii escapes every control and non-ASCII
+        # character, and DEL (0x7f, which json leaves raw) is escaped here as \u007f, valid JSON for the same
+        # character. Not passed through shown(): doubling its backslashes would break the JSON (break test of 993e637)
+        out.extend(x.replace("\x7f", "\\u007f") for x in json.dumps(dec["brief"], indent=2, ensure_ascii=True).splitlines())
+    return out
 
 
 def load_brief(path: Path) -> dict:

@@ -884,6 +884,24 @@ class SpecBrief(Base):
         self.assertNotIn("Brief (spec-v2", p.stdout)
 
 
+class BreakTest993(Base):
+    """Break test of 993e637 (contract probes; hypotheses from a fresh reader). Each test failed on 993e637."""
+
+    def test_k1_the_printed_brief_parses_back_unchanged_whatever_its_text(self):
+        # H1: shown() doubled the backslash of every JSON escape: a quote broke the JSON, other escapes changed it
+        for text in ('fix the "login" bug', "R\u00e9sum\u00e9 tool", "C:\\work", "a\nb", "del\x7fchar", "tab\there"):
+            with self.subTest(text=text):
+                b = read("brief-general.json")
+                b["objective"] = "FAKE " + text
+                out = self.dir / "k1.json"
+                out.unlink(missing_ok=True)
+                p = self.route(self.write("k1-brief.json", b), decision_out=out)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                printed = p.stdout.split("Brief (spec-v2 §10.1):\n", 1)[1].split("\nDecision written:", 1)[0]
+                self.assertEqual(json.loads(printed), json.loads(out.read_text(encoding="utf-8"))["brief"])
+                self.assertTrue(all(" " <= ch <= "~" for ch in printed.replace("\n", "")), "printed Brief is printable ASCII")
+
+
 class GptRound2Routing(Base):
     """GPT review round 2 of 8173337 (routing side). Each test failed on 8173337."""
 
