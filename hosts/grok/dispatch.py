@@ -12,21 +12,33 @@ It refuses, before any request leaves and before any process starts, unless:
     same profile (a passed deadline or an expired fingerprint is refused);
   * the decision hash is not already in --ledger (replay is refused; the hash is
     recorded before the send, so a failed send still consumes it).
+
 The send runs as a child under hosts/grok/route.py supervise() (tools/host_watchdog.py
---cleanup-on-exit) and ignores proxy settings. The sending child loads the brief, policy
-and decision again and repeats every check above but the ledger, at the real time,
-immediately before its POST, and builds the payload itself from what it checked: time
-spent between the parent's check and the send cannot carry a passed deadline or an
-expired fingerprint through. Exit 0 sent, 3 refused, other non-zero the supervised send
-failed.
+--cleanup-on-exit) and ignores proxy settings. The child is an internal, single-use step,
+the same design as the real-mode dispatcher of #187: after reserving the decision hash, the
+parent writes the payload and an authorization (a random nonce, the decision hash, the
+hashes of the brief, policy and payload) into a fresh private directory (0700; files
+O_EXCL, 0600) and records it as issued in <ledger>.auth under a lock. The child accepts
+exactly `--send-child <auth.json>`, opens everything without following symlinks, checks
+ownership and modes, consumes the authorization atomically (single use, expiring), and
+then decides again itself at the real time (Gates 1-5, same profile, the decision already
+recorded as used), rebuilds the payload and requires it to equal the authorized one. Only
+then does it send. Replay protection therefore holds at the child boundary: a child
+started by hand, or a second child on the same authorization, sends nothing. What is left
+between the child's recheck and the POST is local work only (hash comparisons and the
+request object). Exit 0 sent, 3 refused, other non-zero the supervised send failed.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
+import hashlib
 import importlib.util
 import ipaddress
 import json
 import os
+import secrets
+import stat
 import sys
 import urllib.parse
 import urllib.request
@@ -36,6 +48,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DECISION_MAX_BYTES = 64 * 1024
 REFUSED = 3
+AUTH_SCHEMA = "holdshort-grok-dispatch-auth/1"
+AUTH_TTL_S = 600
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
 def _load(name: str, file: str):
@@ -66,49 +81,79 @@ def loopback_problem(url: str):
     return None
 
 
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _canon(obj) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+@contextlib.contextmanager
+def _flocked(path: Path):
+    try:
+        import fcntl
+    except ImportError as exc:
+        raise OSError("cross-process locking (fcntl.flock) is unavailable; refusing") from exc
+    fd = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT | O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _ledger_lines(path: Path) -> list[list[str]]:
+    try:
+        fd = os.open(path, os.O_RDONLY | O_NOFOLLOW)  # never through a symlink (OSError)
+    except FileNotFoundError:
+        return []
+    with os.fdopen(fd, "rb") as fh:
+        text = fh.read().decode("utf-8")
+    return [line.split() for line in text.splitlines() if line.strip()]
+
+
 def _ledger_has(path: Path, h: str) -> bool:
-    if not path.exists():
-        return False
-    return h in {line.strip() for line in path.read_text(encoding="utf-8").splitlines()}
+    return any(parts[:1] == [h] for parts in _ledger_lines(path))
+
+
+def _append_line(path: Path, line: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def _reserve(path: Path, h: str) -> bool:
     """Atomically check and record the decision hash. False when it was already used."""
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(fd, "r+", encoding="utf-8") as fh:
-        try:
-            import fcntl
-            fcntl.flock(fh, fcntl.LOCK_EX)
-        except ImportError:  # no flock on this platform: check-then-append, not atomic
-            pass
-        fh.seek(0)
-        if h in {line.strip() for line in fh.read().splitlines()}:
+    with _flocked(path):
+        if _ledger_has(path, h):
             return False
-        fh.write(h + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+        _append_line(path, h)
     return True
 
 
-def recheck(brief_path: Path, policy_path: Path, decision_path: Path, base_url: str):
-    """Every pre-send check but the ledger. Returns (brief, decision, None) or (None, None, reason).
+def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | None]:
+    """Return (brief, decision, None) when dispatch may proceed, else (None, None, reason).
 
-    Run by the parent before it reserves the decision hash, and by the sending child
-    immediately before its POST (gates.md binding item 3: recheck immediately before dispatch).
+    The child runs the same checks; for it the decision must already be recorded as used (by
+    the parent that issued its authorization) instead of being unused.
     """
     route, br = _load("grok_route", "route.py"), _load("grok_brief_route", "brief_route.py")
-    prob = loopback_problem(base_url)
+    prob = loopback_problem(args.base_url)
     if prob:
         return None, None, prob
-    policy, err = route.load_host_policy(policy_path)  # the one policy loader (route.py, shared with #184)
+    policy, err = route.load_host_policy(args.policy)  # the one policy loader (route.py)
     if policy is None:
         return None, None, err
     try:
-        brief = br.load_brief(brief_path)
+        brief = br.load_brief(args.brief)
     except br.BriefError as exc:
         return None, None, f"brief unusable (Gate 1): {exc}"
     try:
-        given = br.load_json_bounded(decision_path, "decision", DECISION_MAX_BYTES)
+        given = br.load_json_bounded(args.decision, "decision", DECISION_MAX_BYTES)
     except br.BriefError as exc:
         return None, None, f"no valid decision: {exc}"
     fresh = br.decide(brief, policy)  # blocks at Gate 1 (never raises) on a policy that cannot be hashed
@@ -131,20 +176,14 @@ def recheck(brief_path: Path, policy_path: Path, decision_path: Path, base_url: 
         return None, None, f"at the real time {stamp} the brief and policy decide blocked: Gate {f['gate']} ({f['name']}): {f['reason']}"
     if live["profile"] != given["profile"]:
         return None, None, f"at the real time {stamp} the decision would pick {live['profile']}, not {given['profile']} (stale)"
-    return brief, given, None
-
-
-def verify(args) -> tuple[dict | None, dict | None, str | None]:
-    """Return (brief, decision, None) when dispatch may proceed, else (None, None, reason)."""
-    brief, given, why = recheck(args.brief, args.policy, args.decision, args.base_url)
-    if why is not None:
-        return None, None, why
     try:
         used = _ledger_has(args.ledger, given["decision-sha256"])
     except (OSError, UnicodeError) as exc:
         return None, None, f"ledger unusable: {args.ledger}: {exc}"
-    if used:
+    if used and not child:
         return None, None, f"decision {given['decision-sha256']} was already used (replay refused)"
+    if child and not used:
+        return None, None, "decision was not recorded by an issuing parent"
     return brief, given, None
 
 
@@ -161,41 +200,172 @@ def payload_for(brief: dict, dec: dict) -> dict:
     }
 
 
+# ---- private, single-use hand-off between parent and child (as #187's real-mode dispatcher) ----
+
+def _write_private(path: Path, data: bytes) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _read_private(path: Path, limit: int = 4 * 1024 * 1024) -> bytes:
+    fd = os.open(path, os.O_RDONLY | O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600:
+            raise OSError(f"{path.name} is not a private regular file (0600, owned by this user)")
+        data = os.read(fd, limit + 1)
+        if len(data) > limit:
+            raise OSError(f"{path.name} is too large")
+        return data
+    finally:
+        os.close(fd)
+
+
+def _private_dir_problem(d: Path):
+    try:
+        st = os.lstat(d)
+    except OSError as exc:
+        return f"authorization directory unusable: {exc}"
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+        return "authorization directory is not a private directory (0700, owned by this user, not a symlink)"
+    return None
+
+
+def issue(args, dec: dict, body: dict, price=None) -> Path:
+    """Create the private directory, the hashed hand-off files and an issued, single-use authorization.
+    Called only after the decision hash was reserved in the ledger."""
+    args.state_dir.mkdir(parents=True, exist_ok=True)
+    nonce = secrets.token_hex(16)
+    priv = args.state_dir / f"dispatch-{nonce}"
+    os.mkdir(priv, 0o700)
+    os.chmod(priv, 0o700)
+    payload_bytes = _canon(body)
+    _write_private(priv / "payload.json", payload_bytes)
+    doc = {"schema": AUTH_SCHEMA, "nonce": nonce, "mode": "mock",
+           "created-at": datetime.now(timezone.utc).timestamp(), "ttl-s": AUTH_TTL_S,
+           "base-url": args.base_url, "brief": str(args.brief.resolve()), "policy": str(args.policy.resolve()),
+           "decision": str(args.decision.resolve()), "ledger": str(args.ledger.resolve()),
+           "brief-file-sha256": _sha(args.brief.read_bytes()), "policy-file-sha256": _sha(args.policy.read_bytes()),
+           "decision-sha256": dec["decision-sha256"], "payload-sha256": _sha(payload_bytes)}
+    auth_bytes = _canon(doc)
+    _write_private(priv / "auth.json", auth_bytes)
+    auth_ledger = args.ledger.with_name(args.ledger.name + ".auth")
+    with _flocked(auth_ledger):
+        _append_line(auth_ledger, f"issued {nonce} {dec['decision-sha256']} {_sha(auth_bytes)}")
+    return priv / "auth.json"
+
+
+def _consume(auth_ledger: Path, nonce: str, decision: str, auth_sha: str):
+    with _flocked(auth_ledger):
+        lines = _ledger_lines(auth_ledger)
+        if ["issued", nonce, decision, auth_sha] not in lines:
+            return "authorization was not issued by a dispatching parent"
+        if ["consumed", nonce] in lines:
+            return "authorization already used (single use)"
+        _append_line(auth_ledger, f"consumed {nonce}")
+    return None
+
+
+def child_verify(auth_path: Path):
+    """(args, brief, dec, body, None) when the child may send, else (None, None, None, None, reason)."""
+    none = (None,) * 4
+    priv = auth_path.parent
+    prob = _private_dir_problem(priv)
+    if prob:
+        return (*none, prob)
+    try:
+        auth_bytes = _read_private(auth_path, 64 * 1024)
+        auth = json.loads(auth_bytes)
+        if not isinstance(auth, dict) or auth.get("schema") != AUTH_SCHEMA or priv.name != f"dispatch-{auth.get('nonce')}":
+            return (*none, "not a dispatch authorization for this directory")
+        if auth.get("mode") != "mock":
+            return (*none, "this dispatcher sends to the loopback mock only")
+        ledger = Path(auth["ledger"])
+        prob = _consume(ledger.with_name(ledger.name + ".auth"), auth["nonce"], auth["decision-sha256"], _sha(auth_bytes))
+        if prob:
+            return (*none, prob)
+        age = datetime.now(timezone.utc).timestamp() - float(auth["created-at"])
+        if not (0 <= age <= min(float(auth["ttl-s"]), AUTH_TTL_S)):
+            return (*none, "authorization expired")
+        args = argparse.Namespace(base_url=auth["base-url"], brief=Path(auth["brief"]), policy=Path(auth["policy"]),
+                                  decision=Path(auth["decision"]), ledger=ledger)
+        if _sha(args.brief.read_bytes()) != auth["brief-file-sha256"] or _sha(args.policy.read_bytes()) != auth["policy-file-sha256"]:
+            return (*none, "brief or policy changed after the parent verified them")
+        # Gates 1-5 again at the real time, same profile, immediately before the send (gates.md binding item 3)
+        brief, dec, why = verify(args, child=True)
+        if why:
+            return (*none, why)
+        if dec["decision-sha256"] != auth["decision-sha256"]:
+            return (*none, "decision differs from the authorized one")
+        payload_bytes = _read_private(priv / "payload.json")
+        if _sha(payload_bytes) != auth["payload-sha256"]:
+            return (*none, "payload changed after authorization")
+        body = payload_for(brief, dec)
+        if _canon(body) != payload_bytes:
+            return (*none, "payload differs from the one rebuilt from the verified brief, policy and decision")
+        return args, brief, dec, body, None
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return (*none, f"authorization unusable: {type(exc).__name__}: {exc}")
+
+
+REFUSAL_FILE = "child-refusal.json"
+
+
+def _report_refusal(priv: Path, why: str) -> None:
+    """Tell the parent why the child refused: the supervisor passes on neither its exit code nor its output.
+    Written only into a verified private directory, never over an existing file, and never as response.json:
+    a concurrent child refused on the same authorization must not take the sending child's response file."""
+    if _private_dir_problem(priv):
+        return
+    try:
+        _write_private(priv / REFUSAL_FILE, json.dumps({"refused-in-child": why}).encode("utf-8"))
+    except OSError:
+        pass
+
+
+def _child_refusal(priv: Path):
+    """The child's refusal, only when no child sent (there is no response.json)."""
+    if (priv / "response.json").exists():
+        return None
+    try:
+        r = json.loads((priv / REFUSAL_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    why = r.get("refused-in-child") if isinstance(r, dict) else None
+    return why if isinstance(why, str) else None
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None  # never follow a redirect: the next hop would bypass loopback_problem()
 
 
 def send_child(argv) -> int:
-    """The sending step. It re-decides at the real time on the same brief, policy and decision
-    immediately before the POST and sends only the payload it builds from what it checked."""
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--send-child", action="store_true", required=True)
-    ap.add_argument("--brief", type=Path, required=True)
-    ap.add_argument("--policy", type=Path, required=True)
-    ap.add_argument("--decision", type=Path, required=True)
-    ap.add_argument("--base-url", required=True)
-    ap.add_argument("--response-out", type=Path, required=True)
-    a = ap.parse_args(argv)
-    brief, dec, why = recheck(a.brief, a.policy, a.decision, a.base_url)
-    if why is not None:
-        print(f"REFUSED in child: {why}", flush=True)
-        print("No request sent.", flush=True)
-        # the supervisor does not pass the child's exit code or output through: the response file carries it
-        a.response_out.write_text(json.dumps({"refused-in-child": why}), encoding="utf-8")
+    if len(argv) != 2 or argv[0] != "--send-child":
+        print("REFUSED in child: the child accepts exactly --send-child <auth.json> from a dispatching parent; "
+              "nothing sent", file=sys.stderr)
         return REFUSED
-    data = json.dumps(payload_for(brief, dec), indent=2).encode("utf-8")
-    req = urllib.request.Request(a.base_url.rstrip("/") + "/v1/chat/completions", data=data,
+    auth_path = Path(argv[1])
+    args, brief, dec, body, why = child_verify(auth_path)
+    if why:
+        print(f"REFUSED in child: {why}; nothing sent", file=sys.stderr)
+        _report_refusal(auth_path.parent, why)
+        return REFUSED
+    response = auth_path.parent / "response.json"
+    req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy
     try:
         with opener.open(req, timeout=10) as resp:
-            body = resp.read(1024 * 1024)
+            data = resp.read(1024 * 1024)
             status = resp.status
     except OSError as exc:
-        a.response_out.write_text(json.dumps({"error": str(exc)}), encoding="utf-8")
+        _write_private(response, json.dumps({"error": str(exc)}).encode())
         return 5
-    a.response_out.write_bytes(body)
+    _write_private(response, data)
     return 0 if status == 200 else 5
 
 
@@ -209,39 +379,33 @@ def main(argv=None) -> int:
     ap.add_argument("--decision", type=Path, required=True)
     ap.add_argument("--base-url", required=True, help="http://127.0.0.1:<port> of hosts/grok/mock_xai.py (no default)")
     ap.add_argument("--ledger", type=Path, required=True, help="used decision hashes, one per line")
-    ap.add_argument("--state-dir", type=Path, required=True, help="watchdog state, payload and response files")
+    ap.add_argument("--state-dir", type=Path, required=True, help="watchdog state and the private hand-off directories")
     ap.add_argument("--timeout", type=int, default=30)
     args = ap.parse_args(argv)
 
-    brief, dec, why = verify(args)
-    if why is None and not _reserve(args.ledger, dec["decision-sha256"]):
-        why = f"decision {dec['decision-sha256']} was already used (replay refused)"
+    try:
+        brief, dec, why = verify(args)
+        if why is None and not _reserve(args.ledger, dec["decision-sha256"]):
+            why = f"decision {dec['decision-sha256']} was already used (replay refused)"
+    except OSError as exc:
+        why = f"{type(exc).__name__}: {exc}"
     if why is not None:
         print(f"REFUSED: {why}")
         print("No request sent; no process started.")
         return REFUSED
 
     route = _load("grok_route", "route.py")
-    args.state_dir.mkdir(parents=True, exist_ok=True)
-    payload = args.state_dir / "payload.json"
-    response = args.state_dir / "response.json"
-    payload.write_text(json.dumps(payload_for(brief, dec), indent=2), encoding="utf-8")  # the record; the child rebuilds it
-    response.unlink(missing_ok=True)  # a stale response from an earlier run must not be read as this one's
+    auth = issue(args, dec, payload_for(brief, dec))
     print(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} (MOCK only)", flush=True)
-    rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child",
-                          "--brief", str(args.brief.absolute()), "--policy", str(args.policy.absolute()),
-                          "--decision", str(args.decision.absolute()),
-                          "--base-url", args.base_url, "--response-out", str(response)],
+    rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(auth)],
                          f"grok-dispatch-{dec['task-id']}", args.state_dir / "watchdog-state.json", args.timeout)
+    response = auth.parent / "response.json"
+    refused = _child_refusal(auth.parent)
+    if refused is not None:
+        print(f"REFUSED in the sending child, immediately before the send: {refused}")
+        print("No request sent (the decision hash stays recorded as used).")
+        return REFUSED
     if rc != 0:
-        try:
-            refused = json.loads(response.read_text(encoding="utf-8")).get("refused-in-child")
-        except (OSError, ValueError, AttributeError):
-            refused = None
-        if isinstance(refused, str):
-            print(f"REFUSED in the sending child, immediately before the send: {refused}")
-            print("No request sent (the decision hash stays recorded as used).")
-            return REFUSED
         print(f"Supervised send failed: rc={rc}")
         return rc
     try:
