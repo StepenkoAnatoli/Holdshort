@@ -219,8 +219,10 @@ opt-in OpenRouter real mode described below.
    - Calibration has no brief and no Gate 1. It runs only through
      `calibrate66.py`, the trusted launcher of the opt-in calibration protocol
      described above. It sends the key to OpenRouter with the protocol's task
-     prompts and with `GET /key` (the provider-side limit check), and reads
-     prices from `GET /models` and `/endpoints` without the key.
+     prompts. By default it also uses authenticated `GET /key` to check the
+     provider-side spending limit; `--allow-no-provider-limit` skips that check
+     (and that request) and relies on the local ledger instead. Prices come
+     from `GET /models` and `GET /models/{id}/endpoints`, without the key.
 5. Record decisions/outcomes per `spec-v2.md`.
 
 ## Files

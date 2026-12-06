@@ -161,22 +161,40 @@ class GenericHostSmoke(unittest.TestCase):
         # H3: openrouter.py only requests provider.only=xai; a reply from another provider is detected, not prevented
         self.assertNotIn("routed to xAI's own endpoints)", readme)
         self.assertIn("requested from xAI's own endpoints only", readme)
-        # H2: calibration also sends the key to OpenRouter's GET /key, and reads prices without it
-        self.assertIn("GET /key", readme)
+        # H2: calibration also sends the key to OpenRouter's GET /key, and reads prices without it.
+        # GPT review of 1237f9e: that check is skipped with --allow-no-provider-limit; name the real paths.
+        self.assertIn("By default it also uses authenticated `GET /key`", readme)
+        self.assertIn("`--allow-no-provider-limit` skips that check", readme)
+        self.assertIn("`GET /models/{id}/endpoints`", readme)
         # H4: real mode also needs "FAKE": false, which the shape list must name
         self.assertIn('`"FAKE": false` for real mode', readme)
         # H5: route-via is a label only
         self.assertIn("`route-via` is a label", readme)
         self.assertIn("route-via is a label", policy["notes"])
-        # the code facts the docs state, checked in the code rather than only as text
+        # the code facts the docs state, checked in the code rather than only as text. Every module under
+        # hosts/grok is parsed and each READ of these keys is collected: x.get("k"), x["k"] (load) and
+        # "k" in x, with any quoting. Dict-literal keys are writes (route.py prints human_gate "none";
+        # the generator writes all three) and are not reads. A key built at run time would escape this.
+        import ast
+        keys = ("human_gate", "route-via", "isolation_lower_bound")
         grok = ROOT / "hosts" / "grok"
-        for f in grok.glob("*.py"):
-            src = f.read_text(encoding="utf-8")
-            if f.name != "openrouter_run_policy.py":  # the generator writes these keys; nothing reads them
-                self.assertNotIn('"human_gate")', src, f.name)
-                self.assertNotIn('"route-via")', src, f.name)
-            if f.name not in ("route.py", "openrouter_run_policy.py"):
-                self.assertNotIn("isolation_lower_bound", src, f.name)
+        reads = {k: set() for k in keys}
+        for f in sorted(grok.rglob("*.py")):
+            rel = f.relative_to(grok).as_posix()
+            for node in ast.walk(ast.parse(f.read_text(encoding="utf-8"), str(f))):
+                hit = None
+                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+                        and node.args and isinstance(node.args[0], ast.Constant)):
+                    hit = node.args[0].value
+                elif (isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load)
+                        and isinstance(node.slice, ast.Constant)):
+                    hit = node.slice.value
+                elif (isinstance(node, ast.Compare) and isinstance(node.left, ast.Constant)
+                        and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops)):
+                    hit = node.left.value
+                if hit in reads:
+                    reads[hit].add(rel)
+        self.assertEqual(reads, {"human_gate": set(), "route-via": set(), "isolation_lower_bound": {"route.py"}})
 
     def test_grok_supervise_demo_runs_a_local_command_without_dispatching(self):
         proc = subprocess.run(
