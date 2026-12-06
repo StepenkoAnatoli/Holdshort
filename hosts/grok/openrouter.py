@@ -51,6 +51,7 @@ import re
 import socket
 import stat
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -94,7 +95,77 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_CALL = threading.local()  # .sockets: the sockets opened by the chat() call running in this thread
+_CALL = threading.local()  # .deadline: the _Deadline of the chat() call running in this thread, or None
+
+
+class _Deadline:
+    """One chat() call's overall deadline. Registration and expiry take the same lock, so a socket is either shut down
+    by expire() or registered after it and shut down at once; it is never left open past the deadline."""
+
+    def __init__(self, seconds: float):
+        self.at = time.monotonic() + seconds
+        self.lock = threading.Lock()
+        self.sockets = []
+        self.expired = False
+
+    def expire(self):
+        with self.lock:
+            self.expired = True
+            socks = list(self.sockets)
+        for sock in socks:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def register(self, sock) -> bool:
+        with self.lock:
+            if not self.expired:
+                self.sockets.append(sock)
+                return True
+        try:
+            sock.close()
+        except OSError:
+            pass
+        return False
+
+
+def _deadline_connect(create, call: _Deadline, args, kwargs):
+    """create(*args, **kwargs) (DNS lookup plus TCP connect) bounded by the call's deadline. It runs in a worker
+    thread; when the deadline passes first, the worker is abandoned and a socket it returns later is closed unused,
+    so no request is ever sent on it (GPT review of 5184083)."""
+    remaining = call.at - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("overall deadline passed before connecting")
+    box, lock = {}, threading.Lock()
+
+    def work():
+        try:
+            sock = create(*args, **kwargs)
+        except BaseException as exc:
+            with lock:
+                box["error"] = exc
+            return
+        with lock:
+            if box.get("abandoned"):
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                return
+            box["sock"] = sock
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(remaining)
+    with lock:
+        if "sock" not in box and "error" not in box:
+            box["abandoned"] = True
+            raise TimeoutError("overall deadline passed while connecting")
+    if "error" in box:
+        raise box["error"]
+    if not call.register(box["sock"]):
+        raise TimeoutError("overall deadline passed while connecting")
+    return box["sock"]
 
 
 class _Tracked:
@@ -107,11 +178,10 @@ class _Tracked:
         create = self._create_connection
 
         def tracked(*ca, **ck):
-            sock = create(*ca, **ck)
-            live = getattr(_CALL, "sockets", None)
-            if live is not None:
-                live.append(sock)
-            return sock
+            call = getattr(_CALL, "deadline", None)
+            if call is None:
+                return create(*ca, **ck)
+            return _deadline_connect(create, call, ca, ck)
         self._create_connection = tracked
 
 
@@ -840,18 +910,11 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
     status, parsed, error = None, None, None
     # one deadline for the whole call: at `timeout` seconds the call's sockets are shut down, so a reply dripped slowly
     # enough to reset every per-read timeout still ends here, settled at the worst case (coordinator's measured H10)
-    live, expired = [], threading.Event()
-
-    def expire():
-        expired.set()
-        for sock in list(live):
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-    timer = threading.Timer(timeout, expire)
+    # (connection set-up included: GPT review of 5184083)
+    call = _Deadline(timeout)
+    timer = threading.Timer(timeout, call.expire)
     timer.daemon = True
-    _CALL.sockets = live
+    _CALL.deadline = call
     timer.start()
     try:
         with OPENER_FACTORY().open(req, timeout=timeout) as resp:
@@ -868,8 +931,8 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
         error = f"{type(exc).__name__}: {exc}"
     finally:
         timer.cancel()
-        _CALL.sockets = None
-    if expired.is_set() and (parsed is None or error):
+        _CALL.deadline = None
+    if (call.expired or time.monotonic() >= call.at) and (parsed is None or error):
         parsed = None
         error = f"overall deadline of {timeout:g} s passed before the reply was complete" + (f" ({error})" if error else "")
     error = _redact(error)

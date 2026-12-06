@@ -23,9 +23,11 @@ opt-in OpenRouter real mode described below.
   from a successful reply before it is returned or written).
   The watchdog `--timeout` defaults to, and
   must be at least, 330 s (`chat()` waits up to 300 s for a reply; that is one
-  deadline for the whole call, not per socket read: at 300 s the call's sockets
-  are shut down, so a reply dripped slowly cannot outlast the watchdog, and the
-  call settles at its worst case). Redirects are
+  deadline for the whole call, connection set-up included, not per socket read:
+  a DNS lookup or TCP connect still running at the deadline is abandoned and
+  its socket closed unused, and at 300 s the call's sockets are shut down, so
+  nothing is sent after the deadline, a reply dripped slowly cannot outlast
+  the watchdog, and the call settles at its worst case). Redirects are
   never followed (the key stays on openrouter.ai). Every mock-mode check still applies. In
   addition, `max_tokens` is set so the worst case fits the decision's
   reservation, and the call is refused when that worst case plus the user's

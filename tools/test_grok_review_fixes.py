@@ -1711,5 +1711,73 @@ class H10_OverallDeadline(Base):
                 self.assertTrue(r["settled"])
 
 
+class GPT10_ReviewOf5184083(Base):
+    """GPT review of 5184083: the overall deadline did not cover connection establishment (DNS + TCP connect)."""
+
+    def _answering_server(self):
+        import socket as _s
+        import threading as _t
+        srv = _s.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        got = []
+
+        def serve():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(2)
+                try:
+                    data = conn.recv(65536)
+                except OSError:
+                    data = b""
+                got.append(data)
+                if data:
+                    body = json.dumps(reply()).encode()
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                                 + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        th = _t.Thread(target=serve, daemon=True)
+        th.start()
+        self.addCleanup(lambda: (srv.close(), th.join(5)))
+        return srv.getsockname()[1], got
+
+    def test_f1_a_connection_completing_after_the_deadline_sends_nothing(self):
+        import socket as _s
+        OR = load("openrouter.py")
+        port, got = self._answering_server()
+        OR.OPENROUTER_BASE = f"http://127.0.0.1:{port}/api/v1"
+        OR.OPENER_FACTORY = OR._opener
+        real = _s.create_connection
+
+        def slow_connect(*a, **k):  # DNS or TCP connect that finishes only after the 1 s deadline
+            time.sleep(2.5)
+            return real(*a, **k)
+        _s.create_connection = slow_connect
+        try:
+            t0 = time.monotonic()
+            r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                        ledger=self.spend, request_log=self.log, kind="t", label="t", timeout=1.0)
+            elapsed = time.monotonic() - t0
+        finally:
+            _s.create_connection = real
+        time.sleep(2.5)  # let the late connect finish: it must not send the request then either
+        self.assertEqual([g for g in got if g], [], "the request was sent after the overall deadline")
+        self.assertLess(elapsed, 2.0, f"chat() waited {elapsed:.1f} s for a connect past its 1 s deadline")
+        self.assertEqual(r["cost-micro"], r["worst-case-micro"])
+        self.assertIn("deadline", r["error"] or "")
+
+    def test_f1_control_a_prompt_connection_still_gets_the_reply(self):
+        OR = load("openrouter.py")
+        port, got = self._answering_server()
+        OR.OPENROUTER_BASE = f"http://127.0.0.1:{port}/api/v1"
+        OR.OPENER_FACTORY = OR._opener
+        r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                    ledger=self.spend, request_log=self.log, kind="t", label="t", timeout=5.0)
+        self.assertEqual((r["status"], r["error"]), (200, None))
+        self.assertEqual(OR.content_of(r["response"]), OR.content_of(reply()))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
