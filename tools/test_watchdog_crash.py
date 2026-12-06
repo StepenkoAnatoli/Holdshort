@@ -1584,11 +1584,13 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             for name in names:
                 if name.isdigit():
                     try:
-                        # The state, the thread count and the session, from one read of /proc/<pid>/status, so of one
-                        # task: read from stat and then from status, they could be two. A process whose main thread
-                        # had ended (stat Z) had its last other thread exec between the reads; the exec moved that
-                        # thread onto the process's pid, status then gave "Threads: 1", and the process, running the
-                        # new program, read as gone, with no pid given out (the break test of 71dbfc5, H4).
+                        # The state, the thread count and the session, from one read of /proc/<pid>/status, so from
+                        # one task's record (the kernel prints each field as it reads it: one record, not an atomic
+                        # snapshot of the three): read from stat and then from status, they could be of two tasks. A
+                        # process whose main thread had ended (stat Z) had its last other thread exec between the
+                        # reads; the exec moved that thread onto the process's pid, status then gave "Threads: 1",
+                        # and the process, running the new program, read as gone, with no pid given out (the break
+                        # test of 71dbfc5, H4).
                         # A process whose main thread ended alone reads Z while another thread runs on: it is live
                         # while it has another (the break test of 3667ff0, H1). Threads is the kernel's own count of
                         # the process's threads not yet released, the ended main thread included, so 1 means none
@@ -1601,6 +1603,12 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                         state = fields[b"State"].split()[0]
                         session = int(fields[b"NSsid"].split()[0])
                         threads = int(fields[b"Threads"].split()[0])
+                        # a count below 1 is no count a process can have, except one already released (X, dead): such
+                        # a record is unreadable, never a sign the process is gone. One that read "Z" and "-1" (as a
+                        # policy rewriting the record could give) took a live process for gone, and B3 passed (GPT's
+                        # twenty-seventh review)
+                        if threads < 1 and state != b"X":
+                            raise ValueError(f"/proc/{name}/status gives Threads {threads}")
                         live = (session == sid or int(name) in seen) and (state not in (b"Z", b"X") or threads > 1)
                     except (FileNotFoundError, ProcessLookupError):  # gone meanwhile
                         continue
