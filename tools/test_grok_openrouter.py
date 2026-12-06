@@ -432,6 +432,32 @@ class RealDispatch(Base):
         self.assertEqual(D.send_child(["--send-child", str(auth)]), 3, "single use")
         self.assertEqual(len(rec.calls), 1)
 
+    def test_p9_the_real_child_rechecks_at_the_real_time_and_sends_nothing_when_stale(self):
+        # GPT round 1 on #185, item 5, ported to the real-mode child: the parent's check passed earlier (skipped here),
+        # the deadline has passed since; the child alone must refuse before chat(): no request, no reservation
+        D = load("grok_dispatch_t9", "dispatch.py")
+        OR = D._load("grok_openrouter", "openrouter.py")
+        OR.TEST_STATE_ROOT = self.state_root
+        self.ledger.parent.mkdir(parents=True)
+        os.chmod(self.ledger.parent, 0o700)  # this user's private state directory, as the parent's verify() makes it
+        rec = Recorder(payload=ok_payload(model="mock-grok-FAKE"))
+        OR.OPENER_FACTORY = rec.factory
+        now = datetime.datetime.now(datetime.timezone.utc)
+        stamp = lambda h: (now + datetime.timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        bp, pp, dp, dec = self.decided(self.brief(now=stamp(-3), deadline=stamp(-1)), self.real_policy())
+        self.assertEqual(dec["route"], "delegate", "decided on the brief's clock")
+        args = SimpleNamespace(real_openrouter=True, base_url=REAL_BASE, spend_ledger=self.spend, request_log=self.log,
+                               policy=pp, brief=bp, decision=dp, ledger=self.ledger, state_dir=self.dir / "state",
+                               policy_doc=json.loads(pp.read_text()))
+        body, price, why = D.real_plan(args, json.loads(bp.read_text()), dec, live_check=False)
+        self.assertIsNone(why)
+        self.assertTrue(D._reserve(self.ledger, dec["decision-sha256"]))
+        auth = D.issue(args, dec, body, price)
+        self.assertEqual(D.send_child(["--send-child", str(auth)]), 3)
+        self.assertEqual(rec.calls, [], "the real child sent after its recheck failed")
+        self.assertFalse(self.spend.exists() and self.spend.read_text().strip(), "spend was reserved")
+        self.assertIn("deadline expired", json.loads((auth.parent / "response.json").read_text())["refused-in-child"])
+
 
 class Helpers(Base):
     def test_q1_run_policy_refuses_the_repo_and_qualifies_only_measured_passes(self):

@@ -165,7 +165,9 @@ class Base(unittest.TestCase):
         live_profile_dates(p, self._today)
         p["authorization"]["destinations"] = ["openrouter (transport)", "xai (provider)"]
         p["authorization"]["scope"]["workspaces"] = [str(self.ws)]
-        p["prices"] = {"source": "test", "fetched-at": now_iso(-60), MODEL: dict(PRICE)}
+        # the lead-direct profile keeps its price: Gate 5 compares every delegate against direct in the lead
+        p["prices"] = {"source": "test", "fetched-at": now_iso(-60), MODEL: dict(PRICE),
+                       "lead-grok-FAKE": p["prices"]["lead-grok-FAKE"]}
         p["allowances"].update({"stop-at-usd": 4.5, "cash-cap-per-task-usd": 0.5})
         p["profiles"][0]["request-params"] = {"reasoning": {"effort": "low"}, "temperature": 0}
         return p
