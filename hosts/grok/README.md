@@ -4,8 +4,10 @@ Skeleton for integrating Holdshort into a host that routes tasks to Grok
 models. Per the owner's provider decision, real calls go only through
 OpenRouter (model slugs such as `x-ai/grok-4.20` and `x-ai/grok-4.7`,
 requested from xAI's own endpoints only, with no fallback; a reply that
-reports another model or provider is recorded and settled at the worst case,
-not counted as a success); nothing here calls the xAI API directly.
+reports another model or provider is recorded as an identity mismatch and not
+counted as a success, and the spend ledger books it at the reservation's
+worst case, computed from xAI prices, even when the reply reports a higher
+cost); nothing here calls the xAI API directly.
 
 This is a starting point only. The policy and tools live in `skills/` and
 `tools/`; this adapter shows where to wire model calls, billing, and

@@ -161,6 +161,10 @@ class GenericHostSmoke(unittest.TestCase):
         # H3: openrouter.py only requests provider.only=xai; a reply from another provider is detected, not prevented
         self.assertNotIn("routed to xAI's own endpoints)", readme)
         self.assertIn("requested from xAI's own endpoints only", readme)
+        # GPT review of 8b0b1a7: openrouter.settlement() books an identity-mismatched reply at the reserved
+        # worst case even when the reply reports a higher cost, so the README must not promise a worst-case bound
+        self.assertNotIn("recorded and settled at the worst case", readme)
+        self.assertIn("even when the reply reports a higher cost", readme)
         # H2: calibration also sends the key to OpenRouter's GET /key, and reads prices without it.
         # GPT review of 1237f9e: that check is skipped with --allow-no-provider-limit; name the real paths.
         self.assertIn("By default it also uses authenticated `GET /key`", readme)
@@ -241,13 +245,13 @@ class GenericHostSmoke(unittest.TestCase):
             if path == "/models":
                 return {"data": [{"id": "x-ai/m", "pricing": {"prompt": "0.000002", "completion": "0.00001"}}]}
             return {"data": {"endpoints": [ep]}}
+        from unittest import mock
         real_get_json = orm._get_json
-        orm._get_json = fake_get_json
-        orm.live_prices(["x-ai/m"])
+        with mock.patch.object(orm, "_get_json", fake_get_json):
+            orm.live_prices(["x-ai/m"])
         self.assertEqual(calls, [("/models", False), ("/models/x-ai/m/endpoints", False)])
         # break test of 179eb20 (H4): and _get_json itself sends no Authorization header when auth=False.
         # A dummy key is set so that a _get_json which ignored auth would add it; the real key is never read.
-        from unittest import mock
         sent = []
 
         class _Resp:
@@ -264,8 +268,8 @@ class GenericHostSmoke(unittest.TestCase):
             def open(self, req, timeout):
                 sent.append((req.full_url, dict(req.header_items())))
                 return _Resp()
-        orm.OPENER_FACTORY = _Opener
-        with mock.patch.dict(os.environ, {orm.KEY_ENV: "dummy-not-a-key"}):
+        with mock.patch.object(orm, "OPENER_FACTORY", _Opener), \
+                mock.patch.dict(os.environ, {orm.KEY_ENV: "dummy-not-a-key"}):
             real_get_json("/models", auth=False)
             real_get_json("/key", auth=True)
         self.assertEqual([url for url, _ in sent], [orm.OPENROUTER_BASE + "/models", orm.OPENROUTER_BASE + "/key"])
