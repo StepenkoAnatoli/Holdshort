@@ -73,7 +73,9 @@ opt-in OpenRouter real mode described below.
     - it rebuilds the payload and requires it to match the authorized sha256;
     - it takes the price and stop-at from the policy, never from arguments.
   - **Money.** Amounts are integer microdollars (Decimal, rounded up).
-    - Worst cases assume prices 25% above the bound.
+    - Worst cases assume prices 25% above the bound. The bound covers every
+      price tier and any fixed per-request charge (`pricing.request`), which is
+      also part of the worst case and of a token-priced settlement.
     - The policy's price snapshot must be under 24 h old, and a live price
       fetched just before dispatch must not exceed it. If either cannot be
       established, the dispatch is refused.
@@ -104,7 +106,7 @@ opt-in OpenRouter real mode described below.
 - **Real-run helpers (operator tools, not run by the regression gate):**
   - `openrouter_run_policy.py`: writes an untracked run policy outside the
     repo. It holds live prices (the dearest xAI endpoint as the bound, conditional
-    tiers such as long-context prices included, with a
+    tiers such as long-context prices and any fixed per-request charge included, with a
     fetched-at stamp), profiles that get the category only when that
     calibration says `smoke-qualified` (`qualification-level` records it),
     authorization text supplied by the operator, and the remaining budget as

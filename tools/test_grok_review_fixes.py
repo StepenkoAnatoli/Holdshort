@@ -853,5 +853,65 @@ class GPT1_ReviewOfF07cc92(Base):
                 f.unlink()
 
 
+class GPT2_ReviewOfDe8987a(Base):
+    """GPT review of de8987a: a per-request charge (pricing.request) was not in the reservation."""
+
+    def models_api(self, model_pricing, endpoint_pricing):
+        def get_json(path, auth, timeout=30):
+            if path == "/models":
+                return {"data": [{"id": MODEL, "pricing": model_pricing}]}
+            return {"data": {"endpoints": [{"tag": "xai", "pricing": endpoint_pricing}]}}
+        return get_json
+
+    def test_g5_a_request_charge_is_part_of_the_bound(self):
+        OR = load("openrouter.py")
+        base = {"prompt": "0.000001", "completion": "0.000002", "request": "0", "image": "0"}
+        for label, mp, ep in (("model", dict(base, request="0.10"), base), ("endpoint", base, dict(base, request="0.10")),
+                              ("override", dict(base, overrides=[{"request": "0.10"}]), base)):
+            with self.subTest(label):
+                OR._get_json = self.models_api(mp, ep)
+                got = OR.live_prices([MODEL])[MODEL]
+                self.assertEqual(got.get("request-usd"), 0.1)
+                self.assertGreaterEqual(OR.worst_case_micro(2100, 2000, got), 125_000,
+                                        "a $0.10 per-request charge is not in the worst case")
+
+    def test_g5_dearer_reasoning_or_cache_write_prices_raise_the_bound(self):
+        OR = load("openrouter.py")
+        base = {"prompt": "0.000001", "completion": "0.000002"}
+        OR._get_json = self.models_api(dict(base, internal_reasoning="0.000009", input_cache_write="0.000003"), base)
+        got = OR.live_prices([MODEL])[MODEL]
+        self.assertEqual((got["input-per-mtok"], got["output-per-mtok"]), (3.0, 9.0))
+
+    def test_g5_an_unreadable_request_charge_fails_closed(self):
+        OR = load("openrouter.py")
+        for bad in ("nan", "-1", "x", [1]):
+            with self.subTest(bad=bad):
+                OR._get_json = self.models_api({"prompt": "0.000001", "completion": "0.000002", "request": bad},
+                                               {"prompt": "0.000001", "completion": "0.000002"})
+                with self.assertRaises((ValueError, TypeError)):
+                    OR.live_prices([MODEL])
+        for bad in (-1, float("nan"), True, "0.1"):
+            with self.subTest(snapshot=bad):
+                with self.assertRaises(OR.BudgetError):
+                    OR.worst_case_micro(10, 10, dict(PRICE, **{"request-usd": bad}))
+
+    def test_g5_a_live_request_charge_above_the_snapshot_refuses(self):
+        OR = load("openrouter.py")
+        OR.live_prices = lambda ids: {MODEL: dict(PRICE, **{"request-usd": 0.1})}
+        self.assertIn("request-usd", OR.live_price_problem(MODEL, dict(PRICE)) or "")
+        self.assertIsNone(OR.live_price_problem(MODEL, dict(PRICE, **{"request-usd": 0.1})))
+
+    def test_g5_chat_reserves_and_settles_the_request_charge(self):
+        OR = load("openrouter.py")
+        price = dict(PRICE, **{"request-usd": 0.1})
+        usage = {"prompt_tokens": 10, "completion_tokens": 10}          # no usage.cost: tokens x price
+        OR.OPENER_FACTORY = Recorder(payload=reply(usage=usage)).factory
+        r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, price,
+                    ledger=self.spend, request_log=self.log, kind="t", label="t")
+        self.assertGreaterEqual(r["worst-case-micro"], 125_000)
+        self.assertGreaterEqual(r["cost-micro"], 100_000, "settlement left out the request charge")
+        self.assertLessEqual(r["cost-micro"], r["worst-case-micro"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
