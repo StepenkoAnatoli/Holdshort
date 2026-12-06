@@ -808,7 +808,15 @@ def _content_file(out: Path, content: str):
     return out
 
 
+CONTENT_FILES = ("response-content.txt", INCOMPLETE_CONTENT, "response-content.UNVERIFIED.txt")
+
+
 def report_real(args, rc: int, response: Path) -> int:
+    # content files belong to the last real dispatch only: an earlier decision's response-content.txt must not sit
+    # beside this one's failure, where apply_files.py would take it (break test of 3d215f8, H8)
+    for name in CONTENT_FILES:
+        with contextlib.suppress(OSError):  # missing, or not a file (a directory: EISDIR, EPERM on macOS)
+            (args.state_dir / name).unlink()
     try:
         r = json.loads(response.read_text(encoding="utf-8"))
         if not isinstance(r, dict):
@@ -835,7 +843,7 @@ def report_real(args, rc: int, response: Path) -> int:
     # identity, and the call settled in the spend ledger
     ok = (settled and r["status"] == 200 and r.get("identity-ok") is True
           and success_content(r.get("response")) is not None)
-    out = _content_file(args.state_dir / ("response-content.txt" if ok else "response-content.UNVERIFIED.txt"), content)
+    out = _content_file(args.state_dir / CONTENT_FILES[0 if ok else 2], content)
     print(shown(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
           f"identity {'ok' if r.get('identity-ok') else 'NOT the requested model/provider'}, tokens {r['prompt-tokens']}+"
           f"{r['completion-tokens']} (reasoning {r['reasoning-tokens']}), cost ${r['cost-usd']:.6f} ({r['cost-source']}); "

@@ -1591,6 +1591,21 @@ class BT_BreakTestOf3d215f8(Base):
         self.assertFalse((self.dir / "state" / "response-content.txt").exists())
         self.assertTrue((self.dir / "state" / "response-content.UNVERIFIED.txt").exists())
 
+    def test_h8_a_failed_dispatch_leaves_no_earlier_success_content_beside_it(self):
+        # an INCOMPLETE or UNVERIFIED dispatch left an earlier decision's response-content.txt in the state dir,
+        # where apply_files.py would take it
+        bp, pp, dp, _ = self.decided()
+        rc1, *_ = self.dispatch(bp, pp, dp)
+        self.assertEqual(rc1, 0, self.out)
+        for i, finish in enumerate(("length", "content_filter")):
+            with self.subTest(finish=finish):
+                self.assertTrue((self.dir / "state" / "response-content.txt").exists() or i > 0)
+                doc = reply()
+                doc["choices"][0]["finish_reason"] = finish
+                bp, pp, dp, _ = self.decided(self.brief(estimatedTokens=16001 + i))
+                rc, *_ = self.dispatch(bp, pp, dp, rec=Recorder(payload=doc))
+                self.assertIn(rc, (5, 7), self.out)
+                self.assertFalse((self.dir / "state" / "response-content.txt").exists())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

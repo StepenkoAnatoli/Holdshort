@@ -119,6 +119,9 @@ opt-in OpenRouter real mode described below.
       `reasoning.max_tokens` at or above `max_tokens` is refused.
     - A wrong-identity HTTP 200 is not a successful dispatch; its content goes
       to `response-content.UNVERIFIED.txt`.
+    - Each real dispatch first removes the three `response-content*.txt`
+      files from its state directory, so `response-content.txt` is there only
+      when the last real dispatch succeeded.
     - A reply cut off at `max_tokens` (`finish_reason: "length"`) is not a
       success (owner decision). Its true cost is settled as reported. The
       child exits 7, its content goes to
