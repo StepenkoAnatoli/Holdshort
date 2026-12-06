@@ -40,6 +40,22 @@ real bill is lower than the booked figure.
 **Protocol v9 and F3 (what changed for the calibration).** `PROTOCOL-66.json` is now version 9. F3's outcome rule: if the trusted runner produces no final record **after a test class or test has started** (it was stalled on candidate data, for example a set of 300000 ints that all hash to 0), the attempt is a **model-failure**, or a **security-failure** if the candidate had already broken the protocol (an authenticated progress record says so). A runner failure **before any test began** stays `invalid-run`. This matters for cost: such an attempt is now a counted miss, not an `invalid-run` that voids the whole model. The expected cost does not change.
 The pin is `calibrate66.PROTOCOL_66_SHA256`: read it from the head being run, with `grep PROTOCOL_66_SHA256 hosts/grok/calibrate66.py` (on `5219f8d`: `f104b6ea…5666a`; v9 was re-pinned in place when review 8 changed the pinned files, so `1d243189…` from `70c6ba3` is obsolete). `calibrate66.py` refuses to start if the protocol file or any execution-path file differs from the pin, so a stale runbook cannot start a run on the wrong bytes.
 
+**Budget (the owner's guidance, verbatim: "Try to keep up to 5$ but it's ok if we up over to 10").**
+- Total paid spend across both accounts **aims for $5.00 or less; $10.00 is the absolute maximum.** Going past $5.00 is the owner's call each time, never a default.
+- **Each account keeps its own ledger cap; the owner chose separate caps, not a joint cap.** OpenRouter: $5.00 hard, $4.50 stop-at (`HARD_CAP_USD`, `STOP_AT_USD` in `openrouter.py`). Anthropic: $5.00 hard, $4.50 stop-at. The two caps do not add up to the target: $4.50 + $4.50 would pass $5.00, so the per-step budgets below matter more than the caps.
+- **Before each paid step, show next to that step's worst case:** the total spent so far across both ledgers, and the key usage reading (`key_usage.py`, numbers only). Then ask for the owner's go.
+- Every paid step still needs the owner's explicit go for that step and its budget.
+
+Spent so far, as reported by the coordinating session (nothing here was spent by this session):
+
+| account | spent | basis |
+|---|---|---|
+| Anthropic | $0.000275 (275 µ$) | three smoke calls (Haiku, Sonnet, Opus 5.5) |
+| OpenRouter, this ledger | $0.000483 | the step (a) smoke call, settled in the ledger (tokens x bound price) |
+| OpenRouter, account total | **$0.3962036 read before step (a)**, plus about $0.0001 billed by that call | the key's own usage; **use this as the account total**, because runs 1 and 2 (about $0.396 billed) predate the per-user ledger and are not in it. The after-reading was not supplied. |
+
+Against the $5.00 target that leaves about $4.60 across both accounts. The planned steps' worst cases are (b) $0.080 and (c) $2.50 (booked; billed is about half), so the plan fits under $5.00 with room, and (c) at its worst case would still leave the total under $3.00 billed. Update the table from the key usage and the ledgers before each step rather than trusting this snapshot.
+
 Order matters: **(a) → (c) → (b)**. (b) needs the policy that `openrouter_run_policy.py` writes from (c)'s `results.json`, and that generator gives
 the category only to a model labelled `smoke-qualified`. Without (c) there is no honest policy for (b).
 
