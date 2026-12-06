@@ -52,6 +52,7 @@ import argparse
 import contextlib
 import datetime
 import hashlib
+import http.client
 import secrets
 import stat
 import importlib.util
@@ -629,8 +630,8 @@ def send_child(argv) -> int:
         with opener.open(req, timeout=10) as resp:
             data = resp.read(1024 * 1024)
             status = resp.status
-    except OSError as exc:
-        _write_private(response, json.dumps({"transport-error": str(exc)}).encode())
+    except (OSError, ValueError, http.client.HTTPException) as exc:  # BadStatusLine, a bad chunk: not OSError
+        _write_private(response, json.dumps({"transport-error": f"{type(exc).__name__}: {exc}"}).encode())
         return 0  # recorded: the parent reports it
     if status != 200:
         _write_private(response, json.dumps({"transport-error": f"HTTP {status}"}).encode())

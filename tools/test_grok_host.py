@@ -12,7 +12,9 @@ on 127.0.0.1; nothing here can reach xAI or any other real endpoint.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -1457,6 +1459,72 @@ class OutputForgingDispatch(Dispatch):
                 self.assertEqual(len(__import__("re").split(LINE_BREAKS, D.shown("MOCK" + forged))), 1)
 
 
+class BreakTest3d215f8(IncompleteMock):
+    """Break test of 3d215f8 (fresh-reader contract probes), mock side and route.py."""
+
+    def raw(self, payload: bytes) -> str:
+        """A loopback server answering any request with these raw bytes (a malformed HTTP reply)."""
+        import socket
+        import threading
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        stop = threading.Event()
+
+        def run():
+            srv.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    continue
+                with c:
+                    try:
+                        c.settimeout(5)
+                        c.recv(65536)
+                        c.sendall(payload)
+                    except OSError:
+                        pass
+        threading.Thread(target=run, daemon=True).start()
+        self.addCleanup(lambda: (stop.set(), srv.close()))
+        return f"http://127.0.0.1:{srv.getsockname()[1]}"
+
+    def test_h1_a_malformed_http_reply_is_recorded_spends_no_repair_and_exits_5(self):
+        # the mock child caught only OSError: BadStatusLine (HTTPException) or a bad chunk size (ValueError) killed it
+        # with no record; the watchdog spent its repair and the parent exited 8
+        brief = self.fix / "brief-general.json"
+        for name, raw in (("bad status line", b"FOO 200 OK\r\n\r\n"),
+                          ("non-numeric status", b"HTTP/1.1 abc OK\r\n\r\n"),
+                          ("bad chunk size", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nab\r\n0\r\n\r\n"),
+                          ("control: HTTP 500", b"HTTP/1.1 500 Internal\r\nContent-Length: 0\r\n\r\n")):
+            with self.subTest(name):
+                self.ledger.unlink(missing_ok=True)
+                p, st = self.dispatch(brief, self.decision_for(brief), url=self.raw(raw), state=f"h1-{name[:5]}")
+                ws = self.watchdog_state(st)
+                self.assertEqual((p.returncode, ws["repairs_used"], ws["history"][-1]["outcome"]), (5, 0, "success"),
+                                 p.stdout + p.stderr)
+                self.assertIn("NOT a successful dispatch", p.stdout)
+
+    def workspace_with(self, text: str):
+        ws = self.dir / "wsp"
+        (ws / "fixtures").mkdir(parents=True, exist_ok=True)
+        (ws / "fixtures" / "transactions.csv").write_text(text, encoding="utf-8")
+        b = json.loads((self.fix / "brief-general.json").read_text(encoding="utf-8"))
+        b["workspace"] = str(ws)
+        bp = self.write("brief-ws.json", b)
+        pol = self.fix / "policy-ws.json"  # Gate 1: the workspace must be authorized
+        pol.write_text(self.policy.read_text(encoding="utf-8").replace("/tmp/holdshort-grok-FAKE-workspace", str(ws)),
+                       encoding="utf-8")
+        return bp, pol
+
+
+def TGH_load_dispatch():
+    spec = importlib.util.spec_from_file_location(f"grok_dispatch_bt_{time.monotonic_ns()}", DISPATCH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
@@ -1464,6 +1532,9 @@ for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(ConsoleSafety, _name, None)
     setattr(OutputForgingDispatch, _name, None)
     setattr(IncompleteMock, _name, None)
+    setattr(BreakTest3d215f8, _name, None)
+for _name in [n for n in vars(IncompleteMock) if n.startswith("test_")]:
+    setattr(BreakTest3d215f8, _name, None)  # IncompleteMock's own tests run once, in IncompleteMock
 
 
 if __name__ == "__main__":
