@@ -1478,11 +1478,12 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         move it); no child gains those here, as this case sets PR_SET_NO_NEW_PRIVS before its first child (GPT's
         twenty-fifth review).
 
-        Returns (returncode, stdout, stderr, timed_out, refused): returncode is None when the child ran past SECONDS,
-        and timed_out is then its TimeoutExpired (else None); refused says why the group is not shown empty (the kill
-        refused, a live process left in it, or a /proc that cannot show every process), or is None. Either way the
-        callers treat it as an unmet prerequisite of their own, never as a clean end (GPT's seventeenth review). Each
-        output is its last 64 KiB, and each output file is bounded too: the child and what it starts write at most
+        Returns (returncode, stdout, stderr, timed_out, refused, cut): returncode is None when the child ran past
+        SECONDS, and timed_out is then its TimeoutExpired (else None); refused says why the session is not shown empty
+        (the kill refused, a live process left in it, or a /proc that cannot show every process), or is None. Either
+        way the callers treat it as an unmet prerequisite of their own, never as a clean end (GPT's seventeenth review).
+        Each output is its last 64 KiB, and cut says whether stdout was longer, read from its size, never from its text
+        (the break test of 71dbfc5, H5). Each output file is bounded too: the child and what it starts write at most
         1 MiB to any one file (this case's RLIMIT_FSIZE, soft and hard, inherited: a write beyond it fails with EFBIG,
         or SIGXFSZ ends a writer that does not ignore it), so a flood fills neither this case's memory nor a file of
         its (GPT's seventeenth and eighteenth reviews). That holds for a child without CAP_SYS_RESOURCE: one with it (a
@@ -1504,9 +1505,12 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 time.sleep(0.01)
 
         def tail(f, limit=65536):  # the output's last LIMIT bytes, so a flood of output cannot fill this case's memory
-            size = f.seek(0, os.SEEK_END)  # a cut output starts with CUT, so a reader knows what it cannot see
+            # and whether it was cut, from its size. A cut output's text starts with CUT, for a reader, but whether it
+            # was cut is never read from the text: a startup hook in the probe printed CUT first, and a filter that
+            # traps another call skipped B3 instead of failing it (the break test of 71dbfc5, H5)
+            size = f.seek(0, os.SEEK_END)
             f.seek(max(0, size - limit))
-            return (CUT if size > limit else "") + f.read().decode(errors="replace")
+            return (CUT if size > limit else "") + f.read().decode(errors="replace"), size > limit
 
         # Both fail closed: a /proc that cannot be read or parsed is one that cannot show the group empty, never an
         # empty listing, and never an error that ends this case (GPT's twenty-first review: a refused read of
@@ -1640,7 +1644,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 refused = f"{refused}; {left}" if refused else left
             if exited:
                 child.wait()  # reaped only now, after the group signal and the check that the session is empty
-            return (None if timed_out else child.returncode), tail(child_out), tail(child_err), timed_out, refused
+            (out_text, out_cut), (err_text, _) = tail(child_out), tail(child_err)
+            return (None if timed_out else child.returncode), out_text, err_text, timed_out, refused, out_cut
 
     # The positive control the filter's check needs. It shows only that this Python exposes pidfd_send_signal (the
     # attribute is read, the call is not made) and that pidfd_open works; whether pidfd_send_signal reaches seccomp is
@@ -1652,9 +1657,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # child, so a policy that traps or kills on pidfd_open ends the child, not this case (the break test of c9d5db0,
     # H2 on the delta); one that holds pidfd_open (a notification never answered, a tracer) leaves the child running
     # past its 30 s, and pidfds are not usable here either (the break test of 5753185, H3 on the delta).
-    rc, _, ctl_err, timed_out, refused = run_bounded([sys.executable, "-c", "import os, signal; "
-                                                      "signal.pidfd_send_signal; os.close(os.pidfd_open(os.getpid()))"],
-                                                     30)
+    rc, _, ctl_err, timed_out, refused, _ = run_bounded(
+        [sys.executable, "-c", "import os, signal; signal.pidfd_send_signal; os.close(os.pidfd_open(os.getpid()))"], 30)
     if timed_out is not None:
         out["unusable"] = ("the control child did not end within 30 s (pidfd_open held?)"
                            + (f"; {refused}, so it may run on" if refused else ""))
@@ -1683,10 +1687,9 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # hook, a filter that traps pidfd_open passed B3). The token is passed in argv; code that reads it and prints it
     # on purpose is not guarded against, as nothing in a child can be
     token = os.urandom(16).hex()
-    rc, opened, probe_err, timed_out, refused = run_bounded([sys.executable, "-c", "import os, signal, sys; "
-                                                             "fd = os.pidfd_open(os.getpid()); "
-                                                             "print('opened', sys.argv[1], flush=True); "
-                                                             "signal.pidfd_send_signal(fd, 0)", token], 30)
+    rc, opened, probe_err, timed_out, refused, cut = run_bounded(
+        [sys.executable, "-c", "import os, signal, sys; fd = os.pidfd_open(os.getpid()); "
+         "print('opened', sys.argv[1], flush=True); signal.pidfd_send_signal(fd, 0)", token], 30)
     if timed_out is not None:
         # A probe that does not end within its time had a call held: pidfd_open before its marker (a tracer, or a
         # notification never answered, as in the control), or pidfd_send_signal after it. That one only a tracer can
@@ -1715,10 +1718,10 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     if f"opened {token}" in opened:
         marker = "opened"
     else:
-        marker = "unclear" if opened.startswith(CUT) else ""
+        marker = "unclear" if cut else ""  # cut, by the output's size (not by its text: see tail)
     out["trap_works"] = marker == "opened" and rc == -signal.SIGSYS
     out["trap_probe"] = {"marker": marker, "output": opened.strip()[-200:], "returncode": rc,
-                         "stderr": probe_err.strip()[-200:]}
+                         "stderr": probe_err.strip()[-200:], "cut": cut}
     if refused is not None:
         # The probe ended, but its group is not shown empty (its kill refused, or a live process left in it): what it
         # left may run on, so B3 cannot show that its own children are gone, and the cleanup under test does not run
