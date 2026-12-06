@@ -12,7 +12,7 @@
 //       options: --trace <dir> --policy <file> --now <iso> --deviation <reason>
 // Exit: 0 done (any decided route, blocked included), 2 invalid input, 3 refused, 4 ledger integrity.
 import { createHash } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -810,6 +810,88 @@ export function requestTier(r, policy) {
 // ---------------------------------------------------------------------------------------------
 const ledgerPath = (traceDir) => join(traceDir, 'ledger.jsonl');
 
+// one run at a time per trace (GPT review of #193, round 6: R5-2). A command reads the ledger, checks it and appends:
+// two at once read the same ledger and appended the same seq (two dispatches of one decision both recorded, and the
+// ledger no longer read). Every command holds the trace's lock, route.lock, created with 'wx', from before its first
+// read to after its last write. A run that meets it waits up to LOCK_WAIT_MS, then refuses (exit 4) and writes nothing.
+// A run killed while holding it leaves it: the next runs refuse rather than guess whether its owner is dead, and the
+// lead removes it once no run is in progress. A reader (status, the usage summary) of a trace that does not exist takes
+// no lock and creates nothing; a writer removes the folders the lock created when nothing was written into them
+export const LOCK_NAME = 'route.lock';
+export const LOCK_WAIT_MS = 10000;
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function lockHolder(path) {
+  try {
+    const h = JSON.parse(readFileSync(path, 'utf8'));
+    if (isInt(h?.pid) && isStr(h.command) && isStr(h.since)) return `pid ${h.pid}, ${h.command}, since ${h.since}`;
+  } catch { /* described as unreadable */ }
+  return 'unreadable';
+}
+// only this run's own lock is removed (one the lead removed and another run took is left); null when it is gone, else
+// why it stands
+function unlock(path, token) {
+  try {
+    if (JSON.parse(readFileSync(path, 'utf8'))?.token !== token) return null;
+    unlinkSync(path);
+    return null;
+  } catch (e) {
+    return e?.code === 'ENOENT' ? null : `could not be removed (${e?.code ?? 'error'})`;
+  }
+}
+// the folders mkdirSync created for the lock (made: the first of them), removed again while empty
+function removeMade(dir, made) {
+  if (!made) return;
+  for (let d = resolve(dir); ; d = dirname(d)) {
+    try { rmdirSync(d); } catch { return; }
+    if (d === resolve(made) || d === dirname(d)) return;
+  }
+}
+function withTraceLock(traceDir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false } = {}) {
+  let made;
+  if (!existsSync(traceDir)) {
+    if (reader) return fn();
+    made = mkdirSync(traceDir, { recursive: true });
+  }
+  const path = join(traceDir, LOCK_NAME);
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const deadline = Date.now() + waitMs;
+  let fd;
+  for (;;) {
+    try {
+      fd = openSync(path, 'wx');
+      break;
+    } catch (e) {
+      if (e?.code !== 'EEXIST') {
+        removeMade(traceDir, made);
+        throw new RouterError(4, `cannot lock the trace: ${LOCK_NAME} (${e?.code ?? 'error'}); nothing is read or written`);
+      }
+      if (Date.now() >= deadline) throw new RouterError(4, `the trace is locked by another run (${LOCK_NAME}: ${lockHolder(path)}); nothing is read or written. If no run is in progress (a run was killed), remove ${LOCK_NAME}, then run the command again`);
+      pause(Math.max(1, Math.min(25, deadline - Date.now())));
+    }
+  }
+  let failure = null;
+  try { writeFileSync(fd, `${JSON.stringify({ pid: process.pid, command, since: new Date().toISOString(), token })}\n`); } catch (e) { failure = e; }
+  try { closeSync(fd); } catch (e) { failure ??= e; }
+  if (failure !== null) {
+    try { unlinkSync(path); } catch { /* the next run names it */ }
+    removeMade(traceDir, made);
+    throw new RouterError(4, `cannot lock the trace: ${LOCK_NAME} (${failure?.code ?? 'error'}); nothing is read or written`);
+  }
+  let result;
+  try {
+    result = fn();
+  } catch (e) {
+    const left = unlock(path, token);
+    removeMade(traceDir, made);
+    if (left && e instanceof RouterError) throw new RouterError(e.code, `${e.message}; ${LOCK_NAME} ${left}: remove it before the next run`);
+    throw e;
+  }
+  const left = unlock(path, token);
+  removeMade(traceDir, made);
+  if (left) throw new RouterError(4, `the command finished, but ${LOCK_NAME} ${left}: remove it before the next run`);
+  return result;
+}
+
 export function readLedger(traceDir = DEFAULT_TRACE) {
   const path = ledgerPath(traceDir);
   if (!existsSync(path)) return [];
@@ -860,9 +942,16 @@ function ledgerLine(policy, rec) {
 // an append that fails leaves the file as it was (GPT review of #193, round 5): the part of the line it wrote is cut off,
 // and a file it created is removed. Only this run's own part is cut: everything after the old end must be a beginning
 // of the line, so a line another run appended meanwhile is never cut. Whatever is not cut (that case, or a cut that
-// fails) leaves a last line with no newline, which readLedger and readUsage refuse rather than append to
+// fails) leaves a last line with no newline, which readLedger and readUsage refuse rather than append to. What comes
+// before the append (its folder, the file's size) fails the same way, exit 4 (GPT review of #193, round 6)
 function appendWhole(path, text) {
-  const before = existsSync(path) ? statSync(path).size : null;
+  let before;
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    before = existsSync(path) ? statSync(path).size : null;
+  } catch (e) {
+    throw new RouterError(4, `cannot append to ${basename(path)} (${e?.code ?? 'error'})`);
+  }
   try {
     appendFileSync(path, text);
   } catch (e) {
@@ -873,11 +962,10 @@ function appendWhole(path, text) {
         else truncateSync(path, before);
       }
     } catch { /* refused at the next read */ }
-    throw new RouterError(4, `cannot append to ${basename(path)} (${e.code ?? 'error'})`);
+    throw new RouterError(4, `cannot append to ${basename(path)} (${e?.code ?? 'error'})`);
   }
 }
 function appendLine(traceDir, line) {
-  mkdirSync(traceDir, { recursive: true });
   appendWhole(ledgerPath(traceDir), line.text);
 }
 // a new file is written whole or not at all (GPT review of #193, round 5: the same class as a failed append, met on a
@@ -917,20 +1005,21 @@ function replaceWhole(path, text) {
 // a decision or an Outcome file and its ledger line are one record: the file is created, then its line appended. When the
 // append fails the file is removed again, so no file stands without its line and the same command can run again (GPT
 // review of #193, round 5). The file is created with 'wx', so it is this run's own: the removal never takes another
-// run's. A removal that fails is named with the append's failure
+// run's. Any failure between the two removes it, whatever was thrown (GPT review of #193, round 6). A removal that fails
+// is named with the append's failure
 function writeRecorded(name, path, text, traceDir, line) {
   mkdirSync(dirname(path), { recursive: true });
   writeNew(name, path, text, 'nothing is recorded');
   try {
     appendLine(traceDir, line);
   } catch (e) {
-    if (!(e instanceof RouterError)) throw e;
+    const failed = e instanceof RouterError ? e.message : `cannot append to ledger.jsonl (${e?.code ?? 'error'})`;
     try {
       unlinkSync(path);
     } catch (r) {
-      throw new RouterError(4, `${e.message}; ${name} could not be removed (${r.code ?? 'error'}) and stands without its ledger line: remove it, then run the command again`);
+      throw new RouterError(4, `${failed}; ${name} could not be removed (${r?.code ?? 'error'}) and stands without its ledger line: remove it, then run the command again`);
     }
-    throw new RouterError(4, `${e.message}; ${name} was removed again, so nothing is recorded`);
+    throw new RouterError(4, `${failed}; ${name} was removed again, so nothing is recorded`);
   }
 }
 function appendRecord(traceDir, policy, rec) {
@@ -1003,7 +1092,10 @@ function normaliseReading(raw, cfg, ts) {
   return { windows, note };
 }
 
-export function recordUsage(raw, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
+export function recordUsage(raw, opts = {}) {
+  return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'usage', () => recordUsageLocked(raw, opts), { waitMs: opts.lockWaitMs });
+}
+function recordUsageLocked(raw, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
   // the reading's note is written to usage.jsonl as given and its values are printed in messages (GPT review of #193,
   // round 3)
   const found = secretFindings(raw);
@@ -1018,7 +1110,6 @@ export function recordUsage(raw, { policyPath = DEFAULT_POLICY, traceDir = DEFAU
   const rec = { ts: now, windows, source: 'rate_limit_event', note };
   const text = `${JSON.stringify(rec)}\n`;
   checkWrites([{ name: 'usage.jsonl', text }]);
-  mkdirSync(traceDir, { recursive: true });
   appendWhole(usagePath(traceDir), text);
   return rec;
 }
@@ -1105,7 +1196,10 @@ function usageBlock(cfg, reading, nowMs, chosenProjected, since) {
   return { 'reading-ts': reading.ts, 'reading-age-minutes': minutesOf(nowMs - isoMs(reading.ts)), 'dispatched-not-in-reading-tokens': since.unknown ? null : since.tokens, windows };
 }
 
-export function usageSummary({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
+export function usageSummary(opts = {}) {
+  return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'usage summary', () => usageSummaryLocked(opts), { waitMs: opts.lockWaitMs, reader: true });
+}
+function usageSummaryLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
   const nowMs = isoMs(now);
   if (nowMs === null) throw invalid('--now must be ISO-8601');
   const cfg = usageConfig(loadPolicy(policyPath));
@@ -1708,7 +1802,10 @@ function policyBindings(policy, policyPath) {
   };
 }
 
-export function decide(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE } = {}) {
+export function decide(req, opts = {}) {
+  return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'decide', () => decideLocked(req, opts), { waitMs: opts.lockWaitMs });
+}
+function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE } = {}) {
   const policy = loadPolicy(policyPath);
   const records = readLedger(traceDir);
   const readings = policy['usage-windows'] ? readUsage(traceDir) : [];
@@ -1806,7 +1903,10 @@ function assertBriefUnchanged(stored, again, dec) {
   }
 }
 
-export function dispatch(taskId, profileId, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString(), deviation = null, projectStop = null } = {}) {
+export function dispatch(taskId, profileId, opts = {}) {
+  return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'dispatch', () => dispatchLocked(taskId, profileId, opts), { waitMs: opts.lockWaitMs });
+}
+function dispatchLocked(taskId, profileId, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString(), deviation = null, projectStop = null } = {}) {
   checkTaskId(taskId);
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
   // the reason is written to the ledger and printed as given (break test of #193: H11)
@@ -1892,7 +1992,10 @@ export function dispatch(taskId, profileId, { policyPath = DEFAULT_POLICY, trace
   });
 }
 
-export function recordOutcome(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
+export function recordOutcome(o, opts = {}) {
+  return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'outcome', () => recordOutcomeLocked(o, opts), { waitMs: opts.lockWaitMs });
+}
+function recordOutcomeLocked(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
   validateOutcome(o);
   checkTaskId(o['task-id']);
   // the Outcome is written to trace/outcomes/ as given (GPT review of #193, round 3)
@@ -1933,7 +2036,10 @@ export function recordOutcome(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAU
   return marked;
 }
 
-export function status(taskId, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE } = {}) {
+export function status(taskId, opts = {}) {
+  return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'status', () => statusLocked(taskId, opts), { waitMs: opts.lockWaitMs, reader: true });
+}
+function statusLocked(taskId, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE } = {}) {
   checkTaskId(taskId);
   const policy = loadPolicy(policyPath);
   const st = taskState(readLedger(traceDir), taskId, policy);
@@ -2115,7 +2221,10 @@ function calibrationEvidence(policy, traceDir) {
   return { doc: { runs, profiles }, lines };
 }
 
-export function rate({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
+export function rate(opts = {}) {
+  return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'rate', () => rateLocked(opts), { waitMs: opts.lockWaitMs });
+}
+function rateLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
   const policy = loadPolicy(policyPath);
   const records = readLedger(traceDir);

@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, existsSync, appendFileSync, cpSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import {
@@ -563,9 +563,22 @@ test('Gate 1: no file route.mjs writes holds a credential-shaped line - a policy
 // node:fs function for route.mjs while one call runs (its named imports follow syncBuiltinESMExports), so a failure root
 // cannot cause through permissions is caused anyway
 const FS = createRequire(import.meta.url)('node:fs');
-function withFs(replacements, fn) {
-  const originals = Object.fromEntries(Object.keys(replacements).map((k) => [k, FS[k]]));
-  for (const [k, make] of Object.entries(replacements)) FS[k] = make(originals[k]);
+// Every command also creates, writes, closes and removes the trace's lock (route.lock, GPT review of #193, round 6)
+// through these functions: a replacement leaves the lock's own calls (its path, or the descriptor opened on it) to the
+// original, so a test fails the record's calls only, unless it asks for the lock too (lockToo)
+function withFs(replacements, fn, { lockToo = false } = {}) {
+  const names = [...new Set([...Object.keys(replacements), ...(lockToo ? [] : ['openSync', 'closeSync'])])];
+  const originals = Object.fromEntries(names.map((k) => [k, FS[k]]));
+  const lockFds = new Set();
+  const isLock = (target) => (typeof target === 'number' ? lockFds.has(target) : basename(String(target)) === 'route.lock');
+  for (const k of names) {
+    const replaced = replacements[k] ? replacements[k](originals[k]) : originals[k];
+    FS[k] = lockToo ? replaced : (target, ...rest) => {
+      if (k === 'openSync' && isLock(target)) { const fd = originals.openSync(target, ...rest); lockFds.add(fd); return fd; }
+      if (k === 'closeSync' && lockFds.delete(target)) return originals.closeSync(target, ...rest);
+      return isLock(target) ? originals[k](target, ...rest) : replaced(target, ...rest);
+    };
+  }
   syncBuiltinESMExports();
   try { return fn(); } finally { Object.assign(FS, originals); syncBuiltinESMExports(); }
 }
@@ -702,6 +715,165 @@ test('a file the adapter writes is written whole or not at all: a write that fai
     assert.equal(cli(['decide', request, '--trace', ct]).code, 0);
     assert.ok(existsSync(join(ct, 'decisions', 'pf-4-1.json')));
   }
+});
+
+test('any failure between a decision or Outcome file and its ledger line removes the file: the trace folder\'s creation, the ledger\'s size, an error with no code (GPT review of #193, round 6: R5-1 not closed)', () => {
+  const trace = tmp();
+  run(req({ taskId: 'pg-0' }), { traceDir: trace });
+  const ledger = () => readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
+  const before = ledger();
+  const at = (want, fail) => (orig) => (path, ...rest) => { if (path === want) throw fail(); return orig(path, ...rest); };
+  for (const [fs, shown] of [
+    [{ mkdirSync: at(trace, () => fsError('EACCES')) }, 'EACCES'],
+    [{ statSync: at(join(trace, 'ledger.jsonl'), () => fsError('EIO')) }, 'EIO'],
+    [{ appendFileSync: () => () => { throw new TypeError('not an fs error'); } }, 'error']
+  ]) {
+    assert.throws(() => withFs(fs, () => run(req({ taskId: 'pg-1' }), { traceDir: trace })), { code: 4, message: `cannot append to ledger.jsonl (${shown}); decision file pg-1-1.json was removed again, so nothing is recorded` });
+    assert.ok(!existsSync(join(trace, 'decisions', 'pg-1-1.json')), shown);
+    assert.equal(ledger(), before, shown);
+  }
+  const d = run(req({ taskId: 'pg-1' }), { traceDir: trace });
+  assert.equal(d.record.seq, 1);
+  dispatch('pg-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+  const dispatched = ledger();
+  const o = outcome({ 'task-id': 'pg-1', 'original-brief-fingerprint': d.briefFingerprint });
+  assert.throws(() => withFs({ statSync: at(join(trace, 'ledger.jsonl'), () => fsError('EIO')) }, () => recordOutcome(o, { traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (EIO); outcome pg-1-3.json was removed again, so nothing is recorded' });
+  assert.ok(!existsSync(join(trace, 'outcomes', 'pg-1-3.json')));
+  assert.equal(ledger(), dispatched);
+  // an append with no file of its own (dispatch, usage) fails the same way: exit 4, nothing written
+  const d2 = run(req({ taskId: 'pg-2' }), { traceDir: trace });
+  const decided = ledger();
+  assert.throws(() => withFs({ statSync: at(join(trace, 'ledger.jsonl'), () => fsError('EIO')) }, () => dispatch('pg-2', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (EIO)' });
+  assert.equal(ledger(), decided);
+  assert.equal(d2.record.seq, 1);
+  const ut = tmp();
+  const reading = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };
+  assert.throws(() => withFs({ mkdirSync: at(ut, () => fsError('EACCES')) }, () => route.recordUsage(reading, { traceDir: ut, policyPath: USAGE_POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to usage.jsonl (EACCES)' });
+  assert.ok(!existsSync(join(ut, 'usage.jsonl')));
+});
+
+// GPT review of #193, round 6 (R5-2): two runs that read the same ledger both appended the same seq. Every command now
+// holds the trace's lock from before its first read to after its last write
+test('one run at a time per trace: a run that meets another run\'s lock waits, then refuses and writes nothing; the lock is released after every command, and a stale one fails closed (GPT review of #193, round 6: R5-2)', () => {
+  const trace = tmp();
+  const d = run(req({ taskId: 'pl-1' }), { traceDir: trace });
+  const ledger = () => readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
+  const lockFile = join(trace, 'route.lock');
+  assert.ok(!existsSync(lockFile), 'released after decide');
+  // the counterexample, interleaved by hand: a second dispatch of the same decision runs while the first has read the
+  // ledger and not yet appended. Before, both appended seq 2 and the ledger could no longer be read
+  let second = null;
+  const during = (orig) => (path, ...rest) => {
+    const text = orig(path, ...rest);
+    if (second === null && String(path) === join(trace, 'ledger.jsonl')) {
+      second = 'running';
+      try { second = dispatch('pl-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW, lockWaitMs: 0 }); } catch (e) { second = e; }
+    }
+    return text;
+  };
+  const first = withFs({ readFileSync: during }, () => dispatch('pl-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW }));
+  assert.ok(second instanceof RouterError, `the second dispatch is refused, not recorded: ${second?.seq ?? second}`);
+  assert.equal(second.code, 4);
+  assert.match(second.message, /^the trace is locked by another run \(route\.lock: pid \d+, dispatch, since \S+\); nothing is read or written\. If no run is in progress \(a run was killed\), remove route\.lock, then run the command again$/);
+  assert.equal(first.seq, 2);
+  const seqs = readLedger(trace).filter((r) => r['task-id'] === 'pl-1').map((r) => `${r.seq} ${r.kind}`);
+  assert.deepEqual(seqs, ['1 decision', '2 dispatch'], 'one dispatch, and the ledger reads');
+  assert.ok(!existsSync(lockFile), 'released after dispatch');
+  // a stale lock (a run killed while holding it) fails closed for every command, writes nothing and is left as it is
+  const stale = `${JSON.stringify({ pid: 999999, command: 'decide', since: '2026-10-17T18:00:00Z', token: 'x' })}\n`;
+  writeFileSync(lockFile, stale);
+  const kept = ledger();
+  const o = outcome({ 'task-id': 'pl-1', 'original-brief-fingerprint': d.briefFingerprint });
+  const opts = { traceDir: trace, policyPath: POLICY_PATH, now: NOW, lockWaitMs: 30 };
+  const reading = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };
+  for (const [what, call] of [
+    ['decide', () => decide(req({ taskId: 'pl-2' }), opts)],
+    ['dispatch', () => dispatch('pl-1', 'cc-opus-high', { ...opts, projectStop: CLEAR })],
+    ['outcome', () => recordOutcome(o, opts)],
+    ['status', () => status('pl-1', opts)],
+    ['rate', () => rate(opts)],
+    ['usage', () => route.recordUsage(reading, { ...opts, policyPath: USAGE_POLICY_PATH })],
+    ['usage summary', () => route.usageSummary({ ...opts, policyPath: USAGE_POLICY_PATH })]
+  ]) {
+    assert.throws(call, { code: 4, message: 'the trace is locked by another run (route.lock: pid 999999, decide, since 2026-10-17T18:00:00Z); nothing is read or written. If no run is in progress (a run was killed), remove route.lock, then run the command again' }, what);
+    assert.equal(readFileSync(lockFile, 'utf8'), stale, `${what}: the lock is left`);
+  }
+  assert.equal(ledger(), kept);
+  assert.deepEqual(readdirSync(trace).sort(), ['decisions', 'ledger.jsonl', 'route.lock'], 'nothing written');
+  writeFileSync(lockFile, 'not json');
+  assert.throws(() => status('pl-1', opts), { code: 4, message: /^the trace is locked by another run \(route\.lock: unreadable\)/ });
+  rmSync(lockFile);
+  // released after a refusal and after an error too
+  assert.throws(() => dispatch('pl-1', 'cc-opus-high', { ...opts, projectStop: CLEAR }), { code: 3 });
+  assert.ok(!existsSync(lockFile), 'released after a refusal');
+  assert.throws(() => withFs({ appendFileSync: failing('ENOSPC') }, () => recordOutcome(o, opts)), { code: 4 });
+  assert.ok(!existsSync(lockFile), 'released after a failed append');
+  assert.equal(recordOutcome(o, opts).seq, 3);
+  // only this run's own lock is removed: one the lead removed while it ran, and another run took, is left
+  const theirs = `${JSON.stringify({ pid: 999998, command: 'dispatch', since: NOW, token: 'theirs' })}\n`;
+  let swapped = false;
+  const swap = (orig) => (path, ...rest) => {
+    const text = orig(path, ...rest);
+    if (!swapped && String(path) === join(trace, 'ledger.jsonl')) { swapped = true; rmSync(lockFile); writeFileSync(lockFile, theirs); }
+    return text;
+  };
+  withFs({ readFileSync: swap }, () => status('pl-1', opts));
+  assert.equal(readFileSync(lockFile, 'utf8'), theirs, "another run's lock is left");
+  rmSync(lockFile);
+  // a lock that cannot be removed is named: the command's work is done, and the lead removes it
+  const unremovable = (orig) => (path) => { if (String(path) === lockFile) throw fsError('EPERM'); return orig(path); };
+  assert.throws(() => withFs({ unlinkSync: unremovable }, () => decide(req({ taskId: 'pl-4' }), opts), { lockToo: true }), { code: 4, message: 'the command finished, but route.lock could not be removed (EPERM): remove it before the next run' });
+  assert.ok(existsSync(join(trace, 'decisions', 'pl-4-1.json')), 'the decision is recorded');
+  rmSync(lockFile);
+  assert.equal(status('pl-4', opts).text.length > 0, true);
+  // the lock itself cannot be taken (its open or its write fails): exit 4, nothing read or written, no lock left
+  const ledgerNow = ledger();
+  const lockOpen = (code) => (orig) => (path, ...rest) => { if (String(path) === lockFile) throw fsError(code); return orig(path, ...rest); };
+  const firstWrite = (code) => (orig) => { let done = false; return (...args) => { if (!done) { done = true; throw fsError(code); } return orig(...args); }; };
+  for (const [fs, code] of [[{ openSync: lockOpen('EACCES') }, 'EACCES'], [{ writeFileSync: firstWrite('ENOSPC') }, 'ENOSPC']]) {
+    assert.throws(() => withFs(fs, () => decide(req({ taskId: 'pl-5' }), opts), { lockToo: true }), { code: 4, message: `cannot lock the trace: route.lock (${code}); nothing is read or written` });
+    assert.ok(!existsSync(lockFile), code);
+    assert.ok(!existsSync(join(trace, 'decisions', 'pl-5-1.json')), code);
+    assert.equal(ledger(), ledgerNow, code);
+  }
+  // a command that is refused before writing leaves no trace folder it created; a reader creates none
+  const fresh = join(tmp(), 'new', 'trace');
+  assert.throws(() => decide(req({ taskId: 'pl-3', objective: '' }), { traceDir: fresh, policyPath: POLICY_PATH }), { code: 2 });
+  assert.ok(!existsSync(dirname(fresh)), 'the folders the lock created are removed again');
+  assert.throws(() => status('pl-3', { traceDir: fresh, policyPath: POLICY_PATH }), { code: 2 });
+  assert.ok(!existsSync(dirname(fresh)));
+  // a reader of a trace that cannot exist (its folder would lie under a file) answers as before, with no folder to lock
+  const afile = join(tmp(), 'afile');
+  writeFileSync(afile, 'x');
+  assert.throws(() => status('pl-3', { traceDir: join(afile, 'trace'), policyPath: POLICY_PATH }), { code: 2, message: 'unknown task pl-3: no ledger records' });
+});
+
+test('one run at a time per trace, through the command line: two dispatches of one decision started together record one dispatch, and a run that meets the lock waits for it (GPT review of #193, round 6: R5-2)', async () => {
+  const { spawn } = await import('node:child_process');
+  const go = (args) => new Promise((done) => {
+    const c = spawn(process.execPath, [ROUTE, ...args, '--policy', POLICY_PATH]);
+    let stderr = '';
+    c.stderr.on('data', (b) => { stderr += b; });
+    c.on('close', (code) => done({ code, stderr }));
+  });
+  for (let i = 0; i < 6; i += 1) {
+    const trace = tmp();
+    run(req({ taskId: 'pc-1' }), { traceDir: trace });
+    const both = await Promise.all([0, 1].map(() => go(['dispatch', 'pc-1', 'cc-opus-high', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', NOW])));
+    assert.deepEqual(both.map((r) => r.code).sort(), [0, 3], `trial ${i}: one recorded, one refused (${both.map((r) => r.stderr).join(' | ')})`);
+    assert.deepEqual(readLedger(trace).map((r) => `${r.seq} ${r.kind}`), ['1 decision', '2 dispatch'], `trial ${i}`);
+  }
+  // a run that meets the lock waits: the lock is removed while it waits, and it records
+  const trace = tmp();
+  writeFileSync(join(trace, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, token: 'x' })}\n`);
+  const waiting = go(['decide', writeJson(req({ taskId: 'pc-2' })), '--trace', trace]);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.ok(!existsSync(join(trace, 'ledger.jsonl')), 'nothing recorded while the lock is held');
+  rmSync(join(trace, 'route.lock'));
+  const r = await waiting;
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(readLedger(trace).map((x) => `${x.seq} ${x.kind}`), ['1 decision']);
+  assert.ok(!existsSync(join(trace, 'route.lock')));
 });
 
 test('Gate 3: a loaded frozen copy edited in memory is read structurally; the content decides, at every decision (break test of #193: H12)', () => {

@@ -109,7 +109,12 @@ file written with that line is removed again, so no file stands without its ledg
 line and the same command can run again; if the removal fails too, the message names the file to remove. A file is
 written whole or not at all: a decision or Outcome file whose own write or close fails (a full disk, a file size limit)
 is removed again, exit 4, and `qualification-stats.json` is written beside itself and renamed over, so a failed write
-leaves it as it was. When writing a
+leaves it as it was. Any failure before the append (the trace folder, the ledger's size) is exit 4 the same way. One run
+at a time holds a trace: every command creates `route.lock` in the trace folder (exclusively) before it reads the trace
+and removes it after its last write, so two runs never read the same ledger and append the same seq. A run that meets
+the lock waits up to 10 s, then refuses (exit 4) and writes nothing. A run killed while holding it leaves it, and every
+later run refuses, naming the lock's pid, command and start time, until the lead removes it once no run is in progress.
+`status` and the usage summary take no lock on a trace that does not exist, and create nothing. When writing a
 ledger line by hand, end it with a newline: the adapter refuses an unterminated last line rather than append onto
 it, and the fix is to add the missing newline, which changes no record.
 
