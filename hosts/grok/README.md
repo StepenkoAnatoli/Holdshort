@@ -421,7 +421,9 @@ opt-in OpenRouter real mode described below.
   file. The parent then prints `REFUSED in the sending child…` and exits 3;
   nothing is sent or reserved, and the decision hash stays used. A budget or
   ledger refusal from `chat()` in the child (another process reserved first)
-  is reported the same way. Every policy
+  is different: nothing is sent either, but the child records
+  `{"refused": …}` in its response file and exits 0, and the parent prints
+  `REFUSED in child (budget): …` and exits 6. Every policy
   load (route `--brief`, dispatch parent and child) goes through
   `route.load_host_policy`; a policy whose content cannot be hashed (a lone
   surrogate) blocks at Gate 1. Integer literals over 4300 digits are refused

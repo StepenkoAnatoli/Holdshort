@@ -15,8 +15,9 @@ It refuses, before any request leaves and before any process starts, unless:
     recorded before the send, so a failed send still consumes it). The mock takes the replay
     ledger from --ledger; real mode uses one per user (see REAL mode).
 The send runs as a child under hosts/grok/route.py supervise() (tools/host_watchdog.py
---cleanup-on-exit) and ignores proxy settings. Exit 0 sent, 3 refused, other non-zero
-the supervised send failed.
+--cleanup-on-exit) and ignores proxy settings. Exit 0 sent and verified, 3 refused (nothing sent), 4 reply unreadable or
+not MOCK, 5 not verified, 6 refused by the budget (nothing sent; recorded by the child, not a child refusal), 7
+INCOMPLETE, 8 no usable record (see the comment above NO_RECORD_RC and the README's exit-code list).
 
 The child (--send-child) trusts nothing it is handed. The parent writes the payload, the price
 and a dispatch authorization into a fresh private directory (0700; files O_EXCL, 0600) and
