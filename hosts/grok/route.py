@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Grok / xAI host adapter skeleton — wiring example, not a production router.
 
-Replace the model-call and billing sections with the xAI API or Grok agent
-integration. Keep the fail-closed posture: refuse on missing qualification,
-unknown usage, or an exhausted budget.
+This module makes no model call. Real calls go only through OpenRouter, routed
+to xAI's endpoints, via ``hosts/grok/dispatch.py --real-openrouter`` (the
+owner's provider decision: OpenRouter only, no direct xAI API). Keep the
+fail-closed posture: refuse on missing qualification, unknown usage, or an
+exhausted budget.
 """
 from __future__ import annotations
 
@@ -353,7 +355,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--decision-out requires --brief")
 
     print("Grok / xAI host adapter skeleton.", flush=True)
-    print("Implement model calls via the xAI API or Grok agent here.", flush=True)
+    print("No model call here; real calls go only through dispatch.py --real-openrouter (OpenRouter).", flush=True)
     print("Policy check:", flush=True)
     check_rc = run_policy_check()
 

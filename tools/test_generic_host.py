@@ -86,14 +86,16 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertIn("Route:             blocked", proc.stdout)
         self.assertIn("Advisory: recommendation only — no dispatch performed or claimed", proc.stdout)
         self.assertIn("No dispatch.", proc.stdout)
-        self.assertIn("grok-3", proc.stdout)
-        self.assertIn("grok-4", proc.stdout)
+        self.assertIn("openrouter-x-ai-grok-4.20", proc.stdout)
+        self.assertIn("openrouter-x-ai-grok-4.7", proc.stdout)
+        self.assertNotIn("xAI API or Grok agent", proc.stdout)
+        self.assertIn("dispatch.py --real-openrouter", proc.stdout)
         self.assertIn("not eligible", proc.stdout)
         self.assertIn("this file is a template only", proc.stdout)
         self.assertIn("host isolation floor: worktree+branch", proc.stdout)
         self.assertIn("Isolation:         none", proc.stdout)
         self.assertIn("HumanGate:         none", proc.stdout)
-        self.assertIn("No dispatch. grok-4 and grok-3 are not eligible.", proc.stdout)
+        self.assertIn("No dispatch. openrouter-x-ai-grok-4.20 and openrouter-x-ai-grok-4.7 are not eligible.", proc.stdout)
         self.assertIn(
             "FirstFailingGate:  Gate 1 (permissions/privacy): no authorization in host policy",
             proc.stdout,
@@ -104,6 +106,20 @@ class GenericHostSmoke(unittest.TestCase):
     def test_grok_host_policy_is_json_naming_its_host(self):
         policy = json.loads((ROOT / "hosts" / "grok" / "host-policy.json").read_text(encoding="utf-8"))
         self.assertEqual(policy["host"], "grok")
+
+    def test_grok_template_matches_the_openrouter_route(self):
+        # The template keeps blocking at Gate 1, names the OpenRouter slugs the real
+        # runs used, and carries the isolation key brief_route.py actually reads.
+        policy = self._template_policy()
+        self.assertEqual([p["model"] for p in policy["profiles"]], ["x-ai/grok-4.20", "x-ai/grok-4.7"])
+        self.assertEqual({p["route-via"] for p in policy["profiles"]}, {"openrouter"})
+        self.assertNotIn("human_gate", policy)
+        br = _load(ROOT / "hosts" / "grok" / "brief_route.py", "grok_brief_route_tpl")
+        self.assertEqual(br.host_capability(policy), "worktree+branch")
+        readme = (ROOT / "hosts" / "grok" / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("copy and adapt from", readme)
+        self.assertNotIn("xAI API / Grok agent", readme)
+        self.assertNotIn("`grok-3`", readme)
 
     def test_grok_supervise_demo_runs_a_local_command_without_dispatching(self):
         proc = subprocess.run(

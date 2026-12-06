@@ -1,8 +1,9 @@
 # Grok / xAI host adapter (template)
 
-Skeleton for integrating Holdshort into a Grok / xAI coding-agent host
-(e.g. Grok in the xAI app, a local Grok Code agent, or a custom host that
-calls the xAI API).
+Skeleton for integrating Holdshort into a host that routes tasks to Grok
+models. Per the owner's provider decision, real calls go only through
+OpenRouter (model slugs such as `x-ai/grok-4.20` and `x-ai/grok-4.7`, routed
+to xAI's own endpoints); nothing here calls the xAI API directly.
 
 This is a starting point only. The policy and tools live in `skills/` and
 `tools/`; this adapter shows where to wire model calls, billing, and
@@ -129,21 +130,33 @@ opt-in OpenRouter real mode described below.
 ## Responsibilities
 
 1. Load `skills/holdshort/SKILL.md` and the host contract (`spec-v2.md`).
-2. Provide authorized data/actions, model profiles (e.g. `grok-3`, `grok-4`),
-   qualification evidence, acceptance checks, price bounds, and remaining
-   allowances.
+2. Provide authorized data/actions, model profiles (e.g. the OpenRouter
+   slugs `x-ai/grok-4.20`, `x-ai/grok-4.7`), qualification evidence,
+   acceptance checks, price bounds, and remaining allowances.
 3. Supervise bounded commands via `tools/host_watchdog.py`.
-4. Use an approved dispatch path (or `tools/dispatch_adapter.py` style) for
-   xAI API calls. Never send credentials or private data until Gate 1 passes.
+4. Send real model calls only through `dispatch.py --real-openrouter` (the
+   approved OpenRouter path). Never send credentials or private data until
+   Gate 1 passes.
 5. Record decisions/outcomes per `spec-v2.md`.
 
 ## Files
 
 - `route.py` — wiring skeleton. It validates the canonical skill, loads
-  `host-policy.json`, and prints a fail-closed decision. Replace the
-  model-call section with the xAI API / Grok agent integration.
-- `host-policy.json` — example policy fragment (copy and adapt from
-  `hosts/claude-code/host-policy.json`).
+  `host-policy.json`, and prints a fail-closed decision. It makes no model
+  call; real calls go only through `dispatch.py --real-openrouter`.
+- `host-policy.json` — template that blocks at Gate 1. Its example profiles
+  (`x-ai/grok-4.20`, `x-ai/grok-4.7` via OpenRouter) have no qualification,
+  prices or allowances. Do not adapt it from `hosts/claude-code/host-policy.json`
+  (a different schema). The shape the Grok route reads is
+  `tests/fixtures/grok-FAKE/policy-FAKE-full.json` (FAKE values):
+  `authorization` (destinations, data classes, task/workspace scope),
+  `isolation.capability`, `categories`, `profiles` (with `qualified-for`,
+  `qualified-at`, `expires`, `evidence`), `prices`, `accounting`,
+  `allowances`, `economics` and `fingerprint-max-age-days`. For real runs,
+  `openrouter_run_policy.py` generates that shape outside the repository.
+  Keys `brief_route.py` ignores: `human_gate` (HumanGate comes from the
+  brief's `humanGate`) and `isolation_lower_bound` (read only by `route.py`
+  without `--brief`, to print `host isolation floor`).
 - `brief_route.py` — brief validation, Gates 1–5 per candidate profile, and
   the decision with its `decision-sha256` binding (used by `route.py --brief`
   and `dispatch.py`).
