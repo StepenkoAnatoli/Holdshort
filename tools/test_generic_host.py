@@ -86,14 +86,16 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertIn("Route:             blocked", proc.stdout)
         self.assertIn("Advisory: recommendation only — no dispatch performed or claimed", proc.stdout)
         self.assertIn("No dispatch.", proc.stdout)
-        self.assertIn("grok-3", proc.stdout)
-        self.assertIn("grok-4", proc.stdout)
+        self.assertIn("openrouter-x-ai-grok-4.20", proc.stdout)
+        self.assertIn("openrouter-x-ai-grok-4.7", proc.stdout)
+        self.assertNotIn("xAI API or Grok agent", proc.stdout)
+        self.assertIn("dispatch.py --real-openrouter", proc.stdout)
         self.assertIn("not eligible", proc.stdout)
         self.assertIn("this file is a template only", proc.stdout)
         self.assertIn("host isolation floor: worktree+branch", proc.stdout)
         self.assertIn("Isolation:         none", proc.stdout)
         self.assertIn("HumanGate:         none", proc.stdout)
-        self.assertIn("No dispatch. grok-4 and grok-3 are not eligible.", proc.stdout)
+        self.assertIn("No dispatch. openrouter-x-ai-grok-4.20 and openrouter-x-ai-grok-4.7 are not eligible.", proc.stdout)
         self.assertIn(
             "FirstFailingGate:  Gate 1 (permissions/privacy): no authorization in host policy",
             proc.stdout,
@@ -104,6 +106,221 @@ class GenericHostSmoke(unittest.TestCase):
     def test_grok_host_policy_is_json_naming_its_host(self):
         policy = json.loads((ROOT / "hosts" / "grok" / "host-policy.json").read_text(encoding="utf-8"))
         self.assertEqual(policy["host"], "grok")
+
+    def test_grok_template_matches_the_openrouter_route(self):
+        # The template keeps blocking at Gate 1, names the OpenRouter slugs the real
+        # runs used, and carries the isolation key brief_route.py actually reads.
+        policy = self._template_policy()
+        self.assertEqual([p["model"] for p in policy["profiles"]], ["x-ai/grok-4.20", "x-ai/grok-4.7"])
+        self.assertEqual({p["route-via"] for p in policy["profiles"]}, {"openrouter"})
+        self.assertNotIn("human_gate", policy)
+        br = _load(ROOT / "hosts" / "grok" / "brief_route.py", "grok_brief_route_tpl")
+        self.assertEqual(br.host_capability(policy), "worktree+branch")
+        readme = (ROOT / "hosts" / "grok" / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("copy and adapt from", readme)
+        self.assertNotIn("xAI API / Grok agent", readme)
+        self.assertNotIn("`grok-3`", readme)
+
+    def test_grok_template_docs_name_every_real_path_and_gate2_key(self):
+        # break test of 6d27ac2 (PR #191). H1: calibrate66.py also sends paid OpenRouter calls without
+        # dispatch.py, so "real calls go only through dispatch.py" was false. H2: brief_route Gate 2 also
+        # needs headroom-tested (and tools / vision when the brief asks), which the "usable profile" list left out.
+        policy = self._template_policy()
+        readme = (ROOT / "hosts" / "grok" / "README.md").read_text(encoding="utf-8")
+        route_src = GROK_ROUTE.read_text(encoding="utf-8")
+        for text in (policy["description"], readme, route_src):
+            self.assertIn("calibrate66.py", text)
+        self.assertNotIn("real calls go only through `dispatch.py", readme)
+        self.assertNotIn("real calls go only through dispatch.py", route_src)
+        for key in ("headroom-tested", "tools", "vision"):
+            for p in policy["profiles"]:
+                self.assertIn(key, p["notes"])
+            self.assertIn(f"`{key}`", readme)
+        # GPT review of 6d27ac2: human_gate must not read as a supported policy input
+        self.assertIn("`human_gate` is not a policy input", readme)
+        # Gate 2 really needs headroom-tested: dropping it from the FAKE full policy blocks there
+        br = _load(ROOT / "hosts" / "grok" / "brief_route.py", "grok_brief_route_h2")
+        full = json.loads((ROOT / "tests" / "fixtures" / "grok-FAKE" / "policy-FAKE-full.json").read_text(encoding="utf-8"))
+        brief = br.load_brief(ROOT / "tests" / "fixtures" / "grok-FAKE" / "brief-general.json")
+        self.assertNotEqual(br.decide(brief, full)["route"], "blocked")
+        for p in full["profiles"]:
+            p.pop("headroom-tested", None)
+        decision = br.decide(brief, full)
+        self.assertEqual(decision["route"], "blocked")
+        self.assertEqual(decision["first-failing-gate"]["gate"], 2)
+        self.assertIn("context headroom untested", decision["first-failing-gate"]["reason"])
+        # GPT review of 6772bbc: calibration is a real path without Gate 1, and the README says so
+        self.assertIn("Calibration has no brief and no Gate 1", readme)
+
+
+    def test_grok_docs_match_what_the_code_reads_and_sends(self):
+        # break test of 6903460 (PR #191), hypotheses from a fresh reviewer
+        raw = (ROOT / "hosts" / "grok" / "README.md").read_text(encoding="utf-8")
+        readme = " ".join(raw.split())  # phrases may wrap across lines
+        policy = self._template_policy()
+        # H3: openrouter.py only requests provider.only=xai; a reply from another provider is detected, not prevented
+        self.assertNotIn("routed to xAI's own endpoints)", readme)
+        self.assertIn("requested from xAI's own endpoints only", readme)
+        # GPT review of 8b0b1a7: openrouter.settlement() books an identity-mismatched reply at the reserved
+        # worst case even when the reply reports a higher cost, so the README must not promise a worst-case bound
+        self.assertNotIn("recorded and settled at the worst case", readme)
+        self.assertIn("even when the reply reports a higher cost", readme)
+        # GPT review of fc9ba10: the Status section's Settlement bullet must say the same
+        self.assertNotIn("is not exactly the requested one, settles at the worst case", readme)
+        self.assertIn("books the reservation's worst-case amount, even when `usage.cost` reports a higher amount", readme)
+        # GPT review of e5cdc19: list only the cases settlement() really books at the worst case. An invalid
+        # completion_tokens_details.reasoning_tokens is ignored (the completion count is used), not fail-closed.
+        self.assertNotIn("Missing, invalid or contradictory usage", readme)
+        self.assertIn("An invalid `completion_tokens_details.reasoning_tokens` is ignored", readme)
+        orm = _load(ROOT / "hosts" / "grok" / "openrouter.py", "grok_openrouter_settle")
+        price = {"input-per-mtok": 3, "output-per-mtok": 15}
+        worst = 10**9
+        def booked(usage, identity_ok=True):
+            return orm.settlement(200, {"usage": usage}, price, worst, 100, identity_ok)[0]
+        # GPT nit on f78b8ae: the exact token-derived cost, not just "not worst": 100 x $3 + 200 x $15 per Mtok
+        self.assertEqual(booked({"prompt_tokens": 100, "completion_tokens": 200,
+                                 "completion_tokens_details": {"reasoning_tokens": -50}}), 3300)
+        self.assertEqual(booked({"prompt_tokens": 100, "completion_tokens": 200,
+                                 "completion_tokens_details": "x"}), 3300)
+        # break test of f78b8ae (H1): reasoning_tokens above completion_tokens are added in full, not the excess
+        self.assertEqual(booked({"prompt_tokens": 0, "completion_tokens": 100,
+                                 "completion_tokens_details": {"reasoning_tokens": 150}}), 250 * 15)
+        self.assertIn("a `reasoning_tokens` larger than `completion_tokens` is added to it in full", readme)
+        self.assertNotIn("with reasoning tokens beyond `completion_tokens` added", readme)
+        # "the larger of usage.cost and tokens x price"
+        self.assertEqual(booked({"prompt_tokens": 100, "completion_tokens": 200, "cost": 1.0}), 1_000_000)
+        self.assertEqual(booked({"prompt_tokens": 100, "completion_tokens": 200, "cost": 0}), 3300)
+        # H3: any status other than 200, and a body that is not a JSON object, book the worst case
+        ok_usage = {"usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+        self.assertNotEqual(orm.settlement(200, ok_usage, price, worst, 100, True)[0], worst)  # control
+        for status in (201, 500, "200", None):  # None is chat()'s transport-error status (break test of 556b8c6, H3)
+            self.assertEqual(orm.settlement(status, ok_usage, price, worst, 100, True)[0], worst, status)
+        self.assertEqual(orm.settlement(200, [1], price, worst, 100, True)[0], worst)
+        self.assertIn("any status other than 200", readme)
+        self.assertIn("a reply that is not a JSON object", readme)
+        # break test of 556b8c6 (H1): json.loads of a deeply nested body raises RecursionError, which chat()
+        # does not catch, so that reply is never settled; the README must say so rather than claim "books"
+        with self.assertRaises(RecursionError):
+            json.loads("[" * 200000)
+        self.assertIn("leaves the reservation unsettled", readme)
+        for usage in ({}, {"prompt_tokens": 100}, {"prompt_tokens": -1, "completion_tokens": 1},
+                      {"prompt_tokens": 1, "completion_tokens": 1, "cost": "x"}):
+            self.assertEqual(booked(usage), worst, usage)
+        self.assertEqual(orm.settlement(200, {"usage": None}, price, worst, 100, True)[0], worst)
+        self.assertEqual(booked({"prompt_tokens": 1, "completion_tokens": 1, "cost": 5000.0}, identity_ok=False), worst)
+        # H2: calibration also sends the key to OpenRouter's GET /key, and reads prices without it.
+        # GPT review of 1237f9e: that check is skipped with --allow-no-provider-limit; name the real paths.
+        self.assertIn("By default it also uses authenticated `GET /key`", readme)
+        self.assertIn("`--allow-no-provider-limit` skips that check", readme)
+        self.assertIn("`GET /models/{id}/endpoints`", readme)
+        # H4: real mode also needs "FAKE": false, which the shape list must name
+        self.assertIn('`"FAKE": false` for real mode', readme)
+        # H5: route-via is a label only
+        self.assertIn("`route-via` is a label", readme)
+        self.assertIn("route-via is a label", policy["notes"])
+        # the code facts the docs state, checked in the code rather than only as text. Every module under
+        # hosts/grok is parsed and each READ of these keys is collected: x.get/pop/setdefault("k"), x["k"]
+        # (load) and "k" in x, with any quoting. Dict-literal keys are writes (route.py prints human_gate
+        # "none"; the generator writes all three) and are not reads. Not covered: a key built at run time,
+        # getattr, dict.get(p, "k"), operator.itemgetter, match mapping patterns, iteration over the
+        # policy, readers outside hosts/grok, and whole-policy hashing (the decision hash; tested below).
+        import ast
+        keys = ("human_gate", "route-via", "isolation_lower_bound")
+        grok = ROOT / "hosts" / "grok"
+        reads = {k: set() for k in keys}
+        for f in sorted(grok.rglob("*.py")):
+            rel = f.relative_to(grok).as_posix()
+            for node in ast.walk(ast.parse(f.read_text(encoding="utf-8"), str(f))):
+                hit = None
+                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr in ("get", "pop", "setdefault")
+                        and node.args and isinstance(node.args[0], ast.Constant)):
+                    hit = node.args[0].value
+                elif (isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load)
+                        and isinstance(node.slice, ast.Constant)):
+                    hit = node.slice.value
+                elif (isinstance(node, ast.Compare) and isinstance(node.left, ast.Constant)
+                        and isinstance(node.ops[0], (ast.In, ast.NotIn))):  # "k" in x, not "k" == a in b
+                    hit = node.left.value
+                if hit in reads:
+                    reads[hit].add(rel)
+        self.assertEqual(reads, {"human_gate": set(), "route-via": set(), "isolation_lower_bound": {"route.py"}})
+
+
+    def test_grok_unread_policy_keys_still_bind_the_decision(self):
+        # break test of bf83038 (H2): route-via and human_gate are read by no code, but the decision hash
+        # covers the whole policy, so editing either leaves the route alone and invalidates an issued decision
+        br = _load(ROOT / "hosts" / "grok" / "brief_route.py", "grok_brief_route_bind")
+        full = json.loads((ROOT / "tests" / "fixtures" / "grok-FAKE" / "policy-FAKE-full.json").read_text(encoding="utf-8"))
+        brief = br.load_brief(ROOT / "tests" / "fixtures" / "grok-FAKE" / "brief-general.json")
+        base = br.decide(brief, full)
+        self.assertEqual(base["route"], "delegate")
+        edited = json.loads(json.dumps(full))
+        edited["human_gate"] = "review-before-merge"
+        for p in edited["profiles"]:
+            p["route-via"] = "elsewhere"
+        after = br.decide(brief, edited)
+        self.assertEqual((after["route"], after["profile"], after["human-gate"]),
+                         (base["route"], base["profile"], base["human-gate"]))
+        self.assertNotEqual(after["decision-sha256"], base["decision-sha256"])
+        readme = " ".join((ROOT / "hosts" / "grok" / "README.md").read_text(encoding="utf-8").split())
+        self.assertIn("covered by the decision hash", readme)
+        self.assertNotIn("it has no effect", readme)
+        self.assertIn("decision hash", self._template_policy()["notes"])
+        # break test of 179eb20 (H1): the hash covers the policy's parsed values, not its bytes:
+        # the same policy reformatted and with its keys reordered gives the same decision hash
+        reformatted = json.loads(json.dumps(dict(reversed(list(full.items()))), indent=7))
+        self.assertEqual(br.binding_hash(brief, reformatted, base), base["decision-sha256"])
+        self.assertNotIn("every byte", readme)
+        self.assertNotIn("every policy byte", self._template_policy()["notes"])
+        self.assertIn("every value of the policy as parsed", readme)
+        self.assertIn("the sending child (mock and real) refuses a policy file whose sha256 differs", readme)
+
+    def test_grok_price_fetches_never_carry_the_key(self):
+        # break test of bf83038 (H3): the README says prices come from GET /models and
+        # GET /models/{id}/endpoints without the key; check the calls openrouter.live_prices makes
+        orm = _load(ROOT / "hosts" / "grok" / "openrouter.py", "grok_openrouter_prices")
+        calls = []
+        ep = {"tag": "xai", "pricing": {"prompt": "0.000002", "completion": "0.00001"}}
+
+        def fake_get_json(path, auth):
+            calls.append((path, auth))
+            if path == "/models":
+                return {"data": [{"id": "x-ai/m", "pricing": {"prompt": "0.000002", "completion": "0.00001"}}]}
+            return {"data": {"endpoints": [ep]}}
+        from unittest import mock
+        real_get_json = orm._get_json
+        with mock.patch.object(orm, "_get_json", fake_get_json):
+            orm.live_prices(["x-ai/m"])
+        self.assertEqual(calls, [("/models", False), ("/models/x-ai/m/endpoints", False)])
+        # break test of 179eb20 (H4): and _get_json itself sends no Authorization header when auth=False.
+        # A dummy key is set so that a _get_json which ignored auth would add it; the real key is never read.
+        sent = []
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n):
+                return b"{}"
+
+        class _Opener:
+            def open(self, req, timeout):
+                sent.append((req.full_url, dict(req.header_items())))
+                return _Resp()
+        with mock.patch.object(orm, "OPENER_FACTORY", _Opener), \
+                mock.patch.dict(os.environ, {orm.KEY_ENV: "dummy-not-a-key"}):
+            real_get_json("/models", auth=False)
+            real_get_json("/key", auth=True)
+        self.assertEqual([url for url, _ in sent], [orm.OPENROUTER_BASE + "/models", orm.OPENROUTER_BASE + "/key"])
+        self.assertNotIn("Authorization", sent[0][1])
+        self.assertEqual(sent[1][1].get("Authorization"), "Bearer dummy-not-a-key")
+        readme = " ".join((ROOT / "hosts" / "grok" / "README.md").read_text(encoding="utf-8").split())
+        # H5 of bf83038 / H2 of 179eb20: for each model, the headroom probe is the first prompt
+        self.assertIn("for each model, the headroom probe first", readme)
 
     def test_grok_supervise_demo_runs_a_local_command_without_dispatching(self):
         proc = subprocess.run(
