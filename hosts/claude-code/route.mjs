@@ -861,6 +861,15 @@ function withTraceLock(traceDir, command, fn, { waitMs = LOCK_WAIT_MS, reader = 
       fd = openSync(path, 'wx');
       break;
     } catch (e) {
+      // the folder went away while this run waited (a run that created it was refused and removed it again): a reader
+      // finds no trace, as when there was none; a writer creates it again
+      if (e?.code === 'ENOENT' && Date.now() < deadline) {
+        if (reader) return fn();
+        try {
+          made = mkdirSync(traceDir, { recursive: true }) ?? made;
+          continue;
+        } catch { /* named below, with the open's error */ }
+      }
       if (e?.code !== 'EEXIST') {
         removeMade(traceDir, made);
         throw new RouterError(4, `cannot lock the trace: ${LOCK_NAME} (${e?.code ?? 'error'}); nothing is read or written`);

@@ -836,6 +836,18 @@ test('one run at a time per trace: a run that meets another run\'s lock waits, t
     assert.ok(!existsSync(join(trace, 'decisions', 'pl-5-1.json')), code);
     assert.equal(ledger(), ledgerNow, code);
   }
+  // the folder goes away while a run waits for its lock (a run that created it was refused and removed it again): a writer
+  // creates it again and records, a reader answers as for a trace that does not exist
+  const gone = join(tmp(), 'gone', 'trace');
+  mkdirSync(gone, { recursive: true });
+  const vanishing = (orig) => { let first = true; return (path, ...rest) => { if (first && String(path) === join(gone, 'route.lock')) { first = false; rmSync(dirname(gone), { recursive: true }); } return orig(path, ...rest); }; };
+  const noFolder = (orig) => (path, ...rest) => { if (String(path) === gone) throw fsError('EACCES'); return orig(path, ...rest); };
+  assert.throws(() => withFs({ openSync: vanishing, mkdirSync: noFolder }, () => status('pl-6', { traceDir: gone, policyPath: POLICY_PATH }), { lockToo: true }), { code: 2, message: 'unknown task pl-6: no ledger records' });
+  assert.ok(!existsSync(dirname(gone)), 'the reader created nothing (it never tried)');
+  mkdirSync(gone, { recursive: true });
+  assert.equal(withFs({ openSync: vanishing }, () => decide(req({ taskId: 'pl-6' }), { traceDir: gone, policyPath: POLICY_PATH }), { lockToo: true }).record.seq, 1);
+  assert.deepEqual(readLedger(gone).map((x) => `${x.seq} ${x.kind}`), ['1 decision']);
+  assert.ok(!existsSync(join(gone, 'route.lock')));
   // a command that is refused before writing leaves no trace folder it created; a reader creates none
   const fresh = join(tmp(), 'new', 'trace');
   assert.throws(() => decide(req({ taskId: 'pl-3', objective: '' }), { traceDir: fresh, policyPath: POLICY_PATH }), { code: 2 });
