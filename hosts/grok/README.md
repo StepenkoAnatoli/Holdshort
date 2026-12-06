@@ -110,7 +110,8 @@ opt-in OpenRouter real mode described below.
     - Unsettled reservations count at their worst case.
     - Missing, invalid or contradictory usage, any HTTP or transport error,
       or a reply whose model or provider is not exactly the requested one,
-      settles at the worst case.
+      books the reservation's worst-case amount, even when `usage.cost`
+      reports a higher amount.
     - Otherwise the cost is the larger of `usage.cost` and tokens × price,
       with reasoning tokens beyond `completion_tokens` added.
     - A wrong-identity HTTP 200 is not a successful dispatch; its content goes

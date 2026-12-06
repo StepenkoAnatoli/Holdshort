@@ -165,6 +165,9 @@ class GenericHostSmoke(unittest.TestCase):
         # worst case even when the reply reports a higher cost, so the README must not promise a worst-case bound
         self.assertNotIn("recorded and settled at the worst case", readme)
         self.assertIn("even when the reply reports a higher cost", readme)
+        # GPT review of fc9ba10: the Status section's Settlement bullet must say the same
+        self.assertNotIn("is not exactly the requested one, settles at the worst case", readme)
+        self.assertIn("books the reservation's worst-case amount, even when `usage.cost` reports a higher amount", readme)
         # H2: calibration also sends the key to OpenRouter's GET /key, and reads prices without it.
         # GPT review of 1237f9e: that check is skipped with --allow-no-provider-limit; name the real paths.
         self.assertIn("By default it also uses authenticated `GET /key`", readme)
