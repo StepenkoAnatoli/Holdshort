@@ -551,6 +551,48 @@ class F09_CategoryGrants(Base):
         self.assertEqual(br.decide(b, pol)["route"], "blocked")
 
 
+class F12_IncompleteReply(Base):
+    """Owner decision: a reply cut off at max_tokens (finish_reason "length") is not a success. Its true cost is
+    settled, the child exits 7, the content goes to response-content.INCOMPLETE.txt, and nothing applies it."""
+
+    def run_with(self, finish):
+        doc = reply()
+        doc["choices"][0]["finish_reason"] = finish
+        bp, pp, dp, _ = self.decided()
+        return self.dispatch(bp, pp, dp, rec=Recorder(payload=doc))
+
+    def test_f12_a_length_cut_reply_is_incomplete_and_its_cost_settled(self):
+        rc, rec, D, OR = self.run_with("length")
+        self.assertEqual(len(rec.calls), 1)
+        self.assertEqual(rc, 7, self.out)
+        self.assertIn("INCOMPLETE: ", self.out)
+        st = self.dir / "state"
+        self.assertTrue((st / "response-content.INCOMPLETE.txt").exists())
+        self.assertFalse((st / "response-content.txt").exists())
+        self.assertAlmostEqual(OR.spent_usd(self.spend), 0.0123, places=9)  # the reported cost, settled unchanged
+
+    def test_f12_control_a_stop_reply_is_a_success(self):
+        rc, rec, D, OR = self.run_with("stop")
+        self.assertEqual(rc, 0, self.out)
+        self.assertNotIn("INCOMPLETE", self.out)
+        self.assertTrue((self.dir / "state" / "response-content.txt").exists())
+        self.assertAlmostEqual(OR.spent_usd(self.spend), 0.0123, places=9)
+
+    def test_f12_apply_files_refuses_an_incomplete_reply(self):
+        brief = self.write("b12.json", {"workspace": str(self.ws), "permittedEffects": ["txncli/"]})
+        text = "=== FILE: txncli/a.py ===\nx = 1\n=== END FILE ===\n"
+        for name, want_rc in (("response-content.INCOMPLETE.txt", 3), ("response-content.txt", 0)):
+            with self.subTest(reply=name):
+                r = self.dir / name
+                r.write_text(text, encoding="utf-8")
+                target = self.ws / "txncli" / "a.py"
+                target.unlink(missing_ok=True)
+                p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), "--reply", str(r)],
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual(p.returncode, want_rc, p.stdout + p.stderr)
+                self.assertEqual(target.exists(), want_rc == 0)
+
+
 class L_LedgerIntegrity(Base):
     def two_calls(self):
         OR = load("openrouter.py")

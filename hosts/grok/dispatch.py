@@ -501,6 +501,18 @@ def child_verify(auth_path: Path):
 
 
 REFUSAL_FILE = "child-refusal.json"
+# owner decision: a reply cut off at max_tokens (finish_reason "length") is not a success. Its cost is settled as
+# reported; it is INCOMPLETE: the child exits INCOMPLETE_RC, the content goes to INCOMPLETE_CONTENT, nothing applies it
+# (the same convention as #192's Claude transport)
+INCOMPLETE_RC = 7
+INCOMPLETE_CONTENT = "response-content.INCOMPLETE.txt"
+
+
+def finish_reason(reply):
+    try:
+        return reply["choices"][0]["finish_reason"]
+    except (KeyError, IndexError, TypeError):
+        return None
 
 
 def _report_refusal(priv: Path, why: str) -> None:
@@ -555,7 +567,9 @@ def send_child(argv) -> int:
             _write_private(response, json.dumps({"refused": str(exc)}).encode())
             return 6
         _write_private(response, json.dumps(r).encode())
-        return 0 if r["status"] == 200 and r["identity-ok"] else 5
+        if not (r["status"] == 200 and r["identity-ok"]):
+            return 5
+        return INCOMPLETE_RC if finish_reason(r.get("response")) == "length" else 0
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy
@@ -567,7 +581,13 @@ def send_child(argv) -> int:
         _write_private(response, json.dumps({"error": str(exc)}).encode())
         return 5
     _write_private(response, data)
-    return 0 if status == 200 else 5
+    if status != 200:
+        return 5
+    try:
+        cut = finish_reason(json.loads(data)) == "length"
+    except ValueError:
+        cut = False
+    return INCOMPLETE_RC if cut else 0
 
 
 def main(argv=None) -> int:
@@ -630,6 +650,13 @@ def main(argv=None) -> int:
         return REFUSED
     if args.real_openrouter:
         return report_real(args, rc, response)
+    try:  # the watchdog does not pass the child's exit code on: the reply itself says whether it was cut off
+        cut = finish_reason(json.loads(response.read_text(encoding="utf-8"))) == "length"
+    except (OSError, ValueError):
+        cut = False
+    if cut:
+        print("INCOMPLETE: the MOCK reply was cut off at max_tokens (finish_reason length); not a successful dispatch")
+        return INCOMPLETE_RC
     if rc != 0:
         print(f"Supervised send failed: rc={rc}")
         return rc
@@ -656,6 +683,13 @@ def report_real(args, rc: int, response: Path) -> int:
         return rc or 6
     content = _load("grok_openrouter", "openrouter.py").content_of(r.get("response"))
     content = content if isinstance(content, str) else ""  # any reply shape: the paid call is already settled
+    if r.get("status") == 200 and r.get("identity-ok") is True and finish_reason(r.get("response")) == "length":
+        out = args.state_dir / INCOMPLETE_CONTENT
+        out.write_text(content, encoding="utf-8")
+        print(shown(f"INCOMPLETE: the reply was cut off at max_tokens (finish_reason length); cost "
+                    f"${r['cost-usd']:.6f} ({r['cost-source']}) settled; tokens {r['prompt-tokens']}+"
+                    f"{r['completion-tokens']}; content {len(content)} chars -> {out} (never applied)"))
+        return INCOMPLETE_RC
     ok = rc == 0 and r["status"] == 200 and r.get("identity-ok") is True
     out = args.state_dir / ("response-content.txt" if ok else "response-content.UNVERIFIED.txt")
     out.write_text(content, encoding="utf-8")

@@ -110,6 +110,11 @@ def main() -> int:
     ap.add_argument("--brief", type=Path, required=True)
     ap.add_argument("--reply", type=Path, required=True)
     a = ap.parse_args()
+    if ".INCOMPLETE." in a.reply.name or ".UNVERIFIED." in a.reply.name:
+        # dispatch.py writes a reply cut off at max_tokens, or one not verified as the requested model's, under these
+        # names: it is never applied, not even its complete blocks
+        print(shown(f"refused: {a.reply.name} is an incomplete or unverified reply; nothing applied"), file=sys.stderr)
+        return 3
     brief = json.loads(a.brief.read_text(encoding="utf-8"))
     written, discarded = apply(brief, a.reply.read_text(encoding="utf-8"))
     for w in written:

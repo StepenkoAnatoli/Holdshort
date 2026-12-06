@@ -1206,6 +1206,45 @@ class GptRound2(Dispatch):
         self.assertEqual(len(self.mock.requests()), 1)
 
 
+class IncompleteMock(Dispatch):
+    """Owner decision: a reply with finish_reason "length" is INCOMPLETE in mock mode too (exit 7)."""
+
+    def serve(self, finish):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                body = json.dumps({"mock": True, "choices": [{"finish_reason": finish,
+                                                              "message": {"content": "MOCK cut"}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def test_i1_a_length_cut_mock_reply_is_incomplete(self):
+        brief = self.fix / "brief-general.json"
+        p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve("length"))
+        self.assertEqual(p.returncode, 7, p.stdout + p.stderr)
+        self.assertIn("INCOMPLETE: ", p.stdout)
+        self.assertNotIn("Response (MOCK)", p.stdout)
+
+    def test_i1_control_a_stop_mock_reply_is_a_success(self):
+        brief = self.fix / "brief-general.json"
+        p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve("stop"))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Response (MOCK): MOCK cut", p.stdout)
+
+
 class OutputForgingDispatch(Dispatch):
     """dispatch.py output: REFUSED reasons, child refusals and the mock's reply are escaped."""
 
@@ -1238,6 +1277,7 @@ for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(GptRound1, _name, None)
     setattr(GptRound2, _name, None)
     setattr(OutputForgingDispatch, _name, None)
+    setattr(IncompleteMock, _name, None)
 
 
 if __name__ == "__main__":

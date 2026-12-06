@@ -90,6 +90,12 @@ opt-in OpenRouter real mode described below.
       with reasoning tokens beyond `completion_tokens` added.
     - A wrong-identity HTTP 200 is not a successful dispatch; its content goes
       to `response-content.UNVERIFIED.txt`.
+    - A reply cut off at `max_tokens` (`finish_reason: "length"`) is not a
+      success (owner decision). Its true cost is settled as reported. The
+      child exits 7, its content goes to
+      `response-content.INCOMPLETE.txt`, and the parent prints
+      `INCOMPLETE: …` and exits 7. This is #192's convention. A mock reply
+      cut off the same way is INCOMPLETE too.
   - **Exact task grants.** A policy grants specific tasks by default. A
     category-wide grant counts only with `"allow-category-grants": true` in
     the authorization scope.
@@ -122,6 +128,9 @@ opt-in OpenRouter real mode described below.
       `--direct-max-tokens` blocks delegation at Gate 5, because the adapter
       never dispatches direct.
   - `apply_files.py`: writes returned files only inside permitted effects.
+    It refuses (exit 3, nothing applied) a reply file named
+    `*.INCOMPLETE.*` or `*.UNVERIFIED.*`. The check is by name, so it guards
+    against applying such a file by mistake, not against renaming it.
 - **Mock is the default.** `--brief` routing walks Gates 1–5 against a task
   brief. Without `--real-openrouter`, `dispatch.py` sends one request, and only
   to `mock_xai.py` on 127.0.0.1. It refuses any base URL that is not
