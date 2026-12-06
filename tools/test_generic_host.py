@@ -896,7 +896,7 @@ class GenericHostSmoke(unittest.TestCase):
                     for p in reversed(patches):
                         p.stop()
                 self.assertEqual(len(opened), 1)
-                self.assertEqual(closes.count(opened[0]), 1, f"descriptor {opened[0]} closed {closes.count(opened[0])} times")
+                self.assertEqual(closes, opened, f"closes {closes} for opened {opened}")  # one close, none of -1
 
     def test_grok_policy_read_takes_at_most_the_bound_from_the_file(self):
         # break-test of 39dfc8a: a buffered read took 1 MiB + 4 KiB from a large file for a 1 MiB + 1 byte bound; the
@@ -967,8 +967,8 @@ class GenericHostSmoke(unittest.TestCase):
                         pass
         self.assertEqual(len(opened), 1)
         self.assertTrue(fired, "the interrupt was never injected")
-        self.assertEqual(closes.count(opened[0]), 1,
-                         f"descriptor closed {closes.count(opened[0])} times after an interrupt at line {fired[0]}")
+        self.assertEqual(closes, opened,  # the whole list: one close, of that descriptor, and no close of -1
+                         f"closes {closes} for opened {opened} after an interrupt at line {fired[0]}")
 
     def test_grok_policy_open_that_would_block_is_not_reported_as_a_read(self):
         # break-test of 67ee531: os.open() is inside the try since 67ee531, and an O_NONBLOCK open can itself fail with
@@ -1209,9 +1209,8 @@ class GenericHostSmoke(unittest.TestCase):
                 with self.subTest(path=name, line=fired[0]):
                     self.assertTrue(interrupted)
                     self.assertEqual(len(opened), 1)
-                    self.assertEqual(closes.count(opened[0]), 1,
-                                     f"{name}: an interrupt at line {fired[0]} closed the descriptor "
-                                     f"{closes.count(opened[0])} times")
+                    self.assertEqual(closes, opened,  # the whole list: one close, of that descriptor, no close of -1
+                                     f"{name}: an interrupt at line {fired[0]} gave closes {closes} for opened {opened}")
             else:
                 self.fail(f"{name}: more than 200 lines")
 
@@ -1242,6 +1241,18 @@ class GenericHostSmoke(unittest.TestCase):
                     self.assertIn("supervise demo could not run or clean up", out.getvalue())
                     self.assertIn("No space left on device", out.getvalue())
                     self.assertIn("Route:             blocked", out.getvalue())
+        # distinct codes, so the order is visible: validation, then policy, then supervise (GPT review of f8662ea, P3)
+        with tempfile.TemporaryDirectory() as td:
+            missing = str(Path(td) / "no-such-policy.json")
+            for check_rc, argv, expected in ((0, ["--supervise-demo", "--policy", missing], 1),
+                                             (0, ["--supervise-demo"], 5),
+                                             (7, ["--supervise-demo", "--policy", missing], 7)):
+                with self.subTest(check_rc=check_rc, argv=argv, demo_rc=5):
+                    out = io.StringIO()
+                    with mock.patch.object(grok, "run_policy_check", lambda: check_rc), \
+                            mock.patch.object(grok, "run_supervise_demo", lambda: 5), contextlib.redirect_stdout(out):
+                        rc = grok.main(argv)
+                    self.assertEqual(rc, expected, out.getvalue())
 
     def test_grok_oversized_result_survives_a_failing_close(self):
         # GPT review of f8662ea (P2): a policy that grew past the bound after stat() was read up to the cap, then
