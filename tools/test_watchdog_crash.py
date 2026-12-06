@@ -169,9 +169,249 @@ Written red first against 2028db8, where each case left it running (T4: the scan
   T2. Linux: --cleanup-on-exit ends such a background process, in the group and after setsid, verified
   T3. Linux: a killed watchdog leaves no such process running, in the group and after setsid
   T4. Linux: the scan counts such a process as live, and a real zombie is still skipped
+
+Added after the break-test skill's seven-head benchmark of 2026-12-03 (two defects its probes reproduced outside the
+benchmark's key, unchanged on main). Written red first against b3d108e, where every B1 subtest and B2's four reuse
+subtests failed (B2's two status subtests pass there, as said below):
+
+  B1. Linux, in a pid namespace of the test's own: a sandbox that refuses every pidfd_send_signal (ENOSYS or EPERM)
+      and allows pidfd_open, injected and through a real seccomp filter (x86_64, aarch64): pidfds are not taken as
+      usable, and a timeout and
+      --cleanup-on-exit end the tree through the keeper's children, by pid, verified. On b3d108e every signal failed
+      and the tree ran on. The case first shows that both calls work, then that the refusal is in force (pidfd_open
+      works, pidfd_send_signal fails with the errno), and that _pidfds() itself reached the refused call (recorded,
+      and passed on to the kernel under the real filter). Where pidfds are not usable, or no filter can be installed,
+      it skips, or fails with HOLDSHORT_REQUIRE_SECCOMP=1 (CI's Linux watchdog job)
+  B2. Linux, in a pid namespace of the test's own (probed as R7): once the command is reaped, a child of the keeper that
+      took its pid (its own child, ended; or a descendant's, adopted and ended by the cleanup) is reaped, and the
+      cleanup is verified. On b3d108e the pid stayed excluded from reaping, and the cleanup reported FAILED. Also: the
+      keeper's own reaper (host_keeper._reap, and _kill_all) keeps the command's status (42) when a child that took its
+      pid ends with another (7); that guard predates this change, and the case passes on b3d108e too
+
+Added after the break test of #179 at 273bba3 (its contract probe H6: the probe B1 added made a pidfd_send_signal call
+on every sweep, so a policy that traps that call, SIGSYS, now ended the keeper where nothing was left to signal, which
+b3d108e verified). Written red first against 273bba3, where the case process ended by SIGSYS (-31):
+
+  B3. Linux, a real seccomp filter that traps pidfd_send_signal (x86_64, aarch64): a timeout's cleanup with nothing
+      left is verified and makes no pidfd call, and --cleanup-on-exit reports none-left. B1's case now runs as pid 1 of
+      a pid namespace of its own: it sends no signal by pid, what is left ends with the namespace, and no id of its
+      processes reaches tearDown, which would SIGKILL an id that may be free by then (the break test's H3)
+  B4. Linux: the pid namespace B1 and B2 run their cases in ends when its launcher is killed (as case()'s timeout kills
+      it): with --kill-child, the namespace's pid 1 and a descendant it started both end (GPT's fifth review of #179).
+      Its reads and waits are bounded, and its cleanup is an ExitStack: every pidfd is closed, and the launcher killed,
+      waited for and its pipe closed, even when an earlier cleanup step raises (GPT's seventh review)
+
+After the break test of #179 at 24488a6 (each written red first against it; test code only):
+  - B1 and B3 reach their own checks of whether pidfds are usable: the cases' common setup no longer asks for the group
+    flag in their cases (group_flag() needs working pidfds and fails the case otherwise), so under a sandbox that
+    refuses pidfd_send_signal for the whole run B1 skips instead of failing (contract probe H4). group_flag() also
+    ends its sleep leader when pidfd_open itself fails, where it left it running for 30 s
+  - B1's case also unblocks SIGTERM, as it already set its disposition to the default: a launcher that blocks it (the
+    mask is inherited across fork and exec) made the timeout's command end only by the SIGKILL after the grace
+    period, and B1 failed (-9, not -15) for its launcher's sake (contract probe H5)
+  - B3 first shows that pidfd_open works and otherwise skips, or fails with HOLDSHORT_REQUIRE_SECCOMP=1, as B1 does:
+    without pidfds (Python without the calls, or pidfd_open refused with ENOSYS, as on a kernel before 5.3) its check
+    of the filter could not pass, and it failed
+
+After the break test of #179 at 3666d19 (its contract probe H1 on that delta; test code only):
+  - B3's positive control asks only that both pidfd calls exist and pidfd_open works, not that signal 0 succeeds
+    (and a Python without pidfd_send_signal skips, GPT's tenth review): under an outer policy that
+    refuses pidfd_send_signal (ERRNO), B3's own trapping filter still takes precedence, so B3 can run there, and it now
+    does; with the stricter control it skipped, and missed the regression it exists to catch (273bba3's probe on every
+    sweep, reinjected: -31 without the outer policy, a skip with it). Under a policy that traps the call for the whole
+    run, B3 no longer makes the call itself before its filter, and runs too
+
+After the break test of #179 at c9d5db0 (its contract probes on that delta; test code only):
+  - B3's positive control runs in a child, so a policy that traps or kills on pidfd_open ends the child and B3 skips;
+    the case process died by SIGSYS there, before and after the earlier changes (H2)
+  - a trapping filter that cannot be shown in force (its probe child does not end by SIGSYS) is an unmet prerequisite,
+    like the others: skip, or fail with HOLDSHORT_REQUIRE_SECCOMP=1. With a refusal made before seccomp (a shim that
+    makes pidfd_send_signal raise EPERM) B3 failed where 3666d19 skipped (H1)
+
+After GPT's twelfth review of #179 (test code only):
+  - B3's control and its skip messages say what each shows: the control, that this Python exposes pidfd_send_signal
+    (not called) and that pidfd_open works; the filter's check, whether the call reaches seccomp. A check that fails
+    names its probe child's marker and exit status
+
+After GPT's thirteenth review of #179 (test code only):
+  - when B3's probe child runs past its timeout, the case reports that timeout, after a bounded wait for the child:
+    a kill that raises ProcessLookupError (the child ended) is ignored; any other refused kill is shown as the
+    timeout's cause, and the wait for the child is bounded either way, where a185322 waited without limit after a
+    refused kill (c9d5db0 raised the refused kill's error at once)
+
+After the break test of #179 at 5753185 (its contract probes on that delta; test code only):
+  - B3's probe child writes its stderr to a pipe of the case's, not to the case's own stderr: one that outlived a
+    refused kill held case()'s pipe, so case() waited for its own 120 s timeout and reported only that, and the
+    probe's timeout and the refused kill were never shown (H1; c9d5db0 and a185322 ended the same way). The probe's
+    stderr is also in the skip's diagnosis
+  - B3's control child is run as the probe is (run_bounded): its wait is bounded, also after a refused kill, where
+    subprocess.run's own cleanup waited without limit; and a control that does not end within 30 s (pidfd_open
+    held) means pidfds are not usable here, an unmet prerequisite (skip, or fail with HOLDSHORT_REQUIRE_SECCOMP=1),
+    where B3 failed with the control's TimeoutExpired (H3)
+  - a probe that printed its marker and exited 0 under the installed filter (the call went through and succeeded:
+    the filter does not trap) fails B3 whatever HOLDSHORT_REQUIRE_SECCOMP says, as B1's check of its refusal does;
+    since c9d5db0 it skipped outside CI's watchdog job (H4: the filter's TRAP action made ALLOW). A probe that did
+    not print its marker, or ended otherwise, still skips (a refusal or handling before seccomp)
+
+After the break test of #179 at c6aead8 (its contract probes on that delta; test code only):
+  - B3's case sets SIGCHLD to its default before it starts a child, and records whether it was ignored: inherited
+    as ignored, the kernel reaped the probe itself and Popen reported 0, so a probe ended by SIGSYS read as one whose
+    call went through the filter, and B3 failed blaming its own filter (H1; 5753185 skipped there)
+  - B3's children write their output to temporary files, and run_bounded waits for the child's own exit: a
+    descendant that kept the probe's pipes open made a probe ended by SIGSYS run into its timeout, and B3 failed
+    although the trap worked (H6; 5753185 failed the same way)
+  - a probe that does not end within 30 s (its call held before seccomp could trap it) is an unmet prerequisite, as
+    the comments say a refusal or handling before seccomp is and as the control's stall already was: skip, or fail
+    with HOLDSHORT_REQUIRE_SECCOMP=1, the timeout and a refused kill named in the reason. Since GPT's thirteenth
+    review the case raised the probe's TimeoutExpired, and B3 failed outside CI (H3)
+  - a probe ended by SIGSYS before its marker, after a control that showed pidfd_open working, fails B3 whatever
+    HOLDSHORT_REQUIRE_SECCOMP says: the filter traps another call (its syscall number made pidfd_open's, 434, B3
+    skipped, H5). The comment names the two limits that stay: something before seccomp that emulates success fails
+    B3 (H2, as GPT's fifteenth review accepted), and under an outer errno policy a filter that does not trap skips
+    outside CI's watchdog job (H4)
+
+After GPT's sixteenth review of #179 (test code only):
+  - each of B3's children leads a session and group of its own, and what it leaves in that group is killed when it
+    ends, by SIGSYS, normally or at its timeout; its exit is seen without reaping it (waitid with WNOWAIT), so the
+    group's id cannot name another group when the signal is sent, and the child is reaped after it. A descendant
+    that left the group is not reached (only a PID namespace or a cgroup bounds that). Each output is read as its
+    last 64 KiB
+
+After GPT's seventeenth review of #179 (test code only):
+  - a child of B3's whose exit is first seen at or after its deadline has timed out: the exit counts as in time only
+    if the clock, read after the waitid that saw it, is still before the deadline. The poll that saw it could come
+    after the deadline, and a probe that ran 31 s passed B3 (its call held 31 s, the case's poll delayed past it);
+    it is now a stalled probe, an unmet prerequisite
+  - a refused kill of the control's or the probe's group is an unmet prerequisite (skip, or fail with
+    HOLDSHORT_REQUIRE_SECCOMP=1), reported in the case's result, not only as a note in the child's stderr: with the
+    kill refused, B3 passed and a sleeper the control or the probe left in its group ran on. A probe's result is still
+    checked for the filter's own defects first
+  - each child, and what it starts, writes at most 1 MiB to any file (RLIMIT_FSIZE: a write beyond it fails with
+    EFBIG, or SIGXFSZ ends a writer that does not ignore it; Python ignores it): a probe that wrote 50 MiB to its
+    output filled the case's temporary file with all of it
+
+After GPT's eighteenth review of #179 (test code only):
+  - the 1 MiB file limit is B3's case's own, soft and hard, set at its start: lowered only as the soft limit around
+    each child's start, a child could raise it to the hard limit (unlimited) and write past it, and a probe that did
+    wrote 50 MiB to its output. The limit bounds each file, not how many there are nor the disk they use in all
+
+After the break test of #179 at e7eff8b (its contract probes on that delta; test code only):
+  - B3's children's groups are shown empty from /proc after their kill, before the child is reaped, not assumed empty
+    from the kill's result: kill(2) on a group succeeds when it reaches any member, the child's own zombie included.
+    A setuid-root sleeper the control left (run as uid 1000) ran on and B3 passed (H1), and so did a sleeper when an
+    outer policy answered kill(2) with ESRCH (H2). A group that still holds a live process 10 s after the kill is an
+    unmet prerequisite, as a refused kill is
+  - the group kill is sent only when /proc shows a live process in the group: with nothing left, B3's case makes no
+    kill(2) call, as before the group kill was added. Under a policy that traps kill(2), the case died by SIGSYS at
+    its first group kill and B3 failed (-31 != 0) where c6aead8 passed (H3)
+  - B3's probe marker is a line of its own anywhere in the probe's output, not the whole output: with a startup hook
+    that prints a line in every Python child, a filter that does not trap (its TRAP made ALLOW) skipped B3 instead of
+    failing it, and the real filter skipped it too (H6; since 5753185). The output is kept for the diagnosis
+  - a probe that stalls is no longer put down to a call held "before seccomp" only: after its marker, an outer seccomp
+    notifier never answered holds pidfd_send_signal only when B3's filter does not trap it (TRAP outranks
+    USER_NOTIF), and with the filter's TRAP made ALLOW B3 skipped there, outside CI's watchdog job (H4). The two cannot
+    be told apart from a tracer's hold, so the stall stays an unmet prerequisite; the message and the test's comment
+    name the limit, next to the errno policy's
+
+After GPT's twentieth review of #179 (test code only):
+  - an empty /proc listing shows an empty group only where /proc can show every process of this case's PID
+    namespace: /proc/self names this process, the proc mount on /proc has no hidepid option, and every
+    /proc/<pid>/stat listed can be read; otherwise the group cannot be shown empty, an unmet prerequisite. With
+    hidepid=invisible (the root process not listed) and hidepid=noaccess (its stat refused, read as gone), a
+    setuid-root sleeper the control left, as uid 1000, ran on and B3 passed. run_bounded's docstring also gives the
+    file limit's condition: a child with CAP_SYS_RESOURCE can raise it (not shown here)
+  - B3's probe marker is the line "opened" with a token made by the case for that run, passed in the probe's argv: a
+    startup hook that printed a plain "opened" in every Python child stood for the marker, and with a filter that
+    traps pidfd_open (the 434 mutant) B3 passed, where it fails without the hook
+
+After GPT's twenty-first review of #179 (test code only):
+  - B3's /proc checks fail closed: a refused read of /proc/self, of /proc/self/mountinfo or of the /proc listing (or
+    a line that cannot be parsed) means the group cannot be shown empty, an unmet prerequisite. Each of the three
+    refusals raised in the case process, which ended, and B3 failed with "1 != 0" whatever
+    HOLDSHORT_REQUIRE_SECCOMP said
+
+After the break test of #179 at 3667ff0 (its contract probes on that delta; test code only):
+  - B3's group kill is sent every time again, whatever /proc shows (the break test of e7eff8b's F15 reverted). Sent
+    only when /proc showed a live member, it missed a member whose main thread had ended alone (its stat reads Z while
+    another thread runs: B3 passed with it running, H1; a control doing so at its timeout ran on unkilled) and a
+    member that forked between the listing and the read (B3 passed with a fork-hopper running, H2), and the
+    docstrings said no kill was sent where a blind /proc sent one (H3). Under a policy that traps kill(2), B3 fails
+    again (-31): a failure there, never a pass
+  - a process of the group whose main thread has ended alone counts as live while any of its threads is (read from
+    /proc/<pid>/task), as production's own scan does: as uid 1000, a setuid-root process the control left, whose
+    main thread had ended, was neither reached by the kill nor seen by the check, and B3 passed with it running (H1)
+  - B3's probe marker ("opened" and the run's token) is found anywhere in the probe's output, and an output cut to
+    its last 64 KiB without it is unclear (skip), not "no marker": with a hook that wrote "[hook] " on the marker's
+    line, or 70 KiB after it, the real filter failed B3 as one that "traps another call" (H4)
+  - /proc counts as this PID namespace's only when /proc/self/status's NSpid is getpid() alone, as production reads
+    it, not when /proc/self names getpid(): in an ancestor namespace's /proc where the case's pid was the same number
+    by chance, its control's group id was not, a sleeper the control left was neither seen nor (before F18) killed,
+    and B3 went on to a production result that this /proc could not give (H5)
+  - /proc/self/mountinfo is read as bytes, and only its /proc lines are decoded: a mount point that is not UTF-8
+    anywhere in the namespace made the table unreadable as text, /proc read as blind, and B3 skipped (failed with
+    HOLDSHORT_REQUIRE_SECCOMP=1) though /proc showed everything (H6)
+  - the hidepid check reads the proc mount that /proc resolves to (its device number in mountinfo), not the last
+    /proc line: with a plain proc instance mounted beneath a hidepid=invisible one (move_mount, MOVE_MOUNT_BENEATH),
+    the last line was the plain one, a setuid-root sleeper the control left (as uid 1000) was hidden, and B3 passed
+    (H7)
+
+After GPT's twenty-third review of #179 (test code only):
+  - a process of the group whose main thread has ended is live while /proc/<pid>/status's Threads count, read once,
+    is above 1, not while a listing of /proc/<pid>/task read thread by thread shows a live one: a thread that started
+    a successor and ended between the listing and the reads made a setuid-root process the control left (as uid
+    1000) read as gone, and B3 passed with the successor running. A record that cannot be parsed, an IndexError
+    included, makes the process unreadable, as a refused read does: a thread record with nothing after its name
+    raised out of the case, and B3 failed with "1 != 0"
+  - a comment states the assumption behind reading hidepid from the first mountinfo line with /proc's device number:
+    lines that share it are bind mounts of one proc instance, and share its options
+
+After GPT's twenty-fourth review of #179 (test code only):
+  - an empty /proc scan of a child's group counts only when this PID namespace gave out no pid while it ran
+    (/proc/sys/kernel/ns_last_pid the same before and after); otherwise the scan is read again, for at most 10 s, and
+    then the group cannot be shown empty. A scan is not one snapshot: as uid 1000, a setuid-root fork-hopper the
+    group kill could not reach forked past the listing and ended, and a root member reaped a zombie of the group and
+    forked a child onto its pid between the zombie's stat and status reads, and ended; B3 passed both times with the
+    new process running
+
+After GPT's twenty-fifth review of #179 (test code only):
+  - B3's case sets PR_SET_NO_NEW_PRIVS before its first child, so no child or descendant gains a privilege the case
+    lacks (a setuid or file-capability program keeps its caller's credentials): as uid 1000, a setuid-root member the
+    group kill could not reach forked a child, wrote ns_last_pid back to what the scan had read and ended, and B3
+    passed with the child running. A member that outlives the kill and keeps the counter unchanged now needs
+    privileges the case holds itself. The case reads the flag back and B3 checks it (a case without it fails B3)
+  - the docstring says the 10 s bound the retries of the scan, not one scan: at most 10 s and one scan
+
+After the break test of #179 at 71dbfc5 (its contract probes on that delta; test code only):
+  - B3's scan after a child's group kill reads the child's whole session, not only its group: a descendant that
+    left the group with setpgid was out of the kill's reach and came back into the group after the scan had read it
+    (setpgid takes no pid), and B3 passed with it in the group (H1). One that left the session (setsid) is the limit
+    left, stated in run_bounded's docstring
+  - a process seen live in the session after the kill counts while it lives, wherever it goes: under an outer policy
+    that answered the case's kill(2) with ESRCH, a member seen by the scans then left (setsid), and B3 passed (H2)
+  - B3's case is non-dumpable (PR_SET_DUMPABLE 0), read back and checked by B3, so a child cannot trace it without
+    CAP_SYS_PTRACE: as uid 1000 with no Yama policy, a member traced the case, skipped its kill(2), left the session
+    while the case was stopped, and B3 passed (H8)
+  - a process's state, thread count and session come from one read of /proc/<pid>/status: read from stat and then
+    status, they were of two tasks when the last other thread of a process whose main thread had ended exec'd
+    between the reads, and the process read as gone while it ran the new program (H4)
+  - whether the probe's output was cut is read from its size, not its text: a startup hook that printed the CUT line
+    first made a filter that traps pidfd_open skip B3 instead of failing it (H5); a cut output without the marker
+    has its own skip reason, not one that blames something before seccomp (H3); the reason given when the last scan
+    was not settled says what that scan saw (H6)
+
+After GPT's twenty-seventh review of #179 (test code only):
+  - what a scan of a child's session saw is kept when a read of ns_last_pid fails: a failed second read discarded the
+    live process the scan had found, and once the failures stopped it had left, and B3 passed
+  - a status record whose thread count is below 1 (and which does not read X) is unreadable, not a process gone: a
+    record rewritten to "Z" and "-1" took a live process for gone, and B3 passed
+  - tail() reads at most its limit, and an output that grew while it was read counts as cut: a file that grew between
+    the size and the read gave more than the limit, marked not cut
+  - the comment on B3's privilege boundary names the capabilities a run that trusts its children holds, rather than
+    uid 0
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -555,6 +795,12 @@ def wait_file(name):
     while not (os.path.exists(path) and open(path).read().strip()):
         time.sleep(0.02)
     return int(open(path).read())
+def wait_until(predicate, what, seconds=30):  # a bounded wait: a setup that never happens fails the case
+    deadline = time.monotonic() + seconds
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise SystemExit(f"timed out waiting for {what}")
+        time.sleep(0.01)
 def start_tree(mode):
     proc = subprocess.Popen([sys.executable, tree, d, mode], start_new_session=True,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -610,7 +856,12 @@ def fake_run(pidfd, pgid):  # the supervisor's side of a keeper that has ended: 
     return run
 def group_flag():  # whether this kernel (or the simulated one) signals the group a pidfd's process leads
     leader = subprocess.Popen(["sleep", "30"], start_new_session=True)
-    fd = os.pidfd_open(leader.pid)
+    try:
+        fd = os.pidfd_open(leader.pid)
+    except BaseException:  # the leader is this process's own child, unreaped: ended and reaped before the error goes on
+        leader.kill()
+        leader.wait()
+        raise
     try:
         he.signal.pidfd_send_signal(fd, 0, None, he.PIDFD_SIGNAL_PROCESS_GROUP)
         return True
@@ -622,6 +873,28 @@ def group_flag():  # whether this kernel (or the simulated one) signals the grou
         os.close(fd)
         leader.kill()
         leader.wait()
+def deny_pidfd_send_signal(err, trap=False):  # B1, B3: a real seccomp filter on this process and its children; why not
+    # it could not be installed, or None. With trap, the call raises SIGSYS (SECCOMP_RET_TRAP) instead of failing with err
+    import ctypes, platform, struct
+    arch = {"x86_64": 0xC000003E, "aarch64": 0xC00000B7}.get(platform.machine())  # AUDIT_ARCH_*
+    if arch is None or ctypes.sizeof(ctypes.c_void_p) != 8:  # the native 64-bit ABIs, where pidfd_send_signal is 424
+        return f"no filter written for {platform.machine()} with {8 * ctypes.sizeof(ctypes.c_void_p)}-bit pointers"
+    class SockFprog(ctypes.Structure):  # struct sock_fprog
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+    ins = [(0x20, 0, 0, 4),                    # A = seccomp_data.arch
+           (0x15, 0, 3, arch),                 # another ABI: allow
+           (0x20, 0, 0, 0),                    # A = seccomp_data.nr
+           (0x15, 0, 1, 424),                  # not pidfd_send_signal (424 on both): allow
+           (0x06, 0, 0, 0x00030000 if trap else 0x00050000 | err),  # SECCOMP_RET_TRAP, or SECCOMP_RET_ERRNO | err
+           (0x06, 0, 0, 0x7FFF0000)]           # SECCOMP_RET_ALLOW
+    code = ctypes.create_string_buffer(b"".join(struct.pack("HBBI", *i) for i in ins))
+    prog = SockFprog(len(ins), ctypes.addressof(code))
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
+        return f"PR_SET_NO_NEW_PRIVS: {os.strerror(ctypes.get_errno())}"
+    if libc.prctl(22, 2, ctypes.c_void_p(ctypes.addressof(prog)), 0, 0) != 0:  # PR_SET_SECCOMP, SECCOMP_MODE_FILTER
+        return f"PR_SET_SECCOMP: {os.strerror(ctypes.get_errno())}"
+    return None
 calls = []
 real_killpg = he.os.killpg
 def killpg(pgid, sig):
@@ -632,8 +905,8 @@ def killpg(pgid, sig):
     return real_killpg(pgid, sig)
 he.os.killpg = killpg
 out = {}
-if he.LINUX and hasattr(os, "pidfd_open"):
-    out["group_flag"] = group_flag()
+if he.LINUX and hasattr(os, "pidfd_open") and not case.startswith(("send-refused-", "send-trapped")):
+    out["group_flag"] = group_flag()  # B1 and B3 read no flag: they check themselves whether pidfds are usable
 if case in ("exit", "timeout"):
     he._become_subreaper()
     proc = subprocess.Popen([sys.executable, tree, d, "detach-setsid"], start_new_session=True,
@@ -1015,7 +1288,7 @@ elif case == "proc-namespace":  # GPT's fourth review: PID 1 of a pid namespace 
     other = spawn_at(x, ["sleep", "30"])
     stand_in = ("import json, signal, sys, types; sys.path.insert(0, sys.argv[1]); import host_execution as he\n"
                 "sub = he._become_subreaper()\n"
-                "found = he._signal_descendants(signal.SIGKILL, types.SimpleNamespace(pid=-1))\n"
+                "found = he._signal_descendants(signal.SIGKILL, types.SimpleNamespace(pid=-1, returncode=None))\n"
                 "print(json.dumps({'subreaper': bool(sub), 'found': found}))\n")
     keeper = spawn_at(k, [sys.executable, "-c", stand_in, sys.argv[1]], stdout=subprocess.PIPE, text=True)
     out["placed"] = [keeper.pid, other.pid] == [k, x]
@@ -1073,6 +1346,504 @@ elif case == "watch":  # the exit watch learns an exit and its status, and reaps
     wl = he._ExitWatch(late)
     out["late_exited"], out["late_status"] = wl.poll(), wl.status
     out["late_rc"] = late.wait(timeout=10)
+elif case.startswith("send-refused-"):  # B1: a sandbox refuses pidfd_send_signal and allows pidfd_open
+    # SIGTERM's disposition is inherited across exec: a launcher that leaves it ignored (seen on CI's Ubuntu 22.04 job,
+    # where the timeout's command then ended only by the SIGKILL after the grace period) would make every child here
+    # ignore the cleanup's SIGTERM; one that leaves it blocked (the mask is inherited too) would leave it pending. Both
+    # recorded, then the default disposition set and SIGTERM unblocked, so the case tests the cleanup and not its launcher.
+    out["sigterm_at_start"] = "ignored" if signal.getsignal(signal.SIGTERM) == signal.SIG_IGN else "not ignored"
+    out["sigterm_blocked_at_start"] = signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+    how, err = case.split("-")[2:]
+    err = errno.ENOSYS if err == "enosys" else errno.EPERM
+    def own_pidfd_calls():  # what this process can do through its own pidfd: (open works, send's errno or None)
+        try:
+            fd = os.pidfd_open(os.getpid())
+        except OSError:
+            return False, None
+        try:
+            he.signal.pidfd_send_signal(fd, 0)
+            return True, None
+        except OSError as e:
+            return True, e.errno
+        finally:
+            os.close(fd)
+    out["before"] = own_pidfd_calls()  # the positive control: both calls work before the refusal
+    if out["before"] != (True, None):
+        out["unusable"] = f"pidfds are not usable here before any refusal: {out['before']}"
+        print(json.dumps(out))
+        sys.exit(0)
+    send_calls = []  # every call that reaches pidfd_send_signal: [signal, the errno it failed with, or None]
+    if how == "seccomp":
+        out["filter"] = deny_pidfd_send_signal(err)  # why no filter could be installed here, or None
+        if out["filter"]:
+            print(json.dumps(out))
+            sys.exit(0)
+        real_send = he.signal.pidfd_send_signal
+        def record(fd, sig, info=None, flags=0):  # passes every call to the kernel, and records how it ended
+            try:
+                done = real_send(fd, sig, info, flags)
+            except OSError as e:
+                send_calls.append([int(sig), e.errno])
+                raise
+            send_calls.append([int(sig), None])
+            return done
+        he.signal.pidfd_send_signal = record
+    else:
+        def refuse(fd, sig, info=None, flags=0):
+            send_calls.append([int(sig), err])
+            raise OSError(err, os.strerror(err) + " (injected)")
+        he.signal.pidfd_send_signal = refuse
+    out["after"] = own_pidfd_calls()  # the refusal is in force: open still works, send fails with err
+    he._become_subreaper()
+    send_calls.clear()  # from here, only _pidfds() itself
+    out["pidfds"] = he._pidfds()
+    out["probe_calls"] = list(send_calls)  # what _pidfds() sent, and how each call ended
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],  # a timeout's command, running
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    out["timeout"] = he._terminate_posix(child, 1.0)
+    try:
+        out["child_rc"] = child.wait(timeout=10)
+    except subprocess.TimeoutExpired:  # what the defect leaves: end it here, by pid while it is this unreaped child
+        out["child_rc"] = None
+        child.kill()
+        child.wait()
+    proc, grand = start_tree("detach-setsid")  # the command exited and left a setsid descendant
+    proc.wait()
+    out["exit"] = he._cleanup_after_exit(proc, 1.0)
+    out["grand_alive"] = alive(grand)  # read only: whatever is left ends with this pid namespace, never by its pid
+elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSYS), and nothing left to signal
+    import resource
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    # Every file this case and its children write is bounded at 1 MiB, the soft and the hard limit both, so no child
+    # can raise it again (without CAP_SYS_RESOURCE): with only the soft limit lowered, a probe raised it to its hard
+    # limit, unlimited, and wrote 50 MiB to its output (GPT's eighteenth review). This case writes only to case()'s
+    # pipe, which the limit does not touch, and is B3's own: nothing after it needs the limit back. It bounds each
+    # file, not how many there are nor the disk they use in all
+    fsize = min(v for v in (1 << 20, *resource.getrlimit(resource.RLIMIT_FSIZE)) if v != resource.RLIM_INFINITY)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
+    # SIGCHLD at its default before any child starts: inherited as ignored (a launcher can leave it so across exec),
+    # the kernel reaps the children itself and Popen reports 0 for each, so the control and the probe would prove
+    # nothing, and a probe ended by SIGSYS read as one that went through the filter (the break test of c6aead8, H1 on
+    # the delta). What was inherited is recorded, as B1 records SIGTERM's
+    out["sigchld_ignored_at_start"] = signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    # No child of this case can gain a privilege this case lacks: PR_SET_NO_NEW_PRIVS is set before the first child
+    # starts, every descendant inherits it, and none can unset it, so a setuid or file-capability program they run
+    # keeps their credentials. A member of a child's group that outlives the group kill and hides from the scan below
+    # then needs privileges this case itself holds: to escape the kill (CAP_SETUID to change its uid, CAP_SYS_PTRACE
+    # to trace this case, see below, or an LSM that refuses the signal), and to keep ns_last_pid unchanged while it
+    # starts a process (CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE over this PID namespace, to write the counter back or
+    # to choose the pid with clone3's set_tid, which does not move it). Without this, as uid 1000, a setuid-root member
+    # the kill could not reach forked a child, put ns_last_pid back to what the scan had read and ended; the scan read
+    # as settled and empty, and B3 passed with the child running (GPT's twenty-fifth review). Nor can a child trace
+    # this case: it is made non-dumpable (PR_SET_DUMPABLE 0), so tracing it takes CAP_SYS_PTRACE. Without that, as
+    # uid 1000 where no Yama policy restricts ptrace, a member traced the case, skipped its kill(2) of the member's
+    # group (returning 0), left the session while the case was stopped, and B3 passed with it running (the break test
+    # of 71dbfc5, H8). A run that itself holds these capabilities (CAP_SETUID, CAP_SYS_PTRACE, CAP_SYS_ADMIN or
+    # CAP_CHECKPOINT_RESTORE: a run as root normally does, though uid 0 alone does not give them) leaves them to its
+    # children, so such a run trusts its children. What is in force is read back and recorded, and B3 checks it
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
+        out["unusable"] = ("B3's children could gain privileges here: PR_SET_NO_NEW_PRIVS: "
+                           f"{os.strerror(ctypes.get_errno())}")
+        print(json.dumps(out))
+        sys.exit(0)
+    out["no_new_privs"] = libc.prctl(39, 0, 0, 0, 0) == 1  # PR_GET_NO_NEW_PRIVS: what every child inherits
+    if libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE 0
+        out["unusable"] = f"B3's children could trace its case here: PR_SET_DUMPABLE: {os.strerror(ctypes.get_errno())}"
+        print(json.dumps(out))
+        sys.exit(0)
+    out["dumpable"] = libc.prctl(3, 0, 0, 0, 0)  # PR_GET_DUMPABLE: 0, so no child without CAP_SYS_PTRACE can trace it
+    CUT = "[run_bounded: the output's start was cut; its last 64 KiB follow]\n"  # what a cut output starts with
+    def run_bounded(argv, seconds):
+        """B3's children (the control and the probe): both outputs written to temporary files of this case's own, the
+        child waited for at most SECONDS, then killed and waited for at most 10 s more, so this case never waits without
+        limit, also after a refused kill (GPT's thirteenth review; the break test of 5753185, H1 and H3 on the delta).
+        What is waited for is the child's own exit, not the end of its output: a descendant that keeps the output open
+        cannot make a child that ended look like one that did not (the break test of c6aead8, H6 on the delta), and no
+        pipe of case()'s is inherited.
+
+        The child leads a session and process group of its own, and what it leaves in that group is sent SIGKILL when
+        it ends, by SIGSYS, normally or at the timeout (GPT's sixteenth review). The kill is sent every time, whatever
+        /proc shows: kill(2) on a group reaches every member, one whose main thread has ended (reading Z in /proc)
+        included, and a member that forks races it safely, where a kill sent only when /proc showed a live member
+        missed both, and B3 passed with them running (the break test of 3667ff0, H1 and H2). So a policy that traps
+        kill(2) ends this case by SIGSYS, and B3 fails (-31), as it did at e7eff8b (whose break test, H3, made the kill
+        conditional; reverted here): a failure in that environment, never a pass. The child's exit is seen without
+        reaping it (waitid with WNOWAIT): until it is reaped, its pid, and
+        with it the group's id, cannot name another process or group, so the group signal reaches only the child's own
+        group; the child is reaped after it. Then the group is shown empty, not assumed so from the kill's result:
+        kill(2) on a group succeeds when it reaches any member, the child's own zombie included, so a member it may not
+        signal (a setuid program the child started) ran on unseen, and an ESRCH answered by a sandbox read as nothing
+        left (the break test of e7eff8b, H1 and H2 on the delta). /proc is read, while the child is still unreaped,
+        until the child's session, not only its group, holds no live process, for at most 10 s: a descendant that left
+        the group with setpgid stays in the session, out of the kill's reach, and could come back into the group after
+        the scan had read it (setpgid takes no pid), so a scan of the group read it as empty with that process in it
+        (the break test of 71dbfc5, H1). A process of the session the kill did not reach is seen, wherever its group,
+        and once seen it counts while it lives, wherever it goes: under an outer policy that answered the case's
+        kill(2) with ESRCH, a member the kill did not reach was seen by the scans, then left the session (setsid), and
+        the next scan was empty (the break test of 71dbfc5, H2). If its pid is freed and taken by a new process
+        meanwhile, that one counts too, which only keeps the session from being shown empty (fail closed).
+        A descendant that left the session (setsid), which it cannot come back into, is neither reached nor seen: only
+        a PID namespace or a cgroup bounds that.
+
+        An empty listing shows an empty session only where /proc shows every process of this case's PID namespace:
+        /proc's NSpid for this process is its own pid alone (not another namespace's /proc), the proc mount on /proc
+        has no hidepid option (which hides or locks other users' processes from this case), and every
+        /proc/<pid>/status listed can be read (an LSM may refuse one). Where any of the three fails, or /proc itself
+        cannot be read (the status, the mount table or the listing refused), the session cannot be shown empty, an
+        unmet prerequisite: with
+        hidepid=invisible or hidepid=noaccess, a setuid-root sleeper the control left (as uid 1000) ran on and B3
+        passed (GPT's twentieth review). And an empty scan counts only when no pid was given out in this namespace
+        while it ran (ns_last_pid unchanged), else /proc is read again: a process started during the scan, or onto a
+        pid the scan had already read, was not seen (GPT's twenty-fourth review). The 10 s bound the retries, not one
+        scan: the deadline is read between scans, so a scan that has started runs to its end (milliseconds here; with
+        very many processes, longer), and the wait is at most 10 s and one scan. The counter is cyclic, so only a full
+        cycle brings it back unchanged, or a process with CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE over this PID
+        namespace (it can write the counter back, or choose a new process's pid with clone3's set_tid, which does not
+        move it); no child gains those here, as this case sets PR_SET_NO_NEW_PRIVS before its first child (GPT's
+        twenty-fifth review).
+
+        Returns (returncode, stdout, stderr, timed_out, refused, cut): returncode is None when the child ran past
+        SECONDS, and timed_out is then its TimeoutExpired (else None); refused says why the session is not shown empty
+        (the kill refused, a live process left in it, or a /proc that cannot show every process), or is None. Either
+        way the callers treat it as an unmet prerequisite of their own, never as a clean end (GPT's seventeenth review).
+        Each output is its last 64 KiB at most, and cut says whether stdout was longer or grew while it was read, from
+        its size, never from its text (the break test of 71dbfc5, H5; GPT's twenty-seventh review). Each output file is
+        bounded too: the child and what it starts write at most 1 MiB to any one file (this case's RLIMIT_FSIZE, soft
+        and hard, inherited: a write beyond it fails with EFBIG, or SIGXFSZ ends a writer that does not ignore it), so a
+        flood fills neither this case's memory nor a file of its (GPT's seventeenth and eighteenth reviews). That holds
+        for a child without CAP_SYS_RESOURCE: one with it (a test run as real root, or a setuid program the control
+        starts) can raise the hard limit; not shown here, as the break test's root lacked the capability. A child whose
+        kill was refused may run on, unreaped."""
+        import tempfile
+
+        def ended(pid, deadline):
+            """Waits until DEADLINE for the child's exit, seen without reaping it. Returns (exited, in_time). The exit
+            is in time only if the clock, read after the waitid that saw it, is still before DEADLINE: an exit seen at
+            or after the deadline is a timeout, though the child may have ended just before it, and never the other
+            way, so a child that ran past its time is never taken for one that ended within it (GPT's seventeenth
+            review: the poll that saw the exit could come after the deadline, and it counted as in time)."""
+            while True:
+                exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+                in_time = time.monotonic() < deadline
+                if exited or not in_time:
+                    return exited, exited and in_time
+                time.sleep(0.01)
+
+        def tail(f, limit=65536):  # the output's last LIMIT bytes, so a flood of output cannot fill this case's memory
+            # and whether it was cut, from its size. A cut output's text starts with CUT, for a reader, but whether it
+            # was cut is never read from the text: a startup hook in the probe printed CUT first, and a filter that
+            # traps another call skipped B3 instead of failing it (the break test of 71dbfc5, H5). At most LIMIT bytes
+            # are read, and an output that grew while it was read (a process that left the session can still write to
+            # it) counts as cut: what was read may not be its end (GPT's twenty-seventh review: a file that grew
+            # between the size and the read gave more than LIMIT bytes, marked not cut)
+            size = f.seek(0, os.SEEK_END)
+            start = max(0, size - limit)
+            f.seek(start)
+            data = f.read(size - start)
+            cut = start > 0 or f.seek(0, os.SEEK_END) != size
+            return (CUT if cut else "") + data.decode(errors="replace"), cut
+
+        # Both fail closed: a /proc that cannot be read or parsed is one that cannot show the group empty, never an
+        # empty listing, and never an error that ends this case (GPT's twenty-first review: a refused read of
+        # /proc/self, of /proc/self/mountinfo or of the listing ended the case, and B3 failed with "1 != 0")
+        def proc_blind():  # why /proc may not show every process of this case's PID namespace, or None
+            try:
+                # /proc/self/status's NSpid lists this process's pid in each PID namespace from /proc's own down to
+                # this process's: one entry, equal to getpid(), means /proc is this namespace's, as production's
+                # _proc_is_ours reads it. /proc/self naming getpid() does not show it: in an ancestor namespace's /proc
+                # the case's pid can be the same number by chance, while its children's are not, and a leftover went
+                # unseen (the break test of 3667ff0, H5)
+                with open("/proc/self/status", "rb") as f:
+                    nspid = [line.split()[1:] for line in f.read().splitlines() if line.startswith(b"NSpid:")]
+                if nspid != [[str(os.getpid()).encode()]]:
+                    return ("this /proc is another PID namespace's" if nspid
+                            else "/proc/self/status gives no NSpid, so whose PID namespace /proc shows is not known")
+                # read as bytes: a mount point is any bytes, and one that is not UTF-8 anywhere in this namespace made
+                # the whole table unreadable as text, so /proc read as blind and B3 skipped (failed in CI) though
+                # /proc was fine (the break test of 3667ff0, H6). Only the /proc lines are decoded
+                with open("/proc/self/mountinfo", "rb") as f:
+                    mounts = [line.partition(b" - ") for line in f.read().splitlines()]
+                # the mount /proc resolves to, by its device number: mountinfo's order does not say which of two proc
+                # instances stacked on /proc is on top, and its last /proc line was a plain one mounted beneath a
+                # hidepid one, which hid a root process and B3 passed (the break test of 3667ff0, H7)
+                dev = os.stat("/proc").st_dev
+                here = f"{os.major(dev)}:{os.minor(dev)}".encode()
+                opts = [after.split()[2].decode("ascii", "replace") for before, _, after in mounts
+                        if before.split()[4] == b"/proc" and after.split()[0] == b"proc" and before.split()[2] == here]
+            except OSError as e:
+                return f"/proc could not be read ({e!r})"
+            except (IndexError, ValueError) as e:
+                return f"/proc/self/mountinfo could not be parsed ({e!r})"
+            if not opts:
+                return "the mount /proc resolves to is not a proc filesystem in /proc/self/mountinfo"
+            # several lines can match one device number (bind mounts of one proc instance): they share that instance's
+            # superblock options, hidepid among them (set per instance since Linux 5.8), so the first stands for all
+            hidepid = [o.split("=", 1)[1] for o in opts[0].split(",") if o.startswith("hidepid=")]  # that mount's
+            if hidepid and hidepid[0] not in ("0", "off"):
+                return f"/proc is mounted with hidepid={hidepid[0]}, which hides or locks other users' processes"
+            return None
+
+        def last_pid():  # the last pid this PID namespace gave out: any new process or thread in it moves it
+            with open("/proc/sys/kernel/ns_last_pid", "rb") as f:
+                return int(f.read())
+
+        def live_members(sid, seen):  # the session's live processes from /proc (a zombie is not one), with those in
+            # SEEN still live wherever they are, and why the answer may be short
+            try:
+                names = os.listdir("/proc")
+            except OSError as e:
+                return [], f"/proc could not be listed ({e!r})"
+            found, unreadable = [], []
+            for name in names:
+                if name.isdigit():
+                    try:
+                        # The state, the thread count and the session, from one read of /proc/<pid>/status, so from
+                        # one task's record (the kernel prints each field as it reads it: one record, not an atomic
+                        # snapshot of the three): read from stat and then from status, they could be of two tasks. A
+                        # process whose main thread had ended (stat Z) had its last other thread exec between the
+                        # reads; the exec moved that thread onto the process's pid, status then gave "Threads: 1",
+                        # and the process, running the new program, read as gone, with no pid given out (the break
+                        # test of 71dbfc5, H4).
+                        # A process whose main thread ended alone reads Z while another thread runs on: it is live
+                        # while it has another (the break test of 3667ff0, H1). Threads is the kernel's own count of
+                        # the process's threads not yet released, the ended main thread included, so 1 means none
+                        # other is left, and none can start again, as only a live thread of the process could start
+                        # one; a listing of /proc/<pid>/task read thread by thread was not one snapshot (GPT's
+                        # twenty-third review). NSsid's first entry is the session in /proc's PID namespace, as
+                        # stat's session field is
+                        with open(f"/proc/{name}/status", "rb") as f:
+                            fields = dict(line.split(b":", 1) for line in f.read().splitlines() if b":" in line)
+                        state = fields[b"State"].split()[0]
+                        session = int(fields[b"NSsid"].split()[0])
+                        threads = int(fields[b"Threads"].split()[0])
+                        # a count below 1 is no count a process can have, except one already released (X, dead): such
+                        # a record is unreadable, never a sign the process is gone. One that read "Z" and "-1" (as a
+                        # policy rewriting the record could give) took a live process for gone, and B3 passed (GPT's
+                        # twenty-seventh review)
+                        if threads < 1 and state != b"X":
+                            raise ValueError(f"/proc/{name}/status gives Threads {threads}")
+                        live = (session == sid or int(name) in seen) and (state not in (b"Z", b"X") or threads > 1)
+                    except (FileNotFoundError, ProcessLookupError):  # gone meanwhile
+                        continue
+                    except (OSError, ValueError, IndexError, KeyError):  # refused, or no record: may be the session's
+                        unreadable.append(int(name))
+                        continue
+                    if live:
+                        found.append(int(name))
+            return found, (f"/proc refused to show processes {unreadable[:10]}" if unreadable else None)
+
+        with tempfile.TemporaryFile() as child_out, tempfile.TemporaryFile() as child_err:
+            child = subprocess.Popen(argv, stdout=child_out, stderr=child_err, start_new_session=True)
+            exited, in_time = ended(child.pid, time.monotonic() + seconds)
+            refused = None
+            try:  # the child's group: the child (unreaped) and whatever it left in it; at the timeout, the child too
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError as e:
+                refused = f"the kill of its group was refused ({e!r})"
+            blind = proc_blind()
+            timed_out = None if in_time else subprocess.TimeoutExpired(argv, seconds)
+            if not exited:
+                exited, _ = ended(child.pid, time.monotonic() + 10)  # bounded: after a refused kill it may never end
+            # still unreaped, so the group's and the session's id is the child's own (the session is read, not only the
+            # group: see the docstring); bounded, as a member may never end. A scan of /proc
+            # is not one snapshot: a member the kill could not reach could start a process the listing did not hold,
+            # or take a freed pid between two reads of it, and end, so the scan read the group as empty while that
+            # process ran (GPT's twenty-fourth review: a root fork-hopper, and a root member that reaped a zombie of
+            # the group and forked a child onto its pid between the zombie's stat and status reads; B3 passed both
+            # times). An empty scan counts only when this namespace gave out no pid while it ran (ns_last_pid the
+            # same before and after): then every process alive at its end was listed, under the pid it was read by.
+            # The deadline bounds the retries: it is read between scans, so the wait is at most 10 s and one scan
+            deadline = time.monotonic() + 10
+            seen = set()  # every process seen live in the session after the kill: it counts while it lives
+            while True:
+                # What a scan saw is kept whatever the counter's reads give: a failed read makes the scan unsettled,
+                # never empty. A failed second read discarded the live process the scan had just found, and once the
+                # failures stopped it had left, and B3 passed (GPT's twenty-seventh review)
+                counter = None
+                try:
+                    before = last_pid()
+                except (OSError, ValueError) as e:
+                    before, counter = None, e
+                members, unknown = live_members(child.pid, seen)
+                seen.update(members)
+                try:
+                    settled = before is not None and last_pid() == before
+                except (OSError, ValueError) as e:
+                    settled, counter = False, e
+                if counter is not None and unknown is None:
+                    unknown = f"/proc/sys/kernel/ns_last_pid could not be read ({counter!r})"
+                if (not members and settled) or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.01)
+            if blind:
+                left = f"{blind}, so its session cannot be shown empty"
+            elif members:
+                left = f"processes {members}, seen live in its session after its group's kill, were still live"
+            elif unknown:
+                left = f"{unknown}, so its session cannot be shown empty"
+            elif not settled:
+                left = ("its last scan, at 10 s, found nothing live in its session, but this PID namespace gave out "
+                        "a pid while it ran, so its session cannot be shown empty")
+            else:
+                left = None
+            if left:
+                refused = f"{refused}; {left}" if refused else left
+            if exited:
+                child.wait()  # reaped only now, after the group signal and the check that the session is empty
+            (out_text, out_cut), (err_text, _) = tail(child_out), tail(child_err)
+            return (None if timed_out else child.returncode), out_text, err_text, timed_out, refused, out_cut
+
+    # The positive control the filter's check needs. It shows only that this Python exposes pidfd_send_signal (the
+    # attribute is read, the call is not made) and that pidfd_open works; whether pidfd_send_signal reaches seccomp is
+    # what the filter's own check below shows (GPT's twelfth review). The signal call is not made here: the check's
+    # own pidfd_send_signal has to reach the filter, and an outer policy that refuses the call (ERRNO) does not stop
+    # it, since the filter's TRAP takes precedence. A control that also needed signal 0 to succeed skipped there,
+    # and missed a regression B3 exists to catch (the break test of 3666d19, contract probe H1 on the delta). Without
+    # the signal call in this Python, the check could not pass: skip (GPT's tenth review). The control runs in a
+    # child, so a policy that traps or kills on pidfd_open ends the child, not this case (the break test of c9d5db0,
+    # H2 on the delta); one that holds pidfd_open (a notification never answered, a tracer) leaves the child running
+    # past its 30 s, and pidfds are not usable here either (the break test of 5753185, H3 on the delta).
+    rc, _, ctl_err, timed_out, refused, _ = run_bounded(
+        [sys.executable, "-c", "import os, signal; signal.pidfd_send_signal; os.close(os.pidfd_open(os.getpid()))"], 30)
+    if timed_out is not None:
+        out["unusable"] = ("the control child did not end within 30 s (pidfd_open held?)"
+                           + (f"; {refused}, so it may run on" if refused else ""))
+    elif refused is not None:
+        # The control ended, but its group is not shown empty (its kill refused, or a live process left in it): what
+        # it left may run on, and this case cannot clean up after its children here, so nothing it runs next would
+        # start clean (GPT's seventeenth review: B3 went on as if the control had ended clean; the break test of
+        # e7eff8b, H1 and H2: so did it when the kill reached only some of the group)
+        out["unusable"] = (f"the control child ended with {rc}, but {refused}: what it left may run on, and B3 cannot "
+                           "clean up after its children here")
+    elif rc != 0:  # no pidfd_send_signal in this Python, or pidfd_open missing, refused or trapped
+        out["unusable"] = ("this Python lacks pidfd_send_signal, or pidfd_open does not work here (the control child "
+                           f"ended with {rc}): {ctl_err.strip()[-200:]}")
+    if out.get("unusable"):
+        print(json.dumps(out))
+        sys.exit(0)
+    out["filter"] = deny_pidfd_send_signal(0, trap=True)
+    if out["filter"]:
+        print(json.dumps(out))
+        sys.exit(0)
+    # the probe's outputs are files of this case's own (run_bounded): a probe that outlived a refused kill would
+    # otherwise hold this case's stderr, which is case()'s pipe, so case() would wait for its own 120 s timeout and
+    # report only that (the break test of 5753185, H1 on the delta)
+    # The probe's marker carries a token made here, fresh for this run, so output that is not the probe's own (a
+    # startup hook that prints "opened" in every Python child) cannot stand for it (GPT's twentieth review: with such a
+    # hook, a filter that traps pidfd_open passed B3). The token is passed in argv; code that reads it and prints it
+    # on purpose is not guarded against, as nothing in a child can be
+    token = os.urandom(16).hex()
+    rc, opened, probe_err, timed_out, refused, cut = run_bounded(
+        [sys.executable, "-c", "import os, signal, sys; fd = os.pidfd_open(os.getpid()); "
+         "print('opened', sys.argv[1], flush=True); signal.pidfd_send_signal(fd, 0)", token], 30)
+    if timed_out is not None:
+        # A probe that does not end within its time had a call held: pidfd_open before its marker (a tracer, or a
+        # notification never answered, as in the control), or pidfd_send_signal after it. That one only a tracer can
+        # hold before seccomp: an outer seccomp notifier holds it only if B3's filter does not trap it, since TRAP
+        # outranks USER_NOTIF (the break test of e7eff8b, H4), and the two cannot be told apart here. Either way the
+        # filter cannot be shown in force, an unmet prerequisite like a refusal there, as the control's own stall is
+        # (the break test of c6aead8, H3 on the delta); the test names the limit. The timeout and a refused kill are
+        # in the reason, so neither is masked (GPT's thirteenth review)
+        killing = f"; {refused}, so it may run on" if refused else ""
+        so_far = (f"; its output so far: {opened.strip()[-80:]!r}, {probe_err.strip()[-120:]!r}"
+                  if opened.strip() or probe_err.strip() else "")
+        out["probe_stalled"] = ("its probe child did not end within 30 s (a call held by a tracer, or by an outer "
+                                f"seccomp notifier that B3's filter did not outrank?){killing}{so_far}")
+        print(json.dumps(out))
+        sys.exit(0)
+    # the filter is in force: pidfd_open works, and the pidfd_send_signal after it ends the caller by SIGSYS. The
+    # marker is a line of its own anywhere in the output, not the whole output: a startup hook that prints in every
+    # Python child (a sitecustomize or .pth file) made a probe that went through a filter that does not trap read as
+    # one without its marker, and B3 skipped where it should fail, and skipped with the real filter too (the break
+    # test of e7eff8b, H6). The line must be the probe's own, "opened" and this run's token: a plain "opened" from a
+    # hook does not count (GPT's twentieth review). The output itself is kept for the diagnosis.
+    # The marker is found anywhere in the output, not only as a whole line, and an output cut to its last 64 KiB
+    # without it is "unclear", never "no marker": only a complete output without it shows the probe trapped before
+    # its marker. A hook that wrote on the marker's line ("[hook] " with no newline), or more than 64 KiB after the
+    # marker, made the real filter fail B3 as one that "traps another call" (the break test of 3667ff0, H4)
+    if f"opened {token}" in opened:
+        marker = "opened"
+    else:
+        marker = "unclear" if cut else ""  # cut, by the output's size (not by its text: see tail)
+    out["trap_works"] = marker == "opened" and rc == -signal.SIGSYS
+    out["trap_probe"] = {"marker": marker, "output": opened.strip()[-200:], "returncode": rc,
+                         "stderr": probe_err.strip()[-200:], "cut": cut}
+    if refused is not None:
+        # The probe ended, but its group is not shown empty (its kill refused, or a live process left in it): what it
+        # left may run on, so B3 cannot show that its own children are gone, and the cleanup under test does not run
+        # (GPT's seventeenth review: a probe ended by SIGSYS passed B3 here). What the probe showed of the filter is
+        # kept for the test's own checks
+        out["probe_cleanup_refused"] = f"its probe child ended with {rc}, but {refused}: what it left may run on"
+        print(json.dumps(out))
+        sys.exit(0)
+    he._become_subreaper()
+    proc = subprocess.Popen(["true"], start_new_session=True)
+    proc.wait()  # the tree is empty when the cleanup runs
+    out["timeout"] = he._terminate_posix(proc, 0.5)
+    proc = subprocess.Popen(["true"], start_new_session=True)
+    proc.wait()
+    out["exit"] = he._cleanup_after_exit(proc, 0.5)
+elif case.startswith("pid-reused-"):  # B2, as PID 1 of a pid namespace of its own: a child takes the reaped command's pid
+    shape, fn_name = case.split("-")[2:]
+    he._become_subreaper()
+    if shape == "adopted":  # a descendant forks X once told to, then ends: X becomes the keeper's child
+        go, ready, xfile = (os.path.join(d, n) for n in ("go", "ready", "x.pid"))
+        helper = subprocess.Popen([sys.executable, "-I", "-c", (
+            "import os, subprocess, sys, time\n"
+            "open(sys.argv[2], 'w').close()\n"
+            "while not os.path.exists(sys.argv[1]): time.sleep(0.01)\n"
+            "x = subprocess.Popen(['sleep', '300'])\n"
+            "open(sys.argv[3] + '.tmp', 'w').write(str(x.pid)); os.replace(sys.argv[3] + '.tmp', sys.argv[3])\n"
+            "os._exit(0)\n"), go, ready, xfile])
+        wait_until(lambda: os.path.exists(ready), "the helper to start")
+    proc = subprocess.Popen(["true"], start_new_session=True)
+    proc.wait()  # the command is reaped: its pid is free from here
+    with open("/proc/sys/kernel/ns_last_pid", "w") as f:
+        f.write(str(proc.pid - 1))
+    if shape == "direct":  # the keeper's own child, ended at once: a zombie with the command's old pid
+        pid = os.fork()
+        if pid == 0:
+            os._exit(0)
+        wait_until(lambda: open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z", "the child's exit")
+    else:
+        open(go, "w").close()
+        wait_until(lambda: os.path.exists(xfile), "the helper's fork")
+        pid = int(open(xfile).read())
+        helper.wait()  # X's parent has ended: X is this process's child now, running
+    out["reused"] = pid == proc.pid
+    fn = he._terminate_posix if fn_name == "terminate" else he._cleanup_after_exit
+    out["cleanup"], out["detail"] = fn(proc, 0.5)
+    out["pid_left"] = os.path.exists(f"/proc/{pid}")  # a zombie still has its entry; a reaped process has none
+    out["has_children"] = he._has_children()
+elif case.startswith("status-kept-"):  # B2, as PID 1 of a pid namespace of its own: the keeper's reaper keeps the status
+    import host_keeper
+    how = case.split("-")[2]
+    he._become_subreaper()
+    proc = subprocess.Popen(["sh", "-c", "exit 42"], start_new_session=True)
+    wait_until(lambda: open(f"/proc/{proc.pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z", "the command's exit")
+    host_keeper._reap(proc)  # the keeper's reaper collects the command's status, as in its run loop
+    out["first"] = proc.returncode
+    with open("/proc/sys/kernel/ns_last_pid", "w") as f:
+        f.write(str(proc.pid - 1))
+    pid = os.fork()
+    if pid == 0:
+        os._exit(7)  # another child takes the command's pid and ends with another status
+    wait_until(lambda: open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z", "the child's exit")
+    out["reused"] = pid == proc.pid
+    if how == "reap":
+        host_keeper._reap(proc)
+    else:
+        host_keeper._kill_all(proc)
+    out["returncode"], out["poll"] = proc.returncode, proc.poll()
+    out["pid_left"] = os.path.exists(f"/proc/{pid}")
+    out["has_children"] = he._has_children()
 out["killpg"] = calls
 print(json.dumps(out))
 '''
@@ -1080,6 +1851,11 @@ print(json.dumps(out))
 
 # Run as PID 1 of a new pid namespace: whether the next pid can be chosen there (/proc/sys/kernel/ns_last_pid), as R7
 # and R13 need. Prints the pid the kernel gave after 99 was written.
+# B1 and B2: a pid namespace of the case's own that ends with its launcher. unshare forks the namespace's pid 1; if
+# unshare is killed (case()'s timeout kills it), --kill-child makes the kernel SIGKILL that pid 1, and every process in
+# the namespace ends with it (GPT's fifth review of #179; B4 shows it). R7, R13 and R15 keep the older prefix.
+CASE_NS = ("unshare", "-rpf", "--mount-proc", "--kill-child=SIGKILL")
+
 CHOOSE_PID = r'''
 import subprocess
 with open("/proc/sys/kernel/ns_last_pid", "w") as f:
@@ -1422,6 +2198,234 @@ class GroupIdReuse(unittest.TestCase):
         self.assertIn("whether a member is left cannot be checked", r["detail"])
         self.assertIn("/proc shows another pid namespace's processes", r["detail"])
         self.assertEqual(r["left"], [], f"the command's group outlived the cleanup: {r}")
+
+    # B1 and B2: found by the break-test skill's seven-head benchmark (see the module docstring)
+    @unittest.skipUnless(LINUX, "pidfds and the subreaper are Linux")
+    def test_b1_linux_a_refused_pidfd_send_signal_leaves_the_cleanup_to_signals_by_pid(self):
+        required = os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1"  # CI's Linux watchdog job: never skip B1
+        def cannot(why: str) -> None:
+            if required:
+                self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
+            self.skipTest(why)
+        if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+            cannot("this Python has no pidfds")
+        # The case runs as pid 1 of a pid namespace of its own: what it starts, and anything a failed cleanup leaves,
+        # ends with it, and no id of its processes reaches tearDown (the #179 break test's H3; GPT's fourth review).
+        prefix = CASE_NS
+        probe = None if not shutil.which("unshare") else subprocess.run(
+            [*prefix, sys.executable, "-c", "pass"], capture_output=True, text=True, timeout=60)
+        if probe is None or probe.returncode != 0:
+            cannot(f"no pid namespace here: {(probe.stderr.strip()[-200:] if probe else 'unshare is not installed')}")
+        for how in ("inject", "seccomp"):
+            for err in ("enosys", "eperm"):
+                with self.subTest(how=how, err=err):
+                    r = self.case(f"send-refused-{how}-{err}", prefix=prefix)
+                    self.assertEqual(self.pids, [], "an id of B1's processes was left for tearDown to signal")
+                    if r.get("unusable"):  # nothing to refuse: the code takes the fallback either way
+                        cannot(r["unusable"])
+                    if r.get("filter"):
+                        cannot(f"no seccomp filter here: {r['filter']}")
+                    code = errno.ENOSYS if err == "enosys" else errno.EPERM
+                    self.assertEqual(r["after"], [True, code], f"the refusal is not what the case needs: {r}")
+                    self.assertFalse(r["pidfds"], f"pidfds were taken as usable while pidfd_send_signal is refused: {r}")
+                    # the answer came from the refusal, reached by _pidfds() itself, not from another failure
+                    self.assertTrue(r["probe_calls"] and all(c[1] == code for c in r["probe_calls"]),
+                                    f"_pidfds() did not reach the refused pidfd_send_signal: {r}")
+                    self.assertEqual(r["timeout"][0], "verified", r)
+                    self.assertEqual(r["child_rc"], -15, f"the timeout's command was not ended by its SIGTERM: {r}")
+                    self.assertEqual(r["exit"][0], "verified", r)
+                    self.assertFalse(r["grand_alive"], f"the setsid descendant survived --cleanup-on-exit: {r}")
+
+    @unittest.skipUnless(LINUX, "seccomp and the subreaper are Linux")
+    def test_b3_linux_a_policy_that_traps_pidfd_send_signal_is_not_reached_when_nothing_is_left(self):
+        r = self.case("send-trapped")
+        # B3's prerequisites: a Python with pidfd_send_signal and a working pidfd_open before the filter (the call
+        # itself is not made there), a filter, and the filter shown in force (its probe child ends by SIGSYS). Each
+        # one unmet skips, or fails with HOLDSHORT_REQUIRE_SECCOMP=1 (CI's Linux watchdog job), as B1's first two do.
+        # The last says nothing of the code under test, which has not run yet: where something refuses or handles the
+        # call before seccomp does (a shim, ptrace), the filter cannot be shown in force and B3 cannot test anything
+        # (the break test of c9d5db0, H1 on the delta). Two probe results point at this file's own filter instead,
+        # and fail whatever the variable says, as B1's check that its refusal is in force does:
+        # - the marker printed and exit 0: the call went through the installed filter and succeeded, so the filter
+        #   did not trap (the break test of 5753185, H4 on the delta). Something before seccomp that emulates a
+        #   successful call ends the same way and fails too: the two cannot be told apart, and failing keeps the
+        #   coverage (GPT's fifteenth review);
+        # - SIGSYS before the marker: the probe was trapped before pidfd_send_signal, though the control showed
+        #   pidfd_open working without the filter, so the filter traps another call (the break test of c6aead8, H5).
+        # Two limits remain, where a filter that does not trap looks like an unmet prerequisite, and B3 skips; CI's
+        # watchdog job, with the variable, still fails there: under an outer policy that refuses pidfd_send_signal
+        # with an errno, the probe ends as a refusal before seccomp would (marker, exit 1; the break test of c6aead8,
+        # H4); under an outer seccomp notifier on it that is never answered, the probe stalls after its marker as
+        # under a tracer (the break test of e7eff8b, H4).
+        # B3's own cleanup is a prerequisite too: when the control's or the probe's session is not shown empty after
+        # its group's kill (the kill refused, a live process left in it, or a /proc that cannot show every process:
+        # another namespace's, mounted with hidepid, or refusing a process's stat), what that child left may run on,
+        # and B3 skips, or fails with the variable (GPT's seventeenth and twentieth reviews; the break test of
+        # e7eff8b, H1 and H2). The two checks above still apply to what the probe showed before its session was found
+        # not empty.
+        probe = r.get("trap_probe") or {}
+        went_through = (probe.get("marker"), probe.get("returncode")) == ("opened", 0)
+        trapped_early = (probe.get("marker"), probe.get("returncode")) == ("", -int(signal.SIGSYS))
+        if went_through and not (r.get("unusable") or r.get("filter")):
+            self.fail(f"the trapping filter is installed, but pidfd_send_signal succeeded under it: {r}")
+        if trapped_early and not (r.get("unusable") or r.get("filter")):
+            self.fail("the trapping filter ended the probe by SIGSYS before its marker, though pidfd_open worked in the "
+                      f"control without it: the filter traps another call: {r}")
+        why = (r.get("unusable") or (r.get("filter") and f"no seccomp filter here: {r['filter']}")
+               or (r.get("probe_stalled")
+                   and f"the trapping filter cannot be shown in force here: {r['probe_stalled']}")
+               or (r.get("probe_cleanup_refused")
+                   and f"B3 cannot clean up after its probe child here: {r['probe_cleanup_refused']}: {r}")
+               # a cut output without the marker says only that the marker cannot be seen, whatever the probe's end:
+               # its skip blamed something before seccomp when the probe ended by SIGSYS, as expected, and only its
+               # output had been cut (the break test of 71dbfc5, H3)
+               or (not r.get("trap_works") and probe.get("marker") == "unclear"
+                   and "the trapping filter cannot be shown in force here: its probe child's output was longer than "
+                   "64 KiB, and its last 64 KiB hold no marker ('opened' with this run's token), so whether the call "
+                   f"after the marker was reached cannot be seen (the probe ended with {probe.get('returncode')}): {r}")
+               or (not r.get("trap_works") and "the trapping filter cannot be shown in force here: its probe child "
+                   f"printed {probe.get('output')!r} and ended with {probe.get('returncode')} (the marker "
+                   f"'opened' with this run's token, and SIGSYS, -{int(signal.SIGSYS)}, expected); something may "
+                   f"refuse or handle pidfd_send_signal before seccomp: {r}"))
+        if why:
+            if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
+                self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
+            self.skipTest(why)
+        # B3's children cannot gain privileges (PR_SET_NO_NEW_PRIVS in force before the first): without it, a
+        # setuid-root member left by the control hid a child from the group's scan (GPT's twenty-fifth review)
+        self.assertIs(r.get("no_new_privs"), True, f"B3's children could gain privileges: {r}")
+        # nor trace B3's case (PR_SET_DUMPABLE 0): a member that traced it skipped its kill and passed B3 (the break
+        # test of 71dbfc5, H8)
+        self.assertEqual(r.get("dumpable"), 0, f"B3's children could trace its case: {r}")
+        self.assertEqual(r["timeout"], ["verified", ""], r)
+        self.assertEqual(r["exit"], ["none-left", ""], r)
+
+    @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
+    def test_b4_linux_a_case_namespace_ends_when_its_launcher_is_killed(self):
+        import contextlib
+        import select
+        import host_execution as he
+        # prerequisites, each shown at run time: a pid namespace, and pidfds that open and signal (signal 0 to this
+        # process's own); a missing one skips, or fails with HOLDSHORT_REQUIRE_PIDNS=1 (CI's Linux watchdog job)
+        if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+            self.no_pid_namespace("this Python has no pidfds")
+        try:
+            own = os.pidfd_open(os.getpid())
+            try:
+                signal.pidfd_send_signal(own, 0)
+            finally:
+                os.close(own)
+        except OSError as e:
+            self.no_pid_namespace(f"pidfds are not usable here: {e}")
+        self.need_unshare()
+        probe = subprocess.run([*CASE_NS, sys.executable, "-c", "pass"], capture_output=True, text=True, timeout=60)
+        if probe.returncode != 0:
+            self.no_pid_namespace(f"no pid namespace here: {probe.stderr.strip()[-200:]}")
+        # the namespace's pid 1 starts a descendant, says so, and hangs, as a stuck case would
+        code = "import subprocess, time\nsubprocess.Popen(['sleep', '300'])\nprint('ready', flush=True)\ntime.sleep(300)\n"
+
+        def end_by_pidfd(fd: int) -> None:
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # ended already (ESRCH); any other error is raised
+
+        def end_launcher(launcher: subprocess.Popen) -> None:
+            if launcher.poll() is None:  # this process's own child, unreaped: its pid is still its own
+                launcher.kill()
+
+        held: list[int] = []  # pidfds: the namespace's pid 1, then its descendant
+        # Every cleanup step is an ExitStack callback, registered as soon as its resource exists; the steps run in
+        # reverse order, each one even if a step after it raised, and every error raised stays visible (chained):
+        # each pidfd is signalled, then closed; then the launcher is killed, waited for (bounded) and its pipe closed.
+        with contextlib.ExitStack() as cleanup:
+            launcher = subprocess.Popen([*CASE_NS, sys.executable, "-c", code], stdout=subprocess.PIPE)
+            cleanup.callback(launcher.stdout.close)
+            cleanup.callback(launcher.wait, timeout=30)
+            cleanup.callback(end_launcher, launcher)
+            out = launcher.stdout.fileno()  # the marker, read with a deadline: never a blocking read
+            os.set_blocking(out, False)
+            ready = select.poll()
+            ready.register(out, select.POLLIN)
+            line, deadline = b"", time.monotonic() + 30
+            while b"\n" not in line:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    self.fail(f"the namespace's pid 1 did not say ready within 30 s: {line!r}")
+                if ready.poll(left * 1000):
+                    chunk = os.read(out, 64)
+                    if not chunk:
+                        self.fail(f"the namespace's pid 1 ended before it said ready: {line!r}")
+                    line += chunk
+            self.assertEqual(line.split(b"\n")[0], b"ready")
+
+            def child_of(parent: int, parent_fd: int | None) -> int:
+                """A pidfd for the one child of `parent`, shown to be its child while `parent` is unreaped: the scan
+                proposes the pid, the pidfd binds it, and the parent link is read again after the open."""
+                for name in os.listdir("/proc"):
+                    if name.isdigit() and (he._proc_stat(int(name)) or ("?", -1))[1] == parent:
+                        try:
+                            fd = os.pidfd_open(int(name))
+                        except OSError:
+                            continue  # gone already
+                        try:
+                            unreaped = launcher.poll() is None if parent_fd is None else he._unreaped(parent_fd)
+                            if (he._proc_stat(int(name)) or ("?", -1))[1] == parent and unreaped:
+                                cleanup.callback(os.close, fd)  # from here on the ExitStack closes it
+                                return fd
+                        except BaseException:
+                            os.close(fd)
+                            raise
+                        os.close(fd)
+                self.fail(f"no child of {parent} found")
+
+            def hold(fd: int) -> None:
+                cleanup.callback(end_by_pidfd, fd)  # runs before the close registered in child_of
+                held.append(fd)
+
+            deadline = time.monotonic() + 10
+            while True:  # the descendant may not be listed the moment pid 1 says ready
+                try:
+                    hold(child_of(launcher.pid, None))
+                    break
+                except AssertionError:
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.05)
+            ns_init = int(Path(f"/proc/self/fdinfo/{held[0]}").read_text().split("Pid:")[1].split()[0])
+            hold(child_of(ns_init, held[0]))
+            launcher.kill()  # this process's own child, unreaped: the launcher dies, as when case() times out
+            launcher.wait(timeout=30)
+            ended = select.poll()  # a pidfd is readable once its process has ended
+            for fd in held:
+                ended.register(fd, select.POLLIN)
+            gone: set[int] = set()
+            deadline = time.monotonic() + 10
+            while len(gone) < len(held) and time.monotonic() < deadline:
+                for fd, _ in ended.poll(200):
+                    gone.add(fd)
+                    ended.unregister(fd)  # an ended pidfd stays readable: polled again, it would spin
+            self.assertEqual(gone, set(held), "the namespace's pid 1 or its descendant outlived the killed launcher")
+
+    @unittest.skipUnless(LINUX, "pid namespaces are Linux")
+    def test_b2_linux_a_child_that_took_the_reaped_commands_pid_is_reaped(self):
+        prefix = CASE_NS
+        self.need_chosen_pids(prefix)
+        for shape in ("direct", "adopted"):
+            for fn in ("terminate", "exit"):
+                with self.subTest(shape=shape, fn=fn):
+                    r = self.case(f"pid-reused-{shape}-{fn}", prefix=prefix)
+                    self.assertTrue(r["reused"], f"the kernel did not give the old id again, though it gave a chosen pid: {r}")
+                    self.assertEqual(r["cleanup"], "none-left" if (shape, fn) == ("direct", "exit") else "verified", r)
+                    self.assertFalse(r["pid_left"], f"the child that took the command's pid was never reaped: {r}")
+                    self.assertFalse(r["has_children"], r)
+        for how in ("reap", "kill_all"):  # the keeper's own reaper: the command's status is not overwritten
+            with self.subTest(keeper=how):
+                r = self.case(f"status-kept-{how.replace('_', '')}", prefix=prefix)
+                self.assertTrue(r["reused"], f"the kernel did not give the old id again, though it gave a chosen pid: {r}")
+                self.assertEqual((r["first"], r["returncode"], r["poll"]), (42, 42, 42), r)
+                self.assertFalse(r["pid_left"], f"the child that took the command's pid was never reaped: {r}")
+                self.assertFalse(r["has_children"], r)
 
 
 if __name__ == "__main__":
