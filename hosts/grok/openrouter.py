@@ -142,10 +142,10 @@ def _usd(pricing: dict, key: str) -> float:
 def _bound_rates(pricing: dict) -> tuple[list[float], list[float], list[float]]:
     """(input, output, per-request) USD prices of one pricing object, every tier and dimension a text call can incur.
 
-    Input: prompt and input_cache_write (a cache write may cost more than a prompt token). Output: completion and
-    internal_reasoning. Per request: request (a fixed charge per call; GPT review of de8987a). Text-only calls send no
+    Input: prompt, input_cache_read and input_cache_write (a cached token can be billed at either cache rate, which
+    may exceed the prompt rate; GPT review of e761da9). Output: completion and internal_reasoning. Per request: request (a fixed charge per call; GPT review of de8987a). Text-only calls send no
     image and use no web search, so those dimensions cannot be charged (validate_messages refuses non-text content)."""
-    ins = [_usd(pricing, "prompt"), _usd(pricing, "input_cache_write")]
+    ins = [_usd(pricing, "prompt"), _usd(pricing, "input_cache_read"), _usd(pricing, "input_cache_write")]
     outs = [_usd(pricing, "completion"), _usd(pricing, "internal_reasoning")]
     reqs = [_usd(pricing, "request")]
     oi, oo, orq = _override_rates(pricing)
@@ -163,7 +163,8 @@ def _override_rates(pricing: dict) -> tuple[list[float], list[float], list[float
     ins, outs, reqs = [], [], []
     for o in (ov if isinstance(ov, list) else [ov]):
         found = False
-        for key, acc in (("prompt", ins), ("completion", outs), ("request", reqs)):
+        for key, acc in (("prompt", ins), ("input_cache_read", ins), ("input_cache_write", ins), ("completion", outs),
+                         ("internal_reasoning", outs), ("request", reqs)):
             if isinstance(o, dict) and key in o:
                 v = float(o[key])
                 if not math.isfinite(v) or v < 0:
@@ -171,7 +172,7 @@ def _override_rates(pricing: dict) -> tuple[list[float], list[float], list[float
                 acc.append(v)
                 found = True
         if not found:
-            raise ValueError("a price override names no prompt, completion or request price; the bound cannot be established")
+            raise ValueError("a price override names no price this bound reads; the bound cannot be established")
     return ins, outs, reqs
 
 
@@ -678,6 +679,7 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     except (OSError, ValueError, http.client.HTTPException) as exc:  # IncompleteRead, BadStatusLine are not OSError
         error = f"{type(exc).__name__}: {exc}"
     error = _redact(error)
+    parsed = _redact_key(parsed)  # a reply echoing the key never reaches response.json (GPT review of e761da9)
     p = parsed if isinstance(parsed, dict) else {}
     identity_ok = status == 200 and p.get("model") == body["model"] and p.get("provider") == expected_provider
     cost, source = settlement(status, parsed, price, worst, mt, identity_ok)
@@ -707,6 +709,21 @@ def _redact(text: str | None) -> str | None:
     if key:
         text = text.replace(key, "[REDACTED]")
     return re.sub(r"(?i)(bearer\s+)(?!\[REDACTED\])\S+", r"\1[REDACTED]", text)
+
+
+def _redact_key(obj):
+    """obj with every occurrence of the exact key removed from its strings. Only the key itself: a successful reply is
+    model output, and text that merely says "Bearer" (code that builds a header) must stay as written."""
+    key = os.environ.get(KEY_ENV, "").strip()
+    if not key:
+        return obj
+    if isinstance(obj, str):
+        return obj.replace(key, "[REDACTED]")
+    if isinstance(obj, list):
+        return [_redact_key(v) for v in obj]
+    if isinstance(obj, dict):
+        return {_redact_key(k): _redact_key(v) for k, v in obj.items()}
+    return obj
 
 
 def _log(path: Path, entry: dict) -> None:

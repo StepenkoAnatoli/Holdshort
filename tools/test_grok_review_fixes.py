@@ -950,5 +950,63 @@ class BT191_SettleOnIdentityMismatch(Base):
         self.assertEqual(OR.spent_micro(self.spend), 2_000_000)
 
 
+class GPT3_ReviewOfE761da9(Base):
+    """GPT review of e761da9 (code unchanged at b4023f9): cache-read price, workspace-ancestor symlink swap,
+    a key echoed in a successful reply."""
+
+    def models_api(self, model_pricing, endpoint_pricing):
+        def get_json(path, auth, timeout=30):
+            if path == "/models":
+                return {"data": [{"id": MODEL, "pricing": model_pricing}]}
+            return {"data": {"endpoints": [{"tag": "xai", "pricing": endpoint_pricing}]}}
+        return get_json
+
+    def test_g6_cache_read_and_every_dimension_of_an_override_raise_the_bound(self):
+        OR = load("openrouter.py")
+        base = {"prompt": "0.000001", "completion": "0.000002"}
+        for label, mp in (("cache read", dict(base, input_cache_read="0.00002")),
+                          ("override cache read", dict(base, overrides=[{"input_cache_read": "0.00002"}])),
+                          ("override cache write", dict(base, overrides=[{"input_cache_write": "0.00002"}]))):
+            with self.subTest(label):
+                OR._get_json = self.models_api(mp, base)
+                self.assertEqual(OR.live_prices([MODEL])[MODEL]["input-per-mtok"], 20.0)
+        OR._get_json = self.models_api(dict(base, overrides=[{"internal_reasoning": "0.00003"}]), base)
+        self.assertEqual(OR.live_prices([MODEL])[MODEL]["output-per-mtok"], 30.0)
+        OR._get_json = self.models_api(dict(base, input_cache_read="nan"), base)
+        with self.assertRaises(ValueError):
+            OR.live_prices([MODEL])
+
+    def test_g7_an_ancestor_symlink_swapped_after_the_check_cannot_redirect_the_write(self):
+        A = load("apply_files.py")
+        real, other = self.dir / "real", self.dir / "other"
+        for d in (real, other):
+            (d / "ws" / "txncli").mkdir(parents=True)
+        link = self.dir / "link"
+        link.symlink_to(real)
+        orig = A.path_problem
+
+        def swapping(ws, rel, effects):
+            prob = orig(ws, rel, effects)
+            link.unlink()
+            link.symlink_to(other)
+            return prob
+        A.path_problem = swapping
+        written, discarded = A.apply(self.brief(workspace=str(link / "ws")), "=== FILE: txncli/a.py ===\nx = 1\n=== END FILE ===\n")
+        self.assertEqual(list((other / "ws" / "txncli").iterdir()), [], "the write followed the swapped ancestor symlink")
+        self.assertEqual(written, ["txncli/a.py"])
+        self.assertTrue((real / "ws" / "txncli" / "a.py").is_file())
+
+    def test_g8_a_key_echoed_in_a_successful_reply_is_not_returned(self):
+        OR = load("openrouter.py")
+        code = 'headers = {"Authorization": "Bearer " + token}'
+        doc = reply(content=f"=== FILE: txncli/a.py ===\nkey = '{DUMMY}'\n{code}\n=== END FILE ===")
+        OR.OPENER_FACTORY = Recorder(payload=doc).factory
+        r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                    ledger=self.spend, request_log=self.log, kind="t", label="t")
+        text = json.dumps(r)
+        self.assertNotIn(DUMMY, text, "the key reached the returned result (response.json)")
+        self.assertIn(code, OR.content_of(r["response"]), "model code that merely says Bearer was altered")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
