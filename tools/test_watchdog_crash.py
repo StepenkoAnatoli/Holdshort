@@ -301,6 +301,9 @@ After the break test of #179 at e7eff8b (its contract probes on that delta; test
     A setuid-root sleeper the control left (run as uid 1000) ran on and B3 passed (H1), and so did a sleeper when an
     outer policy answered kill(2) with ESRCH (H2). A group that still holds a live process 10 s after the kill is an
     unmet prerequisite, as a refused kill is
+  - the group kill is sent only when /proc shows a live process in the group: with nothing left, B3's case makes no
+    kill(2) call, as before the group kill was added. Under a policy that traps kill(2), the case died by SIGSYS at
+    its first group kill and B3 failed (-31 != 0) where c6aead8 passed (H3)
 """
 from __future__ import annotations
 
@@ -1331,7 +1334,11 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         pipe of case()'s is inherited.
 
         The child leads a session and process group of its own, and what it leaves in that group is sent SIGKILL when
-        it ends, by SIGSYS, normally or at the timeout (GPT's sixteenth review). The child's exit is seen without
+        it ends, by SIGSYS, normally or at the timeout (GPT's sixteenth review). The kill is sent only when /proc shows
+        a live process in the group (the child at its timeout, or what it left): with nothing left, this case makes no
+        kill(2) call, so a policy that traps kill(2) does not end it there, as it did not before the group kill (the
+        break test of e7eff8b, H3: B3 failed with -31 where c6aead8 passed); with something left, it still would, and
+        B3 fails. The child's exit is seen without
         reaping it (waitid with WNOWAIT): until it is reaped, its pid, and with it the group's id, cannot name another
         process or group, so the group signal reaches only the child's own group; the child is reaped after it. Then
         the group is shown empty, not assumed so from the kill's result: kill(2) on a group succeeds when it reaches any
@@ -1387,17 +1394,19 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         with tempfile.TemporaryFile() as child_out, tempfile.TemporaryFile() as child_err:
             child = subprocess.Popen(argv, stdout=child_out, stderr=child_err, start_new_session=True)
             exited, in_time = ended(child.pid, time.monotonic() + seconds)
+            proc_ours = os.readlink("/proc/self") == str(os.getpid())  # else another PID namespace's /proc
             refused = None
-            try:  # the child's group: the child (unreaped) and whatever it left in it; at the timeout, the child too
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError as e:
-                refused = f"the kill of its group was refused ({e!r})"
+            if not proc_ours or live_members(child.pid):  # the child at its timeout, or what it left in its group
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError as e:
+                    refused = f"the kill of its group was refused ({e!r})"
             timed_out = None if in_time else subprocess.TimeoutExpired(argv, seconds)
             if not exited:
                 exited, _ = ended(child.pid, time.monotonic() + 10)  # bounded: after a refused kill it may never end
-            if os.readlink("/proc/self") != str(os.getpid()):  # another PID namespace's /proc: its ids are not ours
+            if not proc_ours:  # its ids are not ours
                 left = "this /proc does not show this case's processes, so its group cannot be shown empty"
             else:  # still unreaped, so the group's id is the child's own; bounded, as a member may never end
                 deadline = time.monotonic() + 10
