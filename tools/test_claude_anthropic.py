@@ -288,6 +288,19 @@ class ClaudeTransport(Base):
                 self.assertEqual((r["ok"], r["cost-micro"]), (False, r["worst-case-micro"]))
                 self.assertIn(type(exc).__name__, r["error"])
 
+    def test_a5c_break_test_h2_a_malformed_key_is_refused_unechoed_before_anything_is_reserved(self):
+        # break test of #192, H-2: http.client's "Invalid header value b'...'" carried the key into the ledger, the
+        # request log and the result; a non-latin-1 key was settled at the worst case as "not valid JSON"
+        for key in ("test-dummy-KEYMARK\nsecond", "test-dummy-KEYMARK\r\nx", "test-dummy-KEYMARK\u00e9", "a KEYMARK b"):  # (an environment value cannot hold NUL)
+            with self.subTest(key=repr(key)):
+                os.environ["ANTHROPIC_API_KEY"] = key
+                exc = self.assert_refused_before_anything("malformed")
+                self.assertNotIn("KEYMARK", str(exc))
+                self.assertFalse(self.ledger.exists() and self.ledger.read_text().strip(), "a reservation was written")
+                self.assertIn("malformed", self.CA.preflight_problem(self.body()) or "")
+        os.environ["ANTHROPIC_API_KEY"] = ADUMMY  # control: a well-formed dummy key is sent
+        self.assertTrue(self.run_chat([{"body": M.reply()}])["ok"])
+
     def test_a6_refusals_before_any_reservation_or_request(self):
         os.environ.pop("ANTHROPIC_API_KEY")
         self.assert_refused_before_anything("ANTHROPIC_API_KEY (or Antropic_API) is not set")

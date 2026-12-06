@@ -40,6 +40,7 @@ import http.client
 import importlib.util
 import json
 import os
+import re
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -95,6 +96,19 @@ def _key():
 
 def has_key() -> bool:
     return _key() is not None
+
+
+KEY_SHAPE = re.compile(r"^[!-~]+$")  # visible ASCII, no whitespace or control character
+
+
+def key_problem():
+    """Why the key cannot be sent as a header, or None; the value is never part of the message (break test of #192,
+    H-2: http.client's "Invalid header value b'...'" quoted it into the ledger and the request log)."""
+    key = _key()
+    if key is not None and not KEY_SHAPE.match(key):
+        return (f"the key in {KEY_ENV} is malformed (whitespace, control or non-ASCII characters); refused before "
+                "anything is reserved or sent (value not shown)")
+    return None
 
 
 # ---- prices -------------------------------------------------------------------------------------
@@ -196,7 +210,7 @@ def max_tokens_cap(model: str, qualification_path=None):
 def preflight_problem(body: dict, qualification_path=None):
     """What chat() would refuse before sending, checked without the key (a placeholder never leaves this process):
     the request contract, the pinned prices and the billing qualification for this model and max_tokens."""
-    prob = request_problem(body)
+    prob = key_problem() or request_problem(body)
     if prob:
         return prob
     try:
@@ -309,7 +323,7 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     key = _key()
     if key is None:
         raise BudgetError(f"{KEY_ENV} is not set")
-    prob = request_problem(body)
+    prob = key_problem() or request_problem(body)
     if prob:
         raise BudgetError(prob)
     model, mt = body["model"], body["max_tokens"]
