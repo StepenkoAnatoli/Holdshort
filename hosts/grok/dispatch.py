@@ -467,7 +467,7 @@ def real_plan(args, brief: dict, dec: dict, live_check: bool = True):
                                 f"after a {est}-token prompt upper bound (< {MIN_COMPLETION_TOKENS})")
         prob = OR.request_problem(body) if hasattr(OR, "request_problem") else None
         if prob is None and hasattr(OR, "preflight_problem"):
-            prob = OR.preflight_problem(body, getattr(args, "anthropic_qualification", None))
+            prob = OR.preflight_problem(body, getattr(args, "anthropic_qualification", None), price)
         if prob is None:
             prob = ledger_account_problem(OR, args.spend_ledger)
         if prob:

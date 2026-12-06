@@ -207,13 +207,18 @@ def max_tokens_cap(model: str, qualification_path=None):
         return None
 
 
-def preflight_problem(body: dict, qualification_path=None):
+def preflight_problem(body: dict, qualification_path=None, price: dict | None = None):
     """What chat() would refuse before sending, checked without the key (a placeholder never leaves this process):
-    the request contract, the pinned prices and the billing qualification for this model and max_tokens."""
+    the request contract, the pinned prices, the policy price at the tier of this prompt's upper bound (Haiku above
+    100,000 tokens; break test of #192, H-4), and the billing qualification for this model and max_tokens."""
     prob = key_problem() or request_problem(body)
     if prob:
         return prob
     try:
+        if price is not None:
+            prob = _price_below(price, pinned_rates(body["model"], prompt_tokens_estimate(body)))
+            if prob:
+                return prob
         pinned_prices()
         fn = DA.build_dispatch_fn(api_key=_NO_KEY, endpoint=DA.APPROVED_ENDPOINT,
                                   max_tokens=body["max_tokens"],

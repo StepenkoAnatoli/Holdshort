@@ -500,6 +500,40 @@ class CrossProviderRouting(Base):
         self.assertEqual(out["cost-micro"], 700 * 0.1 + 900 * 0.5)  # 70 + 450 microdollars
         self.assertEqual({e.get("account") for e in load_claude("ca_c7b").read_ledger(spend)}, {"anthropic-api"})
 
+    def test_c7e_break_test_h4_a_long_haiku_prompt_is_priced_at_its_tier_before_the_decision_is_used(self):
+        # break test of #192, H-4: the parent's preflight compared the policy price with Haiku's base tier only, so a
+        # prompt above 100,000 tokens passed the parent, consumed the decision, and was refused in the child
+        for name in ("a.txt", "b.txt"):
+            (self.ws / "fixtures" / name).write_text("lorem ipsum dolor sit amet\n" * 2200, encoding="utf-8")
+        brief = self.brief(sources=["fixtures/a.txt", "fixtures/b.txt"], estimatedTokens=60000)
+
+        def plan(tag, policy):
+            D = T.load(f"grok_dispatch_ca_h4_{tag}", "dispatch.py")
+            D.transport_for("xai").TEST_STATE_ROOT = self.state_root
+            CA = D.transport_for("anthropic")
+            bp, pp = self.write(f"brief-{tag}.json", brief), self.write(f"policy-{tag}.json", policy)
+            dec = self.br.decide(json.loads(bp.read_text()), json.loads(pp.read_text()))
+            self.assertEqual(dec["profile"], "claude-haiku-FAKE")
+            dp = self.write(f"decision-{tag}.json", dec)
+            with M.MockAnthropic([]) as mk, mock.patch.object(CA.DA, "APPROVED_ENDPOINT", mk.endpoint):
+                qual = synthetic_qualification(self.dir / f"qual-{tag}", mk.endpoint)
+                args = SimpleNamespace(real_openrouter=True, base_url=ANTHROPIC_BASE, spend_ledger=None, request_log=None,
+                                       policy=pp, brief=bp, decision=dp, ledger=None, state_dir=self.dir / f"state-{tag}",
+                                       anthropic_qualification=qual)
+                brief_v, given, why = D.verify(args)
+                self.assertIsNone(why)
+                body, _, why = D.real_plan(args, brief_v, given, live_check=False)
+                self.assertEqual(mk.requests, [])
+            self.assertFalse(args.ledger.exists() and args.ledger.read_text().strip(), "the decision was consumed")
+            return body, why
+
+        claude_only = lambda price: {**self.policy(claude_price=price), "profiles": [self.policy()["profiles"][1]]}
+        body, why = plan("base-tier", claude_only((0.1, 0.5)))
+        self.assertIn("below the pinned Anthropic rate", why or "", "the parent passed a request the child refuses")
+        body, why = plan("long-tier", claude_only((0.5, 2.5)))  # control: priced at the long tier, the parent passes
+        self.assertIsNone(why)
+        self.assertGreater(load_claude("ca_h4").prompt_tokens_estimate(body), 100000)
+
     def test_c7c_a_grok_decision_still_goes_to_openrouter(self):
         dec, body, rc, out, grec, reqs = self.dispatch((2.0, 10.0), "grok")
         self.assertEqual((dec["profile"], rc, len(grec.calls), len(reqs)), ("mock-grok-FAKE", 0, 1, 0))
