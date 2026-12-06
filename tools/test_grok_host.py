@@ -915,6 +915,28 @@ class BreakTest993(Base):
                 self.assertTrue(walk[0].startswith(f"  {once}: "), walk)
                 self.assertIn(f" {once} is not eligible" if r.stdout.count("lead-grok-FAKE") == 0 else f"{once} and", close[0])
 
+    def test_k3_a_refusal_prints_even_when_brief_route_cannot_be_loaded(self):
+        # H3: dispatch.shown() reloaded brief_route.py on every call, so an OSError loading it (the very error being
+        # reported) raised again from the REFUSED print: a traceback, exit 1, no refusal
+        import contextlib
+        import io
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_k3")
+        real = D._load
+
+        def broken(name, file):
+            if file == "brief_route.py":
+                raise PermissionError(13, "Permission denied", file)
+            return real(name, file)
+        args = ["--brief", str(FIX / "brief-general.json"), "--policy", str(POLICY), "--decision", str(self.dir / "d.json"),
+                "--base-url", "http://127.0.0.1:9", "--ledger", str(self.dir / "l.txt"), "--state-dir", str(self.dir / "st")]
+        out = io.StringIO()
+        with mock.patch.object(D, "_load", broken), contextlib.redirect_stdout(out):
+            rc = D.main(args)
+        self.assertEqual(rc, 3, out.getvalue())
+        self.assertIn("REFUSED: PermissionError", out.getvalue())
+        self.assertEqual(D.shown("a\\b\n\x1b"), BR.shown("a\\b\n\x1b"), "the same escaping as brief_route.shown()")
+
 
 class GptRound2Routing(Base):
     """GPT review round 2 of 8173337 (routing side). Each test failed on 8173337."""
