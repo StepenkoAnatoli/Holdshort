@@ -312,6 +312,17 @@ test('Gate 1: a credential-shaped taskId, candidate id, difficultyTier or reques
   assert.ok(!existsSync(join(trace, 'decisions')) && !existsSync(join(trace, 'ledger.jsonl')), 'nothing written');
 });
 
+test('Gate 3: a loaded frozen copy edited in memory is read structurally; the content decides, at every decision (break test of #193: H12)', () => {
+  const p = loadPolicy(HP9_POLICY_PATH);
+  assert.equal(route.archivedTextRule(p), true);
+  p['verification-contracts'] = {};
+  assert.equal(route.archivedTextRule(p), false, 'contracts added');
+  delete p['verification-contracts'];
+  assert.equal(route.archivedTextRule(p), true, 'the frozen content again');
+  p.economics['direct-max-tokens'] += 1;
+  assert.equal(route.archivedTextRule(p), false, 'an edited field');
+});
+
 // the adapter is Node built-ins only, so it holds the patterns of tools/check_secrets.py as their Python sources and
 // translates them; this pins the sources to the module and the translation to Python's own matching
 test('Gate 1: the credential patterns are tools/check_secrets.py\'s - the same names and Python sources in the same order; on a corpus of edge cases each matches wherever Python\'s does, and beyond it only next to a non-ASCII letter or digit (listed)', () => {
@@ -483,7 +494,8 @@ const CONTRACTS = {
 };
 // how Gate 3 names an alternative a check did not satisfy
 const ALT_AFTER = { operands: ' then operands only (no option)', 'one-or-more-operands': ' then one or more operands (no option)', any: '' };
-const altText = (a) => `an argv ${a['extra-args'] === 'none' ? `${JSON.stringify(a.argv)} exactly` : `starting ${JSON.stringify(a.argv)}${ALT_AFTER[a['extra-args']]}`} and expect ${JSON.stringify(a.expect)}`;
+const notText = (a) => (a['not-operands'] ? `, none of them ${a['not-operands'].map((w) => JSON.stringify(w)).join(' or ')}` : '');
+const altText = (a) => `an argv ${a['extra-args'] === 'none' ? `${JSON.stringify(a.argv)} exactly` : `starting ${JSON.stringify(a.argv)}${ALT_AFTER[a['extra-args']]}${notText(a)}`} and expect ${JSON.stringify(a.expect)}`;
 const missingText = (name, c) => `${name} (no acceptance check has ${c['any-of'].map(altText).join(', or ')})`;
 function contractPolicyPath(mutate = () => {}) {
   const p = JSON.parse(POLICY_TEXT);
@@ -677,6 +689,10 @@ test('Gate 3: verification-contracts is validated at load - an object of names t
   // GPT review of #193, finding 4: what may follow the argv is always stated
   for (const v of [undefined, null, '', 'all', 'paths', 'one-or-more', 1]) {
     bad(lint({ kind: 'command', 'any-of': [{ argv: ['npx', 'eslint'], expect: 'exit 0', ...(v === undefined ? {} : { 'extra-args': v }) }] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\]\.extra-args must be "none", "operands", "one-or-more-operands" or "any"$/);
+  }
+  // break test of #193: words that are no operand, only where operands are admitted
+  for (const [extra, v] of [['operands', []], ['operands', 'discover'], ['operands', ['']], ['operands', [1]], ['one-or-more-operands', null], ['none', ['discover']], ['any', ['discover']]]) {
+    bad(lint({ kind: 'command', 'any-of': [{ argv: ['npx', 'eslint'], expect: 'exit 0', 'extra-args': extra, 'not-operands': v }] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\]\.not-operands must be a non-empty array of non-empty strings, with extra-args "operands" or "one-or-more-operands"$/);
   }
 });
 
@@ -5923,7 +5939,8 @@ const HP9_SHA256 = '82f58ce602bb09ea6ce05494fa660df4883607015e5540719dba390561eb
 const HP10_TESTS = [['npx', 'vitest', 'run'], ['node', '--test'], ['python3', '-m', 'unittest']];
 // a unit's test run names its test files (operands, no option: a name filter, --test-only or --passWithNoTests could run
 // none); the full suite is the runner alone, nothing after it (GPT review of #193, finding 4)
-const hp10Tests = (expect, extra = 'one-or-more-operands') => ({ kind: 'command', 'any-of': HP10_TESTS.map((argv) => ({ argv, expect, 'extra-args': extra })) });
+// (break test of #193: `python3 -m unittest discover` is the runner alone, so discover is no operand for it)
+const hp10Tests = (expect, extra = 'one-or-more-operands') => ({ kind: 'command', 'any-of': HP10_TESTS.map((argv) => ({ argv, expect, 'extra-args': extra, ...(extra !== 'none' && argv.includes('unittest') ? { 'not-operands': ['discover'] } : {}) })) });
 const HP10_CONTRACTS = {
   typecheck: { kind: 'command', 'any-of': [{ argv: ['npm', 'run', 'typecheck'], expect: 'exit 0', 'extra-args': 'none' }, { argv: ['node', '--check'], expect: 'exit 0', 'extra-args': 'one-or-more-operands' }, { argv: ['python3', '-m', 'py_compile'], expect: 'exit 0', 'extra-args': 'one-or-more-operands' }] },
   lint: { kind: 'command', 'any-of': [{ argv: ['npm', 'run', 'lint'], expect: 'exit 0', 'extra-args': 'none' }, { argv: ['npx', 'eslint'], expect: 'exit 0', 'extra-args': 'one-or-more-operands' }, { argv: ['python3', 'tools/check_secrets.py'], expect: 'exit 0', 'extra-args': 'none' }] },
@@ -6029,7 +6046,7 @@ test('host-policy-10 contracts: what satisfies them - a plain argv starting with
   const rest = contractChecks(live, 'fix').slice(1);   // fix: red-first pin per finding, full-suite comparison vs baseline
   const pin = (check) => computeDecision(req({ category: 'fix', difficultyTier: 'T1', acceptanceChecks: [check, ...rest] }), live, []).route;
   const expect = 'each new test red before its fix, exit 0 after';
-  for (const command of ['npx vitest run tests/a.test.ts', 'node --test hosts/claude-code/route.test.mjs', 'python3 -m unittest tools/test_redact_text.py', "node --test 'a b.test.mjs'"]) {
+  for (const command of ['npx vitest run tests/a.test.ts', 'node --test hosts/claude-code/route.test.mjs', 'python3 -m unittest tools/test_redact_text.py', "node --test 'a b.test.mjs'", 'python3 -m unittest tests.test_discover', 'npx vitest run discover']) {
     assert.equal(pin({ command, expect }), 'delegate', command);
   }
   for (const [command, e] of [
@@ -6040,7 +6057,13 @@ test('host-policy-10 contracts: what satisfies them - a plain argv starting with
     ["node --test --test-name-pattern='^NEVER_MATCH$'", expect], ['node --test --test-only a.test.mjs', expect], ['npx vitest run -t never', expect],
     ['npx vitest run --passWithNoTests', expect], ['python3 -m unittest -k never', expect], ['node --test a.test.mjs --test-skip-pattern=x', expect],
     // a new test is named: the runner alone runs whatever it discovers, and node --test in a folder with no test file exits 0
-    ['node --test', expect], ['npx vitest run', expect], ['python3 -m unittest', expect], ["node --test ''", expect]
+    ['node --test', expect], ['npx vitest run', expect], ['python3 -m unittest', expect], ["node --test ''", expect],
+    // break test of #193 (H8): a quoted pattern is no file - node --test expands it itself, and one that matches nothing
+    // runs no test and exits 0
+    ["node --test 'nomatch-*.test.mjs'", expect], ["node --test 'a?.test.mjs'", expect], ["node --test '[ab].test.mjs'", expect],
+    ["npx vitest run 'x{a,b}.test.ts'", expect], ['node --test a.test.mjs b\\*.test.mjs', expect],
+    // and `python3 -m unittest discover` is the runner alone, in any letter case, with or without its folder
+    ['python3 -m unittest discover', expect], ['python3 -m unittest Discover', expect], ['python3 -m unittest discover tests', expect], ['python3 -m unittest tests.test_a DISCOVER', expect]
   ]) assert.equal(pin({ command, expect: e }), 'blocked', `${command} / ${e}`);
   // the full suite is the runner with nothing after it
   const [pinCheck, suite] = contractChecks(live, 'fix');
@@ -6078,7 +6101,10 @@ test('README: Verification contracts (host-policy-10) - the old text match and w
     'case-insensitive match of the name in a check\'s command or expect', 'decide exactly as under revision 9',
     '(sha256 `82f58ce6...`)', 'becomes host-policy-11',
     // GPT review of #193: expansions (finding 3), what may follow the argv (finding 4), content identity (finding 2)
-    'no unquoted `* ? [ ] { } ~`', '`"extra-args"`', '`"one-or-more-operands"`', 'a relabelled or edited copy is read structurally'
+    'no unquoted `* ? [ ] { } ~`', '`"extra-args"`', '`"one-or-more-operands"`', 'a relabelled or edited copy is read structurally',
+    // the break test of #193: quoted patterns and discover (H8), an edited loaded copy (H12), the folder's spelling (H13)
+    'none holds `* ? [ ] { }`, even quoted', '`"not-operands"`', 'Each `python3 -m unittest` alternative that takes one or more operands lists `"not-operands": ["discover"]`',
+    'a loaded copy that a caller edits in memory is read structurally too', '`trace/policies` in lower case'
   ]) assert.ok(flat.includes(s), `the section lacks: ${s}`);
   // the contracts table: one row per contract (the two review names share one), each alternative, what may follow its argv
   // and its expect as the live policy has it
@@ -6106,7 +6132,7 @@ test('README: Verification contracts (host-policy-10) - the old text match and w
   const fStart = readme.indexOf('## Policy findings (host-policy-10)');
   assert.ok(fStart >= 0 && fStart < readme.indexOf('## Policy findings (host-policy-9)'), 'the revision-10 findings come first');
   const findings = readme.slice(fStart, readme.indexOf('## Policy findings (host-policy-9)')).replace(/\s+/g, ' ');
-  for (const s of ['`npm run typecheck --if-present`', 'An environment prefix satisfies nothing', 'The expect is matched exactly', 'has no alternative', 'Four categories block', 'The skill\'s text does not say it yet', '`policy source changed after freeze`', 'Gate 1 denies a little more than `check_secrets.py`']) assert.ok(findings.includes(s), s);
+  for (const s of ['`npm run typecheck --if-present`', 'An environment prefix satisfies nothing', 'The expect is matched exactly', 'has no alternative', 'Four categories block', 'The skill\'s text does not say it yet', '`policy source changed after freeze`', 'Gate 1 denies a little more than `check_secrets.py`', 'The full suite is the runner alone, so a contract cannot tell']) assert.ok(findings.includes(s), s);
   const row = readme.split('\n').find((l) => l.startsWith('| `trace/policies/host-policy-9.json` |'));
   assert.ok(row && row.includes(`(sha256 \`${HP9_SHA256.slice(0, 8)}...\`)`) && row.includes('never edited') && row.includes('archived text rule'), row);
   assert.ok(rowOf('`host-policy.json`').includes('Current revision: `host-policy-10`'));

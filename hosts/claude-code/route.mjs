@@ -258,8 +258,11 @@ export const ARCHIVED_CONTENT_SHA256 = Object.freeze({
   'host-policy-9': ['4395af836ab63f4337aad7f827cd4037061ecdf5916a44e5eb84a7cb08e9e1b6', '6f75a91d7c30c7615e9b74dc4d4d85d5f211147de2d17fe32ccca0624914892f']
 });
 const ARCHIVED_TEXT_RULE = new WeakSet();
-// whether Gate 3 reads a loaded policy by the archived text rule
-export const archivedTextRule = (policy) => ARCHIVED_TEXT_RULE.has(policy);
+const archivedContent = (p) => ARCHIVED_REVISION.test(p['policy-revision'] ?? '') && p['verification-contracts'] === undefined && ARCHIVED_CONTENT_SHA256[p['policy-revision']].includes(sha256(canonicalJson(p)));
+// whether Gate 3 reads a loaded policy by the archived text rule: loaded from <root>/trace/policies/, and its content
+// now is the frozen content. The content is checked at each call, since a caller may edit the loaded object (break
+// test of #193: H12)
+export const archivedTextRule = (policy) => ARCHIVED_TEXT_RULE.has(policy) && archivedContent(policy);
 
 export function loadPolicy(path = DEFAULT_POLICY) {
   const p = readJsonFile(path, 'policy');
@@ -267,8 +270,7 @@ export function loadPolicy(path = DEFAULT_POLICY) {
   const root = policyRoot(path);
   const frozen = root !== dirname(resolve(path));
   validatePolicy(p, root, frozen);
-  const rev = p['policy-revision'];
-  if (frozen && ARCHIVED_REVISION.test(rev ?? '') && p['verification-contracts'] === undefined && ARCHIVED_CONTENT_SHA256[rev].includes(sha256(canonicalJson(p)))) ARCHIVED_TEXT_RULE.add(p);
+  if (frozen && archivedContent(p)) ARCHIVED_TEXT_RULE.add(p);
   return p;
 }
 
@@ -464,10 +466,11 @@ function validateContracts(vc, categories, fail) {
     c['any-of'].forEach((alt, i) => {
       const ai = `${here}.any-of[${i}]`;
       if (!isObj(alt)) fail(`${ai} must be an object`);
-      if (extra(alt, ['argv', 'expect', 'extra-args']).length) fail(`${ai}: unknown key ${extra(alt, ['argv', 'expect', 'extra-args'])[0]}`);
+      if (extra(alt, ['argv', 'expect', 'extra-args', 'not-operands']).length) fail(`${ai}: unknown key ${extra(alt, ['argv', 'expect', 'extra-args', 'not-operands'])[0]}`);
       if (!Array.isArray(alt.argv) || alt.argv.length === 0 || !alt.argv.every(isStr)) fail(`${ai}.argv must be a non-empty array of non-empty strings`);
       if (!isStr(alt.expect)) fail(`${ai}.expect must be a non-empty string`);
       if (!EXTRA_ARGS.includes(alt['extra-args'])) fail(`${ai}.extra-args must be "none", "operands", "one-or-more-operands" or "any"`);
+      if (alt['not-operands'] !== undefined && !(OPERAND_MODES.includes(alt['extra-args']) && Array.isArray(alt['not-operands']) && alt['not-operands'].length && alt['not-operands'].every(isStr))) fail(`${ai}.not-operands must be a non-empty array of non-empty strings, with extra-args "operands" or "one-or-more-operands"`);
     });
   }
 }
@@ -519,17 +522,21 @@ export function plainArgv(command) {
 
 // whether an acceptance check satisfies a command contract: its argv starts with an alternative's, what follows is what
 // the alternative admits, and its expect is the alternative's exactly. What may follow (GPT review of #193): nothing
-// ('none'), operands only ('operands'; an operand is a non-empty word that does not start with '-'), at least one operand and
-// operands only ('one-or-more-operands': a file checker given no file checks nothing, and node --check alone exits 0),
-// or anything ('any')
+// ('none'), operands only ('operands'), at least one operand and operands only ('one-or-more-operands': a file checker
+// given no file checks nothing, and node --check alone exits 0), or anything ('any'). An operand is a non-empty word
+// that does not start with '-' and holds no * ? [ ] { }: node --test expands such a word itself, even quoted, and one
+// that matches no file runs no test and exits 0 (break test of #193: H8). An alternative's not-operands are words that
+// are no operand for it in any letter case: `python3 -m unittest discover` is the runner alone
 const EXTRA_ARGS = ['none', 'operands', 'one-or-more-operands', 'any'];
+const OPERAND_MODES = ['operands', 'one-or-more-operands'];
 function admits(alt, argv) {
   if (alt.argv.length > argv.length || !alt.argv.every((t, i) => argv[i] === t)) return false;
   const rest = argv.slice(alt.argv.length);
   const extra = alt['extra-args'];
   if (extra === 'any') return true;
   if (extra === 'none') return rest.length === 0;
-  return rest.every((w) => w !== '' && !w.startsWith('-')) && (extra === 'operands' || rest.length > 0);
+  const not = (alt['not-operands'] ?? []).map((w) => w.toLowerCase());
+  return rest.every((w) => w !== '' && !w.startsWith('-') && !/[*?[\]{}]/.test(w) && !not.includes(w.toLowerCase())) && (extra === 'operands' || rest.length > 0);
 }
 function satisfies(check, contract) {
   const argv = plainArgv(check.command);
@@ -537,7 +544,8 @@ function satisfies(check, contract) {
 }
 // how Gate 3 names an alternative no check satisfied
 const ALT_AFTER = { operands: ' then operands only (no option)', 'one-or-more-operands': ' then one or more operands (no option)', any: '' };
-const altText = (a) => `an argv ${a['extra-args'] === 'none' ? `${JSON.stringify(a.argv)} exactly` : `starting ${JSON.stringify(a.argv)}${ALT_AFTER[a['extra-args']]}`} and expect ${JSON.stringify(a.expect)}`;
+const notText = (a) => (a['not-operands'] ? `, none of them ${a['not-operands'].map((w) => JSON.stringify(w)).join(' or ')}` : '');
+const altText = (a) => `an argv ${a['extra-args'] === 'none' ? `${JSON.stringify(a.argv)} exactly` : `starting ${JSON.stringify(a.argv)}${ALT_AFTER[a['extra-args']]}${notText(a)}`} and expect ${JSON.stringify(a.expect)}`;
 
 // the optional usage-windows block: when present it is required whole. Unknown is not allowed for a coefficient: a
 // window with no coefficient cannot be projected, so the lead declares one with its basis rather than gate blind
@@ -1363,7 +1371,7 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
   const deadlineIso = capped ? isoOf(capMs) : req.deadline;
   // the names a required independent reviewer satisfies: under the text rule the first that reads 'review', else every
   // name whose contract is a review contract
-  const textRule = ARCHIVED_TEXT_RULE.has(policy);
+  const textRule = archivedTextRule(policy);
   const contracts = policy['verification-contracts'] ?? {};
   const reviewNames = !category ? []
     : textRule ? category.verification.filter((v) => /review/i.test(v)).slice(0, 1)

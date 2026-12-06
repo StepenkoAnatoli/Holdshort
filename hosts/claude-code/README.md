@@ -1006,12 +1006,16 @@ key is named, so a misspelt one is refused (exit 2), and a contract for a name n
   `the new tests green`; `node --test || true`, `echo node --test`, `NODE_OPTIONS=x node --test`, `node --test *.mjs`
   and `node --test a.test.mjs` with another expect do not.
 - **`"extra-args"`**, required in every alternative, says what may follow the argv: `"none"` (nothing: the argv is the
-  whole command), `"operands"` (words that are not options: none starts with `-` and none is empty),
-  `"one-or-more-operands"` (the same, and at least one) or `"any"`. An option that skips or narrows the run satisfies
-  nothing where the contract admits operands only: `npm run typecheck --if-present` (exit 0 when the script is
-  missing), `node --test --test-name-pattern='^NEVER_MATCH$'`, `npx vitest run -t never`, `--passWithNoTests`. A file
-  checker or a new test needs its file: `node --check` alone exits 0 having checked nothing, and `node --test` alone in
-  a folder with no test file exits 0.
+  whole command), `"operands"` (words that are not options: none starts with `-`, none is empty and none holds
+  `* ? [ ] { }`, even quoted, since `node --test` expands such a word itself from Node 22 on and one that matches no
+  file runs no test and exits 0), `"one-or-more-operands"` (the same, and at least one) or `"any"`. An option that skips
+  or narrows the run satisfies nothing where the contract admits operands only: `npm run typecheck --if-present` (exit 0
+  when the script is missing), `node --test --test-name-pattern='^NEVER_MATCH$'`, `npx vitest run -t never`,
+  `--passWithNoTests`. A file checker or a new test needs its file: `node --check` alone exits 0 having checked nothing,
+  and `node --test` alone in a folder with no test file exits 0.
+- **`"not-operands"`**, optional with `"operands"` or `"one-or-more-operands"`, lists words that are no operand for that
+  alternative, in any letter case: `python3 -m unittest discover` is the runner alone, so the unittest alternatives list
+  `discover`.
 - A **review contract** is satisfied by the required independent reviewer (drawn from the candidates, never the lead),
   never by a check.
 - A name with **no contract** blocks Gate 3: `<name> (no verification contract in the policy)`. A category with no
@@ -1035,6 +1039,8 @@ record: they name their test files; the test runners are `npx vitest run`, `node
 | `guard-removal proof` | the three test runners | one or more operands | `each guard removal turns a new test red` |
 | `refute-first review`, `fresh re-review` | review contract | | the required reviewer |
 
+Each `python3 -m unittest` alternative that takes one or more operands lists `"not-operands": ["discover"]`.
+
 No contract: `findings carry reproductions; proofs re-run`, `preflight PASS`, `handoff 0`, `refute-first verifier`,
 `lead reads the diff` and `the lead reads the diff`. They are not commands (a reading, a preflight, a handoff count, a
 verifier), so `review`, `research-collect`, `docs-mechanical` and `pin-tests` block at Gate 3 under the live policy
@@ -1043,13 +1049,16 @@ until the owner defines them.
 **Frozen copies keep the old rule.** A policy loaded from `trace/policies/` (the fixture-root rule, E1) whose revision
 is `host-policy-1` to `host-policy-9`, that has no `verification-contracts`, and whose content is the content that
 revision was frozen with keeps the archived text rule, a case-insensitive match of the name in a check's command or
-expect, so the hand-walked goldens and every archived revision's tests stand unchanged. The content is the identity,
-not the folder or the label: the sha256 of the policy's canonical JSON must be its frozen copy's, or that copy's with
-the `usage-windows` block removed (the feature-off form the tests read); `route.mjs` holds the 18 digests as
+expect, so the hand-walked goldens and every archived revision's tests stand unchanged. The content is the identity, not
+the folder or the label: the sha256 of the policy's canonical JSON must be its frozen copy's, or that copy's with the
+`usage-windows` block removed (the feature-off form the tests read); `route.mjs` holds the 18 digests as
 `ARCHIVED_CONTENT_SHA256` and a test pins them to `trace/policies/host-policy-<n>.json`. So a relabelled or edited copy
 is read structurally, wherever it is placed, as is every other policy: the live policy, a copy outside
-`trace/policies/`, any revision from 10, and any policy with contracts. The tests' changed copies of revisions 1-9 carry
-a contract per name (`run '<name>'` with expect `pass`) so their checks still satisfy Gate 3.
+`trace/policies/`, any revision from 10, and any policy with contracts. The content is checked at each decision, so a
+loaded copy that a caller edits in memory is read structurally too. The folder is matched as spelled, `trace/policies`
+in lower case: on a case-insensitive filesystem another spelling opens the same file but is no frozen copy, so Gate 3
+reads it structurally (with no contracts every name blocks) or its references do not resolve. The tests' changed copies
+of revisions 1-9 carry a contract per name (`run '<name>'` with expect `pass`) so their checks still satisfy Gate 3.
 
 **The routing consequence.** A sweep of revision 9 (frozen copy) against revision 10 (every category, every tier and
 undeclared, every breakpoint; the default candidates and each profile alone) gives each request the revision-9 prose
@@ -1856,11 +1865,14 @@ recorded whole at its outcome, so such a pair cannot say what they cost.
 ## Policy findings (host-policy-10)
 
 1. **A contract fixes the argv, what follows it and the expect; not which files.** Options are refused where an
-   alternative admits operands only, so `npm run typecheck --if-present` (no script: exit 0), a name filter that
-   matches nothing and `--passWithNoTests` satisfy nothing, and a file checker or a new test names its file. Which
-   operands remains open: `npx eslint` on a file the change did not touch, or `node --test` on a file that defines no
-   test (node runs it as one test, exit 0 if it loads), satisfy their contracts and check nothing of the change. The
-   scope of a check stays the brief's and the reviewer's to judge.
+   alternative admits operands only, so `npm run typecheck --if-present` (no script: exit 0), a name filter that matches
+   nothing and `--passWithNoTests` satisfy nothing, and a file checker or a new test names its file. Which operands
+   remains open: `npx eslint` on a file the change did not touch, or `node --test` on a file that defines no test (node
+   runs it as one test, exit 0 if it loads), satisfy their contracts and check nothing of the change. The scope of a
+   check stays the brief's and the reviewer's to judge. The full suite is the runner alone, so a contract cannot tell
+   whether the runner finds the repository's tests: `node --test` where there is no node test file, or
+   `python3 -m unittest` where nothing is discovered (Python 3.10 and 3.11 exit 0 on `Ran 0 tests`; 3.12 exits 5),
+   satisfies the full-suite contract and compares nothing; the brief names the repository's runner.
 2. **An environment prefix satisfies nothing.** `NODE_OPTIONS=--max-old-space-size=2048 npm run typecheck` and
    `TMPDIR=$(mktemp -d) npx vitest run` start with the assignment, not the command; the ledger records both. The
    environment belongs to the harness, or the owner adds an alternative.

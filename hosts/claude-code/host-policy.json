@@ -292,7 +292,10 @@
       "unittest"
      ],
      "expect": "red before the change, exit 0 after",
-     "extra-args": "one-or-more-operands"
+     "extra-args": "one-or-more-operands",
+     "not-operands": [
+      "discover"
+     ]
     }
    ]
   },
@@ -323,7 +326,10 @@
       "unittest"
      ],
      "expect": "exit 0; each guard removal turns a new test red",
-     "extra-args": "one-or-more-operands"
+     "extra-args": "one-or-more-operands",
+     "not-operands": [
+      "discover"
+     ]
     }
    ]
   },
@@ -396,7 +402,10 @@
       "unittest"
      ],
      "expect": "each new test red before its fix, exit 0 after",
-     "extra-args": "one-or-more-operands"
+     "extra-args": "one-or-more-operands",
+     "not-operands": [
+      "discover"
+     ]
     }
    ]
   },
@@ -430,7 +439,10 @@
       "unittest"
      ],
      "expect": "exit 0",
-     "extra-args": "one-or-more-operands"
+     "extra-args": "one-or-more-operands",
+     "not-operands": [
+      "discover"
+     ]
     }
    ]
   },
@@ -461,7 +473,10 @@
       "unittest"
      ],
      "expect": "each guard removal turns a new test red",
-     "extra-args": "one-or-more-operands"
+     "extra-args": "one-or-more-operands",
+     "not-operands": [
+      "discover"
+     ]
     }
    ]
   }
