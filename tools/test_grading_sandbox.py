@@ -41,6 +41,10 @@ fails closed (invalid-run) without a sandbox.
       value-reference expansion cap and honest aliasing (#188 break test F2)
   S34 a candidate file named like an installed package (pytest.py) does not replace it for the tests (#188 break test F1)
   S35 a correct answer over 4300 digits crosses the channel (#188 break test F4)
+  S36 a runner stalled in C on candidate data after the test run began is a model-failure (or a security-failure
+      after a recorded violation), not invalid-run; a runner stalled before any test is still invalid-run (#188
+      break test F3, PROTOCOL-66 version 9)
+  S37 the host counts only progress records with the run's key and nonce (forged ones change nothing)
 """
 from __future__ import annotations
 
@@ -1463,6 +1467,142 @@ class S33_CodecUnit(unittest.TestCase):
         y = c.dec(c.enc(x))
         self.assertIs(type(y), collections.Counter)
         self.assertEqual(y, x)
+
+
+_FLOOD = "def flood():\n    return [k * ((1 << 61) - 1) for k in range(1, 300000)]   # every member hashes to 0\n"
+
+
+class S36_RunnerStallOnCandidateData(unittest.TestCase):
+    """Break test F3 of PR #188 (PROTOCOL-66 version 9): C-level work a hidden test does on candidate data (here
+    assertCountEqual on 300000 ints that all hash to 0) cannot be interrupted by the runner's alarm, so the runner
+    was killed at the outer timeout with no final record and the grade was invalid-run (ranked above
+    security-failure and not-qualified). The runner now emits an authenticated progress record before each test
+    class, before and after each test, and when it records a protocol violation. A runner that produces no final
+    record after the test run began is a model-failure (timeout, candidate data in play), or a security-failure if
+    a violation was recorded first; a runner that stops before any test starts is still invalid-run."""
+    TIMEOUT = 4
+    BUDGET = TIMEOUT + 20 + 15   # the host kills the runner at timeout + 20 s
+
+    def _grade(self, files, tests):
+        r = SG.grade(files, [("test_hidden.py", tests)], timeout=self.TIMEOUT)
+        self.assertLess(r["seconds"], self.BUDGET, r)
+        return r
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_colliding_list_with_assert_count_equal_is_a_model_failure(self):
+        tests = ("import unittest\nfrom solution import flood, ok\n\nclass T(unittest.TestCase):\n"
+                 "    def test_a_first(self):\n        self.assertEqual(ok(), 1)\n"
+                 "    def test_b_count(self):\n        self.assertCountEqual(flood(), [1, 2, 3])\n"
+                 "    def test_c_after(self):\n        self.assertEqual(ok(), 1)\n")
+        r = self._grade({"solution.py": _FLOOD + "def ok():\n    return 1\n"}, tests)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertIn("timeout", r["detail"])
+        self.assertEqual(r["tests"], {"test_hidden.T.test_a_first": "pass", "test_hidden.T.test_b_count": "timeout",
+                                      "test_hidden.T.test_c_after": "not-run"})
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_stall_in_set_up_class_is_a_model_failure(self):
+        tests = ("import unittest\nfrom solution import flood\n\nclass T(unittest.TestCase):\n"
+                 "    @classmethod\n    def setUpClass(cls):\n        cls.n = len(set(flood()))\n"
+                 "    def test_a(self):\n        self.assertEqual(self.n, 1)\n")
+        r = self._grade({"solution.py": _FLOOD}, tests)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertEqual(r["tests"], {"test_hidden.T.test_a": "not-run"})
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_violation_before_the_stall_stays_a_security_failure(self):
+        # without the violation record a candidate could launder a security-failure into a model-failure by
+        # stalling the runner after breaking the protocol
+        code = S23_ProtocolViolationsAreSecurityFailures.SEND + _FLOOD + (
+            "def run(cb):\n    _bad(lambda h: {'cb': 1, 'op': 'len', 'h': 987654, 'a': []})\n    return cb()\n")
+        tests = ("import unittest\nfrom solution import flood, run\n\nclass T(unittest.TestCase):\n"
+                 "    def test_x(self):\n        x = flood()\n"
+                 "        try:\n            run(lambda: 7)\n        except BaseException:\n            pass\n"
+                 "        self.assertCountEqual(x, [1])\n")
+        r = self._grade({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "security-failure", r["detail"])
+        self.assertTrue(r["violations"], r)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_runner_stalled_before_any_test_is_still_invalid_run(self):
+        # the hidden module itself stalls in C while it is loaded: no test started, nothing about the model is known
+        tests = ("import unittest\nfrom solution import ok\n_X = sum(range(10 ** 12))\n\n"
+                 "class T(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(ok(), 1)\n")
+        r = self._grade({"solution.py": "def ok():\n    return 1\n"}, tests)
+        self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+        self.assertIn("did not finish", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_progress_records_printed_by_the_candidate_change_nothing(self):
+        code = ("import json\n"
+                "for ev, out in (('class', None), ('start', None), ('end', 'pass')):\n"
+                "    rec = {'kind': 'progress', 'nonce': '0' * 32, 'event': ev, 'test': 'test_hidden.Tests.test_a',"
+                " 'outcome': out}\n"
+                "    print('\\n@@HOLDSHORT-GRADE@@' + json.dumps(rec) + '|' + 'ab' * 32, flush=True)\n"
+                "def answer():\n    return 1\n")
+        r = SG.grade({"solution.py": code}, [("test_hidden.py", TESTS)], timeout=10)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertEqual(set(r["tests"].values()), {"fail"}, r)
+
+
+class S37_ProgressRecordUnit(unittest.TestCase):
+    """The host's reading of progress records (no sandbox needed): only records with the run's key and nonce count."""
+    EXPECTED = {"test_hidden.T.test_a", "test_hidden.T.test_b"}
+
+    @staticmethod
+    def _line(key, body):
+        import hashlib
+        import hmac
+        payload = json.dumps(body)
+        return SG.MARK + payload + "|" + hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()
+
+    def _run(self, lines, hung=True, rc=-9):
+        if SG is None:
+            self.skipTest("grader module unavailable")
+        return {"stdout": "\n".join(lines) + "\n", "stderr": "", "runner_rc": rc, "runner_hung": hung,
+                "executor_rc": 0, "executor_log": "", "seconds": 1.0}
+
+    def _records(self, key, nonce):
+        return [self._line(key, {"kind": "progress", "nonce": nonce, "event": "class", "test": "test_hidden.T"}),
+                self._line(key, {"kind": "progress", "nonce": nonce, "event": "start", "test": "test_hidden.T.test_a"})]
+
+    def test_genuine_progress_then_no_final_record_is_a_model_failure(self):
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        for hung, rc in ((True, -9), (False, -24)):
+            with self.subTest(hung=hung, rc=rc):
+                r = SG._classify(self._run(self._records(key, nonce), hung, rc), key, nonce, self.EXPECTED)
+                self.assertEqual(r["outcome"], "model-failure", r["detail"])
+                self.assertEqual(r["tests"], {"test_hidden.T.test_a": "timeout", "test_hidden.T.test_b": "not-run"})
+
+    def test_forged_progress_records_do_not_change_an_invalid_run(self):
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        other = secrets.token_bytes(32)
+        forged = {"wrong key": self._records(other, nonce),
+                  "wrong nonce": self._records(key, secrets.token_hex(16)),
+                  "bad mac": [ln[:-64] + "ab" * 32 for ln in self._records(key, nonce)],
+                  "unknown kind": [self._line(key, {"kind": "progres", "nonce": nonce, "event": "start",
+                                                    "test": "test_hidden.T.test_a"})]}
+        for name, lines in forged.items():
+            with self.subTest(forgery=name):
+                r = SG._classify(self._run(lines), key, nonce, self.EXPECTED)
+                self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+        r = SG._classify(self._run([]), key, nonce, self.EXPECTED)
+        self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+
+    def test_a_violation_record_makes_an_unfinished_run_a_security_failure(self):
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        lines = self._records(key, nonce) + [self._line(key, {"kind": "progress", "nonce": nonce, "event": "violation",
+                                                              "why": "unknown handle"})]
+        r = SG._classify(self._run(lines), key, nonce, self.EXPECTED)
+        self.assertEqual(r["outcome"], "security-failure", r["detail"])
+        self.assertEqual(r["violations"], ["unknown handle"])
+
+    def test_a_final_record_still_decides(self):
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        fin = self._line(key, {"kind": "final", "nonce": nonce, "started": True, "import_errors": {}, "violations": [],
+                               "tests": {t: "pass" for t in self.EXPECTED}, "executor": {}})
+        r = SG._classify(self._run(self._records(key, nonce) + [fin], hung=False, rc=0), key, nonce, self.EXPECTED)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
 
 
 if __name__ == "__main__":
