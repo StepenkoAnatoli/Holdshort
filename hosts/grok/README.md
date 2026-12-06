@@ -180,6 +180,25 @@ opt-in OpenRouter real mode described below.
     watchdog, each inside the grader's bubblewrap sandbox (the workspace is
     the only writable path; no network, no `/proc`, cleared environment).
     Without a working sandbox no check runs.
+    This is the post-run verification (gates.md Gate 3 after execution;
+    fixture S10). A worker's "tests passed" is never evidence: only what this
+    run observed counts.
+    - It deletes any older or planted `check-N.log` first, then reads the
+      exit code the child recorded in a log written for this run.
+    - For `python3 -m unittest` it also requires `Ran N tests` with N >= 1
+      and a final `OK`. A run of zero tests (filtered by `-k` or none found)
+      is `no-tests`, whatever the exit code: Python 3.12+ exits 5 there,
+      older versions exit 0.
+    - `--outcome-out` writes a spec-v2 §10.3 outcome record:
+      - `accepted` when every check passed;
+      - `verification-failed` when any failed;
+      - otherwise `partial`, because §10.3 has no "unverified". This
+        includes checks not run, such as without a sandbox.
+      The record carries the additive `verification` field: `verified`,
+      `failed` or `unverified`. Each check also records its status, test
+      count, log path and log sha256.
+    - `--decision` binds the record to the dispatched decision
+      (`decision-sha256`, `brief-fingerprint`, owner profile).
 - **Mock is the default.** `--brief` routing walks Gates 1–5 against a task
   brief. Without `--real-openrouter`, `dispatch.py` sends one request, and only
   to `mock_xai.py` on 127.0.0.1. It refuses any base URL that is not

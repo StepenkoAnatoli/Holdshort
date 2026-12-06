@@ -10,14 +10,28 @@ folder, the environment is cleared (no API keys or proxies), and rlimits apply. 
 working sandbox no check runs (each is reported NOT RUN and the exit is 1); there is no
 unsandboxed fallback (review of PR #186, finding 2).
 Only commands starting with python3 are run; anything else is reported as not run.
-Exit 0 only when every check ran and exited 0.
+
+Post-run verification (gates.md Gate 3: after execution, missing or indeterminate evidence is
+unverified, an observed violation is failed; fixture S10: a worker's "tests passed" is never
+evidence). Each check's evidence is only what this run observed: the exit code the child recorded
+in a log it wrote for this run (an older or planted log is deleted first), and for a unittest
+invocation the "Ran N tests" count with N >= 1 and a final OK. Python 3.12+ exits 5 when no test
+ran and older versions exit 0, so zero tests is judged on the count, never on the exit code.
+Per check: passed, failed (non-zero exit or a failing run), no-tests, not-run (not python3, or no
+sandbox) or no-log. --outcome-out writes a spec-v2 §10.3 outcome record: "accepted" when every
+check passed, "verification-failed" when any failed, otherwise "partial" (§10.3 has no
+"unverified"; the additive "verification" field says "verified", "failed" or "unverified").
+--decision binds it to the dispatched decision (decision-sha256, brief-fingerprint, owner profile).
+Exit 0 only when every check passed.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -48,6 +62,51 @@ def child(argv) -> int:
     return rc
 
 
+RAN = re.compile(r"^Ran (\d+) tests? in ", re.M)
+
+
+def judge(argv: list[str], log: Path) -> dict:
+    """What this run observed for one check, from the log the child wrote for it."""
+    try:
+        text = log.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return {"exit-code": None, "tests-ran": None, "status": "no-log", "output-sha256": None}
+    sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if re.match(r"\$ [^\n]*\nNOT RUN: no sandbox", text):
+        return {"exit-code": None, "tests-ran": None, "status": "not-run", "output-sha256": sha}
+    m = re.match(r"\$ [^\n]*\nexit (-?\d+)\n", text)
+    code = int(m.group(1)) if m else None
+    ev = {"exit-code": code, "tests-ran": None, "output-sha256": sha}
+    if code is None:
+        return {**ev, "status": "no-log"}
+    if argv[1:3] == ["-m", "unittest"]:
+        stderr = text.split("\n--- stderr\n", 1)[1] if "\n--- stderr\n" in text else ""
+        counts = RAN.findall(stderr)
+        ran = int(counts[-1]) if counts else None
+        ev["tests-ran"] = ran
+        if ran == 0:
+            return {**ev, "status": "no-tests"}  # exit 5 on Python 3.12+, 0 before: judged on the count
+        if code != 0:
+            return {**ev, "status": "failed"}
+        if ran is None or not re.search(r"^OK(?: \(.*\))?$", stderr, re.M):
+            return {**ev, "status": "no-log"}  # exit 0 without unittest's own summary: indeterminate
+        return {**ev, "status": "passed"}
+    return {**ev, "status": "passed" if code == 0 else "failed"}
+
+
+def outcome_of(statuses: list[str]) -> tuple[str, str]:
+    if statuses and all(s == "passed" for s in statuses):
+        return "accepted", "verified"
+    if any(s == "failed" for s in statuses):
+        return "verification-failed", "failed"
+    return "partial", "unverified"
+
+
+def _not_run(c: dict) -> dict:
+    return {"command": c["command"], "exit-code": None, "output-ref": None, "output-sha256": None,
+            "tests-ran": None, "status": "not-run"}
+
+
 def main() -> int:
     if sys.argv[1:2] == ["--child"]:
         return child(sys.argv[2:])
@@ -55,7 +114,14 @@ def main() -> int:
     ap.add_argument("--brief", type=Path, required=True)
     ap.add_argument("--state-dir", type=Path, required=True)
     ap.add_argument("--timeout", type=int, default=120)
+    ap.add_argument("--outcome-out", type=Path, help="write the spec-v2 §10.3 outcome record (JSON) here")
+    ap.add_argument("--decision", type=Path, help="the dispatched decision JSON, to bind the outcome record to it")
     a = ap.parse_args()
+    dec = {}
+    if a.decision is not None:
+        dec = json.loads(a.decision.read_text(encoding="utf-8"))
+        dec = dec if isinstance(dec, dict) else {}
+    out = a.outcome_out.resolve() if a.outcome_out is not None else None
     spec = importlib.util.spec_from_file_location("grok_route", HERE / "route.py")
     route = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(route)
@@ -64,27 +130,46 @@ def main() -> int:
     a.state_dir.mkdir(parents=True, exist_ok=True)
     os.chdir(brief["workspace"])
     ready, why = _sandbox().sandbox_status()
-    ok = True
+    checks = []
     for i, c in enumerate(brief["acceptanceChecks"], 1):
         if not ready:
             print(f"check {i}: NOT RUN (no sandbox: {why}): {c['command']}")
-            ok = False
+            checks.append(_not_run(c))
             continue
-        argv = shlex.split(c["command"])
+        try:
+            argv = shlex.split(c["command"])
+        except ValueError:
+            argv = []
         if argv[:1] != ["python3"]:
             print(f"check {i}: NOT RUN (only python3 commands are run): {c['command']}")
-            ok = False
+            checks.append(_not_run(c))
             continue
         log = a.state_dir / f"check-{i}.log"
+        log.unlink(missing_ok=True)  # only a log this run writes is evidence (never an older or planted one)
         rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--child", str(log), "--", sys.executable, *argv[1:]],
                              f"grok-check-{brief['taskId']}-{i}", a.state_dir / f"check-{i}-watchdog.json", a.timeout)
-        if rc == NO_SANDBOX:
+        ev = judge(argv, log)
+        if rc == NO_SANDBOX or ev["status"] == "not-run":
             print(f"check {i}: NOT RUN (no sandbox) {c['command']}  log: {log}")
-            ok = False
+            checks.append({"command": c["command"], "output-ref": str(log), **ev, "status": "not-run"})
             continue
-        print(f"check {i}: {'PASS' if rc == 0 else 'FAIL'} (rc {rc}) {c['command']}  [expect: {c['expect']}]  log: {log}")
-        ok = ok and rc == 0
-    return 0 if ok else 1
+        word = {"passed": "PASS", "failed": "FAIL", "no-tests": "NO TESTS RAN", "no-log": "NO EVIDENCE"}[ev["status"]]
+        ran = f", {ev['tests-ran']} tests" if ev["tests-ran"] is not None else ""
+        print(f"check {i}: {word} (rc {rc}, exit {ev['exit-code']}{ran}) {c['command']}  [expect: {c['expect']}]  log: {log}")
+        checks.append({"command": c["command"], "output-ref": str(log), **ev})
+    outcome, verification = outcome_of([c["status"] for c in checks])
+    print(f"outcome: {outcome} ({verification})")
+    if out is not None:
+        record = {"task-id": brief.get("taskId"), "outcome": outcome, "verification": verification,
+                  "evidence": {"checks": checks, "actual-spend": None,
+                               "actual-spend-basis": "not known to run_checks.py; the spend ledger holds it",
+                               "files-touched": [],
+                               "notes": "observed by hosts/grok/run_checks.py; no worker claim is evidence"},
+                  "original-brief-fingerprint": dec.get("brief-fingerprint"), "owner-profile": dec.get("profile"),
+                  "decision-sha256": dec.get("decision-sha256")}
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    return 0 if outcome == "accepted" else 1
 
 
 if __name__ == "__main__":
