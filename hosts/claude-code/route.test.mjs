@@ -55,16 +55,21 @@ const HP7_POLICY_PATH = join(HERE, 'trace', 'policies', 'host-policy-7.json');
 const HP7_POLICY = existsSync(HP7_POLICY_PATH) ? JSON.parse(readFileSync(HP7_POLICY_PATH, 'utf8')) : null;
 // host-policy-8 (amendment A1 included), frozen by the host-policy-9 ratification (never edited, I1): the host-policy-8
 // assertions (its diff from revision 7, A1, its grade entries, its routing, the fable hold, its README table) run on it;
-// the live policy is revision 9 (the Fable re-bind)
+// revision 9 (the Fable re-bind) followed it
 const HP8_POLICY_PATH = join(HERE, 'trace', 'policies', 'host-policy-8.json');
 const HP8_POLICY = existsSync(HP8_POLICY_PATH) ? JSON.parse(readFileSync(HP8_POLICY_PATH, 'utf8')) : null;
+// host-policy-9 (the Fable re-bind), frozen by host-policy-10 (never edited): the host-policy-9 assertions (its diff from
+// revision 8, the 5-2 grade entries, its routing, the README section and table) run on it; the live policy is revision 10
+// (Gate 3 verification contracts)
+const HP9_POLICY_PATH = join(HERE, 'trace', 'policies', 'host-policy-9.json');
+const HP9_POLICY = existsSync(HP9_POLICY_PATH) ? JSON.parse(readFileSync(HP9_POLICY_PATH, 'utf8')) : null;
 const USAGE_POLICY_PATH = HP2_POLICY_PATH;
 const USAGE_POLICY = JSON.parse(readFileSync(USAGE_POLICY_PATH, 'utf8'));
 const BASE_POLICY = JSON.parse(readFileSync(join(HERE, 'trace', 'policies', 'host-policy-1.json'), 'utf8'));
 // Every scratch directory of this run lives under one root, removed when the file's tests end.
 const TMP_ROOT = mkdtempSync(join(tmpdir(), 'sr-host-run-'));
 after(() => rmSync(TMP_ROOT, { recursive: true, force: true }));
-const POLICY_PATH = join(mkdtempSync(join(TMP_ROOT, 'sr-host-fixture-')), 'host-policy.json');
+const POLICY_PATH = archivedPath(mkdtempSync(join(TMP_ROOT, 'sr-host-fixture-')));
 writeFileSync(POLICY_PATH, `${JSON.stringify(Object.fromEntries(Object.entries(BASE_POLICY).filter(([k]) => k !== 'usage-windows')), null, 2)}\n`);
 const POLICY_TEXT = readFileSync(POLICY_PATH, 'utf8');
 const POLICY = JSON.parse(POLICY_TEXT);
@@ -74,6 +79,14 @@ const OPUS = POLICY.profiles.find((x) => x.id === 'cc-opus-high');
 const OPUS_TUPLE = `(${OPUS.id}, ${POLICY.harness.id}, anthropic, ${OPUS.model}, ${OPUS.effort}, ${OPUS.config})`;
 
 function tmp() { return mkdtempSync(join(TMP_ROOT, 'sr-host-test-')); }
+// a copy of an archived revision (host-policy-1..9) is written where its frozen copy is, under <dir>/trace/policies/:
+// Gate 3 keeps the text rule those revisions were decided under only there (loadPolicy). Its typed references still
+// resolve against <dir> (policyRoot)
+function archivedPath(dir, name = 'host-policy.json') {
+  const d = join(dir, 'trace', 'policies');
+  mkdirSync(d, { recursive: true });
+  return join(d, name);
+}
 
 // the current project-stop state every dispatch must carry (N4): nothing stopped
 const CLEAR = { redSuite: false, gateOff: false, researchGateFailing: false };
@@ -96,7 +109,7 @@ function req(over = {}) {
 function policyWith(mutate) {
   const p = JSON.parse(POLICY_TEXT);
   mutate(p);
-  const path = join(tmp(), 'host-policy.json');
+  const path = archivedPath(tmp());
   writeFileSync(path, JSON.stringify(p, null, 2));
   return path;
 }
@@ -291,7 +304,7 @@ test('Gate 1: the credential patterns are tools/check_secrets.py\'s - the same n
     'sk-' + pad(24), 'sk-' + pad(23), 'ask-' + pad(30), 'é' + 'sk-' + pad(30), 'sk-' + pad(23, 'A') + '-é', 'sk-' + pad(30) + 'é', '_sk-' + pad(30),
     'sk-' + 'ant-' + pad(19), 'sk-' + 'ant-' + pad(20), 'sk-' + 'proj-' + pad(15), 'sk-' + 'proj-' + pad(16), 'ſecret=' + pad(12), 'toKen=' + pad(12),
     'authorization: bearer ' + pad(16), 'Authorization="Bearer ' + pad(15), "authorization' = 'BEARER  " + pad(20, 'a.b-'), 'Authorization: Basic ' + pad(20),
-    'password\n=\n' + pad(12), 'token= ' + pad(12), '١token=' + pad(12), 'token٢=' + pad(12), 'Ⅻsk-' + pad(30), 'api_key=' + pad(11) + 'é' + pad(3)
+    'password\n=\n' + pad(12), 'token=\u00a0' + pad(12), '١token=' + pad(12), 'token٢=' + pad(12), 'Ⅻsk-' + pad(30), 'api_key=' + pad(11) + 'é' + pad(3)
   ];
   const got = corpus.map((s) => route.SECRET_PATTERNS.map((p) => p.re.test(s)));
   const pyGot = py(`${load}; print(json.dumps([[bool(p.search(s)) for _, p in P] for s in json.load(sys.stdin)]))`, JSON.stringify(corpus));
@@ -348,7 +361,10 @@ test('context headroom: estimated tokens must be strictly below headroom-tested'
 // ---------------------------------------------------------------------------------------------
 // Gate 3 - verification
 // ---------------------------------------------------------------------------------------------
-test('S10/S15c: a missing required verification check blocks at Gate 3 before start', () => {
+// the archived text rule (an archived revision's frozen copy under trace/policies/, as POLICY_PATH is): a name is matched
+// as text in a check's command or expect. Kept so those revisions reproduce their recorded decisions; the structural
+// rule below is every other policy's
+test('S10/S15c: a missing required verification check blocks at Gate 3 before start (archived text rule)', () => {
   const policy = loadPolicy(POLICY_PATH);
   const checks = checksFor('build-core').filter((c) => !/refute-first review/.test(c.command));
   const d = computeDecision(req({ category: 'build-core', acceptanceChecks: checks }), policy, []);
@@ -365,6 +381,153 @@ test('S10/S15c: a missing required verification check blocks at Gate 3 before st
   const r = computeDecision(req({ category: 'build-core' }), noReviewer, []);
   assert.equal(r.route, 'blocked');
   assert.match(r.candidates['cc-opus-high'].reason, /verification prerequisite missing: no candidate passes Gates 1-2 as reviewer for 'refute-first review'/);
+});
+
+// Gate 3, structural (gates.md Gate 3, spec-v2 §4: objective verification available before start). The policy gives each
+// verification name a contract: a command contract (one or more alternatives, each an argv prefix and the exact expect)
+// or a review contract (the required independent reviewer). A name with no contract blocks. These derivatives of
+// host-policy-1 are written outside trace/policies/, so the archived text rule does not apply to them
+const CONTRACTS = {
+  typecheck: { kind: 'command', 'any-of': [{ argv: ['npm', 'run', 'typecheck'], expect: 'exit 0' }, { argv: ['node', '--check'], expect: 'exit 0' }] },
+  lint: { kind: 'command', 'any-of': [{ argv: ['npx', 'eslint'], expect: 'exit 0' }] },
+  'unit tests red-first': { kind: 'command', 'any-of': [{ argv: ['node', '--test'], expect: 'red before the change, exit 0 after' }] },
+  'full-suite comparison vs baseline': { kind: 'command', 'any-of': [{ argv: ['python3', 'tools/run_regression.py'], expect: 'REGRESSION GATE: all checks PASS' }] },
+  'refute-first review': { kind: 'review' },
+  'fresh re-review': { kind: 'review' },
+  'red-first pin per finding': { kind: 'command', 'any-of': [{ argv: ['node', '--test'], expect: 'each new test red before its fix, exit 0 after' }] }
+};
+function contractPolicyPath(mutate = () => {}) {
+  const p = JSON.parse(POLICY_TEXT);
+  p['verification-contracts'] = structuredClone(CONTRACTS);
+  mutate(p);
+  const path = join(tmp(), 'host-policy.json');
+  writeFileSync(path, JSON.stringify(p, null, 2));
+  return path;
+}
+// one check per command-contract name of the category: its first alternative, as a plain argv
+function contractChecks(policy, category) {
+  const contracts = policy['verification-contracts'];
+  return policy.categories[category].verification.filter((n) => contracts[n]?.kind === 'command')
+    .map((n) => ({ command: contracts[n]['any-of'][0].argv.join(' '), expect: contracts[n]['any-of'][0].expect }));
+}
+const TYPECHECK_MISSING = 'verification prerequisite missing: typecheck (no acceptance check has an argv starting ["npm","run","typecheck"] and expect "exit 0", or an argv starting ["node","--check"] and expect "exit 0") (blocked before start)';
+
+test('Gate 3 (structural): a check satisfies a name only as a plain argv starting with its contract\'s prefix and with its exact expect - text that names it does not ("echo unittest" satisfied unittest)', () => {
+  const policy = loadPolicy(contractPolicyPath());
+  const good = contractChecks(policy, 'build-core');
+  assert.equal(computeDecision(req({ category: 'build-core', acceptanceChecks: good }), policy, []).route, 'delegate');
+  const typecheck = (check) => computeDecision(req({ category: 'build-core', acceptanceChecks: [check, ...good.slice(1)] }), policy, []);
+  const blocked = (check, why) => {
+    const d = typecheck(check);
+    assert.equal(d.route, 'blocked', `${why}: ${JSON.stringify(check)}`);
+    for (const id of ['cc-opus-high', 'cc-fable-xhigh']) {
+      assert.equal(d.candidates[id]['first-failing-gate'], 3, `${why} ${id}`);
+      assert.equal(d.candidates[id].reason, TYPECHECK_MISSING, `${why} ${id}`);
+    }
+  };
+  const passes = (check, why) => assert.equal(typecheck(check).route, 'delegate', `${why}: ${JSON.stringify(check)}`);
+  // the finding: the name as text, in the command or the expect, is no check
+  blocked({ command: 'echo typecheck', expect: 'done' }, 'the name as text');
+  blocked({ command: 'echo npm run typecheck', expect: 'exit 0' }, 'the prefix not at the start');
+  blocked({ command: 'true', expect: 'typecheck exit 0' }, 'the name in the expect');
+  blocked({ command: 'npm run typecheck', expect: 'typecheck exit 0' }, 'an expect that is not the contract\'s');
+  blocked({ command: 'npm run typecheck', expect: 'exit 0 ' }, 'expect compared exactly');
+  blocked({ command: 'NPM RUN TYPECHECK', expect: 'exit 0' }, 'argv compared exactly');
+  blocked({ command: 'npm run', expect: 'exit 0' }, 'shorter than the prefix');
+  blocked({ command: 'npm run typecheck-all', expect: 'exit 0' }, 'tokens compared whole');
+  blocked({ command: 'CI=1 npm run typecheck', expect: 'exit 0' }, 'an assignment before the prefix');
+  // a command the shell would not run as that argv (operators, redirections, expansions, a comment, a second line)
+  // satisfies nothing: `|| true` or `; echo` would decide the exit status the expect reports
+  for (const cmd of ['npm run typecheck || true', 'npm run typecheck; echo ok', 'npm run typecheck && echo', 'npm run typecheck | tee log',
+    'npm run typecheck > /dev/null', 'npm run typecheck 2>&1', 'npm run typecheck < x', 'npm run typecheck &', 'npm run typecheck $(true)',
+    'npm run typecheck `true`', 'npm run typecheck "$X"', 'npm run typecheck "`x`"', 'npm run typecheck $X', '(npm run typecheck)',
+    'npm run typecheck\nrm -rf x', 'npm run typecheck\r', '# npm run typecheck', "npm run 'typecheck", 'npm run "typecheck', 'npm run typecheck \\',
+    'npm run typecheck\u0000', 'npm\u00a0run typecheck']) {
+    blocked({ command: cmd, expect: 'exit 0' }, 'not a plain argv');
+  }
+  // quoting, escapes, extra spaces and tabs and arguments after the prefix are the same argv
+  passes({ command: 'npm run typecheck', expect: 'exit 0' }, 'the prefix');
+  passes({ command: '  npm \t run   typecheck --noEmit -p tsconfig.json  ', expect: 'exit 0' }, 'whitespace and more arguments');
+  passes({ command: `'npm' "run" type'check' x`, expect: 'exit 0' }, 'quoted words');
+  passes({ command: 'npm run typecheck \'a;b|c>d$e`f\' "g;h" i\\;j', expect: 'exit 0' }, 'operators quoted or escaped are literal');
+  passes({ command: 'npm run typecheck x#y', expect: 'exit 0' }, 'a # inside a word');
+  passes({ command: 'node --check hosts/claude-code/route.mjs', expect: 'exit 0' }, 'the second alternative');
+  // a review contract is satisfied by the required reviewer, never by a check
+  assert.ok(good.every((c) => !/review/i.test(c.command + c.expect)));
+  const noReviewer = loadPolicy(contractPolicyPath((p) => { for (const x of p.profiles) x['qualified-for'] = x['qualified-for'].filter((c) => c !== 'review'); }));
+  const r = computeDecision(req({ category: 'build-core', acceptanceChecks: [...good, { command: 'refute-first review', expect: 'ACCEPT' }] }), noReviewer, []);
+  assert.equal(r.route, 'blocked');
+  assert.match(r.candidates['cc-opus-high'].reason, /^verification prerequisite missing: no candidate passes Gates 1-2 as reviewer for 'refute-first review' \(/);
+  // fix names two kinds: a command and a review
+  assert.equal(computeDecision(req({ category: 'fix', acceptanceChecks: contractChecks(policy, 'fix') }), policy, []).route, 'delegate');
+});
+
+test('Gate 3 (structural): a name with no contract blocks, whatever the checks say; a policy with no contracts blocks every name; a category with no verification blocks', () => {
+  const noLint = loadPolicy(contractPolicyPath((p) => { delete p['verification-contracts'].lint; }));
+  const checks = [...contractChecks(noLint, 'build-core'), { command: 'npx eslint .', expect: 'exit 0' }, { command: 'run lint', expect: 'lint' }];
+  const d = computeDecision(req({ category: 'build-core', acceptanceChecks: checks }), noLint, []);
+  assert.equal(d.route, 'blocked');
+  assert.equal(d.candidates['cc-opus-high'].reason, 'verification prerequisite missing: lint (no verification contract in the policy) (blocked before start)');
+  // docs-mechanical's "lead reads the diff" has none here
+  const docs = computeDecision(req({ category: 'docs-mechanical', estimatedTokens: 50000, acceptanceChecks: [{ command: 'git diff', expect: 'lead reads the diff' }] }), noLint, []);
+  assert.equal(docs.route, 'blocked');
+  assert.equal(docs.candidates['cc-haiku-low'].reason, 'verification prerequisite missing: lead reads the diff (no verification contract in the policy) (blocked before start)');
+  // the same host-policy-1 bytes outside trace/policies/: no contracts, every name blocks (the text rule is not theirs)
+  const bare = loadPolicy(contractPolicyPath((p) => { delete p['verification-contracts']; }));
+  const b = computeDecision(req({ category: 'build-core' }), bare, []);
+  assert.equal(b.route, 'blocked');
+  assert.equal(b.candidates['cc-opus-high'].reason, `verification prerequisite missing: ${bare.categories['build-core'].verification.map((n) => `${n} (no verification contract in the policy)`).join(', ')} (blocked before start)`);
+  // a category that names no verification has nothing objective to check
+  const empty = loadPolicy(contractPolicyPath((p) => { p.categories['build-ui'].verification = []; }));
+  const e = computeDecision(req({ category: 'build-ui', acceptanceChecks: [{ command: 'npx eslint', expect: 'exit 0' }] }), empty, []);
+  assert.equal(e.route, 'blocked');
+  assert.equal(e.candidates['cc-opus-high'].reason, 'verification prerequisite missing: category build-ui names no verification (blocked before start)');
+});
+
+test('Gate 3: the text rule is kept only for an archived revision (host-policy-1..9) loaded as its frozen copy under trace/policies/ with no contracts - the same bytes elsewhere, or under a later revision there, are structural', () => {
+  const at = (dir, p) => {
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, 'host-policy.json');
+    writeFileSync(path, JSON.stringify(p, null, 2));
+    return loadPolicy(path);
+  };
+  const base = JSON.parse(POLICY_TEXT);
+  // host-policy-1 names the upstream block smartrouter, which ADR-0003 allows only revisions 1-5 (and 6 frozen)
+  const as = (rev) => { const { smartrouter, ...rest } = base; return { ...rest, holdshort: smartrouter, 'policy-revision': rev }; };
+  const textual = req({ category: 'build-core' });   // checksFor: 'run <name>' / 'pass'
+  const routeOf = (policy) => computeDecision(textual, policy, []).route;
+  assert.equal(routeOf(at(join(tmp(), 'trace', 'policies'), base)), 'delegate', 'host-policy-1 as its frozen copy: the text rule');
+  for (const n of [2, 5, 9]) assert.equal(routeOf(at(join(tmp(), 'trace', 'policies'), n < 6 ? { ...base, 'policy-revision': `host-policy-${n}` } : as(`host-policy-${n}`))), 'delegate', `host-policy-${n}`);
+  assert.equal(routeOf(at(tmp(), base)), 'blocked', 'the same bytes outside trace/policies/');
+  assert.equal(routeOf(at(join(tmp(), 'policies'), base)), 'blocked', 'a policies/ folder not under trace/');
+  assert.equal(routeOf(at(join(tmp(), 'trace', 'policies'), as('host-policy-10'))), 'blocked', 'a later revision');
+  assert.equal(routeOf(at(join(tmp(), 'trace', 'policies'), as('host-policy-09'))), 'blocked', 'not an archived revision');
+  // a frozen copy that has contracts is read by them
+  const withContracts = at(join(tmp(), 'trace', 'policies'), { ...base, 'verification-contracts': CONTRACTS });
+  assert.equal(routeOf(withContracts), 'blocked');
+  assert.equal(computeDecision(req({ category: 'build-core', acceptanceChecks: contractChecks(withContracts, 'build-core') }), withContracts, []).route, 'delegate');
+});
+
+test('Gate 3: verification-contracts is validated at load - an object of names the categories use, each a command contract (any-of: argv prefix, expect) or a review contract, nothing else (exit 2)', () => {
+  assert.equal(loadPolicy(contractPolicyPath())['verification-contracts'].lint.kind, 'command');
+  const bad = (mutate, re) => exit2(() => loadPolicy(contractPolicyPath(mutate)), re);
+  const set = (v) => (p) => { p['verification-contracts'] = v; };
+  const lint = (v) => (p) => { p['verification-contracts'].lint = v; };
+  bad(set([]), /^invalid policy: verification-contracts must be an object of verification names$/);
+  bad(set(null), /^invalid policy: verification-contracts must be an object of verification names$/);
+  bad((p) => { p['verification-contracts']['lint '] = { kind: 'review' }; }, /^invalid policy: verification-contracts names 'lint ', which no category's verification lists$/);
+  bad(lint({ kind: 'script' }), /^invalid policy: verification-contracts\.lint\.kind must be "command" or "review"$/);
+  bad(lint('npx eslint'), /^invalid policy: verification-contracts\.lint must be an object$/);
+  bad(lint({ kind: 'review', 'any-of': [] }), /^invalid policy: verification-contracts\.lint: a review contract has no other key \(any-of\)$/);
+  bad(lint({ kind: 'command' }), /^invalid policy: verification-contracts\.lint\.any-of must be a non-empty array$/);
+  bad(lint({ kind: 'command', 'any-of': [] }), /^invalid policy: verification-contracts\.lint\.any-of must be a non-empty array$/);
+  bad(lint({ kind: 'command', 'any-of': [{ argv: ['npx'], expect: 'exit 0' }], note: 'x' }), /^invalid policy: verification-contracts\.lint: unknown key note$/);
+  bad(lint({ kind: 'command', 'any-of': [{ argv: [], expect: 'exit 0' }] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\]\.argv must be a non-empty array of non-empty strings$/);
+  bad(lint({ kind: 'command', 'any-of': [{ argv: ['npx', ''], expect: 'exit 0' }] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\]\.argv must be a non-empty array of non-empty strings$/);
+  bad(lint({ kind: 'command', 'any-of': [{ argv: 'npx eslint', expect: 'exit 0' }] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\]\.argv must be a non-empty array of non-empty strings$/);
+  bad(lint({ kind: 'command', 'any-of': [{ argv: ['npx'], expect: '' }] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\]\.expect must be a non-empty string$/);
+  bad(lint({ kind: 'command', 'any-of': [{ argv: ['npx'], expect: 'exit 0', exact: true }] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\]: unknown key exact$/);
+  bad(lint({ kind: 'command', 'any-of': ['npx eslint'] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\] must be an object$/);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -717,7 +880,7 @@ const goldenDir = join(HERE, 'trace', 'decisions');
 const FIXTURE_POLICY_PATH = join(HERE, 'trace', 'policies', 'host-policy-1.json');
 const featureOff = (p) => `${JSON.stringify(Object.fromEntries(Object.entries(p).filter(([k]) => k !== 'usage-windows')), null, 2)}\n`;
 function fixtureOffPath() {
-  const path = join(tmp(), 'host-policy-1-off.json');
+  const path = archivedPath(tmp(), 'host-policy-1-off.json');
   writeFileSync(path, featureOff(JSON.parse(readFileSync(FIXTURE_POLICY_PATH, 'utf8'))));
   return path;
 }
@@ -1528,8 +1691,11 @@ test('usage windows off (no usage-windows block): Uncertainty says not configure
 // the two compensating tests on the committed policy (lead's ruling R1(a)), on the stored build request
 const STORED_BUILD = JSON.parse(readFileSync(join(goldenDir, 'hand-sr-host-build.json'), 'utf8'));
 
-test('committed policy (i): with no reading, the stored build request is blocked; every candidate that reaches Gate 4 fails it with "usage reading missing"', () => {
-  const d = decideOn(STORED_BUILD.request, tmp(), COMMITTED_POLICY_PATH);
+// under host-policy-10 the stored request's checks name the verification in prose and satisfy no contract (Gate 3), so
+// (i) gives it checks that satisfy the committed contracts; its own checks are 'host-policy-10 routing' below
+test('committed policy (i): with no reading, the stored build request (checks satisfying the committed contracts) is blocked; every candidate that reaches Gate 4 fails it with "usage reading missing"', () => {
+  const request = { ...STORED_BUILD.request, acceptanceChecks: contractChecks(COMMITTED_POLICY, STORED_BUILD.request.category) };
+  const d = decideOn(request, tmp(), COMMITTED_POLICY_PATH);
   assert.equal(d.route, 'blocked');
   for (const [id, want] of Object.entries(STORED_BUILD.decision.candidates)) {
     const got = d.decision.candidates[id];
@@ -1693,7 +1859,7 @@ test('rate: a lower coefficient is proposed only after three consecutive observa
 function policyWithUsage(mutate) {
   const p = JSON.parse(JSON.stringify(USAGE_POLICY));
   mutate(p['usage-windows']);
-  const path = join(tmp(), 'host-policy.json');
+  const path = archivedPath(tmp());
   writeFileSync(path, JSON.stringify(p, null, 2));
   return path;
 }
@@ -1951,44 +2117,46 @@ cpSync(join(HERE, 'trace', 'ledger.jsonl'), join(LIVE_OFF_DIR, 'trace', 'ledger.
 const LIVE_OFF_PATH = join(LIVE_OFF_DIR, 'host-policy-live-off.json');
 writeFileSync(LIVE_OFF_PATH, featureOff(COMMITTED_POLICY));
 // the host-policy-2 fixture's feature-off derivative (R1(a)), for the host-policy-2 assertions below
-const HP2_OFF_PATH = join(tmp(), 'host-policy-2-off.json');
+const HP2_OFF_PATH = archivedPath(tmp(), 'host-policy-2-off.json');
 writeFileSync(HP2_OFF_PATH, featureOff(JSON.parse(readFileSync(HP2_POLICY_PATH, 'utf8'))));
 const hp2PolicyWith = (mutate) => {
   const p = JSON.parse(readFileSync(HP2_OFF_PATH, 'utf8'));
   mutate(p);
-  const path = join(tmp(), 'host-policy.json');
+  const path = archivedPath(tmp());
   writeFileSync(path, JSON.stringify(p, null, 2));
   return path;
 };
 // the host-policy-3 fixture's feature-off derivative (R1(a)), for the host-policy-3 assertions; written only when the
 // fixture exists, so a missing fixture fails the tests that read it (ENOENT), not the whole file at load
-const HP3_OFF_PATH = join(tmp(), 'host-policy-3-off.json');
+const HP3_OFF_PATH = archivedPath(tmp(), 'host-policy-3-off.json');
 if (existsSync(HP3_POLICY_PATH)) writeFileSync(HP3_OFF_PATH, featureOff(JSON.parse(readFileSync(HP3_POLICY_PATH, 'utf8'))));
 const hp3PolicyWith = (mutate) => {
   const p = JSON.parse(readFileSync(HP3_OFF_PATH, 'utf8'));
   mutate(p);
-  const path = join(tmp(), 'host-policy.json');
+  const path = archivedPath(tmp());
   writeFileSync(path, JSON.stringify(p, null, 2));
   return path;
 };
 // the host-policy-4 fixture's feature-off derivative (R1(a)), for the host-policy-4 assertions; written only when the
 // fixture exists, as HP3_OFF_PATH is
-const HP4_OFF_PATH = join(tmp(), 'host-policy-4-off.json');
+const HP4_OFF_PATH = archivedPath(tmp(), 'host-policy-4-off.json');
 if (existsSync(HP4_POLICY_PATH)) writeFileSync(HP4_OFF_PATH, featureOff(JSON.parse(readFileSync(HP4_POLICY_PATH, 'utf8'))));
 // the host-policy-5 fixture's feature-off derivative (R1(a)), for the host-policy-5 assertions; written only when the
 // fixture exists, as HP4_OFF_PATH is
-const HP5_OFF_PATH = join(tmp(), 'host-policy-5-off.json');
+const HP5_OFF_PATH = archivedPath(tmp(), 'host-policy-5-off.json');
 if (existsSync(HP5_POLICY_PATH)) writeFileSync(HP5_OFF_PATH, featureOff(JSON.parse(readFileSync(HP5_POLICY_PATH, 'utf8'))));
 // the host-policy-6 fixture's feature-off derivative (R1(a)), for the host-policy-6 assertions: typed, so written beside
 // the copy of the committed store, as the live derivative is; written only when the fixture exists, as HP5_OFF_PATH is
-const HP6_OFF_PATH = join(LIVE_OFF_DIR, 'host-policy-6-off.json');
+const HP6_OFF_PATH = archivedPath(LIVE_OFF_DIR, 'host-policy-6-off.json');
 if (existsSync(HP6_POLICY_PATH)) writeFileSync(HP6_OFF_PATH, featureOff(JSON.parse(readFileSync(HP6_POLICY_PATH, 'utf8'))));
 // the host-policy-7 fixture's feature-off derivative, beside the store copy as the host-policy-6 one is (H1)
-const HP7_OFF_PATH = join(LIVE_OFF_DIR, 'host-policy-7-off.json');
+const HP7_OFF_PATH = archivedPath(LIVE_OFF_DIR, 'host-policy-7-off.json');
 if (existsSync(HP7_POLICY_PATH)) writeFileSync(HP7_OFF_PATH, featureOff(HP7_POLICY));
 // the host-policy-8 fixture's feature-off derivative, beside the store copy as the host-policy-7 one is (I1)
-const HP8_OFF_PATH = join(LIVE_OFF_DIR, 'host-policy-8-off.json');
+const HP8_OFF_PATH = archivedPath(LIVE_OFF_DIR, 'host-policy-8-off.json');
 if (existsSync(HP8_POLICY_PATH)) writeFileSync(HP8_OFF_PATH, featureOff(HP8_POLICY));
+const HP9_OFF_PATH = archivedPath(LIVE_OFF_DIR, 'host-policy-9-off.json');
+if (existsSync(HP9_POLICY_PATH)) writeFileSync(HP9_OFF_PATH, featureOff(HP9_POLICY));
 const CAL1 = JSON.parse(readFileSync(join(HERE, 'trace', 'calibration-1', 'observations.json'), 'utf8'));
 // the calibration tasks and the categories they represent (rule 4: the pin task is pin-tests, not build-tests)
 const CAL_TASKS = [['pin-tests', 'pin', (o) => o.pin.score], ['fix', 'fix', (o) => o.fix.score], ['review', 'review', (o) => o['review-grade'].score]];
@@ -3125,7 +3293,7 @@ test('fixture: trace/policies/host-policy-4.json is the pre-revision policy, byt
 const hp4PolicyWith = (mutate) => {
   const p = JSON.parse(readFileSync(HP4_OFF_PATH, 'utf8'));
   mutate(p);
-  const path = join(tmp(), 'host-policy.json');
+  const path = archivedPath(tmp());
   writeFileSync(path, JSON.stringify(p, null, 2));
   return path;
 };
@@ -3798,13 +3966,14 @@ function refStore() {
   refStoreBuilt = true;
 }
 let refN = 0;
-// the host-policy-5 fixture's feature-off derivative, mutated, written into `dir` (default: beside the store)
-function refPolicy(mutate, dir = REF_STORE) {
+// the host-policy-5 fixture's feature-off derivative, mutated, written into `dir` (default: beside the store, as an
+// archived copy under its trace/policies/, so decide reads it by the text rule; the same root for its references)
+function refPolicy(mutate, dir = null) {
   refStore();
   const p = JSON.parse(readFileSync(HP5_OFF_PATH, 'utf8'));
   mutate(p);
   refN += 1;
-  const path = join(dir, `host-policy-ref-${refN}.json`);
+  const path = dir ? join(dir, `host-policy-ref-${refN}.json`) : archivedPath(REF_STORE, `host-policy-ref-${refN}.json`);
   writeFileSync(path, JSON.stringify(p, null, 2));
   return path;
 }
@@ -3946,8 +4115,7 @@ test('E1 (F1): a reference whose path leaves the policy file\'s directory is ref
 
 test('E7 (F1): rate prints no typed evidence to paste when the outcome store (--trace) is outside the policy file\'s directory, and says why; the stats file carries no references', () => {
   const root = tmp();
-  const policyPath = join(root, 'pol', 'host-policy.json');
-  mkdirSync(dirname(policyPath));
+  const policyPath = archivedPath(join(root, 'pol'));
   writeFileSync(policyPath, readFileSync(TIERED_PATH));
   const q = join(root, 'forge', 'trace');
   const pol = loadPolicy(policyPath);
@@ -3959,7 +4127,7 @@ test('E7 (F1): rate prints no typed evidence to paste when the outcome store (--
   }
   const r = cli(['rate', '--trace', q, '--now', LATE, '--policy', policyPath]);
   assert.equal(r.code, 0, r.stderr);
-  const want = `PROPOSAL qualify cc-haiku-high for fix@T2: 3 accepted while unqualified (host deviations: q-1, q-2, q-3); not applied — the lead ratifies by editing host-policy.json; no typed evidence to paste: the outcome store ${q} is outside the policy file's directory ${dirname(policyPath)}, and a reference cannot leave it (E1)`;
+  const want = `PROPOSAL qualify cc-haiku-high for fix@T2: 3 accepted while unqualified (host deviations: q-1, q-2, q-3); not applied — the lead ratifies by editing host-policy.json; no typed evidence to paste: the outcome store ${q} is outside the policy file's directory ${join(root, 'pol')}, and a reference cannot leave it (E1)`;
   assert.ok(r.stdout.split('\n').includes(want), r.stdout);
   assert.doesNotMatch(r.stdout, /\.\.\/forge/);
   const doc = JSON.parse(readFileSync(join(q, 'qualification-stats.json'), 'utf8'));
@@ -4178,7 +4346,7 @@ test('host-policy-6: every calibration-derived entry is supported by its own PAS
   const beside = (mutate) => {
     const p = JSON.parse(readFileSync(HP6_OFF_PATH, 'utf8'));
     mutate(p);
-    const path = join(LIVE_OFF_DIR, `host-policy-hp6-${refN += 1}.json`);
+    const path = archivedPath(LIVE_OFF_DIR, `host-policy-hp6-${refN += 1}.json`);
     writeFileSync(path, JSON.stringify(p, null, 2));
     return path;
   };
@@ -4299,7 +4467,7 @@ test('E7: decide, dispatch, outcome, status, rate and usage all validate the pol
 test('E7: a qualify proposal ends with the typed reference lines the lead would paste - the decision\'s tier when it declares one, bare when it does not - and pasted, they resolve and the proposal is gone', () => {
   // tiered: the three hand-recorded T2 fixes on cc-haiku-high of the tiers D7 test, in a layout with the policy beside trace/
   const dir = tmp();
-  const policyPath = join(dir, 'host-policy.json');
+  const policyPath = archivedPath(dir);
   writeFileSync(policyPath, readFileSync(TIERED_PATH));
   const q = join(dir, 'trace');
   const pol = loadPolicy(policyPath);
@@ -4711,7 +4879,7 @@ test('G3: the grade entry form is unchanged - a policy may cite calibration-5: b
     const pr = profileOf(p, 'cc-haiku-high');
     pr.evidence.push(...entries);
     pr['qualified-for'].push(qual);
-    const path = join(LIVE_OFF_DIR, `host-policy-g3-${refN += 1}.json`);
+    const path = archivedPath(LIVE_OFF_DIR, `host-policy-g3-${refN += 1}.json`);
     writeFileSync(path, JSON.stringify(p, null, 2));
     return path;
   };
@@ -4894,7 +5062,7 @@ test('host-policy-8 amendment A1 (the owner\'s decision of 2026-11-30): cc-opus-
   // nothing else in the profile, or the policy, changes (the digest above); the line validates and is prose
   assert.equal(loadPolicy(HP8_POLICY_PATH)['policy-revision'], 'host-policy-8');
   // rate: the proposal is gone on the amended policy, and the ratified bytes still print it
-  const ratifiedPath = join(LIVE_OFF_DIR, 'host-policy-8-ratified.json');
+  const ratifiedPath = archivedPath(LIVE_OFF_DIR, 'host-policy-8-ratified.json');
   writeFileSync(ratifiedPath, ratified);
   const before = rate({ traceDir: committedTrace(), policyPath: ratifiedPath, now: NOW });
   assert.deepEqual(before.text.split('\n').filter((l) => l.startsWith('PROPOSAL')), [SR_PACK_4A_PROPOSAL]);
@@ -4965,7 +5133,7 @@ test('host-policy-8 (H3): the qualified-for changes are exactly the normal- and 
     // and the validator needs it: without the grade entry the entry is refused (E2)
     const p = JSON.parse(readFileSync(HP8_OFF_PATH, 'utf8'));
     profileOf(p, id).evidence = profileOf(p, id).evidence.filter((e) => e !== `calibration-${n}: ${entry} PASS (n=1)`);
-    const path = join(LIVE_OFF_DIR, `host-policy-hp8-${refN += 1}.json`);
+    const path = archivedPath(LIVE_OFF_DIR, `host-policy-hp8-${refN += 1}.json`);
     writeFileSync(path, JSON.stringify(p, null, 2));
     exit2(() => loadPolicy(path), unsupported(id, entry, entry, 'T1'));
   }
@@ -5020,7 +5188,7 @@ test('host-policy-8 routing: build-tests, research-collect and docs-mechanical d
   const live = loadPolicy(HP8_OFF_PATH);
   const hp7 = loadPolicy(HP7_OFF_PATH);
   // the ratified revision 8 (before A1), feature-off, beside the store copy as the live derivative is
-  const hp8rPath = join(LIVE_OFF_DIR, 'host-policy-8-ratified-off.json');
+  const hp8rPath = archivedPath(LIVE_OFF_DIR, 'host-policy-8-ratified-off.json');
   writeFileSync(hp8rPath, featureOff(JSON.parse(unamendA1(readFileSync(HP8_POLICY_PATH, 'utf8')))));
   const hp8r = loadPolicy(hp8rPath);
   const decideOnP = (policy, category, over) => computeDecision(reqFor(policy, category, over), policy, []);
@@ -5277,7 +5445,7 @@ test('fixture (I1): trace/policies/host-policy-8.json is the live policy as the 
 });
 
 test('host-policy-9 (I1-I6): revision 8 plus "policy-revision": "host-policy-9", one price row and the four fable profiles; every other field and profile is revision 8\'s, keys in revision 8\'s order', () => {
-  const raw = JSON.parse(readFileSync(COMMITTED_POLICY_PATH, 'utf8'));
+  const raw = JSON.parse(readFileSync(HP9_POLICY_PATH, 'utf8'));
   assert.equal(raw['policy-revision'], 'host-policy-9');
   assert.deepEqual(Object.keys(raw), Object.keys(HP8_POLICY));
   for (const k of Object.keys(raw)) {
@@ -5302,11 +5470,11 @@ test('host-policy-9 (I1-I6): revision 8 plus "policy-revision": "host-policy-9",
   assert.deepEqual(fields('cc-fable-xhigh'), ['claude-fable-5-2', profileOf(HP8_POLICY, 'cc-fable-xhigh')['qualified-for'].filter((e) => e !== 'review@T3'), '2026-10-18', 340000, '2027-01-15']);
   for (const id of ['cc-fable-medium', 'cc-fable-high', 'cc-fable-max']) assert.equal(profileOf(raw, id).reviewer, 'host-declared (lead) from calibration-4, calibration-9 and calibration-10 grades (claude-fable-5-2)', id);
   assert.equal(profileOf(raw, 'cc-fable-xhigh').reviewer, profileOf(HP8_POLICY, 'cc-fable-xhigh').reviewer);
-  assert.equal(loadPolicy(COMMITTED_POLICY_PATH)['policy-revision'], 'host-policy-9');
+  assert.equal(loadPolicy(HP9_POLICY_PATH)['policy-revision'], 'host-policy-9');
 });
 
 test('host-policy-9 (I2): no 5-1 line is left typed - every line a fable profile held under revision 8 is kept under "5-1 history: " (the hold line as written), xhigh\'s @T3 lines reworded as host-declared on 5-2; no calibration-1..3 grade and no outcome reference stays readable', () => {
-  const live = COMMITTED_POLICY;
+  const live = HP9_POLICY;
   for (const id of FABLE_IDS) {
     const before = profileOf(HP8_POLICY, id).evidence;
     const after = profileOf(live, id).evidence;
@@ -5328,7 +5496,7 @@ test('host-policy-9 (I2): no 5-1 line is left typed - every line a fable profile
 });
 
 test('host-policy-9 (I2): every 5-2 grade entry matches the trace - per fable profile the run-id and grade entries of calibration-4, -9 and -10 in run order, every cell\'s model claude-fable-5-2; review FAIL in calibration-10 for all four', () => {
-  const live = COMMITTED_POLICY;
+  const live = HP9_POLICY;
   for (const id of FABLE_IDS) {
     const pr = profileOf(live, id);
     const key = id.replace(/^cc-/, '');
@@ -5357,17 +5525,17 @@ test('host-policy-9 (I2): every 5-2 grade entry matches the trace - per fable pr
 
 test('host-policy-9 (I3): medium\'s and high\'s qualified-for fail validation without their 5-2 calibration lines (and pass with them); review is held by no fable profile; max holds nothing', () => {
   for (const id of ['cc-fable-medium', 'cc-fable-high']) {
-    const p = JSON.parse(readFileSync(LIVE_OFF_PATH, 'utf8'));
+    const p = JSON.parse(readFileSync(HP9_OFF_PATH, 'utf8'));
     profileOf(p, id).evidence = profileOf(p, id).evidence.filter((e) => !fiveTwoLine(e));
-    const path = join(LIVE_OFF_DIR, `host-policy-hp9-${refN += 1}.json`);
+    const path = archivedPath(LIVE_OFF_DIR, `host-policy-hp9-${refN += 1}.json`);
     writeFileSync(path, JSON.stringify(p, null, 2));
     exit2(() => loadPolicy(path), unsupported(id, 'fix', 'fix', 'T1'));
     // without only calibration-9's or only calibration-10's lines the entry still validates (the validator counts no
     // passes; the two-pass rule is the lead's), so the pin is on the 5-2 lines as a whole
-    for (const fix of ['fix', 'pin-tests']) assert.ok(profileOf(COMMITTED_POLICY, id).evidence.some((e) => new RegExp(`^calibration-(9|10): ${fix} PASS`).test(e)), `${id} ${fix}`);
+    for (const fix of ['fix', 'pin-tests']) assert.ok(profileOf(HP9_POLICY, id).evidence.some((e) => new RegExp(`^calibration-(9|10): ${fix} PASS`).test(e)), `${id} ${fix}`);
   }
-  assert.ok(FABLE_IDS.every((id) => !profileOf(COMMITTED_POLICY, id)['qualified-for'].some((e) => e.split('@')[0] === 'review')));
-  assert.deepEqual(profileOf(COMMITTED_POLICY, 'cc-fable-max')['qualified-for'], []);
+  assert.ok(FABLE_IDS.every((id) => !profileOf(HP9_POLICY, id)['qualified-for'].some((e) => e.split('@')[0] === 'review')));
+  assert.deepEqual(profileOf(HP9_POLICY, 'cc-fable-max')['qualified-for'], []);
   // the two passes are on two tasks: the shared pack (calibration-9) and moonaliza-t1-u1-wire (calibration-10)
   const pack = (n) => JSON.parse(readFileSync(join(HERE, '..', '..', 'docs', 'evidence', '2026-11-30', `claude-code-calibration-${n}`, 'protocol.json'), 'utf8')).subject_pack;
   assert.notDeepEqual(pack(9), pack(10));
@@ -5377,7 +5545,7 @@ test('host-policy-9 (I3): medium\'s and high\'s qualified-for fail validation wi
 test('host-policy-9 (I5): headroom-tested is the largest completed 5-2 cell graded PASS, rounded up to the next thousand - lowered for medium, high and xhigh (a lead decision), max set from its passing review, not its FAIL-graded 519281-token one', () => {
   for (const [id, [figure, tokens]] of Object.entries(HP9_HEADROOM)) {
     const key = id.replace(/^cc-/, '');
-    assert.equal(profileOf(COMMITTED_POLICY, id)['headroom-tested'], figure, id);
+    assert.equal(profileOf(HP9_POLICY, id)['headroom-tested'], figure, id);
     assert.equal(Math.ceil(tokens / 1000) * 1000, figure, id);
     const cells = [];
     for (const r of FABLE_RUNS) {
@@ -5393,11 +5561,11 @@ test('host-policy-9 (I5): headroom-tested is the largest completed 5-2 cell grad
     assert.equal(Math.max(...cells.filter((c) => c.pass).map((c) => c.tokens)), tokens, `${id}: the largest passing cell`);
   }
   assert.equal(runObs(10)['fable-max'].usage.review.tokens, 519281);
-  for (const id of ['cc-fable-medium', 'cc-fable-high', 'cc-fable-xhigh']) assert.ok(profileOf(COMMITTED_POLICY, id)['headroom-tested'] < profileOf(HP8_POLICY, id)['headroom-tested'], `${id}: lowered`);
+  for (const id of ['cc-fable-medium', 'cc-fable-high', 'cc-fable-xhigh']) assert.ok(profileOf(HP9_POLICY, id)['headroom-tested'] < profileOf(HP8_POLICY, id)['headroom-tested'], `${id}: lowered`);
 });
 
 test('host-policy-9 (I3-I4): cc-fable-medium and cc-fable-high are dispatchable for fix and pin-tests; cc-fable-max stays held (Gate 2 and dispatch refuse it, deviation included); review naming fable candidates blocks with "not qualified for review"', () => {
-  const live = loadPolicy(LIVE_OFF_PATH);
+  const live = loadPolicy(HP9_OFF_PATH);
   for (const id of ['cc-fable-medium', 'cc-fable-high']) {
     const d = computeDecision(reqFor(live, 'pin-tests', { candidates: [id], difficultyTier: 'T1' }), live, []);
     assert.deepEqual([d.route, d.profile], ['delegate', id], id);
@@ -5414,14 +5582,14 @@ test('host-policy-9 (I3-I4): cc-fable-medium and cc-fable-high are dispatchable 
   assert.match(m.candidates['cc-fable-max'].reason, /missing or stale capability fingerprint \(qualified-at null\)/);
   const trace = tmp();
   writeFileSync(join(trace, 'usage.jsonl'), '');
-  assert.equal(cli(['decide', writeJson(reqFor(live, 'pin-tests', { taskId: 'hp9-max', difficultyTier: 'T1' })), '--trace', trace, '--policy', LIVE_OFF_PATH]).code, 0);
+  assert.equal(cli(['decide', writeJson(reqFor(live, 'pin-tests', { taskId: 'hp9-max', difficultyTier: 'T1' })), '--trace', trace, '--policy', HP9_OFF_PATH]).code, 0);
   const ledger = readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
-  const dv = cli(['dispatch', 'hp9-max', 'cc-fable-max', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', NOW, '--deviation', 'held profile', '--policy', LIVE_OFF_PATH]);
+  const dv = cli(['dispatch', 'hp9-max', 'cc-fable-max', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', NOW, '--deviation', 'held profile', '--policy', HP9_OFF_PATH]);
   assert.equal(dv.code, 3, dv.stdout);
   assert.match(dv.stderr, /gate 2: missing or stale capability fingerprint \(qualified-at null\)/);
   assert.equal(readFileSync(join(trace, 'ledger.jsonl'), 'utf8'), ledger);
   // the identity tuple names 5-2, and the bound is priced at 5-2's $40 output rate (120000 tokens: $4.80)
-  const r = cli(['decide', writeJson(reqFor(live, 'pin-tests', { taskId: 'hp9-high', candidates: ['cc-fable-high'], difficultyTier: 'T1' })), '--trace', tmp(), '--policy', LIVE_OFF_PATH]);
+  const r = cli(['decide', writeJson(reqFor(live, 'pin-tests', { taskId: 'hp9-high', candidates: ['cc-fable-high'], difficultyTier: 'T1' })), '--trace', tmp(), '--policy', HP9_OFF_PATH]);
   assert.equal(r.code, 0, r.stderr);
   assert.ok(r.stdout.includes(`Profile:           (cc-fable-high, ${live.harness.id}, anthropic, claude-fable-5-2, high, workflow-subagent/structured-output@1)`), r.stdout);
   assert.ok(r.stdout.includes('(work $4.80 + review $0.00 + brief overhead $0.80)'), r.stdout);
@@ -5429,7 +5597,7 @@ test('host-policy-9 (I3-I4): cc-fable-medium and cc-fable-high are dispatchable 
 
 test('host-policy-9 routing: a sweep of revision 8 against revision 9 (every category, tier and undeclared, every breakpoint; default candidates, the fable profiles alone and each alone) moves only the bounds (delegate $0.20 lower, direct $10 per Mtok of work lower: the lead\'s 5-2 price), small reviews off the direct route, and pin-tests@T1 restricted to fable candidates', () => {
   const hp8 = loadPolicy(HP8_OFF_PATH);
-  const live = loadPolicy(LIVE_OFF_PATH);
+  const live = loadPolicy(HP9_OFF_PATH);
   const outcome = (policy, category, over) => { try { return computeDecision(reqFor(policy, category, over), policy, []); } catch (e) { return { threw: e.message }; } };
   const marks = new Set([15000, ...[hp8, live].flatMap((p) => p.profiles.map((x) => x['headroom-tested'])), ...Object.values(live.categories).map((c) => c['median-tokens'])]);
   const sorted = [...marks].sort((a, b) => a - b);
@@ -5498,7 +5666,7 @@ test('host-policy-9 routing: a sweep of revision 8 against revision 9 (every cat
   assert.deepEqual([...kinds].sort(), ['blocked', 'delegate', 'direct'], 'every route kind the sweep met is checked');
   assert.ok(compared > 15000, `${compared} requests swept`);
   // the CLI records the revision
-  const decided = cliDecide(reqFor(live, 'fix', { taskId: 'hp9-fix', difficultyTier: 'T1' }), LIVE_OFF_PATH);
+  const decided = cliDecide(reqFor(live, 'fix', { taskId: 'hp9-fix', difficultyTier: 'T1' }), HP9_OFF_PATH);
   assert.deepEqual([decided.bindings['policy-revision'], decided.decision.route, decided.decision.profile], ['host-policy-9', 'delegate', 'cc-haiku-high']);
 });
 
@@ -5527,9 +5695,9 @@ test('README: the host-policy-9 qualification table matches the live policy row 
   assert.ok(start >= 0 && start < readme.indexOf('### The table (host-policy-8'), 'the table, before revision 8\'s');
   const section = readme.slice(start, readme.indexOf('\n#', start + 1));
   const rows = section.split('\n').filter((l) => /^\| `cc-/.test(l)).map((l) => l.split('|').slice(1, -1).map((c) => c.trim()));
-  assert.deepEqual(rows.map((r) => r[0]), COMMITTED_POLICY.profiles.map((p) => `\`${p.id}\``));
+  assert.deepEqual(rows.map((r) => r[0]), HP9_POLICY.profiles.map((p) => `\`${p.id}\``));
   const grade = (p, run, cat) => (p.evidence.find((e) => e.startsWith(`calibration-${run}: ${cat} `)) ?? '').split(' ')[2] || '-';
-  for (const p of COMMITTED_POLICY.profiles) {
+  for (const p of HP9_POLICY.profiles) {
     const [, , qual, headroom, c4, t1, pin, fix, review] = rows.find((r) => r[0] === `\`${p.id}\``);
     assert.equal(qual, p['qualified-for'].join(', ') || 'none', `${p.id} qualified-for`);
     assert.equal(headroom, `${p['headroom-tested'] / 1000}k`, `${p.id} headroom-tested`);
@@ -5559,12 +5727,12 @@ test('README: Fable re-bind on claude-fable-5-2 (host-policy-9) - the runs, 5-1 
   ]) assert.ok(flat.includes(s), `the section lacks: ${s}`);
   for (const [id, [figure, tokens]] of Object.entries(HP9_HEADROOM)) assert.ok(flat.includes(`${figure}`) && flat.includes(`${tokens}`), id);
   const decided = (category, over, i) => {
-    const r = cli(['decide', writeJson(reqFor(COMMITTED_POLICY, category, { taskId: `readme9-${i}`, ...over })), '--trace', tmp(), '--policy', LIVE_OFF_PATH]);
+    const r = cli(['decide', writeJson(reqFor(HP9_POLICY, category, { taskId: `readme9-${i}`, ...over })), '--trace', tmp(), '--policy', HP9_OFF_PATH]);
     assert.equal(r.code, 0, r.stderr);
     const out = r.stdout.split('\n');
     const pickLine = (k) => out.find((l) => l.startsWith(`${k}:`));
     const profile = pickLine('Profile');
-    const pr = COMMITTED_POLICY.profiles.find((p) => profile.includes(`(${p.id},`));
+    const pr = HP9_POLICY.profiles.find((p) => profile.includes(`(${p.id},`));
     return [pickLine('Difficulty'), pickLine('DifficultyTier'), pickLine('Route'), pr ? profile.replace(pr.model, '<model>') : profile, pickLine('Reservations')].join('\n');
   };
   for (const [i, [category, over]] of [['review', { difficultyTier: 'T1', estimatedTokens: 10000 }], ['pin-tests', { difficultyTier: 'T1', candidates: ['cc-fable-medium', 'cc-fable-high', 'cc-fable-max'] }]].entries()) {
@@ -5587,11 +5755,134 @@ test('README: Fable re-bind on claude-fable-5-2 (host-policy-9) - the runs, 5-1 
   const introText = readme.slice(introStart, readme.indexOf('### Qualification rules'));
   const reviewerRows = introText.split('\n').filter((l) => /^\| `host-declared/.test(l)).map((l) => l.split('|').slice(1, -1).map((c) => c.trim()));
   const byReviewer = new Map();
-  for (const p of COMMITTED_POLICY.profiles) (byReviewer.get(p.reviewer) ?? byReviewer.set(p.reviewer, []).get(p.reviewer)).push(`\`${p.id}\` (${p['qualified-at'] ?? 'null'})`);
+  for (const p of HP9_POLICY.profiles) (byReviewer.get(p.reviewer) ?? byReviewer.set(p.reviewer, []).get(p.reviewer)).push(`\`${p.id}\` (${p['qualified-at'] ?? 'null'})`);
   assert.deepEqual(reviewerRows, [...byReviewer].map(([r, ids]) => [`\`${r}\``, ids.join(', ')]), 'one row per reviewer, every profile once, with its qualified-at');
   const intro = introText.replace(/\s+/g, ' ');
   assert.ok(!/ (carry|keep) (the reviewer )?`host-declared/.test(intro) && !/(keep|carry) their production qualifications/.test(intro), 'no present-tense reviewer or qualification claim outside the table');
   assert.ok(intro.includes("That superseded `cc-fable-high`'s 5-1 production qualifications") && intro.includes('the earlier reviewers of `cc-fable-max`, `cc-fable-high` and `cc-fable-medium`'), 'the host-policy-9 sentence');
   const rulesFlat = readme.slice(readme.indexOf('### Qualification rules'), readme.indexOf('### How calibration run 2 was applied')).replace(/\s+/g, ' ');
   assert.ok(!rulesFlat.includes('`cc-fable-high` keep their production qualifications'), 'the run-1 narrative is past tense');
+});
+
+// ---------------------------------------------------------------------------------------------
+// host-policy-10: Gate 3 verification contracts (README 'Verification contracts (host-policy-10)'). Revision 9 frozen as
+// trace/policies/host-policy-9.json; revision 10 adds the verification-contracts block and changes nothing else
+// ---------------------------------------------------------------------------------------------
+const HP9_SHA256 = '82f58ce602bb09ea6ce05494fa660df4883607015e5540719dba390561eb6a3d';
+// the draft the owner ratifies: a command contract per name with a clear command, a review contract per review name
+const HP10_TESTS = [['npx', 'vitest', 'run'], ['node', '--test'], ['python3', '-m', 'unittest']];
+const hp10Tests = (expect) => ({ kind: 'command', 'any-of': HP10_TESTS.map((argv) => ({ argv, expect })) });
+const HP10_CONTRACTS = {
+  typecheck: { kind: 'command', 'any-of': [{ argv: ['npm', 'run', 'typecheck'], expect: 'exit 0' }, { argv: ['node', '--check'], expect: 'exit 0' }, { argv: ['python3', '-m', 'py_compile'], expect: 'exit 0' }] },
+  lint: { kind: 'command', 'any-of': [{ argv: ['npm', 'run', 'lint'], expect: 'exit 0' }, { argv: ['npx', 'eslint'], expect: 'exit 0' }, { argv: ['python3', 'tools/check_secrets.py'], expect: 'exit 0' }] },
+  'unit tests red-first': hp10Tests('red before the change, exit 0 after'),
+  'the new tests green, guard-removal proofs': hp10Tests('exit 0; each guard removal turns a new test red'),
+  'full-suite comparison vs baseline': { kind: 'command', 'any-of': [{ argv: ['python3', 'tools/run_regression.py'], expect: 'REGRESSION GATE: all checks PASS' }, ...hp10Tests('no test that passed on the baseline fails')['any-of']] },
+  'refute-first review': { kind: 'review' },
+  'red-first pin per finding': hp10Tests('each new test red before its fix, exit 0 after'),
+  'fresh re-review': { kind: 'review' },
+  'the new tests green': hp10Tests('exit 0'),
+  'guard-removal proof': hp10Tests('each guard removal turns a new test red')
+};
+// the names that are not commands: no contract, so their categories block at Gate 3 until the owner defines one
+const HP10_UNCONTRACTED = ['findings carry reproductions; proofs re-run', 'preflight PASS', 'handoff 0', 'refute-first verifier', 'lead reads the diff', 'the lead reads the diff'];
+const HP10_BLOCKED = ['review', 'research-collect', 'docs-mechanical', 'pin-tests'];
+const noContract = (category) => `verification prerequisite missing: ${HP9_POLICY.categories[category].verification.filter((n) => HP10_UNCONTRACTED.includes(n)).map((n) => `${n} (no verification contract in the policy)`).join(', ')} (blocked before start)`;
+
+test('fixture (host-policy-10): trace/policies/host-policy-9.json is the live policy as host-policy-10 started from it (sha256 82f58ce6...); it has no contracts, so as a frozen copy it keeps the archived text rule', () => {
+  assert.ok(existsSync(HP9_POLICY_PATH), 'the host-policy-9 fixture exists');
+  const bytes = readFileSync(HP9_POLICY_PATH);
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), HP9_SHA256);
+  const raw = JSON.parse(bytes);
+  assert.equal(raw['policy-revision'], 'host-policy-9');
+  assert.equal(raw['verification-contracts'], undefined);
+  assert.equal(loadPolicy(HP9_POLICY_PATH)['policy-revision'], 'host-policy-9');
+  // the text rule: the stored build request's prose checks pass Gate 3 on the copy (its candidates fail later or not at all)
+  const d = computeDecision(STORED_BUILD.request, loadPolicy(HP9_OFF_PATH), []);
+  assert.ok(Object.values(d.candidates).every((c) => !/^verification prerequisite missing/.test(c.reason ?? '')), JSON.stringify(d.candidates));
+});
+
+test('host-policy-10: revision 9 plus "policy-revision": "host-policy-10" and the verification-contracts block after categories; every other field is revision 9\'s, keys in revision 9\'s order', () => {
+  const raw = JSON.parse(readFileSync(COMMITTED_POLICY_PATH, 'utf8'));
+  assert.equal(raw['policy-revision'], 'host-policy-10');
+  const keys9 = Object.keys(HP9_POLICY);
+  assert.deepEqual(Object.keys(raw), [...keys9.slice(0, keys9.indexOf('categories') + 1), 'verification-contracts', ...keys9.slice(keys9.indexOf('categories') + 1)]);
+  for (const k of keys9) if (k !== 'policy-revision') assert.deepEqual(raw[k], HP9_POLICY[k], k);
+  assert.deepEqual(raw['verification-contracts'], HP10_CONTRACTS);
+  // every verification name a category lists has a contract or is one of the six that are not commands
+  const names = [...new Set(Object.values(raw.categories).flatMap((c) => c.verification))];
+  assert.deepEqual(names.filter((n) => !Object.hasOwn(HP10_CONTRACTS, n)).sort(), [...HP10_UNCONTRACTED].sort());
+  assert.deepEqual(Object.keys(raw.categories).filter((c) => raw.categories[c].verification.some((n) => !Object.hasOwn(HP10_CONTRACTS, n))), HP10_BLOCKED);
+  const live = loadPolicy(COMMITTED_POLICY_PATH);
+  assert.equal(live['policy-revision'], 'host-policy-10');
+  assert.equal(computeDecision(STORED_BUILD.request, live, []).route, 'blocked', 'the live policy is strict: not a frozen copy');
+});
+
+test('host-policy-10 routing: a sweep of revision 9 against revision 10 (every category, tier and undeclared, every breakpoint; default candidates and each profile alone) - with checks satisfying the contracts, build-core, build-ui, build-tests and fix decide exactly as under revision 9; review, research-collect, docs-mechanical and pin-tests block at Gate 3 on their uncontracted names; prose checks alone block every category', () => {
+  const hp9 = loadPolicy(HP9_OFF_PATH);
+  const live = loadPolicy(LIVE_OFF_PATH);
+  const outcome = (policy, request) => { try { return computeDecision(request, policy, []); } catch (e) { return { threw: e.message }; } };
+  const marks = new Set([15000, ...live.profiles.map((x) => x['headroom-tested']), ...Object.values(live.categories).map((c) => c['median-tokens'])]);
+  const sorted = [...marks].sort((a, b) => a - b);
+  const sizes = new Set([1000, sorted.at(-1) + 1000]);
+  sorted.forEach((m, i) => { for (const t of [m - 1, m, m + 1]) sizes.add(t); if (i) sizes.add(Math.floor((sorted[i - 1] + m) / 2)); });
+  const sets = { default: {}, ...Object.fromEntries(live.profiles.map((p) => [p.id, { candidates: [p.id] }])) };
+  const routes = new Set();
+  let compared = 0;
+  for (const [name, set] of Object.entries(sets)) {
+    for (const category of Object.keys(live.categories)) {
+      for (const tier of [undefined, 'T1', 'T2', 'T3']) {
+        for (const t of sizes) {
+          const over = { ...set, estimatedTokens: t, ...(tier ? { difficultyTier: tier } : {}) };
+          const prose = reqFor(live, category, over);
+          const both = { ...prose, acceptanceChecks: [...prose.acceptanceChecks, ...contractChecks(live, category)] };
+          const [a, b] = [outcome(hp9, both), outcome(live, both)];
+          const where = `${name} ${category} ${tier ?? 'undeclared'} ${t}`;
+          compared += 1;
+          if (!HP10_BLOCKED.includes(category)) {
+            assert.deepEqual(b, a, where);
+            routes.add(`${category} ${a.route}`);
+          } else {
+            assert.equal(b.route, 'blocked', where);
+            for (const [id, ca] of Object.entries(a.candidates ?? {})) {
+              const cb = b.candidates[id];
+              if (!ca.eligible && ca['first-failing-gate'] <= 2) assert.deepEqual(cb, ca, `${where} ${id}: Gates 1-2 unchanged`);
+              else assert.deepEqual([cb.eligible, cb['first-failing-gate'], cb.reason], [false, 3, noContract(category)], `${where} ${id}`);
+            }
+          }
+          // the revision-9 prose checks alone satisfy no command contract
+          if (!HP10_BLOCKED.includes(category)) {
+            const p = outcome(live, prose);
+            assert.equal(p.route, 'blocked', `${where}: prose checks`);
+            assert.ok(Object.values(p.candidates).every((c) => !c.eligible && c['first-failing-gate'] <= 3), `${where}: prose checks`);
+          }
+        }
+      }
+    }
+  }
+  // every route kind each contracted category reaches under revision 9 is met (build-core has no delegate: no profile holds it)
+  assert.deepEqual([...routes].sort(), ['build-core blocked', 'build-core direct', 'build-tests blocked', 'build-tests delegate', 'build-tests direct', 'build-ui blocked', 'build-ui delegate', 'build-ui direct', 'fix blocked', 'fix delegate', 'fix direct']);
+  assert.ok(compared > 10000, `${compared} requests swept`);
+  // the stored build request as written: Gate 3 names each command contract it misses, with every alternative
+  const stored = computeDecision(STORED_BUILD.request, live, []);
+  const missing = (n) => `${n} (no acceptance check has ${HP10_CONTRACTS[n]['any-of'].map((x) => `an argv starting ${JSON.stringify(x.argv)} and expect ${JSON.stringify(x.expect)}`).join(', or ')})`;
+  assert.equal(stored.candidates['cc-opus-high'].reason, `verification prerequisite missing: ${['typecheck', 'lint', 'unit tests red-first', 'full-suite comparison vs baseline'].map(missing).join(', ')} (blocked before start)`);
+  // the CLI records the revision
+  const decided = cliDecide({ ...reqFor(live, 'fix', { taskId: 'hp10-fix', difficultyTier: 'T1' }), acceptanceChecks: contractChecks(live, 'fix') }, LIVE_OFF_PATH);
+  assert.deepEqual([decided.bindings['policy-revision'], decided.decision.route, decided.decision.profile], ['host-policy-10', 'delegate', 'cc-haiku-high']);
+});
+
+test('host-policy-10 contracts: what satisfies them - a plain argv starting with an alternative and its exact expect; a shell operator, a wrapper, another expect or the name in prose does not', () => {
+  const live = loadPolicy(LIVE_OFF_PATH);
+  const rest = contractChecks(live, 'fix').slice(1);   // fix: red-first pin per finding, full-suite comparison vs baseline
+  const pin = (check) => computeDecision(req({ category: 'fix', difficultyTier: 'T1', acceptanceChecks: [check, ...rest] }), live, []).route;
+  const expect = 'each new test red before its fix, exit 0 after';
+  for (const command of ['npx vitest run tests/a.test.ts', 'node --test hosts/claude-code/route.test.mjs', 'python3 -m unittest tools/test_redact_text.py', "node --test 'a b.test.mjs'"]) {
+    assert.equal(pin({ command, expect }), 'delegate', command);
+  }
+  for (const [command, e] of [
+    ['echo node --test', expect], ['node --test || true', expect], ['node --test; true', expect], ['node --test > /dev/null', expect],
+    ['NODE_OPTIONS=x node --test', expect], ['npx node --test', expect], ['node --check', expect], ['node  --test-only', expect],
+    ['node --test $(ls)', expect], ['red-first pin per finding', expect], ['node --test', 'exit 0'], ['node --test', `${expect} `]
+  ]) assert.equal(pin({ command, expect: e }), 'blocked', `${command} / ${e}`);
 });

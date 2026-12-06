@@ -1,6 +1,6 @@
 {
  "_comment": "Holdshort host policy for the MoonAliza build process (the Claude Code session that plans and delegates units). Inputs the lead collects before every dispatch decision, per skills/holdshort/SKILL.md 'Decision flow' step 1. Qualification is host-declared from this session's run history and from graded calibration runs (trace/calibration-<n>/), under the lead's qualification rules (README 'Qualification rules'), and is not an independent review; every evidence ref is a workflow run id in the session's workflow journal plus the unit's ledger row in RUN.md, or a calibration grade entry 'calibration-<n>: <category> PASS|PARTIAL|FAIL (n=<k>)'.",
- "policy-revision": "host-policy-9",
+ "policy-revision": "host-policy-10",
  "difficulty-tiers": "enforced",
  "evidence": "typed",
  "holdshort": {
@@ -201,6 +201,244 @@
     "the lead reads the diff"
    ],
    "median-tokens": 120000
+  }
+ },
+ "verification-contracts": {
+  "typecheck": {
+   "kind": "command",
+   "any-of": [
+    {
+     "argv": [
+      "npm",
+      "run",
+      "typecheck"
+     ],
+     "expect": "exit 0"
+    },
+    {
+     "argv": [
+      "node",
+      "--check"
+     ],
+     "expect": "exit 0"
+    },
+    {
+     "argv": [
+      "python3",
+      "-m",
+      "py_compile"
+     ],
+     "expect": "exit 0"
+    }
+   ]
+  },
+  "lint": {
+   "kind": "command",
+   "any-of": [
+    {
+     "argv": [
+      "npm",
+      "run",
+      "lint"
+     ],
+     "expect": "exit 0"
+    },
+    {
+     "argv": [
+      "npx",
+      "eslint"
+     ],
+     "expect": "exit 0"
+    },
+    {
+     "argv": [
+      "python3",
+      "tools/check_secrets.py"
+     ],
+     "expect": "exit 0"
+    }
+   ]
+  },
+  "unit tests red-first": {
+   "kind": "command",
+   "any-of": [
+    {
+     "argv": [
+      "npx",
+      "vitest",
+      "run"
+     ],
+     "expect": "red before the change, exit 0 after"
+    },
+    {
+     "argv": [
+      "node",
+      "--test"
+     ],
+     "expect": "red before the change, exit 0 after"
+    },
+    {
+     "argv": [
+      "python3",
+      "-m",
+      "unittest"
+     ],
+     "expect": "red before the change, exit 0 after"
+    }
+   ]
+  },
+  "the new tests green, guard-removal proofs": {
+   "kind": "command",
+   "any-of": [
+    {
+     "argv": [
+      "npx",
+      "vitest",
+      "run"
+     ],
+     "expect": "exit 0; each guard removal turns a new test red"
+    },
+    {
+     "argv": [
+      "node",
+      "--test"
+     ],
+     "expect": "exit 0; each guard removal turns a new test red"
+    },
+    {
+     "argv": [
+      "python3",
+      "-m",
+      "unittest"
+     ],
+     "expect": "exit 0; each guard removal turns a new test red"
+    }
+   ]
+  },
+  "full-suite comparison vs baseline": {
+   "kind": "command",
+   "any-of": [
+    {
+     "argv": [
+      "python3",
+      "tools/run_regression.py"
+     ],
+     "expect": "REGRESSION GATE: all checks PASS"
+    },
+    {
+     "argv": [
+      "npx",
+      "vitest",
+      "run"
+     ],
+     "expect": "no test that passed on the baseline fails"
+    },
+    {
+     "argv": [
+      "node",
+      "--test"
+     ],
+     "expect": "no test that passed on the baseline fails"
+    },
+    {
+     "argv": [
+      "python3",
+      "-m",
+      "unittest"
+     ],
+     "expect": "no test that passed on the baseline fails"
+    }
+   ]
+  },
+  "refute-first review": {
+   "kind": "review"
+  },
+  "red-first pin per finding": {
+   "kind": "command",
+   "any-of": [
+    {
+     "argv": [
+      "npx",
+      "vitest",
+      "run"
+     ],
+     "expect": "each new test red before its fix, exit 0 after"
+    },
+    {
+     "argv": [
+      "node",
+      "--test"
+     ],
+     "expect": "each new test red before its fix, exit 0 after"
+    },
+    {
+     "argv": [
+      "python3",
+      "-m",
+      "unittest"
+     ],
+     "expect": "each new test red before its fix, exit 0 after"
+    }
+   ]
+  },
+  "fresh re-review": {
+   "kind": "review"
+  },
+  "the new tests green": {
+   "kind": "command",
+   "any-of": [
+    {
+     "argv": [
+      "npx",
+      "vitest",
+      "run"
+     ],
+     "expect": "exit 0"
+    },
+    {
+     "argv": [
+      "node",
+      "--test"
+     ],
+     "expect": "exit 0"
+    },
+    {
+     "argv": [
+      "python3",
+      "-m",
+      "unittest"
+     ],
+     "expect": "exit 0"
+    }
+   ]
+  },
+  "guard-removal proof": {
+   "kind": "command",
+   "any-of": [
+    {
+     "argv": [
+      "npx",
+      "vitest",
+      "run"
+     ],
+     "expect": "each guard removal turns a new test red"
+    },
+    {
+     "argv": [
+      "node",
+      "--test"
+     ],
+     "expect": "each guard removal turns a new test red"
+    },
+    {
+     "argv": [
+      "python3",
+      "-m",
+      "unittest"
+     ],
+     "expect": "each guard removal turns a new test red"
+    }
+   ]
   }
  },
  "profiles": [

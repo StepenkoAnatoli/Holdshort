@@ -197,11 +197,19 @@ export function policyRoot(path) {
   return basename(dir) === 'policies' && basename(dirname(dir)) === 'trace' ? dirname(dirname(dir)) : dir;
 }
 
+// Gate 3's text rule (a verification name read as text in a check's command or expect) is kept only for an archived
+// revision, host-policy-1..9, loaded as its frozen copy under <root>/trace/policies/ with no verification-contracts, so
+// the decisions recorded under it are reproduced as they were made. Every other policy is read structurally (gate3)
+export const ARCHIVED_REVISION = /^host-policy-[1-9]$/;
+const ARCHIVED_TEXT_RULE = new WeakSet();
+
 export function loadPolicy(path = DEFAULT_POLICY) {
   const p = readJsonFile(path, 'policy');
   // typed production references resolve against the policy file's directory, never against --trace (E1)
   const root = policyRoot(path);
-  validatePolicy(p, root, root !== dirname(resolve(path)));
+  const frozen = root !== dirname(resolve(path));
+  validatePolicy(p, root, frozen);
+  if (frozen && ARCHIVED_REVISION.test(p['policy-revision'] ?? '') && p['verification-contracts'] === undefined) ARCHIVED_TEXT_RULE.add(p);
   return p;
 }
 
@@ -305,6 +313,7 @@ function validatePolicy(p, baseDir, frozen = false) {
   for (const [id, c] of Object.entries(p.categories)) {
     if (!isStrArray(c.verification) || !isStrArray(c['required-tools']) || !isInt(c['median-tokens'], 1) || !isStr(c.risk)) fail(`category ${id} incomplete`);
   }
+  if (p['verification-contracts'] !== undefined) validateContracts(p['verification-contracts'], p.categories, fail);
   if (!Array.isArray(p.profiles) || p.profiles.length === 0) fail('profiles missing');
   const ids = new Set();
   const stores = new Map();
@@ -367,6 +376,88 @@ function validatePolicy(p, baseDir, frozen = false) {
     }
   }
   if (p['usage-windows'] !== undefined) validateUsageWindows(p['usage-windows'], fail);
+}
+
+// verification-contracts (Gate 3): for each verification name a category lists, how an acceptance check is known to run
+// it. A command contract is one or more alternatives, each an argv prefix and the exact expect; a check satisfies it when
+// its command is a plain argv (plainArgv) starting with an alternative's argv and its expect is that alternative's. A
+// review contract is satisfied by the required independent reviewer (reviewerFor), never by a check. Every key is
+// named, so a misspelt one is refused rather than ignored; a name with no contract blocks at Gate 3
+function validateContracts(vc, categories, fail) {
+  const at = 'verification-contracts';
+  if (!vc || typeof vc !== 'object' || Array.isArray(vc)) fail(`${at} must be an object of verification names`);
+  const used = new Set(Object.values(categories).flatMap((c) => c.verification));
+  const isObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+  const extra = (o, keys) => Object.keys(o).filter((k) => !keys.includes(k));
+  for (const [name, c] of Object.entries(vc)) {
+    if (!used.has(name)) fail(`${at} names '${name}', which no category's verification lists`);
+    const here = `${at}.${name}`;
+    if (!isObj(c)) fail(`${here} must be an object`);
+    if (!['command', 'review'].includes(c.kind)) fail(`${here}.kind must be "command" or "review"`);
+    if (c.kind === 'review') {
+      if (extra(c, ['kind']).length) fail(`${here}: a review contract has no other key (${extra(c, ['kind']).join(', ')})`);
+      continue;
+    }
+    if (extra(c, ['kind', 'any-of']).length) fail(`${here}: unknown key ${extra(c, ['kind', 'any-of'])[0]}`);
+    if (!Array.isArray(c['any-of']) || c['any-of'].length === 0) fail(`${here}.any-of must be a non-empty array`);
+    c['any-of'].forEach((alt, i) => {
+      const ai = `${here}.any-of[${i}]`;
+      if (!isObj(alt)) fail(`${ai} must be an object`);
+      if (extra(alt, ['argv', 'expect']).length) fail(`${ai}: unknown key ${extra(alt, ['argv', 'expect'])[0]}`);
+      if (!Array.isArray(alt.argv) || alt.argv.length === 0 || !alt.argv.every(isStr)) fail(`${ai}.argv must be a non-empty array of non-empty strings`);
+      if (!isStr(alt.expect)) fail(`${ai}.expect must be a non-empty string`);
+    });
+  }
+}
+
+// the argv a POSIX shell would run for `command`, or null when the shell would do more than run one argv: an unquoted
+// operator, redirection or grouping (; & | < > ( )), an expansion ($ or ` outside single quotes), a comment, a line
+// break or another control character, or an unterminated quote or escape. Words are split on spaces and tabs; quotes
+// and backslashes are removed as the shell removes them. A command that is not one plain argv satisfies no contract:
+// `|| true` or `; echo` would decide the exit status its expect reports
+export function plainArgv(command) {
+  if (typeof command !== 'string' || /[\u0000-\u0008\u000a-\u001f\u007f]/.test(command)) return null;
+  const words = [];
+  let word = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (ch === ' ' || ch === '\t') {
+      if (word !== null) words.push(word);
+      word = null;
+    } else if (ch === "'") {
+      const end = command.indexOf("'", i + 1);
+      if (end === -1) return null;
+      word = (word ?? '') + command.slice(i + 1, end);
+      i = end;
+    } else if (ch === '"') {
+      let s = '';
+      let j = i + 1;
+      for (; j < command.length && command[j] !== '"'; j += 1) {
+        const c = command[j];
+        if (c === '$' || c === '`') return null;
+        if (c === '\\' && j + 1 < command.length && '"\\$`'.includes(command[j + 1])) { s += command[j + 1]; j += 1; } else s += c;
+      }
+      if (j >= command.length) return null;
+      word = (word ?? '') + s;
+      i = j;
+    } else if (ch === '\\') {
+      if (i + 1 >= command.length) return null;
+      word = (word ?? '') + command[i + 1];
+      i += 1;
+    } else if (';&|<>()$`'.includes(ch) || (ch === '#' && word === null)) {
+      return null;
+    } else {
+      word = (word ?? '') + ch;
+    }
+  }
+  if (word !== null) words.push(word);
+  return words.length ? words : null;
+}
+
+// whether an acceptance check satisfies a command contract
+function satisfies(check, contract) {
+  const argv = plainArgv(check.command);
+  return Boolean(argv) && contract['any-of'].some((alt) => check.expect === alt.expect && alt.argv.length <= argv.length && alt.argv.every((t, i) => argv[i] === t));
 }
 
 // the optional usage-windows block: when present it is required whole. Unknown is not allowed for a coefficient: a
@@ -1028,14 +1119,32 @@ function gate2(ctx, pr, id) {
   return capabilities(ctx, pr, id, { category: ctx.req.category, tokens: ctx.tokens, tools: ctx.requiredTools, tier: ctx.tier });
 }
 
+// gates.md Gate 3: objective checks, or capable independent review, available before start. Structurally (every policy
+// but an archived text-rule copy, loadPolicy): each verification name needs its contract (validateContracts), a command
+// contract a check that satisfies it, a review contract the required reviewer; a name with no contract blocks
 function gate3(ctx) {
   const checks = ctx.req.acceptanceChecks;
-  const has = (name) => checks.some((c) => c.command.toLowerCase().includes(name.toLowerCase()) || c.expect.toLowerCase().includes(name.toLowerCase()));
-  const missing = ctx.category.verification.filter((n) => !has(n));
+  const names = ctx.category.verification;
+  let missing;
+  if (ctx.textRule) {
+    const has = (name) => checks.some((c) => c.command.toLowerCase().includes(name.toLowerCase()) || c.expect.toLowerCase().includes(name.toLowerCase()));
+    missing = names.filter((n) => !has(n));
+  } else {
+    if (names.length === 0) return `verification prerequisite missing: category ${ctx.req.category} names no verification (blocked before start)`;
+    const contracts = ctx.policy['verification-contracts'] ?? {};
+    missing = [];
+    for (const n of names) {
+      const c = Object.hasOwn(contracts, n) ? contracts[n] : null;
+      if (!c) missing.push(`${n} (no verification contract in the policy)`);
+      else if (c.kind === 'command' && !checks.some((k) => satisfies(k, c))) {
+        missing.push(`${n} (no acceptance check has ${c['any-of'].map((a) => `an argv starting ${JSON.stringify(a.argv)} and expect ${JSON.stringify(a.expect)}`).join(', or ')})`);
+      }
+    }
+  }
   if (missing.length) return `verification prerequisite missing: ${missing.join(', ')} (blocked before start)`;
-  if (ctx.reviewName && !ctx.reviewer) {
+  if (ctx.reviewNames.length && !ctx.reviewer) {
     const why = Object.entries(ctx.reviewWalk).map(([rid, r]) => `${rid}: ${r}`).join('; ') || 'no candidate other than the lead';
-    return `verification prerequisite missing: no candidate passes Gates 1-2 as reviewer for '${ctx.reviewName}' (${why}) (blocked before start)`;
+    return `verification prerequisite missing: no candidate passes Gates 1-2 as reviewer for ${ctx.reviewNames.map((n) => `'${n}'`).join(', ')} (${why}) (blocked before start)`;
   }
   return null;
 }
@@ -1173,9 +1282,15 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
   const capped = capMs < reqDeadlineMs;
   const deadlineMs = capped ? capMs : reqDeadlineMs;
   const deadlineIso = capped ? isoOf(capMs) : req.deadline;
-  const reviewName = category ? category.verification.find((v) => /review/i.test(v)) ?? null : null;
+  // the names a required independent reviewer satisfies: under the text rule the first that reads 'review', else every
+  // name whose contract is a review contract
+  const textRule = ARCHIVED_TEXT_RULE.has(policy);
+  const contracts = policy['verification-contracts'] ?? {};
+  const reviewNames = !category ? []
+    : textRule ? category.verification.filter((v) => /review/i.test(v)).slice(0, 1)
+      : category.verification.filter((v) => Object.hasOwn(contracts, v) && contracts[v].kind === 'review');
   const ctx = {
-    req, policy, category, st, nowMs, deadlineMs, deadlineIso, leadRate, reviewName,
+    req, policy, category, st, nowMs, deadlineMs, deadlineIso, leadRate, reviewNames, textRule,
     tokens: req.estimatedTokens ?? category?.['median-tokens'] ?? 0,
     requiredTools: req.requiredTools ?? category?.['required-tools'] ?? [],
     reviewer: null, reviewWalk: {},
@@ -1186,7 +1301,7 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
     ctx.usage = { cfg: policy['usage-windows'], reading, since: dispatchedSince(records, reading, nowMs) };
   }
   const ids = req.candidates ?? policy.profiles.map((p) => p.id);
-  if (reviewName) ({ reviewer: ctx.reviewer, walk: ctx.reviewWalk } = reviewerFor(ctx, ids, leadId));
+  if (reviewNames.length) ({ reviewer: ctx.reviewer, walk: ctx.reviewWalk } = reviewerFor(ctx, ids, leadId));
   const results = ids.map((id) => evaluate(ctx, id, id === leadId ? 'direct' : 'delegate'));
   // a profile walked as a delegate without joining the route choice (the pre-dispatch recheck of a host deviation)
   const probed = probe ? evaluate(ctx, probe, 'delegate') : null;
@@ -1739,8 +1854,9 @@ export function rate({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, no
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
   const policy = loadPolicy(policyPath);
   const records = readLedger(traceDir);
-  // E7: a typed reference to an outcome record, its path relative to the policy file's directory (where E1 resolves it)
-  const policyDir = dirname(resolve(policyPath));
+  // E7: a typed reference to an outcome record, its path relative to the directory E1 resolves it against: the policy
+  // file's own, or <root> for a copy under <root>/trace/policies/ (policyRoot)
+  const policyDir = policyRoot(policyPath);
   // F1: an outcome store outside the policy file's directory cannot be referenced, so nothing is offered to paste
   const storeInside = inside(policyDir, traceDir);
   const reference = (o, category) => {
