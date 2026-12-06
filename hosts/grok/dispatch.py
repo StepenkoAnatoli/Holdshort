@@ -29,14 +29,17 @@ invocation therefore sends nothing.
 
 REAL mode (off by default) needs --real-openrouter, the exact base URL
 https://openrouter.ai/api/v1, a policy with "FAKE": false (exactly) whose authorization names destinations
-openrouter AND xai, OPENROUTER_API_KEY in the environment, --spend-ledger and --request-log.
+openrouter AND the decided profile's provider, OPENROUTER_API_KEY in the environment, --spend-ledger and
+--request-log. The transport is chosen by that provider (TRANSPORTS): "xai" is hosts/grok/openrouter.py (xAI's
+own endpoints), "anthropic" is hosts/openrouter-claude/claude_openrouter.py (Anthropic's own endpoints, cold-cache
+contract); any other provider is refused.
 It keeps every check above and adds the money check: max_tokens is set so the worst case
-(conservative prompt estimate x input price + max_tokens x output price, at the dearest xAI
-endpoint) stays within the decision's reservation, and the call is refused when that worst case
+(conservative prompt estimate x input price + max_tokens x output price, at the dearest endpoint
+of the pinned provider) stays within the decision's reservation, and the call is refused when that worst case
 plus the spend ledger would pass the policy's stop-at (never above hosts/grok/openrouter.py
 STOP_AT_USD / HARD_CAP_USD). The price snapshot must be fresh and a live price fetched just
 before dispatch must not exceed it. A reply whose model or provider is not the requested one is
-not a successful dispatch. The transport is hosts/grok/openrouter.py (key from env only).
+not a successful dispatch (for Claude, neither is a reply that reports cache usage). Key from env only.
 """
 from __future__ import annotations
 
@@ -82,6 +85,42 @@ def _load(name: str, file: str):
         spec.loader.exec_module(module)
         _MODULES[name] = module
     return _MODULES[name]
+
+
+# provider -> (module name, file relative to hosts/grok/, label). Each module offers the hosts/grok/openrouter.py
+# interface (chat, live_price_problem, snapshot_problem, prompt_tokens_estimate, max_tokens_within, worst_case_micro,
+# budget_problem, spent_usd, content_of, BudgetError, MICRO, PRICE_MARGIN).
+TRANSPORTS = {
+    "xai": ("grok_openrouter", "openrouter.py", "xAI"),
+    "anthropic": ("openrouter_claude", "../openrouter-claude/claude_openrouter.py", "Anthropic"),
+}
+
+
+def transport_for(provider):
+    """The OpenRouter transport module for a profile's provider, or None (real mode then refuses)."""
+    entry = TRANSPORTS.get(provider) if isinstance(provider, str) else None
+    return _load(entry[0], entry[1]) if entry else None
+
+
+def real_success(provider, r) -> bool:
+    """HTTP 200 from the requested model and provider; for Claude also no contract violation (cache usage etc.)."""
+    if not (isinstance(r, dict) and r.get("status") == 200 and r.get("identity-ok") is True):
+        return False
+    return provider != "anthropic" or transport_for(provider).success(r)
+
+
+def real_provider_problem(policy: dict, dec: dict):
+    """Real mode sends only to a provider with a transport, and only when openrouter and it are both destinations."""
+    provider = dec.get("profile-provider")
+    if transport_for(provider) is None:
+        return f"real mode has no OpenRouter transport for provider {provider!r} (supported: {', '.join(sorted(TRANSPORTS))})"
+    auth = policy.get("authorization")
+    dests = auth.get("destinations") if isinstance(auth, dict) else None
+    firsts = {d.split()[0].lower() for d in dests if isinstance(d, str) and d.split()} if isinstance(dests, list) else set()
+    missing = [d for d in ("openrouter", provider) if d not in firsts]
+    if missing:
+        return f"real mode needs authorization destinations openrouter and {provider}; missing: {', '.join(missing)}"
+    return None
 
 
 def loopback_problem(url: str):
@@ -164,12 +203,6 @@ def real_policy_problem(policy: dict):
     OR = _load("grok_openrouter", "openrouter.py")
     if policy.get("FAKE") is not False:
         return 'real mode requires the policy to say "FAKE": false exactly (missing, null, true or a string is refused)'
-    auth = policy.get("authorization")
-    dests = auth.get("destinations") if isinstance(auth, dict) else None
-    firsts = {d.split()[0].lower() for d in dests if isinstance(d, str) and d.split()} if isinstance(dests, list) else set()
-    missing = [d for d in ("openrouter", "xai") if d not in firsts]
-    if missing:
-        return f"real mode needs authorization destinations openrouter and xai; missing: {', '.join(missing)}"
     al = policy.get("allowances") if isinstance(policy.get("allowances"), dict) else {}
     stop = al.get("stop-at-usd")
     if not (isinstance(stop, (int, float)) and not isinstance(stop, bool) and 0 < stop <= OR.STOP_AT_USD):
@@ -231,6 +264,10 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
         return None, None, f"at the real time {stamp} the brief and policy decide blocked: Gate {f['gate']} ({f['name']}): {f['reason']}"
     if live["profile"] != given["profile"]:
         return None, None, f"at the real time {stamp} the decision would pick {live['profile']}, not {given['profile']} (stale)"
+    if args.real_openrouter:
+        prob = real_provider_problem(policy, given)
+        if prob:
+            return None, None, prob
     try:
         used = _ledger_has(args.ledger, given["decision-sha256"])
     except (OSError, UnicodeError) as exc:
@@ -273,8 +310,12 @@ def payload_for(brief: dict, dec: dict, real: bool = False, profile: dict | None
               "Work only inside the declared workspace.")
     if real:
         system += "\n" + OUTPUT_CONTRACT.format(effects=", ".join(brief["permittedEffects"]))
-    body = {"model": dec["profile-model"],
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+    if real and dec.get("profile-provider") == "anthropic":
+        # no system prompt on a Claude call (CLAUDE.md cold-cache rule): the same text leads the one user message
+        messages = [{"role": "user", "content": system + "\n\n" + user}]
+    else:
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    body = {"model": dec["profile-model"], "messages": messages}
     if real:
         params = (profile or {}).get("request-params")
         if isinstance(params, dict):
@@ -286,7 +327,9 @@ def payload_for(brief: dict, dec: dict, real: bool = False, profile: dict | None
 
 def real_plan(args, brief: dict, dec: dict, live_check: bool = True):
     """(body, price, None) with max_tokens fitted to the reservation and the spend ledger, else (None, None, reason)."""
-    OR = _load("grok_openrouter", "openrouter.py")
+    OR = transport_for(dec.get("profile-provider"))
+    if OR is None:
+        return None, None, f"real mode has no OpenRouter transport for provider {dec.get('profile-provider')!r}"
     policy = args.policy_doc
     model = dec["profile-model"]
     profile = next((p for p in policy.get("profiles", []) if isinstance(p, dict) and p.get("id") == dec["profile"]), None)
@@ -310,6 +353,9 @@ def real_plan(args, brief: dict, dec: dict, live_check: bool = True):
         if body["max_tokens"] < MIN_COMPLETION_TOKENS:
             return None, None, (f"reservation ${reservation / OR.MICRO:.6f} leaves {body['max_tokens']} completion tokens "
                                 f"after a {est}-token prompt upper bound (< {MIN_COMPLETION_TOKENS})")
+        prob = OR.request_problem(body) if hasattr(OR, "request_problem") else None
+        if prob:
+            return None, None, prob
         worst = OR.worst_case_micro(est, body["max_tokens"], price)
         prob = OR.budget_problem(args.spend_ledger, worst, policy["allowances"]["stop-at-usd"])
     except OR.BudgetError as exc:
@@ -473,7 +519,7 @@ def send_child(argv) -> int:
         return REFUSED
     response = auth_path.parent / "response.json"
     if args.real_openrouter:
-        OR = _load("grok_openrouter", "openrouter.py")
+        OR = transport_for(dec["profile-provider"])
         try:
             r = OR.chat(body, price, ledger=args.spend_ledger, request_log=args.request_log, kind="dispatch",
                         label=dec["task-id"], stop_at=args.policy_doc["allowances"]["stop-at-usd"])
@@ -481,7 +527,7 @@ def send_child(argv) -> int:
             _write_private(response, json.dumps({"refused": str(exc)}).encode())
             return 6
         _write_private(response, json.dumps(r).encode())
-        return 0 if r["status"] == 200 and r["identity-ok"] else 5
+        return 0 if real_success(dec["profile-provider"], r) else 5
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy
@@ -539,13 +585,14 @@ def main(argv=None) -> int:
     if body is None:
         body = payload_for(brief, dec)
     auth = issue(args, dec, body, price)
-    mode = f"REAL, model {dec['profile-model']}, provider xAI only; {args.plan_note}" if args.real_openrouter else "MOCK only"
+    label = TRANSPORTS.get(dec.get("profile-provider"), (None, None, "?"))[2]
+    mode = f"REAL, model {dec['profile-model']}, provider {label} only; {args.plan_note}" if args.real_openrouter else "MOCK only"
     print(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} ({mode})", flush=True)
     rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(auth)],
                          f"grok-dispatch-{dec['task-id']}", args.state_dir / "watchdog-state.json", args.timeout)
     response = auth.parent / "response.json"
     if args.real_openrouter:
-        return report_real(args, rc, response)
+        return report_real(args, rc, response, dec.get("profile-provider"))
     if rc != 0:
         print(f"Supervised send failed: rc={rc}")
         return rc
@@ -559,7 +606,7 @@ def main(argv=None) -> int:
     return 0 if reply.get("mock") is True else 4
 
 
-def report_real(args, rc: int, response: Path) -> int:
+def report_real(args, rc: int, response: Path, provider: str = "xai") -> int:
     try:
         r = json.loads(response.read_text(encoding="utf-8"))
         if not isinstance(r, dict):
@@ -570,9 +617,9 @@ def report_real(args, rc: int, response: Path) -> int:
     if "refused" in r:
         print(f"REFUSED in child (budget): {r['refused']}")
         return rc or 6
-    content = _load("grok_openrouter", "openrouter.py").content_of(r.get("response"))
+    content = transport_for(provider).content_of(r.get("response"))
     content = content if isinstance(content, str) else ""  # any reply shape: the paid call is already settled
-    ok = rc == 0 and r["status"] == 200 and r.get("identity-ok") is True
+    ok = rc == 0 and real_success(provider, r)
     out = args.state_dir / ("response-content.txt" if ok else "response-content.UNVERIFIED.txt")
     out.write_text(content, encoding="utf-8")
     print(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
@@ -581,6 +628,8 @@ def report_real(args, rc: int, response: Path) -> int:
           f"content {len(content)} chars -> {out}")
     if r.get("error"):
         print(f"Error: {r['error']}")
+    if r.get("contract-violation"):
+        print(f"Contract violation: {r['contract-violation']}")
     if not ok:
         print("NOT an authorized successful dispatch (the reservation is kept at its worst case).")
         return rc or 5

@@ -28,6 +28,12 @@ opt-in OpenRouter real mode described below.
   regression tests for real mode are offline: `tools/test_grok_openrouter.py`
   and `tools/test_grok_review_fixes.py` patch the transport, or the case is
   refused before any request is built.
+- **Providers.** Real mode picks the transport from the decided profile's `provider`
+  (`dispatch.py` `TRANSPORTS`): `xai` uses `openrouter.py` (above), `anthropic` uses
+  `hosts/openrouter-claude/claude_openrouter.py` (Anthropic's own endpoints, no system prompt, cache usage is a
+  contract violation; see that directory's README). Any other provider is refused, and the destinations must
+  name `openrouter` and the decided provider. A brief is routed between Grok and Claude profiles by the same
+  Gates 1-5 (cheapest eligible bound). `openrouter.py` itself is unchanged (it is pinned by PROTOCOL-66).
 - **Hardening after the PR #186 review:**
   - **Child authorization.** The send child accepts only
     `--send-child <auth.json>` issued by a dispatching parent. The parent
