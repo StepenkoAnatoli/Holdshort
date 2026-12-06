@@ -11,8 +11,9 @@ It refuses, before any request leaves and before any process starts, unless:
     brief + policy + decision (a changed brief, policy or decision is refused);
   * Gates 1-5 walked again at the real time (not the brief's "now") still pass and pick the
     same profile (a passed deadline or an expired fingerprint is refused);
-  * the decision hash is not already in --ledger (replay is refused; the hash is
-    recorded before the send, so a failed send still consumes it).
+  * the decision hash is not already in the replay ledger (replay is refused; the hash is
+    recorded before the send, so a failed send still consumes it). The mock takes the replay
+    ledger from --ledger; real mode uses one per user (see REAL mode).
 The send runs as a child under hosts/grok/route.py supervise() (tools/host_watchdog.py
 --cleanup-on-exit) and ignores proxy settings. Exit 0 sent, 3 refused, other non-zero
 the supervised send failed.
@@ -29,7 +30,13 @@ invocation therefore sends nothing.
 
 REAL mode (off by default) needs --real-openrouter, the exact base URL
 https://openrouter.ai/api/v1, a policy with "FAKE": false (exactly) whose authorization names destinations
-openrouter AND xai, OPENROUTER_API_KEY in the environment, --spend-ledger and --request-log.
+openrouter AND xai, and OPENROUTER_API_KEY in the environment.
+Its spend ledger and replay ledger are this user's one pair, in hosts/grok/openrouter.py state_dir()
+(<home>/.local/state/holdshort/grok/spend.jsonl and decisions-used.txt; the directory 0700, files 0600), so the
+stop-at and the replay refusal hold per user, not per path (break test of #187, BT4). --spend-ledger and --ledger
+may be left out in real mode; when given they must name those same files, and a symlink (given, or in the
+directory) is refused, before any request or process, in the parent and again in the child. --request-log defaults
+to requests.jsonl there and may be any path (it carries no guarantee).
 It keeps every check above and adds the money check: max_tokens is set so the worst case
 (conservative prompt estimate x input price + max_tokens x output price, at the dearest xAI
 endpoint) stays within the decision's reservation, and the call is refused when that worst case
@@ -63,6 +70,7 @@ MOCK_TIMEOUT_S = 30
 REFUSED = 3
 AUTH_SCHEMA = "holdshort-grok-dispatch-auth/1"
 AUTH_TTL_S = 600
+REPLAY_LEDGER_NAME = "decisions-used.txt"  # real mode: in openrouter.state_dir(), with .lock, .auth, .auth.lock
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 OUTPUT_CONTRACT = (
     "Return every file you create in this exact form, one block per file:\n"
@@ -125,9 +133,13 @@ def _flocked(path: Path):
 
 
 def _ledger_lines(path: Path) -> list[list[str]]:
-    if not path.exists():
+    try:
+        fd = os.open(path, os.O_RDONLY | O_NOFOLLOW)  # never through a symlink (OSError)
+    except FileNotFoundError:
         return []
-    return [line.split() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    with os.fdopen(fd, "rb") as fh:
+        text = fh.read().decode("utf-8")
+    return [line.split() for line in text.splitlines() if line.strip()]
 
 
 def _ledger_has(path: Path, h: str) -> bool:
@@ -157,6 +169,28 @@ def real_timeout_problem(args):
     need = _load("grok_openrouter", "openrouter.py").CHAT_TIMEOUT_S + 30
     if args.timeout < need:
         return f"real mode needs --timeout of at least {need} s (chat waits up to {need - 30} s)"
+    return None
+
+
+def real_paths_problem(args):
+    """Point args at this user's one spend ledger and one replay ledger, or say why not (BT4).
+
+    A given --spend-ledger or --ledger must be that same file (resolved), not a symlink; the existing ledger files
+    must not be symlinks either. Without this, a second path was a second $4.50 and a second chance to send."""
+    OR = _load("grok_openrouter", "openrouter.py")
+    spend, prob = OR.spend_ledger_problem(args.spend_ledger)
+    if prob:
+        return prob
+    used = spend.parent / REPLAY_LEDGER_NAME
+    prob = OR.fixed_path_problem(args.ledger, used, "replay ledger")
+    for f in (used, used.with_name(used.name + ".lock"), used.with_name(used.name + ".auth"),
+              used.with_name(used.name + ".auth.lock")):
+        prob = prob or OR.own_file_problem(f)
+    if prob:
+        return prob
+    args.spend_ledger, args.ledger = spend, used
+    if args.request_log is None:
+        args.request_log = spend.parent / OR.REQUEST_LOG_NAME
     return None
 
 
@@ -190,12 +224,15 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
         OR = _load("grok_openrouter", "openrouter.py")
         if args.base_url.rstrip("/") != OR.OPENROUTER_BASE or args.base_url not in (OR.OPENROUTER_BASE, OR.OPENROUTER_BASE + "/"):
             return None, None, f"real mode accepts only the base URL {OR.OPENROUTER_BASE}"
-        if args.spend_ledger is None or args.request_log is None:
-            return None, None, "real mode needs --spend-ledger and --request-log"
+        prob = real_paths_problem(args)
+        if prob:
+            return None, None, prob
     else:
         prob = loopback_problem(args.base_url)
         if prob:
             return None, None, prob
+        if args.ledger is None:
+            return None, None, "the mock needs --ledger (the used decision hashes)"
     policy, err = route.load_host_policy(args.policy)
     if policy is None:
         return None, None, err
@@ -505,15 +542,19 @@ def main(argv=None) -> int:
     ap.add_argument("--policy", type=Path, required=True)
     ap.add_argument("--decision", type=Path, required=True)
     ap.add_argument("--base-url", required=True, help="http://127.0.0.1:<port> of hosts/grok/mock_xai.py (no default)")
-    ap.add_argument("--ledger", type=Path, required=True, help="used decision hashes, one per line")
+    ap.add_argument("--ledger", type=Path,
+                    help="used decision hashes, one per line (required for the mock; real mode uses this user's one "
+                         "replay ledger, and a given path must be that file)")
     ap.add_argument("--state-dir", type=Path, required=True, help="watchdog state and the private hand-off directories")
     ap.add_argument("--timeout", type=int, default=None,
                     help=f"watchdog seconds (default {MOCK_TIMEOUT_S} for the mock; real mode defaults to, and needs at least, "
                          "openrouter.CHAT_TIMEOUT_S + 30)")
     ap.add_argument("--real-openrouter", action="store_true",
                     help="REAL mode: one call to https://openrouter.ai/api/v1 (off by default; see the module doc)")
-    ap.add_argument("--spend-ledger", type=Path, help="real mode: spend ledger (hash-chained JSON lines)")
-    ap.add_argument("--request-log", type=Path, help="real mode: redacted request log (JSON lines)")
+    ap.add_argument("--spend-ledger", type=Path,
+                    help="real mode: this user's one spend ledger (the default; a given path must be that file)")
+    ap.add_argument("--request-log", type=Path,
+                    help="real mode: redacted request log (JSON lines; default requests.jsonl in the state directory)")
     args = ap.parse_args(argv)
     if args.timeout is None:
         args.timeout = (_load("grok_openrouter", "openrouter.py").CHAT_TIMEOUT_S + 30) if args.real_openrouter else MOCK_TIMEOUT_S
