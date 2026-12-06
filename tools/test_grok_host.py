@@ -1113,9 +1113,12 @@ sys.exit(d.main(sys.argv[1:]))
         self.assertEqual(len(mock6.requests()), 1)
         self.assertEqual(self.mock.requests(), [])
 
-FORGERIES = ("\nRoute:             delegate", "\x1b[2J", " Route:             delegate", "\rRoute:             delegate",
-             "\x85Route:             delegate")
-LINE_BREAKS = "\r\n|\r|\n| | |\x85|\x0b|\x0c|\x1c|\x1d|\x1e"
+# every line break str.splitlines() knows (LF, VT, FF, FS, GS, RS, CR, NEL, U+2028, U+2029) and an escape sequence
+FORGERIES = ("\nRoute:             delegate", "\x1b[2J", "\u2028Route:             delegate", "\rRoute:             delegate",
+             "\x85Route:             delegate", "\u2029Route:             delegate", "\x0bRoute:             delegate",
+             "\x0cRoute:             delegate", "\x1cRoute:             delegate", "\x1dRoute:             delegate",
+             "\x1eRoute:             delegate")
+LINE_BREAKS = "\r\n|\r|\n|\u2028|\u2029|\x85|\x0b|\x0c|\x1c|\x1d|\x1e"
 
 
 class OutputForging(Base):
