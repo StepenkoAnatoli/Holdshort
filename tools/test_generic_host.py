@@ -786,6 +786,35 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertIn("not a regular file", err)
         self.assertEqual(before, after, "load_host_policy() left a descriptor open")
 
+    def test_grok_policy_read_that_would_block_is_unreadable_not_a_traceback(self):
+        # break-test of 76c3100: the policy is opened O_NONBLOCK, and a regular file whose read would block (a FUSE or
+        # /proc file that honours O_NONBLOCK) makes BufferedReader.read() return None; len(None) was an uncaught TypeError
+        import io
+        from unittest import mock
+        grok = _load(GROK_ROUTE, "grok_route")
+
+        class WouldBlock(io.RawIOBase):
+            def __init__(self, fd):
+                self.fd = fd
+
+            def readable(self):
+                return True
+
+            def readinto(self, b):
+                return None  # what a raw read returns on EAGAIN
+
+            def fileno(self):
+                return self.fd
+
+            def close(self):
+                if not self.closed:
+                    os.close(self.fd)
+                super().close()
+        with mock.patch.object(os, "fdopen", lambda fd, mode: io.BufferedReader(WouldBlock(fd))):
+            policy, err = grok.load_host_policy(ROOT / "hosts" / "grok" / "host-policy.json")
+        self.assertIsNone(policy)
+        self.assertIn("host policy unreadable", err)
+
 
 
 if __name__ == "__main__":

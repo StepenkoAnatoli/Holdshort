@@ -186,6 +186,8 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
             return None, f"host policy is not a regular file: {path}"
         with fh:  # stat() above can be stale: never read past the bound
             raw = fh.read(POLICY_MAX_BYTES + 1)
+        if raw is None:  # O_NONBLOCK: a file whose read would block (a FUSE or /proc file) gives no data
+            return None, f"host policy unreadable: {path}: the read would block"
         if len(raw) > POLICY_MAX_BYTES:
             return None, f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path}"
         policy = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys,
