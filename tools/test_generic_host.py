@@ -815,6 +815,16 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertIsNone(policy)
         self.assertIn("host policy unreadable", err)
 
+    def test_grok_supervise_runs_when_there_is_no_stdout(self):
+        # break-test of 76c3100: supervise() flushed sys.stdout unguarded; with no stdout (pythonw, or fd 1 closed at
+        # start) sys.stdout is None, so `route.py --supervise-demo >&-` ended in AttributeError
+        grok = _load(GROK_ROUTE, "grok_route")
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(sys, "stdout", None):
+                rc = grok.supervise([sys.executable, "-c", "pass"], "grok-no-stdout-test", Path(td) / "state.json")
+        self.assertEqual(rc, 0)
+
 
 
 if __name__ == "__main__":
