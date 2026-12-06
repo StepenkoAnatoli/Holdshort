@@ -349,7 +349,10 @@ test('Gate 1: the credential patterns are tools/check_secrets.py\'s - the same n
     `key-assignment ${JSON.stringify('١token=' + pad(12))}`, `generic-sk-key ${JSON.stringify('Ⅻsk-' + pad(30))}`,
     `key-assignment ${JSON.stringify('token\ufeff=' + pad(12))}`, `bearer-token ${JSON.stringify(`authorization:\ufeffbearer\ufeff${pad(16)}`)}`, `key-assignment ${JSON.stringify(`api_key=\ufeff"${pad(12)}`)}`,
     `generic-sk-key ${JSON.stringify('\u0130sk-' + pad(30))}`, `generic-sk-key ${JSON.stringify('sk-' + pad(24) + '\u0131')}`,
-    `generic-sk-key ${JSON.stringify('\u2c00sk-' + pad(30))}`, `generic-sk-key ${JSON.stringify('sk-' + pad(24, 'A') + '\u{1e030}')}`
+    `generic-sk-key ${JSON.stringify('\u2c00sk-' + pad(30))}`,
+    // U+1E030 is a letter from Unicode 15.0 (Python 3.12): to Python 3.10 and 3.11 it is unassigned, so not a word
+    // character, and their \b reads a boundary before it as this adapter does (break test of #193: H10)
+    ...(py('import re, json; print(json.dumps(bool(re.match(r"\\w", chr(0x1e030)))))') ? [`generic-sk-key ${JSON.stringify('sk-' + pad(24, 'A') + '\u{1e030}')}`] : [])
   ]);
 });
 

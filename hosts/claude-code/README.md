@@ -1879,8 +1879,9 @@ recorded whole at its outcome, so such a pair cannot say what they cost.
    reading: a position next to a non-ASCII letter or digit can be a word boundary, and a code point this Node has
    unassigned counts as whitespace; U+FEFF is whitespace to JavaScript and not to Python. So `ésk-` followed by 24 key
    characters, a key that ends in a non-ASCII letter, or `token` and U+FEFF before `=`, is denied here and passed by
-   `check_secrets.py` on this python3; the corpus test lists each such string. A brief that puts a credential-shaped
-   run of characters right after a non-ASCII letter is reworded.
+   `check_secrets.py` on this python3; the corpus test lists each such string for the python3 at hand (U+1E030, a letter
+   from Unicode 15.0, is unassigned to Python 3.10 and 3.11, so their `\b` reads a boundary next to it too). A brief
+   that puts a credential-shaped run of characters right after a non-ASCII letter is reworded.
 
 ## Policy findings (host-policy-9)
 
