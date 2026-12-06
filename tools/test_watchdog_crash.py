@@ -323,6 +323,12 @@ After GPT's twentieth review of #179 (test code only):
   - B3's probe marker is the line "opened" with a token made by the case for that run, passed in the probe's argv: a
     startup hook that printed a plain "opened" in every Python child stood for the marker, and with a filter that
     traps pidfd_open (the 434 mutant) B3 passed, where it fails without the hook
+
+After GPT's twenty-first review of #179 (test code only):
+  - B3's /proc checks fail closed: a refused read of /proc/self, of /proc/self/mountinfo or of the /proc listing (or
+    a line that cannot be parsed) means the group cannot be shown empty, an unmet prerequisite. Each of the three
+    refusals raised in the case process, which ended, and B3 failed with "1 != 0" whatever
+    HOLDSHORT_REQUIRE_SECCOMP said
 """
 from __future__ import annotations
 
@@ -1369,8 +1375,9 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         An empty listing shows an empty group only where /proc shows every process of this case's PID namespace:
         /proc/self names this process (not another namespace's /proc), the proc mount on /proc has no hidepid option
         (which hides or locks other users' processes from this case), and every /proc/<pid>/stat listed can be read
-        (an LSM may refuse one). Where any of the three fails, the group cannot be shown empty, an unmet prerequisite:
-        with hidepid=invisible or hidepid=noaccess, a setuid-root sleeper the control left (as uid 1000) ran on and B3
+        (an LSM may refuse one). Where any of the three fails, or /proc itself cannot be read (the link, the mount
+        table or the listing refused), the group cannot be shown empty, an unmet prerequisite: with
+        hidepid=invisible or hidepid=noaccess, a setuid-root sleeper the control left (as uid 1000) ran on and B3
         passed (GPT's twentieth review).
 
         Returns (returncode, stdout, stderr, timed_out, refused): returncode is None when the child ran past SECONDS,
@@ -1403,13 +1410,21 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             f.seek(max(0, size - limit))
             return f.read().decode(errors="replace")
 
+        # Both fail closed: a /proc that cannot be read or parsed is one that cannot show the group empty, never an
+        # empty listing, and never an error that ends this case (GPT's twenty-first review: a refused read of
+        # /proc/self, of /proc/self/mountinfo or of the listing ended the case, and B3 failed with "1 != 0")
         def proc_blind():  # why /proc may not show every process of this case's PID namespace, or None
-            if os.readlink("/proc/self") != str(os.getpid()):
-                return "this /proc is another PID namespace's"
-            with open("/proc/self/mountinfo") as f:
-                mounts = [line.partition(" - ") for line in f.read().splitlines()]
-            opts = [after.split()[2] for before, _, after in mounts
-                    if before.split()[4] == "/proc" and after.split()[0] == "proc"]
+            try:
+                if os.readlink("/proc/self") != str(os.getpid()):
+                    return "this /proc is another PID namespace's"
+                with open("/proc/self/mountinfo") as f:
+                    mounts = [line.partition(" - ") for line in f.read().splitlines()]
+                opts = [after.split()[2] for before, _, after in mounts
+                        if before.split()[4] == "/proc" and after.split()[0] == "proc"]
+            except OSError as e:
+                return f"/proc could not be read ({e!r})"
+            except (IndexError, ValueError) as e:
+                return f"/proc/self/mountinfo could not be parsed ({e!r})"
             if not opts:
                 return "no proc filesystem is mounted on /proc"
             hidepid = [o.split("=", 1)[1] for o in opts[-1].split(",") if o.startswith("hidepid=")]  # the top mount's
@@ -1417,30 +1432,35 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 return f"/proc is mounted with hidepid={hidepid[0]}, which hides or locks other users' processes"
             return None
 
-        def live_members(pgid):  # the group's live processes from /proc (a zombie is not one), and the unreadable pids
+        def live_members(pgid):  # the group's live processes from /proc (a zombie is not one), and why may be short
+            try:
+                names = os.listdir("/proc")
+            except OSError as e:
+                return [], f"/proc could not be listed ({e!r})"
             found, unreadable = [], []
-            for name in os.listdir("/proc"):
+            for name in names:
                 if name.isdigit():
                     try:
                         with open(f"/proc/{name}/stat", "rb") as f:
                             stat = f.read()
+                        state, _, pgrp = stat[stat.rindex(b")") + 2:].split()[:3]
+                        pgrp = int(pgrp)
                     except (FileNotFoundError, ProcessLookupError):  # gone meanwhile
                         continue
-                    except OSError:  # refused: it could be one of the group's
+                    except (OSError, ValueError):  # refused, or not a stat line: it could be one of the group's
                         unreadable.append(int(name))
                         continue
-                    state, _, pgrp = stat[stat.rindex(b")") + 2:].split()[:3]
-                    if int(pgrp) == pgid and state not in (b"Z", b"X"):
+                    if pgrp == pgid and state not in (b"Z", b"X"):
                         found.append(int(name))
-            return found, unreadable
+            return found, (f"/proc refused to show processes {unreadable[:10]}" if unreadable else None)
 
         with tempfile.TemporaryFile() as child_out, tempfile.TemporaryFile() as child_err:
             child = subprocess.Popen(argv, stdout=child_out, stderr=child_err, start_new_session=True)
             exited, in_time = ended(child.pid, time.monotonic() + seconds)
             blind = proc_blind()
-            members, unreadable = live_members(child.pid)
+            members, unknown = live_members(child.pid)
             refused = None
-            if blind or members or unreadable:  # the child at its timeout, what it left in its group, or not known
+            if blind or members or unknown:  # the child at its timeout, what it left in its group, or not known
                 try:
                     os.killpg(child.pid, signal.SIGKILL)
                 except ProcessLookupError:
@@ -1453,7 +1473,7 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             # still unreaped, so the group's id is the child's own; bounded, as a member may never end
             deadline = time.monotonic() + 10
             while True:
-                members, unreadable = live_members(child.pid)
+                members, unknown = live_members(child.pid)
                 if not members or time.monotonic() >= deadline:
                     break
                 time.sleep(0.01)
@@ -1461,8 +1481,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 left = f"{blind}, so its group cannot be shown empty"
             elif members:
                 left = f"its group still held live processes {members} after the kill"
-            elif unreadable:
-                left = f"/proc refused to show processes {unreadable[:10]}, so its group cannot be shown empty"
+            elif unknown:
+                left = f"{unknown}, so its group cannot be shown empty"
             else:
                 left = None
             if left:
