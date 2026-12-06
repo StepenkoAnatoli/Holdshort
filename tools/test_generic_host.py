@@ -168,6 +168,22 @@ class GenericHostSmoke(unittest.TestCase):
         # GPT review of fc9ba10: the Status section's Settlement bullet must say the same
         self.assertNotIn("is not exactly the requested one, settles at the worst case", readme)
         self.assertIn("books the reservation's worst-case amount, even when `usage.cost` reports a higher amount", readme)
+        # GPT review of e5cdc19: list only the cases settlement() really books at the worst case. An invalid
+        # completion_tokens_details.reasoning_tokens is ignored (the completion count is used), not fail-closed.
+        self.assertNotIn("Missing, invalid or contradictory usage", readme)
+        self.assertIn("An invalid `completion_tokens_details.reasoning_tokens` is ignored", readme)
+        orm = _load(ROOT / "hosts" / "grok" / "openrouter.py", "grok_openrouter_settle")
+        price = {"input-per-mtok": 3, "output-per-mtok": 15}
+        worst = 10**9
+        def booked(usage, identity_ok=True):
+            return orm.settlement(200, {"usage": usage}, price, worst, 100, identity_ok)[0]
+        self.assertNotEqual(booked({"prompt_tokens": 100, "completion_tokens": 200,
+                                    "completion_tokens_details": {"reasoning_tokens": -50}}), worst)
+        for usage in ({}, {"prompt_tokens": 100}, {"prompt_tokens": -1, "completion_tokens": 1},
+                      {"prompt_tokens": 1, "completion_tokens": 1, "cost": "x"}):
+            self.assertEqual(booked(usage), worst, usage)
+        self.assertEqual(orm.settlement(200, {"usage": None}, price, worst, 100, True)[0], worst)
+        self.assertEqual(booked({"prompt_tokens": 1, "completion_tokens": 1, "cost": 5000.0}, identity_ok=False), worst)
         # H2: calibration also sends the key to OpenRouter's GET /key, and reads prices without it.
         # GPT review of 1237f9e: that check is skipped with --allow-no-provider-limit; name the real paths.
         self.assertIn("By default it also uses authenticated `GET /key`", readme)

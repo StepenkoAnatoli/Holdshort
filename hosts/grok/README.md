@@ -108,10 +108,14 @@ opt-in OpenRouter real mode described below.
     run records which applied (`provider-limit-check` in `run.json`).
   - **Settlement.**
     - Unsettled reservations count at their worst case.
-    - Missing, invalid or contradictory usage, any HTTP or transport error,
-      or a reply whose model or provider is not exactly the requested one,
-      books the reservation's worst-case amount, even when `usage.cost`
-      reports a higher amount.
+    - Any HTTP or transport error, an unreadable reply, a reply whose model
+      or provider is not exactly the requested one, missing `usage`, missing
+      or invalid `prompt_tokens` / `completion_tokens`, or an invalid
+      `usage.cost` books the reservation's worst-case amount, even when
+      `usage.cost` reports a higher amount.
+    - An invalid `completion_tokens_details.reasoning_tokens` is ignored (the
+      completion count is used); with no `usage.cost` the cost is tokens ×
+      price.
     - Otherwise the cost is the larger of `usage.cost` and tokens × price,
       with reasoning tokens beyond `completion_tokens` added.
     - A wrong-identity HTTP 200 is not a successful dispatch; its content goes
