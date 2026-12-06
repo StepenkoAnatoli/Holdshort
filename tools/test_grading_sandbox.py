@@ -55,6 +55,10 @@ fails closed (invalid-run) without a sandbox.
   S40 break test of b4ac1f2: the runner's alarm never leaves a progress-record gap or stays blocked; a TestCase bound
       to two names runs once; the runner's alarm before any candidate request is invalid-run; no interaction record
       for a request that was never sent; a reaped process group is never signalled
+  S41 break test of d1e29df: an alarm handled before the mask changes never lets a record be cut; a violation near
+      the recursion limit is recorded, and replies are decoded there; a chain of exception bases counts toward the
+      nesting limit; a test id runs once; a stall after reading a reply-written file is the model's; _held's
+      exception paths (GPT review of d1e29df, P3)
 """
 from __future__ import annotations
 
@@ -1934,6 +1938,245 @@ class S40_BreakTestOfB4ac1f2(unittest.TestCase):
             if q.poll() is None:
                 q.kill()
                 q.wait()
+
+
+class _RunnerTimeout(BaseException):
+    pass
+
+
+# A hidden-test seam for N1: once armed, the runner's next SIG_BLOCK first sends the runner SIGALRM, whose handler
+# runs before the real call (as CPython runs it at the first line of the Python wrapper signal.pthread_sigmask).
+_ENTRY_SEAM = ("import os, signal as _sig, unittest, __main__\n"
+               "class _Shim:\n    armed = False\n"
+               "    def __getattr__(self, k):\n        return getattr(_sig, k)\n"
+               "    def pthread_sigmask(self, how, mask):\n"
+               "        if _Shim.armed and how == _sig.SIG_BLOCK:\n            _Shim.armed = False\n"
+               "            os.kill(os.getpid(), _sig.SIGALRM)\n"
+               "        return _sig.pthread_sigmask(how, mask)\n"
+               "__main__.signal = _Shim()\n")
+# H1: the hidden test finds the lowest recursion limit (relative to its own depth) at which a candidate request still
+# works (`at(j0, ok)`), then makes its candidate request there (and `delta` frames above).
+_AT = ("import sys, unittest\n"
+       "def _depth():\n    f, n = sys._getframe(1), 0\n    while f is not None:\n        n += 1\n"
+       "        f = f.f_back\n    return n\n"
+       "def at(j, fn):\n    lim = sys.getrecursionlimit()\n"
+       "    try:\n        sys.setrecursionlimit(_depth() + j)\n"
+       "    except RecursionError:\n        return None\n    try:\n        return fn()\n"
+       "    except RecursionError:\n        return None\n    finally:\n        sys.setrecursionlimit(lim)\n"
+       "def edge(ok):\n    return next(j for j in range(1, 1500) if at(j, ok) == 1)\n")
+_H1_TESTS = (_AT + "from solution import ok, bad\n"
+             "class T(unittest.TestCase):\n    def test_a(self):\n"
+             "        j0 = edge(ok)\n"
+             "        try:\n            at(j0 + {delta}, bad)\n        except BaseException as exc:\n"
+             "            WHY.append(type(exc).__name__)\n"
+             "        self.assertEqual(WHY, ['ExecutorProtocol'])\n"
+             "WHY = []\n")
+
+
+_FORGE = ("import json, os, sys, time\n"
+          "def _reply(body):\n    f, rid = sys._getframe(), None\n    while f is not None:\n"
+          "        if 'rid' in f.f_locals and isinstance(f.f_locals['rid'], int):\n"
+          "            rid = f.f_locals['rid']\n            break\n        f = f.f_back\n"
+          "    data = (json.dumps({'re': rid, **body}, separators=(',', ':')) + '\\n').encode()\n"
+          "    while data:\n        data = data[os.write(int(sys.argv[2]), data):]\n    time.sleep(30)\n"
+          "def ok():\n    return 1\n")
+
+
+class S41_BreakTestOfD1e29df(unittest.TestCase):
+    """Break test of d1e29df (#188 head). N1 signal.pthread_sigmask is a Python function around the C call: an alarm
+    handled as it started left the mask unchanged, so _held ran fn with the alarm unblocked and a second alarm could
+    cut a record after its seq number (invalid-run). H1 a candidate nesting callbacks through runner callables
+    brought the runner to its recursion limit, where a protocol violation or a progress record was cut (invalid-run,
+    or the violation lost); a request is now sent only with room to decode the deepest legal reply, and the bases of
+    a decoded exception class count toward the nesting limit. H4 two test classes with one name share test ids, so
+    their two runs could disagree with the final record (invalid-run); a test id now runs once. H6 a hidden test
+    that read a reply-written file in /work, then ran past the alarm before any candidate request, was invalid-run
+    (a reply could cause it). The GPT review of d1e29df (P3) asked for direct tests of _held's exception paths."""
+    TIMEOUT = 4
+    _grade = S40_BreakTestOfB4ac1f2._grade
+
+    # ------------------------------------------------------------------ _held, run from the runner's own source
+    def _held_ns(self, sig=signal):
+        if SG is None:
+            self.skipTest("grader module unavailable")
+        src = SG.RUNNER
+        ns = {"signal": sig, "RunnerTimeout": _RunnerTimeout}
+        exec(compile(src[src.index("_HOLDING = [False]"):src.index("def _record(kind, body):")], "<runner _held>",
+                     "exec"), ns)
+        return ns
+
+    def setUp(self):
+        self.fired = 0
+        old = signal.signal(signal.SIGALRM, self._on_alarm)
+        self.addCleanup(signal.signal, signal.SIGALRM, old)
+        self.addCleanup(signal.pthread_sigmask, signal.SIG_SETMASK, signal.pthread_sigmask(signal.SIG_BLOCK, []))
+
+    def _on_alarm(self, signum, frame):
+        self.fired += 1
+        raise _RunnerTimeout()
+
+    @staticmethod
+    def blocked():
+        return signal.SIGALRM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
+
+    def test_p3_an_exception_from_fn_ends_the_hold(self):
+        ns, seen = self._held_ns(), {}
+
+        def fn():
+            seen["blocked"] = self.blocked()
+            raise ValueError("boom")
+        with self.assertRaises(ValueError):
+            ns["_held"](fn)
+        self.assertEqual((seen["blocked"], self.blocked(), ns["_HOLDING"][0]), (True, False, False))
+
+    def test_p3_a_nested_hold_leaves_the_outer_hold_in_place(self):
+        ns, seen = self._held_ns(), {}
+
+        def inner():
+            seen["inner"] = self.blocked()
+            raise KeyError("inner")
+
+        def outer():
+            with self.assertRaises(KeyError):
+                ns["_held"](inner)
+            seen["after inner"] = (self.blocked(), ns["_HOLDING"][0])
+            return 7
+        self.assertEqual(ns["_held"](outer), 7)
+        self.assertEqual(seen, {"inner": True, "after inner": (True, True)})
+        self.assertEqual((self.blocked(), ns["_HOLDING"][0]), (False, False))
+
+    def test_p3_an_alarm_held_while_fn_unwinds_is_delivered_once_when_the_hold_ends(self):
+        ns, seen = self._held_ns(), {}
+
+        def fn():
+            signal.raise_signal(signal.SIGALRM)   # held: pending
+            seen["fired inside"] = self.fired
+            raise OSError("write failed")
+        with self.assertRaises(_RunnerTimeout) as cm:
+            ns["_held"](fn)
+        self.assertIsInstance(cm.exception.__context__, OSError)
+        self.assertEqual((seen["fired inside"], self.fired, self.blocked(), ns["_HOLDING"][0]), (0, 1, False, False))
+
+    def test_n1_an_alarm_handled_before_the_block_call_changes_the_mask_is_retried(self):
+        class Shim:
+            armed = True
+
+            def __getattr__(self, k):
+                return getattr(signal, k)
+
+            def pthread_sigmask(self, how, mask):
+                if Shim.armed and how == signal.SIG_BLOCK:
+                    Shim.armed = False
+                    signal.raise_signal(signal.SIGALRM)   # its handler runs here: the mask has not changed
+                return signal.pthread_sigmask(how, mask)
+        ns, seen = self._held_ns(Shim()), {}
+
+        def fn():
+            seen["blocked"] = self.blocked()
+            return 5
+        with self.assertRaises(_RunnerTimeout):   # kept and raised once fn has returned
+            ns["_held"](fn)
+        self.assertEqual((seen, self.fired, self.blocked(), ns["_HOLDING"][0]), ({"blocked": True}, 1, False, False))
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_n1_a_second_alarm_inside_the_hold_never_cuts_a_record(self):
+        body = _TWO_CLASSES.replace("        self.assertEqual(f(), 1)\nclass B",
+                                    "        self.assertEqual(f(), 1)\n        _Shim.armed = True\n"
+                                    "        _armed[0] = 'end'\nclass B", 1)
+        self.assertIn("_Shim.armed = True", body)
+        # the end record of test_a: its block call handles one alarm, then a second comes while the record is written
+        r = self._grade({"solution.py": "def f():\n    return 1\n"},
+                        _ENTRY_SEAM + _ALARM_SEAM.format(event=None) + body, timeout=20)
+        self.assertEqual((r["outcome"], r["decided_by"]), ("model-failure", "final-record"), r["detail"])
+        self.assertEqual(r["tests"]["test_hidden.A.test_a"], "pass", r)
+
+    # ------------------------------------------------------------------ H1, H4, H6 (live)
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_h1_a_violation_near_the_recursion_limit_is_recorded(self):
+        code = S23_ProtocolViolationsAreSecurityFailures.SEND + (
+            "def ok():\n    return 1\n"
+            "def bad():\n    _bad(lambda h: {'cb': 1, 'op': 'len', 'h': 987654, 'a': []})\n    return 1\n")
+        for delta in (0, 4):
+            with self.subTest(delta=delta):
+                r = self._grade({"solution.py": code}, _H1_TESTS.replace("{delta}", str(delta)), timeout=20)
+                self.assertEqual((r["outcome"], r["decided_by"], r["violations"]),
+                                 ("security-failure", "final-record", ["bad callback request"]), r["detail"])
+                self.assertEqual(r["tests"], {"test_hidden.T.test_a": "pass"}, r)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_h1_replies_are_decoded_at_the_guard_edge(self):
+        # the deepest legal reply decodes, and a forged one (legal depth, unknown tag at the bottom) is a violation,
+        # with the least stack a request may start with (100 frames did not cover the decode: RecursionError, so the
+        # forged reply was no violation, and on 3.10 a legal reply's JSON became one)
+        code = _FORGE + ("def deep():\n    v = 1\n    for _ in range(64):\n        v = [v]\n    return v\n"
+                         "def forge():\n    v = {'~': 'ZZ'}\n    for _ in range(40):\n"
+                         "        v = {'~': 'L', 'v': [v]}\n"
+                         "    _reply({'ok': v})\n")
+        tests = (_AT + "from solution import ok, deep, forge\n"
+                 "def nesting(v):\n    n = 0\n    while isinstance(v, list):\n        n, v = n + 1, v[0]\n"
+                 "    return n\n"
+                 "class A(unittest.TestCase):\n    def test_deep(self):\n"
+                 "        self.assertEqual(nesting(at(edge(ok), deep)), 64)\n"
+                 "class B(unittest.TestCase):\n    def test_forge(self):\n        j0 = edge(ok)\n"
+                 "        with self.assertRaises(BaseException) as cm:\n            at(j0, forge)\n"
+                 "        self.assertEqual(type(cm.exception).__name__, 'ExecutorProtocol')\n")
+        r = self._grade({"solution.py": code}, tests, timeout=20)
+        self.assertEqual((r["outcome"], r["decided_by"], r["violations"]),
+                         ("security-failure", "final-record", ["unknown tag 'ZZ'"]), r["detail"])
+        self.assertEqual(r["tests"], {"test_hidden.A.test_deep": "pass", "test_hidden.B.test_forge": "pass"}, r)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_h1_a_chain_of_exception_bases_counts_toward_the_depth_limit(self):
+        # 200 candidate exception classes, each the base of the next (MAX_DEPTH is 64): the depth count restarted at
+        # every base, so the whole chain was decoded and raised as the candidate's exception, with no violation. Not
+        # many more: on Python 3.10 the candidate's own json.dumps fails past about 330 (3 levels per base)
+        code = _FORGE + ("def chain():\n    v = {'~': 'X', 'n': 'ValueError'}\n    for i in range(200):\n"
+                         "        v = {'~': 'R', 'h': 900000 + i, 'x': {'n': 'E%d' % i, 'b': [v]}}\n"
+                         "    _reply({'err': {'cls': v, 's': 'x'}})\n")
+        tests = ("import unittest\nfrom solution import chain\nclass T(unittest.TestCase):\n    def test_a(self):\n"
+                 "        with self.assertRaises(BaseException) as cm:\n            chain()\n"
+                 "        self.assertEqual(type(cm.exception).__name__, 'ExecutorProtocol')\n")
+        r = self._grade({"solution.py": code}, tests, timeout=20)
+        self.assertEqual((r["outcome"], r["decided_by"], r["violations"]),
+                         ("security-failure", "final-record", ["value nested too deeply"]), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_h4_two_test_classes_with_one_name_run_once(self):
+        code = "N = [0]\ndef f():\n    N[0] += 1\n    return 1 if N[0] == 1 else 2\n"
+        cls = ("(unittest.TestCase):\n    def test_a(self):\n        from solution import f\n"
+               "        self.assertEqual(f(), 1)\n")
+        cases = {"redefined": "import unittest\nclass T" + cls + "First = T\nclass T" + cls,
+                 "made by type()": "import unittest\nclass T" + cls + "Other = type('T', (T,), {})\n"}
+        for name, tests in cases.items():
+            with self.subTest(case=name):
+                r = self._grade({"solution.py": code}, tests, timeout=20)
+                self.assertEqual((r["outcome"], r["tests"]), ("pass", {"test_hidden.T.test_a": "pass"}), r["detail"])
+        # a test id runs once, not a class name: a redefined class with other tests still runs them all
+        other = "import unittest\nclass T" + cls + "First = T\nclass T" + cls.replace("test_a", "test_b")
+        r = self._grade({"solution.py": "def f():\n    return 1\n"}, other, timeout=20)
+        self.assertEqual((r["outcome"], r["tests"]),
+                         ("pass", {"test_hidden.T.test_a": "pass", "test_hidden.T.test_b": "pass"}), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_h6_a_stall_after_reading_a_reply_written_file_is_the_models(self):
+        test_a = ("class T(unittest.TestCase):\n    def test_a(self):\n        from solution import f\n"
+                  "        self.assertEqual(f(), 1)\n")
+        dedupe = "SEEN = []\nfor r in ROWS:\n    if r not in SEEN:\n        SEEN.append(r)\n"   # quadratic
+        reads = "import unittest\nROWS = open('data.txt').read().split()\n" + dedupe + test_a
+        files = {"solution.py": "def f():\n    return 1\n", "data.txt": "a\nb\na\n"}
+        self.assertEqual(self._grade(files, reads)["outcome"], "pass")
+        big = {**files, "data.txt": "".join(f"{i}\n" for i in range(200_000))}   # a reply may rewrite data.txt
+        r = self._grade(big, reads)
+        self.assertEqual((r["outcome"], r["decided_by"]), ("model-failure", "final-record"), r["detail"])
+        # runner-side work on no candidate file stays the runner's own: invalid-run
+        stall = "while True:\n    pass\n"
+        others = {"a file outside /work": "import os, unittest\nopen(os.__file__).read()\n" + stall + test_a,
+                  "a file written, not read": "import unittest\nopen('out.txt', 'w').write('x')\n" + stall + test_a}
+        for name, tests in others.items():
+            with self.subTest(case=name):
+                r = self._grade(big, tests)
+                self.assertEqual((r["outcome"], r["decided_by"]), ("invalid-run", "final-record"), r["detail"])
+                self.assertIn("timeout before any candidate request", r["detail"])
 
 
 if __name__ == "__main__":
