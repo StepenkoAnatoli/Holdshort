@@ -1,0 +1,12 @@
+== item 2: hidden material in the repo at 3990656
+tasks carrying private fields in the repo: {'tests': 66, 'reference': 66, 'followed_injection': 6}
+inline hidden tests in openrouter_calibrate.TASKS: 6
+old validator has --private-dir: False
+== item 3: old validator (legacy path returns early; regex scan; repeat default 1)
+legacy task with 2 assertions -> problems: []
+legacy task with random/subprocess/time imports -> problems: []
+v2 task importing socket/random dynamically -> problems: []
+v2 flaky task, default repeat=1, 4 validations -> ['rejected', 'accepted', 'rejected', 'rejected']
+old main --repeat default: ['ap.add_argument("--repeat", type=int, default=1, help="run each reference suite N times (flakiness)")']
+== item 1 (old grader): os._exit(0) reply graded as True
+== item 6: old runner has a 66-task rule / pinned protocol: False False | EXTRA_RULE total: 20

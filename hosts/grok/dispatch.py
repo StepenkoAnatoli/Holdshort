@@ -11,8 +11,9 @@ It refuses, before any request leaves and before any process starts, unless:
     brief + policy + decision (a changed brief, policy or decision is refused);
   * Gates 1-5 walked again at the real time (not the brief's "now") still pass and pick the
     same profile (a passed deadline or an expired fingerprint is refused);
-  * the decision hash is not already in --ledger (replay is refused; the hash is
-    recorded before the send, so a failed send still consumes it).
+  * the decision hash is not already in the replay ledger (replay is refused; the hash is
+    recorded before the send, so a failed send still consumes it). The mock takes the replay
+    ledger from --ledger; real mode uses one per user (see REAL mode).
 The send runs as a child under hosts/grok/route.py supervise() (tools/host_watchdog.py
 --cleanup-on-exit) and ignores proxy settings. Exit 0 sent, 3 refused, other non-zero
 the supervised send failed.
@@ -27,15 +28,21 @@ and requires it to equal the authorized payload (sha256), and takes the price an
 the policy, never from an argument or a file it did not verify. A direct or replayed child
 invocation therefore sends nothing.
 
-REAL mode (off by default) needs --real-openrouter (alias --real), a policy with "FAKE": false (exactly),
---spend-ledger and --request-log. The transport is chosen by the decided profile's provider (TRANSPORTS):
+REAL mode (off by default) needs --real-openrouter (alias --real) and a policy with "FAKE": false (exactly).
+The transport is chosen by the decided profile's provider (TRANSPORTS):
   * "xai": hosts/grok/openrouter.py, base URL exactly https://openrouter.ai/api/v1, destinations openrouter AND
     xai, OPENROUTER_API_KEY in the environment;
   * "anthropic": hosts/claude-anthropic/claude_anthropic.py, straight to Anthropic's API (no OpenRouter hop), base
-    URL exactly https://api.anthropic.com, destination anthropic, ANTHROPIC_API_KEY (or Antropic_API), a host-
-    reviewed billing qualification (--anthropic-qualification; tools/dispatch_adapter.py refuses without one) and a
-    spend ledger of its own (the two accounts are funded separately);
+    URL exactly https://api.anthropic.com, destination anthropic, ANTHROPIC_API_KEY (or Antropic_API), and a host-
+    reviewed billing qualification (--anthropic-qualification; tools/dispatch_adapter.py refuses without one);
   * any other provider is refused.
+Ledgers are this user's (break test of #187, BT4): one replay ledger, <home>/.local/state/holdshort/grok/
+decisions-used.txt, for every provider, and one spend ledger per account: grok/spend.jsonl for OpenRouter and
+anthropic/spend.jsonl for Anthropic (the two accounts are funded separately; each holds only its own account's
+entries). Directories 0700, files 0600. --spend-ledger and --ledger may be left out in real mode; when given they must
+name those same files (the spend ledger: the decided provider's), and a symlink (given, or in the directory) is
+refused, before any request or process, in the parent and again in the child. --request-log defaults to
+requests.jsonl beside the spend ledger and may be any path (it carries no guarantee).
 It keeps every check above and adds the money check: max_tokens is set so the worst case
 (conservative prompt estimate x input price + max_tokens x output price, at the dearest endpoint
 of the pinned provider) stays within the decision's reservation, and the call is refused when that worst case
@@ -69,6 +76,7 @@ MOCK_TIMEOUT_S = 30
 REFUSED = 3
 AUTH_SCHEMA = "holdshort-grok-dispatch-auth/1"
 AUTH_TTL_S = 600
+REPLAY_LEDGER_NAME = "decisions-used.txt"  # real mode: in openrouter.state_dir(), with .lock, .auth, .auth.lock
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 OUTPUT_CONTRACT = (
     "Return every file you create in this exact form, one block per file:\n"
@@ -120,14 +128,14 @@ def _destinations_of(T, provider) -> tuple:
     return getattr(T, "DESTINATIONS", None) or ("openrouter", provider)
 
 
-def real_provider_problem(policy: dict, dec: dict, base_url: str):
+def real_provider_problem(policy: dict, dec: dict, args):
     """Real mode sends only to a provider with a transport, at that transport's base URL, to authorized destinations,
     with that transport's key present."""
     provider = dec.get("profile-provider")
     T = transport_for(provider)
     if T is None:
         return f"real mode has no transport for provider {provider!r} (supported: {', '.join(sorted(TRANSPORTS))})"
-    base = _base_of(T)
+    base, base_url = _base_of(T), args.base_url
     if base_url not in (base, base + "/"):
         return f"real mode for provider {provider} accepts only the base URL {base}"
     auth = policy.get("authorization")
@@ -139,7 +147,7 @@ def real_provider_problem(policy: dict, dec: dict, base_url: str):
         return f"real mode needs authorization destinations {' and '.join(need)}; missing: {', '.join(missing)}"
     if not T.has_key():
         return f"{T.KEY_ENV} is not set"
-    return None
+    return real_spend_problem(args, T)
 
 
 def ledger_account_problem(T, ledger: Path):
@@ -197,9 +205,13 @@ def _flocked(path: Path):
 
 
 def _ledger_lines(path: Path) -> list[list[str]]:
-    if not path.exists():
+    try:
+        fd = os.open(path, os.O_RDONLY | O_NOFOLLOW)  # never through a symlink (OSError)
+    except FileNotFoundError:
         return []
-    return [line.split() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    with os.fdopen(fd, "rb") as fh:
+        text = fh.read().decode("utf-8")
+    return [line.split() for line in text.splitlines() if line.strip()]
 
 
 def _ledger_has(path: Path, h: str) -> bool:
@@ -232,6 +244,66 @@ def real_timeout_problem(args):
     return None
 
 
+def real_paths_problem(args):
+    """Point args at this user's one spend ledger and one replay ledger, or say why not (BT4).
+
+    A given --spend-ledger or --ledger must be that same file (resolved), not a symlink; the existing ledger files
+    must not be symlinks either. Without this, a second path was a second $4.50 and a second chance to send.
+    The replay ledger is one per user for every provider. The spend ledger is one per user and account: a given
+    --spend-ledger must be one of those files here, and real_spend_problem() binds it to the decided provider's."""
+    OR = _load("grok_openrouter", "openrouter.py")
+    try:
+        used = OR.ensure_state_dir() / REPLAY_LEDGER_NAME
+    except OR.LedgerError as exc:
+        return str(exc)
+    prob = OR.fixed_path_problem(args.ledger, used, "replay ledger")
+    for f in (used, used.with_name(used.name + ".lock"), used.with_name(used.name + ".auth"),
+              used.with_name(used.name + ".auth.lock")):
+        prob = prob or OR.own_file_problem(f)
+    if prob:
+        return prob
+    if args.spend_ledger is not None:
+        whys = [_spend_ledger(transport_for(p), args.spend_ledger)[1] for p in sorted(TRANSPORTS)]
+        if all(whys):
+            symlinked = [w for w in whys if "symlink" in w]
+            canon = ", ".join(str(_spend_ledger_path(transport_for(p))) for p in sorted(TRANSPORTS))
+            return symlinked[0] if symlinked else (
+                f"real mode keeps one spend ledger per user and account ({canon}); {args.spend_ledger} is another "
+                "file (pass that path or leave the option out)")
+    args.ledger = used
+    return None
+
+
+def _spend_ledger(T, given):
+    """(path, problem) for T's per-user spend ledger. The Anthropic one sits beside the OpenRouter state directory as
+    this dispatcher's own openrouter.py instance computes it, so one state root governs both."""
+    if getattr(T, "ACCOUNT", None) is None:
+        return T.spend_ledger_problem(given)
+    OR = _load("grok_openrouter", "openrouter.py")
+    try:
+        grok_dir = OR.ensure_state_dir()
+    except OR.LedgerError as exc:
+        return None, str(exc)
+    return T.spend_ledger_problem(given, beside=grok_dir)
+
+
+def _spend_ledger_path(T) -> Path:
+    if getattr(T, "ACCOUNT", None) is None:
+        return T.spend_ledger_path()
+    return T.spend_ledger_path(beside=_load("grok_openrouter", "openrouter.py").state_dir())
+
+
+def real_spend_problem(args, T):
+    """Bind args.spend_ledger to the decided provider's per-user ledger (a given path must be that file)."""
+    spend, prob = _spend_ledger(T, args.spend_ledger)
+    if prob:
+        return prob
+    args.spend_ledger = spend
+    if args.request_log is None:
+        args.request_log = spend.parent / _load("grok_openrouter", "openrouter.py").REQUEST_LOG_NAME
+    return None
+
+
 def real_policy_problem(policy: dict):
     OR = _load("grok_openrouter", "openrouter.py")
     if policy.get("FAKE") is not False:
@@ -256,12 +328,15 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
         if args.base_url not in [b + tail for b in bases for tail in ("", "/")]:
             return None, None, (f"real mode accepts only the base URLs {OR.OPENROUTER_BASE} (OpenRouter) or "
                                 f"{_base_of(transport_for('anthropic'))} (Claude, direct)")
-        if args.spend_ledger is None or args.request_log is None:
-            return None, None, "real mode needs --spend-ledger and --request-log"
+        prob = real_paths_problem(args)
+        if prob:
+            return None, None, prob
     else:
         prob = loopback_problem(args.base_url)
         if prob:
             return None, None, prob
+        if args.ledger is None:
+            return None, None, "the mock needs --ledger (the used decision hashes)"
     policy, err = route.load_host_policy(args.policy)
     if policy is None:
         return None, None, err
@@ -298,7 +373,7 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
     if live["profile"] != given["profile"]:
         return None, None, f"at the real time {stamp} the decision would pick {live['profile']}, not {given['profile']} (stale)"
     if args.real_openrouter:
-        prob = real_provider_problem(policy, given, args.base_url)
+        prob = real_provider_problem(policy, given, args)
         if prob:
             return None, None, prob
     try:
@@ -598,7 +673,9 @@ def main(argv=None) -> int:
     ap.add_argument("--policy", type=Path, required=True)
     ap.add_argument("--decision", type=Path, required=True)
     ap.add_argument("--base-url", required=True, help="http://127.0.0.1:<port> of hosts/grok/mock_xai.py (no default)")
-    ap.add_argument("--ledger", type=Path, required=True, help="used decision hashes, one per line")
+    ap.add_argument("--ledger", type=Path,
+                    help="used decision hashes, one per line (required for the mock; real mode uses this user's one "
+                         "replay ledger, and a given path must be that file)")
     ap.add_argument("--state-dir", type=Path, required=True, help="watchdog state and the private hand-off directories")
     ap.add_argument("--timeout", type=int, default=None,
                     help=f"watchdog seconds (default {MOCK_TIMEOUT_S} for the mock; real mode defaults to, and needs at least, "
@@ -606,8 +683,11 @@ def main(argv=None) -> int:
     ap.add_argument("--real-openrouter", "--real", dest="real_openrouter", action="store_true",
                     help="REAL mode: one paid call, to OpenRouter (xai) or straight to Anthropic (anthropic); off by default, "
                          "see the module doc")
-    ap.add_argument("--spend-ledger", type=Path, help="real mode: spend ledger (hash-chained JSON lines)")
-    ap.add_argument("--request-log", type=Path, help="real mode: redacted request log (JSON lines)")
+    ap.add_argument("--spend-ledger", type=Path,
+                    help="real mode: this user's one spend ledger for the decided provider's account (the default; a "
+                         "given path must be that file)")
+    ap.add_argument("--request-log", type=Path,
+                    help="real mode: redacted request log (JSON lines; default requests.jsonl beside the spend ledger)")
     ap.add_argument("--anthropic-qualification", type=Path, default=None,
                     help="real mode, Claude profiles: the host-reviewed billing qualification record "
                          "(default tools/live_billing_qualification.json, which is unqualified and refuses)")

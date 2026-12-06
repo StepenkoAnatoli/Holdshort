@@ -4,7 +4,10 @@
 Nothing here reaches the network. The Anthropic API is a loopback mock (hosts/claude-anthropic/mock_anthropic.py on
 127.0.0.1): the adapter's approved endpoint is patched to it for the test only, and the billing qualification is a
 SYNTHETIC record written to a temporary folder. OpenRouter (the Grok path) is a recorder in place of its opener.
-Keys are dummies set only in the test's own environment, and only their sha256 reaches the mock's record.
+Keys are dummies set only in the test's own environment, and only their sha256 reaches the mock's record. Real mode's
+per-user ledgers go to a temporary directory through TEST_STATE_ROOT, set in-process on the dispatcher's openrouter.py
+only (subprocess cases start dispatch.py through LAUNCH); the Anthropic ledger follows it, and every test checks that
+the user's real ~/.local/state/holdshort was not created.
 
   A1. one POST /v1/messages in tools/dispatch_adapter.py's shape (single user message, standard tier, global, no
       stream; no system, cache_control or thinking), x-api-key and anthropic-version headers, reserved then settled
@@ -60,6 +63,19 @@ PRICE_MODELS = {"cloud-S": "Claude Sonnet 5.5", "cloud-C": "Claude Haiku 5.5", "
                 "cloud-F": "Claude Fable 5.1"}
 
 
+# dispatch.py main() in a fresh interpreter with TEST_STATE_ROOT set in-process on the dispatcher's openrouter.py only
+# (as tools/test_grok_openrouter.py's launcher does): the Anthropic ledger must follow it
+LAUNCH = """
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("grok_dispatch_launch_ca", sys.argv[1])
+D = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(D)
+D._load("grok_openrouter", "openrouter.py").TEST_STATE_ROOT = Path(sys.argv[2])  # the dispatcher's only one
+sys.exit(D.main(sys.argv[3:]))
+"""
+
+
 def sha(s: str) -> str:
     return hashlib.sha256(s.encode()).hexdigest()
 
@@ -98,14 +114,20 @@ def synthetic_qualification(directory: Path, endpoint: str, max_output=16000, ce
     return path
 
 
+REAL_STATE = Path(os.path.expanduser("~")) / ".local" / "state" / "holdshort"
+
+
 class Base(T.Base):
     def setUp(self):
         super().setUp()
+        self._real_state_existed = REAL_STATE.exists()
         self._aenv = {k: os.environ.get(k) for k in ("ANTHROPIC_API_KEY", "Antropic_API")}
         os.environ["ANTHROPIC_API_KEY"] = ADUMMY
         os.environ.pop("Antropic_API", None)
 
     def tearDown(self):
+        if not self._real_state_existed:
+            self.assertFalse(REAL_STATE.exists(), "a test created the user's real ~/.local/state/holdshort")
         for k, v in self._aenv.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -289,40 +311,47 @@ class ClaudeTransport(Base):
         rc, out = run(["plan", "--model", HAIKU, "--max-tokens", "512"])
         self.assertEqual(rc, 0)
         self.assertIn('"worst-case-usd"', out)
+        self.CA.OR.TEST_STATE_ROOT = self.dir / "state-root"  # the per-user ledger lives here for this test
+        canon = self.CA.spend_ledger_path()
+        self.assertEqual(canon, self.dir / "state-root" / "holdshort" / "anthropic" / "spend.jsonl")
         common = ["smoke", "--model", HAIKU, "--max-tokens", "512", "--request-log", str(self.log)]
         with M.MockAnthropic([{"body": M.reply(model=HAIKU, input_tokens=20, output_tokens=2, text="OK")}]) as mk, \
                 mock.patch.object(self.CA.DA, "APPROVED_ENDPOINT", mk.endpoint):
             qual = synthetic_qualification(self.dir / "qual-cli", mk.endpoint)
-            rc, out = run(common + ["--ledger", str(ROOT / "inside.jsonl"), "--qualification", str(qual),
-                                    "--approved-worst-case-usd", "1"])
+            rc, out = run(["smoke", "--model", HAIKU, "--max-tokens", "512", "--request-log", str(ROOT / "inside.jsonl"),
+                           "--qualification", str(qual), "--approved-worst-case-usd", "1"])
             self.assertEqual(rc, 3)
             self.assertIn("outside the repository", out)
-            rc, out = run(common + ["--ledger", str(self.ledger), "--qualification", str(qual),
-                                    "--approved-worst-case-usd", str(p["worst-case-usd"] / 2)])
+            rc, out = run(common + ["--ledger", str(self.dir / "other.jsonl"), "--qualification", str(qual),
+                                    "--approved-worst-case-usd", "1"])
+            self.assertEqual(rc, 3)
+            self.assertIn("real mode keeps one spend ledger per user", out)
+            rc, out = run(common + ["--qualification", str(qual), "--approved-worst-case-usd", str(p["worst-case-usd"] / 2)])
             self.assertEqual(rc, 3)
             self.assertIn("below the computed", out)
-            rc, out = run(common + ["--ledger", str(self.ledger), "--approved-worst-case-usd", "1",
+            rc, out = run(common + ["--approved-worst-case-usd", "1",
                                     "--qualification", str(ROOT / "tools" / "live_billing_qualification.json")])
             self.assertEqual(rc, 3)
             self.assertIn("billing qualification is not established", out)
             self.assertEqual(mk.requests, [])
-            rc, out = run(common + ["--ledger", str(self.ledger), "--qualification", str(qual),
+            rc, out = run(common + ["--ledger", str(canon), "--qualification", str(qual),
                                     "--approved-worst-case-usd", str(p["worst-case-usd"])])
             self.assertEqual((rc, len(mk.requests)), (0, 1))
         self.assertIn("content: OK", out)
         report = json.loads(out[:out.index("\ncontent:")].split("\n}\n", 1)[1])
-        self.assertEqual((report["ledger-before-micro"], report["ledger-after-micro"], report["cost-micro"]),
-                         (0, report["cost-micro"], 20 * 0.1 + 2 * 0.5 if False else report["cost-micro"]))
+        self.assertEqual((report["ledger-before-micro"], report["ledger-after-micro"]), (0, report["cost-micro"]))
+        self.assertEqual(report["cost-micro"], 20 * 0.1 + 2 * 0.5)  # 2 + 1 microdollars
         self.assertEqual(report["response-headers"]["request-id"], "req_mock_1")
         with M.MockAnthropic([{"body": M.reply(model=HAIKU, input_tokens=20, output_tokens=512, stop_reason="max_tokens")}]) as mk, \
                 mock.patch.object(self.CA.DA, "APPROVED_ENDPOINT", mk.endpoint):
             qual = synthetic_qualification(self.dir / "qual-cli2", mk.endpoint)
-            rc, out = run(common + ["--ledger", str(self.ledger), "--qualification", str(qual),
-                                    "--approved-worst-case-usd", str(p["worst-case-usd"])])
+            rc, out = run(common + ["--qualification", str(qual), "--approved-worst-case-usd", str(p["worst-case-usd"])])
         self.assertEqual(rc, 4)
         self.assertIn("STOP: stop_reason 'max_tokens' is not end_turn", out)
-        self.assertNotIn(ADUMMY, out + self.log.read_text() + self.ledger.read_text())
+        self.assertNotIn(ADUMMY, out + self.log.read_text() + canon.read_text())
+        self.assertEqual(len(self.CA.read_ledger(canon)), 4)
         self.assertFalse((ROOT / "inside.jsonl").exists())
+        self.assertFalse((self.dir / "other.jsonl").exists())
 
 
 CLAUDE_PROFILE = {"id": "claude-haiku-FAKE", "provider": "anthropic", "model": HAIKU,
@@ -334,7 +363,8 @@ CLAUDE_PROFILE = {"id": "claude-haiku-FAKE", "provider": "anthropic", "model": H
 class CrossProviderRouting(Base):
     def setUp(self):
         super().setUp()
-        self.ledger = self.dir / "used.txt"
+        self.state_root = self.dir / "state-root"  # stands in for ~/.local/state
+        self.ledger = None  # real mode: this user's one replay ledger
         self.br = T.load("grok_brief_route_ca", "brief_route.py")
 
     def policy(self, claude_price=(0.1, 0.5), destinations=("openrouter (transport)", "xai (provider)",
@@ -359,9 +389,10 @@ class CrossProviderRouting(Base):
         self.assertEqual(unauth["profile"], "mock-grok-FAKE")
         self.assertIn("destination 'anthropic' not covered", unauth["candidates"]["claude-haiku-FAKE"]["reason"])
 
-    def dispatch(self, claude_price, tag, spend, claude_reply=None, expect_plan_refusal=None):
+    def dispatch(self, claude_price, tag, spend=None, claude_reply=None, expect_refusal=None):
         D = T.load(f"grok_dispatch_ca_{tag}", "dispatch.py")
         OR, CA = D.transport_for("xai"), D.transport_for("anthropic")
+        OR.TEST_STATE_ROOT = self.state_root  # only the dispatcher's: the Anthropic ledger must follow it
         grec = Recorder(payload=T.ok_payload(model="mock-grok-FAKE"))
         OR.OPENER_FACTORY = grec.factory
         bp = self.write(f"brief-{tag}.json", self.brief())
@@ -378,26 +409,27 @@ class CrossProviderRouting(Base):
                                    decision=dp, ledger=self.ledger, state_dir=self.dir / f"state-{tag}",
                                    anthropic_qualification=qual)
             brief, given, why = D.verify(args)
-            self.assertIsNone(why)
-            body, price, why = D.real_plan(args, brief, given)
-            if expect_plan_refusal:
-                self.assertIn(expect_plan_refusal, why or "")
+            if expect_refusal:
+                self.assertIn(expect_refusal, why or "")
                 self.assertEqual((mk.requests, grec.calls), ([], []))
                 return dec, None, None, None, grec, mk.requests
             self.assertIsNone(why)
-            self.assertTrue(D._reserve(self.ledger, given["decision-sha256"]))
+            self.assertEqual(args.spend_ledger, self.state_root / "holdshort" / ("anthropic" if claude else "grok") / "spend.jsonl")
+            body, price, why = D.real_plan(args, brief, given)
+            self.assertIsNone(why)
+            self.assertTrue(D._reserve(args.ledger, given["decision-sha256"]))
             auth = D.issue(args, given, body, price)
             rc = D.send_child(["--send-child", str(auth)])
             out = json.loads((auth.parent / "response.json").read_text())
             requests = list(mk.requests)
-        logs = args.request_log.read_text() + spend.read_text() + json.dumps(out)
+        logs = args.request_log.read_text() + args.spend_ledger.read_text() + json.dumps(out)
         self.assertNotIn(DUMMY, logs)
         self.assertNotIn(ADUMMY, logs)
         return dec, body, rc, out, grec, requests
 
     def test_c7b_a_claude_decision_goes_straight_to_anthropic(self):
-        spend = self.dir / "anthropic-spend.jsonl"
-        dec, body, rc, out, grec, reqs = self.dispatch((0.1, 0.5), "claude", spend)
+        dec, body, rc, out, grec, reqs = self.dispatch((0.1, 0.5), "claude")
+        spend = self.state_root / "holdshort" / "anthropic" / "spend.jsonl"
         self.assertEqual(dec["profile"], "claude-haiku-FAKE")
         self.assertEqual((rc, len(grec.calls), len(reqs)), (0, 0, 1))
         sent = reqs[0]["body"]
@@ -412,21 +444,31 @@ class CrossProviderRouting(Base):
         self.assertEqual({e.get("account") for e in load_claude("ca_c7b").read_ledger(spend)}, {"anthropic-api"})
 
     def test_c7c_a_grok_decision_still_goes_to_openrouter(self):
-        dec, body, rc, out, grec, reqs = self.dispatch((2.0, 10.0), "grok", self.dir / "openrouter-spend.jsonl")
+        dec, body, rc, out, grec, reqs = self.dispatch((2.0, 10.0), "grok")
         self.assertEqual((dec["profile"], rc, len(grec.calls), len(reqs)), ("mock-grok-FAKE", 0, 1, 0))
         sent = json.loads(grec.calls[0].data)
         self.assertEqual(sent["provider"], {"only": ["xai"], "allow_fallbacks": False})
         self.assertEqual([m["role"] for m in sent["messages"]], ["system", "user"])
 
     def test_c7d_one_ledger_per_account_and_a_cache_hit_is_not_a_success(self):
-        orl, anl = self.dir / "openrouter-spend.jsonl", self.dir / "anthropic-spend.jsonl"
-        self.dispatch((2.0, 10.0), "grok", orl)
-        self.dispatch((0.1, 0.5), "claude-into-openrouter", orl, expect_plan_refusal="another account")
-        dec, _, rc, out, _, reqs = self.dispatch((0.1, 0.5), "claude", anl,
+        orl = self.state_root / "holdshort" / "grok" / "spend.jsonl"
+        anl = self.state_root / "holdshort" / "anthropic" / "spend.jsonl"
+        self.dispatch((2.0, 10.0), "grok")
+        # the other account's per-user ledger, or any other file, is refused for the decided provider
+        self.dispatch((0.1, 0.5), "claude-into-openrouter", spend=orl, expect_refusal="real mode keeps one spend ledger per user")
+        self.dispatch((0.1, 0.5), "claude-elsewhere", spend=self.dir / "x.jsonl",
+                      expect_refusal="real mode keeps one spend ledger per user and account")
+        dec, _, rc, out, _, reqs = self.dispatch((0.1, 0.5), "claude", spend=anl,
                                                  claude_reply=M.reply(model=HAIKU, cache_read_input_tokens=800))
         self.assertEqual((rc, len(reqs), out["contract-ok"]), (5, 1, False))
         self.assertEqual(out["cost-micro"], out["worst-case-micro"])
-        self.dispatch((2.0, 10.0), "grok-into-anthropic", anl, expect_plan_refusal="another account")
+        self.dispatch((2.0, 10.0), "grok-into-anthropic", spend=anl, expect_refusal="real mode keeps one spend ledger per user")
+        CA = load_claude("ca_c7d")
+        self.assertEqual({e.get("account") for e in CA.read_ledger(anl)}, {"anthropic-api"})
+        self.assertEqual({e.get("account") for e in CA.read_ledger(orl)}, {None})
+        # one replay ledger for both providers
+        used = (self.state_root / "holdshort" / "grok" / "decisions-used.txt").read_text().split()
+        self.assertEqual(len(used), 2)
 
 
 class ClaudeRealDispatchRefusals(Base):
@@ -435,7 +477,10 @@ class ClaudeRealDispatchRefusals(Base):
     def setUp(self):
         super().setUp()
         self.br = T.load("grok_brief_route_ca8", "brief_route.py")
-        self.ledger, self.spend, self.log = self.dir / "used.txt", self.dir / "spend.jsonl", self.dir / "req.jsonl"
+        self.state_root = self.dir / "state-root"
+        base = self.state_root / "holdshort"
+        self.ledger, self.spend = base / "grok" / "decisions-used.txt", base / "anthropic" / "spend.jsonl"
+        self.log = base / "anthropic" / "requests.jsonl"
 
     def run_dispatch(self, policy, base=ANTHROPIC_BASE, akey=True):
         bp, pp = self.write("brief.json", self.brief()), self.write("policy.json", policy)
@@ -443,9 +488,9 @@ class ClaudeRealDispatchRefusals(Base):
         env = {k: v for k, v in os.environ.items() if k not in ("OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "Antropic_API")}
         if akey:
             env["ANTHROPIC_API_KEY"] = ADUMMY
-        cmd = [sys.executable, str(self.DISPATCH), "--brief", str(bp), "--policy", str(pp), "--decision", str(dp),
-               "--base-url", base, "--ledger", str(self.ledger), "--state-dir", str(self.dir / "state"),
-               "--real", "--spend-ledger", str(self.spend), "--request-log", str(self.log)]
+        cmd = [sys.executable, "-c", LAUNCH, str(self.DISPATCH), str(self.state_root), "--brief", str(bp),
+               "--policy", str(pp), "--decision", str(dp), "--base-url", base, "--state-dir", str(self.dir / "state"),
+               "--real"]
         return subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=env)
 
     def assert_refused(self, p, want):

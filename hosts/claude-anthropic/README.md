@@ -21,8 +21,8 @@ Every paid run needs the owner's explicit go, each time.
 
   | provider | transport | base URL (`--base-url`) | destinations | key | spend ledger |
   |---|---|---|---|---|---|
-  | `xai` | `hosts/grok/openrouter.py` (unchanged) | `https://openrouter.ai/api/v1` | `openrouter`, `xai` | `OPENROUTER_API_KEY` | OpenRouter account |
-  | `anthropic` | `hosts/claude-anthropic/claude_anthropic.py` | `https://api.anthropic.com` | `anthropic` | `ANTHROPIC_API_KEY`, else `Antropic_API` | Anthropic account, its own file |
+  | `xai` | `hosts/grok/openrouter.py` (unchanged) | `https://openrouter.ai/api/v1` | `openrouter`, `xai` | `OPENROUTER_API_KEY` | this user's `~/.local/state/holdshort/grok/spend.jsonl` |
+  | `anthropic` | `hosts/claude-anthropic/claude_anthropic.py` | `https://api.anthropic.com` | `anthropic` | `ANTHROPIC_API_KEY`, else `Antropic_API` | this user's `~/.local/state/holdshort/anthropic/spend.jsonl` |
 
 - **Routing.** A brief is routed between Grok and Claude profiles by the existing Gates 1-5: the cheapest eligible
   bound wins (tests C7-C7c).
@@ -60,8 +60,16 @@ Every paid run needs the owner's explicit go, each time.
   - **Unknown usage.** A refusal, a transport or HTTP error, or prompt tokens above the bound settle at no less than
     the worst case (A1, A5).
 - **`stop_reason: "refusal"`** is not a successful dispatch. Its tokens are still settled (A5).
-- **Its own account.** Reservations carry `"account": "anthropic-api"`. A Claude call refuses a ledger with any
-  other account's entry, and an OpenRouter call refuses an Anthropic ledger (A6, C7d).
+- **Its own account, one ledger per user (break test BT4).** The Anthropic account is funded separately from
+  OpenRouter, so its spend ledger is its own: `<home>/.local/state/holdshort/anthropic/spend.jsonl`, beside the
+  OpenRouter ledgers' `grok/` directory. `<home>` comes from the password database. The directory is 0700 and the
+  files 0600, never opened through a symlink.
+  - `dispatch.py --real` uses only that file for a Claude decision. A given `--spend-ledger` must be that file; the
+    other account's ledger or any other path is refused (C7d).
+  - The replay ledger (`grok/decisions-used.txt`) is one per user for both providers.
+  - Reservations also carry `"account": "anthropic-api"`. A Claude call refuses a ledger with any other account's
+    entry, and an OpenRouter call refuses an Anthropic ledger (A6, C7d).
+  - The `smoke` CLI uses the same per-user ledger by default and refuses another path.
 - **Key.** It is read only inside `chat()`: `ANTHROPIC_API_KEY` first, then `Antropic_API`. It is sent only in
   `x-api-key` by the adapter, with `anthropic-version: 2023-06-01`. It is never logged: logs say
   `"x-api-key": "[REDACTED]"`, and the mock records only a sha256 (A1, A1b). The parent's preflight check uses a
@@ -140,7 +148,7 @@ not edited. A Claude smoke calibration would be registered as follows:
 - `claude_anthropic.py plan --model M --max-tokens N` prints the exact one-message smoke request and its worst
   case at the pinned price. It is offline and needs no key. `claude_anthropic.py smoke ...` makes **one paid call**
   with the same request, and needs the owner's go. It refuses in these cases:
-  - a ledger or request log inside the repository;
+  - a `--ledger` other than this user's Anthropic ledger, or a request log inside the repository;
   - `--approved-worst-case-usd` below the computed worst case;
   - an unqualified billing record (the adapter refuses it).
 - `mock_anthropic.py`: a loopback-only Messages API mock for tests. It records requests and keeps only a sha256 of

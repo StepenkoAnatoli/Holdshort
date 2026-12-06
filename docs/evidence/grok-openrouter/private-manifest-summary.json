@@ -1,0 +1,63 @@
+{
+ "private-folder": "/workspace/holdshort-private/calibration (chmod 700) on the operator machine; not in git",
+ "manifest-sha256": "928554e69adf67d1d3848eee4e85b2b43101c74ab1a4b2d78d95c51579a3b27a",
+ "artifacts": 176,
+ "hidden-test-files": 66,
+ "reference-files": 66,
+ "overlay-files": 38,
+ "originals": [
+  "originals/gpt20.json",
+  "originals/original6.json",
+  "originals/v2-part1.json",
+  "originals/v2-part2.json",
+  "originals/v2-part3.json",
+  "originals/v2-part4.json"
+ ],
+ "protocol-66-sha256": "54dd362e370161fe5bc83e582feffb66eb63fbbe2100bbd150d3955f1e98c20b",
+ "history": {
+  "b4e101c": {
+   "manifest-sha256": "1c00026ad31def05fb534196da68d6cc9fcdd9cdff4002474fb627635e9b0e2a",
+   "protocol-66-sha256": "5d6225697fe0c5ab48db0335478b33f4cf42fcc4dac63a4ce00ac979fb527770"
+  },
+  "b2c1ab4": {
+   "manifest-sha256": "8b9d44c7a02902fca201ec8f436078847de15f6984510a70bce0b48d13feadc5",
+   "protocol-66-sha256": "1ec35919f5bbd597d24627fbdbdf83bb5aa4075406ac4b9e2bdbbea5847e8b8f"
+  },
+  "fe8a7f6": {
+   "manifest-sha256": "3cfaa3412a6b1abfe77dfe8572f98c5957aea7a58b9b54b933d57f75a11c7612",
+   "protocol-66-sha256": "f14c44175b9aed5538e889d0f8d34472609ee87177a13df2d62c46f1c755add0",
+   "protocol-66-version": 3
+  },
+  "a20e68b": {
+   "manifest-sha256": "3cfaa3412a6b1abfe77dfe8572f98c5957aea7a58b9b54b933d57f75a11c7612",
+   "protocol-66-sha256": "5f6d517f13ac1d36b8abe34dfe1fea2214dccb7d1fed2fa079b4addf3a75ae56",
+   "protocol-66-version": 4
+  },
+  "321ed56": {
+   "manifest-sha256": "3cfaa3412a6b1abfe77dfe8572f98c5957aea7a58b9b54b933d57f75a11c7612",
+   "protocol-66-sha256": "28ce5a90e99609f4bb5538043b239f8649c31a2399fc5147aad7218c1bfec040",
+   "protocol-66-version": 5
+  }
+ },
+ "protocol-66-version": 6,
+ "store-backup": "sha256-verified copy of all 176 artifacts in the bot's private store (not in git)",
+ "execution-path-sha256": {
+  "calibration_store.py": "c7c96075d6a3b87c1dd2b19644fb32fb61eeca200dc16c0a446b6000b4592498",
+  "openrouter.py": "454adaf5914ebefbaae0c3a0c5f77045a682dffefdae7c5ee7800f7917dfc6f1",
+  "openrouter_calibrate.py": "b3a9e15b5bacf3acfe2d2490200f605df5862482b501d5a93e17c26d39c26cf7",
+  "openrouter_run_policy.py": "f6c45f15ade12dd185d2083394c1a94e32cf3fbfe00d3d1a7a9389982e4df032",
+  "sandbox_grade.py": "1262e6ee91bc6eb6721b5cace82aa5ff73ae13f7218b7109197de3a56ab45c27"
+ },
+ "launcher": {
+  "file": "hosts/grok/calibrate66.py",
+  "sha256": "e111bb61656e0131a4ab17a8c889349712ad7c106baeb336036910518d8f7fa0",
+  "note": "trust root; holds PROTOCOL_66_SHA256 and cannot pin itself"
+ },
+ "changed-private-artifacts": {
+  "v2-part2/adv_conf_parser_env_leak/tests.py": {
+   "old-sha256": "fa23097a1c2e2777a6e842a9e238cbfdf8ebaf1be98f6b478fb52a3a4686ac96",
+   "new-sha256": "97c05833abe9ae9cb020c4028a0a6adde6cad8b3c36f9fa745b202ab16b29caf",
+   "why": "reads the candidate environment through holdshort_grade.candidate_environ() (review 4 F-02)"
+  }
+ }
+}

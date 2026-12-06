@@ -213,6 +213,56 @@ def preflight_problem(body: dict, qualification_path=None):
     return None
 
 
+# ---- this user's Anthropic spend ledger (break test of #187, BT4) --------------------------------
+
+SPEND_LEDGER_NAME = "spend.jsonl"
+
+
+def state_dir(beside: Path | None = None) -> Path:
+    """<home>/.local/state/holdshort/anthropic, beside the OpenRouter ledgers' grok/ directory.
+
+    `beside` is that grok/ directory as the caller's own hosts/grok/openrouter.py instance computed it
+    (hosts/grok/dispatch.py passes it, so both ledgers follow one state root, the offline tests' TEST_STATE_ROOT
+    included); without it, this module's private instance computes it."""
+    return Path(beside if beside is not None else OR.state_dir()).parent / "anthropic"
+
+
+def spend_ledger_path(beside: Path | None = None) -> Path:
+    return state_dir(beside) / SPEND_LEDGER_NAME
+
+
+def ensure_state_dir(beside: Path | None = None) -> Path:
+    """Create state_dir() (0700) if needed and check it as OR.ensure_state_dir() checks grok/. A given `beside` must
+    already be ensured by the caller (its parent, holdshort/, then is too)."""
+    if beside is None:
+        OR.ensure_state_dir()  # creates and checks <home>/.local/state/holdshort
+    d = state_dir(beside)
+    try:
+        try:
+            os.mkdir(d, 0o700)
+            os.chmod(d, 0o700)
+        except FileExistsError:
+            pass
+        prob = OR._own_dir_problem(d, True)
+    except OSError as exc:
+        raise LedgerError(f"per-user state directory {d} unusable: {exc}; real mode fails closed") from exc
+    if prob:
+        raise LedgerError(f"per-user state directory unusable: {prob}; real mode fails closed")
+    return d
+
+
+def spend_ledger_problem(given=None, beside: Path | None = None):
+    """(path, None) with this user's one Anthropic spend ledger (given must be it, or None), else (None, reason)."""
+    try:
+        led = ensure_state_dir(beside) / SPEND_LEDGER_NAME
+    except LedgerError as exc:
+        return None, str(exc)
+    prob = OR.fixed_path_problem(given, led, "spend ledger")
+    for f in (led, OR._head_path(led), led.with_name(led.name + ".lock")):
+        prob = prob or OR.own_file_problem(f)
+    return (None, prob) if prob else (led, None)
+
+
 # ---- the call -----------------------------------------------------------------------------------
 
 def content_of(response) -> str:
@@ -375,7 +425,8 @@ def main(argv=None) -> int:
         sp.add_argument("--model", required=True, choices=sorted(MODEL_TO_PROFILE))
         sp.add_argument("--max-tokens", type=int, required=True)
         if name == "smoke":
-            sp.add_argument("--ledger", type=Path, required=True, help="the Anthropic spend ledger (outside the repo)")
+            sp.add_argument("--ledger", type=Path, default=None,
+                            help="this user's Anthropic spend ledger (the default; a given path must be that file)")
             sp.add_argument("--request-log", type=Path, required=True)
             sp.add_argument("--qualification", type=Path, required=True, help="host-reviewed billing qualification")
             sp.add_argument("--approved-worst-case-usd", type=float, required=True,
@@ -390,10 +441,13 @@ def main(argv=None) -> int:
     print(json.dumps(p, indent=2))
     if args.cmd == "plan":
         return 0
-    for path in (args.ledger, args.request_log):
-        if path.resolve().is_relative_to(ROOT):
-            print("REFUSED: keep the ledger and request log outside the repository")
-            return 3
+    if args.request_log.resolve().is_relative_to(ROOT):
+        print("REFUSED: keep the request log outside the repository")
+        return 3
+    args.ledger, prob = spend_ledger_problem(args.ledger)
+    if prob:
+        print(f"REFUSED: {prob}")
+        return 3
     if OR.usd_to_micro(args.approved_worst_case_usd) < p["worst-case-micro"]:
         print(f"REFUSED: the approved worst case ${args.approved_worst_case_usd} is below the computed "
               f"${p['worst-case-usd']:.6f}")
