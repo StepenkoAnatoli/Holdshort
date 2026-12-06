@@ -117,6 +117,9 @@ at a time holds a trace: every command creates `route.lock` in the trace folder 
 and removes it after its last write, so two runs never read the same ledger and append the same seq. A run that meets
 the lock waits up to 10 s, then refuses (exit 4) and writes nothing. A run killed while holding it leaves it, and every
 later run refuses, naming the lock's pid, command and start time, until the lead removes it once no run is in progress.
+A run killed after creating a decision or Outcome file and before appending its line leaves that file too, and `rate`
+killed between writing its copy of `qualification-stats.json` and renaming it leaves `qualification-stats.json.<pid>.tmp`:
+the next run refuses to overwrite such a file (exit 4), and the lead removes it (no ledger line names it).
 Never remove `route.lock` while a run may hold it: that lets two runs write the trace. The lock holds the run's pid,
 command, start time and an owner id, no credential-shaped line, and git ignores it (`.gitignore`), so `git clean -fd`,
 `git stash -u` and `git add -A` neither remove a lock a run holds nor commit a stale one. A run removes its lock only while
@@ -127,10 +130,12 @@ not exist, and create nothing; if a writer creates the trace meanwhile, they rea
 the lock relies on the filesystem's exclusive create, which some network filesystems do not make atomic; `status` and
 the usage summary need write access to an existing trace (on a read-only one they refuse, exit 4, rather than read
 without the lock); on Windows a lock being removed while another process reads it can fail the next create with EPERM,
-which refuses (exit 4) rather than proceed; and a run waits with `Atomics.wait`, so a program that calls the exported
-functions in-process blocks for up to 10 s on a held lock (a `lockWaitMs` it passes must be a finite number of
-milliseconds, 0 or more, else exit 2; the wait is measured on a monotonic clock, so a step of the wall clock does not
-stretch it). When writing a
+which refuses (exit 4) rather than proceed; a policy's typed references read the outcome store beside the policy file
+without that store's lock when the command runs on another trace (`--trace`), so a run recording into that store at the
+same moment can make it unreadable for that instant, refused as an invalid policy (exit 2): run the command again; and a
+run waits with `Atomics.wait`, so a program that calls the exported functions in-process blocks for up to 10 s on a
+held lock (a `lockWaitMs` it passes must be a finite number of milliseconds, 0 or more, else exit 2; the wait is
+measured on a monotonic clock, so a step of the wall clock does not stretch it). When writing a
 ledger line by hand, end it with a newline: the adapter refuses an unterminated last line rather than append onto
 it, and the fix is to add the missing newline, which changes no record; a last line an append failed to finish (its
 message says the line could not be cut off) is removed instead.
