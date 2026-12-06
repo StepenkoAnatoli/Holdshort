@@ -571,6 +571,29 @@ class GenericHostSmoke(unittest.TestCase):
             self.assertIsNone(policy)
             self.assertIn("exceeds", err)
 
+    def test_grok_shown_escapes_backslashes_so_a_literal_escape_stays_distinct(self):
+        # break test of ccfa8ef (residual 2): a literal backslash-n in policy text printed exactly like an escaped
+        # newline; the backslash is now escaped as well, so the two read differently
+        grok = _load(GROK_ROUTE, "grok_route")
+        self.assertNotEqual(grok.shown("a\\nb"), grok.shown("a\nb"))
+        self.assertEqual(grok.shown("a\nb"), "a\\nb")
+        self.assertEqual(grok.shown("a\\nb"), "a\\\\nb")
+        self.assertEqual(grok.shown("C:\\x"), "C:\\\\x")
+
+    def test_grok_junk_authorization_counts_as_missing(self):
+        # break test of ccfa8ef (residual 3): "authorization": false / 0 / " " counted as present, so Gate 1 was not
+        # named; a bare boolean or number, or a blank string, is not an authorization
+        grok = _load(GROK_ROUTE, "grok_route")
+        for value in (False, True, 0, 1, 2.5, " ", "\t"):
+            with self.subTest(value=value):
+                policy = self._template_policy()
+                policy["authorization"] = value
+                self.assertIn("authorization", grok.missing_host_inputs(policy))
+                self.assertIn("Gate 1 (permissions/privacy): no authorization", grok.first_failing_gate_line(policy))
+        policy = self._template_policy()
+        policy["authorization"] = {"destinations": ["example"]}
+        self.assertNotIn("authorization", grok.missing_host_inputs(policy))
+
     @unittest.skipUnless(LINUX, "normal-exit descendant cleanup is verified through the Linux subreaper")
     def test_grok_supervise_cleanup_on_exit_kills_a_background_child(self):
         grok = _load(GROK_ROUTE, "grok_route")

@@ -71,7 +71,11 @@ def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30) 
 
 
 def _present(value: object) -> bool:
-    if value is None or value == "":
+    # a bare boolean or number is not an authorization, fingerprint, price list or allowance, and a blank
+    # string says nothing: all count as missing (fail-closed; break test of ccfa8ef, residual 3)
+    if value is None or isinstance(value, (bool, int, float)):
+        return False
+    if isinstance(value, str) and not value.strip():
         return False
     if isinstance(value, (dict, list, tuple)) and len(value) == 0:
         return False
@@ -239,7 +243,9 @@ def shown(value: object) -> str:
     tabs, terminal escape sequences, Unicode line or paragraph separators, format characters) is written as its
     escape, so policy content can never start a line of its own or forge a decision field."""
     text = str(value)
-    return "".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in text)
+    # the backslash itself is escaped too, so a literal "\\n" in policy text never reads like an escaped newline
+    return "".join("\\\\" if ch == "\\" else ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii")
+                   for ch in text)
 
 
 def ineligible_closing_line(profile_ids: list[str]) -> str:
