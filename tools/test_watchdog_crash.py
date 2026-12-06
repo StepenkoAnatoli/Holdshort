@@ -1444,7 +1444,11 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         until the child's session, not only its group, holds no live process, for at most 10 s: a descendant that left
         the group with setpgid stays in the session, out of the kill's reach, and could come back into the group after
         the scan had read it (setpgid takes no pid), so a scan of the group read it as empty with that process in it
-        (the break test of 71dbfc5, H1). A process of the session the kill did not reach is seen, wherever its group.
+        (the break test of 71dbfc5, H1). A process of the session the kill did not reach is seen, wherever its group,
+        and once seen it counts while it lives, wherever it goes: under an outer policy that answered the case's
+        kill(2) with ESRCH, a member the kill did not reach was seen by the scans, then left the session (setsid), and
+        the next scan was empty (the break test of 71dbfc5, H2). If its pid is freed and taken by a new process
+        meanwhile, that one counts too, which only keeps the session from being shown empty (fail closed).
         A descendant that left the session (setsid), which it cannot come back into, is neither reached nor seen: only
         a PID namespace or a cgroup bounds that.
 
@@ -1553,7 +1557,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             with open("/proc/sys/kernel/ns_last_pid", "rb") as f:
                 return int(f.read())
 
-        def live_members(sid):  # the session's live processes from /proc (a zombie is not one), and why may be short
+        def live_members(sid, seen):  # the session's live processes from /proc (a zombie is not one), with those in
+            # SEEN still live wherever they are, and why the answer may be short
             try:
                 names = os.listdir("/proc")
             except OSError as e:
@@ -1568,7 +1573,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                         session = int(session)
                         # a process whose main thread ended alone reads Z in its stat while another thread runs on:
                         # it is live while it has another thread (the break test of 3667ff0, H1)
-                        live = session == sid and (state not in (b"Z", b"X") or threads_left(name))
+                        live = (session == sid or int(name) in seen) and (state not in (b"Z", b"X")
+                                                                         or threads_left(name))
                     except (FileNotFoundError, ProcessLookupError):  # gone meanwhile
                         continue
                     except (OSError, ValueError, IndexError):  # refused, or no record: it may be the session's
@@ -1602,20 +1608,22 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             # same before and after): then every process alive at its end was listed, under the pid it was read by.
             # The deadline bounds the retries: it is read between scans, so the wait is at most 10 s and one scan
             deadline = time.monotonic() + 10
+            seen = set()  # every process seen live in the session after the kill: it counts while it lives
             while True:
                 try:
                     before = last_pid()
-                    members, unknown = live_members(child.pid)
+                    members, unknown = live_members(child.pid, seen)
                     settled = last_pid() == before
                 except (OSError, ValueError) as e:
                     members, unknown, settled = [], f"/proc/sys/kernel/ns_last_pid could not be read ({e!r})", False
+                seen.update(members)
                 if (not members and settled) or time.monotonic() >= deadline:
                     break
                 time.sleep(0.01)
             if blind:
                 left = f"{blind}, so its session cannot be shown empty"
             elif members:
-                left = f"its session still held live processes {members} after its group's kill"
+                left = f"processes {members}, seen live in its session after its group's kill, were still live"
             elif unknown:
                 left = f"{unknown}, so its session cannot be shown empty"
             elif not settled:
