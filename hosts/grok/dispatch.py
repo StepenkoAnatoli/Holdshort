@@ -349,6 +349,12 @@ def real_plan(args, brief: dict, dec: dict, live_check: bool = True):
             return None, None, (f"reservation ${reservation / OR.MICRO:.6f} leaves {body['max_tokens']} completion tokens "
                                 f"after a {est}-token prompt upper bound (< {MIN_COMPLETION_TOKENS})")
         worst = OR.worst_case_micro(est, body["max_tokens"], price)
+        rsn = body.get("reasoning")
+        rmt = rsn.get("max_tokens") if isinstance(rsn, dict) else None
+        if rmt is not None and (isinstance(rmt, bool) or not isinstance(rmt, int) or not 0 < rmt < body["max_tokens"]):
+            # the worst case covers max_tokens of output; a reasoning budget at or above it is not covered
+            return None, None, (f"request-params reasoning.max_tokens {rmt!r} must be a positive integer below "
+                                f"max_tokens {body['max_tokens']} (the worst case covers max_tokens only)")
         prob = OR.budget_problem(args.spend_ledger, worst, policy["allowances"]["stop-at-usd"])
     except OR.BudgetError as exc:
         return None, None, str(exc)
@@ -652,7 +658,10 @@ def report_real(args, rc: int, response: Path) -> int:
     content = content if isinstance(content, str) else ""  # any reply shape: the paid call is already settled
     ok = rc == 0 and r["status"] == 200 and r.get("identity-ok") is True
     out = args.state_dir / ("response-content.txt" if ok else "response-content.UNVERIFIED.txt")
-    out.write_text(content, encoding="utf-8")
+    # a new private file renamed over the name: never written through a symlink or hard link (break test of 4addb7d)
+    tmp = out.with_name(f".{out.name}.{secrets.token_hex(8)}")
+    _write_private(tmp, content.encode("utf-8"))
+    os.replace(tmp, out)
     print(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
           f"identity {'ok' if r.get('identity-ok') else 'NOT the requested model/provider'}, tokens {r['prompt-tokens']}+"
           f"{r['completion-tokens']} (reasoning {r['reasoning-tokens']}), cost ${r['cost-usd']:.6f} ({r['cost-source']}); "

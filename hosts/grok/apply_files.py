@@ -61,7 +61,10 @@ def apply(brief: dict, reply: str) -> tuple[list[str], list[tuple[str, str]]]:
     ws = Path(os.path.realpath(brief["workspace"]))
     written, discarded = [], []
     for rel, body in parse(reply):
-        prob = path_problem(ws, rel, brief["permittedEffects"])
+        try:
+            prob = path_problem(ws, rel, brief["permittedEffects"])
+        except (OSError, ValueError) as exc:  # a NUL byte or an over-long name: discarded, never fatal
+            prob = f"unusable path ({type(exc).__name__})"
         if prob is None and len(body.encode("utf-8")) > MAX_FILE_BYTES:
             prob = "too large"
         if prob:
@@ -69,8 +72,8 @@ def apply(brief: dict, reply: str) -> tuple[list[str], list[tuple[str, str]]]:
             continue
         try:
             write_nofollow(ws, rel, (body if body.endswith("\n") else body + "\n").encode("utf-8"))
-        except OSError as exc:
-            discarded.append((rel, f"refused at write time: {exc.strerror or exc}"))
+        except (OSError, ValueError) as exc:
+            discarded.append((rel, f"refused at write time: {getattr(exc, 'strerror', None) or exc}"))
             continue
         written.append(rel)
     return written, discarded

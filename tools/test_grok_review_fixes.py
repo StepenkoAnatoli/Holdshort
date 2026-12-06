@@ -1008,5 +1008,153 @@ class GPT3_ReviewOfE761da9(Base):
         self.assertIn(code, OR.content_of(r["response"]), "model code that merely says Bearer was altered")
 
 
+
+class BT187_BreakTestOf4addb7d(Base):
+    """Break test of 4addb7d (hypotheses from a fresh reviewer, each reproduced here first)."""
+
+    P = {"input-per-mtok": 3, "output-per-mtok": 15}
+
+    def chat_with(self, payload=None, error=None, price=None, mt=100):
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Recorder(payload=payload, error=error).factory
+        r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": mt}, price or PRICE,
+                    ledger=self.spend, request_log=self.log, kind="t", label="t")
+        return OR, r
+
+    # H1/H2: one readable proof is enough; an unreadable sibling field never lowers the settlement below it
+    def test_h1_a_valid_cost_without_token_counts_is_still_proof(self):
+        OR = load("openrouter.py")
+        for usage in ({"cost": 3.0}, {"cost": 3.0, "prompt_tokens": None}, {"cost": 3.0, "prompt_tokens": -1}):
+            for ok in (True, False):
+                with self.subTest(usage=usage, identity_ok=ok):
+                    cost, src = OR.settlement(200, {"usage": usage}, self.P, 56250, 2000, ok)
+                    self.assertEqual(cost, 3_000_000, src)
+
+    def test_h2_valid_tokens_with_an_invalid_cost_are_still_proof(self):
+        OR = load("openrouter.py")
+        usage = {"prompt_tokens": 5000, "completion_tokens": 50000, "cost": "3.0"}
+        for ok in (True, False):
+            cost, src = OR.settlement(200, {"usage": usage}, self.P, 56250, 2000, ok)
+            self.assertEqual(cost, 765_000, src)
+
+    # H3: absurd numbers are not proof, and never crash the settlement or the ledger
+    def test_h3_huge_numbers_in_usage_settle_and_keep_the_ledger_readable(self):
+        for case, usage in enumerate(({"prompt_tokens": 1, "completion_tokens": 1, "cost": 10 ** 309},
+                                      {"prompt_tokens": 10 ** 5000, "completion_tokens": 1},
+                                      {"prompt_tokens": 1, "completion_tokens": 10 ** 30,
+                                       "completion_tokens_details": {"reasoning_tokens": 10 ** 40}})):
+            with self.subTest(case=case):
+                self.spend.unlink(missing_ok=True)
+                Path(str(self.spend) + ".head").unlink(missing_ok=True)
+                OR, r = self.chat_with(payload=reply(usage=usage))
+                self.assertEqual(r["cost-micro"], r["worst-case-micro"])
+                self.assertEqual([e["entry"] for e in OR.read_ledger(self.spend)], ["reserve", "settle"])
+
+    # H4: redaction of a deeply nested reply never aborts between the paid call and its settlement
+    def test_h4_deeply_nested_values_are_redacted_without_recursion(self):
+        OR = load("openrouter.py")
+        deep = DUMMY
+        for _ in range(5000):
+            deep = {"a": [deep]}
+        out = OR._redact_key(deep)
+        for _ in range(5000):
+            out = out["a"][0]
+        self.assertEqual(out, "[REDACTED]")
+
+    # H9: a key that straddles the error-body cut never leaks a prefix
+    def test_h9_a_key_across_the_error_body_cut_is_not_leaked(self):
+        for pad in (4080, 4090, 4095):
+            with self.subTest(pad=pad):
+                body = ("x" * pad + '{"echo":"' + DUMMY + '"}').encode()
+                err = urllib.error.HTTPError("https://openrouter.ai/api/v1/chat/completions", 401, "U",
+                                             http.client.HTTPMessage(), io.BytesIO(body))
+                _, r = self.chat_with(error=err)
+                self.assertNotIn(DUMMY[:6], r["error"] or "")
+
+    # H11: a corrupt ledger is a LedgerError (a refusal), never a crash
+    def test_h11_undecodable_or_non_object_ledger_lines_fail_closed_as_ledger_errors(self):
+        OR = load("openrouter.py")
+        for raw in (b"\xff\n", b"[1]\n", b"7\n"):
+            with self.subTest(raw=raw):
+                fd = os.open(self.spend, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                os.write(fd, raw)
+                os.close(fd)
+                with self.assertRaises(OR.LedgerError):
+                    OR.spent_micro(self.spend)
+
+    # H20: a request-log failure after the paid call keeps the reply
+    def test_h20_a_failing_request_log_after_the_call_does_not_lose_the_reply(self):
+        OR = load("openrouter.py")
+        orig, calls = OR._log, []
+
+        def log(path, entry):
+            calls.append(entry)
+            if len(calls) == 2:
+                raise OSError(28, "No space left on device")
+            return orig(path, entry)
+        OR._log = log
+        OR.OPENER_FACTORY = Recorder(payload=reply()).factory
+        r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                    ledger=self.spend, request_log=self.log, kind="t", label="t")
+        self.assertEqual(r["status"], 200)
+        self.assertEqual([e["entry"] for e in OR.read_ledger(self.spend)], ["reserve", "settle"])
+
+    # H18: the price bound is rounded up, never down
+    def test_h18_live_prices_round_the_bound_up(self):
+        OR = load("openrouter.py")
+        pr = {"prompt": "0.0000000123454", "completion": "0.0000000123454"}
+        OR._get_json = lambda path, auth, timeout=30: ({"data": [{"id": MODEL, "pricing": pr}]} if path == "/models"
+                                                       else {"data": {"endpoints": [{"tag": "xai", "pricing": pr}]}})
+        got = OR.live_prices([MODEL])[MODEL]
+        self.assertGreaterEqual(got["input-per-mtok"], 0.0123454)
+        self.assertGreaterEqual(got["output-per-mtok"], 0.0123454)
+
+    # H19: a parent of the state directory that others can write is refused
+    def test_h19_a_group_or_world_writable_state_parent_is_refused(self):
+        OR = load("openrouter.py")
+        OR.TEST_STATE_ROOT = self.state_root
+        os.chmod(self.canon.parent, 0o777)
+        led, prob = OR.spend_ledger_problem()
+        self.assertIsNone(led)
+        self.assertIn("writable", prob or "")
+
+    # H15: a reasoning budget the worst case does not cover is refused before anything is sent
+    def test_h15_a_reasoning_budget_at_or_above_max_tokens_is_refused(self):
+        p = self.real_policy()
+        p["profiles"][0]["request-params"] = {"reasoning": {"max_tokens": 10 ** 6}, "temperature": 0}
+        bp, pp, dp, _ = self.decided(policy=p)
+        rc, rec, _, _ = self.dispatch(bp, pp, dp)
+        self.assertEqual((rc, rec.calls), (3, []), self.out)
+        self.assertIn("reasoning", self.out)
+
+    # H7: the report never writes model content through a symlink
+    def test_h7_report_real_does_not_write_through_a_symlink(self):
+        D = load("dispatch.py")
+        target = self.dir / "victim.txt"
+        target.write_text("keep\n", encoding="utf-8")
+        state = self.dir / "st"
+        state.mkdir()
+        (state / "response-content.txt").symlink_to(target)
+        resp = self.dir / "response.json"
+        resp.write_text(json.dumps({"status": 200, "identity-ok": True, "response": reply(), "model-reported": MODEL,
+                                    "provider-reported": "xAI", "prompt-tokens": 1, "completion-tokens": 1,
+                                    "reasoning-tokens": None, "cost-usd": 0.0, "cost-source": "t"}), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            D.report_real(SimpleNamespace(state_dir=state), 0, resp)
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep\n")
+
+    # H10: an unusable file name is discarded, and the files after it are still written
+    def test_h10_a_nul_or_overlong_name_is_discarded_not_fatal(self):
+        A = load("apply_files.py")
+        (self.ws / "txncli").mkdir()
+        reply_text = ("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ===\n"
+                      "=== FILE: txncli/b\x00c.py ===\nb = 1\n=== END FILE ===\n"
+                      "=== FILE: txncli/" + "b" * 300 + ".py ===\nc = 1\n=== END FILE ===\n"
+                      "=== FILE: txncli/z.py ===\nz = 1\n=== END FILE ===\n")
+        written, discarded = A.apply(self.brief(), reply_text)
+        self.assertEqual(written, ["txncli/a.py", "txncli/z.py"])
+        self.assertEqual(len(discarded), 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
