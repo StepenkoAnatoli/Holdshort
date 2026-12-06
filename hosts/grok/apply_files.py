@@ -11,7 +11,8 @@ from a directory descriptor of the workspace one component at a time with O_NOFO
 missing directories with mkdir relative to that descriptor), so a symlink swapped in after the
 check fails the open (ELOOP / ENOTDIR) instead of writing outside the workspace. The data goes to a new
 temporary file renamed over the name, so an existing inode (a hard link to a file outside the workspace) is
-replaced, never truncated or written in place.
+replaced, never truncated or written in place. The workspace path is resolved once and opened from "/" one
+component at a time with O_NOFOLLOW, so a symlinked ancestor swapped after the check cannot redirect a write.
 Everything else is listed as discarded. Exit 0 when at least one file was written and none was
 discarded, 1 otherwise.
 """
@@ -55,7 +56,9 @@ def path_problem(ws: Path, rel: str, effects: list[str]):
 
 
 def apply(brief: dict, reply: str) -> tuple[list[str], list[tuple[str, str]]]:
-    ws = Path(brief["workspace"])
+    # resolved once: every check and every write below use this symlink-free path, and write_nofollow walks it from
+    # "/" with O_NOFOLLOW, so an ancestor symlink swapped after the check cannot redirect a write (GPT review of e761da9)
+    ws = Path(os.path.realpath(brief["workspace"]))
     written, discarded = [], []
     for rel, body in parse(reply):
         prob = path_problem(ws, rel, brief["permittedEffects"])
@@ -73,13 +76,30 @@ def apply(brief: dict, reply: str) -> tuple[list[str], list[tuple[str, str]]]:
     return written, discarded
 
 
+def _open_dir_nofollow(path: Path, nofollow: int) -> int:
+    """A descriptor of the absolute directory path, opened from "/" one component at a time without following any
+    symlink, so no ancestor of the workspace can be a symlink either."""
+    if not os.path.isabs(path):
+        raise OSError(0, "workspace path is not absolute")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for comp in Path(path).parts[1:]:
+            nfd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | nofollow, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def write_nofollow(ws: Path, rel: str, data: bytes) -> None:
     """Create or replace ws/rel without following any symlink at any component."""
     nofollow = getattr(os, "O_NOFOLLOW", None)
     if nofollow is None or not {os.open, os.rename, os.stat, os.unlink} <= os.supports_dir_fd:
         raise OSError(0, "no O_NOFOLLOW / dir_fd support on this platform: refusing to write")
     parts = rel.split("/")
-    fd = os.open(ws, os.O_RDONLY | os.O_DIRECTORY | nofollow)
+    fd = _open_dir_nofollow(ws, nofollow)
     try:
         for comp in parts[:-1]:
             try:

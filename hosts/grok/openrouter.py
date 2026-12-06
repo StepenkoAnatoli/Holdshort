@@ -17,11 +17,12 @@ Reserve-check-append is one transaction under an exclusive fcntl.flock on <ledge
 flock the module refuses (fail closed). A reservation is written before each real call at its
 worst case (prompt upper bound x input price + max_tokens x output price, both x PRICE_MARGIN)
 and settled after. The bound price is the dearest of the listed price, every xAI endpoint's price and every
-conditional tier (pricing overrides: long-context or time-of-day), whatever the tier's condition; an override
-that cannot be read refuses. An unsettled reservation counts at its worst case forever (a killed child can
+conditional tier (pricing overrides: long-context or time-of-day), whatever the tier's condition, input_cache_write
+counting as input and internal_reasoning as output; a fixed per-request charge ("request-usd" from pricing.request)
+is added to the worst case and to the token-priced settlement. A price field or override that cannot be read refuses. An unsettled reservation counts at its worst case forever (a killed child can
 only over-count). Settlement never undercounts: missing, malformed or contradictory usage, any
 HTTP error, a transport error, or a reply whose model or provider is not the requested one
-settles at the worst case; otherwise the cost is the larger of the reported usage.cost and
+settles at the worst case (a mismatched reply whose own usage proves more settles at that); otherwise the cost is the larger of the reported usage.cost and
 tokens x the bound price (reasoning tokens beyond completion_tokens are added).
 HARD_CAP_USD and STOP_AT_USD are ceilings no policy or argument can raise, and they bound the spend recorded in ONE
 ledger. The ledger functions take a path, so they hold for a user only when every real call uses that user's one
@@ -125,18 +126,45 @@ def key_status() -> dict:
     return {k: d.get(k) for k in ("limit", "limit_remaining", "usage", "usage_daily", "usage_weekly", "usage_monthly", "limit_reset")}
 
 
-def _override_rates(pricing: dict) -> tuple[list[float], list[float]]:
-    """Every conditional tier's per-token prompt and completion price (GPT review F1).
+def _usd(pricing: dict, key: str) -> float:
+    """One OpenRouter price field as a finite non-negative float; a missing field is 0 (ValueError otherwise)."""
+    v = pricing.get(key) if isinstance(pricing, dict) else None
+    if v is None:
+        return 0.0
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+        raise ValueError(f"price {key} {v!r} is not a number")
+    f = float(v)
+    if not math.isfinite(f) or f < 0:
+        raise ValueError(f"price {key} {v!r} is not a finite non-negative price")
+    return f
+
+
+def _bound_rates(pricing: dict) -> tuple[list[float], list[float], list[float]]:
+    """(input, output, per-request) USD prices of one pricing object, every tier and dimension a text call can incur.
+
+    Input: prompt, input_cache_read and input_cache_write (a cached token can be billed at either cache rate, which
+    may exceed the prompt rate; GPT review of e761da9). Output: completion and internal_reasoning. Per request: request (a fixed charge per call; GPT review of de8987a). Text-only calls send no
+    image and use no web search, so those dimensions cannot be charged (validate_messages refuses non-text content)."""
+    ins = [_usd(pricing, "prompt"), _usd(pricing, "input_cache_read"), _usd(pricing, "input_cache_write")]
+    outs = [_usd(pricing, "completion"), _usd(pricing, "internal_reasoning")]
+    reqs = [_usd(pricing, "request")]
+    oi, oo, orq = _override_rates(pricing)
+    return ins + oi, outs + oo, reqs + orq
+
+
+def _override_rates(pricing: dict) -> tuple[list[float], list[float], list[float]]:
+    """Every conditional tier's per-token prompt and completion price and per-request price (GPT review F1).
 
     OpenRouter can charge a dearer tier above a prompt-token threshold or at certain UTC times. The bound takes the
     dearest tier whatever its condition, so the reservation covers it. An override that cannot be read fails closed."""
     ov = pricing.get("overrides") if isinstance(pricing, dict) else None
     if ov is None or ov == [] or ov == {}:
-        return [], []
-    ins, outs = [], []
+        return [], [], []
+    ins, outs, reqs = [], [], []
     for o in (ov if isinstance(ov, list) else [ov]):
         found = False
-        for key, acc in (("prompt", ins), ("completion", outs)):
+        for key, acc in (("prompt", ins), ("input_cache_read", ins), ("input_cache_write", ins), ("completion", outs),
+                         ("internal_reasoning", outs), ("request", reqs)):
             if isinstance(o, dict) and key in o:
                 v = float(o[key])
                 if not math.isfinite(v) or v < 0:
@@ -144,8 +172,8 @@ def _override_rates(pricing: dict) -> tuple[list[float], list[float]]:
                 acc.append(v)
                 found = True
         if not found:
-            raise ValueError("a price override names no prompt or completion price; the bound cannot be established")
-    return ins, outs
+            raise ValueError("a price override names no price this bound reads; the bound cannot be established")
+    return ins, outs, reqs
 
 
 def live_prices(model_ids: list[str]) -> dict:
@@ -158,19 +186,20 @@ def live_prices(model_ids: list[str]) -> dict:
             raise ValueError(f"model {mid} not listed by OpenRouter")
         p = m["pricing"]
         listed_in, listed_out = float(p["prompt"]) * 1e6, float(p["completion"]) * 1e6
-        tier_in, tier_out = _override_rates(p)
+        all_in, all_out, all_req = _bound_rates(p)
         eps = _get_json(f"/models/{mid}/endpoints", auth=False)["data"]["endpoints"]
         xai = [e for e in eps if str(e.get("tag", "")).split("/")[0] in PROVIDER_ONLY]
         if not xai:
             raise ValueError(f"model {mid} has no xAI endpoint")
         for e in xai:
-            ei, eo = _override_rates(e["pricing"])
-            tier_in, tier_out = tier_in + ei, tier_out + eo
-        max_in = max([float(e["pricing"]["prompt"]) for e in xai] + tier_in) * 1e6
-        max_out = max([float(e["pricing"]["completion"]) for e in xai] + tier_out) * 1e6
+            ei, eo, er = _bound_rates(e["pricing"])
+            all_in, all_out, all_req = all_in + ei, all_out + eo, all_req + er
+        max_in = max([float(e["pricing"]["prompt"]) for e in xai] + all_in) * 1e6
+        max_out = max([float(e["pricing"]["completion"]) for e in xai] + all_out) * 1e6
         out[mid] = {
             "input-per-mtok": round(max(listed_in, max_in), 6),
             "output-per-mtok": round(max(listed_out, max_out), 6),
+            "request-usd": max(all_req),
             "listed-input-per-mtok": round(listed_in, 6),
             "listed-output-per-mtok": round(listed_out, 6),
             "xai-endpoints": sorted(str(e.get("tag")) for e in xai),
@@ -202,6 +231,7 @@ def snapshot_problem(prices: dict, model: str, now: datetime.datetime | None = N
         return f"price snapshot older than {PRICE_MAX_AGE_S // 3600} h (fetched-at {prices['fetched-at']})"
     try:
         _rate(prices.get(model), "input-per-mtok"), _rate(prices.get(model), "output-per-mtok")
+        _request_micro(prices.get(model))
     except BudgetError as exc:
         return f"{model}: {exc}"
     return None
@@ -219,6 +249,12 @@ def live_price_problem(model: str, snapshot_price: dict):
                 return f"live {k} {live[k]} exceeds the policy snapshot {snapshot_price[k]} (price changed; regenerate the policy)"
         except BudgetError as exc:
             return f"live price unusable: {exc}"
+    try:
+        if _request_micro(live) > _request_micro(snapshot_price):
+            return (f"live request-usd {live.get('request-usd')} exceeds the policy snapshot "
+                    f"{snapshot_price.get('request-usd', 0)} (price changed; regenerate the policy)")
+    except BudgetError as exc:
+        return f"live price unusable: {exc}"
     return None
 
 
@@ -226,13 +262,22 @@ def _ceil(d: Decimal) -> int:
     return int(d.to_integral_value(rounding=ROUND_CEILING))
 
 
+def _request_micro(price: dict) -> Decimal:
+    """The fixed per-request charge in microdollars ("request-usd"; absent means 0, never a bool or a string)."""
+    v = price.get("request-usd", 0) if isinstance(price, dict) else None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+        raise BudgetError("price request-usd unknown or negative")
+    return Decimal(str(v)) * MICRO
+
+
 def worst_case_micro(prompt_est: int, max_tokens: int, price: dict) -> int:
-    return _ceil((Decimal(prompt_est) * _rate(price, "input-per-mtok") + Decimal(max_tokens) * _rate(price, "output-per-mtok"))
-                 * PRICE_MARGIN)
+    return _ceil((Decimal(prompt_est) * _rate(price, "input-per-mtok") + Decimal(max_tokens) * _rate(price, "output-per-mtok")
+                  + _request_micro(price)) * PRICE_MARGIN)
 
 
 def max_tokens_within(budget_micro: int, prompt_est: int, price: dict) -> int:
-    left = Decimal(budget_micro) - Decimal(_ceil(Decimal(prompt_est) * _rate(price, "input-per-mtok") * PRICE_MARGIN))
+    left = Decimal(budget_micro) - Decimal(_ceil((Decimal(prompt_est) * _rate(price, "input-per-mtok") + _request_micro(price))
+                                                 * PRICE_MARGIN))
     if left <= 0:
         return 0
     n = int((left / (_rate(price, "output-per-mtok") * PRICE_MARGIN)).to_integral_value(rounding=ROUND_FLOOR))
@@ -552,31 +597,45 @@ def _count(v):
     return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
 
 
-def settlement(status, parsed, price: dict, worst_micro: int, max_tokens: int, identity_ok: bool):
-    """(cost_micro, source): never below what the reply proves was used; unknown => worst case."""
-    if status != 200 or not isinstance(parsed, dict):
-        return worst_micro, f"HTTP {status} or unreadable reply: kept at worst case"
-    if not identity_ok:
-        return worst_micro, "model or provider is not the requested one: kept at worst case"
+def _proven_cost(parsed: dict, price: dict):
+    """(cost_micro, source) the reply's usage proves, or (None, why) when usage is missing or unreadable."""
     usage = parsed.get("usage")
     if not isinstance(usage, dict):
-        return worst_micro, "usage missing: kept at worst case"
+        return None, "usage missing"
     pt, ct = _count(usage.get("prompt_tokens")), _count(usage.get("completion_tokens"))
     rt = _count((usage.get("completion_tokens_details") or {}).get("reasoning_tokens")) if isinstance(
         usage.get("completion_tokens_details") or {}, dict) else None
     if pt is None or ct is None:
-        return worst_micro, "usage token counts missing or invalid: kept at worst case"
+        return None, "usage token counts missing or invalid"
     out_tokens = ct + rt if rt is not None and rt > ct else ct
-    computed = _ceil(Decimal(pt) * _rate(price, "input-per-mtok") + Decimal(out_tokens) * _rate(price, "output-per-mtok"))
+    computed = _ceil(Decimal(pt) * _rate(price, "input-per-mtok") + Decimal(out_tokens) * _rate(price, "output-per-mtok")
+                     + _request_micro(price))
     rep = usage.get("cost")
     if rep is not None and (isinstance(rep, bool) or not isinstance(rep, (int, float)) or not math.isfinite(rep) or rep < 0):
-        return worst_micro, "usage.cost invalid: kept at worst case"
+        return None, "usage.cost invalid"
     reported = usd_to_micro(rep) if rep is not None else None
     if reported is None:
         return computed, "tokens x bound price (no usage.cost)"
     if reported >= computed:
         return reported, "usage.cost"
     return computed, "tokens x bound price (usage.cost was lower)"
+
+
+def settlement(status, parsed, price: dict, worst_micro: int, max_tokens: int, identity_ok: bool):
+    """(cost_micro, source): never below what the reply proves was used; unknown => worst case.
+
+    A reply from another model or provider is never booked below the worst case, nor below what its own usage
+    proves: the worst case is priced for xAI, and another provider can cost more (break test of e761da9 via #191)."""
+    if status != 200 or not isinstance(parsed, dict):
+        return worst_micro, f"HTTP {status} or unreadable reply: kept at worst case"
+    proven, why = _proven_cost(parsed, price)
+    if not identity_ok:
+        if proven is not None and proven > worst_micro:
+            return proven, f"model or provider is not the requested one: {why}, above the worst case"
+        return worst_micro, "model or provider is not the requested one: kept at worst case"
+    if proven is None:
+        return worst_micro, f"{why}: kept at worst case"
+    return proven, why
 
 
 def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str, label: str,
@@ -620,6 +679,7 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     except (OSError, ValueError, http.client.HTTPException) as exc:  # IncompleteRead, BadStatusLine are not OSError
         error = f"{type(exc).__name__}: {exc}"
     error = _redact(error)
+    parsed = _redact_key(parsed)  # a reply echoing the key never reaches response.json (GPT review of e761da9)
     p = parsed if isinstance(parsed, dict) else {}
     identity_ok = status == 200 and p.get("model") == body["model"] and p.get("provider") == expected_provider
     cost, source = settlement(status, parsed, price, worst, mt, identity_ok)
@@ -649,6 +709,21 @@ def _redact(text: str | None) -> str | None:
     if key:
         text = text.replace(key, "[REDACTED]")
     return re.sub(r"(?i)(bearer\s+)(?!\[REDACTED\])\S+", r"\1[REDACTED]", text)
+
+
+def _redact_key(obj):
+    """obj with every occurrence of the exact key removed from its strings. Only the key itself: a successful reply is
+    model output, and text that merely says "Bearer" (code that builds a header) must stay as written."""
+    key = os.environ.get(KEY_ENV, "").strip()
+    if not key:
+        return obj
+    if isinstance(obj, str):
+        return obj.replace(key, "[REDACTED]")
+    if isinstance(obj, list):
+        return [_redact_key(v) for v in obj]
+    if isinstance(obj, dict):
+        return {_redact_key(k): _redact_key(v) for k, v in obj.items()}
+    return obj
 
 
 def _log(path: Path, entry: dict) -> None:

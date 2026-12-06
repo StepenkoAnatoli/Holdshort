@@ -927,5 +927,160 @@ class GPT1_ReviewOfF07cc92(Base):
                 f.unlink()
 
 
+class GPT2_ReviewOfDe8987a(Base):
+    """GPT review of de8987a: a per-request charge (pricing.request) was not in the reservation."""
+
+    def models_api(self, model_pricing, endpoint_pricing):
+        def get_json(path, auth, timeout=30):
+            if path == "/models":
+                return {"data": [{"id": MODEL, "pricing": model_pricing}]}
+            return {"data": {"endpoints": [{"tag": "xai", "pricing": endpoint_pricing}]}}
+        return get_json
+
+    def test_g5_a_request_charge_is_part_of_the_bound(self):
+        OR = load("openrouter.py")
+        base = {"prompt": "0.000001", "completion": "0.000002", "request": "0", "image": "0"}
+        for label, mp, ep in (("model", dict(base, request="0.10"), base), ("endpoint", base, dict(base, request="0.10")),
+                              ("override", dict(base, overrides=[{"request": "0.10"}]), base)):
+            with self.subTest(label):
+                OR._get_json = self.models_api(mp, ep)
+                got = OR.live_prices([MODEL])[MODEL]
+                self.assertEqual(got.get("request-usd"), 0.1)
+                self.assertGreaterEqual(OR.worst_case_micro(2100, 2000, got), 125_000,
+                                        "a $0.10 per-request charge is not in the worst case")
+
+    def test_g5_dearer_reasoning_or_cache_write_prices_raise_the_bound(self):
+        OR = load("openrouter.py")
+        base = {"prompt": "0.000001", "completion": "0.000002"}
+        OR._get_json = self.models_api(dict(base, internal_reasoning="0.000009", input_cache_write="0.000003"), base)
+        got = OR.live_prices([MODEL])[MODEL]
+        self.assertEqual((got["input-per-mtok"], got["output-per-mtok"]), (3.0, 9.0))
+
+    def test_g5_an_unreadable_request_charge_fails_closed(self):
+        OR = load("openrouter.py")
+        for bad in ("nan", "-1", "x", [1]):
+            with self.subTest(bad=bad):
+                OR._get_json = self.models_api({"prompt": "0.000001", "completion": "0.000002", "request": bad},
+                                               {"prompt": "0.000001", "completion": "0.000002"})
+                with self.assertRaises((ValueError, TypeError)):
+                    OR.live_prices([MODEL])
+        for bad in (-1, float("nan"), True, "0.1"):
+            with self.subTest(snapshot=bad):
+                with self.assertRaises(OR.BudgetError):
+                    OR.worst_case_micro(10, 10, dict(PRICE, **{"request-usd": bad}))
+
+    def test_g5_a_live_request_charge_above_the_snapshot_refuses(self):
+        OR = load("openrouter.py")
+        OR.live_prices = lambda ids: {MODEL: dict(PRICE, **{"request-usd": 0.1})}
+        self.assertIn("request-usd", OR.live_price_problem(MODEL, dict(PRICE)) or "")
+        self.assertIsNone(OR.live_price_problem(MODEL, dict(PRICE, **{"request-usd": 0.1})))
+
+    def test_g5_chat_reserves_and_settles_the_request_charge(self):
+        OR = load("openrouter.py")
+        price = dict(PRICE, **{"request-usd": 0.1})
+        usage = {"prompt_tokens": 10, "completion_tokens": 10}          # no usage.cost: tokens x price
+        OR.OPENER_FACTORY = Recorder(payload=reply(usage=usage)).factory
+        r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, price,
+                    ledger=self.spend, request_log=self.log, kind="t", label="t")
+        self.assertGreaterEqual(r["worst-case-micro"], 125_000)
+        self.assertGreaterEqual(r["cost-micro"], 100_000, "settlement left out the request charge")
+        self.assertLessEqual(r["cost-micro"], r["worst-case-micro"])
+
+
+class BT191_SettleOnIdentityMismatch(Base):
+    """#191's break test on e761da9: a wrong model or provider settled at the xAI worst case even when the reply's
+    usage proved a higher cost."""
+
+    PRICE = {"input-per-mtok": 3, "output-per-mtok": 15}
+
+    def test_bt191_a_mismatched_reply_settles_at_no_less_than_its_proven_cost(self):
+        OR = load("openrouter.py")
+        usage = {"prompt_tokens": 1000, "completion_tokens": 100, "cost": 5.0}
+        cost, src = OR.settlement(200, {"usage": usage}, self.PRICE, 5625, 100, False)
+        self.assertEqual(cost, 5_000_000, src)
+        self.assertIn("not the requested one", src)
+        # tokens x price above the worst case, no usage.cost
+        cost, _ = OR.settlement(200, {"usage": {"prompt_tokens": 10_000, "completion_tokens": 0}}, self.PRICE, 5625, 100,
+                                False)
+        self.assertEqual(cost, 30_000)
+
+    def test_bt191_a_mismatched_reply_never_settles_below_the_worst_case(self):
+        OR = load("openrouter.py")
+        for usage in ({"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.000001}, None, {"cost": "x"},
+                      {"prompt_tokens": 1, "completion_tokens": 1, "cost": float("nan")}, {"prompt_tokens": -1}):
+            with self.subTest(usage=usage):
+                doc = {} if usage is None else {"usage": usage}
+                cost, src = OR.settlement(200, doc, self.PRICE, 5625, 100, False)
+                self.assertEqual(cost, 5625, src)
+
+    def test_bt191_chat_books_a_dearer_mismatched_reply_at_its_reported_cost(self):
+        OR = load("openrouter.py")
+        doc = reply(provider="SomeoneElse", usage={"prompt_tokens": 10, "completion_tokens": 10, "cost": 2.0})
+        OR.OPENER_FACTORY = Recorder(payload=doc).factory
+        r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                    ledger=self.spend, request_log=self.log, kind="t", label="t")
+        self.assertFalse(r["identity-ok"])
+        self.assertEqual(r["cost-micro"], 2_000_000)
+        self.assertEqual(OR.spent_micro(self.spend), 2_000_000)
+
+
+class GPT3_ReviewOfE761da9(Base):
+    """GPT review of e761da9 (code unchanged at b4023f9): cache-read price, workspace-ancestor symlink swap,
+    a key echoed in a successful reply."""
+
+    def models_api(self, model_pricing, endpoint_pricing):
+        def get_json(path, auth, timeout=30):
+            if path == "/models":
+                return {"data": [{"id": MODEL, "pricing": model_pricing}]}
+            return {"data": {"endpoints": [{"tag": "xai", "pricing": endpoint_pricing}]}}
+        return get_json
+
+    def test_g6_cache_read_and_every_dimension_of_an_override_raise_the_bound(self):
+        OR = load("openrouter.py")
+        base = {"prompt": "0.000001", "completion": "0.000002"}
+        for label, mp in (("cache read", dict(base, input_cache_read="0.00002")),
+                          ("override cache read", dict(base, overrides=[{"input_cache_read": "0.00002"}])),
+                          ("override cache write", dict(base, overrides=[{"input_cache_write": "0.00002"}]))):
+            with self.subTest(label):
+                OR._get_json = self.models_api(mp, base)
+                self.assertEqual(OR.live_prices([MODEL])[MODEL]["input-per-mtok"], 20.0)
+        OR._get_json = self.models_api(dict(base, overrides=[{"internal_reasoning": "0.00003"}]), base)
+        self.assertEqual(OR.live_prices([MODEL])[MODEL]["output-per-mtok"], 30.0)
+        OR._get_json = self.models_api(dict(base, input_cache_read="nan"), base)
+        with self.assertRaises(ValueError):
+            OR.live_prices([MODEL])
+
+    def test_g7_an_ancestor_symlink_swapped_after_the_check_cannot_redirect_the_write(self):
+        A = load("apply_files.py")
+        real, other = self.dir / "real", self.dir / "other"
+        for d in (real, other):
+            (d / "ws" / "txncli").mkdir(parents=True)
+        link = self.dir / "link"
+        link.symlink_to(real)
+        orig = A.path_problem
+
+        def swapping(ws, rel, effects):
+            prob = orig(ws, rel, effects)
+            link.unlink()
+            link.symlink_to(other)
+            return prob
+        A.path_problem = swapping
+        written, discarded = A.apply(self.brief(workspace=str(link / "ws")), "=== FILE: txncli/a.py ===\nx = 1\n=== END FILE ===\n")
+        self.assertEqual(list((other / "ws" / "txncli").iterdir()), [], "the write followed the swapped ancestor symlink")
+        self.assertEqual(written, ["txncli/a.py"])
+        self.assertTrue((real / "ws" / "txncli" / "a.py").is_file())
+
+    def test_g8_a_key_echoed_in_a_successful_reply_is_not_returned(self):
+        OR = load("openrouter.py")
+        code = 'headers = {"Authorization": "Bearer " + token}'
+        doc = reply(content=f"=== FILE: txncli/a.py ===\nkey = '{DUMMY}'\n{code}\n=== END FILE ===")
+        OR.OPENER_FACTORY = Recorder(payload=doc).factory
+        r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                    ledger=self.spend, request_log=self.log, kind="t", label="t")
+        text = json.dumps(r)
+        self.assertNotIn(DUMMY, text, "the key reached the returned result (response.json)")
+        self.assertIn(code, OR.content_of(r["response"]), "model code that merely says Bearer was altered")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

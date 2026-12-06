@@ -19,7 +19,8 @@ opt-in OpenRouter real mode described below.
   `openrouter` and `xai`, and `OPENROUTER_API_KEY` in the environment (read in
   Python only, never printed or logged; request logs say `Bearer [REDACTED]`,
   and an error body that echoes the key or a bearer token is redacted before it
-  reaches the ledger, the log or the response file).
+  reaches the ledger, the log or the response file; the exact key is also removed
+  from a successful reply before it is returned or written).
   The watchdog `--timeout` defaults to, and
   must be at least, 330 s (`chat()` waits up to 300 s for a reply). Redirects are
   never followed (the key stays on openrouter.ai). Every mock-mode check still applies. In
@@ -73,7 +74,11 @@ opt-in OpenRouter real mode described below.
     - it rebuilds the payload and requires it to match the authorized sha256;
     - it takes the price and stop-at from the policy, never from arguments.
   - **Money.** Amounts are integer microdollars (Decimal, rounded up).
-    - Worst cases assume prices 25% above the bound.
+    - Worst cases assume prices 25% above the bound. The bound covers every
+      price tier, the cache-read and cache-write input prices, the
+      internal-reasoning output price and any fixed per-request charge
+      (`pricing.request`), which is
+      also part of the worst case and of a token-priced settlement.
     - The policy's price snapshot must be under 24 h old, and a live price
       fetched just before dispatch must not exceed it. If either cannot be
       established, the dispatch is refused.
@@ -91,6 +96,11 @@ opt-in OpenRouter real mode described below.
       settles at the worst case.
     - Otherwise the cost is the larger of `usage.cost` and tokens × price,
       with reasoning tokens beyond `completion_tokens` added.
+    - Open risk (owner decision): the worst case assumes `max_tokens` caps
+      reasoning plus visible output for xAI models through OpenRouter.
+      OpenRouter documents this for "most providers"; it is not yet confirmed
+      for xAI. A reply that used more is still settled at its full reported
+      cost, but that one call can pass its reservation.
     - A wrong-identity HTTP 200 is not a successful dispatch; its content goes
       to `response-content.UNVERIFIED.txt`.
     - A reply cut off at `max_tokens` (`finish_reason: "length"`) is not a
@@ -111,11 +121,13 @@ opt-in OpenRouter real mode described below.
     `O_NOFOLLOW` at every component, so a symlink swapped in after the check
     cannot redirect a write outside the workspace. Each file is written to a new
     temporary file and renamed over the name, so a hard link to a file outside
-    the workspace is replaced, never written through.
+    the workspace is replaced, never written through. The workspace path is
+    resolved once and opened from `/` without following any symlink, so a
+    symlinked ancestor swapped after the check cannot redirect a write.
 - **Real-run helpers (operator tools, not run by the regression gate):**
   - `openrouter_run_policy.py`: writes an untracked run policy outside the
     repo. It holds live prices (the dearest xAI endpoint as the bound, conditional
-    tiers such as long-context prices included, with a
+    tiers such as long-context prices and any fixed per-request charge included, with a
     fetched-at stamp), profiles that get the category only when that
     calibration says `smoke-qualified` (`qualification-level` records it),
     authorization text supplied by the operator, and the remaining budget as
