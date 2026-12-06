@@ -72,8 +72,9 @@ def shown(text) -> str:
     """Text safe to print on one line: every non-printable character (line and paragraph separators, CR,
     NEL, escape and other controls, lone surrogates) as its Python escape, so brief or policy text cannot
     forge an output line or drive the terminal."""
-    return "".join(ch if ch.isprintable() else ch.encode("unicode_escape", "backslashreplace").decode("ascii")
-                   for ch in str(text))
+    # the backslash itself is doubled too (as route.shown()), so a literal "\\n" never reads like an escaped newline
+    return "".join("\\\\" if ch == "\\" else ch if ch.isprintable()
+                   else ch.encode("unicode_escape", "backslashreplace").decode("ascii") for ch in str(text))
 
 
 def canonical(obj) -> str:

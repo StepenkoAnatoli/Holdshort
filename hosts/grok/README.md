@@ -92,9 +92,13 @@ supervision. It does not call the xAI API and does not perform live routing.
   digits (on every Python, including 3.10.0-3.10.6, which have no built-in
   limit), or a lone surrogate escape such as `"\ud800"`. At most 1 MiB + 1
   byte is ever read, whatever the file's size was a moment earlier.
-- Policy text that is printed (profile ids, notes, reasons) is shown with
-  every non-printable character escaped (`\n`, `\x1b`, `\u2028`, ...), so a
-  policy cannot start an output line of its own or forge a decision field.
+- Policy text that is printed (host, profile ids, notes, reasons) is shown with
+  every non-printable character escaped (`\n`, `\x1b`, `\u2028`, ...) and the
+  backslash itself doubled, so a policy cannot start an output line of its
+  own or forge a decision field, and a literal `\n` in policy text never reads
+  like an escaped newline.
+- A bare boolean or number, or a blank string, counts as a missing input (an
+  `"authorization": false` is no authorization: Gate 1).
 
 - `python3 hosts/grok/route.py --policy tests/fixtures/grok-FAKE/policy-FAKE-full.json
   --brief tests/fixtures/grok-FAKE/brief-general.json --decision-out /tmp/d.json`
@@ -175,7 +179,12 @@ supervision. It does not call the xAI API and does not perform live routing.
   reply) goes through `brief_route.shown()`. That function escapes every
   non-printable character (newline, CR, NEL, U+2028/9, ESC and other
   controls), so input cannot forge an output line or drive the terminal.
-  The printed Brief is ASCII JSON. The mock payload does
+  The printed Brief is ASCII JSON.
+  As in `route.py`, `shown()` also doubles a backslash, so a literal `\n`
+  never reads like an escaped newline. `dispatch.py` writes stdout and stderr
+  with `errors="backslashreplace"`, so a console that cannot encode a
+  character (cp1252) gets its escape instead of an error mid-output. Output
+  is flushed before the supervised child starts. The mock payload does
   not carry the Brief yet. Without `--brief` the output is
   unchanged.
 - `python3 hosts/grok/mock_xai.py --log mock.jsonl --port-file port`, then
