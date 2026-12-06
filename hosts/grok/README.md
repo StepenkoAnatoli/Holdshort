@@ -42,8 +42,10 @@ opt-in OpenRouter real mode described below.
   database, not `$HOME` or `$XDG_STATE_HOME`, so a changed environment cannot
   give the same user a second ledger; this works on Linux and macOS. The
   directory is created 0700 and refused when it is a symlink, not owned by the
-  user, or open to group or others (its parent `holdshort/` must not be
-  writable by group or others); the files are 0600 and never opened
+  user, or open to group or others (its parent `holdshort/`, the state root
+  `~/.local/state`, `~/.local` and the home directory must be this user's and
+  not writable by group or others; the state root and `~/.local` must not be
+  symlinks); the files are 0600 and never opened
   through a symlink. An existing ledger, head, lock, replay or request-log file
   that group or others can read or write is refused (chmod 600 it).
   - `--spend-ledger` and `--ledger` may be left out in real mode. When given,
@@ -55,7 +57,8 @@ opt-in OpenRouter real mode described below.
     replay or authorization ledger or their locks, which are refused under any
     name: another spelling, a symlink or a hard link (compared by device and
     inode); the opened log file is checked again before every write.
-  - A ledger failure while settling after the request has gone out is not a
+  - A ledger or filesystem failure (a full disk included) while settling after
+    the request has gone out is not a
     refusal: the reply is kept, the reservation stays at its worst case, and
     the dispatch is reported as not settled (exit 5). The mock keeps a caller-chosen `--ledger` (required
     there); it spends nothing.

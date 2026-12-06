@@ -366,6 +366,20 @@ def ensure_state_dir() -> Path:
     d = state_dir()
     try:
         d.parent.parent.mkdir(parents=True, exist_ok=True)
+        # whoever can write to a directory can rename what is in it: every directory the ledger hangs from must be
+        # this user's and not writable by group or others, or another user could move holdshort/ away and start a
+        # fresh ledger (GPT review of da52177, F1). The state root (~/.local/state) and ~/.local are checked without
+        # following a symlink; the home directory itself is checked through it (a symlinked home is common).
+        ancestors = [d.parent.parent] if TEST_STATE_ROOT is not None else [d.parent.parent.parent, d.parent.parent]
+        if TEST_STATE_ROOT is None:
+            st = os.stat(d.parent.parent.parent.parent)
+            if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) & 0o022:
+                raise LedgerError(f"home directory {d.parent.parent.parent.parent} is not this user's or is writable by "
+                                  "group or others; real mode fails closed")
+        for p in ancestors:
+            prob = _own_dir_problem(p, False)
+            if prob:
+                raise LedgerError(f"per-user state directory unusable: {prob}; real mode fails closed")
         for p, private in ((d.parent, False), (d, True)):
             try:
                 os.mkdir(p, 0o700)
@@ -754,7 +768,7 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     settled = True
     try:
         settle(ledger, call_id, cost, meta)
-    except LedgerError as exc:
+    except (LedgerError, OSError) as exc:  # OSError too: a full disk must not lose a paid reply (GPT on da52177, F2)
         # the request has gone out: this is not a refusal. The reservation stays at its worst case; the reply is kept
         settled = False
         error = f"{error}; " if error else ""
