@@ -219,6 +219,9 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
         return None, None, "decision hash does not match the current brief, policy and decision (tampered, substituted or stale)"
     if br.canonical(given) != br.canonical(fresh):
         return None, None, "decision differs from a fresh decision on the current brief and policy (stale or tampered)"
+    if given.get("human-gate") in ("review-before-dispatch", "approval-required"):
+        return None, None, (f"HumanGate {given['human-gate']} was requested by the user: a human must approve "
+                            "before dispatch, and this dispatcher has no approval step")
     # the brief's "now" keeps the decision deterministic; freshness and the deadline are judged at the real time
     real_now = datetime.datetime.now(datetime.timezone.utc)
     live = br.decide(brief, policy, now=real_now)
@@ -228,7 +231,10 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
         return None, None, f"at the real time {stamp} the brief and policy decide blocked: Gate {f['gate']} ({f['name']}): {f['reason']}"
     if live["profile"] != given["profile"]:
         return None, None, f"at the real time {stamp} the decision would pick {live['profile']}, not {given['profile']} (stale)"
-    used = _ledger_has(args.ledger, given["decision-sha256"])
+    try:
+        used = _ledger_has(args.ledger, given["decision-sha256"])
+    except (OSError, UnicodeError) as exc:
+        return None, None, f"ledger unusable: {args.ledger}: {exc}"
     if used and not child:
         return None, None, f"decision {given['decision-sha256']} was already used (replay refused)"
     if child and not used:
@@ -451,6 +457,11 @@ def child_verify(auth_path: Path):
         return (*none, f"authorization unusable: {type(exc).__name__}: {exc}")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # never follow a redirect: the next hop would bypass loopback_problem()
+
+
 def send_child(argv) -> int:
     if len(argv) != 2 or argv[0] != "--send-child":
         print("REFUSED in child: the child accepts exactly --send-child <auth.json> from a dispatching parent", file=sys.stderr)
@@ -473,7 +484,7 @@ def send_child(argv) -> int:
         return 0 if r["status"] == 200 and r["identity-ok"] else 5
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never via a proxy
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy
     try:
         with opener.open(req, timeout=10) as resp:
             data = resp.read(1024 * 1024)
