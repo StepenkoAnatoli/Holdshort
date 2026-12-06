@@ -100,26 +100,35 @@ also take `--now <iso>`. `dispatch` requires `--project-stop <json>` and takes `
 
 Exit codes: 0 done; 2 invalid input, including a `now` earlier than the task's latest ledger event (the task clock
 is monotonic), a `difficultyTier` below the floor under an enforced policy, and a usage reading `usage` refuses; 3 refused; 4 ledger integrity (an unparseable or non-§10.5 line,
-a seq gap, or a last line with no trailing newline; the same for an unparseable or unterminated `usage.jsonl`), a write
-or append that failed, and a trace lock that could not be taken or released (below).
+a seq gap, or a last line with no trailing newline; the same for an unparseable or unterminated `usage.jsonl`; either file
+standing and unreadable, such as a folder of that name), a write or append that failed, and a trace lock that could not
+be taken or released (below).
 The adapter refuses to append to a ledger it cannot read; it never skips a line. An append that fails (a full disk,
 a ledger it cannot write) is exit 4 and leaves `ledger.jsonl` or `usage.jsonl` as it was: a part-written line is cut
-off when everything after the old end is that line's own beginning, and a file the append created is removed even when
-nothing reached it (so a line another run appended meanwhile is never cut; when the line cannot be cut off, the message
-says so: the file may end with part of the line, which the next run refuses, or with all of it, a record that stands),
-and the decision or Outcome file written with that line is removed again, so no file stands without its ledger
-line and the same command can run again; if the removal fails too, the message names the file to remove. A file is
+off when the file still begins with all it held and everything after is that line's own beginning, and a file the append
+created is removed even when nothing reached it (so a line another run appended meanwhile is never cut). The file is then
+read back, and is called restored only when it is byte for byte what it held, or absent as it was; only then is the
+decision or Outcome file written with that line removed again, so no file stands without its ledger line and the same
+command can run again (if the removal fails too, the message names the file to remove). When the whole line was written
+and could not be cut off, the message says it stands, and the decision or Outcome file is kept with it. When the file
+could not be restored or read back, the message says so and the decision or Outcome file is kept: the file may end with
+part of the line, which the next run refuses, or with all of it, and the lead removes the decision or Outcome file only
+if no whole ledger line records it. A file is
 written whole or not at all: a decision or Outcome file whose own write or close fails (a full disk, a file size limit)
 is removed again, exit 4, and `qualification-stats.json` is written beside itself and renamed over, so a failed write
 leaves it as it was. Any failure before the append (a folder that cannot be made, a decision or Outcome file that cannot
-be created, the ledger's size) is exit 4 the same way, and so is a trace folder the lock cannot make. One run
+be created, the ledger's read) is exit 4 the same way, and so is a trace folder the lock cannot make: the folders made
+for it before the failure are removed again, and one that cannot be is named. One run
 at a time holds a trace: every command creates `route.lock` in the trace folder (exclusively) before it reads the trace
 and removes it after its last write, so two runs never read the same ledger and append the same seq. A run that meets
-the lock waits up to 10 s, then refuses (exit 4) and writes nothing. A run killed while holding it leaves it, and every
+the lock waits up to 10 s, then refuses (exit 4) and writes nothing; it takes no lock once its wait is over, even one
+released during a pause that ended late. A run killed while holding it leaves it, and every
 later run refuses, naming the lock's pid, command and start time, until the lead removes it once no run is in progress.
-A run killed after creating a decision or Outcome file and before appending its line leaves that file too, and `rate`
-killed between writing its copy of `qualification-stats.json` and renaming it leaves `qualification-stats.json.<pid>.tmp`:
-the next run refuses to overwrite such a file (exit 4), and the lead removes it (no ledger line names it).
+A run killed after creating a decision or Outcome file and before appending its line leaves that file too: the next run
+that records the same seq of that task refuses to overwrite it (exit 4), and the lead removes it (no ledger line names
+it). `rate` killed between writing its copy of `qualification-stats.json` and renaming it leaves
+`qualification-stats.json.<pid>.tmp` beside it: a later `rate` refuses it only when it runs under the same pid (exit 4),
+and otherwise the copy stays, unread, until the lead removes it.
 Never remove `route.lock` while a run may hold it: that lets two runs write the trace. The lock holds the run's pid,
 command, start time and an owner id, no credential-shaped line, and git ignores it (`.gitignore`), so `git clean -fd`,
 `git stash -u` and `git add -A` neither remove a lock a run holds nor commit a stale one. A run removes its lock only while
@@ -138,7 +147,7 @@ held lock (a `lockWaitMs` it passes must be a finite number of milliseconds, 0 o
 measured on a monotonic clock, so a step of the wall clock does not stretch it). When writing a
 ledger line by hand, end it with a newline: the adapter refuses an unterminated last line rather than append onto
 it, and the fix is to add the missing newline, which changes no record; a last line an append failed to finish (its
-message says the line could not be cut off) is removed instead.
+message says the file could not be restored) is removed instead.
 
 ## Enforced vs advisory in this host
 
@@ -1043,7 +1052,8 @@ key is named, so a misspelt one is refused (exit 2), and a contract for a name n
 - **`"extra-args"`**, required in every alternative, says what may follow the argv: `"none"` (nothing: the argv is the
   whole command), `"operands"` (words that are not options: none starts with `-`, none is empty and none holds
   `* ? [ ] { }`, even quoted, nor an extglob's `@(`, `+(` or `!(`, since `node --test` expands such a word itself from
-  Node 22 on and one that matches no file runs no test and exits 0; a `(` alone is no pattern),
+  Node 22 on and one that matches no file runs no test and exits 0; a `(` alone is no pattern. So a file whose name holds
+  one of them, such as `sample@(v1).mjs`, cannot be named in such a check, which then satisfies nothing: rename the file),
   `"one-or-more-operands"` (the same, and at least one) or `"any"`. An option that skips
   or narrows the run satisfies nothing where the contract admits operands only: `npm run typecheck --if-present` (exit 0
   when the script is missing), `node --test --test-name-pattern='^NEVER_MATCH$'`, `npx vitest run -t never`,

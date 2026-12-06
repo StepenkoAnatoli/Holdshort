@@ -12,7 +12,7 @@
 //       options: --trace <dir> --policy <file> --now <iso> --deviation <reason>
 // Exit: 0 done (any decided route, blocked included), 2 invalid input, 3 refused, 4 ledger integrity.
 import { createHash } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -828,11 +828,14 @@ const ledgerPath = (traceDir) => join(traceDir, 'ledger.jsonl');
 export const LOCK_NAME = 'route.lock';
 export const LOCK_WAIT_MS = 10000;
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+// null when the lock is gone (its holder released it as this run's wait ended)
 function lockHolder(path) {
   try {
     const h = JSON.parse(readFileSync(path, 'utf8'));
     if (isInt(h?.pid) && isStr(h.command) && isStr(h.since)) return `pid ${h.pid}, ${h.command}, since ${h.since}`;
-  } catch { /* described as unreadable */ }
+  } catch (e) {
+    if (e?.code === 'ENOENT') return null;
+  }
   return 'unreadable';
 }
 // the holder removes its lock when its owner id is still in it: a lock the lead removed by hand while the run held it,
@@ -849,12 +852,29 @@ function unlock(path, owner) {
     return e?.code === 'ENOENT' ? null : `could not be removed (${e?.code ?? 'error'})`;
   }
 }
-// the folders mkdirSync created for the lock (made: the first of them), removed again while empty
+// the folders mkdirSync created for the lock (made: the first of them), removed again while empty; one already gone (the
+// trace folder, removed while this run waited) is passed over
 function removeMade(dir, made) {
   if (!made) return;
   for (let d = resolve(dir); ; d = dirname(d)) {
-    try { rmdirSync(d); } catch { return; }
+    try { rmdirSync(d); } catch (e) { if (e?.code !== 'ENOENT') return; }
     if (d === resolve(made) || d === dirname(d)) return;
+  }
+}
+// mkdirSync(dir, { recursive: true }) for the lock, whole or not at all: one that fails partway, having made some of the
+// missing folders, removes them again while empty, and a folder it made that stays is named (GPT review of #193, round 9:
+// a failure after an ancestor was made said nothing is read or written and left the ancestor). The folders it would
+// make are those missing before it (a link counts as present, even dangling: it is not removed)
+function makeTraceDir(dir) {
+  const present = (d) => { try { lstatSync(d); return true; } catch { return false; } };
+  const missing = [];
+  for (let d = dir; !present(d) && dirname(d) !== d; d = dirname(d)) missing.push(d);
+  try {
+    return mkdirSync(dir, { recursive: true });
+  } catch (e) {
+    for (const d of missing) { try { rmdirSync(d); } catch { /* one that stays is named below */ } }
+    const left = missing.findLast(present);
+    throw new RouterError(4, `cannot lock the trace: its folder cannot be made (${e?.code ?? 'error'}); nothing is read or written${left ? `, but ${left} was made and could not be removed: remove it` : ''}`);
   }
 }
 function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false, again = false } = {}) {
@@ -879,12 +899,17 @@ function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false
     if (reader) return readAbsent();
     // a folder that cannot be made (a path through a file, a dangling link) is a lock not taken, exit 4 (second break
     // test: H5; before, an unexpected error with exit 1)
-    try { made = mkdirSync(traceDir, { recursive: true }); } catch (e) { throw new RouterError(4, `cannot lock the trace: its folder cannot be made (${e?.code ?? 'error'}); nothing is read or written`); }
+    made = makeTraceDir(traceDir);
   }
   const path = join(traceDir, LOCK_NAME);
   const owner = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const clock = () => performance.now();
   const deadline = clock() + waitMs;
+  const held = () => {
+    const holder = lockHolder(path);
+    if (holder === null) return new RouterError(4, `the trace was locked by another run until this run's wait was over; nothing is read or written: run the command again`);
+    return new RouterError(4, `the trace is locked by another run (${LOCK_NAME}: ${holder}); nothing is read or written. Remove ${LOCK_NAME} only if no run is in progress (a run was killed): removing a lock a run still holds lets two runs write the trace. Then run the command again`);
+  };
   let fd;
   for (;;) {
     try {
@@ -896,16 +921,23 @@ function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false
       if (e?.code === 'ENOENT' && clock() < deadline) {
         if (reader) return readAbsent();
         try {
-          made = mkdirSync(traceDir, { recursive: true }) ?? made;
-          continue;
-        } catch { /* named below, with the open's error */ }
+          made = makeTraceDir(traceDir) ?? made;
+        } catch (m) {
+          removeMade(traceDir, made);
+          throw m;
+        }
+        continue;
       }
       if (e?.code !== 'EEXIST') {
         removeMade(traceDir, made);
         throw new RouterError(4, `cannot lock the trace: ${LOCK_NAME} (${e?.code ?? 'error'}); nothing is read or written`);
       }
-      if (clock() >= deadline) throw new RouterError(4, `the trace is locked by another run (${LOCK_NAME}: ${lockHolder(path)}); nothing is read or written. Remove ${LOCK_NAME} only if no run is in progress (a run was killed): removing a lock a run still holds lets two runs write the trace. Then run the command again`);
+      if (clock() >= deadline) throw held();
+      // a pause can end late (a busy machine): the deadline is checked again before the next try, so no run takes the
+      // lock after its wait is over (GPT review of #193, round 9: a 5 ms wait whose pause took 30 ms took the lock).
+      // The first try is made whatever the wait, so a wait of 0 still takes a free lock
       pause(Math.max(1, Math.min(25, deadline - clock())));
+      if (clock() >= deadline) throw held();
     }
   }
   let failure = null;
@@ -938,10 +970,19 @@ function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false
   return result;
 }
 
+// a ledger or usage.jsonl that stands and cannot be read (a folder of that name, no permission) is refused, exit 4, as
+// an unreadable line is (GPT review of #193, round 9: a folder named ledger.jsonl was an unexpected error, exit 1)
+function readStore(path, name) {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch (e) {
+    throw new RouterError(4, `cannot read ${name} (${e?.code ?? 'error'}); refusing to read or append (${path})`);
+  }
+}
 export function readLedger(traceDir = DEFAULT_TRACE) {
   const path = ledgerPath(traceDir);
   if (!existsSync(path)) return [];
-  const text = readFileSync(path, 'utf8');
+  const text = readStore(path, 'ledger.jsonl');
   // an append onto an unterminated last line would itself write an unparseable line, repairable only by a rewrite
   // a line written by hand without its newline is a whole record; a line an append failed to finish and could not cut
   // off is not, and a newline added to it makes it unparseable (second break test: H7)
@@ -989,34 +1030,57 @@ function ledgerLine(policy, rec) {
 }
 // an append that fails leaves the file as it was (GPT review of #193, round 5): the part of the line it wrote is cut off,
 // and a file it created is removed, even when nothing reached it (second break test: H9). Only this run's own part is
-// cut: everything after the old end must be a beginning of the line, so a line another run appended meanwhile is never
-// cut. Whatever is not cut (that case, or a cut that fails) is named: the file may then end with part of the line, which
-// readLedger and readUsage refuse rather than append to, or with all of it, a record that stands (second break test: H7,
-// H8). The error says whether the file is as it was (restored). What comes before the append (its folder, the file's
-// size) fails the same way, exit 4 (GPT review of #193, round 6)
+// cut: the file must still begin with all it held and everything after must be a beginning of the line, so a line
+// another run appended meanwhile is never cut. Nothing is called restored unless the file, read back, is byte for byte
+// what it held before the append, or absent as it was (GPT review of #193, round 9: a ledger one byte shorter was
+// called restored). The error's left says what the append left: 'restored'; 'whole', the file as it was with the whole
+// line after it, a line that stands (second break test: H8); or 'uncertain', anything else, or a file that could not be
+// read back: it may end with part of the line, which readLedger and readUsage refuse rather than append to (H7). What
+// comes before the append (its folder, the file's read) fails the same way, exit 4 (GPT review of #193, round 6), and
+// leaves the file as it was
 function appendWhole(path, text) {
-  let before;
+  const name = basename(path);
+  const read = () => {
+    try { return readFileSync(path); } catch (e) { if (e?.code === 'ENOENT') return null; throw e; }
+  };
+  let original;
   try {
     mkdirSync(dirname(path), { recursive: true });
-    before = existsSync(path) ? statSync(path).size : null;
+    original = read();
   } catch (e) {
-    throw new RouterError(4, `cannot append to ${basename(path)} (${e?.code ?? 'error'})`);
+    throw Object.assign(new RouterError(4, `cannot append to ${name} (${e?.code ?? 'error'})`), { left: 'restored' });
   }
   try {
     appendFileSync(path, text);
   } catch (e) {
-    let restored = false;
-    try {
-      const tail = existsSync(path) ? readFileSync(path).subarray(before ?? 0) : null;
-      if (tail === null) restored = before === null;
-      else if (Buffer.from(text).subarray(0, tail.length).equals(tail)) {
-        if (before === null) unlinkSync(path);
-        else if (tail.length) truncateSync(path, before);
-        restored = true;
-      }
-    } catch { /* named below */ }
-    const left = restored ? '' : `; the line could not be cut off, so ${basename(path)} may end with part or all of it: check its last line before the next run`;
-    throw Object.assign(new RouterError(4, `cannot append to ${basename(path)} (${e?.code ?? 'error'})${left}`), { restored });
+    const left = undoAppend(path, read, original, Buffer.from(text));
+    const why = {
+      restored: '',
+      whole: '; the whole line was written and could not be cut off, so it stands',
+      uncertain: `; ${name} could not be restored to what it held and may end with part or all of the line: check it before the next run`
+    }[left];
+    throw Object.assign(new RouterError(4, `cannot append to ${name} (${e?.code ?? 'error'})${why}`), { left });
+  }
+}
+function undoAppend(path, read, original, line) {
+  const base = original ?? Buffer.alloc(0);
+  const asBefore = (cur) => (original === null ? cur === null : cur !== null && cur.equals(original));
+  try {
+    let cur = read();
+    if (asBefore(cur)) return 'restored';
+    const own = cur !== null && cur.length >= base.length && cur.subarray(0, base.length).equals(base)
+      && line.subarray(0, cur.length - base.length).equals(cur.subarray(base.length));
+    if (own) {
+      try {
+        if (original === null) unlinkSync(path);
+        else truncateSync(path, base.length);
+      } catch { /* read back below */ }
+      cur = read();
+      if (asBefore(cur)) return 'restored';
+    }
+    return cur !== null && cur.equals(Buffer.concat([base, line])) ? 'whole' : 'uncertain';
+  } catch {
+    return 'uncertain';
   }
 }
 function appendLine(traceDir, line) {
@@ -1064,11 +1128,13 @@ function replaceWhole(path, text) {
   }
 }
 // a decision or an Outcome file and its ledger line are one record: the file is created, then its line appended. When the
-// append fails the file is removed again, so no file stands without its line and the same command can run again (GPT
-// review of #193, round 5). The file is created with 'wx', so it is this run's own: the removal never takes another
-// run's. Any failure between the two removes it, whatever was thrown (GPT review of #193, round 6). A removal that fails
-// is named with the append's failure. An append that could not leave the ledger as it was says so, and the file is
-// removed all the same: the ledger may then hold part or all of its line (second break test: H8)
+// append fails and the ledger is as it was, the file is removed again, so no file stands without its line and the same
+// command can run again (GPT review of #193, round 5). The file is created with 'wx', so it is this run's own: the
+// removal never takes another run's. A removal that fails is named with the append's failure. The file is removed only
+// when the ledger was read back as it was (GPT review of #193, round 9: a whole line that could not be cut off left a
+// record whose file was removed, or which the lead was told to remove). When the ledger holds the whole line, the file
+// is kept with it: the record stands. When the ledger could not be restored or read back, the file is kept for the lead,
+// who removes it only if no whole line of the ledger records it
 function writeRecorded(name, path, text, traceDir, line) {
   try {
     mkdirSync(dirname(path), { recursive: true });
@@ -1080,13 +1146,14 @@ function writeRecorded(name, path, text, traceDir, line) {
     appendLine(traceDir, line);
   } catch (e) {
     const failed = e instanceof RouterError ? e.message : `cannot append to ledger.jsonl (${e?.code ?? 'error'})`;
+    if (e?.left === 'whole') throw new RouterError(4, `${failed}; ${name} is kept with it`);
+    if (e?.left !== 'restored') throw new RouterError(4, `${failed}; ${name} is kept: remove it only if no whole line of ledger.jsonl records it`);
     try {
       unlinkSync(path);
     } catch (r) {
       throw new RouterError(4, `${failed}; ${name} could not be removed (${r?.code ?? 'error'}) and stands without its ledger line: remove it, then run the command again`);
     }
-    // nothing is recorded when the append left the ledger as it was; when it could not, its message says so
-    throw new RouterError(4, `${failed}; ${name} was removed again${e?.restored === false ? '' : ', so nothing is recorded'}`);
+    throw new RouterError(4, `${failed}; ${name} was removed again, so nothing is recorded`);
   }
 }
 function appendRecord(traceDir, policy, rec) {
@@ -1115,7 +1182,7 @@ function usageConfig(policy) {
 export function readUsage(traceDir = DEFAULT_TRACE) {
   const path = usagePath(traceDir);
   if (!existsSync(path)) return [];
-  const text = readFileSync(path, 'utf8');
+  const text = readStore(path, 'usage.jsonl');
   if (text.length && !text.endsWith('\n')) throw new RouterError(4, `usage.jsonl does not end with a newline (last line unterminated); refusing to read or append (${path})`);
   const lines = text.split('\n');
   lines.pop();

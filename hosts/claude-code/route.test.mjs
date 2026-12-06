@@ -623,14 +623,17 @@ test('a decision or Outcome file never stands without its ledger line: a failed 
   rmSync(join(trace, 'decisions', 'pw-2-1.json'));
   // another run appends its whole line before this run's append fails halfway: its line is never cut. The part left has
   // no newline at its end, so the next run refuses the ledger (exit 4) rather than append to it, and nothing is lost;
-  // the message says the line could not be cut off (second break test of #193: H7, H8)
+  // the message says the ledger could not be restored (second break test of #193: H7, H8), and the decision file is kept
+  // for the lead, who removes it once no whole line records it (GPT review of #193, round 9: F2)
   const other = `${JSON.stringify(JSON.parse(ledger().trim().split('\n').pop()))}\n`;
   const kept = ledger();
   const racing = (orig) => (path, text) => { orig(path, other); orig(path, String(text).slice(0, 10)); throw fsError('ENOSPC'); };
-  assert.throws(() => withFs({ appendFileSync: racing }, () => run(req({ taskId: 'pw-4' }), { traceDir: trace })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); the line could not be cut off, so ledger.jsonl may end with part or all of it: check its last line before the next run; decision file pw-4-1.json was removed again' });
+  assert.throws(() => withFs({ appendFileSync: racing }, () => run(req({ taskId: 'pw-4' }), { traceDir: trace })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); ledger.jsonl could not be restored to what it held and may end with part or all of the line: check it before the next run; decision file pw-4-1.json is kept: remove it only if no whole line of ledger.jsonl records it' });
   assert.ok(ledger().startsWith(`${kept}${other}`), "the other run's line is kept");
+  assert.ok(existsSync(join(trace, 'decisions', 'pw-4-1.json')), 'the decision file is kept');
   assert.throws(() => readLedger(trace), { code: 4, message: /does not end with a newline/ });
   writeFileSync(join(trace, 'ledger.jsonl'), kept);
+  rmSync(join(trace, 'decisions', 'pw-4-1.json'));
   // usage.jsonl: a part-written reading is cut
   const ut = tmp();
   const reading = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };
@@ -723,15 +726,18 @@ test('a file the adapter writes is written whole or not at all: a write that fai
   }
 });
 
-test('any failure between a decision or Outcome file and its ledger line removes the file: the trace folder\'s creation, the ledger\'s size, an error with no code (GPT review of #193, round 6: R5-1 not closed)', () => {
+test('any failure between a decision or Outcome file and its ledger line that leaves the ledger as it was removes the file: the trace folder\'s creation, the ledger\'s read before the append, an error with no code (GPT review of #193, round 6: R5-1 not closed)', () => {
   const trace = tmp();
   run(req({ taskId: 'pg-0' }), { traceDir: trace });
   const ledger = () => readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
   const before = ledger();
   const at = (want, fail) => (orig) => (path, ...rest) => { if (path === want) throw fail(); return orig(path, ...rest); };
+  // the append reads the ledger's bytes before it (readLedger reads it as text), to read back after a failure that the
+  // ledger is as it was (GPT review of #193, round 9: F1)
+  const bytesOf = (want, fail) => (orig) => (path, ...rest) => { if (path === want && rest.length === 0) throw fail(); return orig(path, ...rest); };
   for (const [fs, shown] of [
     [{ mkdirSync: at(trace, () => fsError('EACCES')) }, 'EACCES'],
-    [{ statSync: at(join(trace, 'ledger.jsonl'), () => fsError('EIO')) }, 'EIO'],
+    [{ readFileSync: bytesOf(join(trace, 'ledger.jsonl'), () => fsError('EIO')) }, 'EIO'],
     [{ appendFileSync: () => () => { throw new TypeError('not an fs error'); } }, 'error']
   ]) {
     assert.throws(() => withFs(fs, () => run(req({ taskId: 'pg-1' }), { traceDir: trace })), { code: 4, message: `cannot append to ledger.jsonl (${shown}); decision file pg-1-1.json was removed again, so nothing is recorded` });
@@ -743,13 +749,13 @@ test('any failure between a decision or Outcome file and its ledger line removes
   dispatch('pg-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW });
   const dispatched = ledger();
   const o = outcome({ 'task-id': 'pg-1', 'original-brief-fingerprint': d.briefFingerprint });
-  assert.throws(() => withFs({ statSync: at(join(trace, 'ledger.jsonl'), () => fsError('EIO')) }, () => recordOutcome(o, { traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (EIO); outcome pg-1-3.json was removed again, so nothing is recorded' });
+  assert.throws(() => withFs({ readFileSync: bytesOf(join(trace, 'ledger.jsonl'), () => fsError('EIO')) }, () => recordOutcome(o, { traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (EIO); outcome pg-1-3.json was removed again, so nothing is recorded' });
   assert.ok(!existsSync(join(trace, 'outcomes', 'pg-1-3.json')));
   assert.equal(ledger(), dispatched);
   // an append with no file of its own (dispatch, usage) fails the same way: exit 4, nothing written
   const d2 = run(req({ taskId: 'pg-2' }), { traceDir: trace });
   const decided = ledger();
-  assert.throws(() => withFs({ statSync: at(join(trace, 'ledger.jsonl'), () => fsError('EIO')) }, () => dispatch('pg-2', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (EIO)' });
+  assert.throws(() => withFs({ readFileSync: bytesOf(join(trace, 'ledger.jsonl'), () => fsError('EIO')) }, () => dispatch('pg-2', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (EIO)' });
   assert.equal(ledger(), decided);
   assert.equal(d2.record.seq, 1);
   const ut = tmp();
@@ -970,15 +976,17 @@ test('second break test of #193 (H7, H8, H9): an append that could not be undone
   // (a line written by hand, a line an append failed to finish) and what the lead does with each
   const h7 = tmp();
   run(req({ taskId: 'bt-7' }), { traceDir: h7 });
-  assert.throws(() => withFs({ appendFileSync: failingHalfway('ENOSPC'), truncateSync: failing('EPERM') }, () => dispatch('bt-7', 'cc-opus-high', { projectStop: CLEAR, traceDir: h7, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); the line could not be cut off, so ledger.jsonl may end with part or all of it: check its last line before the next run' });
+  assert.throws(() => withFs({ appendFileSync: failingHalfway('ENOSPC'), truncateSync: failing('EPERM') }, () => dispatch('bt-7', 'cc-opus-high', { projectStop: CLEAR, traceDir: h7, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); ledger.jsonl could not be restored to what it held and may end with part or all of the line: check it before the next run' });
   assert.throws(() => status('bt-7', { traceDir: h7, policyPath: POLICY_PATH }), { code: 4, message: `ledger does not end with a newline (last line unterminated: written by hand, or part of a line an append failed to finish); refusing to read or append (${join(h7, 'ledger.jsonl')}); the lead adds the missing newline if the last line is a whole record, which changes no record, and removes the line if it is part of one` });
   // H8: an append that wrote its whole line and then failed (a close that reports a deferred write error), with the cut
-  // failing too: the ledger holds the record, so the message no longer says nothing is recorded
+  // failing too: the ledger holds the record, so the message no longer says nothing is recorded, and the decision file
+  // is kept with its line (GPT review of #193, round 9: F2; before, it was removed, leaving a line with no file)
   const h8 = tmp();
   run(req({ taskId: 'bt-8' }), { traceDir: h8 });
   const whole = (code) => (orig) => (path, text) => { orig(path, text); throw fsError(code); };
-  assert.throws(() => withFs({ appendFileSync: whole('EIO'), truncateSync: failing('EPERM') }, () => run(req({ taskId: 'bt-8', now: '2026-10-17T19:30:00Z' }), { traceDir: h8 })), { code: 4, message: 'cannot append to ledger.jsonl (EIO); the line could not be cut off, so ledger.jsonl may end with part or all of it: check its last line before the next run; decision file bt-8-2.json was removed again' });
+  assert.throws(() => withFs({ appendFileSync: whole('EIO'), truncateSync: failing('EPERM') }, () => run(req({ taskId: 'bt-8', now: '2026-10-17T19:30:00Z' }), { traceDir: h8 })), { code: 4, message: 'cannot append to ledger.jsonl (EIO); the whole line was written and could not be cut off, so it stands; decision file bt-8-2.json is kept with it' });
   assert.deepEqual(readLedger(h8).map((r) => r.seq), [1, 2], 'the whole line stands');
+  assert.ok(existsSync(join(h8, 'decisions', 'bt-8-2.json')), 'with its decision file');
   // the same with the cut working: the ledger is as it was, and nothing is recorded
   assert.throws(() => withFs({ appendFileSync: whole('EIO') }, () => run(req({ taskId: 'bt-8', now: '2026-10-17T19:40:00Z' }), { traceDir: h8 })), { code: 4, message: 'cannot append to ledger.jsonl (EIO); decision file bt-8-3.json was removed again, so nothing is recorded' });
   assert.deepEqual(readLedger(h8).map((r) => r.seq), [1, 2]);
@@ -1019,6 +1027,96 @@ test('second break test of #193 (H16): a trace path holding .. removes only the 
   mkdirSync(join(h16, 'P2'));
   assert.throws(() => run(req({ taskId: 'bt-16', objective: '' }), { traceDir: `${h16}/E/n/../../P2/t` }), { code: 2 });
   assert.deepEqual(readdirSync(h16, { recursive: true }), ['P2']);
+});
+
+// GPT review of #193, round 9, at d330501: each case below was reproduced against that commit
+test('GPT review of #193, round 9 (F1, F2): a failed append is called restored only when the file reads back as it was, and its decision file is removed only then', () => {
+  const trace = tmp();
+  run(req({ taskId: 'r9-1' }), { traceDir: trace });
+  const ledger = () => readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
+  const kept = ledger();
+  const uncertain = (code) => `cannot append to ledger.jsonl (${code}); ledger.jsonl could not be restored to what it held and may end with part or all of the line: check it before the next run`;
+  // F1: the append shortens the ledger by a byte and fails. Before, the part after the old size was empty, a beginning
+  // of any line, so the ledger was called restored and the message said nothing is recorded
+  const shortening = () => (path) => { FS.truncateSync(path, FS.statSync(path).size - 1); throw fsError('EIO'); };
+  assert.throws(() => withFs({ appendFileSync: shortening }, () => run(req({ taskId: 'r9-2' }), { traceDir: trace })), { code: 4, message: `${uncertain('EIO')}; decision file r9-2-1.json is kept: remove it only if no whole line of ledger.jsonl records it` });
+  assert.equal(ledger(), kept.slice(0, -1), 'the ledger as the failure left it');
+  assert.ok(existsSync(join(trace, 'decisions', 'r9-2-1.json')), 'the decision file is kept for the lead');
+  writeFileSync(join(trace, 'ledger.jsonl'), kept);
+  rmSync(join(trace, 'decisions', 'r9-2-1.json'));
+  assert.throws(() => withFs({ appendFileSync: shortening }, () => dispatch('r9-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: uncertain('EIO') });
+  writeFileSync(join(trace, 'ledger.jsonl'), kept);
+  // a cut that reports success and leaves the part written: read back, the ledger is not as it was
+  assert.throws(() => withFs({ appendFileSync: failingHalfway('ENOSPC'), truncateSync: () => () => {} }, () => dispatch('r9-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: uncertain('ENOSPC') });
+  assert.notEqual(ledger(), kept);
+  writeFileSync(join(trace, 'ledger.jsonl'), kept);
+  // F2: the whole line is written, then EIO; the cut and the decision file's removal both fail. Before, the message said
+  // the decision file stood without its ledger line and told the lead to remove it, while its line stood. The ledger
+  // holds the record, so its file is kept with it and is not removed
+  const whole = (orig) => (path, text) => { orig(path, text); throw fsError('EIO'); };
+  assert.throws(() => withFs({ appendFileSync: whole, truncateSync: failing('EPERM'), unlinkSync: failing('EPERM') }, () => run(req({ taskId: 'r9-3' }), { traceDir: trace })), { code: 4, message: 'cannot append to ledger.jsonl (EIO); the whole line was written and could not be cut off, so it stands; decision file r9-3-1.json is kept with it' });
+  assert.deepEqual(readLedger(trace).filter((r) => r['task-id'] === 'r9-3').map((r) => r.seq), [1]);
+  assert.ok(existsSync(join(trace, 'decisions', 'r9-3-1.json')));
+  assert.equal(dispatch('r9-3', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW }).seq, 2, 'the record is whole: the next command follows it');
+});
+
+test('GPT review of #193, round 9 (F3): a run whose wait is over takes no lock, even one released during its last pause', () => {
+  const trace = tmp();
+  run(req({ taskId: 'r9-4' }), { traceDir: trace });
+  writeFileSync(join(trace, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`);
+  // the pause ends late (a busy machine), 30 ms on a 5 ms wait, and the lock's holder releases it meanwhile. Before, the
+  // run took the lock at its next try, after its wait was over
+  const wait = Atomics.wait;
+  Atomics.wait = () => {
+    rmSync(join(trace, 'route.lock'), { force: true });
+    for (const end = performance.now() + 30; performance.now() < end;);
+    return 'timed-out';
+  };
+  try {
+    assert.throws(() => status('r9-4', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 5 }), { code: 4, message: "the trace was locked by another run until this run's wait was over; nothing is read or written: run the command again" });
+  } finally {
+    Atomics.wait = wait;
+  }
+  assert.ok(!existsSync(join(trace, 'route.lock')));
+  // a wait of 0 still takes a free lock at its one try
+  assert.doesNotThrow(() => status('r9-4', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 0 }));
+});
+
+test('GPT review of #193, round 9 (F4): a ledger or usage.jsonl that cannot be read is exit 4, and folders made for the lock before a failure are removed again or named', () => {
+  // a folder named ledger.jsonl or usage.jsonl: before, an unexpected error with exit 1
+  const trace = tmp();
+  mkdirSync(join(trace, 'ledger.jsonl'));
+  assert.throws(() => status('r9-5', { traceDir: trace, policyPath: POLICY_PATH }), { code: 4, message: `cannot read ledger.jsonl (EISDIR); refusing to read or append (${join(trace, 'ledger.jsonl')})` });
+  const r = cli(['status', 'r9-5', '--trace', trace]);
+  assert.equal(r.code, 4, r.stderr);
+  assert.match(r.stderr, /^route\.mjs: cannot read ledger\.jsonl \(EISDIR\); refusing to read or append/);
+  const ut = tmp();
+  mkdirSync(join(ut, 'usage.jsonl'));
+  const reading = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };
+  assert.throws(() => route.recordUsage(reading, { traceDir: ut, policyPath: USAGE_POLICY_PATH, now: NOW }), { code: 4, message: `cannot read usage.jsonl (EISDIR); refusing to read or append (${join(ut, 'usage.jsonl')})` });
+  // the trace folder's making fails after an ancestor was made: before, the ancestor stayed and the message said
+  // nothing is read or written. It is removed again, or, when it cannot be, named
+  const base = tmp();
+  const deep = join(base, 'a', 'b', 't');
+  const partway = (orig) => (path, opts) => { if (String(path) === deep) { orig(join(base, 'a')); throw fsError('EACCES'); } return orig(path, opts); };
+  assert.throws(() => withFs({ mkdirSync: partway }, () => run(req({ taskId: 'r9-6' }), { traceDir: deep })), { code: 4, message: 'cannot lock the trace: its folder cannot be made (EACCES); nothing is read or written' });
+  assert.deepEqual(readdirSync(base), [], 'the folder made before the failure is removed again');
+  const stuck = (orig) => (path) => { if (String(path) === join(base, 'a')) throw fsError('EBUSY'); return orig(path); };
+  assert.throws(() => withFs({ mkdirSync: partway, rmdirSync: stuck }, () => run(req({ taskId: 'r9-6' }), { traceDir: deep })), { code: 4, message: `cannot lock the trace: its folder cannot be made (EACCES); nothing is read or written, but ${join(base, 'a')} was made and could not be removed: remove it` });
+  assert.deepEqual(readdirSync(base), ['a']);
+  // the trace folder this run made goes away while it waits, and making it again fails: the folders the run made are
+  // removed. Before, the first of them stayed, and the message named the lock's ENOENT
+  const base2 = tmp();
+  const t2 = join(base2, 'a', 't');
+  let gone = false;
+  const vanish = (orig) => (path, ...rest) => {
+    if (!gone && basename(String(path)) === 'route.lock') { gone = true; FS.rmdirSync(t2); throw fsError('ENOENT'); }
+    return orig(path, ...rest);
+  };
+  let makes = 0;
+  const second = (orig) => (path, opts) => { if (String(path) === t2 && ++makes === 2) throw fsError('EACCES'); return orig(path, opts); };
+  assert.throws(() => withFs({ openSync: vanish, mkdirSync: second }, () => run(req({ taskId: 'r9-7' }), { traceDir: t2 }), { lockToo: true }), { code: 4, message: 'cannot lock the trace: its folder cannot be made (EACCES); nothing is read or written' });
+  assert.deepEqual(readdirSync(base2), [], 'the folders this run made are removed');
 });
 
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,
