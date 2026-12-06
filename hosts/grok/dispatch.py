@@ -508,11 +508,20 @@ INCOMPLETE_RC = 7
 INCOMPLETE_CONTENT = "response-content.INCOMPLETE.txt"
 
 
+SUCCESS_FINISH = "stop"  # the only finish_reason that is a success; anything else is INCOMPLETE ("length") or UNVERIFIED
+
+
 def finish_reason(reply):
+    """The finish_reason of the reply's one choice. None when the reply does not have exactly one choice, or the
+    choice has none (missing, null or not a string): such a reply is never a success."""
     try:
-        return reply["choices"][0]["finish_reason"]
+        choices = reply["choices"]
+        if not isinstance(choices, list) or len(choices) != 1:
+            return None
+        f = choices[0]["finish_reason"]
     except (KeyError, IndexError, TypeError):
         return None
+    return f if isinstance(f, str) else None
 
 
 def _report_refusal(priv: Path, why: str) -> None:
@@ -569,7 +578,8 @@ def send_child(argv) -> int:
         _write_private(response, json.dumps(r).encode())
         if not (r["status"] == 200 and r["identity-ok"]):
             return 5
-        return INCOMPLETE_RC if finish_reason(r.get("response")) == "length" else 0
+        f = finish_reason(r.get("response"))
+        return INCOMPLETE_RC if f == "length" else 0 if f == SUCCESS_FINISH else 5
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy
@@ -584,10 +594,10 @@ def send_child(argv) -> int:
     if status != 200:
         return 5
     try:
-        cut = finish_reason(json.loads(data)) == "length"
+        f = finish_reason(json.loads(data))
     except ValueError:
-        cut = False
-    return INCOMPLETE_RC if cut else 0
+        f = None
+    return INCOMPLETE_RC if f == "length" else 0 if f == SUCCESS_FINISH else 5
 
 
 def _console_safe() -> None:
@@ -659,13 +669,19 @@ def main(argv=None) -> int:
         return REFUSED
     if args.real_openrouter:
         return report_real(args, rc, response)
-    try:  # the watchdog does not pass the child's exit code on: the reply itself says whether it was cut off
-        cut = finish_reason(json.loads(response.read_text(encoding="utf-8"))) == "length"
+    try:  # the watchdog does not pass the child's exit code on: the reply itself says how it finished
+        reply_doc = json.loads(response.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        cut = False
-    if cut:
-        print("INCOMPLETE: the MOCK reply was cut off at max_tokens (finish_reason length); not a successful dispatch")
-        return INCOMPLETE_RC
+        reply_doc = None
+    if reply_doc is not None:
+        f = finish_reason(reply_doc)
+        if f == "length":
+            print("INCOMPLETE: the MOCK reply was cut off at max_tokens (finish_reason length); not a successful dispatch")
+            return INCOMPLETE_RC
+        if f != SUCCESS_FINISH:
+            print(shown(f"NOT a successful dispatch: the MOCK reply's finish_reason is {f!r}, not 'stop' "
+                        "(or it does not have exactly one choice)"))
+            return 5
     if rc != 0:
         print(f"Supervised send failed: rc={rc}")
         return rc
@@ -692,14 +708,17 @@ def report_real(args, rc: int, response: Path) -> int:
         return rc or 6
     content = _load("grok_openrouter", "openrouter.py").content_of(r.get("response"))
     content = content if isinstance(content, str) else ""  # any reply shape: the paid call is already settled
-    if r.get("status") == 200 and r.get("identity-ok") is True and finish_reason(r.get("response")) == "length":
+    finish = finish_reason(r.get("response"))
+    if r.get("status") == 200 and r.get("identity-ok") is True and finish == "length":
         out = args.state_dir / INCOMPLETE_CONTENT
         out.write_text(content, encoding="utf-8")
         print(shown(f"INCOMPLETE: the reply was cut off at max_tokens (finish_reason length); cost "
                     f"${r['cost-usd']:.6f} ({r['cost-source']}) settled; tokens {r['prompt-tokens']}+"
                     f"{r['completion-tokens']}; content {len(content)} chars -> {out} (never applied)"))
         return INCOMPLETE_RC
-    ok = rc == 0 and r["status"] == 200 and r.get("identity-ok") is True
+    # a success needs the one choice to have finished with "stop": missing, null, non-string, unknown or several
+    # choices is UNVERIFIED, never response-content.txt
+    ok = rc == 0 and r["status"] == 200 and r.get("identity-ok") is True and finish == SUCCESS_FINISH
     out = args.state_dir / ("response-content.txt" if ok else "response-content.UNVERIFIED.txt")
     out.write_text(content, encoding="utf-8")
     print(shown(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
@@ -709,6 +728,8 @@ def report_real(args, rc: int, response: Path) -> int:
     if r.get("error"):
         print(shown(f"Error: {r['error']}"))
     if not ok:
+        if r.get("status") == 200 and r.get("identity-ok") is True and finish != SUCCESS_FINISH:
+            print(shown(f"finish_reason {finish!r} is not 'stop' (or the reply does not have exactly one choice)"))
         print("NOT an authorized successful dispatch (the reservation is kept at its worst case).")
         return rc or 5
     return 0

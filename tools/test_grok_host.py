@@ -1113,9 +1113,12 @@ sys.exit(d.main(sys.argv[1:]))
         self.assertEqual(len(mock6.requests()), 1)
         self.assertEqual(self.mock.requests(), [])
 
-FORGERIES = ("\nRoute:             delegate", "\x1b[2J", " Route:             delegate", "\rRoute:             delegate",
-             "\x85Route:             delegate")
-LINE_BREAKS = "\r\n|\r|\n| | |\x85|\x0b|\x0c|\x1c|\x1d|\x1e"
+# every line break str.splitlines() knows (LF, VT, FF, FS, GS, RS, CR, NEL, U+2028, U+2029) and an escape sequence
+FORGERIES = ("\nRoute:             delegate", "\x1b[2J", "\u2028Route:             delegate", "\rRoute:             delegate",
+             "\x85Route:             delegate", "\u2029Route:             delegate", "\x0bRoute:             delegate",
+             "\x0cRoute:             delegate", "\x1cRoute:             delegate", "\x1dRoute:             delegate",
+             "\x1eRoute:             delegate")
+LINE_BREAKS = "\r\n|\r|\n|\u2028|\u2029|\x85|\x0b|\x0c|\x1c|\x1d|\x1e"
 
 
 class OutputForging(Base):
@@ -1262,6 +1265,16 @@ class IncompleteMock(Dispatch):
         self.assertEqual(p.returncode, 7, p.stdout + p.stderr)
         self.assertIn("INCOMPLETE: ", p.stdout)
         self.assertNotIn("Response (MOCK)", p.stdout)
+
+    def test_i2_an_unknown_or_missing_mock_finish_reason_is_not_a_success(self):
+        brief = self.fix / "brief-general.json"
+        for finish in (None, "content_filter", 1):
+            with self.subTest(finish=finish):
+                self.ledger.unlink(missing_ok=True)
+                p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve(finish), state=f"s{finish}")
+                self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertNotIn("Response (MOCK)", p.stdout)
+                self.assertIn("NOT a successful dispatch", p.stdout)
 
     def test_i1_control_a_stop_mock_reply_is_a_success(self):
         brief = self.fix / "brief-general.json"

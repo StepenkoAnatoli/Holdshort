@@ -578,6 +578,38 @@ class F12_IncompleteReply(Base):
         self.assertTrue((self.dir / "state" / "response-content.txt").exists())
         self.assertAlmostEqual(OR.spent_usd(self.spend), 0.0123, places=9)
 
+    def test_f12_an_unknown_or_missing_finish_reason_is_unverified(self):
+        # GPT round on a26292e (P2): only a recognised "stop" is a success; missing, null, non-string, unknown or a
+        # reply with more than one choice is UNVERIFIED (cost settled as reported; never response-content.txt)
+        def drop(doc):
+            doc["choices"][0].pop("finish_reason")
+        cases = {
+            "missing": drop,
+            "null": lambda doc: doc["choices"][0].update(finish_reason=None),
+            "integer": lambda doc: doc["choices"][0].update(finish_reason=1),
+            "unknown string": lambda doc: doc["choices"][0].update(finish_reason="content_filter"),
+            "two choices, length second": lambda doc: doc["choices"].append({"message": {"content": "x"}, "finish_reason": "length"}),
+            "two choices, length first": lambda doc: doc["choices"].insert(0, {"message": {"content": "x"}, "finish_reason": "length"}),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                for f in (self.dir / "state").glob("response-content*"):
+                    f.unlink()
+                doc = reply()
+                mutate(doc)
+                bp, pp, dp, _ = self.decided()
+                self.used.unlink(missing_ok=True)
+                before = 0.0
+                rc, rec, D, OR = self.dispatch(bp, pp, dp, rec=Recorder(payload=doc))
+                self.assertEqual(len(rec.calls), 1)
+                self.assertEqual(rc, 5, self.out)
+                self.assertIn("NOT an authorized successful dispatch", self.out)
+                st = self.dir / "state"
+                self.assertTrue((st / "response-content.UNVERIFIED.txt").exists())
+                self.assertFalse((st / "response-content.txt").exists())
+                self.assertFalse((st / "response-content.INCOMPLETE.txt").exists())
+                self.assertGreater(OR.spent_usd(self.spend), before)
+
     def test_f12_apply_files_refuses_an_incomplete_reply(self):
         brief = self.write("b12.json", {"workspace": str(self.ws), "permittedEffects": ["txncli/"]})
         text = "=== FILE: txncli/a.py ===\nx = 1\n=== END FILE ===\n"

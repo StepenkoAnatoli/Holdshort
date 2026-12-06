@@ -96,6 +96,11 @@ opt-in OpenRouter real mode described below.
       `response-content.INCOMPLETE.txt`, and the parent prints
       `INCOMPLETE: …` and exits 7. This is #192's convention. A mock reply
       cut off the same way is INCOMPLETE too.
+    - A success needs the reply's one choice to finish with `"stop"`. A
+      missing, null, non-string or unknown `finish_reason`, or a reply with
+      more than one choice, is UNVERIFIED: its cost is settled, its content
+      goes to `response-content.UNVERIFIED.txt`, and it exits 5. The mock
+      prints `NOT a successful dispatch` and exits 5.
   - **Exact task grants.** A policy grants specific tasks by default. A
     category-wide grant counts only with `"allow-category-grants": true` in
     the authorization scope.
