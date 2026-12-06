@@ -408,6 +408,13 @@ After GPT's twenty-seventh review of #179 (test code only):
     the size and the read gave more than the limit, marked not cut
   - the comment on B3's privilege boundary names the capabilities a run that trusts its children holds, rather than
     uid 0
+
+After GPT's twenty-eighth review of #179 (test code only):
+  - the first read error any scan of a child's session met (a record or the listing refused, or ns_last_pid
+    unreadable) is kept to the end, so the session cannot be shown empty: after a scan whose counter read failed, or
+    which could not read a process's record, the process it could not see left the session before the next scan, and
+    B3 passed. A counter that moved is not an error: the scan is read again, and finds a process started during it
+    that is still in the session; one that has left the session by then is the stated setsid limit
 """
 from __future__ import annotations
 
