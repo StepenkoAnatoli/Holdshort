@@ -575,7 +575,7 @@ def send_child(argv) -> int:
             _write_private(response, json.dumps({"refused": str(exc)}).encode())
             return 6
         _write_private(response, json.dumps(r).encode())
-        return 0 if r["status"] == 200 and r["identity-ok"] else 5
+        return 0 if r["status"] == 200 and r["identity-ok"] and r.get("settled", True) else 5
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy
@@ -675,12 +675,17 @@ def report_real(args, rc: int, response: Path) -> int:
         return rc or 6
     content = _load("grok_openrouter", "openrouter.py").content_of(r.get("response"))
     content = content if isinstance(content, str) else ""  # any reply shape: the paid call is already settled
-    ok = rc == 0 and r["status"] == 200 and r.get("identity-ok") is True
+    ok = rc == 0 and r["status"] == 200 and r.get("identity-ok") is True and r.get("settled", True) is not False
     out = args.state_dir / ("response-content.txt" if ok else "response-content.UNVERIFIED.txt")
     # a new private file renamed over the name: never written through a symlink or hard link (break test of 4addb7d)
     tmp = out.with_name(f".{out.name}.{secrets.token_hex(8)}")
-    _write_private(tmp, content.encode("utf-8"))
-    os.replace(tmp, out)
+    _write_private(tmp, content.encode("utf-8", "replace"))  # a lone surrogate never crashes the report (break test, H7)
+    try:
+        os.replace(tmp, out)
+    except OSError as exc:
+        os.unlink(tmp)
+        print(f"Response content not written ({exc.strerror or exc}); it is in the response file")
+        out = None
     print(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
           f"identity {'ok' if r.get('identity-ok') else 'NOT the requested model/provider'}, tokens {r['prompt-tokens']}+"
           f"{r['completion-tokens']} (reasoning {r['reasoning-tokens']}), cost ${r['cost-usd']:.6f} ({r['cost-source']}); "

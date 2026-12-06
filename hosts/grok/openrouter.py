@@ -489,7 +489,10 @@ def _verify(ledger: Path) -> list[dict]:
             raise LedgerError(f"spend ledger {ledger} is missing but its head exists (deleted?)")
         return []
     entries, prev = [], GENESIS
-    for i, line in enumerate(text.splitlines()):
+    lines = text.split("\n")  # only "\n" ends an entry: str.splitlines() also splits on U+0085/U+2028/U+2029,
+    if lines and lines[-1] == "":  # which json.dumps(ensure_ascii=False) writes raw (break test of bfc09fa, H2)
+        lines.pop()
+    for i, line in enumerate(lines):
         try:
             e = json.loads(line)
         except ValueError as exc:
@@ -640,7 +643,10 @@ def _proven_cost(parsed: dict, price: dict):
         return None, "usage missing", False
     pt, ct = _count(usage.get("prompt_tokens")), _count(usage.get("completion_tokens"))
     details = usage.get("completion_tokens_details")
-    rt = _count(details.get("reasoning_tokens")) if isinstance(details, dict) else None
+    raw_rt = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    rt = _count(raw_rt)
+    # a details block or reasoning count that is present but unreadable makes the usage incomplete (break test, H4)
+    details_bad = (details is not None and not isinstance(details, dict)) or (raw_rt is not None and rt is None)
     computed = None
     if pt is not None and ct is not None:
         out_tokens = ct + rt if rt is not None and rt > ct else ct
@@ -652,7 +658,7 @@ def _proven_cost(parsed: dict, price: dict):
     if computed is None and reported is None:
         why = "usage.cost invalid" if cost_bad else "usage token counts missing or invalid"
         return None, why, False
-    complete = computed is not None and not cost_bad
+    complete = computed is not None and not cost_bad and not details_bad
     if reported is None:
         src = "tokens x bound price (no usage.cost)" if not cost_bad else "tokens x bound price (usage.cost invalid)"
         return computed, src, complete
@@ -699,10 +705,15 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     except ValueError as exc:
         raise BudgetError(f"unsupported request: {exc}") from exc
     worst = worst_case_micro(est, mt, price)
+    protected = ledger_files(ledger)
+    prob = same_file_problem(request_log, protected)
+    if prob:
+        raise LedgerError(prob)
     call_id = reserve(ledger, worst, stop_at, {"kind": kind, "label": label, "model-requested": body["model"],
                                                "prompt-estimate": est, "max-tokens": mt})
     _log(request_log, {"ts": now_iso(), "call-id": call_id, "method": "POST", "url": OPENROUTER_BASE + "/chat/completions",
-                       "headers": {"Authorization": "Bearer [REDACTED]", "Content-Type": "application/json"}, "body": body})
+                       "headers": {"Authorization": "Bearer [REDACTED]", "Content-Type": "application/json"}, "body": body},
+         protected)
     req = urllib.request.Request(OPENROUTER_BASE + "/chat/completions", data=json.dumps(body).encode("utf-8"),
                                  headers={"Content-Type": "application/json",
                                           "Authorization": "Bearer " + os.environ[KEY_ENV].strip()}, method="POST")
@@ -715,15 +726,17 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
         status = exc.code
         try:
             # read past the cut, redact, then cut: a key straddling the cut never leaks a prefix (break test of 4addb7d)
-            error = _redact(exc.read(4096 + 8192).decode("utf-8", "replace"))[:4096]
+            error = _error_text(exc)
         except Exception:
             error = f"HTTP {exc.code}"
-    except (OSError, ValueError, http.client.HTTPException) as exc:  # IncompleteRead, BadStatusLine are not OSError
+    except (OSError, ValueError, RecursionError, http.client.HTTPException) as exc:  # none of these are OSError
         error = f"{type(exc).__name__}: {exc}"
     error = _redact(error)
     if parsed is not None:
         try:
-            json.dumps(parsed)  # anything written later must serialise: a 4300+ digit integer does not (3.11+)
+            # serialised exactly as the ledger serialises it: a 4300+ digit integer (3.11+) or a lone surrogate (it
+            # passes ensure_ascii=True but not a UTF-8 encode) must not reach settle() (break test of bfc09fa, H1)
+            json.dumps(parsed, ensure_ascii=False).encode("utf-8")
         except (ValueError, RecursionError) as exc:
             parsed, error = None, f"reply cannot be re-serialised ({type(exc).__name__})"
     parsed = _redact_key(parsed)  # a reply echoing the key never reaches response.json (GPT review of e761da9)
@@ -738,18 +751,45 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
             "completion-tokens": _count(usage.get("completion_tokens")),
             "reasoning-tokens": _count(details.get("reasoning_tokens")),
             "cost-source": source, "worst-case-micro": worst, "error": (error or "")[:500] or None}
-    settle(ledger, call_id, cost, meta)
+    settled = True
+    try:
+        settle(ledger, call_id, cost, meta)
+    except LedgerError as exc:
+        # the request has gone out: this is not a refusal. The reservation stays at its worst case; the reply is kept
+        settled = False
+        error = f"{error}; " if error else ""
+        error += f"settlement failed after the call (reservation kept at its worst case): {exc}"
     try:  # best effort: the call is settled; a failing log must not lose the paid reply (break test of 4addb7d, H20)
         _log(request_log, {"ts": now_iso(), "call-id": call_id, "response-status": status, "identity-ok": identity_ok,
                            "model-reported": meta["model-reported"], "provider-reported": meta["provider-reported"],
-                           "usage": usage or None, "error": meta["error"]})
+                           "usage": usage or None, "error": meta["error"]}, protected)
     except (OSError, ValueError):
         pass
-    return {"status": status, "response": parsed, "error": error, "identity-ok": identity_ok, "cost-micro": cost,
+    return {"status": status, "response": parsed, "error": error, "identity-ok": identity_ok, "settled": settled,
+            "cost-micro": cost,
             "cost-usd": micro_to_usd(cost), "worst-case-micro": worst, "worst-case-usd": micro_to_usd(worst),
             "cost-source": source, "max-tokens": mt, "prompt-estimate": est,
             **{k: meta[k] for k in ("model-reported", "provider-reported", "prompt-tokens", "completion-tokens",
                                     "reasoning-tokens")}}
+
+
+ERROR_KEEP_CHARS = 4096
+ERROR_READ_BYTES = 4096 + 8192
+
+
+def _error_text(exc) -> str:
+    """The HTTP error body, redacted, at most ERROR_KEEP_CHARS characters. It is read past the cut and redacted before
+    cutting; when the read itself hit its byte limit (multibyte text can make that limit fall inside the kept
+    characters), a partial key at the end of what was read is removed too (break tests of 4addb7d H9, bfc09fa H3)."""
+    raw = exc.read(ERROR_READ_BYTES)
+    text = _redact(raw.decode("utf-8", "replace"))
+    key = os.environ.get(KEY_ENV, "").strip()
+    if key and len(raw) >= ERROR_READ_BYTES:
+        for k in range(len(key) - 1, 0, -1):
+            if text.endswith(key[:k]):
+                text = text[:-k] + "[REDACTED]"
+                break
+    return text[:ERROR_KEEP_CHARS]
 
 
 def _redact(text: str | None) -> str | None:
@@ -791,9 +831,39 @@ def _redact_key(obj):
     return root
 
 
-def _log(path: Path, entry: dict) -> None:
+def ledger_files(ledger: Path) -> list[Path]:
+    return [ledger, _head_path(ledger), ledger.with_name(ledger.name + ".lock")]
+
+
+def same_file_problem(path: Path, protected: list) -> str | None:
+    """Why path is the same file (device and inode) as one of the protected files, or None. Names alone are not
+    identity: a hard link or another spelling of a ledger file has a different name (break test of bfc09fa, H5)."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return _same_inode_problem(st, path, protected)
+
+
+def _same_inode_problem(st, path, protected) -> str | None:
+    for p in protected:
+        try:
+            q = os.stat(p)
+        except FileNotFoundError:
+            continue
+        if (st.st_dev, st.st_ino) == (q.st_dev, q.st_ino):
+            return f"the request log {path} is the same file as {p}; give it a separate file"
+    return None
+
+
+def _log(path: Path, entry: dict, protected: list | None = None) -> None:
     ensure_parent(path)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    if protected:  # checked on the open file itself, so a link made after any earlier check is caught too
+        prob = _same_inode_problem(os.fstat(fd), path, protected)
+        if prob:
+            os.close(fd)
+            raise LedgerError(prob)
     with os.fdopen(fd, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry, sort_keys=True) + "\n")
 

@@ -54,7 +54,10 @@ opt-in OpenRouter real mode described below.
     (it carries no guarantee), except the spend ledger, its head or lock, or the
     replay or authorization ledger or their locks, which are refused under any
     name: another spelling, a symlink or a hard link (compared by device and
-    inode). The mock keeps a caller-chosen `--ledger` (required
+    inode); the opened log file is checked again before every write.
+  - A ledger failure while settling after the request has gone out is not a
+    refusal: the reply is kept, the reservation stays at its worst case, and
+    the dispatch is reported as not settled. The mock keeps a caller-chosen `--ledger` (required
     there); it spends nothing.
   - `openrouter_run_policy.py` reads the same spend ledger for the allowance
     (`--spend-ledger` optional, and must be that file when given).
