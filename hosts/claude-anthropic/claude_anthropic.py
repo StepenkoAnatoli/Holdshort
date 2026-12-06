@@ -29,6 +29,8 @@ What this module adds:
     cost, so a settled call costs its tokens x the pinned rate; any refusal, transport error or unreadable usage
     settles at the worst case.
   * stop_reason "refusal" is not a successful dispatch (its tokens are still billed and settled).
+  * stop_reason "max_tokens" is incomplete, not a successful dispatch (the owner's decision of 2026-12-06): its true cost
+    is settled and the result carries "incomplete".
 
 The key: ANTHROPIC_API_KEY, else Antropic_API (the owner's spelling), read only inside chat(); never printed, logged,
 written or passed anywhere but the adapter. Request logs carry "x-api-key: [REDACTED]".
@@ -389,20 +391,27 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
         elif stop == "refusal":
             violation = "stop_reason refusal: the model declined the task"
     thinking = ((usage or {}).get("output_tokens_details") or {}).get("thinking_tokens") if isinstance(usage, dict) else None
-    ok = doc is not None and violation is None
+    contract_ok = doc is not None and violation is None
+    # owner's decision (2026-12-06): a reply cut at max_tokens is not a success; its true cost is settled all the same
+    incomplete = ("stop_reason max_tokens: the reply was cut at the max_tokens limit (incomplete)"
+                  if contract_ok and stop == "max_tokens" else None)
+    ok = contract_ok and incomplete is None
     meta = {"account": ACCOUNT, "kind": kind, "label": label, "model-requested": model, "provider-requested": PROVIDER,
             "model-reported": doc.get("model") if isinstance(doc, dict) else None, "generation-id":
             doc.get("id") if isinstance(doc, dict) else None, "stop-reason": stop, "identity-ok": doc is not None,
-            "contract-ok": ok, "contract-violation": violation, "prompt-tokens": (usage or {}).get("input_tokens"),
+            "contract-ok": contract_ok, "contract-violation": violation, "incomplete": incomplete,
+            "prompt-tokens": (usage or {}).get("input_tokens"),
             "completion-tokens": (usage or {}).get("output_tokens"), "reasoning-tokens": thinking,
             "cost-source": source, "worst-case-micro": worst, "error": (error or "")[:500] or None,
             "http-status": recorder.seen.get("http-status"), "response-headers": recorder.seen.get("headers")}
     settle(ledger, call_id, cost, meta)
     _log(request_log, {"ts": now_iso(), "call-id": call_id, "ok": ok, "stop-reason": stop, "contract-violation": violation,
+                       "incomplete": incomplete,
                        "model-reported": meta["model-reported"], "usage": usage, "error": meta["error"]})
     # status: the HTTP status observed; provider-reported: Anthropic's API reports none (break test of #192, H-8)
     return {"status": recorder.seen.get("http-status"), "response": doc, "error": error, "identity-ok": doc is not None,
-            "contract-ok": ok, "contract-violation": violation, "ok": ok, "stop-reason": stop, "cost-micro": cost,
+            "contract-ok": contract_ok, "contract-violation": violation, "incomplete": incomplete, "ok": ok,
+            "stop-reason": stop, "cost-micro": cost,
             "cost-usd": micro_to_usd(cost), "worst-case-micro": worst, "worst-case-usd": micro_to_usd(worst),
             "cost-source": source, "max-tokens": mt, "prompt-estimate": est, "model-reported": meta["model-reported"],
             "provider-reported": None, "transport": "api.anthropic.com", "prompt-tokens": meta["prompt-tokens"],
@@ -412,8 +421,10 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
 
 
 def success(r: dict) -> bool:
-    """HTTP 200 from the requested model, usage inside the qualified scope, no violation, no refusal."""
-    return isinstance(r, dict) and r.get("status") == 200 and r.get("identity-ok") is True and r.get("contract-ok") is True
+    """HTTP 200 from the requested model, usage inside the qualified scope, no violation, no refusal, and a complete
+    reply (owner's decision: stop_reason max_tokens is incomplete, not a success)."""
+    return (isinstance(r, dict) and r.get("status") == 200 and r.get("identity-ok") is True
+            and r.get("contract-ok") is True and r.get("incomplete") is None)
 
 
 # ---- operator CLI: plan (no key, no network) and smoke (one paid call, owner's go only) ----------
@@ -485,10 +496,10 @@ def main(argv=None) -> int:
     after = spent_micro(args.ledger)
     keep = ("ok", "http-status", "stop-reason", "model-reported", "usage", "prompt-tokens", "completion-tokens",
             "reasoning-tokens", "cost-micro", "cost-usd", "worst-case-micro", "worst-case-usd", "cost-source",
-            "contract-violation", "response-headers")
+            "contract-violation", "incomplete", "response-headers")
     print(json.dumps({**{k: r[k] for k in keep}, "ledger-before-micro": before, "ledger-after-micro": after}, indent=2))
     print("content:", content_of(r["response"])[:200])
-    if not r["ok"]:
+    if r["incomplete"] is None and not r["ok"]:
         return 5
     if r["stop-reason"] != "end_turn":
         print(f"STOP: stop_reason {r['stop-reason']!r} is not end_turn")

@@ -39,8 +39,9 @@ Every paid run needs the owner's explicit go, each time.
     - the prompt upper bound and `PRICE_MARGIN` (1.25);
     - the hash-chained, `flock`ed ledger;
     - `STOP_AT_USD` $4.50 and `HARD_CAP_USD` $5.00. These bound the spend recorded in **one ledger**, so they hold
-      per account: up to $4.50 on the Anthropic ledger and, separately, up to $4.50 on the OpenRouter ledger, $9.00
-      for one user in all (break test of #192, H-7; the owner decides whether a joint cap is wanted).
+      per account. **The owner's decision (2026-12-06): separate caps, no joint cap.** The Anthropic ledger and the
+      OpenRouter ledger each have their own $5.00 hard cap and $4.50 stop-at, so one user can record up to $4.50 on
+      each, $9.00 in all (break test of #192, H-7).
 
 ## Guarantees (each tested in `tools/test_claude_anthropic.py`)
 
@@ -62,6 +63,13 @@ Every paid run needs the owner's explicit go, each time.
   - **Unknown usage.** A refusal, a transport or HTTP error, or prompt tokens above the bound settle at no less than
     the worst case (A1, A5).
 - **`stop_reason: "refusal"`** is not a successful dispatch. Its tokens are still settled (A5).
+- **`stop_reason: "max_tokens"`** (a reply cut at the limit) is **incomplete**, not a success. This is the owner's
+  decision of 2026-12-06.
+  - Its true cost (tokens × the pinned rate) is settled, and the ledger's settle entry records `incomplete`.
+  - `dispatch.py --real` exits 7 and files the text as `response-content.INCOMPLETE.txt`, and its report prints
+    `INCOMPLETE`.
+  - `smoke` exits 4.
+  - Tests: A5e, C7g.
 - **Its own account, one ledger per user (break test BT4).** The Anthropic account is funded separately from
   OpenRouter, so its spend ledger is its own: `<home>/.local/state/holdshort/anthropic/spend.jsonl`, beside the
   OpenRouter ledgers' `grok/` directory. `<home>` comes from the password database. The directory is 0700 and the

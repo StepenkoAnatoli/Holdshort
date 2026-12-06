@@ -15,8 +15,9 @@ It refuses, before any request leaves and before any process starts, unless:
     recorded before the send, so a failed send still consumes it). The mock takes the replay
     ledger from --ledger; real mode uses one per user (see REAL mode).
 The send runs as a child under hosts/grok/route.py supervise() (tools/host_watchdog.py
---cleanup-on-exit) and ignores proxy settings. Exit 0 sent, 3 refused, other non-zero
-the supervised send failed.
+--cleanup-on-exit) and ignores proxy settings. Exit 0 sent, 3 refused, 7 (real mode, Claude) the reply was cut at
+max_tokens (settled at its true cost, not a success; the owner's decision of 2026-12-06), other non-zero the
+supervised send failed.
 
 The child (--send-child) trusts nothing it is handed. The parent writes the payload, the price
 and a dispatch authorization into a fresh private directory (0700; files O_EXCL, 0600) and
@@ -74,6 +75,7 @@ SOURCE_MAX_BYTES = 64 * 1024
 MIN_COMPLETION_TOKENS = 2000
 MOCK_TIMEOUT_S = 30
 REFUSED = 3
+INCOMPLETE = 7  # real mode: the reply was cut at max_tokens (settled at its true cost, not a success)
 AUTH_SCHEMA = "holdshort-grok-dispatch-auth/1"
 AUTH_TTL_S = 600
 REPLAY_LEDGER_NAME = "decisions-used.txt"  # real mode: in openrouter.state_dir(), with .lock, .auth, .auth.lock
@@ -649,6 +651,8 @@ def send_child(argv) -> int:
             _write_private(response, json.dumps({"refused": str(exc)}).encode())
             return 6
         _write_private(response, json.dumps(r).encode())
+        if r.get("incomplete"):
+            return INCOMPLETE  # owner's decision: a reply cut at max_tokens is settled but not a success
         return 0 if real_success(dec["profile-provider"], r) else 5
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
@@ -751,7 +755,9 @@ def report_real(args, rc: int, response: Path, provider: str = "xai") -> int:
     content = transport_for(provider).content_of(r.get("response"))
     content = content if isinstance(content, str) else ""  # any reply shape: the paid call is already settled
     ok = rc == 0 and real_success(provider, r)
-    out = args.state_dir / ("response-content.txt" if ok else "response-content.UNVERIFIED.txt")
+    incomplete = r.get("incomplete")
+    out = args.state_dir / ("response-content.txt" if ok else
+                            "response-content.INCOMPLETE.txt" if incomplete else "response-content.UNVERIFIED.txt")
     out.write_text(content, encoding="utf-8")
     transport = "Anthropic API" if provider == "anthropic" else "OpenRouter"  # GPT review of e781db9; break test H-8
     reported = (r.get("provider-reported") or "not reported (the Anthropic API names none)") if provider == "anthropic" \
@@ -764,6 +770,9 @@ def report_real(args, rc: int, response: Path, provider: str = "xai") -> int:
         print(f"Error: {r['error']}")
     if r.get("contract-violation"):
         print(f"Contract violation: {r['contract-violation']}")
+    if incomplete:
+        print(f"INCOMPLETE: {incomplete}. Settled at its true cost; not a successful dispatch.")
+        return rc or INCOMPLETE
     if not ok:
         print("NOT an authorized successful dispatch (the reservation is kept at its worst case).")
         return rc or 5

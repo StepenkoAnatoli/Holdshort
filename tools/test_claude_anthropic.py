@@ -310,6 +310,21 @@ class ClaudeTransport(Base):
         r = self.run_chat([{"status": 529, "body": {"type": "error", "error": {"type": "overloaded_error"}}}])
         self.assertEqual((r["status"], r["http-status"], r["ok"]), (529, 529, False))
 
+    def test_a5e_owner_decision_a_reply_cut_at_max_tokens_is_incomplete_but_settled_at_its_true_cost(self):
+        # owner's decision (2026-12-06): stop_reason "max_tokens" is not a success; record and settle its true cost
+        r = self.run_chat([{"body": M.reply(stop_reason="max_tokens", output_tokens=4000)}])
+        self.assertEqual((r["ok"], r["contract-ok"], r["contract-violation"]), (False, True, None))
+        self.assertIn("max_tokens", r["incomplete"])
+        self.assertEqual(r["cost-micro"], 700 * 2 + 4000 * 10)
+        self.assertLess(r["cost-micro"], r["worst-case-micro"])
+        self.assertFalse(self.CA.success(r))
+        settle = self.CA.read_ledger(self.ledger)[-1]
+        self.assertEqual((settle["entry"], settle["cost-micro"]), ("settle", 700 * 2 + 4000 * 10))
+        self.assertIn("max_tokens", settle["incomplete"])
+        r = self.run_chat([{"body": M.reply()}])  # control: end_turn is complete
+        self.assertEqual((r["ok"], r["incomplete"]), (True, None))
+        self.assertTrue(self.CA.success(r))
+
     def test_a6_refusals_before_any_reservation_or_request(self):
         os.environ.pop("ANTHROPIC_API_KEY")
         self.assert_refused_before_anything("ANTHROPIC_API_KEY (or Antropic_API) is not set")
@@ -571,6 +586,30 @@ class CrossProviderRouting(Base):
                 self.assertIn(want, out.getvalue())
                 other = "OpenRouter" if provider == "anthropic" else "Anthropic"
                 self.assertNotIn(other, out.getvalue())
+
+    def test_c7g_owner_decision_a_truncated_claude_dispatch_is_incomplete_and_exits_non_zero(self):
+        # owner's decision (2026-12-06): in dispatch real mode a reply cut at max_tokens is incomplete: the child's
+        # result and the parent's report say so, and the exit code is not 0; its true cost is settled
+        import contextlib
+        import io
+        dec, body, rc, out, grec, reqs = self.dispatch(
+            (0.1, 0.5), "claude-trunc", claude_reply=M.reply(model=HAIKU, stop_reason="max_tokens", output_tokens=900))
+        self.assertEqual(dec["profile"], "claude-haiku-FAKE")
+        self.assertEqual(len(reqs), 1)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("max_tokens", out["incomplete"])
+        self.assertEqual(out["cost-micro"], 700 * 0.1 + 900 * 0.5)
+        D = T.load("grok_dispatch_ca_trunc_report", "dispatch.py")
+        state = self.dir / "state-trunc-report"
+        state.mkdir()
+        resp = state / "response.json"
+        resp.write_text(json.dumps(out))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            prc = D.report_real(SimpleNamespace(state_dir=state), rc, resp, "anthropic")
+        self.assertNotEqual(prc, 0)
+        self.assertIn("INCOMPLETE", buf.getvalue())
+        self.assertFalse((state / "response-content.txt").exists(), "a truncated reply was filed as verified content")
 
     def test_c7c_a_grok_decision_still_goes_to_openrouter(self):
         dec, body, rc, out, grec, reqs = self.dispatch((2.0, 10.0), "grok")
