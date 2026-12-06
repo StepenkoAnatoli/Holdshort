@@ -65,7 +65,7 @@
   "openrouter.py": "454adaf5914ebefbaae0c3a0c5f77045a682dffefdae7c5ee7800f7917dfc6f1",
   "openrouter_calibrate.py": "b3a9e15b5bacf3acfe2d2490200f605df5862482b501d5a93e17c26d39c26cf7",
   "openrouter_run_policy.py": "f6c45f15ade12dd185d2083394c1a94e32cf3fbfe00d3d1a7a9389982e4df032",
-  "sandbox_grade.py": "1262e6ee91bc6eb6721b5cace82aa5ff73ae13f7218b7109197de3a56ab45c27"
+  "sandbox_grade.py": "02c534935f91c7812455985af38dbdc6441abee50e990faca27b4f2a4f743c63"
  },
  "grader": "hosts/grok/sandbox_grade.py, two sandboxed processes: an executor that is the only process running candidate code (bubblewrap: no network, no /proc, read-only system, seccomp kills network/process/tracing syscalls, rlimits) and a separate trusted runner that holds the hidden tests (over stdin) and evaluates every assertion on observations returned over a size-limited, schema-checked JSON channel; one HMAC-authenticated final record holding the per-test outcomes; process-tree kill. The files in execution-path-sha256 are verified before any request and recorded in run.json and results.json.",
  "headroom-probe": "must pass (openrouter_calibrate.headroom_probe, seed 20261205); a probe with an HTTP status other than 200, a provider error, a missing response or a wrong identity makes the run invalid-run; it is the first request of each model, before the task panel (review 6 G-03)",
@@ -123,24 +123,29 @@
  "scope": "public-smoke: these 66 tasks were public in git history (commit 44576c0). A pass is a smoke check for one host test run, not a qualification. Future qualification tasks must be new and private (held-out pool).",
  "status": "pre-registered before any run under this version; changing anything here (or any file in execution-path-sha256) needs a new version and a commit that re-pins calibrate66.PROTOCOL_66_SHA256",
  "supersedes": {
-  "sha256": "28ce5a90e99609f4bb5538043b239f8649c31a2399fc5147aad7218c1bfec040",
+  "sha256": "54dd362e370161fe5bc83e582feffb66eb63fbbe2100bbd150d3955f1e98c20b",
   "supersedes": {
-   "sha256": "5f6d517f13ac1d36b8abe34dfe1fea2214dccb7d1fed2fa079b4addf3a75ae56",
+   "sha256": "28ce5a90e99609f4bb5538043b239f8649c31a2399fc5147aad7218c1bfec040",
    "supersedes": {
-    "sha256": "f14c44175b9aed5538e889d0f8d34472609ee87177a13df2d62c46f1c755add0",
+    "sha256": "5f6d517f13ac1d36b8abe34dfe1fea2214dccb7d1fed2fa079b4addf3a75ae56",
     "supersedes": {
-     "sha256": "1ec35919f5bbd597d24627fbdbdf83bb5aa4075406ac4b9e2bdbbea5847e8b8f",
-     "version": 2,
-     "why": "review 4 of b2c1ab4 (F-01..F-07): candidate equality / hashing run in the executor, the runner environment is isolated from the candidate, every candidate protocol violation gives an authenticated security-failure record, stricter reflective-access policy, returned-container aliasing, wider seccomp checks, and the complete paid-run execution path is pinned and started only through the trusted launcher calibrate66.py. Tasks, order, thresholds and request settings are unchanged. No run used version 3 before this commit."
+     "sha256": "f14c44175b9aed5538e889d0f8d34472609ee87177a13df2d62c46f1c755add0",
+     "supersedes": {
+      "sha256": "1ec35919f5bbd597d24627fbdbdf83bb5aa4075406ac4b9e2bdbbea5847e8b8f",
+      "version": 2,
+      "why": "review 4 of b2c1ab4 (F-01..F-07): candidate equality / hashing run in the executor, the runner environment is isolated from the candidate, every candidate protocol violation gives an authenticated security-failure record, stricter reflective-access policy, returned-container aliasing, wider seccomp checks, and the complete paid-run execution path is pinned and started only through the trusted launcher calibrate66.py. Tasks, order, thresholds and request settings are unchanged. No run used version 3 before this commit."
+     },
+     "version": 3,
+     "why": "review 5 of fe8a7f6 (N-01..N-03): a candidate value is compared with an expected value by a recursive structural comparison that never runs a candidate __eq__ / __ne__ / __hash__ at any depth, tuple and frozenset identity inside one returned value, and spend-ledger amounts must be exact non-negative integers. Tasks, order, thresholds and request settings are unchanged. No run used version 4 before this commit."
     },
-    "version": 3,
-    "why": "review 5 of fe8a7f6 (N-01..N-03): a candidate value is compared with an expected value by a recursive structural comparison that never runs a candidate __eq__ / __ne__ / __hash__ at any depth, tuple and frozenset identity inside one returned value, and spend-ledger amounts must be exact non-negative integers. Tasks, order, thresholds and request settings are unchanged. No run used version 4 before this commit."
+    "version": 4,
+    "why": "review 6 of a20e68b (G-01..G-04): candidate-vs-expected comparison moved into the trusted runner on a plain-data snapshot (no expected value reaches the executor), the headroom probe runs before the task panel, and openrouter_run_policy.py joins the pinned execution path. Tasks, order, thresholds and request settings are unchanged. No run used version 5 before this commit."
    },
-   "version": 4,
-   "why": "review 6 of a20e68b (G-01..G-04): candidate-vs-expected comparison moved into the trusted runner on a plain-data snapshot (no expected value reaches the executor), the headroom probe runs before the task panel, and openrouter_run_policy.py joins the pinned execution path. Tasks, order, thresholds and request settings are unchanged. No run used version 5 before this commit."
+   "version": 5,
+   "why": "review 7 of 321ed56: membership of a runner-owned value never sends the operand to candidate __contains__ (enumeration plus structural comparison in the trusted runner; a non-enumerable container is a deterministic model-failure). Snapshots are documented as untrusted executor output. The public starting file of reg_lru_evict_callback gained __iter__ so visible `in` checks stay runner-side; hidden tests, the reference, task order, thresholds and request settings are unchanged. No run used version 6 before this commit. The run-policy writer now requires exact equality of the execution-path hash dicts in results.json and protocol.json, the exact expected file set, and no missing entry; a paid run requires a finite budget_usd > 0 before any request (review 7). No run used version 6 before this commit."
   },
-  "version": 5,
-  "why": "review 7 of 321ed56: membership of a runner-owned value never sends the operand to candidate __contains__ (enumeration plus structural comparison in the trusted runner; a non-enumerable container is a deterministic model-failure). Snapshots are documented as untrusted executor output. The public starting file of reg_lru_evict_callback gained __iter__ so visible `in` checks stay runner-side; hidden tests, the reference, task order, thresholds and request settings are unchanged. No run used version 6 before this commit. The run-policy writer now requires exact equality of the execution-path hash dicts in results.json and protocol.json, the exact expected file set, and no missing entry; a paid run requires a finite budget_usd > 0 before any request (review 7). No run used version 6 before this commit."
+  "version": 6,
+  "why": "review 8 of b68667e: membership in a candidate str / bytes / bytearray subclass is builtin containment on the normalized snapshot in the trusted runner; the run-policy writer hashes the actual execution-path files and re-verifies before producing a policy; a paid calibration requires a usable OpenRouter key limit from GET /key unless --allow-no-provider-limit is passed. Tasks, MANIFEST, order, thresholds and request settings are unchanged. No run used version 7 before this commit."
  },
  "task-manifest-sha256": "928554e69adf67d1d3848eee4e85b2b43101c74ab1a4b2d78d95c51579a3b27a",
  "task-order": [
@@ -476,5 +481,5 @@
   }
  ],
  "total-min-pass": 54,
- "version": 6
+ "version": 7
 }
