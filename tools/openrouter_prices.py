@@ -13,9 +13,15 @@ keeps exactly that provider's **standard** endpoint:
     shares the slug (`openai/eu`, `deepseek/fp8`): a base slug would route to it
     too, so one row could not price every endpoint the request may reach;
   * refused when the endpoint reports a quantization (fp8, fp4, int8, ...);
-  * a `min_prompt_tokens` price override becomes the row's `long_context`; any
-    other override (time of day) may only lower a rate, so the base row stays the
-    worst case, and the row notes it; an override above the base refuses;
+  * a `min_prompt_tokens` price override becomes the row's `long_context`;
+  * any other override prices a time-of-day window (`utc_days`, `utc_start`,
+    `utc_end`). The row's rates are the dearest of the base and every window,
+    rate by rate, so the row is the worst case at any hour and is what the
+    runner reserves and prices; no credit is claimed for a cheaper window. When
+    a window raises a rate, the listed base is kept as `listed_base` and the
+    row's `price_overrides_note` says so. A window that raises a rate refuses
+    together with a long-context override (how the two combine is not listed),
+    or when the endpoint lists a cache-write price the window does not restate;
   * refused when the listing names another model, the endpoint carries a
     discount (the list rate would not be the billed rate), a rate is not a
     non-negative decimal, or the endpoint's `name` is not
@@ -31,6 +37,19 @@ Usage (writes the sheet; review it, then freeze a manifest that pins it):
 
     python3 tools/openrouter_prices.py --revision openrouter-endpoints-YYYY-MM-DD \\
         --row gpt-6-luna-medium=openai/gpt-6-luna@openai ... --out tools/comparison/prices-openrouter.json
+
+Before a live run, re-read a pinned sheet and check that it still bounds every
+rate (writes nothing; exit 0 only when every row is within its pinned rates):
+
+    python3 tools/openrouter_prices.py --check tools/comparison/prices-openrouter.json
+
+A row is within when the re-read endpoint is the same (slug, provider, dated
+model, quantization) and, at every prompt length, its input, output and
+cache-write rates (the dearest window, long context included) are at or below
+the pinned row's, as `pricing.select_rates` and `pricing.cache_write_rate`
+apply them. A re-read rate below the pinned one is within: the pinned row then
+overstates that cost, and the check prints by how much. A rate above it, or a
+changed endpoint, fails: that needs a new sheet revision and a new manifest.
 """
 from __future__ import annotations
 
@@ -48,8 +67,9 @@ from typing import Iterable, Optional
 try:
     import comparison_manifest as cm
     import comparison_transports as ct
+    import pricing
 except ImportError:
-    from tools import comparison_manifest as cm, comparison_transports as ct
+    from tools import comparison_manifest as cm, comparison_transports as ct, pricing
 
 ENDPOINTS_URL = "https://openrouter.ai/api/v1/models/{model}/endpoints"
 MAX_BYTES = 4 * 1024 * 1024
@@ -125,24 +145,48 @@ def row_from_endpoints(doc, model: str, slug: str) -> dict:
     return row
 
 
+# The conditions of a time-of-day price window, as OpenRouter lists them (`utc_start`/`utc_end` are HHMM in UTC)
+WINDOW_KEYS = {"utc_days", "utc_start", "utc_end"}
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def _window_ok(override: dict) -> bool:
+    """A time-of-day window names at least one condition, and each condition it names can be read."""
+    named = WINDOW_KEYS & set(override)
+    if not named:
+        return False
+    days = override.get("utc_days", list(WEEKDAYS))
+    if not isinstance(days, list) or not days or any(d not in WEEKDAYS for d in days):
+        return False
+    for key in ("utc_start", "utc_end"):
+        value = override.get(key, 0)
+        if type(value) is not int or not 0 <= value <= 2400 or value % 100 >= 60:
+            return False
+    return True
+
+
 def _apply_overrides(row: dict, overrides, model: str) -> None:
     """Price overrides (`pricing.overrides`). One with `min_prompt_tokens` is long-context pricing: it becomes the
-    row's `long_context` (pricing.select_rates applies it above the threshold), its write rate included. Any other
-    (time of day, weekdays) may only lower a rate: the base row is then the worst case, which is what the runner
-    reserves, and the row says so. An override that raises a rate, or that cannot be read, refuses."""
+    row's `long_context` (pricing.select_rates applies it above the threshold), its write rate included. Any other is
+    a time-of-day window: the row's rates become the dearest of the base and every window, rate by rate, so the row is
+    the worst case at any hour, which is what the runner reserves and prices. An override that cannot be read refuses,
+    and so does a window that raises a rate when the endpoint also lists long-context pricing (how a window and a long
+    prompt combine is not listed) or lists a cache-write price the window does not restate."""
     if overrides is None or overrides == []:
         return
     if not isinstance(overrides, list) or not all(isinstance(o, dict) for o in overrides):
         raise PriceSheetError(f"{model}: pricing.overrides is not a list of objects")
     base = {"prompt": row["input_rate_per_mtok"], "completion": row["output_rate_per_mtok"],
             "input_cache_write": row["cache_write_rate_per_mtok"]}
-    lowered = 0
+    write_listed = "cache_write_note" not in row
+    dearest = dict(base)
+    windows = raising = 0
     for override in overrides:
         rates = {k: _per_mtok(override[k], f"override {k}") for k in base if k in override}
         if "min_prompt_tokens" in override:
             threshold = override["min_prompt_tokens"]
             if (type(threshold) is not int or threshold <= 0 or "long_context" in row
-                    or not {"prompt", "completion"} <= set(rates)):
+                    or not {"prompt", "completion"} <= set(rates) or WINDOW_KEYS & set(override)):
                 raise PriceSheetError(f"{model}: a long-context override is malformed or repeated")
             row["long_context"] = {"threshold_input_tokens": threshold - 1,
                                    "input_rate_per_mtok": rates["prompt"],
@@ -150,12 +194,37 @@ def _apply_overrides(row: dict, overrides, model: str) -> None:
             if "input_cache_write" in rates:
                 row["long_context"]["cache_write_rate_per_mtok"] = rates["input_cache_write"]
             continue
-        if any(rate > base[k] for k, rate in rates.items()):
-            raise PriceSheetError(f"{model}: a price override raises a rate above the base row; the base row would not "
-                                  "be the worst case")
-        lowered += 1
-    if lowered:
-        row["price_overrides_note"] = (f"The endpoint lists {lowered} time-of-day price override(s), each at or below "
+        if not _window_ok(override):
+            raise PriceSheetError(f"{model}: a price override is neither long-context pricing nor a readable "
+                                  "time-of-day window")
+        windows += 1
+        if not any(rate > base[k] for k, rate in rates.items()):
+            continue
+        raising += 1
+        if write_listed and "input_cache_write" not in rates:
+            raise PriceSheetError(f"{model}: a time-of-day window raises a rate but does not restate the listed "
+                                  "cache-write price, so that window's write rate is not known")
+        for k, rate in rates.items():
+            dearest[k] = max(dearest[k], rate)
+    if not write_listed:
+        dearest["input_cache_write"] = dearest["prompt"]  # an unlisted write price follows the input rate
+    if raising and "long_context" in row:
+        raise PriceSheetError(f"{model}: a time-of-day window raises a rate and the endpoint lists long-context "
+                              "pricing; how the two combine is not listed, so no row is the worst case")
+    if not windows:
+        return
+    if raising:
+        row["listed_base"] = {"input_rate_per_mtok": base["prompt"], "output_rate_per_mtok": base["completion"],
+                              "cache_write_rate_per_mtok": base["input_cache_write"]}
+        row["input_rate_per_mtok"] = dearest["prompt"]
+        row["output_rate_per_mtok"] = dearest["completion"]
+        row["cache_write_rate_per_mtok"] = dearest["input_cache_write"]
+        row["price_overrides_note"] = (
+            f"The endpoint lists {windows} time-of-day price window(s); {raising} raise a rate above the listed base "
+            f"(kept as listed_base). The rates here are the dearest window's, rate by rate: the worst case at any "
+            "hour, which is what is reserved and priced (no credit is claimed for a cheaper window).")
+    else:
+        row["price_overrides_note"] = (f"The endpoint lists {windows} time-of-day price override(s), each at or below "
                                        "the base rates; the base rates are the worst case and are what is reserved "
                                        "and priced (no credit is claimed for a cheaper window).")
 
@@ -196,6 +265,83 @@ def build_sheet(rows: Iterable[tuple], *, revision: str, fetched_at: str, opener
             "profiles": profiles}
 
 
+IDENTITY_FIELDS = ("model", "provider_slug", "provider_name", "endpoint_model", "service_tier", "quantization")
+
+
+def _rates_at(row: dict, in_toks: int) -> tuple:
+    """(input, output, cache write) per Mtok at a prompt of `in_toks`, as the runner prices it."""
+    return (*pricing.select_rates(row, in_toks), pricing.cache_write_rate(row, in_toks))
+
+
+def compare_row(pinned: dict, current: dict) -> tuple:
+    """(status, lines): `within` when `current` (a fresh read) is the same endpoint and no rate at any prompt length
+    exceeds `pinned`'s; `exceeds` or `changed` otherwise. Rates are piecewise constant in the prompt length with steps
+    only at a long-context threshold, so comparing them at 0 and just past each threshold either row lists covers every
+    length."""
+    lines = []
+    changed = [f for f in IDENTITY_FIELDS if pinned.get(f) != current.get(f)]
+    if changed:
+        return "changed", [f"{f}: pinned {pinned.get(f)!r}, now {current.get(f)!r}" for f in changed]
+    pricing.validate_profile(pinned)
+    pricing.validate_profile(current)
+    lengths = {0}
+    for row in (pinned, current):
+        if isinstance(row.get("long_context"), dict):
+            lengths.add(row["long_context"]["threshold_input_tokens"] + 1)
+    status = "within"
+    for n in sorted(lengths):
+        was, now = _rates_at(pinned, n), _rates_at(current, n)
+        for name, a, b in zip(("input", "output", "cache write"), was, now):
+            if a is None or b is None:
+                if a is not b:
+                    status = "exceeds"
+                    lines.append(f"{name} at {n}+ prompt tokens: now {b!r}, pinned {a!r} (one row lists no rate)")
+            elif b > a:
+                status = "exceeds"
+                lines.append(f"{name} at {n}+ prompt tokens: now {b:g} > pinned {a:g} per Mtok")
+            elif b < a:
+                lines.append(f"{name} at {n}+ prompt tokens: now {b:g} < pinned {a:g} per Mtok (pinned overstates)")
+    return status, lines
+
+
+def check_sheet(path: Path, *, opener=None, out=sys.stdout) -> int:
+    """Re-read every row of a pinned sheet and print whether it still bounds the endpoint's rates. 0: all within."""
+    sheet = json.loads(path.read_text(encoding="utf-8"))
+    profiles = sheet.get("profiles") if isinstance(sheet, dict) else None
+    if not isinstance(profiles, dict) or not profiles:
+        raise PriceSheetError(f"{path} lists no profiles")
+    failed = 0
+    for row_id, pinned in profiles.items():
+        model, slug = pinned.get("model"), pinned.get("provider_slug")
+        if type(model) is not str or type(slug) is not str or cm.OPENROUTER_MODEL.fullmatch(model) is None:
+            raise PriceSheetError(f"{path}: row {row_id!r} names no OpenRouter model and slug")
+        try:
+            doc = json.loads(fetch(model, opener=opener).decode("utf-8"))
+        except (ValueError, UnicodeError):
+            raise PriceSheetError(f"the endpoints listing for {model} is not JSON") from None
+        try:
+            current = row_from_endpoints(doc, model, slug)
+        except PriceSheetError as error:
+            status, lines = "refused", [str(error)]
+        else:
+            status, lines = compare_row(pinned, current)
+            dear = (f"now {current['input_rate_per_mtok']:g}/{current['output_rate_per_mtok']:g}/"
+                    f"{current['cache_write_rate_per_mtok']:g}, pinned {pinned['input_rate_per_mtok']:g}/"
+                    f"{pinned['output_rate_per_mtok']:g}/{pinned['cache_write_rate_per_mtok']:g} per Mtok "
+                    "(in/out/write, short prompt, dearest window)")
+            lines.insert(0, dear)
+            if "listed_base" in current:
+                b = current["listed_base"]
+                lines.insert(1, f"listed base {b['input_rate_per_mtok']:g}/{b['output_rate_per_mtok']:g}/"
+                                f"{b['cache_write_rate_per_mtok']:g}; {current['price_overrides_note']}")
+        failed += status != "within"
+        print(f"{row_id}: {status}", file=out)
+        for line in lines:
+            print(f"  {line}", file=out)
+    print(f"{len(profiles) - failed} of {len(profiles)} row(s) within the pinned rates of {path}", file=out)
+    return 0 if failed == 0 else 1
+
+
 def _row_arg(value: str) -> tuple:
     match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._:-]{0,99})=([^@\s]+)@([a-z0-9-]+)", value)
     if match is None:
@@ -205,10 +351,21 @@ def _row_arg(value: str) -> tuple:
 
 def main(argv: Optional[list] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--revision", required=True)
-    parser.add_argument("--row", action="append", type=_row_arg, required=True)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--check", type=Path, help="re-read a pinned sheet and check that it bounds every rate")
+    parser.add_argument("--revision")
+    parser.add_argument("--row", action="append", type=_row_arg)
+    parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
+    if args.check is not None:
+        if args.revision or args.row or args.out:
+            parser.error("--check takes no --revision, --row or --out")
+        try:
+            return check_sheet(args.check)
+        except (PriceSheetError, pricing.UnpriceableProfile, OSError, ValueError) as error:
+            print(f"refused: {error}", file=sys.stderr)
+            return 1
+    if not (args.revision and args.row and args.out):
+        parser.error("building a sheet needs --revision, at least one --row and --out")
     fetched_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
         sheet = build_sheet(args.row, revision=args.revision, fetched_at=fetched_at)
