@@ -994,6 +994,24 @@ test('second break test of #193 (H7, H8, H9): an append that could not be undone
   assert.ok(!existsSync(usage), 'no usage.jsonl, and no trace folder');
 });
 
+test('second break test of #193 (H11): a lock left after an error that is no refusal is named', () => {
+  // H11: a run whose command fails with an error that is no refusal (a decision file that stands, here) and whose lock
+  // cannot be removed names the lock it leaves, as a refusal does
+  const h11 = tmp();
+  mkdirSync(join(h11, 'decisions'));
+  writeFileSync(join(h11, 'decisions', 'bt-11-1.json'), '{}\n');
+  const request = writeJson(req({ taskId: 'bt-11' }));
+  const lockEperm = (orig) => (path, ...rest) => { if (basename(String(path)) === 'route.lock') throw fsError('EPERM'); return orig(path, ...rest); };
+  const err = [];
+  const write = process.stderr.write;
+  process.stderr.write = (s) => { err.push(String(s)); return true; };
+  let code;
+  try { code = withFs({ unlinkSync: lockEperm }, () => route.main(['decide', request, '--trace', h11, '--policy', POLICY_PATH]), { lockToo: true }); } finally { process.stderr.write = write; }
+  assert.equal(code, 4);
+  assert.equal(err.join(''), `route.mjs: refusing to overwrite ${join(h11, 'decisions', 'bt-11-1.json')}; route.lock could not be removed (EPERM): remove it before the next run\n`);
+  assert.ok(existsSync(join(h11, 'route.lock')));
+});
+
 test('Gate 3: a loaded frozen copy edited in memory is read structurally; the content decides, at every decision (break test of #193: H12)', () => {
   const p = loadPolicy(HP9_POLICY_PATH);
   assert.equal(route.archivedTextRule(p), true);

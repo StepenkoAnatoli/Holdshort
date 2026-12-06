@@ -916,7 +916,12 @@ function withTraceLock(traceDir, command, fn, { waitMs = LOCK_WAIT_MS, reader = 
   } catch (e) {
     const left = unlock(path, owner);
     removeMade(traceDir, made);
-    if (left && e instanceof RouterError) throw new RouterError(e.code, `${e.message}; ${LOCK_NAME} ${left}: remove it before the next run`);
+    if (left) {
+      const note = `; ${LOCK_NAME} ${left}: remove it before the next run`;
+      if (e instanceof RouterError) throw new RouterError(e.code, `${e.message}${note}`);
+      // any other error (a file that stands, an unexpected one) names the lock too, through main (second break test: H11)
+      if (e instanceof Error) e.lockNote = note;
+    }
     throw e;
   }
   const left = unlock(path, owner);
@@ -2403,12 +2408,12 @@ export function main(argv = process.argv.slice(2)) {
       return e.code;
     }
     if (e?.code === 'EEXIST') {
-      print(process.stderr, `route.mjs: refusing to overwrite ${e.path}\n`);
+      print(process.stderr, `route.mjs: refusing to overwrite ${e.path}${e.lockNote ?? ''}\n`);
       return 4;
     }
     // any other error is printed like every line, redacted (its message can carry a path), with the exit code an uncaught
     // error has
-    print(process.stderr, `route.mjs: unexpected error: ${e?.stack ?? e}\n`);
+    print(process.stderr, `route.mjs: unexpected error: ${e?.stack ?? e}${e?.lockNote ?? ''}\n`);
     return 1;
   }
 }
