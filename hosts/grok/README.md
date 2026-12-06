@@ -62,7 +62,8 @@ supervision. It does not call the xAI API and does not perform live routing.
   every non-printable character escaped (`\n`, `\x1b`, `\u2028`, ...) and
   every backslash doubled, so a policy cannot start an output line of its own
   or forge a decision field, and a literal `\n` in the policy never reads as
-  an escaped newline.
+  an escaped newline. Profile ids are also printed in double quotes (a `"`
+  inside one is escaped), so an id cannot reword the line it appears in.
 
 ## Notes
 
