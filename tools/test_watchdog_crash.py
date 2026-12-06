@@ -304,6 +304,9 @@ After the break test of #179 at e7eff8b (its contract probes on that delta; test
   - the group kill is sent only when /proc shows a live process in the group: with nothing left, B3's case makes no
     kill(2) call, as before the group kill was added. Under a policy that traps kill(2), the case died by SIGSYS at
     its first group kill and B3 failed (-31 != 0) where c6aead8 passed (H3)
+  - B3's probe marker is a line of its own anywhere in the probe's output, not the whole output: with a startup hook
+    that prints a line in every Python child, a filter that does not trap (its TRAP made ALLOW) skipped B3 instead of
+    failing it, and the real filter skipped it too (H6; since 5753185). The output is kept for the diagnosis
 """
 from __future__ import annotations
 
@@ -1472,10 +1475,15 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                                 f"{killing}{so_far}")
         print(json.dumps(out))
         sys.exit(0)
-    # the filter is in force: pidfd_open works, and the pidfd_send_signal after it ends the caller by SIGSYS
-    out["trap_works"] = opened.strip() == "opened" and rc == -signal.SIGSYS
-    out["trap_probe"] = {"marker": opened.strip()[-200:], "returncode": rc,  # for the skip's diagnosis (the
-                         "stderr": probe_err.strip()[-200:]}                  # marker's end: "opened" alone or not)
+    # the filter is in force: pidfd_open works, and the pidfd_send_signal after it ends the caller by SIGSYS. The
+    # marker is a line of its own anywhere in the output, not the whole output: a startup hook that prints in every
+    # Python child (a sitecustomize or .pth file) made a probe that went through a filter that does not trap read as
+    # one without its marker, and B3 skipped where it should fail, and skipped with the real filter too (the break
+    # test of e7eff8b, H6). The output itself is kept for the diagnosis
+    marker = "opened" if "opened" in (line.strip() for line in opened.splitlines()) else ""
+    out["trap_works"] = marker == "opened" and rc == -signal.SIGSYS
+    out["trap_probe"] = {"marker": marker, "output": opened.strip()[-200:], "returncode": rc,
+                         "stderr": probe_err.strip()[-200:]}
     if refused is not None:
         # The probe ended, but its group is not shown empty (its kill refused, or a live process left in it): what it
         # left may run on, so B3 cannot show that its own children are gone, and the cleanup under test does not run
@@ -1974,7 +1982,7 @@ class GroupIdReuse(unittest.TestCase):
                or (r.get("probe_cleanup_refused")
                    and f"B3 cannot clean up after its probe child here: {r['probe_cleanup_refused']}: {r}")
                or (not r.get("trap_works") and "the trapping filter cannot be shown in force here: its probe child "
-                   f"printed {probe.get('marker')!r} and ended with {probe.get('returncode')} (the marker 'opened' "
+                   f"printed {probe.get('output')!r} and ended with {probe.get('returncode')} (the marker line 'opened' "
                    f"and SIGSYS, -{int(signal.SIGSYS)}, expected); something may refuse or handle pidfd_send_signal "
                    f"before seccomp: {r}"))
         if why:
