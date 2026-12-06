@@ -1631,5 +1631,85 @@ class BT187_BreakTestOf5f57d23(Base):
         self.assertLess(self.spend.stat().st_size, 64 * 1024)
 
 
+class GPT9_ReviewOf0ceffd8(Base):
+    """GPT review of 0ceffd8: an unterminated block swallowed the next file's header and content and was written."""
+
+    def test_p1_an_unterminated_block_never_absorbs_the_next_file(self):
+        A = load("apply_files.py")
+        (self.ws / "txncli").mkdir()
+        text = ("=== FILE: txncli/a.py ===\n# content for a.py\n"
+                "=== FILE: txncli/b.py ===\n# content for b.py\n=== END FILE ===\n")
+        written, discarded = A.apply(self.brief(), text)
+        self.assertEqual(written, [])
+        self.assertFalse((self.ws / "txncli" / "a.py").exists(), "a.py was written with b.py's header and content")
+        self.assertFalse((self.ws / "txncli" / "b.py").exists())
+        self.assertEqual(sorted(d[0] for d in discarded), ["txncli/a.py", "txncli/b.py"])
+
+    def test_p1_control_well_formed_blocks_are_still_written(self):
+        A = load("apply_files.py")
+        (self.ws / "txncli").mkdir()
+        text = ("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ===\n"
+                "=== FILE: txncli/b.py ===\nb = 2\n=== END FILE ===\n")
+        written, discarded = A.apply(self.brief(), text)
+        self.assertEqual((written, discarded), (["txncli/a.py", "txncli/b.py"], []))
+
+
+class H10_OverallDeadline(Base):
+    """chat()'s timeout is one deadline for the whole call, not per socket read (coordinator's measured H10)."""
+
+    def _drip_server(self, header_drip: bool):
+        import socket as _s
+        import threading as _t
+        srv = _s.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        stop = _t.Event()
+
+        def serve():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(0.5)
+                try:
+                    conn.recv(65536)
+                except OSError:
+                    pass
+                body = json.dumps(reply()).encode()
+                head = f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n".encode()
+                data = head + b"X-Pad: " if header_drip else head + b"\r\n" + body
+                if not header_drip:
+                    conn.sendall(head + b"\r\n")
+                    data = body
+                for i in range(len(data)):  # one byte every 0.2 s: each read is well inside a 1 s timeout
+                    if stop.wait(0.2):
+                        return
+                    try:
+                        conn.sendall(data[i:i + 1])
+                    except OSError:
+                        return
+        th = _t.Thread(target=serve, daemon=True)
+        th.start()
+        self.addCleanup(lambda: (stop.set(), srv.close(), th.join(5)))
+        return srv.getsockname()[1]
+
+    def test_h10_a_dripping_reply_is_cut_at_the_overall_deadline(self):
+        for header_drip in (False, True):
+            with self.subTest(header_drip=header_drip):
+                OR = load("openrouter.py")
+                port = self._drip_server(header_drip)
+                OR.OPENROUTER_BASE = f"http://127.0.0.1:{port}/api/v1"
+                OR.OPENER_FACTORY = OR._opener  # the real opener, not a stand-in
+                t0 = time.monotonic()
+                r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                            ledger=self.spend, request_log=self.log, kind="t", label="t", timeout=1.0)
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 3.0, f"the 1 s timeout let the call run {elapsed:.1f} s")
+                self.assertEqual(r["cost-micro"], r["worst-case-micro"])
+                self.assertIn("deadline", r["error"] or "")
+                self.assertTrue(r["settled"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

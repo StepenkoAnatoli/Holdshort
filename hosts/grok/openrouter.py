@@ -48,7 +48,9 @@ import json
 import math
 import os
 import re
+import socket
 import stat
+import threading
 import urllib.error
 import urllib.request
 import uuid
@@ -92,8 +94,56 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_CALL = threading.local()  # .sockets: the sockets opened by the chat() call running in this thread
+
+
+class _Tracked:
+    """A connection that records its socket for chat()'s overall deadline. urllib's timeout applies to each socket
+    operation, so a reply dripped a byte at a time never times out; at the deadline chat() shuts these sockets down,
+    which ends any blocked read (coordinator's measured H10)."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        create = self._create_connection
+
+        def tracked(*ca, **ck):
+            sock = create(*ca, **ck)
+            live = getattr(_CALL, "sockets", None)
+            if live is not None:
+                live.append(sock)
+            return sock
+        self._create_connection = tracked
+
+
+class _HTTPConnection(_Tracked, http.client.HTTPConnection):
+    pass
+
+
+class _HTTPSConnection(_Tracked, http.client.HTTPSConnection):
+    pass
+
+
+_TRACKED = {http.client.HTTPConnection: _HTTPConnection, http.client.HTTPSConnection: _HTTPSConnection}
+
+
+class _TrackedOpen:
+    """Swaps in the tracked connection class at do_open; http_open/https_open stay urllib's own."""
+
+    def do_open(self, http_class, req, **kw):
+        return super().do_open(_TRACKED.get(http_class, http_class), req, **kw)
+
+
+class _HTTPHandler(_TrackedOpen, urllib.request.HTTPHandler):
+    pass
+
+
+class _HTTPSHandler(_TrackedOpen, urllib.request.HTTPSHandler):
+    pass
+
+
 def _opener():
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())  # never via a proxy or a redirect
+    # never via a proxy or a redirect; every connection is tracked for chat()'s overall deadline
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(), _HTTPHandler(), _HTTPSHandler())
 
 
 OPENER_FACTORY = _opener  # tests replace this; nothing else should
@@ -788,6 +838,21 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
                                  headers={"Content-Type": "application/json",
                                           "Authorization": "Bearer " + os.environ[KEY_ENV].strip()}, method="POST")
     status, parsed, error = None, None, None
+    # one deadline for the whole call: at `timeout` seconds the call's sockets are shut down, so a reply dripped slowly
+    # enough to reset every per-read timeout still ends here, settled at the worst case (coordinator's measured H10)
+    live, expired = [], threading.Event()
+
+    def expire():
+        expired.set()
+        for sock in list(live):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+    timer = threading.Timer(timeout, expire)
+    timer.daemon = True
+    _CALL.sockets = live
+    timer.start()
     try:
         with OPENER_FACTORY().open(req, timeout=timeout) as resp:
             status = resp.status
@@ -801,6 +866,12 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
             error = f"HTTP {exc.code}"
     except (OSError, ValueError, RecursionError, http.client.HTTPException) as exc:  # none of these are OSError
         error = f"{type(exc).__name__}: {exc}"
+    finally:
+        timer.cancel()
+        _CALL.sockets = None
+    if expired.is_set() and (parsed is None or error):
+        parsed = None
+        error = f"overall deadline of {timeout:g} s passed before the reply was complete" + (f" ({error})" if error else "")
     error = _redact(error)
     if parsed is not None:
         try:
