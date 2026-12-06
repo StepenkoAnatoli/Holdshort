@@ -770,6 +770,22 @@ class GenericHostSmoke(unittest.TestCase):
                       "on stderr says whether its cleanup was verified)", proc.stdout)
         self.assertIn("host_watchdog: after the command exited", proc.stderr)
 
+    @unittest.skipUnless(Path("/proc/self/fd").is_dir(), "counts descriptors through /proc/self/fd")
+    def test_grok_policy_swapped_for_a_directory_is_refused_without_leaking_a_descriptor(self):
+        # break-test of 76c3100: a directory opened after the stat() check made os.fdopen() raise, which left the
+        # descriptor open and reported "unreadable ... Is a directory: 3" instead of "not a regular file"
+        grok = _load(GROK_ROUTE, "grok_route")
+        from unittest import mock
+        regular = Path.stat(GROK_ROUTE)
+        with tempfile.TemporaryDirectory() as td:
+            before = len(os.listdir("/proc/self/fd"))
+            with mock.patch.object(Path, "stat", lambda self_, *a, **k: regular):
+                policy, err = grok.load_host_policy(Path(td))
+            after = len(os.listdir("/proc/self/fd"))
+        self.assertIsNone(policy)
+        self.assertIn("not a regular file", err)
+        self.assertEqual(before, after, "load_host_policy() left a descriptor open")
+
 
 
 if __name__ == "__main__":
