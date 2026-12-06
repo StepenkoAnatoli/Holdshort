@@ -75,9 +75,10 @@ supervision. It does not call the xAI API and does not perform live routing.
   like an escaped newline.
 - A bare boolean or number, or a blank string, counts as a missing input (an
   `"authorization": false` is no authorization: Gate 1). So does an object or
-  list with no content inside it: only `null`, booleans, `NaN` or blank
-  strings (`{"x": null}`). Inside an object or list, a finite number or a
-  non-blank string is content (`{"limit": 5}` is provided).
+  list with no content inside it: only `null`, booleans, `NaN` or
+  `Infinity`, blank strings, or empty objects and lists (`{"x": null}`,
+  `[[], {}]`). Inside an object or list, a finite number or a non-blank
+  string is content (`{"limit": 5}` is provided).
 - Profile ids are printed in double quotes (a `"` inside one is escaped), so
   an id cannot reword the line it appears in.
 

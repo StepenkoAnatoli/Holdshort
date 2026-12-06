@@ -156,8 +156,9 @@ def _depth(obj) -> int:
 
 def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
     """Return (policy, None) on success, or (None, error) if unusable."""
-    # One stat(), not Path.is_file(): is_file() turns some OSErrors (ENAMETOOLONG, EACCES on a parent; from Python 3.14
-    # every OSError) into False, so an unreadable path would be reported as missing, differently on each Python.
+    # One stat(), not Path.is_file(): on 3.10-3.13 is_file() returns False for ENOENT/ENOTDIR/EBADF/ELOOP and raises
+    # other OSErrors (ENAMETOOLONG, EACCES on a parent), while from 3.14 it returns False for every OSError, so the
+    # same unreadable path would be "unreadable" on one Python and "missing" on another.
     try:
         st = path.stat()
     except (FileNotFoundError, NotADirectoryError):
@@ -174,10 +175,11 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
             f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path} ({size} bytes)"
         )
     try:
-        # No file object: this function alone owns fd, and the finally below is its only close, whatever fails or
-        # interrupts (a file object could own it too, or fail before it did, and then close it twice or never). The
-        # open is inside the try, so an interrupt on any line after it still reaches that close; fd stays -1 until
-        # os.open() has returned a descriptor, so nothing is closed that was not acquired.
+        # No file object: this function alone owns fd, and the finally below is its only close. The open is inside the
+        # try, so an exception or interrupt on any line after it still reaches that close, and fd stays -1 until
+        # os.open() has returned, so nothing unacquired is closed. Not closed: an interrupt handled between os.open()
+        # returning and the store into fd leaks the descriptor (pure Python cannot close that window; the CLI exits
+        # on the interrupt and the OS reclaims it).
         fd = -1
         try:
             # O_NONBLOCK: if the path became a FIFO after the checks above, open() must not wait for a writer. The
