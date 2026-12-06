@@ -10,6 +10,8 @@ replaced by a recorder. The key used is a dummy set only in the test's own envir
   P*. dispatch.py --real-openrouter refusals (default off, URL, FAKE policy, destinations, key,
       ledgers, budget, reservation, blocked briefs, replay) and an in-process issue + child send
   Q*. run policy generator, apply_files and run_checks guards
+  SpendGuard: review 8 A-E (outstanding reservation, over-reservation settlement, ledger deletion limit,
+      concurrent reservations)
 """
 from __future__ import annotations
 
@@ -238,6 +240,70 @@ class OpenRouterTransport(Base):
                     OR.read_ledger(led)
                 with self.assertRaises(OR.LedgerError):
                     OR.reserve(led, 1000, 4.5, {})
+
+
+class SpendGuard(Base):
+    """Review 8 section 13, offline: A-E spend-guard cases on the local ledger (hosts/grok/openrouter.py)."""
+    chat = OpenRouterTransport.chat
+
+    def setUp(self):
+        super().setUp()
+        self.OR = load("grok_openrouter_sg", "openrouter.py")
+        self.ledger, self.log = self.dir / "spend.jsonl", self.dir / "requests.jsonl"
+    CHILD = ("import importlib.util, sys, time\n"
+             "spec = importlib.util.spec_from_file_location('o', sys.argv[1]); OR = importlib.util.module_from_spec(spec)\n"
+             "spec.loader.exec_module(OR)\n"
+             "t0 = float(sys.argv[4])\n"
+             "while time.time() < t0: time.sleep(0.001)\n"
+             "try:\n    OR.reserve(OR.Path(sys.argv[2]), int(sys.argv[3]), 4.5, {'kind': 'child'})\n    print('reserved')\n"
+             "except OR.BudgetError as e:\n    print('refused', type(e).__name__)\n")
+
+    def child(self, micro, start=0.0):
+        return subprocess.Popen([sys.executable, "-c", self.CHILD, str(GROK / "openrouter.py"), str(self.ledger),
+                                 str(micro), str(start)], stdout=subprocess.PIPE, text=True)
+
+    def test_a_an_unsettled_reservation_of_a_previous_process_blocks_the_next(self):
+        p = self.child(self.OR.STOP_AT_MICRO)
+        self.assertEqual(p.communicate(timeout=60)[0].strip(), "reserved")   # the process exits without settling
+        with self.assertRaises(self.OR.BudgetError):
+            self.OR.reserve(self.ledger, 1, 4.5, {"kind": "t"})
+        rec = Recorder(payload=ok_payload())
+        with self.assertRaises(self.OR.BudgetError):
+            self.chat(rec)
+        self.assertEqual(rec.calls, [])
+
+    def test_b_a_settlement_above_the_reservation_is_recorded_and_refuses_the_next_request(self):
+        r = self.chat(Recorder(payload=ok_payload(cost=4.499)))
+        self.assertGreater(r["cost-micro"], r["worst-case-micro"])
+        settle = [e for e in self.OR.read_ledger(self.ledger) if e["entry"] == "settle"][0]
+        self.assertEqual(settle["cost-micro"], 4_499_000)
+        self.assertEqual(self.OR.spent_micro(self.ledger), 4_499_000)
+        rec = Recorder(payload=ok_payload())
+        with self.assertRaises(self.OR.BudgetError):
+            self.chat(rec)
+        self.assertEqual(rec.calls, [])
+
+    def test_d_deleting_ledger_and_head_starts_a_fresh_ledger_documented_same_user_limit(self):
+        self.chat(Recorder(payload=ok_payload(cost=1.0)))
+        self.assertEqual(self.OR.spent_micro(self.ledger), 1_000_000)
+        self.ledger.unlink()
+        with self.assertRaises(self.OR.LedgerError):          # one file gone: detected
+            self.OR.spent_micro(self.ledger)
+        Path(str(self.ledger) + ".head").unlink()
+        # both gone: indistinguishable from a first run. A same-user tampering limit (the candidate executor
+        # cannot reach these files); the OpenRouter key limit set by the operator is the external ceiling.
+        self.assertEqual(self.OR.spent_micro(self.ledger), 0)
+
+    def test_e_concurrent_reservations_that_jointly_exceed_the_budget_at_most_one_succeeds(self):
+        for _ in range(3):
+            if self.ledger.exists():
+                self.ledger.unlink()
+                Path(str(self.ledger) + ".head").unlink()
+            start = __import__("time").time() + 1.0
+            procs = [self.child(3_000_000, start) for _ in range(2)]
+            outs = [q.communicate(timeout=60)[0].strip() for q in procs]
+            self.assertEqual(sorted(outs), ["refused BudgetError", "reserved"], outs)
+            self.assertLessEqual(self.OR.spent_micro(self.ledger), self.OR.STOP_AT_MICRO)
 
 
 class RealDispatch(Base):

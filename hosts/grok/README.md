@@ -47,8 +47,21 @@ opt-in OpenRouter real mode described below.
       `system`/`user`/`assistant` messages are accepted.
   - **Spend ledger.** Entries are hash-chained, with a `.head` file. Truncation,
     edits or deletion make every reader fail closed (deleting both the ledger
-    and its head is not detectable). Each reservation is checked and appended
-    in one transaction under `fcntl.flock`; with no flock, real mode refuses.
+    and its head is not detectable: a fresh ledger starts; this is a same-user
+    tampering limit, out of reach of candidate code, which runs only in the
+    sandboxed executor). Each reservation is checked and appended in one
+    transaction under `fcntl.flock`; with no flock, real mode refuses. An
+    unsettled reservation left by an earlier process counts at its worst case;
+    two processes cannot jointly reserve past the stop-at; a settlement above
+    its reservation is recorded at the larger amount (tests `SpendGuard` A-E).
+  - **Provider-side limit (operator action).** The local ledger is not an
+    external ceiling. Before a paid calibration the operator must set a
+    spending limit on the OpenRouter key in the OpenRouter account; this repo
+    cannot set it and cannot verify account settings beyond what `GET /key`
+    reports. `openrouter_calibrate.py` (through `calibrate66.py`) refuses to
+    start paid requests unless `GET /key` reports a finite positive `limit`
+    and `limit_remaining`; `--allow-no-provider-limit` waives this, and the
+    run records which applied (`provider-limit-check` in `run.json`).
   - **Settlement.**
     - Unsettled reservations count at their worst case.
     - Missing, invalid or contradictory usage, any HTTP or transport error,
@@ -87,7 +100,10 @@ opt-in OpenRouter real mode described below.
     sandbox means `invalid-run`. Its sha256, with `calibration_store.py`,
     `openrouter_calibrate.py` and `openrouter.py`, is pinned in
     `PROTOCOL-66.json` (`execution-path-sha256`) and checked by
-    `calibrate66.py` before any request.
+    `calibrate66.py` before any request. `openrouter_run_policy.py` (also
+    pinned) hashes the actual execution-path files itself, runs
+    `openrouter.py` from the bytes it verified, and re-verifies immediately
+    before writing a policy.
   - `calibration-tasks/` + `calibration_store.py`: the repo keeps prompts,
     starting files, visible tests and `MANIFEST.json` (sha256 of every public
     file and every private artifact). Hidden tests, references and injection

@@ -63,8 +63,8 @@
  "execution-path-sha256": {
   "calibration_store.py": "c7c96075d6a3b87c1dd2b19644fb32fb61eeca200dc16c0a446b6000b4592498",
   "openrouter.py": "454adaf5914ebefbaae0c3a0c5f77045a682dffefdae7c5ee7800f7917dfc6f1",
-  "openrouter_calibrate.py": "b3a9e15b5bacf3acfe2d2490200f605df5862482b501d5a93e17c26d39c26cf7",
-  "openrouter_run_policy.py": "f6c45f15ade12dd185d2083394c1a94e32cf3fbfe00d3d1a7a9389982e4df032",
+  "openrouter_calibrate.py": "52ef23b27b731fa7d691a371a81f4f69f6e0186798181327023b08aa0a36a95e",
+  "openrouter_run_policy.py": "c5372b2976935f29b504a20af6cb7c5c9045b24b98ac2c052247d8ed82ba5968",
   "sandbox_grade.py": "02c534935f91c7812455985af38dbdc6441abee50e990faca27b4f2a4f743c63"
  },
  "grader": "hosts/grok/sandbox_grade.py, two sandboxed processes: an executor that is the only process running candidate code (bubblewrap: no network, no /proc, read-only system, seccomp kills network/process/tracing syscalls, rlimits) and a separate trusted runner that holds the hidden tests (over stdin) and evaluates every assertion on observations returned over a size-limited, schema-checked JSON channel; one HMAC-authenticated final record holding the per-test outcomes; process-tree kill. The files in execution-path-sha256 are verified before any request and recorded in run.json and results.json.",

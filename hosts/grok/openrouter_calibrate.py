@@ -510,6 +510,23 @@ def _attempt(model, t, args, prices, label, out_dir):
                     "reply-sha256": hashlib.sha256((text or "").encode()).hexdigest()})
 
 
+def _usable_usd(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0
+
+
+def provider_limit_problem(key_status) -> str | None:
+    """Review 8 C: None only if the provider's key endpoint establishes a usable external ceiling (a finite
+    positive key limit with a finite positive remainder). Anything else (an error, no limit, a non-number) is a
+    problem. This reads what OpenRouter reports for the key; it does not set a limit."""
+    try:
+        s = key_status()
+    except Exception as exc:
+        return f"the OpenRouter key limit could not be read (GET /key failed: {type(exc).__name__})"
+    if not isinstance(s, dict) or not _usable_usd(s.get("limit")) or not _usable_usd(s.get("limit_remaining")):
+        return "GET /key does not report a usable spending limit on the OpenRouter key"
+    return None
+
+
 def main(argv=None, launch: dict | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--models", nargs="+")
@@ -523,6 +540,9 @@ def main(argv=None, launch: dict | None = None) -> int:
     ap.add_argument("--max-tokens", type=int, default=6000)
     ap.add_argument("--validate-only", action="store_true",
                     help="load and verify the task store (hashes included), print counts, then exit: no network, no key")
+    ap.add_argument("--allow-no-provider-limit", action="store_true",
+                    help="start paid requests even if GET /key does not show a usable OpenRouter key limit "
+                         "(default: refuse; the local ledger is then the only ceiling)")
     ap.add_argument("--extra-tasks", type=Path, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     if args.extra_tasks is not None:
@@ -555,6 +575,14 @@ def main(argv=None, launch: dict | None = None) -> int:
     ok, why = SG.sandbox_status()
     if not ok:
         raise SystemExit(f"refusing a real run: the grading sandbox is unavailable ({why})")
+    limit_status = "waived by --allow-no-provider-limit" if args.allow_no_provider_limit else None
+    if limit_status is None:
+        why = provider_limit_problem(OR.key_status)
+        if why:
+            raise SystemExit(f"refusing a real run: {why}. Set a spending limit on the OpenRouter key (the operator "
+                             "must do this in the OpenRouter account; this tool cannot set or verify the account "
+                             "settings beyond GET /key), or pass --allow-no-provider-limit to rely on the local ledger")
+        limit_status = "GET /key reported a key limit"
     args.out.mkdir(parents=True, exist_ok=True)
     start_spent = OR.spent_usd(args.ledger)
     args.stop_at = min(OR.STOP_AT_USD, start_spent + args.budget_usd)
@@ -570,7 +598,8 @@ def main(argv=None, launch: dict | None = None) -> int:
                "tasks": [{"id": t["id"], "category": t["category"], "user-message-sha256": sha(user_message(t)),
                           "system-sha256": sha(system_for(t)), "tests-sha256": sha(t["tests"])} for t in tasks.values()],
                "headroom-probe-sha256": sha(probe_prompt), "max-tokens": args.max_tokens,
-               "written-at": OR.now_iso(), "prices": prices, "stop-at-usd": args.stop_at}
+               "written-at": OR.now_iso(), "prices": prices, "stop-at-usd": args.stop_at,
+               "provider-limit-check": limit_status}
     (args.out / "protocol.json").write_bytes(Path(args.protocol).read_bytes())  # read by openrouter_run_policy.py
     run_bytes = json.dumps(run_doc, indent=2, sort_keys=True).encode()
     (args.out / "run.json").write_bytes(run_bytes)
