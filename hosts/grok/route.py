@@ -320,7 +320,9 @@ def first_failing_gate_line(policy: dict | None, policy_error: str | None = None
     Spec order (SKILL.md / spec-v2.md §4) is Gate 1, then 2, then 3. A missing or invalid policy, or one with no
     authorization at all, fails Gate 1, and Gate 1 is first. Anything else cannot be placed: a present authorization
     or fingerprint is not shown to be valid (so Gates 1 and 2 are not established), and without a task brief there
-    is no acceptance contract (Gate 3). The line then says so and lists the missing inputs instead of naming a gate.
+    is no acceptance contract (Gate 3). The line then says the first failing gate is not determined, and names the
+    gate that certainly fails: Gate 2 when no fingerprints are present, otherwise Gate 3. The missing inputs are
+    listed in the "Host policy:" block, not on this line.
     There is no FirstFailingGate key in the §9 decision block; this is a reason line after it.
     """
     note = " (presence check only; this skeleton does not apply Gates 1-5)"

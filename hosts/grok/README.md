@@ -33,9 +33,9 @@ supervision. It does not call the xAI API and does not perform live routing.
   `host-policy.json`. The shipped file is a template: it has no authorization,
   capability fingerprints, prices, or remaining allowances, so the route is
   `blocked`, the result is advisory-only, and no profile is eligible. Nothing
-  is dispatched. A `FirstFailingGate` reason line reports the first missing
-  host input in gate order, as a presence check only (this skeleton still
-  does not apply Gates 1–5). A missing or unusable policy, or one with no
+  is dispatched. A `FirstFailingGate` reason line reports the first failing
+  gate where a presence check can place it (this skeleton still does not
+  apply Gates 1–5). A missing or unusable policy, or one with no
   authorization, fails Gate 1, which is first. Otherwise the first failing
   gate is reported as `not determined`: a present authorization or
   fingerprint is not shown to be valid, so Gates 1–2 are not established.
