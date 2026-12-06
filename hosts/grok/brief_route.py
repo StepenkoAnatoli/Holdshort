@@ -104,9 +104,9 @@ def _bounded_int(text: str) -> int:
 
 def load_json_bounded(path: Path, what: str, max_bytes: int):
     """Read a JSON object with a size cap, strict UTF-8, no duplicate keys, bounded depth."""
-    if not path.is_file():
-        raise BriefError(f"{what} missing: {path}")
-    try:
+    try:  # is_file() re-raises OSErrors other than ENOENT/ENOTDIR/EBADF/ELOOP (ENAMETOOLONG, EACCES on a parent)
+        if not path.is_file():
+            raise BriefError(f"{what} missing: {path}")
         size = path.stat().st_size
         if size > max_bytes:
             raise BriefError(f"{what} exceeds {max_bytes} bytes: {path} ({size} bytes)")

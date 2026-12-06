@@ -1605,6 +1605,13 @@ class BreakTest3d215f8(IncompleteMock):
         p, _ = self.dispatch(bp, dp, state="st7-new")  # the third decision was never used
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
+    def test_h9_an_unusable_brief_path_is_a_blocked_decision_not_a_traceback(self):
+        # is_file() re-raises ENAMETOOLONG: route.py --brief crashed instead of blocking at Gate 1
+        p = self.route(Path("/tmp/" + "a" * 300), policy=self.policy)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertIn("brief unreadable", p.stdout)
+
 
 def TGH_load_dispatch():
     spec = importlib.util.spec_from_file_location(f"grok_dispatch_bt_{time.monotonic_ns()}", DISPATCH)
