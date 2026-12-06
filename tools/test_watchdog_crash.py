@@ -289,6 +289,11 @@ After GPT's seventeenth review of #179 (test code only):
   - each child, and what it starts, writes at most 1 MiB to any file (RLIMIT_FSIZE: a write beyond it fails with
     EFBIG, or SIGXFSZ ends a writer that does not ignore it; Python ignores it): a probe that wrote 50 MiB to its
     output filled the case's temporary file with all of it
+
+After GPT's eighteenth review of #179 (test code only):
+  - the 1 MiB file limit is B3's case's own, soft and hard, set at its start: lowered only as the soft limit around
+    each child's start, a child could raise it to the hard limit (unlimited) and write past it, and a probe that did
+    wrote 50 MiB to its output. The limit bounds each file, not how many there are nor the disk they use in all
 """
 from __future__ import annotations
 
@@ -1297,6 +1302,13 @@ elif case.startswith("send-refused-"):  # B1: a sandbox refuses pidfd_send_signa
 elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSYS), and nothing left to signal
     import resource
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    # Every file this case and its children write is bounded at 1 MiB, the soft and the hard limit both, so no child
+    # can raise it again (without CAP_SYS_RESOURCE): with only the soft limit lowered, a probe raised it to its hard
+    # limit, unlimited, and wrote 50 MiB to its output (GPT's eighteenth review). This case writes only to case()'s
+    # pipe, which the limit does not touch, and is B3's own: nothing after it needs the limit back. It bounds each
+    # file, not how many there are nor the disk they use in all
+    fsize = min(v for v in (1 << 20, *resource.getrlimit(resource.RLIMIT_FSIZE)) if v != resource.RLIM_INFINITY)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
     # SIGCHLD at its default before any child starts: inherited as ignored (a launcher can leave it so across exec),
     # the kernel reaps the children itself and Popen reports 0 for each, so the control and the probe would prove
     # nothing, and a probe ended by SIGSYS read as one that went through the filter (the break test of c6aead8, H1 on
@@ -1321,10 +1333,10 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         and timed_out is then its TimeoutExpired (else None); refused is the group kill's error, or None when the kill
         was sent or found nothing to signal. A refused kill means what the child left may run on, so the callers
         treat it as an unmet prerequisite of their own, never as a clean end (GPT's seventeenth review). Each output is
-        its last 64 KiB, and each file is bounded too: the child and what it starts write at most 1 MiB to any file
-        (RLIMIT_FSIZE, inherited: a write beyond it fails with EFBIG, or SIGXFSZ ends a writer that does not ignore
-        it), so a flood fills neither this case's memory nor its disk (GPT's seventeenth review). A child whose kill
-        was refused may run on, unreaped."""
+        its last 64 KiB, and each output file is bounded too: the child and what it starts write at most 1 MiB to any
+        one file (this case's RLIMIT_FSIZE, soft and hard, inherited: a write beyond it fails with EFBIG, or SIGXFSZ
+        ends a writer that does not ignore it), so a flood fills neither this case's memory nor a file of its (GPT's
+        seventeenth and eighteenth reviews). A child whose kill was refused may run on, unreaped."""
         import tempfile
 
         def ended(pid, deadline):
@@ -1346,13 +1358,7 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             return f.read().decode(errors="replace")
 
         with tempfile.TemporaryFile() as child_out, tempfile.TemporaryFile() as child_err:
-            soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
-            bound = min(v for v in (1 << 20, soft, hard) if v != resource.RLIM_INFINITY)
-            resource.setrlimit(resource.RLIMIT_FSIZE, (bound, hard))  # the child inherits it; this case writes nothing
-            try:
-                child = subprocess.Popen(argv, stdout=child_out, stderr=child_err, start_new_session=True)
-            finally:
-                resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+            child = subprocess.Popen(argv, stdout=child_out, stderr=child_err, start_new_session=True)
             exited, in_time = ended(child.pid, time.monotonic() + seconds)
             refused = None
             try:  # the child's group: the child (unreaped) and whatever it left in it; at the timeout, the child too
