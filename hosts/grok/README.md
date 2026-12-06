@@ -139,8 +139,9 @@ opt-in OpenRouter real mode described below.
     - A wrong-identity HTTP 200 is not a successful dispatch; its content goes
       to `response-content.UNVERIFIED.txt`.
     - Each real dispatch first removes the three `response-content*.txt`
-      files from its state directory, so `response-content.txt` is there only
-      when the last real dispatch succeeded.
+      files from its state directory, before any check can refuse it, so
+      `response-content.txt` is there only when the last real dispatch
+      succeeded.
     - A reply cut off at `max_tokens` (`finish_reason: "length"`) is not a
       success (owner decision). Its true cost is settled as reported. The
       child exits 7, its content goes to
@@ -168,11 +169,14 @@ opt-in OpenRouter real mode described below.
         or transport error), printed with the cost the ledger settled;
       - 6: budget refusal;
       - 7: INCOMPLETE;
-      - 8: the child left no record.
+      - 8: the child left no record, or a real record that is malformed (a
+        field missing or of the wrong type).
     - **One `--state-dir` per task.** Before the decision is used, the parent
-      checks the watchdog state there with the watchdog's own validation. A
-      state directory of another task, a task the watchdog has stopped, or an
-      interrupted attempt is refused (exit 3) and the decision stays unused.
+      checks the watchdog state there with the watchdog's own validation, that
+      the directory is writable, and that the watchdog's lock can be taken. A
+      state directory of another task, a task the watchdog has stopped, an
+      interrupted attempt, a directory it cannot write, or a lock another
+      dispatch holds is refused (exit 3) and the decision stays unused.
   - **Exact task grants.** A policy grants specific tasks by default. A
     category-wide grant counts only with `"allow-category-grants": true` in
     the authorization scope.

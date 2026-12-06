@@ -1613,6 +1613,44 @@ class BreakTest3d215f8(IncompleteMock):
         self.assertIn("brief unreadable", p.stdout)
 
 
+class GPT8StateDir(Dispatch):
+    """GPT review of 2dcf97f (P2b): a state directory the watchdog cannot use must be refused before the decision is
+    used. load_state() accepted it (no state file yet), the decision was reserved, and the watchdog could not start."""
+
+    def check(self, state: str):
+        brief = self.fix / "brief-general.json"
+        d = self.decision_for(brief)
+        p, _ = self.dispatch(brief, d, state=state)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn("REFUSED: ", p.stdout)
+        self.assertNotIn(json.loads(d.read_text())["decision-sha256"],
+                         self.ledger.read_text() if self.ledger.exists() else "", "the decision was burned")
+        p2, _ = self.dispatch(brief, d, state=state + "-ok")  # still usable from a working state directory
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+
+    def test_p2b_a_lock_the_watchdog_cannot_create_is_refused(self):
+        st = self.dir / "lockdir"
+        (st / "watchdog-state.json.lock").mkdir(parents=True)  # opening it O_CREAT fails (EISDIR), as root too
+        self.check("lockdir")
+
+    def test_p2b_a_lock_held_by_another_supervisor_is_refused(self):
+        import fcntl
+        st = self.dir / "busy"
+        st.mkdir()
+        fd = os.open(st / "watchdog-state.json.lock", os.O_RDONLY | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.check("busy")
+
+    @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "permission bits do not bind root")
+    def test_p2b_an_unwritable_state_directory_is_refused(self):
+        st = self.dir / "ro"
+        st.mkdir()
+        os.chmod(st, 0o555)
+        self.addCleanup(os.chmod, st, 0o755)
+        self.check("ro")
+
+
 def TGH_load_dispatch():
     spec = importlib.util.spec_from_file_location(f"grok_dispatch_bt_{time.monotonic_ns()}", DISPATCH)
     module = importlib.util.module_from_spec(spec)
@@ -1628,6 +1666,7 @@ for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(OutputForgingDispatch, _name, None)
     setattr(IncompleteMock, _name, None)
     setattr(BreakTest3d215f8, _name, None)
+    setattr(GPT8StateDir, _name, None)
 for _name in [n for n in vars(IncompleteMock) if n.startswith("test_")]:
     setattr(BreakTest3d215f8, _name, None)  # IncompleteMock's own tests run once, in IncompleteMock
 

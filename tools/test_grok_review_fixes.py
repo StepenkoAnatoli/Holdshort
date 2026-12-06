@@ -1870,5 +1870,58 @@ class BT187_BreakTestOf5f57d23(Base):
         self.assertLess(self.spend.stat().st_size, 64 * 1024)
 
 
+
+class GPT8_ReviewOf2dcf97f(Base):
+    """GPT review of 2dcf97f: stale content after a parent-side refusal (P2a); a malformed record (P2c)."""
+
+    def test_p2a_a_parent_side_refusal_leaves_no_earlier_success_content(self):
+        # the content files were removed only in report_real(), after supervision: a dispatch refused by the parent
+        # (here a replay; equally a budget or supervisor refusal) left the earlier success for apply_files.py
+        bp, pp, dp, _ = self.decided()
+        rc, *_ = self.dispatch(bp, pp, dp)
+        self.assertEqual(rc, 0, self.out)
+        st = self.dir / "state"
+        self.assertTrue((st / "response-content.txt").exists())
+        rc, rec, _, _ = self.dispatch(bp, pp, dp)  # the same decision again: refused before anything starts
+        self.assertEqual((rc, rec.calls), (3, []), self.out)
+        self.assertIn("already used", self.out)
+        self.assertEqual(sorted(f.name for f in st.glob("response-content*")), [])
+
+    FULL = {"status": 200, "response": {"choices": [{"finish_reason": "stop", "message": {"content": "x"}}]},
+            "error": None, "identity-ok": True, "settled": True, "cost-micro": 12300, "cost-usd": 0.0123,
+            "worst-case-micro": 80000, "worst-case-usd": 0.08, "cost-source": "usage.cost", "max-tokens": 100,
+            "prompt-estimate": 10, "model-reported": MODEL, "provider-reported": "xAI", "prompt-tokens": 1,
+            "completion-tokens": 1, "reasoning-tokens": None}
+
+    def test_p2c_a_malformed_record_is_reported_never_raised(self):
+        # report_real() checked only for a JSON object: {} raised KeyError: 'status' after the paid call
+        D = load("dispatch.py")
+        st = self.dir / "stp2c"
+        st.mkdir()
+        drop = lambda k: {x: v for x, v in self.FULL.items() if x != k}  # noqa: E731
+        cases = {"empty": {}, "status only": {"status": 200}, "no cost-usd": drop("cost-usd"),
+                 "no cost-source": drop("cost-source"), "no model-reported": drop("model-reported"),
+                 "cost-usd a string": dict(self.FULL, **{"cost-usd": "0.01"}),
+                 "cost-usd a bool": dict(self.FULL, **{"cost-usd": True}),
+                 "status a string": dict(self.FULL, status="200"), "identity-ok a string": dict(self.FULL, **{"identity-ok": "yes"}),
+                 "settled a string": dict(self.FULL, settled="no"), "tokens a float": dict(self.FULL, **{"prompt-tokens": 1.5}),
+                 "error a list": dict(self.FULL, error=["x"]), "refused not a string": {"refused": 5}}
+        for name, rec in cases.items():
+            with self.subTest(name):
+                resp = st / "r.json"
+                resp.write_text(json.dumps(rec))
+                with contextlib.redirect_stdout(io.StringIO()) as buf:
+                    got = D.report_real(SimpleNamespace(state_dir=st), 0, resp)
+                self.assertEqual(got, D.NO_RECORD_RC, buf.getvalue())
+                self.assertIn("malformed", buf.getvalue())
+                self.assertEqual(sorted(f.name for f in st.glob("response-content*")), [])
+        resp = st / "r.json"
+        for name, rec in (("full", self.FULL), ("transport error", dict(self.FULL, status=None, response=None,
+                                                                         error="URLError: x", **{"identity-ok": False}))):
+            with self.subTest(control=name):
+                resp.write_text(json.dumps(rec))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(D.report_real(SimpleNamespace(state_dir=st), 0, resp), 0 if name == "full" else 5)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

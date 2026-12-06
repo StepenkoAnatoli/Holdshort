@@ -674,6 +674,8 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if args.timeout is None:
         args.timeout = (_load("grok_openrouter", "openrouter.py").CHAT_TIMEOUT_S + 30) if args.real_openrouter else MOCK_TIMEOUT_S
+    if args.real_openrouter:
+        _clear_content(args.state_dir)  # before any refusal: an earlier success must not outlive a new attempt
 
     try:
         brief = dec = None
@@ -775,8 +777,9 @@ WATCHDOG_STATE = "watchdog-state.json"
 def supervisor_problem(state_dir: Path, task_id: str):
     """Why the supervisor would not start the child for this task in this state directory, or None. Checked before
     the decision is reserved, with the watchdog's own state validation: a state directory of another task, one whose
-    task the watchdog has stopped, or an interrupted attempt never burns a decision (break test of 3d215f8, H5). A
-    concurrent dispatch holding the watchdog's lock is not detected here."""
+    task the watchdog has stopped, or an interrupted attempt never burns a decision (break test of 3d215f8, H5); nor
+    does a directory the watchdog cannot write or lock (GPT review of 2dcf97f). The lock is released before the
+    reservation, so a dispatch that takes it in between still makes this one's watchdog refuse: that race remains."""
     if os.path.lexists(state_dir) and not state_dir.is_dir():
         return f"--state-dir {state_dir} exists and is not a directory"
     tools = str(HERE.parents[1] / "tools")
@@ -785,10 +788,26 @@ def supervisor_problem(state_dir: Path, task_id: str):
         wd = _load("host_watchdog", str(Path(tools) / "host_watchdog.py"))
     finally:
         sys.path.remove(tools)
+    # the watchdog must be able to keep its state there and take its lock: a directory it cannot write, a lock it
+    # cannot create, or a lock another supervisor holds would stop it before the child starts (GPT review of 2dcf97f)
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        probe = state_dir / f".dispatch-write-check-{secrets.token_hex(8)}"
+        os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600))
+        os.unlink(probe)
+    except OSError as exc:
+        return f"--state-dir {state_dir} is not writable ({exc.strerror or exc}); the supervisor could not keep its state"
+    lock = wd._TaskLock(state_dir / WATCHDOG_STATE)
+    got = lock.acquire()
+    if got != lock.OK:
+        return (f"the supervisor lock in {state_dir} is held by another dispatch; wait for it or use another --state-dir"
+                if got == lock.BUSY else f"the supervisor lock in {state_dir} cannot be taken ({lock.error})")
     try:
         state = wd.load_state(state_dir / WATCHDOG_STATE, f"grok-dispatch-{task_id}")
     except SystemExit as exc:
         return f"{exc} (use a separate --state-dir for each task)"
+    finally:
+        lock.release()
     if state.get("terminal_reason"):
         return (f"the supervisor has stopped task {task_id} in {state_dir} ({state['terminal_reason']}); "
                 "use a new --state-dir")
@@ -811,18 +830,68 @@ def _content_file(out: Path, content: str):
 CONTENT_FILES = ("response-content.txt", INCOMPLETE_CONTENT, "response-content.UNVERIFIED.txt")
 
 
+def _clear_content(state_dir: Path) -> None:
+    """Remove the reply content files: they belong to the last real dispatch only (break test of 3d215f8, H8). Run
+    when a real dispatch starts, before any check can refuse it (GPT review of 2dcf97f, P2a), and again in
+    report_real(). unlink() removes a symlink itself, never its target, and never a directory."""
+    for name in CONTENT_FILES:
+        with contextlib.suppress(OSError):  # missing, or not a file (a directory: EISDIR, EPERM on macOS)
+            (state_dir / name).unlink()
+
+
+def _num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _int_or_none(v) -> bool:
+    return v is None or (isinstance(v, int) and not isinstance(v, bool))
+
+
+def _str_or_none(v) -> bool:
+    return v is None or isinstance(v, str)
+
+
+RECORD_REQUIRED = {  # the fields report_real() indexes, of the type chat() writes
+    "status": _int_or_none, "cost-usd": _num, "cost-source": lambda v: isinstance(v, str),
+    "model-reported": _str_or_none, "provider-reported": _str_or_none, "prompt-tokens": _int_or_none,
+    "completion-tokens": _int_or_none, "reasoning-tokens": _int_or_none,
+}
+RECORD_OPTIONAL = {  # read with .get(): absent is allowed (it never makes a success), a wrong type is not
+    "identity-ok": lambda v: isinstance(v, bool), "error": _str_or_none, "settled": lambda v: isinstance(v, bool),
+    "worst-case-usd": _num,
+}
+
+
+def _record_problem(r: dict):
+    """Why a real response record cannot be reported, or None: a budget refusal {"refused": <text>}, or a record with
+    every field report_real() indexes, and every field it reads, of the type chat() writes."""
+    if "refused" in r:
+        return None if isinstance(r["refused"], str) else "refused is not text"
+    for key, ok in RECORD_REQUIRED.items():
+        if key not in r:
+            return f"{key} missing"
+        if not ok(r[key]):
+            return f"{key} has the wrong type"
+    for key, ok in RECORD_OPTIONAL.items():
+        if key in r and not ok(r[key]):
+            return f"{key} has the wrong type"
+    return None
+
+
 def report_real(args, rc: int, response: Path) -> int:
     # content files belong to the last real dispatch only: an earlier decision's response-content.txt must not sit
     # beside this one's failure, where apply_files.py would take it (break test of 3d215f8, H8)
-    for name in CONTENT_FILES:
-        with contextlib.suppress(OSError):  # missing, or not a file (a directory: EISDIR, EPERM on macOS)
-            (args.state_dir / name).unlink()
+    _clear_content(args.state_dir)
     try:
         r = json.loads(response.read_text(encoding="utf-8"))
         if not isinstance(r, dict):
             raise ValueError("response file is not a JSON object")
     except (OSError, ValueError) as exc:
         print(f"Supervised real send failed: rc={rc}; no response ({type(exc).__name__}); see the spend ledger")
+        return NO_RECORD_RC
+    prob = _record_problem(r)
+    if prob:  # never a traceback after a paid call (GPT review of 2dcf97f, P2c)
+        print(shown(f"Supervised real send failed: the response record is malformed ({prob}); see the spend ledger"))
         return NO_RECORD_RC
     if "refused" in r:
         print(shown(f"REFUSED in child (budget): {r['refused']}"))
