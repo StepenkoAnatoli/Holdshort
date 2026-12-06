@@ -726,7 +726,7 @@ class GptRound1Routing(Base):
     def test_g1_gate3_an_unavailable_runner_blocks(self):
         # gates.md fixture S15c: a verifier that needs an unavailable runner blocks
         p = read("policy-FAKE-full.json")
-        p["verifiers"]["unittest"]["argv-prefix"] = ["holdshort-FAKE-no-such-runner", "-m", "unittest"]
+        p["verifiers"]["unittest"]["argv"] = [["holdshort-FAKE-no-such-runner", "-m", "unittest", "discover"]]
         b = read("brief-general.json")
         b["acceptanceChecks"] = [{"command": "holdshort-FAKE-no-such-runner -m unittest discover", "expect": "exit 0"}]
         gate, reason = self.first_gate(b, p)
@@ -884,6 +884,96 @@ class SpecBrief(Base):
         self.assertNotIn("Brief (spec-v2", p.stdout)
 
 
+class GptRound2Routing(Base):
+    """GPT review round 2 of 8173337 (routing side). Each test failed on 8173337."""
+
+    def gate3_of(self, command: str, policy: dict | None = None):
+        b = read("brief-general.json")
+        b["acceptanceChecks"] = [{"command": command, "expect": "exit 0"}]
+        d = self.decide(b, policy)
+        return d["route"], (d["first-failing-gate"] or {}).get("gate"), (d["first-failing-gate"] or {}).get("reason")
+
+    def test_h1_gate3_needs_the_complete_permitted_invocation(self):
+        ok = "python3 -m unittest discover -s tests -v"
+        self.assertEqual(self.gate3_of(ok)[0], "delegate")
+        bad = {
+            "test filter -k": ok + " -k definitely-no-matching-test",
+            "pattern -p": ok + " -p nomatch_*.py",
+            "pattern --pattern": "python3 -m unittest discover -s tests --pattern nomatch",
+            "unittest alone with -k": "python3 -m unittest -k nothing",
+            "injected option": ok + " --failfast",
+            "other start dir": "python3 -m unittest discover -s elsewhere -v",
+            "semicolon": ok + "; true",
+            "and-and": ok + " && true",
+            "pipe": ok + " | cat",
+            "command substitution": ok + " $(true)",
+            "backticks": ok + " `true`",
+            "redirect out": ok + " > out.txt",
+            "redirect in": ok + " < in.txt",
+            "double dash": "python3 -m unittest -- discover -s tests -v",
+            "env assignment": "X=1 " + ok,
+        }
+        for name, command in bad.items():
+            with self.subTest(case=name):
+                route, gate, reason = self.gate3_of(command)
+                self.assertEqual((route, gate), ("blocked", 3), reason)
+                self.assertIn("verification prerequisite missing: unittest", reason)
+
+    def test_h1_gate3_positional_schema_admits_only_matching_module_names(self):
+        p = read("policy-FAKE-full.json")
+        p["verifiers"]["unittest"] = {"argv-prefix": ["python3", "-m", "unittest"],
+                                      "positional-pattern": "tests\\.test_[a-z0-9_]+", "expect": "exit 0"}
+        self.assertEqual(self.gate3_of("python3 -m unittest tests.test_cli tests.test_totals", p)[0], "delegate")
+        for command in ("python3 -m unittest tests.test_cli -k x", "python3 -m unittest -v tests.test_cli",
+                        "python3 -m unittest tests.test_cli.Klass", "python3 -m unittest tests.test_cli X=1",
+                        "python3 -m unittest ../tests.test_cli"):
+            with self.subTest(command=command):
+                self.assertEqual(self.gate3_of(command, p)[:2], ("blocked", 3))
+
+    def test_h1_a_prefix_only_contract_is_not_a_contract(self):
+        p = read("policy-FAKE-full.json")
+        p["verifiers"]["unittest"] = {"argv-prefix": ["python3", "-m", "unittest"], "expect": "exit 0"}
+        route, gate, reason = self.gate3_of("python3 -m unittest discover -s tests -v", p)
+        self.assertEqual((route, gate), ("blocked", 3))
+        self.assertIn("no usable verifier contract in host policy for: unittest", reason)
+
+    def lead_case(self, mutate):
+        p = read("policy-FAKE-full.json")
+        p["economics"]["direct-max-tokens"] = 10000  # direct is suitable for the general task's 8000 tokens
+        p["prices"]["lead-grok-FAKE"] = {"input-per-mtok": 0.5, "output-per-mtok": 1.0}  # and $0.008 < $0.017
+        lead = next(x for x in p["profiles"] if x["id"] == "lead-grok-FAKE")
+        mutate(lead, p)
+        return self.decide(read("brief-general.json"), p)
+
+    def test_h2_gate5_compares_only_against_a_lead_that_passes_gates_1_to_4(self):
+        d = self.lead_case(lambda lead, p: None)
+        self.assertEqual((d["route"], d["first-failing-gate"]["gate"]), ("blocked", 5), d)
+        cases = {
+            1: lambda lead, p: lead.update(provider="otherprov"),
+            2: lambda lead, p: lead.update(expires="2026-12-04"),
+            4: lambda lead, p: p["prices"]["lead-grok-FAKE"].update({"output-per-mtok": 1.0, "input-per-mtok": 0.5})
+               or p["allowances"].update({"cash-cap-per-task-usd": 0.0075}),
+        }
+        for gate, mutate in cases.items():
+            with self.subTest(lead_fails=gate):
+                d = self.lead_case(mutate)
+                if gate == 4:  # a cap of $0.0075 also stops the $0.017 delegate: compare the walks, not the route
+                    r = d["candidates"]["mock-grok-FAKE"]
+                    self.assertEqual(r["first-failing-gate"], 4, r)
+                    continue
+                self.assertEqual((d["route"], d["profile"]), ("delegate", "mock-grok-FAKE"), d.get("first-failing-gate"))
+                note = d["candidates"]["mock-grok-FAKE"]["direct"]
+                self.assertIn(f"direct unavailable: lead-grok-FAKE fails Gate {gate}", note)
+
+    def test_h2_a_lead_over_the_cap_is_direct_unavailable_at_gate4(self):
+        p = read("policy-FAKE-full.json")
+        p["economics"]["direct-max-tokens"] = 10000
+        p["prices"]["lead-grok-FAKE"] = {"input-per-mtok": 5.0, "output-per-mtok": 10.0}  # direct $0.08 > cap $0.05
+        d = self.decide(read("brief-general.json"), p)
+        self.assertEqual(d["route"], "delegate", d.get("first-failing-gate"))
+        self.assertIn("direct unavailable: lead-grok-FAKE fails Gate 4", d["candidates"]["mock-grok-FAKE"]["direct"])
+
+
 class GptRound1(Dispatch):
     """GPT review round 1 of b80b8e2 (dispatch and mock side)."""
 
@@ -902,7 +992,7 @@ class GptRound1(Dispatch):
         auth = D.issue(args, dec, D.payload_for(b, dec), None)
         p = subprocess.run([sys.executable, str(DISPATCH), "--send-child", str(auth)],
                            capture_output=True, text=True, timeout=60)
-        return p, auth.parent / "response.json"
+        return p, auth.parent / "child-refusal.json"
 
     def test_g5_the_sending_child_rechecks_at_the_real_time_and_sends_nothing_when_stale(self):
         # as if the deadline passed after the parent's verify(): the child step alone must refuse
@@ -1023,9 +1113,65 @@ sys.exit(d.main(sys.argv[1:]))
         self.assertEqual(len(mock6.requests()), 1)
         self.assertEqual(self.mock.requests(), [])
 
+class GptRound2(Dispatch):
+    """GPT review round 2 of 8173337 (dispatch side): the child is a single-use, authorized step."""
+
+    def issue_auth(self, brief: Path, decision: Path) -> Path:
+        D = _load(DISPATCH, "grok_dispatch_r2")
+        args = SimpleNamespace(real_openrouter=False, base_url=self.mock.url, brief=brief, policy=self.policy,
+                               decision=decision, ledger=self.ledger, state_dir=self.dir / "r2-state")
+        dec = json.loads(decision.read_text(encoding="utf-8"))
+        b = json.loads(brief.read_text(encoding="utf-8"))
+        self.assertTrue(D._reserve(self.ledger, dec["decision-sha256"]))
+        return D.issue(args, dec, D.payload_for(b, dec), None)
+
+    def run_child(self, *argv):
+        return subprocess.run([sys.executable, str(DISPATCH), "--send-child", *map(str, argv)],
+                              capture_output=True, text=True, timeout=60)
+
+    def test_h3_a_child_started_by_hand_with_the_decision_files_sends_nothing(self):
+        brief = self.fix / "brief-general.json"
+        dec = self.decision_for(brief)
+        for _ in range(2):
+            p = self.run_child("--brief", brief, "--policy", self.policy, "--decision", dec,
+                               "--base-url", self.mock.url, "--response-out", self.dir / "r.json")
+            self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertEqual(self.mock.requests(), [])
+
+    def test_h3_the_same_authorization_sends_once(self):
+        brief = self.fix / "brief-general.json"
+        auth = self.issue_auth(brief, self.decision_for(brief))
+        first, second = self.run_child(auth), self.run_child(auth)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertEqual(second.returncode, 3, second.stdout + second.stderr)
+        self.assertIn("already used", second.stderr)
+        self.assertEqual(len(self.mock.requests()), 1)
+
+    def test_h3_concurrent_children_on_one_authorization_send_exactly_once(self):
+        brief = self.fix / "brief-general.json"
+        auth = self.issue_auth(brief, self.decision_for(brief))
+        procs = [subprocess.Popen([sys.executable, str(DISPATCH), "--send-child", str(auth)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(4)]
+        rcs = sorted(pr.wait(timeout=60) for pr in procs)
+        for pr in procs:
+            pr.communicate()
+        self.assertEqual(rcs, [0, 3, 3, 3])
+        self.assertEqual(len(self.mock.requests()), 1)
+
+    def test_h3_a_parent_dispatch_still_sends_once_and_refuses_the_replay(self):
+        brief = self.fix / "brief-general.json"
+        dec = self.decision_for(brief)
+        p, _ = self.dispatch(brief, dec, state="a")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        p, st = self.dispatch(brief, dec, state="b")
+        self.assert_refused(p, st, "decision ")
+        self.assertEqual(len(self.mock.requests()), 1)
+
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
+    setattr(GptRound2, _name, None)
 
 
 if __name__ == "__main__":

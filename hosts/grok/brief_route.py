@@ -49,7 +49,7 @@ OPTIONAL = {"unit", "estimatedTokens", "requiredTools", "requiredIsolation", "un
 # (key in the profile's qualified-identity, the profile field that declares it now)
 IDENTITY = (("host-profile-id", "id"), ("harness", "harness"), ("provider", "provider"),
             ("model-id", "model"), ("revision", "revision"), ("config-revision", "config-revision"))
-VERIFIER_KEYS = {"argv-prefix", "expect", "note"}
+VERIFIER_KEYS = {"argv", "argv-prefix", "positional-pattern", "expect", "note"}
 
 
 class BriefError(ValueError):
@@ -285,9 +285,12 @@ def _category(policy, name):
     return c if isinstance(c, dict) else None
 
 
-def required_isolation(b: dict) -> str:
-    # route.mjs requiredIsolation: an explicit requirement wins; a delegate otherwise gets worktree+branch
-    return b.get("requiredIsolation") or "worktree+branch"
+def required_isolation(b: dict, kind: str = "delegate", risk=None) -> str:
+    # route.mjs requiredIsolation: an explicit requirement wins; direct on a low-risk category needs none;
+    # otherwise worktree+branch
+    if b.get("requiredIsolation"):
+        return b["requiredIsolation"]
+    return "none" if kind == "direct" and risk == "low" else "worktree+branch"
 
 
 def host_capability(policy) -> str:
@@ -296,7 +299,7 @@ def host_capability(policy) -> str:
     return cap if cap in ISOLATION else "none"
 
 
-def gate1(ctx, pr):
+def gate1(ctx, pr, kind="delegate"):
     b, policy = ctx["brief"], ctx["policy"]
     a = _auth(policy)
     forbidden = list(ALWAYS_FORBIDDEN) + [c for c in _list(a, "data-classes-forbidden") if c not in ALWAYS_FORBIDDEN]
@@ -342,7 +345,8 @@ def gate1(ctx, pr):
     for k in ("redSuite", "gateOff", "researchGateFailing"):
         if ps[k]:
             return f"project stop: {k}"
-    need, cap = required_isolation(b), host_capability(policy)
+    need = required_isolation(b, kind, (_category(policy, b["category"]) or {}).get("risk"))
+    cap = host_capability(policy)
     if ISOLATION.index(need) > ISOLATION.index(cap):
         return f"isolation {need} required; host provides at most {cap}"
     return None
@@ -375,7 +379,7 @@ def identity_problem(pr: dict):
     return None
 
 
-def gate2(ctx, pr):
+def gate2(ctx, pr, kind="delegate"):
     b, now = ctx["brief"], ctx["now"]
     pid = pr.get("id", "?")
     reasons = []
@@ -410,35 +414,77 @@ def gate2(ctx, pr):
     return "; ".join(reasons) or None
 
 
+def _bare_runner(argv) -> bool:
+    # a bare runner name, looked up on PATH; a path (relative or not) would depend on the cwd or the machine
+    return bool(argv) and not re.search(r"[\\/=]", argv[0])
+
+
 def verifier_contract(policy, name):
-    """The policy's contract for a verification name: {argv-prefix: [runner, ...], expect}, or None."""
+    """The policy's contract for a verification name, or None when it has no usable one.
+
+    Exactly one of two forms, plus "expect" (and an optional "note"):
+      {"argv": [[...], ...]}  the complete permitted invocations, token for token;
+      {"argv-prefix": [...], "positional-pattern": "<regex>"}  the prefix, then only positional
+          arguments (test module names) that each fully match the pattern; no option of any kind.
+    A bare prefix is not a contract: arguments after it could filter the run down to nothing.
+    """
     vs = policy.get("verifiers")
     c = vs.get(name) if isinstance(vs, dict) else None
-    if not (isinstance(c, dict) and {"argv-prefix", "expect"} <= c.keys() and c.keys() <= VERIFIER_KEYS):
+    if not (isinstance(c, dict) and c.keys() <= VERIFIER_KEYS and isinstance(c.get("expect"), str) and c["expect"]):
         return None
-    prefix, expect = c["argv-prefix"], c["expect"]
-    if not (_strs(prefix) and prefix and isinstance(expect, str) and expect):
+    forms = [k for k in ("argv", "argv-prefix") if k in c]
+    if forms == ["argv"] and "positional-pattern" not in c:
+        alts = c["argv"]
+        if isinstance(alts, list) and alts and all(_strs(x) and _bare_runner(x) for x in alts):
+            return c
         return None
-    if re.search(r"[\\/]", prefix[0]):  # a bare runner name, looked up on PATH; a relative path depends on the cwd
-        return None
-    return c
+    if forms == ["argv-prefix"] and isinstance(c.get("positional-pattern"), str) and c["positional-pattern"]:
+        try:
+            re.compile(c["positional-pattern"])
+        except re.error:
+            return None
+        return c if _strs(c["argv-prefix"]) and _bare_runner(c["argv-prefix"]) else None
+    return None
+
+
+def verifier_runners(contract) -> list[str]:
+    alts = contract["argv"] if "argv" in contract else [contract["argv-prefix"]]
+    return sorted({x[0] for x in alts})
+
+
+# characters a shell would act on: a check holding one is not the plain invocation the contract allows
+SHELL_META = set(";&|$`<>(){}[]*?!~#'\"\\\n\r\t")
 
 
 def check_argv(command: str):
-    try:
-        return shlex.split(command)
-    except ValueError:  # unbalanced quotes: not a command this gate can read, so it satisfies nothing
+    """The check's argv, or None when it is not a plain invocation (shell syntax, env assignment)."""
+    if any(ch in SHELL_META for ch in command):
         return None
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return None
+    if not argv or any("=" in t for t in argv):  # X=1 python3 ..., or --opt=value smuggled in
+        return None
+    return argv
 
 
 def satisfies(check: dict, contract: dict) -> bool:
-    """A check satisfies a verifier only structurally: its argv starts with the contract's exact
-    argv prefix and its expect equals the contract's. A textual mention satisfies nothing."""
-    argv, prefix = check_argv(check["command"]), contract["argv-prefix"]
-    return argv is not None and argv[:len(prefix)] == prefix and check["expect"] == contract["expect"]
+    """A check satisfies a verifier only when it is exactly a permitted invocation and its expect equals the
+    contract's: one of the listed argvs, or the prefix followed only by positional arguments matching the
+    pattern. A mention, an extra option (-k, -p, --failfast, --), a filter or shell syntax satisfies nothing."""
+    argv = check_argv(check["command"])
+    if argv is None or check["expect"] != contract["expect"]:
+        return False
+    if "argv" in contract:
+        return argv in contract["argv"]
+    prefix = contract["argv-prefix"]
+    rest = argv[len(prefix):]
+    return argv[:len(prefix)] == prefix and all(
+        not t.startswith("-") and re.fullmatch(contract["positional-pattern"], t) for t in rest)
 
 
-def gate3(ctx, pr):
+def gate3(ctx, pr, kind="delegate"):
     b, policy = ctx["brief"], ctx["policy"]
     checks = b["acceptanceChecks"]
     if not checks:
@@ -449,15 +495,14 @@ def gate3(ctx, pr):
     uncontracted = [n for n in names if contracts[n] is None]
     if uncontracted:
         return ("no usable verifier contract in host policy for: " + ", ".join(uncontracted)
-                + " (verifiers.<name> needs argv-prefix starting with a bare runner name, and expect;"
-                  " blocked before start)")
+                + " (verifiers.<name> needs expect and either argv, the complete permitted invocations, or"
+                  " argv-prefix with positional-pattern, each starting with a bare runner name; blocked before start)")
     missing = [n for n in names if not any(satisfies(c, contracts[n]) for c in checks)]
     if missing:
         return f"verification prerequisite missing: {', '.join(missing)} (blocked before start)"
     # gates.md fixture S15c: a verifier whose runner is unavailable blocks. Looked up on this machine's PATH
     # when deciding and again before sending, so the same brief and policy can decide differently elsewhere
-    absent = [f"{n} needs '{contracts[n]['argv-prefix'][0]}'" for n in names
-              if shutil.which(contracts[n]["argv-prefix"][0]) is None]
+    absent = [f"{n} needs '{r}'" for n in names for r in verifier_runners(contracts[n]) if shutil.which(r) is None]
     if absent:
         return "verifier runner unavailable on PATH: " + "; ".join(absent) + " (blocked before start)"
     return None
@@ -473,10 +518,12 @@ def rate_per_mtok(policy, pr):
     return max(rin, rout) if _num(rin) and _num(rout) else None
 
 
-def bound_usd(ctx, pr):
+def bound_usd(ctx, pr, kind="delegate"):
     rate, tokens = rate_per_mtok(ctx["policy"], pr), _tokens(ctx)
     if rate is None or tokens is None:
         return None
+    if kind == "direct":  # the full direct bound: the lead's own work, no delegation overhead
+        return round(tokens * rate / 1e6, 6)
     econ = ctx["policy"].get("economics")
     overhead = econ.get("delegate-overhead-usd", 0) if isinstance(econ, dict) else 0
     if not _num(overhead):
@@ -485,7 +532,7 @@ def bound_usd(ctx, pr):
     return round(tokens * rate / 1e6 + overhead, 6)
 
 
-def gate4(ctx, pr):
+def gate4(ctx, pr, kind="delegate"):
     policy, b, now = ctx["policy"], ctx["brief"], ctx["now"]
     acc = policy.get("accounting")
     if not (isinstance(acc, dict) and acc.get("mode") == "strict"):
@@ -503,10 +550,13 @@ def gate4(ctx, pr):
         return f"deadline expired: now {now.strftime('%Y-%m-%dT%H:%M:%SZ')} not strictly before {b['deadline']}"
     if not (_num(cap) and _num(left)):
         return "cash cap or remaining allowance unknown"
-    bound = bound_usd(ctx, pr)
+    bound = bound_usd(ctx, pr, kind)
     if bound is None:
         return f"unknown price or token estimate for {pr.get('model')}: the bound cannot be computed (no silent zero)"
-    ctx["bounds"][pr.get("id")] = bound
+    if kind == "direct":
+        ctx["direct-bound"] = bound
+    else:
+        ctx["bounds"][pr.get("id")] = bound
     if not bound <= cap:
         return f"bound ${bound:.6f} > strict per-task cap ${cap:.6f}"
     if not bound <= left:
@@ -530,25 +580,59 @@ def lead_of(policy):
     return lead[0], dmax, None
 
 
-def gate5(ctx, pr):
-    """gates.md Gate 5 as route.mjs applies it: prefer direct where suitable; a delegate passes only
-    when its all-in bound is strictly below the full direct bound. This adapter never dispatches direct,
-    so a route where direct wins is blocked here, with a reason saying so."""
+def direct_walk(ctx) -> dict:
+    """Direct in the lead, walked once per decision as route.mjs walks kind "direct": suitability, then
+    Gates 1-4 for the lead-direct profile (route.mjs's E3 exemption covers only its typed-evidence policy
+    validator, which this adapter does not have, so the lead's Gate 2 is walked in full). Only a lead that
+    passes Gates 1-4 takes part in the Gate 5 comparison.
+
+    state: "unknown" (economics or the lead's price missing: Gate 5 fails), "unsuitable" or "unavailable"
+    (a delegate may proceed; the reason is recorded), or "available" (with the full direct bound)."""
+    if "direct" in ctx:
+        return ctx["direct"]
     b, policy = ctx["brief"], ctx["policy"]
+    lead, dmax, why = lead_of(policy)
+    tokens = _tokens(ctx)
+    if why:
+        res = {"state": "unknown", "reason": f"cannot compare against direct: {why}"}
+    elif b.get("allowDirect") is False:
+        res = {"state": "unsuitable", "reason": "direct unsuitable: allowDirect is false"}
+    elif tokens is None or tokens > dmax:
+        res = {"state": "unsuitable", "reason": f"direct unsuitable: {tokens} tokens > direct-max-tokens {dmax}"}
+    else:
+        res = None
+        for i, g in enumerate((gate1, gate2, gate3, gate4), start=1):
+            r = g(ctx, lead, kind="direct")
+            if r:
+                res = {"state": "unavailable",
+                       "reason": f"direct unavailable: {lead['id']} fails Gate {i} ({GATE_NAMES[i]}): {r}"}
+                break
+        if res is None:
+            res = {"state": "available", "lead": lead["id"], "bound": ctx["direct-bound"], "dmax": dmax}
+    ctx["direct"] = res
+    return res
+
+
+def gate5(ctx, pr, kind="delegate"):
+    """gates.md Gate 5 as route.mjs applies it: prefer direct where suitable and available; a delegate passes
+    only when its all-in bound is strictly below the full direct bound. This adapter never dispatches direct,
+    so a route where direct wins is blocked here, with a reason saying so."""
+    b = ctx["brief"]
     if b.get("allowDelegate") is False:
         return "delegation unsuitable: allowDelegate is false"
-    lead, dmax, why = lead_of(policy)
-    if why:
-        return f"cannot compare against direct: {why}"
-    tokens = _tokens(ctx)
-    if b.get("allowDirect") is False or tokens > dmax:
-        return None  # direct unsuitable: the delegate needs no cheaper direct to beat
-    direct = round(tokens * rate_per_mtok(policy, lead) / 1e6, 6)
+    d = direct_walk(ctx)
+    if d["state"] == "unknown":
+        return d["reason"]
     bound = ctx["bounds"][pr.get("id")]
-    if not bound < direct:
-        return (f"direct (in the lead, {lead['id']}) is cheaper: delegate all-in ${bound:.6f} is not below the "
-                f"full direct bound ${direct:.6f} ({tokens} tokens <= direct-max-tokens {dmax}); "
-                "this adapter does not dispatch direct")
+    if d["state"] == "available":
+        if not bound < d["bound"]:
+            return (f"direct (in the lead, {d['lead']}) is cheaper: delegate all-in ${bound:.6f} is not below the "
+                    f"full direct bound ${d['bound']:.6f} ({_tokens(ctx)} tokens <= direct-max-tokens {d['dmax']}); "
+                    "this adapter does not dispatch direct")
+        note = f"direct available in {d['lead']} at ${d['bound']:.6f}; delegate all-in ${bound:.6f} is below it"
+    else:
+        note = d["reason"]
+    ctx["direct-notes"][pr.get("id")] = note
     return None
 
 
@@ -564,7 +648,8 @@ def evaluate(ctx, pr):
             walk.extend({"gate": j, "result": "not-reached"} for j in range(i + 1, 6))
             return {"eligible": False, "first-failing-gate": i, "reason": reason, "walkthrough": walk}
         walk.append({"gate": i, "result": "pass"})
-    return {"eligible": True, "walkthrough": walk, "bound": ctx["bounds"][pr.get("id")]}
+    return {"eligible": True, "walkthrough": walk, "bound": ctx["bounds"][pr.get("id")],
+            "direct": ctx["direct-notes"][pr.get("id")]}
 
 
 def _profiles(policy):
@@ -587,7 +672,8 @@ def decide(brief: dict, policy: dict, now: datetime | None = None) -> dict:
     (decided-at, the binding hash) always uses brief["now"], so it stays deterministic;
     hosts/grok/dispatch.py walks the gates again at the real time before it sends.
     """
-    ctx = {"brief": brief, "policy": policy, "now": now or parse_iso(brief["now"]), "bounds": {}}
+    ctx = {"brief": brief, "policy": policy, "now": now or parse_iso(brief["now"]), "bounds": {},
+           "direct-notes": {}}
     try:
         canonical(policy).encode("utf-8")  # the binding hash must be computable (a lone surrogate is not)
     except UnicodeEncodeError:

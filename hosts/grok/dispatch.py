@@ -495,20 +495,27 @@ def child_verify(auth_path: Path):
         return (*none, f"authorization unusable: {type(exc).__name__}: {exc}")
 
 
+REFUSAL_FILE = "child-refusal.json"
+
+
 def _report_refusal(priv: Path, why: str) -> None:
     """Tell the parent why the child refused: the supervisor passes on neither its exit code nor its output.
-    Written only into a verified private directory, never over an existing file."""
+    Written only into a verified private directory, never over an existing file, and never as response.json:
+    a concurrent child refused on the same authorization must not take the sending child's response file."""
     if _private_dir_problem(priv):
         return
     try:
-        _write_private(priv / "response.json", json.dumps({"refused-in-child": why}).encode("utf-8"))
+        _write_private(priv / REFUSAL_FILE, json.dumps({"refused-in-child": why}).encode("utf-8"))
     except OSError:
         pass
 
 
-def _child_refusal(response: Path):
+def _child_refusal(priv: Path):
+    """The child's refusal, only when no child sent (there is no response.json)."""
+    if (priv / "response.json").exists():
+        return None
     try:
-        r = json.loads(response.read_text(encoding="utf-8"))
+        r = json.loads((priv / REFUSAL_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     why = r.get("refused-in-child") if isinstance(r, dict) else None
@@ -610,7 +617,7 @@ def main(argv=None) -> int:
     rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(auth)],
                          f"grok-dispatch-{dec['task-id']}", args.state_dir / "watchdog-state.json", args.timeout)
     response = auth.parent / "response.json"
-    refused = _child_refusal(response)
+    refused = _child_refusal(auth.parent)
     if refused is not None:
         print(f"REFUSED in the sending child, immediately before the send: {refused}")
         print("No request sent (the decision hash stays recorded as used).")
