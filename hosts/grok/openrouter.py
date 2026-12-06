@@ -27,6 +27,7 @@ from __future__ import annotations
 import contextlib
 import datetime
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -44,6 +45,7 @@ HARD_CAP_MICRO = 5_000_000
 STOP_AT_MICRO = 4_500_000
 PRICE_MARGIN = Decimal("1.25")       # worst cases assume prices up to 25% above the bound
 PRICE_MAX_AGE_S = 24 * 3600          # a price snapshot older than this cannot bound a call
+CHAT_TIMEOUT_S = 300                 # how long chat() waits for a reply (dispatch.py's watchdog must allow more)
 PROMPT_OVERHEAD_TOKENS = 2048        # provider-side system prompt and framing (grok-4.7 adds ~1000)
 PER_MESSAGE_TOKENS = 32
 KEY_ENV = "OPENROUTER_API_KEY"
@@ -61,8 +63,16 @@ class LedgerError(BudgetError):
     pass
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is never followed: urllib would resend the Authorization header (the key) to the new host, and
+    that host's reply would settle the call. The 30x surfaces as an HTTPError instead (settled at the worst case)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _opener():
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never via a proxy
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())  # never via a proxy or a redirect
 
 
 OPENER_FACTORY = _opener  # tests replace this; nothing else should
@@ -400,7 +410,7 @@ def settlement(status, parsed, price: dict, worst_micro: int, max_tokens: int, i
 
 
 def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str, label: str,
-         stop_at: float = STOP_AT_USD, timeout: float = 300, expected_provider: str = EXPECTED_PROVIDER) -> dict:
+         stop_at: float = STOP_AT_USD, timeout: float = CHAT_TIMEOUT_S, expected_provider: str = EXPECTED_PROVIDER) -> dict:
     """One real POST /chat/completions with an atomic reservation, settlement and a redacted request log.
 
     body must carry model, plain-text messages and max_tokens. Raises BudgetError (or LedgerError)
@@ -437,7 +447,7 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
             error = exc.read(4096).decode("utf-8", "replace")
         except Exception:
             error = f"HTTP {exc.code}"
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, http.client.HTTPException) as exc:  # IncompleteRead, BadStatusLine are not OSError
         error = f"{type(exc).__name__}: {exc}"
     p = parsed if isinstance(parsed, dict) else {}
     identity_ok = status == 200 and p.get("model") == body["model"] and p.get("provider") == expected_provider

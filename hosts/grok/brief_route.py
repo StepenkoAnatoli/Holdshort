@@ -27,6 +27,7 @@ HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parents[1] / "tools"
 
 BRIEF_MAX_BYTES = 256 * 1024
+MAX_DEPTH = 32  # explicit: Python's recursion limit differs by version (3.10 crashed later at 990 levels)
 DECISION_SCHEMA = "holdshort-grok-decision/1"
 ISOLATION = ("none", "directory", "worktree+branch", "ephemeral-container")
 HUMAN_GATES = ("none", "review-before-dispatch", "review-before-merge", "approval-required")
@@ -95,6 +96,20 @@ def load_json_bounded(path: Path, what: str, max_bytes: int):
         raise BriefError(f"{what} is too deeply nested: {path}") from None
     except json.JSONDecodeError as exc:
         raise BriefError(f"{what} is not valid JSON: {path}: {exc}") from None
+    except ValueError as exc:  # e.g. an integer longer than sys.get_int_max_str_digits()
+        raise BriefError(f"{what} has an unusable value: {path}: {exc}") from None
+    deepest, stack = 0, [(data, 1)]
+    while stack:
+        node, d = stack.pop()
+        deepest = max(deepest, d)
+        kids = node.values() if isinstance(node, dict) else node if isinstance(node, list) else ()
+        stack.extend((k, d + 1) for k in kids if isinstance(k, (dict, list)))
+    if deepest > MAX_DEPTH:
+        raise BriefError(f"{what} is too deeply nested (more than {MAX_DEPTH} levels): {path}")
+    try:
+        canonical(data).encode("utf-8")  # the binding hash must be computable
+    except UnicodeEncodeError:
+        raise BriefError(f"{what} contains a lone surrogate escape (not encodable as UTF-8): {path}") from None
     if not isinstance(data, dict):
         raise BriefError(f"{what} must be a JSON object: {path}")
     return data
@@ -106,8 +121,17 @@ def parse_iso(v):
         return None
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
         v = v + "T00:00:00Z"
-    elif not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})", v):
-        return None
+    else:
+        m = re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.(\d+))?)?(?:Z|[+-]\d{2}:\d{2})", v)
+        if not m:
+            return None
+        frac = m.group(1)
+        if frac is not None:
+            # Python 3.10's fromisoformat takes only 3 or 6 fraction digits, 3.11+ takes any: pad 1-6 digits to 6 and
+            # refuse more (finer than a datetime holds), so every Python reads the same brief the same way
+            if len(frac) > 6:
+                return None
+            v = v.replace("." + frac, "." + frac.ljust(6, "0"), 1)
     try:
         return datetime.fromisoformat(v.replace("Z", "+00:00")).astimezone(timezone.utc)
     except ValueError:
@@ -220,7 +244,7 @@ def _inside(base: str, path: str) -> bool:
 
 def path_problem(workspace: str, p: str):
     """Lexical containment (route.mjs gate1: absolute or '..' paths are unknown paths, default deny)."""
-    if p.startswith("/") or re.match(r"^[A-Za-z]:", p) or ".." in re.split(r"[\\/]", p) or p.startswith("~"):
+    if p.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", p) or ".." in re.split(r"[\\/]", p) or p.startswith("~"):
         return f"path '{p}' is outside the declared workspace {workspace} (unknown path, default deny)"
     if not _inside(workspace, posixpath.join(workspace, p)):
         return f"path '{p}' is outside the declared workspace {workspace} (default deny)"
@@ -393,7 +417,7 @@ def gate4(ctx, pr):
     if not (used + 1 <= limit):
         return f"call slots exhausted: {used} used + 1 > {limit}"
     if not (now < parse_iso(b["deadline"])):
-        return f"deadline expired: now {b['now']} not strictly before {b['deadline']}"
+        return f"deadline expired: now {now.strftime('%Y-%m-%dT%H:%M:%SZ')} not strictly before {b['deadline']}"
     if not (_num(cap) and _num(left)):
         return "cash cap or remaining allowance unknown"
     bound = bound_usd(ctx, pr)
