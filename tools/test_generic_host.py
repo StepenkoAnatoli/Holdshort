@@ -825,6 +825,15 @@ class GenericHostSmoke(unittest.TestCase):
                 rc = grok.supervise([sys.executable, "-c", "pass"], "grok-no-stdout-test", Path(td) / "state.json")
         self.assertEqual(rc, 0)
 
+    def test_grok_numeric_profile_ids_are_reported_not_unknown(self):
+        # break-test of 76c3100: 81d4016 made _present() reject numbers (right for required inputs), and the profile id
+        # used it too, so ids 4 and 0 were both reported as "unknown"
+        grok = _load(GROK_ROUTE, "grok_route")
+        policy = self._template_policy()
+        policy["profiles"] = [{"id": 4}, {"id": 0}, {"id": " "}, {}]
+        ids = [c["id"] for c in grok.assess_policy(policy)["candidates"]]
+        self.assertEqual(ids, ["4", "0", "unknown", "unknown"])
+
 
 
 if __name__ == "__main__":

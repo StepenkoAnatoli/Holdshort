@@ -256,7 +256,8 @@ def assess_policy(policy: dict) -> dict:
         if _present(notes):
             reasons.append("profile notes: " + str(notes))
         candidates.append({
-            "id": str(profile["id"]) if _present(profile.get("id")) else "unknown",
+            # an id is reported as given (4 is an id); only a missing or blank one is unknown
+            "id": str(profile["id"]) if profile.get("id") is not None and str(profile["id"]).strip() else "unknown",
             "eligible": False,
             "reason": "; ".join(reasons),
         })
