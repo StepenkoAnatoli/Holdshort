@@ -1404,13 +1404,17 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # No child of this case can gain a privilege this case lacks: PR_SET_NO_NEW_PRIVS is set before the first child
     # starts, every descendant inherits it, and none can unset it, so a setuid or file-capability program they run
     # keeps their credentials. A member of a child's group that outlives the group kill and hides from the scan below
-    # then needs privileges this case itself holds: to escape the kill (CAP_SETUID to change its uid, or an LSM that
-    # refuses the signal), and to keep ns_last_pid unchanged while it starts a process (CAP_SYS_ADMIN or
-    # CAP_CHECKPOINT_RESTORE over this PID namespace, to write the counter back or to choose the pid with clone3's
-    # set_tid, which does not move it). Without this, as uid 1000, a setuid-root member the kill could not reach forked
-    # a child, put ns_last_pid back to what the scan had read and ended; the scan read as settled and empty, and B3
-    # passed with the child running (GPT's twenty-fifth review). Run as root, a member holds both, but cannot outlive
-    # the kill unless an LSM refuses it the signal. What is in force is read back and recorded, and B3 checks it
+    # then needs privileges this case itself holds: to escape the kill (CAP_SETUID to change its uid, CAP_SYS_PTRACE
+    # to trace this case, see below, or an LSM that refuses the signal), and to keep ns_last_pid unchanged while it
+    # starts a process (CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE over this PID namespace, to write the counter back or
+    # to choose the pid with clone3's set_tid, which does not move it). Without this, as uid 1000, a setuid-root member
+    # the kill could not reach forked a child, put ns_last_pid back to what the scan had read and ended; the scan read
+    # as settled and empty, and B3 passed with the child running (GPT's twenty-fifth review). Nor can a child trace
+    # this case: it is made non-dumpable (PR_SET_DUMPABLE 0), so tracing it takes CAP_SYS_PTRACE. Without that, as
+    # uid 1000 where no Yama policy restricts ptrace, a member traced the case, skipped its kill(2) of the member's
+    # group (returning 0), left the session while the case was stopped, and B3 passed with it running (the break test
+    # of 71dbfc5, H8). Run as root, a member holds all of these, so such a run trusts its children. What is in force is
+    # read back and recorded, and B3 checks it
     import ctypes
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
@@ -1419,6 +1423,11 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         print(json.dumps(out))
         sys.exit(0)
     out["no_new_privs"] = libc.prctl(39, 0, 0, 0, 0) == 1  # PR_GET_NO_NEW_PRIVS: what every child inherits
+    if libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE 0
+        out["unusable"] = f"B3's children could trace its case here: PR_SET_DUMPABLE: {os.strerror(ctypes.get_errno())}"
+        print(json.dumps(out))
+        sys.exit(0)
+    out["dumpable"] = libc.prctl(3, 0, 0, 0, 0)  # PR_GET_DUMPABLE: 0, so no child without CAP_SYS_PTRACE can trace it
     CUT = "[run_bounded: the output's start was cut; its last 64 KiB follow]\n"  # what a cut output starts with
     def run_bounded(argv, seconds):
         """B3's children (the control and the probe): both outputs written to temporary files of this case's own, the
@@ -2226,6 +2235,9 @@ class GroupIdReuse(unittest.TestCase):
         # B3's children cannot gain privileges (PR_SET_NO_NEW_PRIVS in force before the first): without it, a
         # setuid-root member left by the control hid a child from the group's scan (GPT's twenty-fifth review)
         self.assertIs(r.get("no_new_privs"), True, f"B3's children could gain privileges: {r}")
+        # nor trace B3's case (PR_SET_DUMPABLE 0): a member that traced it skipped its kill and passed B3 (the break
+        # test of 71dbfc5, H8)
+        self.assertEqual(r.get("dumpable"), 0, f"B3's children could trace its case: {r}")
         self.assertEqual(r["timeout"], ["verified", ""], r)
         self.assertEqual(r["exit"], ["none-left", ""], r)
 
