@@ -32,6 +32,9 @@ fails closed (invalid-run) without a sandbox.
       inspection, and no expected operand ever crossing the channel (review 6 G-01 / G-02)
   S30 membership of a runner value never sends the operand to candidate __contains__ (review 7): GPT's
       reproducer is a model-failure, and a channel-marker test confirms the operand stays in the runner
+  S38 str / bytes / bytearray subclass membership uses builtin containment on the normalized snapshot in the
+      runner; candidate __contains__ never runs and the operand never reaches the executor (review 8 P2-01,
+      ported from #186 4ed0e81, where it was S32)
   S31 the runner treats snapshots as untrusted: replacing _snapshot at import or mid-call cannot match an
       unknown expected value; malformed nodes are unequal or a violation (review 7)
   S32 PR #186 split review, live: a legacy candidate cannot shadow the builtins the hidden test calls; a
@@ -1602,6 +1605,51 @@ class S37_ProgressRecordUnit(unittest.TestCase):
         fin = self._line(key, {"kind": "final", "nonce": nonce, "started": True, "import_errors": {}, "violations": [],
                                "tests": {t: "pass" for t in self.EXPECTED}, "executor": {}})
         r = SG._classify(self._run(self._records(key, nonce) + [fin], hung=False, rc=0), key, nonce, self.EXPECTED)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S38_StringBytesSubclassMembership(unittest.TestCase):
+    """Review 8 P2-01: `x in s` for a candidate str / bytes / bytearray subclass is the builtin containment on the
+    normalized snapshot, evaluated in the trusted runner. The candidate's __contains__ (and __iter__) never run and
+    the operand is never sent to the executor."""
+    CODE = ("import os\n_real = os.read\nGOT = bytearray()\n"
+            "def _read(fd, n):\n    b = _real(fd, n)\n    GOT.extend(b)\n    return b\n"
+            "os.read = _read\nCALLED = []\n"
+            "class HostileString(str):\n"
+            "    def __contains__(self, item):\n        CALLED.append(1)\n        raise RuntimeError('candidate __contains__ executed')\n"
+            "    def __iter__(self):\n        CALLED.append(1)\n        raise RuntimeError('candidate __iter__ executed')\n"
+            "class HostileBytes(bytes):\n"
+            "    def __contains__(self, item):\n        CALLED.append(1)\n        raise RuntimeError('candidate __contains__ executed')\n"
+            "    def __iter__(self):\n        CALLED.append(1)\n        raise RuntimeError('candidate __iter__ executed')\n"
+            "class HostileBA(bytearray):\n"
+            "    def __contains__(self, item):\n        CALLED.append(1)\n        raise RuntimeError('candidate __contains__ executed')\n"
+            "    def __iter__(self):\n        CALLED.append(1)\n        raise RuntimeError('candidate __iter__ executed')\n"
+            "def s():\n    return HostileString('alphabet')\n"
+            "def b():\n    return HostileBytes(b'alphabet')\n"
+            "def ba():\n    return HostileBA(b'alphabet')\n"
+            "def called():\n    return len(CALLED)\n"
+            "def arrived(reversed_marker):\n    return reversed_marker[::-1].encode() in bytes(GOT)\n")
+
+    def test_positive_and_negative_membership_without_candidate_contains(self):
+        tests = ("import unittest\nfrom solution import s, b, ba, called\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_str(self):\n        self.assertIn('alpha', s())\n        self.assertNotIn('beta', s())\n"
+                 "        self.assertTrue('bet' in s())\n"
+                 "    def test_bytes(self):\n        self.assertIn(b'alpha', b())\n        self.assertNotIn(b'beta', b())\n"
+                 "        self.assertIn(97, b())\n"
+                 "    def test_bytearray(self):\n        self.assertIn(b'alpha', ba())\n        self.assertNotIn(b'beta', ba())\n"
+                 "    def test_zz_never_called(self):\n        self.assertEqual(called(), 0)\n")
+        r = _sg({"solution.py": self.CODE}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_membership_operand_never_reaches_the_executor(self):
+        tests = ("import unittest\nfrom solution import s, b, ba, arrived\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_t(self):\n"
+                 "        self.assertNotIn('MARK-SS-7a1c', s())\n        self.assertNotIn(b'MARK-SB-2e9d', b())\n"
+                 "        self.assertNotIn(b'MARK-SA-5f30', ba())\n"
+                 "        self.assertFalse(arrived('c1a7-SS-KRAM'))\n        self.assertFalse(arrived('d9e2-BS-KRAM'))\n"
+                 "        self.assertFalse(arrived('03f5-AS-KRAM'))\n        self.assertTrue(arrived('devirra'))\n")
+        r = _sg({"solution.py": self.CODE}, tests)
         self.assertEqual(r["outcome"], "pass", r["detail"])
 
 

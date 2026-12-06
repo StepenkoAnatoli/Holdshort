@@ -17,7 +17,8 @@ A real run starts only through hosts/grok/calibrate66.py (the trusted launcher):
 protocol (calibration-tasks/PROTOCOL-66.json) against its pinned PROTOCOL_66_SHA256, verifies every file of the
 execution path against the protocol's execution-path-sha256 and runs exactly those bytes; otherwise the runner
 refuses before any request. Every
-call goes through hosts/grok/openrouter.py (spend ledger, stop-at, redacted request log). There are no
+call goes through hosts/grok/openrouter.py (this user's one spend ledger, the one dispatch.py --real-openrouter
+uses; stop-at; redacted request log). There are no
 retries: each task is asked once (plus the protocol's repeat panel), and every outcome is recorded with
 its class (pass / model-failure / security-failure / invalid-run). Raw replies are saved under
 OUT/replies/ (outside the repo) so a later grader change can re-grade them for free.
@@ -25,8 +26,8 @@ OUT/replies/ (outside the repo) so a later grader change can re-grade them for f
 The 6-task PASS_RULE and the 20-task EXTRA_RULE below are kept only to read the results of runs 1 and 2.
 Usage:
   openrouter_calibrate.py --validate-only [--private-dir DIR]
-  calibrate66.py --models x-ai/grok-4.7 x-ai/grok-4.20 --out DIR --ledger spend.jsonl \
-      --request-log requests.jsonl --budget-usd 5
+  calibrate66.py --models x-ai/grok-4.7 x-ai/grok-4.20 --out DIR --request-log requests.jsonl --budget-usd 5
+  (--ledger defaults to openrouter.spend_ledger_path(); another path or a symlink is refused)
 """
 from __future__ import annotations
 
@@ -510,11 +511,28 @@ def _attempt(model, t, args, prices, label, out_dir):
                     "reply-sha256": hashlib.sha256((text or "").encode()).hexdigest()})
 
 
+def _usable_usd(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0
+
+
+def provider_limit_problem(key_status) -> str | None:
+    """Review 8 C: None only if the provider's key endpoint establishes a usable external ceiling (a finite
+    positive key limit with a finite positive remainder). Anything else (an error, no limit, a non-number) is a
+    problem. This reads what OpenRouter reports for the key; it does not set a limit."""
+    try:
+        s = key_status()
+    except Exception as exc:
+        return f"the OpenRouter key limit could not be read (GET /key failed: {type(exc).__name__})"
+    if not isinstance(s, dict) or not _usable_usd(s.get("limit")) or not _usable_usd(s.get("limit_remaining")):
+        return "GET /key does not report a usable spending limit on the OpenRouter key"
+    return None
+
+
 def main(argv=None, launch: dict | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--models", nargs="+")
     ap.add_argument("--out", type=Path)
-    ap.add_argument("--ledger", type=Path)
+    ap.add_argument("--ledger", type=Path, help="this user's one spend ledger (the default; a given path must be it)")
     ap.add_argument("--request-log", type=Path)
     ap.add_argument("--budget-usd", type=float, default=1.50)
     ap.add_argument("--task-dir", type=Path, default=None)
@@ -523,6 +541,9 @@ def main(argv=None, launch: dict | None = None) -> int:
     ap.add_argument("--max-tokens", type=int, default=6000)
     ap.add_argument("--validate-only", action="store_true",
                     help="load and verify the task store (hashes included), print counts, then exit: no network, no key")
+    ap.add_argument("--allow-no-provider-limit", action="store_true",
+                    help="start paid requests even if GET /key does not show a usable OpenRouter key limit "
+                         "(default: refuse; the local ledger is then the only ceiling)")
     ap.add_argument("--extra-tasks", type=Path, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     if args.extra_tasks is not None:
@@ -538,7 +559,7 @@ def main(argv=None, launch: dict | None = None) -> int:
     if not (isinstance(launch, dict) and _VERIFIED is not None and isinstance(launch.get("sources"), dict)):
         raise SystemExit("refusing a real run: start real runs with hosts/grok/calibrate66.py, the trusted launcher "
                          "that verifies the execution path against PROTOCOL-66 and runs the verified bytes")
-    for k in ("models", "out", "ledger", "request_log"):
+    for k in ("models", "out", "request_log"):
         if not getattr(args, k):
             raise SystemExit(f"--{k.replace('_', '-')} is required for a real run")
     if not (isinstance(args.budget_usd, (int, float)) and math.isfinite(args.budget_usd) and args.budget_usd > 0):
@@ -555,6 +576,19 @@ def main(argv=None, launch: dict | None = None) -> int:
     ok, why = SG.sandbox_status()
     if not ok:
         raise SystemExit(f"refusing a real run: the grading sandbox is unavailable ({why})")
+    # BT4: the run spends against this user's one spend ledger (the one dispatch.py --real-openrouter uses); another
+    # path or a symlink is refused here, before the provider check, the output folder, prices or any request
+    args.ledger, why = OR.spend_ledger_problem(args.ledger)
+    if why:
+        raise SystemExit(f"refusing a real run: {why}")
+    limit_status = "waived by --allow-no-provider-limit" if args.allow_no_provider_limit else None
+    if limit_status is None:
+        why = provider_limit_problem(OR.key_status)
+        if why:
+            raise SystemExit(f"refusing a real run: {why}. Set a spending limit on the OpenRouter key (the operator "
+                             "must do this in the OpenRouter account; this tool cannot set or verify the account "
+                             "settings beyond GET /key), or pass --allow-no-provider-limit to rely on the local ledger")
+        limit_status = "GET /key reported a key limit"
     args.out.mkdir(parents=True, exist_ok=True)
     start_spent = OR.spent_usd(args.ledger)
     args.stop_at = min(OR.STOP_AT_USD, start_spent + args.budget_usd)
@@ -570,7 +604,8 @@ def main(argv=None, launch: dict | None = None) -> int:
                "tasks": [{"id": t["id"], "category": t["category"], "user-message-sha256": sha(user_message(t)),
                           "system-sha256": sha(system_for(t)), "tests-sha256": sha(t["tests"])} for t in tasks.values()],
                "headroom-probe-sha256": sha(probe_prompt), "max-tokens": args.max_tokens,
-               "written-at": OR.now_iso(), "prices": prices, "stop-at-usd": args.stop_at}
+               "written-at": OR.now_iso(), "prices": prices, "stop-at-usd": args.stop_at,
+               "provider-limit-check": limit_status}
     (args.out / "protocol.json").write_bytes(Path(args.protocol).read_bytes())  # read by openrouter_run_policy.py
     run_bytes = json.dumps(run_doc, indent=2, sort_keys=True).encode()
     (args.out / "run.json").write_bytes(run_bytes)

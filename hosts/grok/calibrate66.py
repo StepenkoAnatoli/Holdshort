@@ -13,7 +13,8 @@ All checks happen before the task store, the sandbox probe, the price fetch or a
 the trust root: it cannot pin itself (its sha256 is recorded in the evidence README and PR); an operator who
 can edit it can do anything a local user can, which is out of scope.
 
-Usage: calibrate66.py --models x-ai/... --out DIR --ledger spend.jsonl --request-log requests.jsonl --budget-usd 5
+Usage: calibrate66.py --models x-ai/... --out DIR --request-log requests.jsonl --budget-usd 5
+(the spend ledger is this user's one ledger, openrouter.spend_ledger_path(); --ledger may name only it)
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ import types
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PROTOCOL_66_SHA256 = "1d243189210f469bda90f7004c2c1ee244a5bf18e982855a3e7340f977b13f4f"
+PROTOCOL_66_SHA256 = "f104b6eaa95fdf5fa909228093d4994ac4f06b9e4e3256365d9f2d01bb85666a"
 EXECUTION_PATH = ("openrouter_calibrate.py", "openrouter.py", "sandbox_grade.py", "calibration_store.py",
                   "openrouter_run_policy.py")
 

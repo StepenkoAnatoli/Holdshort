@@ -21,16 +21,18 @@ HTTP error, a transport error, or a reply whose model or provider is not the req
 settles at the worst case; otherwise the cost is the larger of the reported usage.cost and
 tokens x the bound price (reasoning tokens beyond completion_tokens are added).
 HARD_CAP_USD and STOP_AT_USD are ceilings no policy or argument can raise, and they bound the spend recorded in ONE
-ledger. The ledger functions take a path, so they hold for a user only when every real call uses that user's one
-ledger: hosts/grok/dispatch.py --real-openrouter uses only spend_ledger_path() and refuses any other path or a
-symlink (break test of #187, BT4). A direct caller of chat() must pass spend_ledger_path() too; nothing here can
-stop a caller that passes another file, and the OpenRouter key's own limit stays the global backstop.
+ledger: this user's spend_ledger_path(). reserve() (and so chat()) and settle() refuse any other path or a symlink
+before anything is created or sent (break test of #187, BT4), so every writer (dispatch.py --real-openrouter,
+openrouter_calibrate.py) spends against the same per-user ledger. Readers (spent_micro, read_ledger) accept a path.
+Another OS user has their own ledger, and deleting the ledger with its .head resets it; the OpenRouter key's own
+limit stays the external backstop.
 
 Per-user state directory: state_dir() is <home>/.local/state/holdshort/grok, where <home> is this user's home from
 the password database (pwd), not $HOME or $XDG_STATE_HOME, so a changed environment cannot give the same user a
 second ledger. ensure_state_dir() creates it 0700 and refuses it when it is a symlink, not owned by this user or open
 to group or others. Ledger files are created 0600 and never opened through a symlink. TEST_STATE_ROOT replaces
-<home>/.local/state for the offline tests; it is a module attribute set in-process, with no flag or variable for it.
+<home>/.local/state for the offline tests; it is a module attribute set in-process, with no flag or variable for it,
+and it only moves the per-user location (the one-ledger check still applies under it).
 """
 from __future__ import annotations
 
@@ -321,15 +323,28 @@ def fixed_path_problem(given, canonical: Path, what: str):
 
 
 def spend_ledger_problem(given=None):
-    """(path, None) with this user's one spend ledger (given must be it, or None), else (None, reason)."""
+    """(path, None) with this user's one spend ledger (given must be it, or None), else (None, reason).
+
+    A given path is compared before anything is created, so refusing another path never touches the state."""
     try:
-        led = ensure_state_dir() / SPEND_LEDGER_NAME
+        led = spend_ledger_path()
+        prob = fixed_path_problem(given, led, "spend ledger")
+        if prob:
+            return None, prob
+        ensure_state_dir()
     except LedgerError as exc:
         return None, str(exc)
-    prob = fixed_path_problem(given, led, "spend ledger")
     for f in (led, _head_path(led), led.with_name(led.name + ".lock")):
         prob = prob or own_file_problem(f)
     return (None, prob) if prob else (led, None)
+
+
+def _require_user_ledger(ledger: Path) -> None:
+    """Every write goes to this user's one spend ledger (break test BT4): another path or a symlink is refused
+    before anything is created or sent. TEST_STATE_ROOT moves where that ledger is; it never lifts the check."""
+    _, prob = spend_ledger_problem(ledger)
+    if prob:
+        raise LedgerError(prob)
 
 
 def _read_nofollow(path: Path) -> str | None:
@@ -480,6 +495,7 @@ def reserve(ledger: Path, worst_micro: int, stop_at_usd: float, meta: dict) -> s
     """Atomically check the budget and append a reservation. Raises BudgetError / LedgerError."""
     if not _micro(worst_micro, positive=True):
         raise BudgetError("worst case must be a positive integer of microdollars")
+    _require_user_ledger(ledger)
     with locked(ledger):
         entries = _verify(ledger)
         stop, spent = _stop_micro(stop_at_usd), _spent(entries)
@@ -496,6 +512,7 @@ def settle(ledger: Path, call_id: str, cost_micro: int, meta: dict) -> dict:
     if not _micro(cost_micro):
         # a negative or non-integer settlement would lower the recorded spend and let later calls reserve more
         raise LedgerError("settlement cost must be a non-negative integer of microdollars (never a bool or float)")
+    _require_user_ledger(ledger)
     with locked(ledger):
         entries = _verify(ledger)
         return _append(ledger, entries, {**meta, "entry": "settle", "call-id": call_id, "ts": now_iso(),

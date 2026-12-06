@@ -1261,6 +1261,10 @@ class RemoteRef:
         # any other candidate object is enumerated (__iter__, then keys()) and each element compared here.
         # A non-enumerable candidate object is a deterministic error, not a pass.
         snap = self._op("snap")
+        if type(snap) is list and len(snap) == 2 and snap[0] == "s" and type(snap[1]) in (str, bytes):
+            # review 8 P2-01: a str / bytes / bytearray (or subclass) value is normalized to its builtin value in
+            # the snapshot; containment is the builtin operation here, never the candidate's __contains__
+            return v in snap[1]
         if type(snap) is list and snap and snap[0] in ("seq", "set", "map"):
             nodes = _snap_nodes(snap)
             body = snap[2] if snap[0] in ("seq", "map") else snap[1]
