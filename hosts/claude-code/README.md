@@ -101,7 +101,10 @@ also take `--now <iso>`. `dispatch` requires `--project-stop <json>` and takes `
 Exit codes: 0 done; 2 invalid input, including a `now` earlier than the task's latest ledger event (the task clock
 is monotonic), a `difficultyTier` below the floor under an enforced policy, and a usage reading `usage` refuses; 3 refused; 4 ledger integrity (an unparseable or non-§10.5 line,
 a seq gap, or a last line with no trailing newline; the same for an unparseable or unterminated `usage.jsonl`).
-The adapter refuses to append to a ledger it cannot read; it never skips a line. When writing a
+The adapter refuses to append to a ledger it cannot read; it never skips a line. An append that fails (a full disk,
+a ledger it cannot write) is exit 4 and leaves `ledger.jsonl` or `usage.jsonl` as it was: a part-written line is cut
+off, and the decision or Outcome file written with that line is removed again, so no file stands without its ledger
+line and the same command can run again; if the removal fails too, the message names the file to remove. When writing a
 ledger line by hand, end it with a newline: the adapter refuses an unterminated last line rather than append onto
 it, and the fix is to add the missing newline, which changes no record.
 

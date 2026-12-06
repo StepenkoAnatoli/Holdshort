@@ -12,7 +12,7 @@
 //       options: --trace <dir> --policy <file> --now <iso> --deviation <reason>
 // Exit: 0 done (any decided route, blocked included), 2 invalid input, 3 refused, 4 ledger integrity.
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -857,9 +857,40 @@ function ledgerLine(policy, rec) {
   if (why) throw new RouterError(2, `refusing to append an invalid LedgerRecord (${why})`);
   return { marked, line: { name: 'ledger.jsonl', text: `${JSON.stringify(marked)}\n` } };
 }
+// an append that fails leaves the file as it was (GPT review of #193, round 5): a part of the line it wrote is cut off, and
+// a file it created is removed. If that fails too, the part left has no newline at its end, so readLedger and readUsage
+// refuse the file rather than append to it
+function appendWhole(path, text) {
+  const before = existsSync(path) ? statSync(path).size : null;
+  try {
+    appendFileSync(path, text);
+  } catch (e) {
+    try { if (before !== null) truncateSync(path, before); else if (existsSync(path)) unlinkSync(path); } catch { /* refused at the next read */ }
+    throw new RouterError(4, `cannot append to ${basename(path)} (${e.code ?? 'error'})`);
+  }
+}
 function appendLine(traceDir, line) {
   mkdirSync(traceDir, { recursive: true });
-  appendFileSync(ledgerPath(traceDir), line.text);
+  appendWhole(ledgerPath(traceDir), line.text);
+}
+// a decision or an Outcome file and its ledger line are one record: the file is created, then its line appended. When the
+// append fails the file is removed again, so no file stands without its line and the same command can run again (GPT
+// review of #193, round 5). The file is created with 'wx', so it is this run's own: the removal never takes another
+// run's. A removal that fails is named with the append's failure
+function writeRecorded(name, path, text, traceDir, line) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, text, { flag: 'wx' });
+  try {
+    appendLine(traceDir, line);
+  } catch (e) {
+    if (!(e instanceof RouterError)) throw e;
+    try {
+      unlinkSync(path);
+    } catch (r) {
+      throw new RouterError(4, `${e.message}; ${name} could not be removed (${r.code ?? 'error'}) and stands without its ledger line: remove it, then run the command again`);
+    }
+    throw new RouterError(4, `${e.message}; ${name} was removed again, so nothing is recorded`);
+  }
 }
 function appendRecord(traceDir, policy, rec) {
   const { marked, line } = ledgerLine(policy, rec);
@@ -947,7 +978,7 @@ export function recordUsage(raw, { policyPath = DEFAULT_POLICY, traceDir = DEFAU
   const text = `${JSON.stringify(rec)}\n`;
   checkWrites([{ name: 'usage.jsonl', text }]);
   mkdirSync(traceDir, { recursive: true });
-  appendFileSync(usagePath(traceDir), text);
+  appendWhole(usagePath(traceDir), text);
   return rec;
 }
 
@@ -1673,9 +1704,7 @@ export function decide(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
     ...(d['speculative-set'] ? { 'speculative-profiles': d['speculative-set'].candidates.map((c) => c.profile), 'speculative-calls': d['speculative-set']['shared-budget'].calls } : {})
   });
   checkWrites([{ name: `decision file ${req.taskId}-${seq}.json`, text: decisionText }, line]);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(decisionPath, decisionText, { flag: 'wx' });
-  appendLine(traceDir, line);
+  writeRecorded(`decision file ${req.taskId}-${seq}.json`, decisionPath, decisionText, traceDir, line);
   return { route: d.route, text, decision: d, brief, briefFingerprint: fp, decisionPath, record };
 }
 
@@ -1859,9 +1888,7 @@ export function recordOutcome(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAU
     ...(basis !== undefined ? { 'actual-spend-basis': basis } : {})
   });
   checkWrites([{ name: `outcome ${o['task-id']}-${seq}.json`, text: outcomeText }, line]);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, `${o['task-id']}-${seq}.json`), outcomeText, { flag: 'wx' });
-  appendLine(traceDir, line);
+  writeRecorded(`outcome ${o['task-id']}-${seq}.json`, join(dir, `${o['task-id']}-${seq}.json`), outcomeText, traceDir, line);
   return marked;
 }
 

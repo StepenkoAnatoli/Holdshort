@@ -9,6 +9,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, exist
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import {
   ADVISORY, CASH_UNCERTAINTY, RouterError, TIERS, TIERS_OFF, briefFingerprint, computeDecision, decide, dispatch,
   loadPolicy, rate, readLedger, recordOutcome, requestTier, status, validateBrief
@@ -555,6 +556,71 @@ test('Gate 1: no file route.mjs writes holds a credential-shaped line - a policy
   // the same observations with a clean name are rated
   writeFileSync(join(trace, 'calibration-1', 'observations.json'), JSON.stringify(cal, null, 1));
   assert.equal(cli(['rate', '--trace', trace, '--now', NOW, '--policy', HP2_POLICY_PATH]).code, 0);
+});
+
+// GPT review of #193, round 5: a decision or an Outcome file was written, then its ledger line appended; when the append
+// failed the file stood without its line, and the next run met it ('refusing to overwrite'). The tests below replace a
+// node:fs function for route.mjs while one call runs (its named imports follow syncBuiltinESMExports), so a failure root
+// cannot cause through permissions is caused anyway
+const FS = createRequire(import.meta.url)('node:fs');
+function withFs(replacements, fn) {
+  const originals = Object.fromEntries(Object.keys(replacements).map((k) => [k, FS[k]]));
+  for (const [k, make] of Object.entries(replacements)) FS[k] = make(originals[k]);
+  syncBuiltinESMExports();
+  try { return fn(); } finally { Object.assign(FS, originals); syncBuiltinESMExports(); }
+}
+const fsError = (code) => Object.assign(new Error(`${code}: simulated`), { code });
+// an append that fails before writing, or after writing part of the text
+const failing = (code) => () => () => { throw fsError(code); };
+const failingHalfway = (code) => (orig) => (path, text) => { orig(path, String(text).slice(0, Math.floor(String(text).length / 2))); throw fsError(code); };
+
+test('a decision or Outcome file never stands without its ledger line: a failed append removes the new file and cuts a part-written line, so the same command succeeds once the cause is gone (GPT review of #193, round 5)', () => {
+  const trace = tmp();
+  run(req({ taskId: 'pw-0' }), { traceDir: trace });
+  const ledger = () => readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
+  const before = ledger();
+  // decide: the append fails before writing, then after writing half its line
+  for (const make of [failing('ENOSPC'), failingHalfway('ENOSPC')]) {
+    assert.throws(() => withFs({ appendFileSync: make }, () => run(req({ taskId: 'pw-1' }), { traceDir: trace })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); decision file pw-1-1.json was removed again, so nothing is recorded' });
+    assert.ok(!existsSync(join(trace, 'decisions', 'pw-1-1.json')), 'no decision file without its line');
+    assert.equal(ledger(), before, 'the ledger as it was');
+  }
+  const d = run(req({ taskId: 'pw-1' }), { traceDir: trace });
+  assert.equal(d.record.seq, 1, 'the same seq is decided once the cause is gone');
+  // dispatch appends a line alone: a part-written line is cut
+  const decided = ledger();
+  assert.throws(() => withFs({ appendFileSync: failingHalfway('EIO') }, () => dispatch('pw-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (EIO)' });
+  assert.equal(ledger(), decided);
+  dispatch('pw-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+  // outcome: the Outcome's copy is removed with its line
+  const dispatched = ledger();
+  const o = outcome({ 'task-id': 'pw-1', 'original-brief-fingerprint': d.briefFingerprint });
+  assert.throws(() => withFs({ appendFileSync: failingHalfway('ENOSPC') }, () => recordOutcome(o, { traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); outcome pw-1-3.json was removed again, so nothing is recorded' });
+  assert.ok(!existsSync(join(trace, 'outcomes', 'pw-1-3.json')));
+  assert.equal(ledger(), dispatched);
+  assert.equal(recordOutcome(o, { traceDir: trace, policyPath: POLICY_PATH, now: NOW }).seq, 3);
+  // the removal fails too: both are named, and the file is left for the lead to remove
+  assert.throws(() => withFs({ appendFileSync: failing('ENOSPC'), unlinkSync: failing('EPERM') }, () => run(req({ taskId: 'pw-2' }), { traceDir: trace })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); decision file pw-2-1.json could not be removed (EPERM) and stands without its ledger line: remove it, then run the command again' });
+  assert.ok(existsSync(join(trace, 'decisions', 'pw-2-1.json')));
+  // usage.jsonl: a part-written reading is cut
+  const ut = tmp();
+  const reading = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };
+  route.recordUsage(reading, { traceDir: ut, policyPath: USAGE_POLICY_PATH, now: NOW });
+  const usage = readFileSync(join(ut, 'usage.jsonl'), 'utf8');
+  assert.throws(() => withFs({ appendFileSync: failingHalfway('ENOSPC') }, () => route.recordUsage(reading, { traceDir: ut, policyPath: USAGE_POLICY_PATH, now: '2026-10-17T19:05:00Z' })), { code: 4, message: 'cannot append to usage.jsonl (ENOSPC)' });
+  assert.equal(readFileSync(join(ut, 'usage.jsonl'), 'utf8'), usage);
+  // the counterexample through the command line: a ledger the append cannot reach (a link into a missing folder), a
+  // failure root meets as well; the decision file is removed and the retry decides seq 1
+  const ct = tmp();
+  symlinkSync(join(ct, 'missing', 'ledger.jsonl'), join(ct, 'ledger.jsonl'));
+  const request = writeJson(req({ taskId: 'pw-3' }));
+  const r = cli(['decide', request, '--trace', ct]);
+  assert.equal(r.code, 4, r.stdout);
+  assert.equal(r.stderr, 'route.mjs: cannot append to ledger.jsonl (ENOENT); decision file pw-3-1.json was removed again, so nothing is recorded\n');
+  assert.deepEqual(readdirSync(join(ct, 'decisions')), []);
+  rmSync(join(ct, 'ledger.jsonl'));
+  assert.equal(cli(['decide', request, '--trace', ct]).code, 0);
+  assert.ok(existsSync(join(ct, 'decisions', 'pw-3-1.json')));
 });
 
 test('Gate 3: a loaded frozen copy edited in memory is read structurally; the content decides, at every decision (break test of #193: H12)', () => {
