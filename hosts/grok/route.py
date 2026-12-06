@@ -196,7 +196,9 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
             # O_NONBLOCK: if the path became a FIFO after the checks above, open() must not wait for a writer. The
             # descriptor's own fstat() then decides whether this is a regular file.
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            if not stat.S_ISREG(os.fstat(fd).st_mode):  # this result too matters more than a failing close
+                owned, fd = fd, -1
+                _close_quietly(owned)
                 return None, f"host policy is not a regular file: {path}"
             chunks, left = [], POLICY_MAX_BYTES + 1  # stat() above can be stale: never read past the bound
             while left:
@@ -219,7 +221,7 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
             _close_quietly(owned)
             raise
         finally:
-            if fd >= 0:  # no exception: a failed close is reported (as unreadable, below)
+            if fd >= 0:  # the policy was read: a failed close is reported (as unreadable, below)
                 os.close(fd)
         if len(raw) > POLICY_MAX_BYTES:
             return None, f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path}"
