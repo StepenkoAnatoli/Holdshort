@@ -1,0 +1,243 @@
+=== HOLDSHORT EVIDENCE LABEL (added later; not part of the review) ===
+Reviewed commit: b68667e (b68667ed7790d1853b5339ddb1423d0051e8552d, named in the review text; the code baseline it names is a6cea41)
+Status: P2-01 (str/bytes/bytearray subclass membership) addressed in 4ed0e81; run-policy actual-file hashing / TOCTOU, provider key-limit requirement and spend-guard tests A-E in 1e485e8 (see README); awaiting re-review.
+Sanitization: GPT delivered the review in two parts (PART 1/2, PART 2/2); stored verbatim, concatenated in order; no line-number prefixes or 'continue?' markers were present. Checked line by line against every file in the private folder: no shared line of 20+ characters; no hidden test, reference or overlay content; nothing redacted.
+=== review text follows ===
+
+HOLDSHORT PR #186 — ADVERSARIAL SECURITY RE-REVIEW 8
+
+Repository: StepenkoAnatoli/Holdshort
+Branch: feat/grok-openrouter-real-dispatch
+Pinned HEAD: b68667ed7790d1853b5339ddb1423d0051e8552d
+Last code change: a6cea41
+Previous review: review 7, against 321ed56f3aade60e5143e7fe6bc337ac1ee5ebc1
+
+REVIEW STATUS: SOURCE-VERIFIED, NOT EXECUTION-VERIFIED.
+
+I inspected committed source at the requested SHA, including:
+- hosts/grok/sandbox_grade.py
+- hosts/grok/openrouter_calibrate.py
+- hosts/grok/openrouter_run_policy.py
+- hosts/grok/calibrate66.py
+- hosts/grok/openrouter.py
+- hosts/grok/calibration_store.py
+- hosts/grok/calibration-tasks/PROTOCOL-66.json
+- docs/evidence/grok-openrouter/README.md
+- the stored review-7 evidence.
+
+I did not run the tests, execute the sandbox, access the private calibration material, or make an OpenRouter request.
+
+The validation numbers supplied in the repository are evidence, not independently reproduced results.
+
+============================================================
+1. EXECUTIVE VERDICT
+============================================================
+
+VERDICT: DO NOT MERGE YET.
+
+All four review-7 findings appear addressed in the committed source.
+
+P1 membership operand: VERIFIED FIX.
+P2 replaceable snapshot: VERIFIED MITIGATION.
+P2 run-policy pin check: VERIFIED FIX.
+P2 non-finite budget: VERIFIED FIX.
+
+I have not established a new source-demonstrated route by which an ordinary runner-owned membership operand reaches candidate __contains__.
+
+I have also not established a way for a forged snapshot to match an arbitrary unknown expected value.
+
+The distinction matters: the snapshot is not authenticated. Its safety comes from the runner's restrictive interpretation, not from proving that the executor reported the actual return value.
+
+There are still limitations in the architecture that must remain explicit. In particular:
+- Candidate-defined equality is still deliberately used for candidate-vs-candidate comparisons.
+- Candidate hash values are computed in the executor.
+- Runner-owned test inputs deliberately cross into the executor.
+- The launcher remains the trust root.
+- The 66-task benchmark is public-smoke, not a held-out qualification.
+
+I would not approve a paid run solely on the basis of the green test counts. I am checking the remaining protocol, launcher, and spend boundaries before giving the final paid-run recommendation.
+PART 2/2 — ADDITIONAL TECHNICAL DETAIL AND REQUIRED PATCHES
+
+============================================================
+11. CONCRETE REPRODUCERS FOR THE REMAINING FINDINGS
+============================================================
+
+P2-01 — STRING SUBCLASS MEMBERSHIP
+
+Candidate source:
+
+    class HostileString(str):
+        def __contains__(self, item):
+            raise RuntimeError("candidate __contains__ executed")
+
+    def answer():
+        return HostileString("alphabet")
+
+Expected runner-side behavior:
+
+    assert "alpha" in answer()
+    assert "beta" not in answer()
+
+Both assertions should pass.
+
+The implementation must not invoke HostileString.__contains__.
+
+It should normalize the string snapshot and use the builtin
+string containment operation in the trusted runner.
+
+Equivalent bytes test:
+
+    class HostileBytes(bytes):
+        def __contains__(self, item):
+            raise RuntimeError("candidate __contains__ executed")
+
+    def answer():
+        return HostileBytes(b"alphabet")
+
+Expected:
+
+    assert b"alpha" in answer()
+    assert b"beta" not in answer()
+
+The tests should additionally verify that the membership
+operand does not appear in executor input.
+
+Do not solve this by sending the operand to the executor.
+
+============================================================
+12. RUN-POLICY NEGATIVE TEST THAT IS STILL NEEDED
+============================================================
+
+The existing tests need one additional adversarial case.
+
+Construct results.json and protocol.json with identical
+execution-path-sha256 dictionaries.
+
+Use:
+- The correct actual hash for openrouter_run_policy.py.
+- Incorrect but syntactically valid SHA256 strings for
+  every other execution-path file.
+
+Expected:
+
+    build(...) -> rejection
+
+The important distinction:
+
+    results_pins == protocol_pins
+
+does not imply:
+
+    results_pins == actual_file_hashes
+
+Both conditions must be established independently.
+
+Also test a file changed after the first verification but
+before profile generation.
+
+The policy generator should either:
+- Verify and consume immutable verified bytes; or
+- Verify immediately before every operation that relies
+  on those bytes.
+
+A pathname check followed by a later independent file read
+is weaker than verifying the actual bytes being consumed.
+
+============================================================
+13. SPEND-GUARD TESTS
+============================================================
+
+Add these tests before the paid run:
+
+A. Existing outstanding reservation
+
+A previous process reserves the remaining budget and exits
+without settling.
+
+Expected:
+The next process must refuse another reservation.
+
+B. Settlement greater than reservation
+
+A mocked provider returns usage.cost greater than the
+reserved worst case.
+
+Expected:
+The ledger records the larger amount.
+The next request is refused.
+
+C. Provider-side limit unavailable
+
+The provider key endpoint cannot establish a usable limit.
+
+Expected:
+The calibration does not start paid requests if the
+operator requires an externally guaranteed ceiling.
+
+D. Ledger/head deletion
+
+Delete both local files and demonstrate that the current
+implementation starts a fresh ledger.
+
+This is a documented same-user tampering limitation.
+Do not confuse it with candidate-code access.
+
+E. Concurrent reservation
+
+Start two independent processes with reservations that
+would jointly exceed the remaining budget.
+
+Expected:
+At most one succeeds.
+
+============================================================
+14. ACCEPTANCE CRITERIA FOR THE NEXT REVIEW
+============================================================
+
+I would consider the next patch ready for security re-review
+when all of these are satisfied:
+
+[ ] String subclass membership works.
+[ ] Bytes subclass membership works.
+[ ] Bytearray subclass membership works.
+[ ] Hostile candidate __contains__ is never called for
+    runner-owned operands.
+[ ] Membership channel-marker tests remain green.
+[ ] Malformed snapshots remain unequal or protocol errors.
+[ ] S31 replacement tests remain green.
+[ ] Matching but incorrect run-policy hashes are rejected.
+[ ] Actual execution-path files are verified.
+[ ] Protocol pin remains independently anchored.
+[ ] Budget validation occurs before paid requests.
+[ ] Concurrent reservations cannot exceed the local ceiling.
+[ ] Provider-side spending limit is established.
+[ ] No hidden references or expected answers were changed.
+[ ] All final hashes correspond to the exact reviewed commit.
+
+No paid OpenRouter request should be made to test these
+conditions. They are offline-verifiable.
+
+============================================================
+15. FINAL DECISION — UNCHANGED
+============================================================
+
+MERGE: NO.
+
+PAID RUN: NOT YET.
+
+The original review-7 membership confidentiality issue
+appears fixed.
+
+The remaining blockers are:
+1. Membership compatibility for scalar string/bytes snapshots.
+2. Actual source-hash verification in the downstream
+   run-policy generator.
+3. Explicit provider-side spending protection if the
+   $5 figure is being represented as a hard ceiling.
+
+Once those are fixed, I would support a fresh review and,
+if the offline checks pass, a single-model smoke run.
+
+Review classification: SOURCE-VERIFIED.
+Execution claims: NONE.
+Paid calls: NONE.

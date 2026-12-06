@@ -17,24 +17,54 @@ opt-in OpenRouter real mode described below.
   accepted), routed to xAI's own endpoints only (`provider.only: ["xai"]`, no
   fallbacks). It needs a policy with `"FAKE": false` exactly (missing, null,
   true or a string is refused) whose authorization names destinations
-  `openrouter` and `xai`, `OPENROUTER_API_KEY` in the environment (read in
-  Python only, never printed or logged; request logs say `Bearer [REDACTED]`),
-  a spend ledger and a request log. The watchdog `--timeout` defaults to, and
+  `openrouter` and `xai`, and `OPENROUTER_API_KEY` in the environment (read in
+  Python only, never printed or logged; request logs say `Bearer [REDACTED]`).
+  The watchdog `--timeout` defaults to, and
   must be at least, 330 s (`chat()` waits up to 300 s for a reply). Redirects are
   never followed (the key stays on openrouter.ai). Every mock-mode check still applies. In
   addition, `max_tokens` is set so the worst case fits the decision's
-  reservation, and the call is refused when that worst case plus the spend
-  ledger would pass `allowances.stop-at-usd`. That limit can never exceed
+  reservation, and the call is refused when that worst case plus the user's
+  spend ledger (below) would pass `allowances.stop-at-usd`. That limit can never exceed
   `openrouter.py` `STOP_AT_USD` ($4.50) under `HARD_CAP_USD` ($5.00). The
   regression tests for real mode are offline: `tools/test_grok_openrouter.py`
   and `tools/test_grok_review_fixes.py` patch the transport, or the case is
   refused before any request is built.
+- **One spend ledger and one replay ledger per user (break test BT4).** The
+  stop-at and the replay refusal used to hold per `--spend-ledger` /
+  `--ledger` path, which the caller chose: two spend ledgers allowed $4.40 +
+  $4.40, and one decision sent with two replay ledgers went out twice. Real mode
+  now uses only this user's pair, in
+  `<home>/.local/state/holdshort/grok/` (`spend.jsonl` with `.head` and
+  `.lock`; `decisions-used.txt` with `.lock`, `.auth` and `.auth.lock`;
+  default request log `requests.jsonl`). `<home>` comes from the password
+  database, not `$HOME` or `$XDG_STATE_HOME`, so a changed environment cannot
+  give the same user a second ledger; this works on Linux and macOS. The
+  directory is created 0700 and refused when it is a symlink, not owned by the
+  user, or open to group or others; the files are 0600 and never opened
+  through a symlink.
+  - `--spend-ledger` and `--ledger` may be left out in real mode. When given,
+    each must resolve to that same file and must not be a symlink. A ledger
+    file in the directory that is a symlink is refused too. The check runs
+    before any request or process, in the parent and again in the child.
+  - `--request-log` defaults to `requests.jsonl` there and may be any path (it
+    carries no guarantee). The mock keeps a caller-chosen `--ledger` (required
+    there); it spends nothing.
+  - `openrouter_run_policy.py` reads the same spend ledger for the allowance
+    (`--spend-ledger` optional, and must be that file when given).
+  - Limits: a direct caller of `openrouter.chat()` that passes another file is
+    not stopped (dispatch and the run-policy generator are the callers here);
+    deleting the per-user ledger together with its `.head` resets it; another OS
+    user has their own ledger. The OpenRouter key's own limit stays the global
+    backstop.
+  - Tests set `openrouter.TEST_STATE_ROOT` in-process (the subprocess cases
+    start `dispatch.py` through a small launcher that sets it), so they never
+    touch the user's state. No flag or environment variable reaches it.
 - **Hardening after the PR #186 review:**
   - **Child authorization.** The send child accepts only
     `--send-child <auth.json>` issued by a dispatching parent. The parent
     writes the payload, the price and the authorization into a private 0700
     directory (files `O_EXCL`, 0600) and records the authorization in
-    `<ledger>.auth`. The child opens everything with no-follow, consumes the
+    `<replay ledger>.auth`. The child opens everything with no-follow, consumes the
     authorization once (it expires after 10 min), and then re-verifies
     everything itself:
     - it reloads brief, policy and decision and checks their file hashes;
@@ -127,7 +157,7 @@ opt-in OpenRouter real mode described below.
   profile. A policy that lists one profile id twice blocks at Gate 1. Paths are checked lexically
   against the declared workspace (absolute, `..` and `~` paths are refused;
   symlinks are not resolved). The replay ledger is a local file, not a shared
-  store.
+  store: real mode's is per OS user on one machine, the mock's is per path.
 
 ## Responsibilities
 

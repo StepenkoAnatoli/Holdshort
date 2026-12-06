@@ -66,6 +66,13 @@ does not have. That HMAC is defence in depth (the trust anchor is that the recor
 running no candidate code), not the reason a forgery fails. The grader decides from that record, never from
 an exit code. No record, or an executor that never started, is `invalid-run`; a candidate that crashes,
 exits, times out or is killed for a forbidden system call fails its remaining tests (`model-failure`).
+PROTOCOL-66 v9 (break test F3 of PR #188): the runner also writes authenticated progress records (same key and
+nonce) before each test class, before and after each test, and when it records a protocol violation. A hidden test
+doing C work on candidate data (assertCountEqual on ints crafted to share one hash value) can stall the runner past
+its alarm; a runner that then produces no final record is a `model-failure` (the running test `timeout`, the later
+ones `not-run`) once a test class or test has begun, a `security-failure` if a violation was recorded first, and
+still `invalid-run` if it stopped before any test began. Trade-off: a genuine runner fault during a test now counts
+against the model; the reference-solution validator (every reference must pass) is what catches such faults.
 If bwrap or seccomp is unavailable the result is `invalid-run` (fail closed); there is no fallback.
 """
 from __future__ import annotations
@@ -1424,6 +1431,9 @@ class Channel:
 
     def violation(self, why):
         self.violations.append(str(why)[:200])
+        # break test F3 of PR #188 (PROTOCOL-66 v9): the host learns of the violation at once, so a runner that
+        # is stalled afterwards (no final record) is still a security-failure, never a model-failure
+        _progress("violation", why=str(why)[:200])
         raise ExecutorProtocol(str(why)[:200])
 
     def check(self):
@@ -1725,13 +1735,34 @@ _hg.__doc__ = "Trusted grading helpers available to hidden tests (they run in th
 sys.modules["holdshort_grade"] = _hg
 
 
-def _emit(body):
-    payload = dumps({"kind": "final", "nonce": NONCE, **body})
+def _record(kind, body):
+    payload = dumps({"kind": kind, "nonce": NONCE, **body})
     m = MAC.copy()
     m.update(payload.encode())
     data = ("\n@@HOLDSHORT-GRADE@@" + payload + "|" + m.hexdigest() + "\n").encode()
-    while data:
-        data = data[os.write(OUT_FD, data):]
+    # the alarm is held while a record is written, so a record is never cut in half (a cut record fails its MAC)
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM,))
+    try:
+        while data:
+            data = data[os.write(OUT_FD, data):]
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+def _emit(body):
+    _record("final", body)
+
+
+_PROGRESS_SEQ = [0]
+
+
+def _progress(event, **body):
+    """Break test F3 of PR #188 (PROTOCOL-66 v9): an authenticated progress record (same key and nonce as the final
+    record). Hidden tests can do C work on candidate data (assertCountEqual / set() / sorted() on values crafted to
+    collide) that the alarm cannot interrupt; when the host then kills the runner, these records tell it the test
+    run had begun (model-failure, timeout) or that a protocol violation was recorded (security-failure)."""
+    _PROGRESS_SEQ[0] += 1
+    _record("progress", {"seq": _PROGRESS_SEQ[0], "event": event, **body})
 
 
 def _on_alarm(signum, frame):
@@ -1743,6 +1774,14 @@ def main():
     outcomes, import_errors = {}, {}
 
     class Collector(unittest.TestResult):
+        def startTest(self, test):
+            _progress("start", test=test.id())
+            super().startTest(test)
+
+        def stopTest(self, test):
+            super().stopTest(test)
+            _progress("end", test=test.id(), outcome=outcomes.get(test.id()))
+
         def _set(self, test, outcome):
             tid = test.id()
             prev = outcomes.get(tid)
@@ -1808,6 +1847,7 @@ def main():
         loader = unittest.TestLoader()
         for cls in classes:
             try:
+                _progress("class", test=cls.__module__ + "." + cls.__qualname__)   # covers setUpModule / setUpClass
                 loader.loadTestsFromTestCase(cls).run(result)
             except RunnerTimeout:
                 pass
@@ -2145,9 +2185,46 @@ def expected_test_ids(tests: list[tuple[str, str]]) -> set[str] | None:
     return ids
 
 
+def _unfinished(base: dict, progress: list[dict], expected: set[str], why: str) -> dict | None:
+    """PROTOCOL-66 v9 (break test F3 of PR #188): the runner produced no final record. Decided from its authenticated
+    progress records: a recorded protocol violation is a security-failure; a test run that had begun (a test class
+    or a test started) is a model-failure, the running test `timeout` and the tests after it `not-run`: hidden tests
+    are validated against their reference solutions, so a stall in C code the alarm cannot interrupt is taken to
+    come from the candidate data the test is working on. None (invalid-run) when the runner stopped before any test
+    began."""
+    violations, done, current, began = [], {}, None, False
+    for rec in progress:
+        ev, tid = rec.get("event"), rec.get("test")
+        if ev == "violation":
+            violations.append(str(rec.get("why"))[:200])
+        elif ev == "class":
+            began, current = True, None
+        elif ev == "start" and isinstance(tid, str):
+            began, current = True, tid
+        elif ev == "end" and isinstance(tid, str):
+            out = rec.get("outcome")
+            done[tid] = out if isinstance(out, str) else "?"
+            if current == tid:
+                current = None
+    if violations:
+        return {**base, "violations": violations, "outcome": "security-failure",
+                "detail": f"the candidate process broke the grading protocol, then {why}: " + "; ".join(violations[:3])}
+    if not began:
+        return None
+    tests = {t: done[t] for t in done if t in expected}
+    if current is not None and current in expected:
+        tests[current] = "timeout"
+    for t in expected:
+        tests.setdefault(t, "not-run")
+    where = f"while {current.split('.')[-1]} was running" if current else "in a test fixture between tests"
+    return {**base, "tests": tests, "outcome": "model-failure",
+            "detail": f"timeout: {why} {where} (candidate data in play; PROTOCOL-66 v9)"}
+
+
 def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
     base = {"tests": {}, "violations": [], "seconds": round(r["seconds"], 3)}
     fin = None
+    progress = []
     for line in r["stdout"].splitlines():
         if not line.startswith(MARK):
             continue
@@ -2158,10 +2235,17 @@ def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
             rec = json.loads(payload)
         except ValueError:
             continue
-        if rec.get("nonce") == nonce and rec.get("kind") == "final" and fin is None:
+        if not isinstance(rec, dict) or rec.get("nonce") != nonce:
+            continue
+        if rec.get("kind") == "final" and fin is None:
             fin = rec
+        elif rec.get("kind") == "progress" and fin is None:
+            progress.append(rec)
     if fin is None:
         why = "the trusted runner did not finish" if r["runner_hung"] else f"the trusted runner failed (rc {r['runner_rc']})"
+        decided = _unfinished(base, progress, expected or set(), why)
+        if decided is not None:
+            return decided
         return {**base, "outcome": "invalid-run", "detail": f"{why}: {r['stderr'].strip()[-300:]}"}
     if not fin.get("started"):
         return {**base, "outcome": "invalid-run",
