@@ -200,6 +200,15 @@ def real_paths_problem(args):
     args.spend_ledger, args.ledger = spend, used
     if args.request_log is None:
         args.request_log = spend.parent / OR.REQUEST_LOG_NAME
+    # the request log is appended to after the reservation; a protected state file there corrupts the ledger after a
+    # paid call (GPT review of e0d53ff, M1). Compared resolved, so another spelling or a symlink is caught too.
+    protected = [spend, spend.with_name(spend.name + ".head"), spend.with_name(spend.name + ".lock"), used,
+                 used.with_name(used.name + ".lock"), used.with_name(used.name + ".auth"),
+                 used.with_name(used.name + ".auth.lock")]
+    log_real = os.path.realpath(args.request_log)
+    if any(log_real == os.path.realpath(f) for f in protected):
+        return (f"the request log {args.request_log} is a protected state file (spend ledger, head, lock, replay or "
+                "authorization ledger); give it a separate file")
     return OR.own_file_problem(Path(args.request_log))
 
 
