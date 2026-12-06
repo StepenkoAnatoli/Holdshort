@@ -311,19 +311,42 @@ def main() -> int:
     assert "HIDDEN" not in summ and "t1" in summ, summ
     say("[4c] summarize_calibration.py drops detail/want/got (checked with planted marker strings)")
 
-    # a calibration-first machine: calibrate66.py takes any --ledger and locked() creates the directory with the default
-    # mode, which dispatch/run-policy then refuse. Shown so the runbook's "create the state directory first" step is evidenced.
-    hazard_root = work / "hazard-root"
-    hazard_root.mkdir(exist_ok=True)
-    HZ = load("rh_hazard_or", "openrouter.py")
-    HZ.TEST_STATE_ROOT = hazard_root
-    with HZ.locked(HZ.spend_ledger_path()):
-        pass
-    mode = oct(os.stat(HZ.state_dir()).st_mode & 0o777)
-    _, why_hz = HZ.spend_ledger_problem()
-    say(f"[4d] state dir first created by a ledger lock: mode {mode}; dispatch/run-policy then say: {str(why_hz).replace(str(hazard_root), '<root>')[:120]}")
-    os.chmod(HZ.state_dir(), 0o700)
-    say(f"     after chmod 700: {'usable' if HZ.spend_ledger_problem()[1] is None else 'still refused'}")
+    # first use of the per-user state directory (the check that found the 0755 problem on #188 at 70c6ba3). On a fresh root,
+    # the calibration's own order (spend_ledger_problem, then reserve/settle) and chat()'s order (reserve first) must leave
+    # the directory 0700 and acceptable to dispatch / the run-policy generator. A READER first (spent_usd on a fresh root)
+    # is reported, not asserted: no real flow does it, but locked() would still create the directory with the default mode.
+    def first_use(label, touch):
+        root = work / ("firstuse-" + label)
+        root.mkdir(exist_ok=True)
+        m = load("rh_firstuse_" + label, "openrouter.py")
+        m.TEST_STATE_ROOT = root
+        touch(m)
+        d = m.state_dir()
+        return oct(os.stat(d).st_mode & 0o777), m.spend_ledger_problem()[1] is None
+
+    def calib_order(m):
+        m.spend_ledger_problem(None)
+        cid = m.reserve(m.spend_ledger_path(), 1000, 4.5, {})
+        m.settle(m.spend_ledger_path(), cid, 500, {})
+
+    def chat_order(m):
+        cid = m.reserve(m.spend_ledger_path(), 1000, 4.5, {})
+        m.settle(m.spend_ledger_path(), cid, 500, {})
+
+    ca, cb, cr = first_use("calib", calib_order), first_use("chat", chat_order), first_use("reader", lambda m: m.spent_usd(m.spend_ledger_path()))
+    say(f"[4d] first use of a fresh per-user state dir: calibration order {ca[0]}, accepted={ca[1]}; chat() first {cb[0]}, accepted={cb[1]}; "
+        f"a ledger reader first {cr[0]}, accepted={cr[1]} (reported only)")
+    assert ca == ("0o700", True) and cb == ("0o700", True), (ca, cb)
+    other = work / "other-spend.jsonl"
+    m2 = load("rh_otherpath", "openrouter.py")
+    m2.TEST_STATE_ROOT = work / "firstuse-other"
+    try:
+        m2.reserve(other, 1000, 4.5, {})
+        refused = False
+    except m2.LedgerError:
+        refused = True
+    say(f"     reserve() on another path refused: {refused}; state dir created by that refusal: {m2.state_dir().exists()}")
+    assert refused and not m2.state_dir().exists()
 
     # ---- 5. dispatch --real-openrouter (patched transport, patched live price check), like test_grok_review_fixes
     D = load("rh_dispatch", "dispatch.py")

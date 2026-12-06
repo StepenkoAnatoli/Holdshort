@@ -1,4 +1,4 @@
-# Offline rehearsal transcript, 2026-12-06, on the merge of #188's v9 head 70c6ba3 into test/holdshort-readiness. No network, no key, no paid call.
+# Offline rehearsal transcript, 2026-12-06, on the merge of #188's head 5219f8d (review 8, per-user calibration ledger, v9 re-pinned) into test/holdshort-readiness. No network, no key, no paid call.
 # Command: env -u OPENROUTER_API_KEY python3 docs/evidence/grok-openrouter/readiness/rehearse_offline.py
 # The 'model' is a hand-written canned reply; prices are a slice of the free key-less GET /models payloads; the per-user ledger directory is redirected to a temp root in-process.
 work dir: <work>
@@ -12,18 +12,18 @@ work dir: <work>
       Route:             delegate
       Profile:           openrouter-x-ai-grok-4.20 (xai/x-ai/grok-4.20)
       Reservations:      $0.080000 conservative all-in bound (tokens x max rate + delegate overhead)
-      Decision:          e1c0e14e39ac051cba1721202e7d776acea301a23f031decf09383bd473840f5 (route.py sends nothing; hosts/grok/dispatch.py sends only on this decision: the loopback mock by default, OpenRouter only with --real-openrouter)
+      Decision:          0d0017db7aed9f9fbd4ad127ab99d93383c9aea2bfeaf52d883b678a967ed24d (route.py sends nothing; hosts/grok/dispatch.py sends only on this decision: the loopback mock by default, OpenRouter only with --real-openrouter)
         openrouter-x-ai-grok-4.20: eligible, all-in $0.080000
         openrouter-x-ai-grok-4.7: eligible, all-in $0.192000
 [4] smoke_one_call.py: dry run rc=0 (no request), --go rc=0; plan: model x-ai/grok-4.20 (xAI endpoints only), max_tokens 1000, prompt upper bound 2119, bound price $2.5/$5.0 per MTok (x1.25 margin), worst case $0.012872, ledger spent $0.000000, stop-at $0.100000
 [4b] key_usage.py snapshot keeps numbers only: ['limit-remaining-usd', 'limit-usd', 'taken-at', 'usage-daily-usd', 'usage-usd']
 [4c] summarize_calibration.py drops detail/want/got (checked with planted marker strings)
-[4d] state dir first created by a ledger lock: mode 0o755; dispatch/run-policy then say: per-user state directory unusable: <root>/holdshort/grok is not private (mode 755; chmod 700 it); real mode fails closed
-     after chmod 700: usable
+[4d] first use of a fresh per-user state dir: calibration order 0o700, accepted=True; chat() first 0o700, accepted=True; a ledger reader first 0o755, accepted=False (reported only)
+     reserve() on another path refused: True; state dir created by that refusal: False
 [5] dispatch.py --real-openrouter rc=0, transport saw 1 request(s) to ['https://openrouter.ai/api/v1/chat/completions']
-      Dispatching decision e1c0e14e39ac051cba1721202e7d776acea301a23f031decf09383bd473840f5 for txn-report to https://openrouter.ai/api/v1 (REAL, model x-ai/grok-4.20, provider xAI only; max_tokens 10934 (prompt upper bound 3731); worst case $0.079997 (prices x1.25) within the reservation $0.080000; spent so far $0.000500)
+      Dispatching decision 0d0017db7aed9f9fbd4ad127ab99d93383c9aea2bfeaf52d883b678a967ed24d for txn-report to https://openrouter.ai/api/v1 (REAL, model x-ai/grok-4.20, provider xAI only; max_tokens 10934 (prompt upper bound 3731); worst case $0.079997 (prices x1.25) within the reservation $0.080000; spent so far $0.000500)
       Response (REAL OpenRouter): HTTP 200, model x-ai/grok-4.20, provider xAI, identity ok, tokens 788+7787 (reasoning 6544), cost $0.040905 (tokens x bound price (usage.cost was lower)); content 2042 chars -> <work>/state/response-content.txt
-    replay of the same decision: rc=3; REFUSED: decision e1c0e14e39ac051cba1721202e7d776acea301a23f031decf09383bd473840f5 was already used (replay refused); requests still 1
+    replay of the same decision: rc=3; REFUSED: decision 0d0017db7aed9f9fbd4ad127ab99d93383c9aea2bfeaf52d883b678a967ed24d was already used (replay refused); requests still 1
     no key in the environment: rc=3; REFUSED: OPENROUTER_API_KEY is not set; requests still 1
     spend ledger (shared by the smoke call and the dispatch) total $0.041405; entries 4
 [6] apply_files.py rc=0: written:   txncli/__init__.py; written:   txncli/report.py; written:   txncli/__main__.py; written:   tests/test_txncli.py

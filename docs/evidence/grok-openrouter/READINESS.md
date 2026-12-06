@@ -1,11 +1,11 @@
 # Readiness runbook: paid Grok / OpenRouter runs
 
 Prepared 2026-12-06 on branch `test/holdshort-readiness`. First written against `44599894` (#188 at protocol v8); **updated for
-`70c6ba3`** (#188 with F3, protocol **v9**, and the per-user spend and replay ledgers of BT4), merged into this branch.
-The stack is still moving (F3 round 2, the owner's review 8 with a provider key-limit check via `GET /key`, run-policy hashing of the real files).
-**Before any paid step, re-read this runbook against the head actually being run**: the commands below and the v9 notes in section 1 are for `70c6ba3`,
+`5219f8d`** (#188 with F3, protocol **v9**, the per-user spend and replay ledgers of BT4 now also enforced for the calibration, and the owner's review 8: a provider key-limit check via `GET /key`, run-policy hashing of the real files), merged into this branch.
+The stack may still move (F3 round 2, the candidate-interaction marker).
+**Before any paid step, re-read this runbook against the head actually being run**: the commands below and the v9 notes in section 1 are for `5219f8d`,
 and the protocol pin must be read from that head's `hosts/grok/calibrate66.py` (`PROTOCOL_66_SHA256`), never copied from a document.
-**No paid call has been made by this session.** Everything here was rehearsed offline on the v9 head ([`readiness/rehearsal-v9-2026-12-06.txt`](readiness/rehearsal-v9-2026-12-06.txt)).
+**No paid call has been made by this session.** Everything here was rehearsed offline on that head ([`readiness/rehearsal-5219f8d-2026-12-06.txt`](readiness/rehearsal-5219f8d-2026-12-06.txt)).
 A paid step runs only after the owner's explicit go for that step and its budget, each time.
 
 Reading order: [what a real run needs](#1-what-a-real-run-needs) → [the three paid steps](#2-the-paid-steps) →
@@ -15,12 +15,12 @@ Reading order: [what a real run needs](#1-what-a-real-run-needs) → [the three 
 
 | thing | detail |
 |---|---|
-| code | this branch (= #188's head `70c6ba3` plus `docs/` only). Run from a checkout of it, or of whatever newer head the owner approves. |
+| code | this branch (= #188's head `5219f8d` plus `docs/` only). Run from a checkout of it, or of whatever newer head the owner approves. |
 | sandbox | `apt-get install -y bubblewrap`. `run_checks.py` and the calibration grader run **only** inside bubblewrap; without it they refuse. Checked here: `sandbox_status() == (True, '')`. |
 | key | `OPENROUTER_API_KEY` in the environment of the process. Read in Python only; never printed, logged, or put in argv or a URL. Request logs say `Bearer [REDACTED]`. |
 | network | `hosts/grok/openrouter.py` bypasses any HTTP proxy and never follows a redirect. Checked here: a direct, key-less `GET /models` answered (464 models, 0.2 s). |
-| spend and replay ledgers | **One pair per user (BT4, fixed in the merged head).** Real mode uses only `<home>/.local/state/holdshort/grok/spend.jsonl` (with `.head`, `.lock`) and `decisions-used.txt` there; `<home>` is the password-database home, not `$HOME`. `dispatch.py --real-openrouter` and `openrouter_run_policy.py` take `--spend-ledger` / `--ledger` only as optional and refuse any other path or a symlink. The directory must be 0700 and the files 0600. The $4.50 stop-at therefore counts every step on that machine. A new machine or user is a new ledger; the key's own limit stays the global backstop. **Create the directory before anything else** (see section 0). |
-| key limit | The owner's review 8 adds a provider key-limit check via `GET /key`, which the operator must set in the OpenRouter account. Not in the merged head yet; when it is, set the key's limit before (a)/(b)/(c). |
+| spend and replay ledgers | **One pair per user (BT4, fixed in the merged head).** Real mode uses only `<home>/.local/state/holdshort/grok/spend.jsonl` (with `.head`, `.lock`) and `decisions-used.txt` there; `<home>` is the password-database home, not `$HOME`. `dispatch.py --real-openrouter` and `openrouter_run_policy.py` take `--spend-ledger` / `--ledger` only as optional and refuse any other path or a symlink. The directory is created 0700 and the files 0600 by whichever step touches it first: the calibration (`--ledger` is optional now and any other path or a symlink is refused before the provider check, prices or any request), `reserve()`/`settle()` themselves (so `chat()` and every writer), dispatch and the policy generator. The $4.50 stop-at therefore counts every step on that machine. A new machine or OS user is a new ledger, and deleting the ledger together with its `.head` resets it; the key's own limit stays the external backstop. |
+| key limit | **Review 8 (merged): a paid calibration starts only if `GET /key` reports a finite, positive key `limit` and `limit_remaining`**, otherwise it refuses (`GET /key does not report a usable spending limit on the OpenRouter key`) unless started with `--allow-no-provider-limit`, which relies on the local ledger alone and should not be used. The tool only reads what OpenRouter reports; **the owner sets the credit limit on the key in the OpenRouter account first** (see section 0). The result is recorded in `run.json` as `provider-limit-check`. |
 | private folder | `/workspace/holdshort-private/calibration` by default (`--private-dir`). Needed by (c) only. See the rule in 2c. |
 | live prices | Free, key-less `GET /api/v1/models` and `/models/<id>/endpoints`. The bound price is the **dearest** xAI endpoint (the `xai/priority` tier), not the listed price. |
 
@@ -38,7 +38,7 @@ is about 1.9× what OpenRouter bills (run 2: ledger $0.4855 against $0.2603 bill
 real bill is lower than the booked figure.
 
 **Protocol v9 and F3 (what changed for the calibration).** `PROTOCOL-66.json` is now version 9. F3's outcome rule: if the trusted runner produces no final record **after a test class or test has started** (it was stalled on candidate data, for example a set of 300000 ints that all hash to 0), the attempt is a **model-failure**, or a **security-failure** if the candidate had already broken the protocol (an authenticated progress record says so). A runner failure **before any test began** stays `invalid-run`. This matters for cost: such an attempt is now a counted miss, not an `invalid-run` that voids the whole model. The expected cost does not change.
-The pin is `calibrate66.PROTOCOL_66_SHA256`: read it from the head being run, with `grep PROTOCOL_66_SHA256 hosts/grok/calibrate66.py` (on `70c6ba3`: `1d243189…13f4f`). `calibrate66.py` refuses to start if the protocol file or any execution-path file differs from the pin, so a stale runbook cannot start a run on the wrong bytes.
+The pin is `calibrate66.PROTOCOL_66_SHA256`: read it from the head being run, with `grep PROTOCOL_66_SHA256 hosts/grok/calibrate66.py` (on `5219f8d`: `f104b6ea…5666a`; v9 was re-pinned in place when review 8 changed the pinned files, so `1d243189…` from `70c6ba3` is obsolete). `calibrate66.py` refuses to start if the protocol file or any execution-path file differs from the pin, so a stale runbook cannot start a run on the wrong bytes.
 
 Order matters: **(a) → (c) → (b)**. (b) needs the policy that `openrouter_run_policy.py` writes from (c)'s `results.json`, and that generator gives
 the category only to a model labelled `smoke-qualified`. Without (c) there is no honest policy for (b).
@@ -52,17 +52,12 @@ export RUN=/workspace/holdshort-grok-runs/openrouter-run-3     # new folder; kee
 export PRIVATE=/workspace/holdshort-private/calibration        # owner's machine only
 export R=docs/evidence/grok-openrouter/readiness
 mkdir -p $RUN
-# v9 / BT4: the ledgers are this user's one pair; create the directory FIRST so it is 0700 (see the note below)
-python3 - <<'PY'
-import importlib.util as u
-s = u.spec_from_file_location("o", "hosts/grok/openrouter.py"); m = u.module_from_spec(s); s.loader.exec_module(m)
-print("per-user state directory:", m.ensure_state_dir())
-PY
+# v9 / BT4: the per-user ledgers (computed only; the first step that touches them creates the directory 0700)
 export LEDGER="$(python3 -c 'import importlib.util as u;s=u.spec_from_file_location("o","hosts/grok/openrouter.py");m=u.module_from_spec(s);s.loader.exec_module(m);print(m.spend_ledger_path())')"
 export LOG="$(dirname "$LEDGER")/requests.jsonl"
 ```
 
-**Why the directory is created first.** `calibrate66.py` still takes any `--ledger` path and its lock creates missing parent directories with the default mode (0755). A fresh machine whose first paid step is the calibration would leave `<home>/.local/state/holdshort/grok` at 0755, and `dispatch.py` and `openrouter_run_policy.py` then refuse it (`not private (mode 755; chmod 700 it)`). Rehearsed: step [4d] of the transcript. Also pass `--ledger "$LEDGER"` to the calibration, so its spend lands in the one ledger the later steps and the stop-at read; the calibration launcher does not enforce that itself.
+**Do not read the ledger first on a fresh machine.** The state directory is created 0700 by the calibration, by `reserve()`/`settle()` (so any `chat()` call), by dispatch, by the policy generator and by `smoke_one_call.py`. Rehearsed from fresh roots: step [4d] of the transcript (the calibration's order and `chat()` first both give 0700 and are accepted; a request for another path is refused without creating anything). The one way to get a 0755 directory is a ledger **reader** (`spent_usd`, `read_ledger`) touching a fresh root first, because the lock it takes creates the parents with the default mode; no step in this runbook does that, and if it ever happens, `chmod 700 "$(dirname "$LEDGER")"`.
 
 ### 0. Free checks before any paid step (no key needed)
 
@@ -70,8 +65,10 @@ export LOG="$(dirname "$LEDGER")/requests.jsonl"
 env -u OPENROUTER_API_KEY python3 tools/validate_calibration_tasks.py --private-dir $PRIVATE --repeat 3   # owner's machine
 env -u OPENROUTER_API_KEY python3 hosts/grok/openrouter_calibrate.py --validate-only --private-dir $PRIVATE
 ```
-Every reference must pass and every overlay must fail under **protocol v9**. #188 says this has **not** been run on the v7/v8 grader, and v9 changed the grader again (`sandbox_grade.py`, pin `73b35731…`), so it has not been run on this one either. Do not start (c) until it is green. Cost: $0.
-Also free, to see the protocol-pin verdict without starting a run: `python3 -c "import importlib.util as u;s=u.spec_from_file_location('c','hosts/grok/calibrate66.py');m=u.module_from_spec(s);s.loader.exec_module(m);m.verify();print('pin ok')"` (no key, no network; checked here on `70c6ba3`).
+Every reference must pass and every overlay must fail under **protocol v9**. #188 says this has **not** been run on the v7/v8 grader, and v9 changed the grader again (`sandbox_grade.py`), so it has not been run on this one either. Do not start (c) until it is green. Cost: $0.
+
+**Set the key's credit limit first (the owner, in the OpenRouter account).** The calibration refuses to start without a finite, positive `limit` and `limit_remaining` on the key. Choose a limit above the key's current usage by at least the budget of the step about to run plus a margin, because a limit that is reached ends the run early: for (c) at `--budget-usd 2.50`, usage now plus about $3. The key in runs 1 and 2 reported a limit of $25, so it already satisfies the check, but a tighter limit is a real external ceiling, which the local ledger is not (deleting it with its `.head` resets it). After the owner's go, `python3 $R/key_usage.py --out $RUN/key-before.json` shows `limit-usd` and `limit-remaining-usd` (free; numbers only) so the owner can see what the check will see.
+Also free, to see the protocol-pin verdict without starting a run: `python3 -c "import importlib.util as u;s=u.spec_from_file_location('c','hosts/grok/calibrate66.py');m=u.module_from_spec(s);s.loader.exec_module(m);m.verify();print('pin ok')"` (no key, no network; checked here on `5219f8d`).
 
 ### (a) One-call transport smoke test
 
@@ -107,12 +104,12 @@ A `SMOKE FAIL` with status 200 and an empty reply usually means reasoning used a
 |---|---|
 | go needed | yes: "go for step (c), budget $2.50" |
 | **where** | **The owner's machine**, where the private folder lives. The hidden tests must never be sent to a model or chat that is not an approved contestant, Claude sessions included. A Claude session therefore never attaches that folder, never reads `$RUN/calibration/results.json`, `replies/` or `requests.jsonl` (grader `detail` strings can quote hidden assertions), and never gets the folder pasted into it. The grader sends the model only the public prompt. |
-| command | `python3 hosts/grok/calibrate66.py --models x-ai/grok-4.20 --private-dir $PRIVATE --out $RUN/calibration --ledger "$LEDGER" --request-log "$LOG" --budget-usd 2.50` |
+| command | `python3 hosts/grok/calibrate66.py --models x-ai/grok-4.20 --private-dir $PRIVATE --out $RUN/calibration --request-log "$LOG" --budget-usd 2.50` (no `--ledger`: it defaults to the per-user ledger) |
 | why one model | (b) needs only one `smoke-qualified` profile, and the router picks the cheaper one. Adding `x-ai/grok-4.7` roughly doubles the bill and shares the same $2.50 budget, so a second model would starve. |
 | calls | 1 headroom probe (`max_tokens` 2000) + 66 first attempts + 12 repeats, each `max_tokens` 6000, `temperature` 0, `reasoning.effort` low |
 | worst case | **≤ the `--budget-usd` you pass, $2.50 booked, and so ≤ $2.50 billed**, and never above $4.50 on the whole ledger. A call is reserved at its own worst case first: the probe $0.158, a typical attempt about $0.052 (prompt bound 4500, 6000 tokens, $2.50/$5.00 × 1.25). The run stops with `STOP:` when `spent + next worst case` would pass the budget; the result is then `incomplete`, labelled `not-qualified`, and the money is spent. |
 | expected | **billed about $0.35 to $1.00** (point guess $0.60); **booked about $0.65 to $1.90**. Basis: run 2 booked an average of $0.0074 per small grok-4.20 task call and $0.0593 for the probe (billed about 0.54 of that); the 66 tasks are bigger (multi-file, regression), so 1.5 to 3× the old per-call figure is assumed. Treat as ±2×. |
-| pin check | `calibrate66.py` verifies `PROTOCOL-66.json` against its pinned sha256 and every execution-path file before any request. Rehearsed: it fails closed at the task store, before any ledger or price fetch, when the private folder is missing. |
+| pin and limit checks | `calibrate66.py` verifies `PROTOCOL-66.json` against its pinned sha256 and every execution-path file before any request, then the per-user ledger, then the key limit (above). Rehearsed: it fails closed at the task store, before any ledger or price fetch, when the private folder is missing. |
 | key usage | `python3 $R/key_usage.py --out $RUN/key-before-c.json` before; `key-after-c.json` after (numbers only). |
 | evidence to save | `python3 $R/summarize_calibration.py $RUN/calibration/results.json > calibration-summary.json` (labels, counts, task ids with outcome class, cost, hashes; **no** `detail`, replies or prompts). Share only that file, plus `protocol.json` and `run.json` sha256 values, the stdout log lines and the ledger. Keep `results.json`, `replies/`, `requests.jsonl` private; record their sha256. |
 | F3 | Under v9 a runner stall on candidate data after a test began is scored a model-failure (or security-failure), not `invalid-run`. Read `invalid-attempts` in the summary: any remaining `invalid-run` means a provider, sandbox or runner failure before a test began, and the run is not a model result. |
@@ -124,7 +121,7 @@ A `SMOKE FAIL` with status 200 and an empty reply usually means reasoning used a
 |---|---|
 | go needed | yes: "go for step (b), budget $0.08" (grok-4.20) |
 | where | Where the ledger and `results.json` are: the owner's machine (recommended). The generator reads `results.json`, which carries grader `detail` text, so a Claude session must not receive it. To dispatch from a Claude session instead, the owner generates `policy.json` locally and, **on the Claude session's machine, the per-user ledger there is a different ledger**: copying `spend.jsonl` and `.head` into that user's state directory (0700, files 0600) keeps the $4.50 stop-at counting earlier spend, otherwise only that machine's spend counts. None of these files holds hidden material or a key. The policy's price snapshot must be under 24 h old at dispatch, and `workspaces` must match the brief's workspace string exactly. |
-| 1. policy (free: key-less price GET) | `python3 hosts/grok/openrouter_run_policy.py --calibration $RUN/calibration --workspace $RUN/txn-workspace --tasks txn-report --actor "<owner>" --granted "<the owner's grant, verbatim>" --provenance "<where it was given>" --out $RUN/policy.json` |
+| 1. policy (free: key-less price GET; hashes the real files, review 8) | `python3 hosts/grok/openrouter_run_policy.py --calibration $RUN/calibration --workspace $RUN/txn-workspace --tasks txn-report --actor "<owner>" --granted "<the owner's grant, verbatim>" --provenance "<where it was given>" --out $RUN/policy.json` |
 | 2. brief (free) | `python3 $R/make_txn_brief.py --workspace $RUN/txn-workspace --out $RUN/brief.json`. Write it **after** (c) finished: its `now` must follow the profile's `qualified-at`. Its `now` and `deadline` must be live, because `dispatch.py` judges the real clock. |
 | 3. route (free) | `python3 hosts/grok/route.py --policy $RUN/policy.json --brief $RUN/brief.json --decision-out $RUN/decision.json`. Expect `Route: delegate`, `Profile: openrouter-x-ai-grok-4.20`, `Reservations: $0.080000`. |
 | 4. paid call | `OPENROUTER_API_KEY=… python3 hosts/grok/dispatch.py --real-openrouter --base-url https://openrouter.ai/api/v1 --brief $RUN/brief.json --policy $RUN/policy.json --decision $RUN/decision.json --state-dir $RUN/state` (no `--ledger`, `--spend-ledger` or `--request-log`: real mode uses the per-user files; a different path is refused) |
@@ -165,10 +162,11 @@ Verdict: **PASS**, with these things learned (the first three were my own brief'
 2. **`requiredTools` must be empty.** The generated profiles are text-only (`tools: []`); `["bash","edit"]` blocks at Gate 2.
 3. **The brief's `now` must be later than the calibration's `finished-at`.** That timestamp becomes the profile's `qualified-at`; an earlier `now` blocks at Gate 2 as a stale fingerprint. Write the brief after (c).
 4. **(b) depends on (c)** (see section 1). There is no supported way to a real policy without a measured `smoke-qualified` result.
-5. **The README in PR #189 is behind the code.** It cites protocol version 7 (`c1c990fa…`). The code was at version 8 (launcher pin `d8ceb9e8…`) when this runbook was first written and is at **version 9** on `70c6ba3` (launcher pin `1d243189…`), and will move again. Quote the pinned value from `calibrate66.py` of the head being run, in any new evidence.
+5. **The README in PR #189 is behind the code.** It cites protocol version 7 (`c1c990fa…`). The code was at version 8 (launcher pin `d8ceb9e8…`) when this runbook was first written and is at **version 9** on `5219f8d` (launcher pin `f104b6ea…`; it was `1d243189…` at `70c6ba3`, re-pinned in place), and may move again. Quote the pinned value from `calibrate66.py` of the head being run, in any new evidence.
 6. **The reconstructed brief reproduces run 1's decision bounds exactly** ($0.080000 for grok-4.20, $0.192000 for grok-4.7), which supports the reconstruction. The original brief's objective text and CSV were not in the evidence (they stayed on the operator's machine); `make_txn_brief.py` writes both to fit the two recorded acceptance checks, so its brief hash differs from run 1's.
 7. **The ledger books about 1.9× the bill.** The stop-at therefore bites earlier than the real spend; a calibration budget of $2.50 booked is roughly $1.3 billed.
-8. **BT4 and the calibration (found while updating for v9).** Real dispatch and the policy generator now refuse any ledger but the per-user one, but `calibrate66.py` / `openrouter_calibrate.py` were not changed: they take any `--ledger`, so a calibration run with another path would not count towards the one $4.50 stop-at, and one run on a fresh machine creates the state directory 0755, which then blocks (b). The runbook creates the directory first and passes the per-user ledger to the calibration; the code would be safer if the calibration enforced the same.
-9. **Not rehearsed offline, by design:** the private-folder validator and the 66-task calibration (no private material here), a real provider reply, and `GET /key`.
+8. **BT4 and the calibration: found at `70c6ba3`, fixed in `5219f8d`.** At `70c6ba3` the calibration accepted any `--ledger` and its lock created the state directory 0755, which dispatch and the policy generator then refused. At `5219f8d` the calibration defaults to, and accepts only, the per-user ledger, and `reserve()`/`settle()` refuse any other path before anything is created. Re-checked from fresh state roots (transcript step [4d]): 0700 and accepted for the calibration's order and for `chat()` first. **Residual:** a ledger *reader* touching a fresh root first (for example `spent_usd`) still creates it 0755; no flow here does that.
+9. **Review 8 in the rehearsal.** The policy generator now hashes the real execution-path files independently and runs `openrouter.py` from the bytes it checked; the rehearsal's synthetic calibration carries the real pins, and the generator accepted them. Do not edit anything under `hosts/grok/` between the calibration and the policy generator: the pins would no longer match and it refuses. The key-limit check runs on `GET /key` and so was not rehearsed (it needs the key); `provider_limit_problem` refuses an error, no limit, or a non-number.
+10. **Not rehearsed offline, by design:** the private-folder validator and the 66-task calibration (no private material here), a real provider reply, and `GET /key`.
 
-Files in [`readiness/`](readiness/): `rehearse_offline.py` (the rehearsal, v9: per-user ledger redirected to a temp root in-process), `make_txn_brief.py`, `smoke_one_call.py`, `key_usage.py`, `summarize_calibration.py`, `rehearsal-v9-2026-12-06.txt` (its transcript).
+Files in [`readiness/`](readiness/): `rehearse_offline.py` (the rehearsal, v9: per-user ledger redirected to a temp root in-process), `make_txn_brief.py`, `smoke_one_call.py`, `key_usage.py`, `summarize_calibration.py`, `rehearsal-5219f8d-2026-12-06.txt` (its transcript).
