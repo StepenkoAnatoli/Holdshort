@@ -113,6 +113,9 @@ opt-in OpenRouter real mode described below.
       requested one, missing `usage`, missing or invalid `prompt_tokens` /
       `completion_tokens`, or an invalid `usage.cost` books the reservation's
       worst-case amount, even when `usage.cost` reports a higher amount.
+      Exception: an error `chat()` does not catch (a `RecursionError` from
+      a deeply nested body, a `MemoryError`) escapes before settlement and
+      leaves the reservation unsettled; it still counts at its worst case.
     - Otherwise the cost is the larger of `usage.cost` and tokens × price
       (tokens × price alone when there is no `usage.cost`). The output
       tokens are `completion_tokens`, and a `reasoning_tokens` larger than

@@ -191,11 +191,18 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertEqual(booked({"prompt_tokens": 100, "completion_tokens": 200, "cost": 1.0}), 1_000_000)
         self.assertEqual(booked({"prompt_tokens": 100, "completion_tokens": 200, "cost": 0}), 3300)
         # H3: any status other than 200, and a body that is not a JSON object, book the worst case
-        self.assertEqual(orm.settlement(201, {"usage": {"prompt_tokens": 1, "completion_tokens": 1}},
-                                        price, worst, 100, True)[0], worst)
+        ok_usage = {"usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+        self.assertNotEqual(orm.settlement(200, ok_usage, price, worst, 100, True)[0], worst)  # control
+        for status in (201, 500, "200", None):  # None is chat()'s transport-error status (break test of 556b8c6, H3)
+            self.assertEqual(orm.settlement(status, ok_usage, price, worst, 100, True)[0], worst, status)
         self.assertEqual(orm.settlement(200, [1], price, worst, 100, True)[0], worst)
         self.assertIn("any status other than 200", readme)
         self.assertIn("a reply that is not a JSON object", readme)
+        # break test of 556b8c6 (H1): json.loads of a deeply nested body raises RecursionError, which chat()
+        # does not catch, so that reply is never settled; the README must say so rather than claim "books"
+        with self.assertRaises(RecursionError):
+            json.loads("[" * 200000)
+        self.assertIn("leaves the reservation unsettled", readme)
         for usage in ({}, {"prompt_tokens": 100}, {"prompt_tokens": -1, "completion_tokens": 1},
                       {"prompt_tokens": 1, "completion_tokens": 1, "cost": "x"}):
             self.assertEqual(booked(usage), worst, usage)
