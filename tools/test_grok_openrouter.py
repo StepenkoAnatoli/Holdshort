@@ -417,6 +417,7 @@ class RealDispatch(Base):
         bp = self.write("brief.json", self.brief())
         self.assert_refused(self.run_dispatch(bp, pp, self.write("t.json", dict(dec, profile="other"))), "decision hash does not match")
         self.ledger.write_text(dec["decision-sha256"] + "\n")  # the per-user replay ledger (created by the runs above)
+        os.chmod(self.ledger, 0o600)  # as real mode creates it; a ledger others can read is refused (GPT review F4)
         self.assert_refused(self.run_dispatch(bp, pp, good), f"decision {dec['decision-sha256']} was already used")
 
     def test_p7_secret_in_a_source_file_is_not_sent(self):

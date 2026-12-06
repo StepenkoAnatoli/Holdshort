@@ -9,7 +9,9 @@ A path is written only when it is relative, has no '..' or '~', and is one of th
 permittedEffects or under one ending in '/'. The write itself never follows a symlink: it walks
 from a directory descriptor of the workspace one component at a time with O_NOFOLLOW (creating
 missing directories with mkdir relative to that descriptor), so a symlink swapped in after the
-check fails the open (ELOOP / ENOTDIR) instead of writing outside the workspace.
+check fails the open (ELOOP / ENOTDIR) instead of writing outside the workspace. The data goes to a new
+temporary file renamed over the name, so an existing inode (a hard link to a file outside the workspace) is
+replaced, never truncated or written in place.
 Everything else is listed as discarded. Exit 0 when at least one file was written and none was
 discarded, 1 otherwise.
 """
@@ -74,7 +76,7 @@ def apply(brief: dict, reply: str) -> tuple[list[str], list[tuple[str, str]]]:
 def write_nofollow(ws: Path, rel: str, data: bytes) -> None:
     """Create or replace ws/rel without following any symlink at any component."""
     nofollow = getattr(os, "O_NOFOLLOW", None)
-    if nofollow is None or os.open not in os.supports_dir_fd:
+    if nofollow is None or not {os.open, os.rename, os.stat, os.unlink} <= os.supports_dir_fd:
         raise OSError(0, "no O_NOFOLLOW / dir_fd support on this platform: refusing to write")
     parts = rel.split("/")
     fd = os.open(ws, os.O_RDONLY | os.O_DIRECTORY | nofollow)
@@ -87,15 +89,31 @@ def write_nofollow(ws: Path, rel: str, data: bytes) -> None:
                 nfd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | nofollow, dir_fd=fd)
             os.close(fd)
             fd = nfd
-        ffd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow, 0o644, dir_fd=fd)
+        # a fresh temporary file renamed over the name: an existing inode (a hard link to a file outside the
+        # workspace included) is replaced in this directory, never truncated or written in place (GPT review F3)
+        tmp = f".{parts[-1]}.apply-{os.getpid()}-{os.urandom(8).hex()}"
+        ffd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o644, dir_fd=fd)
         try:
-            if not stat.S_ISREG(os.fstat(ffd).st_mode):
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(ffd, view):]
+                os.fsync(ffd)
+            finally:
+                os.close(ffd)
+            try:
+                st = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                st = None
+            if st is not None and not stat.S_ISREG(st.st_mode):
                 raise OSError(0, "not a regular file")
-            view = memoryview(data)
-            while view:
-                view = view[os.write(ffd, view):]
-        finally:
-            os.close(ffd)
+            os.rename(tmp, parts[-1], src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=fd)
+            except OSError:
+                pass
+            raise
     finally:
         os.close(fd)
 
