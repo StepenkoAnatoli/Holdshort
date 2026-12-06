@@ -182,7 +182,9 @@ class OpenRouterTransport(Base):
 
     def test_o2_cost_falls_back_to_tokens_x_price_then_to_the_worst_case(self):
         r = self.chat(Recorder(payload=ok_payload(cost=None)))
-        self.assertEqual(r["cost-micro"], 700 * 25 // 10 + 900 * 5)  # 1750 + 4500 microdollars
+        # with no usage.cost the 400 reasoning tokens are added on top of the 900 completion tokens (an upper bound
+        # under either billing convention; break test of 5f57d23, H5): 1750 + 6500 microdollars
+        self.assertEqual(r["cost-micro"], 700 * 25 // 10 + (900 + 400) * 5)
         self.assertEqual(r["cost-source"], "tokens x bound price (no usage.cost)")
         r = self.chat(Recorder(error=OSError("connection reset")))
         self.assertIn("kept at worst case", r["cost-source"])
@@ -197,13 +199,13 @@ class OpenRouterTransport(Base):
     def test_o4_the_stop_at_refuses_before_sending(self):
         x = self.OR.reserve(self.ledger, 4499000, 4.5, {})
         self.OR.settle(self.ledger, x, 4499000, {})
-        log_before = self.log.exists()
         rec = Recorder(payload=ok_payload())
         with self.assertRaises(self.OR.BudgetError) as cm:
             self.chat(rec)
         self.assertIn("stop-at $4.50", str(cm.exception))
         self.assertEqual(rec.calls, [])
-        self.assertEqual(self.log.exists(), log_before)
+        # the log is opened before reserving (break test of 5f57d23, H2), so it may now exist, but holds no line
+        self.assertEqual(self.log.read_text(encoding="utf-8") if self.log.exists() else "", "")
         with self.assertRaises(self.OR.BudgetError):  # a policy cannot raise the ceiling
             self.chat(rec, stop_at=50.0)
         self.assertEqual(rec.calls, [])

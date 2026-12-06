@@ -13,7 +13,8 @@ check fails the open (ELOOP / ENOTDIR) instead of writing outside the workspace.
 temporary file renamed over the name, so an existing inode (a hard link to a file outside the workspace) is
 replaced, never truncated or written in place. The workspace path is resolved once and opened from "/" one
 component at a time with O_NOFOLLOW, so a symlinked ancestor swapped after the check cannot redirect a write.
-Everything else is listed as discarded. Exit 0 when at least one file was written and none was
+Everything else is listed as discarded: a header with no parsed block, an END line outside any block (content
+cut short), and a path given more than once (no copy is written). Exit 0 when at least one file was written and none was
 discarded, 1 otherwise.
 """
 from __future__ import annotations
@@ -30,8 +31,29 @@ BLOCK = re.compile(r"^=== FILE: (?P<path>[^\n]+?) ===\n(?P<body>.*?)\n?^=== END 
 MAX_FILE_BYTES = 256 * 1024
 
 
+HEADER = re.compile(r"^=== FILE: (?P<path>.*?)\s*===\s*$", re.M)
+END = re.compile(r"^=== END FILE ===\s*$", re.M)
+
+
 def parse(reply: str) -> list[tuple[str, str]]:
     return [(m.group("path").strip(), m.group("body")) for m in BLOCK.finditer(reply)]
+
+
+def unparsed(reply: str, blocks: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """What the reply holds that parse() did not turn into a block: a header with no block (unterminated, CRLF line
+    ends), or an END line no block used (content cut short by a line equal to the END marker). Listed as discarded,
+    never dropped silently (break test of 5f57d23, H9)."""
+    out = []
+    headers = [m.group("path").strip() or "(no path)" for m in HEADER.finditer(reply)]
+    parsed_paths = [p for p, _ in blocks]
+    for p in parsed_paths:
+        if p in headers:
+            headers.remove(p)
+    out += [(p, "block not parsed (no END FILE line, or not LF line endings)") for p in headers]
+    stray = len(END.findall(reply)) - len(blocks)
+    if stray > 0:
+        out.append(("(reply)", f"{stray} END FILE line(s) outside any block: a block's content may have been cut short"))
+    return out
 
 
 def permitted(path: str, effects: list[str]) -> bool:
@@ -64,7 +86,15 @@ def apply(brief: dict, reply: str) -> tuple[list[str], list[tuple[str, str]]]:
     if not isinstance(effects, list) or not all(isinstance(e, str) for e in effects):
         # a string would be iterated per character, permitting one-letter paths (break test of bfc09fa, H8)
         return [], [(rel, "permittedEffects is not a list of strings") for rel, _ in parse(reply)]
-    for rel, body in parse(reply):
+    blocks = parse(reply)
+    discarded += unparsed(reply, blocks)
+    counts = {}
+    for rel, _ in blocks:
+        counts[rel] = counts.get(rel, 0) + 1
+    for rel, body in blocks:
+        if counts[rel] > 1:  # which copy is meant is ambiguous: none is written
+            discarded.append((rel, "path given more than once in the reply"))
+            continue
         try:
             prob = path_problem(ws, rel, effects)
             if prob is None and len(body.encode("utf-8")) > MAX_FILE_BYTES:
