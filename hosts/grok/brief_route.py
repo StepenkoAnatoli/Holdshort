@@ -110,8 +110,12 @@ def load_json_bounded(path: Path, what: str, max_bytes: int):
         size = path.stat().st_size
         if size > max_bytes:
             raise BriefError(f"{what} exceeds {max_bytes} bytes: {path} ({size} bytes)")
-        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicates,
-                          parse_int=_bounded_int)
+        # read at most max_bytes + 1 from the open file: the file may have grown since stat() (as route.py's policy read)
+        with path.open("rb") as fh:
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise BriefError(f"{what} exceeds {max_bytes} bytes: {path} (it grew after it was measured)")
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_int=_bounded_int)
     except BriefError as exc:
         if str(exc).startswith("integer literal"):
             raise BriefError(f"{what} has an unusable value: {path}: {exc}") from None

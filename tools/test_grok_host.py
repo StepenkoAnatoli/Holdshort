@@ -950,6 +950,28 @@ class BreakTest993(Base):
                 with self.assertRaises(BR.BriefError):
                     BR.validate_brief(b)
 
+    def test_k5_the_brief_loader_reads_no_more_than_its_bound_after_a_stale_stat(self):
+        # H5: the size was checked with stat() and the file then read in full: a file grown in between was loaded
+        import os
+        from unittest import mock
+        b = read("brief-general.json")
+        b["notes"] = "x" * (BR.BRIEF_MAX_BYTES + 10)
+        path = self.write("k5-brief.json", b)
+        real_stat = Path.stat
+
+        def stale(self_, *a, **k):
+            st = real_stat(self_, *a, **k)
+            if self_ == path:
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 10,
+                                       int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
+            return st
+        with mock.patch.object(Path, "stat", stale):
+            with self.assertRaises(BR.BriefError) as cm:
+                BR.load_json_bounded(path, "brief", BR.BRIEF_MAX_BYTES)
+        self.assertIn("exceeds", str(cm.exception))
+        small = self.write("k5-ok.json", read("brief-general.json"))
+        self.assertEqual(BR.load_json_bounded(small, "brief", BR.BRIEF_MAX_BYTES)["taskId"], "general-task")
+
 
 class GptRound2Routing(Base):
     """GPT review round 2 of 8173337 (routing side). Each test failed on 8173337."""
