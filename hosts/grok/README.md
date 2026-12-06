@@ -181,22 +181,33 @@ opt-in OpenRouter real mode described below.
     the only writable path; no network, no `/proc`, cleared environment).
     Without a working sandbox no check runs.
     This is the post-run verification (gates.md Gate 3 after execution;
-    fixture S10). A worker's "tests passed" is never evidence: only what this
-    run observed counts.
-    - It deletes any older or planted `check-N.log` first, then reads the
-      exit code the child recorded in a log written for this run.
-    - For `python3 -m unittest` it also requires `Ran N tests` with N >= 1
-      and a final `OK`. A run of zero tests (filtered by `-k` or none found)
-      is `no-tests`, whatever the exit code: Python 3.12+ exits 5 there,
-      older versions exit 0.
-    - `--outcome-out` writes a spec-v2 §10.3 outcome record:
+    fixture S10). A worker's "tests passed" is never evidence. Each check's
+    verdict is read only from a header the host writes for this run: the exit
+    code, whether it timed out, and for unittest the runner's own record. The
+    run's output is kept in the log but never judged.
+    - **The unittest runner.** `python3 -m unittest …` runs through a runner
+      the host supplies. It gets a per-run nonce on stdin before any test
+      module loads, reports `testsRun` / `wasSuccessful` framed with that
+      nonce on a private copy of stdout, and leaves with `os._exit`. So an
+      `atexit` handler or a printed `Ran 5 tests … OK` cannot forge a pass.
+      Residual: code that deliberately digs the nonce out of the runner's
+      frame could still forge one. In-process evidence cannot be made proof
+      against that, so the diff still needs human review.
+    - **Verdicts.** Zero tests is `no-tests`. A timeout is `timed-out`,
+      which is indeterminate, not failed.
+    - **Where evidence lives.** The state directory and the outcome file
+      must be outside the workspace (exit 2). Logs are created
+      `O_EXCL|O_NOFOLLOW`, after any older or planted log is deleted, and
+      the outcome file is written without following a symlink.
+    - **The outcome record.** `--outcome-out` writes a spec-v2 §10.3
+      record:
       - `accepted` when every check passed;
       - `verification-failed` when any failed;
-      - otherwise `partial`, because §10.3 has no "unverified". This
-        includes checks not run, such as without a sandbox.
-      The record carries the additive `verification` field: `verified`,
-      `failed` or `unverified`. Each check also records its status, test
-      count, log path and log sha256.
+      - otherwise `partial`, because §10.3 has no "unverified".
+      It carries the additive `verification` field: `verified`, `failed` or
+      `unverified`. It requires `--actual-spend`, the dispatch's settled
+      cost, because §10.3 allows a null spend only with an estimate-only
+      basis.
     - `--decision` binds the record to the dispatched decision
       (`decision-sha256`, `brief-fingerprint`, owner profile).
 - **Mock is the default.** `--brief` routing walks Gates 1–5 against a task

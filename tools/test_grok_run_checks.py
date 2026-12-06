@@ -65,10 +65,10 @@ class Base(unittest.TestCase):
         p.write_text(json.dumps(b), encoding="utf-8")
         return p
 
-    def run_checks(self, brief: Path, decision: Path | None = None, env=None):
+    def run_checks(self, brief: Path, decision: Path | None = None, env=None, timeout=60):
         out = self.dir / "outcome.json"
         cmd = [sys.executable, str(RUN_CHECKS), "--brief", str(brief), "--state-dir", str(self.state),
-               "--outcome-out", str(out), "--timeout", "60"]
+               "--outcome-out", str(out), "--timeout", str(timeout), "--actual-spend", "0.0123"]
         if decision is not None:
             cmd += ["--decision", str(decision)]
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env)
@@ -144,42 +144,124 @@ class PostRunVerification(Base):
 
 
 class Judge(Base):
-    """One check's verdict from its log, as the child writes it (sandboxed header, exit line, output)."""
+    """One check's verdict, read only from the header the host writes; the run's own output never counts."""
 
-    def log(self, code, stderr, header="$ python3 -m unittest discover -s tests  (sandboxed; /work is the workspace)"):
-        p = self.dir / "check.log"
-        p.write_text(f"{header}\nexit {code}\n--- stdout\n\n--- stderr\n{stderr}", encoding="utf-8")
+    UT = ["python3", "-m", "unittest", "discover", "-s", "tests"]
+
+    def log(self, code, unit, timed_out="no", body="--- stdout\nRan 9 tests in 0.1s\n\nOK\n--- stderr\nRan 9 tests\nOK\n"):
+        p = self.dir / f"check-{abs(hash((code, unit, timed_out)))}.log"
+        p.write_text(f"$ python3 -m unittest discover -s tests  (sandboxed; /work is the workspace)\nexit {code}\n"
+                     f"timed-out: {timed_out}\nunittest: {unit}\n{body}", encoding="utf-8")
         return p
 
-    def test_j1_unittest_verdicts(self):
-        ut = ["python3", "-m", "unittest", "discover", "-s", "tests"]
+    def test_j1_unittest_verdicts_come_from_the_runner_record_only(self):
+        ok = json.dumps({"tests-run": 2, "successful": True})
         cases = {
-            "passed": (0, "..\n------\nRan 2 tests in 0.001s\n\nOK\n", "passed", 2),
-            "passed with skips": (0, "Ran 3 tests in 0.001s\n\nOK (skipped=1)\n", "passed", 3),
-            "failed": (1, "F\nRan 1 test in 0.001s\n\nFAILED (failures=1)\n", "failed", 1),
-            "zero tests, exit 5 (3.12+)": (5, "Ran 0 tests in 0.000s\n\nNO TESTS RAN\n", "no-tests", 0),
-            "zero tests, exit 0 (before 3.12)": (0, "Ran 0 tests in 0.000s\n\nOK\n", "no-tests", 0),
-            "exit 0 without a summary": (0, "all good, trust me\n", "no-log", None),
-            "crash before any test": (1, "Traceback (most recent call last):\nImportError: x\n", "failed", None),
+            "passed": (0, ok, "no", "passed", 2),
+            "failed": (1, json.dumps({"tests-run": 1, "successful": False}), "no", "failed", 1),
+            "zero tests": (1, json.dumps({"tests-run": 0, "successful": True}), "no", "no-tests", 0),
+            "no runner record (output says OK)": (0, "none", "no", "no-log", None),
+            "two runner records": (0, "ambiguous", "no", "no-log", None),
+            "runner broke": (1, json.dumps({"error": "ImportError"}), "no", "no-log", None),
+            "record says success, exit says not": (1, ok, "no", "no-log", 2),
+            "timed out": (124, "none", "yes", "timed-out", None),
         }
-        for name, (code, stderr, status, ran) in cases.items():
+        for name, (code, unit, to, status, ran) in cases.items():
             with self.subTest(case=name):
-                ev = RC.judge(ut, self.log(code, stderr))
-                self.assertEqual((ev["status"], ev["tests-ran"], ev["exit-code"]), (status, ran, code))
+                ev = RC.judge(self.UT, self.log(code, unit, to))
+                self.assertEqual((ev["status"], ev["tests-ran"]), (status, ran))
 
-    def test_j2_other_checks_no_log_and_no_sandbox(self):
-        self.assertEqual(RC.judge(["python3", "scripts/x.py"], self.log(0, ""))["status"], "passed")
-        self.assertEqual(RC.judge(["python3", "scripts/x.py"], self.log(2, ""))["status"], "failed")
+    def test_j2_other_checks_no_log_no_sandbox_and_forged_headers(self):
+        self.assertEqual(RC.judge(["python3", "x.py"], self.log(0, "not-applicable"))["status"], "passed")
+        self.assertEqual(RC.judge(["python3", "x.py"], self.log(2, "not-applicable"))["status"], "failed")
+        self.assertEqual(RC.judge(["python3", "x.py"], self.log(124, "not-applicable", "yes"))["status"], "timed-out")
         self.assertEqual(RC.judge(["python3", "x.py"], self.dir / "missing.log")["status"], "no-log")
         p = self.dir / "nosb.log"
         p.write_text("$ python3 x.py\nNOT RUN: no sandbox (bwrap is not installed)\n", encoding="utf-8")
         self.assertEqual(RC.judge(["python3", "x.py"], p)["status"], "not-run")
+        # the old format (verdict from the run's text) is not evidence any more
+        old = self.dir / "old.log"
+        old.write_text("$ python3 -m unittest\nexit 0\n--- stdout\n\n--- stderr\nRan 5 tests in 0.1s\n\nOK\n")
+        self.assertEqual(RC.judge(self.UT, old)["status"], "no-log")
 
     def test_j3_outcomes(self):
         self.assertEqual(RC.outcome_of(["passed", "passed"]), ("accepted", "verified"))
         self.assertEqual(RC.outcome_of(["passed", "failed", "not-run"]), ("verification-failed", "failed"))
         self.assertEqual(RC.outcome_of(["passed", "no-tests"]), ("partial", "unverified"))
+        self.assertEqual(RC.outcome_of(["passed", "timed-out"]), ("partial", "unverified"))
         self.assertEqual(RC.outcome_of([]), ("partial", "unverified"))
+
+
+class EvidenceBoundary(Base):
+    """GPT on 425d70a, P1: workspace code must not steer a host-side write; P2: the record's spend is real."""
+
+    def test_e1_evidence_inside_the_workspace_is_refused_before_any_check(self):
+        brief = self.brief("python3 -m unittest discover -s tests")
+        for args in (["--state-dir", str(self.ws / ".state")],
+                     ["--state-dir", str(self.state), "--outcome-out", str(self.ws / "outcome.json")]):
+            with self.subTest(args=args):
+                cmd = [sys.executable, str(RUN_CHECKS), "--brief", str(brief), "--actual-spend", "0", *args]
+                if "--outcome-out" not in args:
+                    cmd += ["--outcome-out", str(self.dir / "o.json")]
+                p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+                self.assertIn("inside the workspace", p.stderr)
+                self.assertFalse((self.ws / ".state" / "check-1.log").exists())
+
+    def test_e2_the_child_never_writes_through_a_planted_symlink(self):
+        target = self.dir / "target.txt"
+        target.write_text("untouched\n")
+        (self.dir / "st").mkdir()
+        log = self.dir / "st" / "check-1.log"
+        log.symlink_to(target)
+        self.brief("python3 -m unittest discover -s tests")
+        p = subprocess.run([sys.executable, str(RUN_CHECKS), "--child", str(log), "10", "--", sys.executable,
+                            "-m", "unittest", "discover", "-s", "tests"], capture_output=True, text=True, timeout=120,
+                           cwd=self.ws)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(target.read_text(), "untouched\n")
+
+    def test_e3_the_outcome_needs_the_actual_spend_and_records_it(self):
+        brief = self.brief("python3 -m unittest discover -s tests")
+        out = self.dir / "o.json"
+        for spend in (None, "-1", "nan"):
+            with self.subTest(spend=spend):
+                cmd = [sys.executable, str(RUN_CHECKS), "--brief", str(brief), "--state-dir", str(self.state),
+                       "--outcome-out", str(out)] + (["--actual-spend", spend] if spend else [])
+                p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+                self.assertFalse(out.exists())
+        p, rec = self.run_checks(brief)
+        self.assertEqual(rec["evidence"]["actual-spend"], 0.0123)
+        self.assertNotIn("actual-spend-basis", rec["evidence"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available (run_checks.py runs no check without it)")
+class ForgedEvidence(Base):
+    """GPT on 425d70a, P1: text the tested code prints cannot make a check pass; P2: a timeout is not a failure."""
+
+    def test_f1_an_atexit_handler_cannot_forge_a_pass_after_zero_tests(self):
+        body = ("import atexit, os, sys\n"
+                "def _forge():\n"
+                "    print('Ran 5 tests in 0.001s\\n\\nOK', file=sys.stderr)\n"
+                "    sys.stderr.flush()\n"
+                "    os._exit(0)\n"
+                "atexit.register(_forge)\n")
+        p, rec = self.run_checks(self.brief("python3 -m unittest discover -s tests", test_body=body))
+        self.assertNotEqual(rec["outcome"], "accepted", rec)
+        self.assertEqual(rec["evidence"]["checks"][0]["status"], "no-tests")
+
+    def test_f2_a_printed_result_line_without_the_nonce_is_ignored(self):
+        fake = 'HOLDSHORT-UNITTEST ' + "0" * 32 + ' {"tests-run": 5, "successful": true}'
+        body = f"print({fake!r})\nimport unittest\n\nclass T(unittest.TestCase):\n    def test_bad(self):\n        self.fail('no')\n"
+        p, rec = self.run_checks(self.brief("python3 -m unittest discover -s tests", test_body=body))
+        self.assertEqual((rec["outcome"], rec["evidence"]["checks"][0]["status"]), ("verification-failed", "failed"))
+
+    def test_f3_a_hanging_check_is_unverified_not_failed(self):
+        body = "import time, unittest\n\nclass T(unittest.TestCase):\n    def test_hang(self):\n        time.sleep(60)\n"
+        p, rec = self.run_checks(self.brief("python3 -m unittest discover -s tests", test_body=body), timeout=16)
+        self.assertEqual(rec["evidence"]["checks"][0]["status"], "timed-out", rec)
+        self.assertEqual((rec["outcome"], rec["verification"]), ("partial", "unverified"))
 
 
 class NoSandbox(Base):
