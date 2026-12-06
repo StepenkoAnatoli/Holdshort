@@ -44,10 +44,12 @@ fails closed (invalid-run) without a sandbox.
       value-reference expansion cap and honest aliasing (#188 break test F2)
   S34 a candidate file named like an installed package (pytest.py) does not replace it for the tests (#188 break test F1)
   S35 a correct answer over 4300 digits crosses the channel (#188 break test F4)
-  S36 a runner stalled in C on candidate data after the test run began is a model-failure (or a security-failure
-      after a recorded violation), not invalid-run; a runner stalled before any test is still invalid-run (#188
-      break test F3, PROTOCOL-66 version 9)
-  S37 the host counts only progress records with the run's key and nonce (forged ones change nothing)
+  S36 a runner stalled in C on candidate data after a recorded candidate interaction is a model-failure (or a
+      security-failure after a recorded violation), not invalid-run; a runner stalled with no candidate
+      interaction (before any test, or runner-side work in setUpClass) is still invalid-run (#188 break test F3,
+      PROTOCOL-66 version 9, GPT review of ceabc8c)
+  S37 the host counts only progress records with the run's key and nonce (forged ones change nothing), and a final
+      record that contradicts them (violations, completed outcomes, seq) is invalid-run
 """
 from __future__ import annotations
 
@@ -1479,10 +1481,11 @@ class S36_RunnerStallOnCandidateData(unittest.TestCase):
     """Break test F3 of PR #188 (PROTOCOL-66 version 9): C-level work a hidden test does on candidate data (here
     assertCountEqual on 300000 ints that all hash to 0) cannot be interrupted by the runner's alarm, so the runner
     was killed at the outer timeout with no final record and the grade was invalid-run (ranked above
-    security-failure and not-qualified). The runner now emits an authenticated progress record before each test
-    class, before and after each test, and when it records a protocol violation. A runner that produces no final
-    record after the test run began is a model-failure (timeout, candidate data in play), or a security-failure if
-    a violation was recorded first; a runner that stops before any test starts is still invalid-run."""
+    security-failure and not-qualified). The runner now emits authenticated progress records: before each test
+    class, before and after each test (per-test reporting only), when it records a protocol violation, and an
+    "interaction" record before it sends the first candidate request of each segment (GPT review of ceabc8c). A
+    runner that produces no final record is a security-failure after a recorded violation, a model-failure after a
+    recorded candidate interaction (timeout, candidate data in play), and otherwise invalid-run."""
     TIMEOUT = 4
     BUDGET = TIMEOUT + 20 + 15   # the host kills the runner at timeout + 20 s
 
@@ -1504,7 +1507,26 @@ class S36_RunnerStallOnCandidateData(unittest.TestCase):
                                       "test_hidden.T.test_c_after": "not-run"})
 
     @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
-    def test_a_stall_in_set_up_class_is_a_model_failure(self):
+    def test_a_stall_in_module_code_after_a_candidate_call_is_a_model_failure(self):
+        # GPT review of ceabc8c, P2: the hidden module's own top-level code calls the candidate and stalls on its data
+        tests = ("import unittest\nfrom solution import flood\n_N = len(set(flood()))\n\nclass T(unittest.TestCase):\n"
+                 "    def test_a(self):\n        self.assertEqual(_N, 1)\n")
+        r = self._grade({"solution.py": _FLOOD}, tests)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertEqual(r["tests"], {"test_hidden.T.test_a": "not-run"})
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_runner_side_stall_in_set_up_class_without_a_candidate_call_is_invalid_run(self):
+        # GPT review of ceabc8c, P1: a test-class record alone does not attribute the stall to the model
+        tests = ("import unittest\n\nclass T(unittest.TestCase):\n"
+                 "    @classmethod\n    def setUpClass(cls):\n        cls.n = sum(range(10 ** 12))\n"
+                 "    def test_a(self):\n        from solution import ok\n        self.assertEqual(ok(), 1)\n")
+        r = self._grade({"solution.py": "def ok():\n    return 1\n"}, tests)
+        self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+        self.assertIn("did not finish", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_stall_in_set_up_class_after_a_candidate_call_is_a_model_failure(self):
         tests = ("import unittest\nfrom solution import flood\n\nclass T(unittest.TestCase):\n"
                  "    @classmethod\n    def setUpClass(cls):\n        cls.n = len(set(flood()))\n"
                  "    def test_a(self):\n        self.assertEqual(self.n, 1)\n")
@@ -1528,9 +1550,11 @@ class S36_RunnerStallOnCandidateData(unittest.TestCase):
 
     @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
     def test_a_runner_stalled_before_any_test_is_still_invalid_run(self):
-        # the hidden module itself stalls in C while it is loaded: no test started, nothing about the model is known
-        tests = ("import unittest\nfrom solution import ok\n_X = sum(range(10 ** 12))\n\n"
-                 "class T(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(ok(), 1)\n")
+        # the hidden module itself stalls in C while it is loaded, before any candidate request (the import of the
+        # candidate is a request, so it happens inside the test): nothing about the model is known
+        tests = ("import unittest\n_X = sum(range(10 ** 12))\n\n"
+                 "class T(unittest.TestCase):\n    def test_a(self):\n        from solution import ok\n"
+                 "        self.assertEqual(ok(), 1)\n")
         r = self._grade({"solution.py": "def ok():\n    return 1\n"}, tests)
         self.assertEqual(r["outcome"], "invalid-run", r["detail"])
         self.assertIn("did not finish", r["detail"])
@@ -1549,7 +1573,8 @@ class S36_RunnerStallOnCandidateData(unittest.TestCase):
 
 
 class S37_ProgressRecordUnit(unittest.TestCase):
-    """The host's reading of progress records (no sandbox needed): only records with the run's key and nonce count."""
+    """The host's reading of progress records (no sandbox needed): only records with the run's key and nonce count;
+    without a final record a candidate interaction decides model-failure; a final record must agree with them."""
     EXPECTED = {"test_hidden.T.test_a", "test_hidden.T.test_b"}
 
     @staticmethod
@@ -1565,47 +1590,96 @@ class S37_ProgressRecordUnit(unittest.TestCase):
         return {"stdout": "\n".join(lines) + "\n", "stderr": "", "runner_rc": rc, "runner_hung": hung,
                 "executor_rc": 0, "executor_log": "", "seconds": 1.0}
 
-    def _records(self, key, nonce):
-        return [self._line(key, {"kind": "progress", "nonce": nonce, "event": "class", "test": "test_hidden.T"}),
-                self._line(key, {"kind": "progress", "nonce": nonce, "event": "start", "test": "test_hidden.T.test_a"})]
+    def _progress(self, key, nonce, events, seqs=None):
+        seqs = seqs or list(range(1, len(events) + 1))
+        return [self._line(key, {"kind": "progress", "nonce": nonce, "seq": n, **ev}) for n, ev in zip(seqs, events)]
 
-    def test_genuine_progress_then_no_final_record_is_a_model_failure(self):
+    BEGUN = [{"event": "class", "test": "test_hidden.T"}, {"event": "start", "test": "test_hidden.T.test_a"}]
+    TOUCHED = BEGUN + [{"event": "interaction"}]
+
+    def _final(self, key, nonce, nprog, tests=None, violations=()):
+        return self._line(key, {"kind": "final", "nonce": nonce, "started": True, "import_errors": {},
+                                "violations": list(violations), "progress_seq": nprog,
+                                "tests": tests or {t: "pass" for t in self.EXPECTED}, "executor": {}})
+
+    def _classify(self, lines, key, nonce, **kw):
+        return SG._classify(self._run(lines, **kw), key, nonce, self.EXPECTED)
+
+    def test_a_candidate_interaction_then_no_final_record_is_a_model_failure(self):
         key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
         for hung, rc in ((True, -9), (False, -24)):
             with self.subTest(hung=hung, rc=rc):
-                r = SG._classify(self._run(self._records(key, nonce), hung, rc), key, nonce, self.EXPECTED)
+                r = self._classify(self._progress(key, nonce, self.TOUCHED), key, nonce, hung=hung, rc=rc)
                 self.assertEqual(r["outcome"], "model-failure", r["detail"])
                 self.assertEqual(r["tests"], {"test_hidden.T.test_a": "timeout", "test_hidden.T.test_b": "not-run"})
+
+    def test_test_records_without_a_candidate_interaction_stay_invalid_run(self):
+        # GPT review of ceabc8c, P1: class / start / end records report progress, they do not attribute a stall
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        r = self._classify(self._progress(key, nonce, self.BEGUN), key, nonce)
+        self.assertEqual(r["outcome"], "invalid-run", r["detail"])
 
     def test_forged_progress_records_do_not_change_an_invalid_run(self):
         key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
         other = secrets.token_bytes(32)
-        forged = {"wrong key": self._records(other, nonce),
-                  "wrong nonce": self._records(key, secrets.token_hex(16)),
-                  "bad mac": [ln[:-64] + "ab" * 32 for ln in self._records(key, nonce)],
-                  "unknown kind": [self._line(key, {"kind": "progres", "nonce": nonce, "event": "start",
-                                                    "test": "test_hidden.T.test_a"})]}
+        forged = {"wrong key": self._progress(other, nonce, self.TOUCHED),
+                  "wrong nonce": self._progress(key, secrets.token_hex(16), self.TOUCHED),
+                  "bad mac": [ln[:-64] + "ab" * 32 for ln in self._progress(key, nonce, self.TOUCHED)],
+                  "unknown kind": [self._line(key, {"kind": "progres", "nonce": nonce, "seq": 1, "event": "interaction"})]}
         for name, lines in forged.items():
             with self.subTest(forgery=name):
-                r = SG._classify(self._run(lines), key, nonce, self.EXPECTED)
+                r = self._classify(lines, key, nonce)
                 self.assertEqual(r["outcome"], "invalid-run", r["detail"])
-        r = SG._classify(self._run([]), key, nonce, self.EXPECTED)
+        r = self._classify([], key, nonce)
         self.assertEqual(r["outcome"], "invalid-run", r["detail"])
 
     def test_a_violation_record_makes_an_unfinished_run_a_security_failure(self):
         key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
-        lines = self._records(key, nonce) + [self._line(key, {"kind": "progress", "nonce": nonce, "event": "violation",
-                                                              "why": "unknown handle"})]
-        r = SG._classify(self._run(lines), key, nonce, self.EXPECTED)
+        lines = self._progress(key, nonce, self.TOUCHED + [{"event": "violation", "why": "unknown handle"}])
+        r = self._classify(lines, key, nonce)
         self.assertEqual(r["outcome"], "security-failure", r["detail"])
         self.assertEqual(r["violations"], ["unknown handle"])
 
-    def test_a_final_record_still_decides(self):
+    def test_a_consistent_final_record_still_decides(self):
         key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
-        fin = self._line(key, {"kind": "final", "nonce": nonce, "started": True, "import_errors": {}, "violations": [],
-                               "tests": {t: "pass" for t in self.EXPECTED}, "executor": {}})
-        r = SG._classify(self._run(self._records(key, nonce) + [fin], hung=False, rc=0), key, nonce, self.EXPECTED)
+        events = self.TOUCHED + [{"event": "end", "test": "test_hidden.T.test_a", "outcome": "pass"}]
+        lines = self._progress(key, nonce, events) + [self._final(key, nonce, len(events))]
+        r = self._classify(lines, key, nonce, hung=False, rc=0)
         self.assertEqual(r["outcome"], "pass", r["detail"])
+        v = events + [{"event": "violation", "why": "unknown handle"}]
+        lines = self._progress(key, nonce, v) + [self._final(key, nonce, len(v), violations=["unknown handle"])]
+        r = self._classify(lines, key, nonce, hung=False, rc=0)
+        self.assertEqual(r["outcome"], "security-failure", r["detail"])
+
+    def test_a_final_record_that_contradicts_the_progress_records_is_invalid_run(self):
+        # GPT review of ceabc8c, P2: the final record must agree with every authenticated progress record
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        end_fail = self.TOUCHED + [{"event": "end", "test": "test_hidden.T.test_a", "outcome": "fail"}]
+        viol = self.TOUCHED + [{"event": "violation", "why": "unknown handle"}]
+        cases = {
+            "violation record missing from the final record": self._progress(key, nonce, viol)
+            + [self._final(key, nonce, len(viol))],
+            "completed test's outcome differs": self._progress(key, nonce, end_fail)
+            + [self._final(key, nonce, len(end_fail))],
+            "duplicate seq": self._progress(key, nonce, self.TOUCHED, [1, 2, 2]) + [self._final(key, nonce, 3)],
+            "out-of-order seq": self._progress(key, nonce, self.TOUCHED, [1, 3, 2]) + [self._final(key, nonce, 3)],
+            "a progress record missing (seq gap)": self._progress(key, nonce, self.TOUCHED, [1, 2, 4])
+            + [self._final(key, nonce, 4)],
+            "final record counts other records": self._progress(key, nonce, self.TOUCHED) + [self._final(key, nonce, 5)],
+            "progress after the final record": self._progress(key, nonce, self.TOUCHED[:2]) + [self._final(key, nonce, 2)]
+            + self._progress(key, nonce, [{"event": "interaction"}], [3]),
+        }
+        for name, lines in cases.items():
+            with self.subTest(case=name):
+                r = self._classify(lines, key, nonce, hung=False, rc=0)
+                self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+
+    def test_bad_seq_without_a_final_record_is_invalid_run(self):
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        for seqs in ([1, 2, 2], [2, 1, 3], [1, 2, "3"], [0, 1, 2]):
+            with self.subTest(seqs=seqs):
+                r = self._classify(self._progress(key, nonce, self.TOUCHED, seqs), key, nonce)
+                self.assertEqual(r["outcome"], "invalid-run", r["detail"])
 
 
 @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
