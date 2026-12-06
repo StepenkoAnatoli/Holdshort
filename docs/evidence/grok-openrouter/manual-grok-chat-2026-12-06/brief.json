@@ -1,0 +1,42 @@
+{
+  "taskId": "txn-report",
+  "objective": "Add a small Python command-line tool, package txncli, that reads fixtures/transactions.csv (columns id,category,amount), drops duplicate rows (same id), and writes a report listing the total amount per category, sorted by category name, two decimals, one 'category: total' line each. Usage: python3 -m txncli <csv> -o <report>. Add unit tests under tests/ covering the dedupe and the per-category totals. Standard library only.",
+  "category": "general-coding",
+  "workspace": "<work>/ws",
+  "permittedEffects": [
+    "txncli/",
+    "tests/"
+  ],
+  "requiredIsolation": "directory",
+  "sources": [
+    "fixtures/transactions.csv"
+  ],
+  "nonGoals": [
+    "No network",
+    "No credentials"
+  ],
+  "dataClasses": [
+    "user-workspace"
+  ],
+  "acceptanceChecks": [
+    {
+      "command": "python3 -m unittest discover -s tests -v",
+      "expect": "exit 0"
+    },
+    {
+      "command": "python3 -m txncli fixtures/transactions.csv -o report.txt",
+      "expect": "exit 0; report lists category totals that match the deduped sample (food 52.90, transport 27.00, office 28.74, utilities 101.20); 10 unique transactions after dropping 2 duplicate rows"
+    }
+  ],
+  "needsVision": false,
+  "projectStop": {
+    "redSuite": false,
+    "gateOff": false,
+    "researchGateFailing": false
+  },
+  "deadline": "2026-12-06T08:11:24Z",
+  "now": "2026-12-06T05:11:24Z",
+  "estimatedTokens": 16000,
+  "requiredTools": [],
+  "notes": "readiness rehearsal / paid run of the txn-report task"
+}

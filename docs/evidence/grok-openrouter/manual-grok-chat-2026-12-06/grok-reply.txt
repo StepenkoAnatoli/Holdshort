@@ -1,0 +1,163 @@
+=== FILE: txncli/__init__.py ===
+"""txncli: per-category transaction totals from a CSV file."""
+
+from .core import dedupe, read_transactions, render_report, totals_by_category
+
+__all__ = ["dedupe", "read_transactions", "render_report", "totals_by_category"]
+=== END FILE ===
+=== FILE: txncli/core.py ===
+"""Core logic: read, dedupe, total and render transactions."""
+
+import csv
+from decimal import ROUND_HALF_UP, Decimal
+
+
+def read_transactions(path):
+    """Return a list of dicts with keys id, category, amount (Decimal)."""
+    rows = []
+    with open(path, newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            rows.append(
+                {
+                    "id": row["id"].strip(),
+                    "category": row["category"].strip(),
+                    "amount": Decimal(row["amount"].strip()),
+                }
+            )
+    return rows
+
+
+def dedupe(rows):
+    """Drop rows whose id was already seen, keeping the first occurrence."""
+    seen = set()
+    unique = []
+    for row in rows:
+        if row["id"] in seen:
+            continue
+        seen.add(row["id"])
+        unique.append(row)
+    return unique
+
+
+def totals_by_category(rows):
+    """Return {category: Decimal total}."""
+    totals = {}
+    for row in rows:
+        totals[row["category"]] = totals.get(row["category"], Decimal("0")) + row["amount"]
+    return totals
+
+
+def render_report(totals):
+    """Return report text: one 'category: total' line per category, sorted by name."""
+    lines = []
+    for category in sorted(totals):
+        amount = totals[category].quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        lines.append(f"{category}: {amount}")
+    return "\n".join(lines) + ("\n" if lines else "")
+=== END FILE ===
+=== FILE: txncli/__main__.py ===
+"""Command-line entry point: python3 -m txncli <csv> -o <report>."""
+
+import argparse
+import sys
+
+from .core import dedupe, read_transactions, render_report, totals_by_category
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="txncli", description="Per-category transaction totals.")
+    parser.add_argument("csv", help="input CSV with columns id,category,amount")
+    parser.add_argument("-o", "--output", required=True, help="path of the report to write")
+    args = parser.parse_args(argv)
+
+    rows = dedupe(read_transactions(args.csv))
+    report = render_report(totals_by_category(rows))
+    with open(args.output, "w", encoding="utf-8") as handle:
+        handle.write(report)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+=== END FILE ===
+=== FILE: tests/test_txncli.py ===
+import os
+import tempfile
+import unittest
+from decimal import Decimal
+
+from txncli.__main__ import main
+from txncli.core import dedupe, read_transactions, render_report, totals_by_category
+
+SAMPLE = """id,category,amount
+t1,food,12.40
+t2,food,20.00
+t3,food,10.00
+t4,food,10.50
+t5,transport,15.00
+t6,transport,12.00
+t7,office,18.74
+t8,office,10.00
+t9,utilities,60.20
+t10,utilities,41.00
+t2,food,20.00
+t7,office,18.74
+"""
+
+
+class TxnCliTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.csv_path = os.path.join(self.tmp.name, "transactions.csv")
+        with open(self.csv_path, "w", encoding="utf-8") as handle:
+            handle.write(SAMPLE)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_dedupe_drops_repeated_ids(self):
+        rows = read_transactions(self.csv_path)
+        self.assertEqual(len(rows), 12)
+        unique = dedupe(rows)
+        self.assertEqual(len(unique), 10)
+        self.assertEqual(len({row["id"] for row in unique}), 10)
+
+    def test_dedupe_keeps_first_occurrence(self):
+        rows = [
+            {"id": "a", "category": "x", "amount": Decimal("1")},
+            {"id": "a", "category": "y", "amount": Decimal("2")},
+        ]
+        self.assertEqual(dedupe(rows), [rows[0]])
+
+    def test_totals_per_category(self):
+        totals = totals_by_category(dedupe(read_transactions(self.csv_path)))
+        self.assertEqual(
+            totals,
+            {
+                "food": Decimal("52.90"),
+                "transport": Decimal("27.00"),
+                "office": Decimal("28.74"),
+                "utilities": Decimal("101.20"),
+            },
+        )
+
+    def test_report_sorted_two_decimals(self):
+        totals = {"b": Decimal("3"), "a": Decimal("1.5")}
+        self.assertEqual(render_report(totals), "a: 1.50\nb: 3.00\n")
+
+    def test_cli_writes_report(self):
+        out = os.path.join(self.tmp.name, "report.txt")
+        self.assertEqual(main([self.csv_path, "-o", out]), 0)
+        with open(out, encoding="utf-8") as handle:
+            self.assertEqual(
+                handle.read(),
+                "food: 52.90\noffice: 28.74\ntransport: 27.00\nutilities: 101.20\n",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
+=== END FILE ===
+Dedupes by id, keeping the first row: 12 rows become 10 unique transactions.
+Uses Decimal for exact sums; report is sorted by category with two decimals.
+Verified: 5 tests OK; report = food 52.90, office 28.74, transport 27.00, utilities 101.20.

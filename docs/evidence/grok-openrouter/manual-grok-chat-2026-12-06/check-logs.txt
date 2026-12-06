@@ -1,0 +1,24 @@
+=== check-1.log
+$ /usr/local/bin/python3 -m unittest discover -s tests -v  (sandboxed; /work is the workspace)
+exit 0
+--- stdout
+
+--- stderr
+test_cli_writes_report (test_txncli.TxnCliTests.test_cli_writes_report) ... ok
+test_dedupe_drops_repeated_ids (test_txncli.TxnCliTests.test_dedupe_drops_repeated_ids) ... ok
+test_dedupe_keeps_first_occurrence (test_txncli.TxnCliTests.test_dedupe_keeps_first_occurrence) ... ok
+test_report_sorted_two_decimals (test_txncli.TxnCliTests.test_report_sorted_two_decimals) ... ok
+test_totals_per_category (test_txncli.TxnCliTests.test_totals_per_category) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.002s
+
+OK
+
+=== check-2.log
+$ /usr/local/bin/python3 -m txncli fixtures/transactions.csv -o report.txt  (sandboxed; /work is the workspace)
+exit 0
+--- stdout
+
+--- stderr
+
