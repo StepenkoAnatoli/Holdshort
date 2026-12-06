@@ -688,6 +688,8 @@ def main(argv=None) -> int:
                 body = payload_for(brief, dec)
             except ValueError as exc:  # a secret-shaped or non-UTF-8 source
                 why = str(exc)
+        if why is None:
+            why = supervisor_problem(args.state_dir, dec["task-id"])
         if why is None and not _reserve(args.ledger, dec["decision-sha256"]):
             why = f"decision {dec['decision-sha256']} was already used (replay refused)"
     except OSError as exc:
@@ -708,7 +710,7 @@ def main(argv=None) -> int:
     print(shown(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} ({mode})"),
           flush=True)
     rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(auth)],
-                         f"grok-dispatch-{dec['task-id']}", args.state_dir / "watchdog-state.json", args.timeout)
+                         f"grok-dispatch-{dec['task-id']}", args.state_dir / WATCHDOG_STATE, args.timeout)
     response = auth.parent / "response.json"
     refused = _child_refusal(auth.parent)
     if refused is not None:
@@ -765,6 +767,34 @@ def _replace_private(out: Path, data: bytes) -> None:
     except OSError:
         os.unlink(tmp)
         raise
+
+
+WATCHDOG_STATE = "watchdog-state.json"
+
+
+def supervisor_problem(state_dir: Path, task_id: str):
+    """Why the supervisor would not start the child for this task in this state directory, or None. Checked before
+    the decision is reserved, with the watchdog's own state validation: a state directory of another task, one whose
+    task the watchdog has stopped, or an interrupted attempt never burns a decision (break test of 3d215f8, H5). A
+    concurrent dispatch holding the watchdog's lock is not detected here."""
+    if os.path.lexists(state_dir) and not state_dir.is_dir():
+        return f"--state-dir {state_dir} exists and is not a directory"
+    tools = str(HERE.parents[1] / "tools")
+    sys.path.insert(0, tools)  # the watchdog imports its sibling modules from its own directory, as when it runs
+    try:
+        wd = _load("host_watchdog", str(Path(tools) / "host_watchdog.py"))
+    finally:
+        sys.path.remove(tools)
+    try:
+        state = wd.load_state(state_dir / WATCHDOG_STATE, f"grok-dispatch-{task_id}")
+    except SystemExit as exc:
+        return f"{exc} (use a separate --state-dir for each task)"
+    if state.get("terminal_reason"):
+        return (f"the supervisor has stopped task {task_id} in {state_dir} ({state['terminal_reason']}); "
+                "use a new --state-dir")
+    if "in_flight" in state:
+        return f"an earlier attempt for {task_id} in {state_dir} was interrupted; reconcile it or use a new --state-dir"
+    return None
 
 
 def _content_file(out: Path, content: str):

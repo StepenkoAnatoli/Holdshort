@@ -1534,6 +1534,34 @@ class BreakTest3d215f8(IncompleteMock):
         p, _ = self.dispatch(bp, self.decision_for(bp, policy=pol), policy=pol, state="h4c")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
+    def test_h5_a_state_dir_of_another_task_is_refused_before_the_decision_is_used(self):
+        # the watchdog refuses a state of another task without launching; the decision was burned and reported as
+        # "the child left no record" (exit 8)
+        b1 = self.fix / "brief-general.json"
+        p1, _ = self.dispatch(b1, self.decision_for(b1), state="shared")
+        self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+        b2 = self.fix / "brief-read-only.json"
+        d2 = self.decision_for(b2)
+        p2, _ = self.dispatch(b2, d2, state="shared")
+        self.assertEqual(p2.returncode, 3, p2.stdout + p2.stderr)
+        self.assertIn("REFUSED: ", p2.stdout)
+        self.assertIn("state", p2.stdout)
+        p3, _ = self.dispatch(b2, d2, state="own")  # the decision was not used: it dispatches from its own state dir
+        self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
+
+    def test_h5_a_stopped_task_state_is_refused_before_the_decision_is_used(self):
+        b = self.fix / "brief-general.json"
+        st = self.dir / "stopped"
+        st.mkdir()
+        (st / "watchdog-state.json").write_text(json.dumps(
+            {"task_id": "grok-dispatch-general-task", "attempts": 1, "repairs_used": 0, "terminal_reason": "probe",
+             "history": [{"outcome": "timeout", "ts": 1.0, "elapsed_s": 1.0, "log_tail": ""}]}), encoding="utf-8")
+        d = self.decision_for(b)
+        p, _ = self.dispatch(b, d, state="stopped")
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertNotIn(json.loads(d.read_text())["decision-sha256"],
+                         self.ledger.read_text() if self.ledger.exists() else "", "the decision was burned")
+
     def test_h6_a_cut_off_reply_from_another_model_is_not_verified(self):
         # the length check ran before the model check: a wrong-model cut-off was INCOMPLETE (7), not 5
         brief = self.fix / "brief-general.json"

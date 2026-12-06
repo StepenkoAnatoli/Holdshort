@@ -147,6 +147,10 @@ opt-in OpenRouter real mode described below.
       - 6: budget refusal;
       - 7: INCOMPLETE;
       - 8: the child left no record.
+    - **One `--state-dir` per task.** Before the decision is used, the parent
+      checks the watchdog state there with the watchdog's own validation. A
+      state directory of another task, a task the watchdog has stopped, or an
+      interrupted attempt is refused (exit 3) and the decision stays unused.
   - **Exact task grants.** A policy grants specific tasks by default. A
     category-wide grant counts only with `"allow-category-grants": true` in
     the authorization scope.
