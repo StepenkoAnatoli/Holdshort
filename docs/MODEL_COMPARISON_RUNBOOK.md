@@ -267,6 +267,33 @@ adds `zdr: true`, so only zero-data-retention endpoints may serve it. Whether
 OpenAI's and DeepSeek's endpoints qualify on OpenRouter is checked on the day;
 if none does, the first cell is refused with HTTP 404 and the profile stops.
 
+### manifest-v5: DeepSeek with data collection allowed
+
+On 2026-12-06 v4's DeepSeek smoke cell (`mc-smoke-20261206T043629Z-d8dd13`)
+returned HTTP 404 in 130 ms, before any model ran. Under OpenRouter's
+`data_collection: "deny"` filter there is no first-party DeepSeek endpoint,
+because DeepSeek's own API retains prompts. The owner approved letting
+DeepSeek collect the prompt for this public task set (2026-12-06).
+`manifest-v5.json` schedules only the DeepSeek profile (10 cells), with
+`route.data_collection: "allow"`. Everything else is v4's: task set, key,
+repeats, order conditions, schedule seed, protocol and price sheet. v4 stays
+byte-identical, and its GPT profiles stay on `"deny"`.
+
+Allowing data collection takes two keys:
+
+- the manifest route declares `data_collection: "allow"`. The field is
+  optional: absent, or `"deny"`, keeps the default;
+- the provider's comparison authorization lists the profile id in
+  `data_collection_allowed`, the owner's run-time approval. Without that entry
+  every cell of the profile is refused and nothing is sent.
+
+A private (held-out) task set is never sent to a route that allows collection:
+both the authorization guard and the payload builder refuse it.
+
+Worst case at the pinned $0.30/$1.20 per Mtok, the dearest DeepSeek window, is
+about $0.37 for the 10 cells; `run_limits.max_usd` is 1. Run it as in
+section 5, smoke first, with `--manifest tools/comparison/manifest-v5.json`.
+
 ### A private, held-out task set
 
 The public task set is in this repository, so a model trained on it may have seen the cases and the key (see "What a
