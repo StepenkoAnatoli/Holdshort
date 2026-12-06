@@ -831,7 +831,9 @@ class Runner:
             ct.guard_authorization(provider, record, manifest_sha256=self.manifest["manifest_sha256"],
                                    profile_id=profile["profile_id"],
                                    endpoint=self.env.get(ct.KEY_ENV["local"]) if provider == "local" else None,
-                                   now=now, private_task_set=self.private_set)
+                                   now=now, private_task_set=self.private_set,
+                                   data_collection=(cm.route_data_collection(profile.get("route"))
+                                                    if provider == "openrouter" else "deny"))
         except ct.TransportFailure as error:
             reasons.append(str(error))
         # independently of the record's first failure (guard_authorization stops there), so an unqualified record

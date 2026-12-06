@@ -111,6 +111,12 @@ OPENROUTER_MODEL = re.compile(r"([a-z0-9][a-z0-9-]{0,39})/([A-Za-z0-9][A-Za-z0-9
 OPENROUTER_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 OPENROUTER_PROVIDER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}")
 ROUTE_FIELDS = {"only", "provider_name", "observed_models"}
+# Optional route field: whether the pinned provider may collect (retain or train on) the prompt. Absent means "deny",
+# OpenRouter's data_collection filter. "allow" is a per-profile exception for a maker whose own API retains prompts
+# (DeepSeek: under "deny" OpenRouter has no first-party endpoint to route to, HTTP 404). The comparison
+# authorization must also list the profile in `data_collection_allowed`, and a private task set refuses it.
+OPTIONAL_ROUTE_FIELDS = {"data_collection"}
+DATA_COLLECTION_VALUES = ("deny", "allow")
 # OpenRouter's own routers (openrouter/auto, openrouter/pareto, ...) choose the model: refused like arena-router
 OPENROUTER_ROUTER_NAMESPACES = ("openrouter",)
 MAX_OBSERVED_MODELS = 2
@@ -276,8 +282,12 @@ def guard_openrouter_route(profile: dict) -> None:
                 "with no ':' routing variant")
     if match.group(1) in OPENROUTER_ROUTER_NAMESPACES:
         _refuse(f"profile {pid}: {model} is an OpenRouter router; it hides which model served the request")
-    if not isinstance(route, dict) or set(route) != ROUTE_FIELDS:
-        _refuse(f"profile {pid}: route must hold exactly {sorted(ROUTE_FIELDS)}")
+    if not isinstance(route, dict) or not ROUTE_FIELDS <= set(route) <= ROUTE_FIELDS | OPTIONAL_ROUTE_FIELDS:
+        _refuse(f"profile {pid}: route must hold exactly {sorted(ROUTE_FIELDS)}, plus an optional "
+                f"{sorted(OPTIONAL_ROUTE_FIELDS)}")
+    if "data_collection" in route and route["data_collection"] not in DATA_COLLECTION_VALUES:
+        _refuse(f"profile {pid}: route.data_collection must be one of {list(DATA_COLLECTION_VALUES)} when present "
+                "(absent means deny)")
     slug = route["only"]
     if type(slug) is not str or not OPENROUTER_SLUG.fullmatch(slug):
         _refuse(f"profile {pid}: route.only must be a base provider slug (lower case, no variant, region or tier "
@@ -295,6 +305,12 @@ def guard_openrouter_route(profile: dict) -> None:
                    for o in observed[1:])):
         _refuse(f"profile {pid}: route.observed_models must list the requested id first, then at most the "
                 "endpoint's dated id in the same namespace, with no repeats")
+
+
+def route_data_collection(route) -> str:
+    """The route's OpenRouter data_collection filter: "deny" unless the route declares "allow"."""
+    value = route.get("data_collection", "deny") if isinstance(route, dict) else "deny"
+    return value if value in DATA_COLLECTION_VALUES else "deny"
 
 
 def guard_openrouter_price_row(profile: dict, row: dict) -> None:
