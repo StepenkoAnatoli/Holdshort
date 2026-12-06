@@ -121,8 +121,17 @@ def parse_iso(v):
         return None
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
         v = v + "T00:00:00Z"
-    elif not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})", v):
-        return None
+    else:
+        m = re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.(\d+))?)?(?:Z|[+-]\d{2}:\d{2})", v)
+        if not m:
+            return None
+        frac = m.group(1)
+        if frac is not None:
+            # Python 3.10's fromisoformat takes only 3 or 6 fraction digits, 3.11+ takes any: pad 1-6 digits to 6 and
+            # refuse more (finer than a datetime holds), so every Python reads the same brief the same way
+            if len(frac) > 6:
+                return None
+            v = v.replace("." + frac, "." + frac.ljust(6, "0"), 1)
     try:
         return datetime.fromisoformat(v.replace("Z", "+00:00")).astimezone(timezone.utc)
     except ValueError:

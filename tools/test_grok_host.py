@@ -639,8 +639,6 @@ class BreakTest(Dispatch):
         self.assert_refused(p, state, "ledger unusable")
 
     def test_b5_unencodable_or_unconvertible_brief_values_block_at_gate1(self):
-        raw = (FIX / "brief-general.json").read_text(encoding="utf-8").rstrip().rstrip("}")
-        raw = raw.replace('"notes"', '"notes-old"') if '"notes"' in raw else raw
         for name, value in (("surrogate", '"\\ud800"'), ("huge-int", "9" * 5000)):
             with self.subTest(name=name):
                 path = self.dir / f"{name}.json"
@@ -661,6 +659,14 @@ class BreakTest(Dispatch):
         p = self.route(path, policy=self.policy)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("too deeply nested", p.stdout)
+
+    def test_b8_fractional_seconds_parse_the_same_on_every_python(self):
+        # 3.10's fromisoformat took only 3 or 6 fraction digits, so ".1Z" blocked a brief at Gate 1 there and not on 3.13
+        self.assertEqual(BR.parse_iso("2026-12-05T12:00:00.1Z"), datetime(2026, 12, 5, 12, 0, 0, 100000, tzinfo=timezone.utc))
+        self.assertEqual(BR.parse_iso("2026-12-05T12:00:00.12345+02:00"),
+                         datetime(2026, 12, 5, 10, 0, 0, 123450, tzinfo=timezone.utc))
+        self.assertIsNone(BR.parse_iso("2026-12-05T12:00:00.1234567Z"), "finer than a datetime holds: refused everywhere")
+        self.assertEqual(BR.parse_iso("2026-12-05T12:00Z"), datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc))
 
     def test_b6_backslash_rooted_and_unc_paths_are_outside_the_workspace(self):
         for path in ("\\\\host\\share\\x", "\\etc\\passwd"):
