@@ -621,7 +621,7 @@ def send_child(argv) -> int:
             _write_private(response, json.dumps({"refused": str(exc)}).encode())
             return 0  # recorded: the parent reports the budget refusal
         _write_private(response, json.dumps(r).encode())
-        return 0  # recorded: the parent judges the reply (identity, finish) from the record
+        return 0  # recorded: the parent judges the reply (identity, finish, settlement) from the record
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy
@@ -748,7 +748,22 @@ def _replace_private(out: Path, data: bytes) -> None:
     """A new private file renamed over the name: never written through a symlink or hard link (break test of 4addb7d)."""
     tmp = out.with_name(f".{out.name}.{secrets.token_hex(8)}")
     _write_private(tmp, data)
-    os.replace(tmp, out)
+    try:
+        os.replace(tmp, out)
+    except OSError:
+        os.unlink(tmp)
+        raise
+
+
+def _content_file(out: Path, content: str):
+    """Write reply content to a new private file renamed over out; out, or None when it could not be written (the
+    content stays in the response record). A lone surrogate is replaced, never a crash (break test of bfc09fa)."""
+    try:
+        _replace_private(out, content.encode("utf-8", "replace"))
+    except OSError as exc:
+        print(shown(f"Response content not written ({exc.strerror or exc}); it is in the response file"))
+        return None
+    return out
 
 
 def report_real(args, rc: int, response: Path) -> int:
@@ -765,19 +780,20 @@ def report_real(args, rc: int, response: Path) -> int:
     content = _load("grok_openrouter", "openrouter.py").content_of(r.get("response"))
     content = content if isinstance(content, str) else ""  # any reply shape: the paid call is already settled
     finish = finish_reason(r.get("response"))
-    if r.get("status") == 200 and r.get("identity-ok") is True and finish == "length":
-        out = args.state_dir / INCOMPLETE_CONTENT
-        _replace_private(out, content.encode("utf-8"))
+    settled = r.get("settled", True) is not False  # chat() keeps the reply when settling failed after the send (da52177)
+    if settled and r.get("status") == 200 and r.get("identity-ok") is True and finish == "length":
+        out = _content_file(args.state_dir / INCOMPLETE_CONTENT, content)
         print(shown(f"INCOMPLETE: the reply was cut off at max_tokens (finish_reason length); cost "
                     f"${r['cost-usd']:.6f} ({r['cost-source']}) settled; tokens {r['prompt-tokens']}+"
                     f"{r['completion-tokens']}; content {len(content)} chars -> {out} (never applied)"))
         return INCOMPLETE_RC
     # a success needs the one choice to have finished with "stop": missing, null, non-string, unknown or several
     # choices is UNVERIFIED, never response-content.txt
-    # the record, not rc: one well-formed choice ("stop", a message object, string content), HTTP 200, the right identity
-    ok = r["status"] == 200 and r.get("identity-ok") is True and success_content(r.get("response")) is not None
-    out = args.state_dir / ("response-content.txt" if ok else "response-content.UNVERIFIED.txt")
-    _replace_private(out, content.encode("utf-8"))
+    # the record, not rc: one well-formed choice ("stop", a message object, string content), HTTP 200, the right
+    # identity, and the call settled in the spend ledger
+    ok = (settled and r["status"] == 200 and r.get("identity-ok") is True
+          and success_content(r.get("response")) is not None)
+    out = _content_file(args.state_dir / ("response-content.txt" if ok else "response-content.UNVERIFIED.txt"), content)
     print(shown(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
           f"identity {'ok' if r.get('identity-ok') else 'NOT the requested model/provider'}, tokens {r['prompt-tokens']}+"
           f"{r['completion-tokens']} (reasoning {r['reasoning-tokens']}), cost ${r['cost-usd']:.6f} ({r['cost-source']}); "
@@ -789,6 +805,10 @@ def report_real(args, rc: int, response: Path) -> int:
             print(shown(f"finish_reason {finish!r} is not 'stop' (or the reply does not have exactly one choice)"))
         elif r.get("status") == 200 and r.get("identity-ok") is True:
             print("the reply's choice has no message object with string content")
+        if not settled:
+            print(shown(f"NOT an authorized successful dispatch; the call went out but was NOT settled: its reservation "
+                        f"is kept at its worst case (${r.get('worst-case-usd', 0):.6f}); see the spend ledger."))
+            return UNVERIFIED_RC
         # the ledger has settled the call (chat() settles every reply): say what it settled, and from what
         print(shown(f"NOT an authorized successful dispatch; the call is settled at ${r['cost-usd']:.6f} "
                     f"({r['cost-source']})."))

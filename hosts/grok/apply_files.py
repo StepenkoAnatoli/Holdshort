@@ -60,13 +60,17 @@ def apply(brief: dict, reply: str) -> tuple[list[str], list[tuple[str, str]]]:
     # "/" with O_NOFOLLOW, so an ancestor symlink swapped after the check cannot redirect a write (GPT review of e761da9)
     ws = Path(os.path.realpath(brief["workspace"]))
     written, discarded = [], []
+    effects = brief.get("permittedEffects")
+    if not isinstance(effects, list) or not all(isinstance(e, str) for e in effects):
+        # a string would be iterated per character, permitting one-letter paths (break test of bfc09fa, H8)
+        return [], [(rel, "permittedEffects is not a list of strings") for rel, _ in parse(reply)]
     for rel, body in parse(reply):
         try:
-            prob = path_problem(ws, rel, brief["permittedEffects"])
-        except (OSError, ValueError) as exc:  # a NUL byte or an over-long name: discarded, never fatal
-            prob = f"unusable path ({type(exc).__name__})"
-        if prob is None and len(body.encode("utf-8")) > MAX_FILE_BYTES:
-            prob = "too large"
+            prob = path_problem(ws, rel, effects)
+            if prob is None and len(body.encode("utf-8")) > MAX_FILE_BYTES:
+                prob = "too large"
+        except (OSError, ValueError) as exc:  # a NUL byte, an over-long name, unencodable text: discarded, never fatal
+            prob = f"unusable path or content ({type(exc).__name__})"
         if prob:
             discarded.append((rel, prob))
             continue

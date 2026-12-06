@@ -1246,11 +1246,11 @@ class BT187_BreakTestOf4addb7d(Base):
         OR = load("openrouter.py")
         orig, calls = OR._log, []
 
-        def log(path, entry):
+        def log(path, entry, *rest):
             calls.append(entry)
             if len(calls) == 2:
                 raise OSError(28, "No space left on device")
-            return orig(path, entry)
+            return orig(path, entry, *rest)
         OR._log = log
         OR.OPENER_FACTORY = Recorder(payload=reply()).factory
         r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
@@ -1397,6 +1397,199 @@ class GPT5_ReviewOfE0d53ff(Base):
         separate = {"prompt_tokens": 0, "completion_tokens": 100, "completion_tokens_details": {"reasoning_tokens": 400}}
         self.assertEqual(OR.settlement(200, {"usage": included}, price, 1, 1, True)[0], 1000)
         self.assertEqual(OR.settlement(200, {"usage": separate}, price, 1, 1, True)[0], 500)
+
+
+
+class BT187_BreakTestOfBfc09fa(Base):
+    """Break test of bfc09fa (hypotheses from a fresh reviewer, each reproduced here first)."""
+
+    def chat_with(self, payload=None, error=None, price=None, mt=100, request_log=None):
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Recorder(payload=payload, error=error).factory
+        r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": mt}, price or PRICE,
+                    ledger=self.spend, request_log=request_log or self.log, kind="t", label="t")
+        return OR, r
+
+    def http_error(self, body: bytes, code=500):
+        return urllib.error.HTTPError("https://openrouter.ai/api/v1/chat/completions", code, "E",
+                                      http.client.HTTPMessage(), io.BytesIO(body))
+
+    # H1: a reply the ledger cannot encode (lone surrogate) still settles, at no less than its proven cost
+    def test_h1_a_lone_surrogate_in_the_reply_still_settles_at_the_proven_cost(self):
+        doc = reply(usage={"prompt_tokens": 10, "completion_tokens": 10, "cost": 3.0})
+        doc["id"] = "\ud800"
+        OR, r = self.chat_with(payload=doc)
+        self.assertGreaterEqual(OR.spent_micro(self.spend), r["worst-case-micro"])
+        self.assertEqual([e["entry"] for e in OR.read_ledger(self.spend)], ["reserve", "settle"])
+
+    # H2: server text with Unicode line separators never breaks the ledger's line structure
+    def test_h2_unicode_line_separators_in_server_text_keep_the_ledger_readable(self):
+        for case, kw in enumerate(({"error": "upstream\u0085failed"}, {"id": "gen x"}, {"model": "m "})):
+            with self.subTest(case=case):
+                self.spend.unlink(missing_ok=True)
+                Path(str(self.spend) + ".head").unlink(missing_ok=True)
+                if "error" in kw:
+                    OR, _ = self.chat_with(error=self.http_error(kw["error"].encode()))
+                else:
+                    doc = reply()
+                    doc.update(kw)
+                    OR, _ = self.chat_with(payload=doc)
+                self.assertEqual([e["entry"] for e in OR.read_ledger(self.spend)], ["reserve", "settle"])
+
+    # H3: multibyte padding moves the byte limit inside the kept text; no key prefix may survive there
+    def test_h3_a_key_at_the_read_limit_after_multibyte_text_is_not_leaked(self):
+        for pad in (3060, 3065, 3069):
+            with self.subTest(pad=pad):
+                body = ("\U0001F600" * pad + "key=" + DUMMY + " tail").encode()
+                _, r = self.chat_with(error=self.http_error(body))
+                self.assertNotIn(DUMMY[:6], r["error"] or "")
+
+    # H4: an unreadable reasoning count makes the usage incomplete: never below the worst case
+    def test_h4_an_unreadable_reasoning_count_never_settles_below_the_worst_case(self):
+        OR = load("openrouter.py")
+        p = {"input-per-mtok": 3, "output-per-mtok": 15}
+        for bad in (5000.0, "5000", -1, 10 ** 13, None, [1]):
+            with self.subTest(bad=bad):
+                details = [1] if bad == [1] else {"reasoning_tokens": bad}
+                usage = {"prompt_tokens": 10, "completion_tokens": 10, "completion_tokens_details": details}
+                cost, src = OR.settlement(200, {"usage": usage}, p, 26573, 100, True)
+                if bad is None:
+                    self.assertEqual(cost, 180, src)  # an explicit null is "not reported", not unreadable
+                else:
+                    self.assertGreaterEqual(cost, 26573, src)
+
+    # H5/H6: a request log that is a hard link to (or another name of) a protected file is refused, before any send
+    def test_h5_a_request_log_hard_linked_to_a_protected_file_is_refused_before_sending(self):
+        bp, pp, dp, _ = self.decided()
+        OR = load("openrouter.py")
+        OR.TEST_STATE_ROOT = self.state_root
+        c = OR.reserve(self.spend, 1000, 4.5, {})
+        OR.settle(self.spend, c, 1000, {})
+        for name in ("spend.jsonl", "spend.jsonl.head"):
+            with self.subTest(name):
+                self.log = self.dir / f"mylog-{name}"
+                os.link(self.canon / name, self.log)
+                rc, rec, _, _ = self.dispatch(bp, pp, dp)
+                self.assertEqual((rc, rec.calls), (3, []), self.out)
+                self.assertIn("request log", self.out)
+                self.log.unlink()
+
+    def test_h5_chat_never_appends_its_log_to_the_ledger_even_if_linked_after_the_check(self):
+        OR = load("openrouter.py")
+        c = OR.reserve(self.spend, 1000, 4.5, {})
+        OR.settle(self.spend, c, 1000, {})
+        link = self.dir / "late-link.jsonl"
+        os.link(self.spend, link)  # created after any dispatch-level check, as a racing process would
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        with self.assertRaises(OR.BudgetError):
+            OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                    ledger=self.spend, request_log=link, kind="t", label="t")
+        self.assertEqual(rec.calls, [], "the request was sent with the log pointing at the ledger")
+        OR.spent_micro(self.spend)  # still readable
+
+    def test_h5_a_ledger_failure_after_the_send_is_not_reported_as_a_pre_send_refusal(self):
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Recorder(payload=reply()).factory
+        orig = OR.settle
+        OR.settle = lambda *a, **k: (_ for _ in ()).throw(OR.LedgerError("disk"))
+        try:
+            r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                        ledger=self.spend, request_log=self.log, kind="t", label="t")
+        except OR.BudgetError:
+            self.fail("a failure after the paid call surfaced as a refusal (BudgetError)")
+        finally:
+            OR.settle = orig
+        self.assertFalse(r["settled"])
+        self.assertIn("disk", r["error"])
+
+    # H7: content the parent cannot encode still yields a report and no leftover temp file
+    def test_h7_report_real_survives_unencodable_content(self):
+        D = load("dispatch.py")
+        state = self.dir / "st"
+        state.mkdir()
+        resp = self.dir / "response.json"
+        doc = reply(content="x\ud800y")
+        resp.write_text(json.dumps({"status": 200, "identity-ok": True, "response": doc, "model-reported": MODEL,
+                                    "provider-reported": "xAI", "prompt-tokens": 1, "completion-tokens": 1,
+                                    "reasoning-tokens": None, "cost-usd": 0.0, "cost-source": "t"}), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = D.report_real(SimpleNamespace(state_dir=state), 0, resp)
+        self.assertEqual(rc, 0)
+        self.assertEqual(sorted(p.name for p in state.iterdir()), ["response-content.txt"])
+
+    # H8: a block apply_files cannot encode is discarded; permittedEffects must be a list of strings
+    def test_h8_apply_files_discards_unencodable_blocks_and_refuses_a_string_effects(self):
+        A = load("apply_files.py")
+        (self.ws / "txncli").mkdir()
+        reply_text = ("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ===\n"
+                      "=== FILE: txncli/b.py ===\nb = '\ud800'\n=== END FILE ===\n"
+                      "=== FILE: txncli/z.py ===\nz = 1\n=== END FILE ===\n")
+        written, discarded = A.apply(self.brief(), reply_text)
+        self.assertEqual(written, ["txncli/a.py", "txncli/z.py"])
+        self.assertEqual([d[0] for d in discarded], ["txncli/b.py"])
+        written, discarded = A.apply(self.brief(permittedEffects="txncli/a.py"), "=== FILE: t ===\nx\n=== END FILE ===\n")
+        self.assertEqual(written, [])
+
+    # H9: a reply nested past the parser's limit settles at the worst case instead of escaping chat()
+    def test_h9_a_reply_too_deep_to_parse_settles_at_the_worst_case(self):
+        OR = load("openrouter.py")
+
+        class Deep(FakeResp):
+            def read(self, n=-1):
+                return b"[" * 200000 + b"]" * 200000
+        rec = Recorder()
+        rec.open = lambda req, timeout=None: Deep(200, {})
+        OR.OPENER_FACTORY = lambda: rec
+        r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                    ledger=self.spend, request_log=self.log, kind="t", label="t")
+        self.assertEqual(r["cost-micro"], r["worst-case-micro"])
+
+
+
+class BT_BreakTestOf3d215f8(Base):
+    """Break test of 3d215f8 (fresh-reader contract probes), real side, after the merge of #187's da52177."""
+
+    RECORD = {"status": 200, "identity-ok": True, "model-reported": MODEL, "provider-reported": "xAI",
+              "prompt-tokens": 1, "completion-tokens": 1, "reasoning-tokens": 0, "cost-usd": 0.0123,
+              "cost-source": "usage.cost", "worst-case-usd": 0.08}
+
+    def test_h2_a_lone_surrogate_in_a_record_never_crashes_the_report(self):
+        # report_real encoded content strictly: a lone surrogate raised UnicodeEncodeError after the paid call
+        D = load("dispatch.py")
+        st = self.dir / "sth2"
+        st.mkdir()
+        for finish, want in (("length", 7), ("stop", 0)):
+            with self.subTest(finish=finish):
+                resp = st / f"r-{finish}.json"
+                resp.write_text(json.dumps(dict(self.RECORD, response={"choices": [
+                    {"finish_reason": finish, "message": {"content": "cut \ud800"}}]})))
+                with contextlib.redirect_stdout(io.StringIO()) as buf:
+                    self.assertEqual(D.report_real(SimpleNamespace(state_dir=st), 0, resp), want)
+                self.assertIn("cost $0.012300", buf.getvalue())  # the report reached its cost line
+
+    def test_h2_a_lone_surrogate_reply_end_to_end_is_unverified_not_a_crash(self):
+        doc = reply(content="cut \ud800")
+        bp, pp, dp, _ = self.decided()
+        rc, rec, _, _ = self.dispatch(bp, pp, dp, rec=Recorder(payload=doc))
+        self.assertEqual((rc, len(rec.calls)), (5, 1), self.out)
+
+    def test_h3_a_settlement_failure_after_the_send_is_not_a_budget_refusal(self):
+        # LedgerError is a BudgetError: a settle() failure after the send was reported "REFUSED in child (budget)",
+        # exit 6, although the request had gone out
+        bp, pp, dp, _ = self.decided()
+        head = self.spend.with_name(self.spend.name + ".head")
+
+        class Corrupting(Recorder):  # the head stops matching while the call is in flight
+            def open(rec, req, timeout=None):
+                head.write_text("0" * 64 + "\n")
+                return super().open(req, timeout)
+        rc, rec, _, _ = self.dispatch(bp, pp, dp, rec=Corrupting(payload=reply()))
+        self.assertEqual((rc, len(rec.calls)), (5, 1), self.out)
+        self.assertNotIn("REFUSED", self.out)
+        self.assertIn("NOT settled", self.out)
+        self.assertFalse((self.dir / "state" / "response-content.txt").exists())
+        self.assertTrue((self.dir / "state" / "response-content.UNVERIFIED.txt").exists())
 
 
 if __name__ == "__main__":
