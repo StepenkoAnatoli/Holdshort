@@ -169,7 +169,9 @@ class Base(unittest.TestCase):
         live_profile_dates(p, self._today)
         p["authorization"]["destinations"] = ["openrouter (transport)", "xai (provider)"]
         p["authorization"]["scope"]["workspaces"] = [str(self.ws)]
-        p["prices"] = {"source": "test", "fetched-at": now_iso(-60), MODEL: dict(PRICE)}
+        # the lead-direct profile keeps its price: Gate 5 compares every delegate against direct in the lead
+        p["prices"] = {"source": "test", "fetched-at": now_iso(-60), MODEL: dict(PRICE),
+                       "lead-grok-FAKE": p["prices"]["lead-grok-FAKE"]}
         p["allowances"].update({"stop-at-usd": 4.5, "cash-cap-per-task-usd": 0.5})
         p["profiles"][0]["request-params"] = {"reasoning": {"effort": "low"}, "temperature": 0}
         return p
@@ -578,7 +580,8 @@ class F10_SmokeLabel(Base):
                 G.OR.live_prices = lambda ids: {"fetched-at": now_iso(), **{i: dict(PRICE) for i in ids}}
                 doc = G.build(SimpleNamespace(calibration=cal, spend_ledger=self.spend, workspace=[self.ws], tasks=["t"],
                                               excluded=[], actor="a", granted="g", provenance="p", per_task_cap=0.5,
-                                              calls_limit=3))
+                                              calls_limit=3, lead_model="x-ai/lead-FAKE", lead_input_per_mtok=3.0,
+                                              lead_output_per_mtok=15.0, direct_max_tokens=4000))
                 ev = doc["profiles"][0]["evidence"]
                 self.assertEqual(ev["qualification-level"], "smoke-qualified")
                 self.assertNotIn("qualified", ev)

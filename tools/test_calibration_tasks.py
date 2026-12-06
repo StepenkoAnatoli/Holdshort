@@ -851,7 +851,7 @@ class T14_RunPolicyHashesActualFilesAndProviderLimit(unittest.TestCase):
     def _args(self, cal, td):
         return type("A", (), {"calibration": cal, "spend_ledger": Path(td) / "s.jsonl", "workspace": [], "tasks": [],
                               "excluded": [], "actor": "a", "granted": "g", "provenance": "p", "per_task_cap": 0.5,
-                              "calls_limit": 1})()
+                              "calls_limit": 1, "lead_model": "x-ai/lead-FAKE", "lead_input_per_mtok": 3.0, "lead_output_per_mtok": 15.0, "direct_max_tokens": 4000})()
 
     def _copy(self, td):
         d = Path(td) / "grok"
@@ -880,7 +880,8 @@ class T14_RunPolicyHashesActualFilesAndProviderLimit(unittest.TestCase):
             cal = self._cal(td, pins)
             with mock.patch.object(G.OR, "live_prices", return_value={}):
                 doc = G.build(self._args(cal, td))
-            self.assertEqual(doc["profiles"], [])
+            # the operator's lead-direct profile is always present (Gate 5 baseline); no delegate qualified
+            self.assertEqual([x for x in doc["profiles"] if x["id"] != "lead-x-ai-lead-FAKE"], [])
             for victim in ("sandbox_grade.py", "openrouter.py", "openrouter_run_policy.py"):
                 with self.subTest(changed=victim):
                     orig = (d / victim).read_bytes()
