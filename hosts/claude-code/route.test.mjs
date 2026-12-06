@@ -622,11 +622,12 @@ test('a decision or Outcome file never stands without its ledger line: a failed 
   assert.ok(existsSync(join(trace, 'decisions', 'pw-2-1.json')));
   rmSync(join(trace, 'decisions', 'pw-2-1.json'));
   // another run appends its whole line before this run's append fails halfway: its line is never cut. The part left has
-  // no newline at its end, so the next run refuses the ledger (exit 4) rather than append to it, and nothing is lost
+  // no newline at its end, so the next run refuses the ledger (exit 4) rather than append to it, and nothing is lost;
+  // the message says the line could not be cut off (second break test of #193: H7, H8)
   const other = `${JSON.stringify(JSON.parse(ledger().trim().split('\n').pop()))}\n`;
   const kept = ledger();
   const racing = (orig) => (path, text) => { orig(path, other); orig(path, String(text).slice(0, 10)); throw fsError('ENOSPC'); };
-  assert.throws(() => withFs({ appendFileSync: racing }, () => run(req({ taskId: 'pw-4' }), { traceDir: trace })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); decision file pw-4-1.json was removed again, so nothing is recorded' });
+  assert.throws(() => withFs({ appendFileSync: racing }, () => run(req({ taskId: 'pw-4' }), { traceDir: trace })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); the line could not be cut off, so ledger.jsonl may end with part or all of it: check its last line before the next run; decision file pw-4-1.json was removed again' });
   assert.ok(ledger().startsWith(`${kept}${other}`), "the other run's line is kept");
   assert.throws(() => readLedger(trace), { code: 4, message: /does not end with a newline/ });
   writeFileSync(join(trace, 'ledger.jsonl'), kept);
@@ -962,6 +963,35 @@ test('second break test of #193 (H5): a trace folder, a decision file or its fol
   assert.throws(() => withFs({ mkdirSync: decisionsAt('EACCES') }, () => run(req({ taskId: 'bt-3' }), { traceDir: trace })), { code: 4, message: 'cannot write decision file bt-3-1.json (EACCES): its folder cannot be made, so nothing is recorded' });
   assert.equal(readFileSync(join(trace, 'ledger.jsonl'), 'utf8'), kept);
   assert.ok(!existsSync(join(trace, 'decisions', 'bt-3-1.json')) && !existsSync(join(trace, 'route.lock')));
+});
+
+test('second break test of #193 (H7, H8, H9): an append that could not be undone says what the file may hold; a new file whose append failed is removed even empty', () => {
+  // H7: an append that wrote part of its line and could not cut it off says so, and the ledger's refusal names both cases
+  // (a line written by hand, a line an append failed to finish) and what the lead does with each
+  const h7 = tmp();
+  run(req({ taskId: 'bt-7' }), { traceDir: h7 });
+  assert.throws(() => withFs({ appendFileSync: failingHalfway('ENOSPC'), truncateSync: failing('EPERM') }, () => dispatch('bt-7', 'cc-opus-high', { projectStop: CLEAR, traceDir: h7, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); the line could not be cut off, so ledger.jsonl may end with part or all of it: check its last line before the next run' });
+  assert.throws(() => status('bt-7', { traceDir: h7, policyPath: POLICY_PATH }), { code: 4, message: `ledger does not end with a newline (last line unterminated: written by hand, or part of a line an append failed to finish); refusing to read or append (${join(h7, 'ledger.jsonl')}); the lead adds the missing newline if the last line is a whole record, which changes no record, and removes the line if it is part of one` });
+  // H8: an append that wrote its whole line and then failed (a close that reports a deferred write error), with the cut
+  // failing too: the ledger holds the record, so the message no longer says nothing is recorded
+  const h8 = tmp();
+  run(req({ taskId: 'bt-8' }), { traceDir: h8 });
+  const whole = (code) => (orig) => (path, text) => { orig(path, text); throw fsError(code); };
+  assert.throws(() => withFs({ appendFileSync: whole('EIO'), truncateSync: failing('EPERM') }, () => run(req({ taskId: 'bt-8', now: '2026-10-17T19:30:00Z' }), { traceDir: h8 })), { code: 4, message: 'cannot append to ledger.jsonl (EIO); the line could not be cut off, so ledger.jsonl may end with part or all of it: check its last line before the next run; decision file bt-8-2.json was removed again' });
+  assert.deepEqual(readLedger(h8).map((r) => r.seq), [1, 2], 'the whole line stands');
+  // the same with the cut working: the ledger is as it was, and nothing is recorded
+  assert.throws(() => withFs({ appendFileSync: whole('EIO') }, () => run(req({ taskId: 'bt-8', now: '2026-10-17T19:40:00Z' }), { traceDir: h8 })), { code: 4, message: 'cannot append to ledger.jsonl (EIO); decision file bt-8-3.json was removed again, so nothing is recorded' });
+  assert.deepEqual(readLedger(h8).map((r) => r.seq), [1, 2]);
+  // H9: the append that creates the ledger fails before writing a byte: the empty ledger it created is removed, so the
+  // trace holds no ledger (its digest in qualification-stats.json stays null), only the empty decisions/ folder
+  const h9 = join(tmp(), 'fresh');
+  const nothing = (code) => (orig) => (path) => { orig(path, ''); throw fsError(code); };
+  assert.throws(() => withFs({ appendFileSync: nothing('ENOSPC') }, () => run(req({ taskId: 'bt-9' }), { traceDir: h9 })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); decision file bt-9-1.json was removed again, so nothing is recorded' });
+  assert.deepEqual(readdirSync(h9, { recursive: true }), ['decisions']);
+  const usage = join(tmp(), 'fresh');
+  const reading = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };
+  assert.throws(() => withFs({ appendFileSync: nothing('EDQUOT') }, () => route.recordUsage(reading, { traceDir: usage, policyPath: USAGE_POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to usage.jsonl (EDQUOT)' });
+  assert.ok(!existsSync(usage), 'no usage.jsonl, and no trace folder');
 });
 
 test('Gate 3: a loaded frozen copy edited in memory is read structurally; the content decides, at every decision (break test of #193: H12)', () => {

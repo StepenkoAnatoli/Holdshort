@@ -930,7 +930,9 @@ export function readLedger(traceDir = DEFAULT_TRACE) {
   if (!existsSync(path)) return [];
   const text = readFileSync(path, 'utf8');
   // an append onto an unterminated last line would itself write an unparseable line, repairable only by a rewrite
-  if (text.length && !text.endsWith('\n')) throw new RouterError(4, `ledger does not end with a newline (last line unterminated, probably hand-written); refusing to read or append (${path}); the lead terminates the last line, which changes no record`);
+  // a line written by hand without its newline is a whole record; a line an append failed to finish and could not cut
+  // off is not, and a newline added to it makes it unparseable (second break test: H7)
+  if (text.length && !text.endsWith('\n')) throw new RouterError(4, `ledger does not end with a newline (last line unterminated: written by hand, or part of a line an append failed to finish); refusing to read or append (${path}); the lead adds the missing newline if the last line is a whole record, which changes no record, and removes the line if it is part of one`);
   const lines = text.split('\n');
   lines.pop();
   const lastSeq = new Map();
@@ -973,10 +975,12 @@ function ledgerLine(policy, rec) {
   return { marked, line: { name: 'ledger.jsonl', text: `${JSON.stringify(marked)}\n` } };
 }
 // an append that fails leaves the file as it was (GPT review of #193, round 5): the part of the line it wrote is cut off,
-// and a file it created is removed. Only this run's own part is cut: everything after the old end must be a beginning
-// of the line, so a line another run appended meanwhile is never cut. Whatever is not cut (that case, or a cut that
-// fails) leaves a last line with no newline, which readLedger and readUsage refuse rather than append to. What comes
-// before the append (its folder, the file's size) fails the same way, exit 4 (GPT review of #193, round 6)
+// and a file it created is removed, even when nothing reached it (second break test: H9). Only this run's own part is
+// cut: everything after the old end must be a beginning of the line, so a line another run appended meanwhile is never
+// cut. Whatever is not cut (that case, or a cut that fails) is named: the file may then end with part of the line, which
+// readLedger and readUsage refuse rather than append to, or with all of it, a record that stands (second break test: H7,
+// H8). The error says whether the file is as it was (restored). What comes before the append (its folder, the file's
+// size) fails the same way, exit 4 (GPT review of #193, round 6)
 function appendWhole(path, text) {
   let before;
   try {
@@ -988,14 +992,18 @@ function appendWhole(path, text) {
   try {
     appendFileSync(path, text);
   } catch (e) {
+    let restored = false;
     try {
       const tail = existsSync(path) ? readFileSync(path).subarray(before ?? 0) : null;
-      if (tail?.length && Buffer.from(text).subarray(0, tail.length).equals(tail)) {
+      if (tail === null) restored = before === null;
+      else if (Buffer.from(text).subarray(0, tail.length).equals(tail)) {
         if (before === null) unlinkSync(path);
-        else truncateSync(path, before);
+        else if (tail.length) truncateSync(path, before);
+        restored = true;
       }
-    } catch { /* refused at the next read */ }
-    throw new RouterError(4, `cannot append to ${basename(path)} (${e?.code ?? 'error'})`);
+    } catch { /* named below */ }
+    const left = restored ? '' : `; the line could not be cut off, so ${basename(path)} may end with part or all of it: check its last line before the next run`;
+    throw Object.assign(new RouterError(4, `cannot append to ${basename(path)} (${e?.code ?? 'error'})${left}`), { restored });
   }
 }
 function appendLine(traceDir, line) {
@@ -1046,7 +1054,8 @@ function replaceWhole(path, text) {
 // append fails the file is removed again, so no file stands without its line and the same command can run again (GPT
 // review of #193, round 5). The file is created with 'wx', so it is this run's own: the removal never takes another
 // run's. Any failure between the two removes it, whatever was thrown (GPT review of #193, round 6). A removal that fails
-// is named with the append's failure
+// is named with the append's failure. An append that could not leave the ledger as it was says so, and the file is
+// removed all the same: the ledger may then hold part or all of its line (second break test: H8)
 function writeRecorded(name, path, text, traceDir, line) {
   try {
     mkdirSync(dirname(path), { recursive: true });
@@ -1063,7 +1072,8 @@ function writeRecorded(name, path, text, traceDir, line) {
     } catch (r) {
       throw new RouterError(4, `${failed}; ${name} could not be removed (${r?.code ?? 'error'}) and stands without its ledger line: remove it, then run the command again`);
     }
-    throw new RouterError(4, `${failed}; ${name} was removed again, so nothing is recorded`);
+    // nothing is recorded when the append left the ledger as it was; when it could not, its message says so
+    throw new RouterError(4, `${failed}; ${name} was removed again${e?.restored === false ? '' : ', so nothing is recorded'}`);
   }
 }
 function appendRecord(traceDir, policy, rec) {
