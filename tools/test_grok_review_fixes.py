@@ -31,6 +31,7 @@ import io
 import json
 import multiprocessing
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -190,7 +191,7 @@ class Base(unittest.TestCase):
         dec = br.decide(json.loads(bp.read_text()), json.loads(pp.read_text()))
         return bp, pp, self.write("decision.json", dec), dec
 
-    def dispatch(self, bp, pp, dp, rec=None, mutate=None, live=None, used=None, spend=None):
+    def dispatch(self, bp, pp, dp, rec=None, mutate=None, live=None, used=None, spend=None, prepare=None):
         """dispatch.py main() in-process: supervise() runs the child in-process (after mutate). Output: self.out."""
         D = load("dispatch.py")
         OR = D._load("grok_openrouter", "openrouter.py")
@@ -210,6 +211,8 @@ class Base(unittest.TestCase):
                 return exc.code if isinstance(exc.code, int) else 2
 
         route.supervise = fake_supervise
+        if prepare:
+            prepare(D, OR)
         argv = ["--real-openrouter", "--base-url", "https://openrouter.ai/api/v1", "--brief", str(bp), "--policy", str(pp),
                 "--decision", str(dp), "--ledger", str(used or self.used), "--state-dir", str(self.dir / "state"),
                 "--spend-ledger", str(spend or self.spend), "--request-log", str(self.log)]
@@ -1236,8 +1239,12 @@ class GPT5_ReviewOfE0d53ff(Base):
         price = {"input-per-mtok": 1, "output-per-mtok": 1}
         included = {"prompt_tokens": 0, "completion_tokens": 1000, "completion_tokens_details": {"reasoning_tokens": 400}}
         separate = {"prompt_tokens": 0, "completion_tokens": 100, "completion_tokens_details": {"reasoning_tokens": 400}}
-        self.assertEqual(OR.settlement(200, {"usage": included}, price, 1, 1, True)[0], 1000)
+        # with no usage.cost, reasoning is added on top of completion under either convention: an upper bound
+        # (break test of 5f57d23, H5: under the separate convention ct >= rt was undercounted before)
+        self.assertEqual(OR.settlement(200, {"usage": included}, price, 1, 1, True)[0], 1400)
         self.assertEqual(OR.settlement(200, {"usage": separate}, price, 1, 1, True)[0], 500)
+        # with a usage.cost, reasoning within completion is not added again (the reported cost is the bill)
+        self.assertEqual(OR.settlement(200, {"usage": {**included, "cost": 0.0001}}, price, 1, 1, True)[0], 1000)
 
 
 
@@ -1448,6 +1455,180 @@ class GPT7_ReviewOfDa52177(Base):
         self.assertFalse(r["settled"])
         self.assertIn("No space left", r["error"])
         self.assertEqual(OR.content_of(r["response"]), OR.content_of(reply()))
+
+
+def _hi(mt=100):
+    return {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": mt}
+
+
+class BT187_BreakTestOf5f57d23(Base):
+    """Break test of 5f57d23: fresh-reader contract hypotheses, each reproduced red first."""
+
+    def _chat(self, OR, rec, **kw):
+        OR.OPENER_FACTORY = rec.factory
+        return OR.chat(_hi(), PRICE, ledger=self.spend, request_log=kw.pop("log", self.log), kind="t", label="t", **kw)
+
+    # H1: a ledger-guard failure while logging after the send must not turn a paid reply into a refusal
+    def test_h1_a_log_failure_after_the_send_never_loses_the_reply(self):
+        def relink(_):
+            os.unlink(self.log)
+            os.link(self.spend, self.log)
+
+        def loosen(_):
+            os.chmod(self.state_root, 0o775)
+        for name, hook in (("log hard-linked to the ledger", relink), ("state root made group-writable", loosen)):
+            with self.subTest(name):
+                self.use_state_root(self.dir / f"root-{len(name)}")
+                OR = load("openrouter.py")
+                OR.TEST_STATE_ROOT = self.state_root
+                rec = Recorder(payload=reply())
+                inner = rec.open
+
+                def opened(req, timeout=None, inner=inner, hook=hook):
+                    hook(req)
+                    return inner(req, timeout)
+                rec.open = opened
+                try:
+                    r = self._chat(OR, rec)
+                except OR.BudgetError as exc:
+                    self.fail(f"a paid call surfaced as a refusal: {exc}")
+                self.assertEqual(len(rec.calls), 1)
+                self.assertEqual(OR.content_of(r["response"]), OR.content_of(reply()))
+                os.chmod(self.state_root, 0o755)
+
+    # H2: a request log that cannot be opened refuses before the reservation, and nothing is held
+    def test_h2_an_unusable_request_log_refuses_before_reserving(self):
+        OR = load("openrouter.py")
+        blocker = self.dir / "a-file"
+        blocker.write_text("x")
+        rec = Recorder(payload=reply())
+        with self.assertRaises(OR.BudgetError):
+            self._chat(OR, rec, log=blocker / "req.jsonl")
+        self.assertEqual(rec.calls, [])
+        self.assertEqual(OR.spent_micro(self.spend), 0, "the worst case stays reserved for a request never sent")
+
+    def test_h2_a_log_write_failing_after_the_reservation_releases_it(self):
+        OR = load("openrouter.py")
+        orig = OR._write_log
+        OR._write_log = lambda fd, entry: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+        rec = Recorder(payload=reply())
+        try:
+            with self.assertRaises(OR.BudgetError):
+                self._chat(OR, rec)
+        finally:
+            OR._write_log = orig
+        self.assertEqual(rec.calls, [])
+        self.assertEqual(OR.spent_micro(self.spend), 0)
+
+    # H3: a head replace that fails while settling says the ledger may be inconsistent and leaves no temp file
+    def test_h3_a_failed_head_replace_while_settling_is_reported_truthfully(self):
+        OR = load("openrouter.py")
+        real_replace, n = os.replace, []
+
+        def replace(a, b):
+            n.append(a)
+            if len(n) == 2:
+                raise OSError(28, "No space left on device")
+            return real_replace(a, b)
+        OR.os = SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")})
+        OR.os.replace = replace
+        try:
+            r = self._chat(OR, Recorder(payload=reply()))
+        finally:
+            OR.os = os
+        self.assertFalse(r["settled"])
+        self.assertIn("may be inconsistent", r["error"])
+        self.assertEqual([p.name for p in self.canon.iterdir() if ".tmp-" in p.name], [])
+
+    # H4: a reply nested deeper than any real reply is not kept: it could not be stored or re-read on 3.10/3.11
+    def test_h4_a_deeply_nested_reply_settles_at_the_worst_case_and_is_not_kept(self):
+        OR = load("openrouter.py")
+        doc = reply()
+        nest = 1
+        for _ in range(200):
+            nest = [nest]
+        doc["id"] = nest
+        r = self._chat(OR, Recorder(payload=doc))
+        self.assertIsNone(r["response"])
+        self.assertEqual(r["cost-micro"], r["worst-case-micro"])
+        OR.spent_micro(self.spend)
+
+    # H5: with no usage.cost, reasoning tokens at or below the completion count are still counted
+    def test_h5_no_usage_cost_counts_reasoning_on_top_of_completion(self):
+        OR = load("openrouter.py")
+        sep = OR.settlement(200, {"usage": {"prompt_tokens": 0, "completion_tokens": 900,
+                                            "completion_tokens_details": {"reasoning_tokens": 400}}}, PRICE, 10**9, 2000, True)
+        both = OR.settlement(200, {"usage": {"prompt_tokens": 0, "completion_tokens": 1300}}, PRICE, 10**9, 2000, True)
+        self.assertGreaterEqual(sep[0], both[0])
+
+    # H6: a total_tokens that contradicts the counts settles at the worst case at least
+    def test_h6_contradictory_total_tokens_settles_at_the_worst_case(self):
+        OR = load("openrouter.py")
+        u = {"prompt_tokens": 10, "completion_tokens": 10, "cost": 0.0001}
+        self.assertEqual(OR.settlement(200, {"usage": {**u, "total_tokens": 500000}}, PRICE, 26573, 100, True)[0], 26573)
+        self.assertLess(OR.settlement(200, {"usage": {**u, "total_tokens": 20}}, PRICE, 26573, 100, True)[0], 26573,
+                        "control: a consistent total settles at what the usage proves")
+
+    # H7: the state root and its parents are created without group or other write under a 002 umask
+    def test_h7_ensure_state_dir_works_under_a_group_writable_umask(self):
+        OR = load("openrouter.py")
+        OR.TEST_STATE_ROOT = self.dir / "fresh" / "nested" / "root"
+        old = os.umask(0o002)
+        try:
+            d = OR.ensure_state_dir()
+        finally:
+            os.umask(old)
+        self.assertTrue(d.is_dir())
+        self.assertEqual(stat.S_IMODE(os.stat(OR.TEST_STATE_ROOT).st_mode) & 0o022, 0)
+
+    # H8: a budget refusal inside the child exits 3 (REFUSED), not as a failed supervised send
+    def test_h8_a_budget_refusal_in_the_child_exits_refused(self):
+        bp, pp, dp, _ = self.decided()
+
+        def race(D, OR):  # another process reserves between the child's preview and its own reservation
+            orig = OR.reserve
+
+            def reserve(ledger, worst, stop, meta):
+                orig(ledger, 4_500_000 - OR.spent_micro(ledger) - 1, 4.5, {"kind": "racing"})
+                return orig(ledger, worst, stop, meta)
+            OR.reserve = reserve
+        rc, rec, D, _ = self.dispatch(bp, pp, dp, prepare=race)
+        self.assertEqual(rec.calls, [])
+        self.assertEqual(rc, D.REFUSED, self.out)
+        self.assertIn("REFUSED", self.out)
+
+    # H9: blocks apply_files cannot parse, stray END lines and duplicate paths are listed as discarded
+    def test_h9_apply_files_lists_every_block_it_does_not_write(self):
+        A = load("apply_files.py")
+        (self.ws / "txncli").mkdir()
+        cases = {
+            "unterminated": "=== FILE: txncli/a.py ===\na=1\n=== END FILE ===\n=== FILE: txncli/b.py ===\nb=2\n",
+            "crlf": "=== FILE: txncli/a.py ===\r\na=1\r\n=== END FILE ===\r\n",
+            "stray end": "=== FILE: txncli/d.md ===\nl1\n=== END FILE ===\nl2\n=== END FILE ===\n",
+            "duplicate": ("=== FILE: txncli/c.py ===\n1\n=== END FILE ===\n"
+                          "=== FILE: txncli/c.py ===\n2\n=== END FILE ===\n"),
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                written, discarded = A.apply(self.brief(), text)
+                self.assertTrue(discarded, f"{name}: nothing listed as discarded ({written})")
+        written, _ = A.apply(self.brief(), cases["duplicate"])
+        self.assertEqual(written, [], "a duplicated path is written although the reply is ambiguous")
+
+    # H11: a ledger entry with a non-string call-id fails closed as a LedgerError
+    def test_h11_an_odd_but_chained_ledger_fails_closed_as_a_ledger_error(self):
+        OR = load("openrouter.py")
+        OR._append(self.spend, [], {"entry": "reserve", "call-id": ["x"], "worst-case-micro": 1})
+        with self.assertRaises(OR.LedgerError):
+            OR.spent_micro(self.spend)
+
+    # H12: the reply's id is stored in the ledger only as a short string
+    def test_h12_a_huge_reply_id_does_not_bloat_the_ledger(self):
+        OR = load("openrouter.py")
+        doc = reply()
+        doc["id"] = "g" * 1_000_000
+        self._chat(OR, Recorder(payload=doc))
+        self.assertLess(self.spend.stat().st_size, 64 * 1024)
 
 
 if __name__ == "__main__":

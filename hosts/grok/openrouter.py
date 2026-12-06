@@ -361,11 +361,26 @@ def _own_dir_problem(d: Path, private: bool):
     return None
 
 
+def _mkdirs_private(path: Path) -> None:
+    """mkdir -p, each directory it creates 0700 whatever the umask: a 002 umask would otherwise make a fresh state root
+    group-writable and the ancestor check would then refuse it on every run (break test of 5f57d23, H7)."""
+    missing = []
+    while not os.path.lexists(path):
+        missing.append(path)
+        path = path.parent
+    for p in reversed(missing):
+        try:
+            os.mkdir(p, 0o700)
+        except FileExistsError:
+            continue
+        os.chmod(p, 0o700)
+
+
 def ensure_state_dir() -> Path:
     """Create state_dir() (0700) if needed and check it: a real directory, owned by this user, private."""
     d = state_dir()
     try:
-        d.parent.parent.mkdir(parents=True, exist_ok=True)
+        _mkdirs_private(d.parent.parent)
         # whoever can write to a directory can rename what is in it: every directory the ledger hangs from must be
         # this user's and not writable by group or others, or another user could move holdshort/ away and start a
         # fresh ledger (GPT review of da52177, F1). The state root (~/.local/state) and ~/.local are checked without
@@ -509,12 +524,13 @@ def _verify(ledger: Path) -> list[dict]:
     for i, line in enumerate(lines):
         try:
             e = json.loads(line)
-        except ValueError as exc:
-            raise LedgerError(f"spend ledger line {i + 1} is not JSON") from exc
-        if not isinstance(e, dict):
-            raise LedgerError(f"spend ledger line {i + 1} is not a JSON object")
-        body = {k: v for k, v in e.items() if k != "hash"}
-        if e.get("seq") != i or e.get("prev") != prev or e.get("hash") != hashlib.sha256(_canon(body)).hexdigest():
+            if not isinstance(e, dict):
+                raise LedgerError(f"spend ledger line {i + 1} is not a JSON object")
+            body = {k: v for k, v in e.items() if k != "hash"}
+            digest = hashlib.sha256(_canon(body)).hexdigest()
+        except (ValueError, RecursionError, TypeError) as exc:  # every reader fails closed as a LedgerError
+            raise LedgerError(f"spend ledger line {i + 1} is not readable JSON") from exc
+        if e.get("seq") != i or e.get("prev") != prev or e.get("hash") != digest:
             raise LedgerError(f"spend ledger chain broken at line {i + 1} (edited, reordered or inserted)")
         prev = e["hash"]
         entries.append(e)
@@ -533,6 +549,8 @@ def _verify(ledger: Path) -> list[dict]:
         raise LedgerError("spend ledger does not match its head (truncated or rolled back)")
     reserved, settled = set(), set()
     for e in entries:
+        if not isinstance(e.get("call-id"), str):  # an unhashable call-id must not escape as a TypeError (bt 5f57d23 H11)
+            raise LedgerError("spend ledger entry without a string call-id")
         if e.get("entry") == "reserve":
             if not _micro(e.get("worst-case-micro"), positive=True) or e.get("call-id") in reserved:
                 raise LedgerError("malformed reservation in the spend ledger")
@@ -557,11 +575,18 @@ def _append(ledger: Path, entries: list[dict], entry: dict) -> dict:
     head = _head_path(ledger)
     tmp = head.with_name(head.name + f".tmp-{uuid.uuid4().hex}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps({"seq": entry["seq"], "hash": entry["hash"]}))
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, head)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"seq": entry["seq"], "hash": entry["hash"]}))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, head)
+    except BaseException:
+        try:  # no stray temp file; the ledger line is written but the head is not, so every reader now fails closed
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     entries.append(entry)
     return entry
 
@@ -661,14 +686,23 @@ def _proven_cost(parsed: dict, price: dict):
     rt = _count(raw_rt)
     # a details block or reasoning count that is present but unreadable makes the usage incomplete (break test, H4)
     details_bad = (details is not None and not isinstance(details, dict)) or (raw_rt is not None and rt is None)
-    computed = None
-    if pt is not None and ct is not None:
-        out_tokens = ct + rt if rt is not None and rt > ct else ct
-        computed = _ceil(Decimal(pt) * _rate(price, "input-per-mtok") + Decimal(out_tokens) * _rate(price, "output-per-mtok")
-                         + _request_micro(price))
     rep = usage.get("cost")
     reported = _reported_micro(rep) if rep is not None else None
     cost_bad = rep is not None and reported is None
+    computed = None
+    if pt is not None and ct is not None:
+        # with no usable usage.cost the counts are the only proof, so reasoning is counted on top of the completion:
+        # an upper bound whether the provider bills it inside or beside completion_tokens (break test of 5f57d23, H5)
+        if rt is not None and (rt > ct or reported is None):
+            out_tokens = ct + rt
+        else:
+            out_tokens = ct
+        computed = _ceil(Decimal(pt) * _rate(price, "input-per-mtok") + Decimal(out_tokens) * _rate(price, "output-per-mtok")
+                         + _request_micro(price))
+        # a total_tokens that matches neither convention contradicts the counts: usage incomplete (H6)
+        raw_total = usage.get("total_tokens")
+        if raw_total is not None and _count(raw_total) not in (pt + ct, pt + ct + (rt or 0)):
+            details_bad = True
     if computed is None and reported is None:
         why = "usage.cost invalid" if cost_bad else "usage token counts missing or invalid"
         return None, why, False
@@ -720,14 +754,36 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
         raise BudgetError(f"unsupported request: {exc}") from exc
     worst = worst_case_micro(est, mt, price)
     protected = ledger_files(ledger)
-    prob = same_file_problem(request_log, protected)
-    if prob:
-        raise LedgerError(prob)
+    # the log is opened and checked before anything is reserved, and both log lines go to this one checked
+    # descriptor: a log that cannot be opened refuses with nothing held, and a path swapped or a directory loosened
+    # during the call cannot fail the second line (break test of 5f57d23, H1/H2)
+    try:
+        prob = same_file_problem(request_log, protected)
+        if prob:
+            raise LedgerError(prob)
+        log_fd = _open_log(request_log, protected)
+    except OSError as exc:
+        raise BudgetError(f"request log {request_log} unusable ({type(exc).__name__}: {exc}); nothing sent") from exc
+    try:
+        return _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, expected_provider, est, mt, worst)
+    finally:
+        os.close(log_fd)
+
+
+def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, expected_provider, est, mt, worst) -> dict:
     call_id = reserve(ledger, worst, stop_at, {"kind": kind, "label": label, "model-requested": body["model"],
                                                "prompt-estimate": est, "max-tokens": mt})
-    _log(request_log, {"ts": now_iso(), "call-id": call_id, "method": "POST", "url": OPENROUTER_BASE + "/chat/completions",
-                       "headers": {"Authorization": "Bearer [REDACTED]", "Content-Type": "application/json"}, "body": body},
-         protected)
+    try:
+        _write_log(log_fd, {"ts": now_iso(), "call-id": call_id, "method": "POST",
+                            "url": OPENROUTER_BASE + "/chat/completions",
+                            "headers": {"Authorization": "Bearer [REDACTED]", "Content-Type": "application/json"},
+                            "body": body})
+    except Exception as exc:  # nothing has been sent: release the reservation and refuse
+        try:
+            settle(ledger, call_id, 0, {"kind": kind, "label": label, "cost-source": "not sent (request log failed)"})
+        except (LedgerError, OSError):
+            pass  # the reservation then stays at its worst case: fail closed
+        raise BudgetError(f"request log write failed ({type(exc).__name__}); nothing sent") from exc
     req = urllib.request.Request(OPENROUTER_BASE + "/chat/completions", data=json.dumps(body).encode("utf-8"),
                                  headers={"Content-Type": "application/json",
                                           "Authorization": "Bearer " + os.environ[KEY_ENV].strip()}, method="POST")
@@ -753,14 +809,18 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
             json.dumps(parsed, ensure_ascii=False).encode("utf-8")
         except (ValueError, RecursionError) as exc:
             parsed, error = None, f"reply cannot be re-serialised ({type(exc).__name__})"
+    if parsed is not None and _depth_over(parsed, MAX_REPLY_DEPTH):
+        # far deeper than any real reply: on 3.10/3.11 it could pass the check above and still fail a later, deeper
+        # json.dumps (settle, response.json) or every later ledger read (break test of 5f57d23, H4)
+        parsed, error = None, f"reply nested deeper than {MAX_REPLY_DEPTH} levels"
     parsed = _redact_key(parsed)  # a reply echoing the key never reaches response.json (GPT review of e761da9)
     p = parsed if isinstance(parsed, dict) else {}
     identity_ok = status == 200 and p.get("model") == body["model"] and p.get("provider") == expected_provider
     cost, source = settlement(status, parsed, price, worst, mt, identity_ok)
     usage = p.get("usage") if isinstance(p.get("usage"), dict) else {}
     details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
-    meta = {"kind": kind, "label": label, "model-requested": body["model"], "model-reported": p.get("model"),
-            "provider-reported": p.get("provider"), "generation-id": p.get("id"), "http-status": status,
+    meta = {"kind": kind, "label": label, "model-requested": body["model"], "model-reported": _short(p.get("model")),
+            "provider-reported": _short(p.get("provider")), "generation-id": _short(p.get("id")), "http-status": status,
             "identity-ok": identity_ok, "prompt-tokens": _count(usage.get("prompt_tokens")),
             "completion-tokens": _count(usage.get("completion_tokens")),
             "reasoning-tokens": _count(details.get("reasoning_tokens")),
@@ -768,16 +828,19 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     settled = True
     try:
         settle(ledger, call_id, cost, meta)
-    except (LedgerError, OSError) as exc:  # OSError too: a full disk must not lose a paid reply (GPT on da52177, F2)
-        # the request has gone out: this is not a refusal. The reservation stays at its worst case; the reply is kept
+    except (LedgerError, OSError, RecursionError) as exc:  # a full disk must not lose a paid reply (GPT on da52177, F2)
+        # the request has gone out: this is not a refusal. The reply is kept. If the failure came after the ledger line
+        # was written (the head update), the ledger may be inconsistent and every later reader fails closed until it is
+        # repaired by hand; otherwise the reservation stays at its worst case (break test of 5f57d23, H3)
         settled = False
         error = f"{error}; " if error else ""
-        error += f"settlement failed after the call (reservation kept at its worst case): {exc}"
-    try:  # best effort: the call is settled; a failing log must not lose the paid reply (break test of 4addb7d, H20)
-        _log(request_log, {"ts": now_iso(), "call-id": call_id, "response-status": status, "identity-ok": identity_ok,
-                           "model-reported": meta["model-reported"], "provider-reported": meta["provider-reported"],
-                           "usage": usage or None, "error": meta["error"]}, protected)
-    except (OSError, ValueError):
+        error += ("settlement failed after the call (the reservation stays at its worst case; the ledger may be "
+                  f"inconsistent and then fails closed): {exc}")
+    try:  # best effort: a failing log line must not lose the paid reply (break tests of 4addb7d H20 and 5f57d23 H1)
+        _write_log(log_fd, {"ts": now_iso(), "call-id": call_id, "response-status": status, "identity-ok": identity_ok,
+                            "model-reported": meta["model-reported"], "provider-reported": meta["provider-reported"],
+                            "usage": usage or None, "error": meta["error"]})
+    except Exception:
         pass
     return {"status": status, "response": parsed, "error": error, "identity-ok": identity_ok, "settled": settled,
             "cost-micro": cost,
@@ -870,16 +933,52 @@ def _same_inode_problem(st, path, protected) -> str | None:
     return None
 
 
-def _log(path: Path, entry: dict, protected: list | None = None) -> None:
+def _open_log(path: Path, protected: list | None = None) -> int:
+    """An O_APPEND descriptor for the request log, never through a symlink, checked on the open file itself (so a
+    link made after any earlier check is caught too). Raises LedgerError or OSError."""
     ensure_parent(path)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    if protected:  # checked on the open file itself, so a link made after any earlier check is caught too
+    if protected:
         prob = _same_inode_problem(os.fstat(fd), path, protected)
         if prob:
             os.close(fd)
             raise LedgerError(prob)
-    with os.fdopen(fd, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry, sort_keys=True) + "\n")
+    return fd
+
+
+def _write_log(fd: int, entry: dict) -> None:
+    data = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
+    while data:
+        data = data[os.write(fd, data):]
+
+
+def _log(path: Path, entry: dict, protected: list | None = None) -> None:
+    fd = _open_log(path, protected)
+    try:
+        _write_log(fd, entry)
+    finally:
+        os.close(fd)
+
+
+MAX_REPLY_DEPTH = 64
+SHORT_FIELD_CHARS = 256
+
+
+def _depth_over(obj, limit: int) -> bool:
+    """True when obj nests containers deeper than limit (iterative: no recursion limit is involved)."""
+    stack = [(obj, 1)]
+    while stack:
+        o, d = stack.pop()
+        if isinstance(o, (dict, list)):
+            if d > limit:
+                return True
+            stack.extend((v, d + 1) for v in (o.values() if isinstance(o, dict) else o))
+    return False
+
+
+def _short(v):
+    """A reply field kept in the ledger only as a short string; anything else is not kept (break test of 5f57d23, H12)."""
+    return v if isinstance(v, str) and len(v) <= SHORT_FIELD_CHARS else None
 
 
 def content_of(response: dict | None) -> str:

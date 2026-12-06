@@ -41,13 +41,17 @@ opt-in OpenRouter real mode described below.
   default request log `requests.jsonl`). `<home>` comes from the password
   database, not `$HOME` or `$XDG_STATE_HOME`, so a changed environment cannot
   give the same user a second ledger; this works on Linux and macOS. The
-  directory is created 0700 and refused when it is a symlink, not owned by the
+  directory, and any missing parent it creates, is created 0700 whatever the
+  umask, and refused when it is a symlink, not owned by the
   user, or open to group or others (its parent `holdshort/`, the state root
   `~/.local/state`, `~/.local` and the home directory must be this user's and
   not writable by group or others; the state root and `~/.local` must not be
   symlinks); the files are 0600 and never opened
   through a symlink. An existing ledger, head, lock, replay or request-log file
   that group or others can read or write is refused (chmod 600 it).
+  The directory checks read mode bits only: on macOS an extended ACL that lets
+  another user write to an ancestor is not detected (known limit; Linux POSIX
+  ACLs show in the group bits and are caught).
   - `--spend-ledger` and `--ledger` may be left out in real mode. When given,
     each must resolve to that same file and must not be a symlink. A ledger
     file in the directory that is a symlink is refused too. The check runs
@@ -56,11 +60,19 @@ opt-in OpenRouter real mode described below.
     (it carries no guarantee), except the spend ledger, its head or lock, or the
     replay or authorization ledger or their locks, which are refused under any
     name: another spelling, a symlink or a hard link (compared by device and
-    inode); the opened log file is checked again before every write.
+    inode). The log is opened and checked before anything is reserved, and
+    both of a call's log lines go to that one checked descriptor: a log that
+    cannot be opened refuses with nothing sent or held, and a log line that
+    fails after the send never loses the reply.
   - A ledger or filesystem failure (a full disk included) while settling after
     the request has gone out is not a
     refusal: the reply is kept, the reservation stays at its worst case, and
-    the dispatch is reported as not settled. The mock keeps a caller-chosen `--ledger` (required
+    the dispatch is reported as not settled. When the failure comes after the
+    ledger line was written (while updating `.head`), the ledger no longer
+    matches its head and every later reader fails closed until it is repaired
+    by hand; the error says so. A reply nested deeper than 64 levels is not
+    kept and settles at the worst case; only a short string `id`, `model` and
+    `provider` from the reply go into the ledger. The mock keeps a caller-chosen `--ledger` (required
     there); it spends nothing.
   - `openrouter_run_policy.py` reads the same spend ledger for the allowance
     (`--spend-ledger` optional, and must be that file when given).
@@ -110,7 +122,11 @@ opt-in OpenRouter real mode described below.
       valid token counts alone, counts as proof). Absurd values (a cost above
       $1,000,000 or a count above 10^12) prove nothing.
     - Otherwise the cost is the larger of `usage.cost` and tokens × price,
-      with reasoning tokens beyond `completion_tokens` added.
+      with reasoning tokens beyond `completion_tokens` added. With no usable
+      `usage.cost`, reasoning tokens are always added on top of
+      `completion_tokens` (an upper bound under either billing convention).
+      A `total_tokens` that equals neither prompt + completion nor prompt +
+      completion + reasoning makes the usage incomplete.
     - The recorded spend can therefore pass the stop-at by one call when a
       reply proves more than its worst case; every later reservation is then
       refused.
@@ -132,6 +148,9 @@ opt-in OpenRouter real mode described below.
     the workspace is replaced, never written through. The workspace path is
     resolved once and opened from `/` without following any symlink, so a
     symlinked ancestor swapped after the check cannot redirect a write.
+    A header with no parsed block (unterminated, CRLF line ends), an END line
+    outside any block (content cut short) and a path given twice (no copy is
+    written) are listed as discarded, so the exit code is then 1.
 - **Real-run helpers (operator tools, not run by the regression gate):**
   - `openrouter_run_policy.py`: writes an untracked run policy outside the
     repo. It holds live prices (the dearest xAI endpoint as the bound, conditional
@@ -336,7 +355,9 @@ opt-in OpenRouter real mode described below.
   the spend-ledger lock and reserving before it posts. A
   refusal there is written to `child-refusal.json`, never to the response
   file. The parent then prints `REFUSED in the sending child…` and exits 3;
-  nothing is sent or reserved, and the decision hash stays used. Every policy
+  nothing is sent or reserved, and the decision hash stays used. A budget or
+  ledger refusal from `chat()` in the child (another process reserved first)
+  is reported the same way. Every policy
   load (route `--brief`, dispatch parent and child) goes through
   `route.load_host_policy`; a policy whose content cannot be hashed (a lone
   surrogate) blocks at Gate 1. Integer literals over 4300 digits are refused

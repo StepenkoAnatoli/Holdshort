@@ -572,8 +572,12 @@ def send_child(argv) -> int:
             r = OR.chat(body, price, ledger=args.spend_ledger, request_log=args.request_log, kind="dispatch",
                         label=dec["task-id"], stop_at=args.policy_doc["allowances"]["stop-at-usd"])
         except OR.BudgetError as exc:
-            _write_private(response, json.dumps({"refused": str(exc)}).encode())
-            return 6
+            # chat() raises BudgetError only before anything is sent: a refusal, reported like child_verify's, so the
+            # parent exits REFUSED rather than as a failed supervised send (break test of 5f57d23, H8)
+            why = f"budget or ledger: {exc}"
+            print(f"REFUSED in child: {why}; nothing sent", file=sys.stderr)
+            _report_refusal(auth_path.parent, why)
+            return REFUSED
         _write_private(response, json.dumps(r).encode())
         return 0 if r["status"] == 200 and r["identity-ok"] and r.get("settled", True) else 5
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
