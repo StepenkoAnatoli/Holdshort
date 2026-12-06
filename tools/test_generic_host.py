@@ -623,6 +623,28 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertIsNone(policy)
         self.assertIn("host policy unreadable", err)
 
+    def test_grok_route_survives_policy_text_the_stdout_encoding_cannot_encode(self):
+        # break-test of ccfa8ef: shown() keeps printable non-ASCII characters, and a piped stdout on Windows without
+        # PYTHONUTF8 is cp1252, so a note or profile id in another script raised UnicodeEncodeError mid-block
+        policy = self._template_policy()
+        policy["notes"] = "template → 中文 ✓"
+        policy["profiles"] = [{"id": "模型", "model": "grok-4"}]
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "policy.json"
+            path.write_text(json.dumps(policy, ensure_ascii=False), encoding="utf-8")
+            env = dict(os.environ, PYTHONIOENCODING="cp1252")
+            env.pop("PYTHONUTF8", None)
+            proc = subprocess.run(
+                [sys.executable, str(GROK_ROUTE), "--policy", str(path)],
+                capture_output=True, timeout=60, env=env)
+        out = proc.stdout.decode("cp1252")
+        combined = out + proc.stderr.decode("cp1252", "replace")
+        self.assertEqual(proc.returncode, 0, combined)
+        self.assertNotIn("Traceback", combined)
+        self.assertIn("Route:             blocked", out)
+        self.assertIn("No dispatch. \\u6a21\\u578b is not eligible.", out)
+        self.assertIn("\\u2192", out)
+
 
 
 if __name__ == "__main__":

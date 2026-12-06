@@ -369,6 +369,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    # Printed policy text can hold characters the stdout encoding lacks (a piped stdout on Windows without
+    # PYTHONUTF8 is cp1252): write those as escapes instead of failing in the middle of the decision block.
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(errors="backslashreplace")
+
     print("Grok / xAI host adapter skeleton.", flush=True)
     print("Implement model calls via the xAI API or Grok agent here.", flush=True)
     print("Policy check:", flush=True)
