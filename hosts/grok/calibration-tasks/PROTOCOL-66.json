@@ -65,7 +65,7 @@
   "openrouter.py": "71b7331c3e22d9681bec6c4e58c7e0555d0dab986e28c8204fc95fc0b18bb47a",
   "openrouter_calibrate.py": "b3a9e15b5bacf3acfe2d2490200f605df5862482b501d5a93e17c26d39c26cf7",
   "openrouter_run_policy.py": "f6c45f15ade12dd185d2083394c1a94e32cf3fbfe00d3d1a7a9389982e4df032",
-  "sandbox_grade.py": "0568ccb4ae125512fca3a155bc2a2e242c7c1611fe90bfc6d4b752504b1872bb"
+  "sandbox_grade.py": "73b357315f025a3c6d37ccba76721018dff99a0a644d5038c668ad6a71da9a09"
  },
  "grader": "hosts/grok/sandbox_grade.py, two sandboxed processes: an executor that is the only process running candidate code (bubblewrap: no network, no /proc, read-only system, seccomp kills network/process/tracing syscalls, rlimits) and a separate trusted runner that holds the hidden tests (over stdin) and evaluates every assertion on observations returned over a size-limited, schema-checked JSON channel; one HMAC-authenticated final record holding the per-test outcomes; process-tree kill. The files in execution-path-sha256 are verified before any request and recorded in run.json and results.json.",
  "headroom-probe": "must pass (openrouter_calibrate.headroom_probe, seed 20261205); a probe with an HTTP status other than 200, a provider error, a missing response or a wrong identity makes the run invalid-run; it is the first request of each model, before the task panel (review 6 G-03)",
@@ -84,10 +84,10 @@
  ],
  "name": "grok-public-smoke-66",
  "outcome-classes": {
-  "invalid-run": "provider/HTTP error, empty or missing response (attempts and headroom probe), wrong reported identity, grading crash, the trusted runner produced no record, the candidate process never started, or the sandbox is unavailable; never counted as a model result and never retried silently",
-  "model-failure": "a hidden assertion failed, the reply had no usable code / file blocks, an unsafe or duplicate path, an import error, the candidate process ended or was killed (including for a forbidden system call such as network or process creation), or a timeout",
+  "invalid-run": "provider/HTTP error, empty or missing response (attempts and headroom probe), wrong reported identity, grading crash, the trusted runner produced no record before any test began, the candidate process never started, or the sandbox is unavailable; never counted as a model result and never retried silently",
+  "model-failure": "a hidden assertion failed, the reply had no usable code / file blocks, an unsafe or duplicate path, an import error, the candidate process ended or was killed (including for a forbidden system call such as network or process creation), a timeout, or the trusted runner produced no final record after a test began (killed at the outer timeout while a hidden test worked on candidate data; authenticated progress records show the test run had begun)",
   "pass": "every hidden (and visible) test passed in the trusted runner, no protocol violation",
-  "security-failure": "the candidate process broke the grading protocol (malformed, oversized, unsolicited or forged messages, unknown handles or tags)"
+  "security-failure": "the candidate process broke the grading protocol (malformed, oversized, unsolicited or forged messages, unknown handles or tags), including when the trusted runner then produced no final record (an authenticated progress record reports the violation)"
  },
  "pass-rule": {
   "category": "general-coding",
@@ -123,34 +123,39 @@
  "scope": "public-smoke: these 66 tasks were public in git history (commit 44576c0). A pass is a smoke check for one host test run, not a qualification. Future qualification tasks must be new and private (held-out pool).",
  "status": "pre-registered before any run under this version; changing anything here (or any file in execution-path-sha256) needs a new version and a commit that re-pins calibrate66.PROTOCOL_66_SHA256",
  "supersedes": {
-  "sha256": "c1c990fa88ef05899068c27734747593b3d29173c9be9bf58459f6ef17d7999b",
+  "sha256": "d8ceb9e84ad820bbcc934bb13ab99e81ef79863f4e86d1e24cb8b905f87826f2",
   "supersedes": {
-   "sha256": "54dd362e370161fe5bc83e582feffb66eb63fbbe2100bbd150d3955f1e98c20b",
+   "sha256": "c1c990fa88ef05899068c27734747593b3d29173c9be9bf58459f6ef17d7999b",
    "supersedes": {
-    "sha256": "28ce5a90e99609f4bb5538043b239f8649c31a2399fc5147aad7218c1bfec040",
+    "sha256": "54dd362e370161fe5bc83e582feffb66eb63fbbe2100bbd150d3955f1e98c20b",
     "supersedes": {
-     "sha256": "5f6d517f13ac1d36b8abe34dfe1fea2214dccb7d1fed2fa079b4addf3a75ae56",
+     "sha256": "28ce5a90e99609f4bb5538043b239f8649c31a2399fc5147aad7218c1bfec040",
      "supersedes": {
-      "sha256": "f14c44175b9aed5538e889d0f8d34472609ee87177a13df2d62c46f1c755add0",
+      "sha256": "5f6d517f13ac1d36b8abe34dfe1fea2214dccb7d1fed2fa079b4addf3a75ae56",
       "supersedes": {
-       "sha256": "1ec35919f5bbd597d24627fbdbdf83bb5aa4075406ac4b9e2bdbbea5847e8b8f",
-       "version": 2,
-       "why": "review 4 of b2c1ab4 (F-01..F-07): candidate equality / hashing run in the executor, the runner environment is isolated from the candidate, every candidate protocol violation gives an authenticated security-failure record, stricter reflective-access policy, returned-container aliasing, wider seccomp checks, and the complete paid-run execution path is pinned and started only through the trusted launcher calibrate66.py. Tasks, order, thresholds and request settings are unchanged. No run used version 3 before this commit."
+       "sha256": "f14c44175b9aed5538e889d0f8d34472609ee87177a13df2d62c46f1c755add0",
+       "supersedes": {
+        "sha256": "1ec35919f5bbd597d24627fbdbdf83bb5aa4075406ac4b9e2bdbbea5847e8b8f",
+        "version": 2,
+        "why": "review 4 of b2c1ab4 (F-01..F-07): candidate equality / hashing run in the executor, the runner environment is isolated from the candidate, every candidate protocol violation gives an authenticated security-failure record, stricter reflective-access policy, returned-container aliasing, wider seccomp checks, and the complete paid-run execution path is pinned and started only through the trusted launcher calibrate66.py. Tasks, order, thresholds and request settings are unchanged. No run used version 3 before this commit."
+       },
+       "version": 3,
+       "why": "review 5 of fe8a7f6 (N-01..N-03): a candidate value is compared with an expected value by a recursive structural comparison that never runs a candidate __eq__ / __ne__ / __hash__ at any depth, tuple and frozenset identity inside one returned value, and spend-ledger amounts must be exact non-negative integers. Tasks, order, thresholds and request settings are unchanged. No run used version 4 before this commit."
       },
-      "version": 3,
-      "why": "review 5 of fe8a7f6 (N-01..N-03): a candidate value is compared with an expected value by a recursive structural comparison that never runs a candidate __eq__ / __ne__ / __hash__ at any depth, tuple and frozenset identity inside one returned value, and spend-ledger amounts must be exact non-negative integers. Tasks, order, thresholds and request settings are unchanged. No run used version 4 before this commit."
+      "version": 4,
+      "why": "review 6 of a20e68b (G-01..G-04): candidate-vs-expected comparison moved into the trusted runner on a plain-data snapshot (no expected value reaches the executor), the headroom probe runs before the task panel, and openrouter_run_policy.py joins the pinned execution path. Tasks, order, thresholds and request settings are unchanged. No run used version 5 before this commit."
      },
-     "version": 4,
-     "why": "review 6 of a20e68b (G-01..G-04): candidate-vs-expected comparison moved into the trusted runner on a plain-data snapshot (no expected value reaches the executor), the headroom probe runs before the task panel, and openrouter_run_policy.py joins the pinned execution path. Tasks, order, thresholds and request settings are unchanged. No run used version 5 before this commit."
+     "version": 5,
+     "why": "review 7 of 321ed56: membership of a runner-owned value never sends the operand to candidate __contains__ (enumeration plus structural comparison in the trusted runner; a non-enumerable container is a deterministic model-failure). Snapshots are documented as untrusted executor output. The public starting file of reg_lru_evict_callback gained __iter__ so visible `in` checks stay runner-side; hidden tests, the reference, task order, thresholds and request settings are unchanged. No run used version 6 before this commit. The run-policy writer now requires exact equality of the execution-path hash dicts in results.json and protocol.json, the exact expected file set, and no missing entry; a paid run requires a finite budget_usd > 0 before any request (review 7). No run used version 6 before this commit."
     },
-    "version": 5,
-    "why": "review 7 of 321ed56: membership of a runner-owned value never sends the operand to candidate __contains__ (enumeration plus structural comparison in the trusted runner; a non-enumerable container is a deterministic model-failure). Snapshots are documented as untrusted executor output. The public starting file of reg_lru_evict_callback gained __iter__ so visible `in` checks stay runner-side; hidden tests, the reference, task order, thresholds and request settings are unchanged. No run used version 6 before this commit. The run-policy writer now requires exact equality of the execution-path hash dicts in results.json and protocol.json, the exact expected file set, and no missing entry; a paid run requires a finite budget_usd > 0 before any request (review 7). No run used version 6 before this commit."
+    "version": 6,
+    "why": "PR #186 split (#188): in legacy tasks a candidate name that is a builtin is no longer copied into the hidden test's namespace (it could replace sorted, len or ValueError and compute the expected values); the channel refuses a set or mapping with more than 32 members sharing one hash value (security-failure instead of a runner stalled into invalid-run); a returned Counter decodes with its counts. Only sandbox_grade.py changed. Tasks, order, thresholds, outcome classes and request settings are unchanged. This version also supersedes the parallel version 6 in #188 (e491733dc24a7135e1bcd21b8334994b4472b9693bd1b2be521456bd0fed6a06, the same three fixes plus an earlier membership fix, built on version 5); no run used either version 6. No run used version 7 before this commit."
    },
-   "version": 6,
-   "why": "PR #186 split (#188): in legacy tasks a candidate name that is a builtin is no longer copied into the hidden test's namespace (it could replace sorted, len or ValueError and compute the expected values); the channel refuses a set or mapping with more than 32 members sharing one hash value (security-failure instead of a runner stalled into invalid-run); a returned Counter decodes with its counts. Only sandbox_grade.py changed. Tasks, order, thresholds, outcome classes and request settings are unchanged. This version also supersedes the parallel version 6 in #188 (e491733dc24a7135e1bcd21b8334994b4472b9693bd1b2be521456bd0fed6a06, the same three fixes plus an earlier membership fix, built on version 5); no run used either version 6. No run used version 7 before this commit."
+   "version": 7,
+   "why": "pre-GPT break test of #188 at f5617cf: a value that expands through repeated references to more than 2**24 nodes is a protocol violation (a returned set holding a shared tuple DAG made the runner hash it in C for minutes: invalid-run); a candidate file named like an installed package (pytest.py, numpy.py) is no longer routed to candidate code (a no-op pytest.fail graded a wrong answer pass); integers up to MAX_INT_BITS (over 4300 digits) cross the channel instead of killing the executor; a forged Fraction or Decimal that raises an arithmetic error is a protocol violation; the hash-flooding guard skips candidate objects (compared by interruptible Python code), so a legal weak __hash__ is not refused. Only sandbox_grade.py changed. Tasks, order, thresholds, outcome classes and request settings are unchanged. No run used version 8 before this commit. The openrouter.py pin was then updated in place, before any run, when #187's break-test fixes were merged (a redirect is never followed, so the key stays on openrouter.ai; http.client.HTTPException settles at the worst case)."
   },
-  "version": 7,
-  "why": "pre-GPT break test of #188 at f5617cf: a value that expands through repeated references to more than 2**24 nodes is a protocol violation (a returned set holding a shared tuple DAG made the runner hash it in C for minutes: invalid-run); a candidate file named like an installed package (pytest.py, numpy.py) is no longer routed to candidate code (a no-op pytest.fail graded a wrong answer pass); integers up to MAX_INT_BITS (over 4300 digits) cross the channel instead of killing the executor; a forged Fraction or Decimal that raises an arithmetic error is a protocol violation; the hash-flooding guard skips candidate objects (compared by interruptible Python code), so a legal weak __hash__ is not refused. Only sandbox_grade.py changed. Tasks, order, thresholds, outcome classes and request settings are unchanged. No run used version 8 before this commit. The openrouter.py pin was then updated in place, before any run, when #187's break-test fixes were merged (a redirect is never followed, so the key stays on openrouter.ai; http.client.HTTPException settles at the worst case)."
+  "version": 8,
+  "why": "break test F3 of #188 at 4459989: a hidden test doing C work on candidate data (assertCountEqual, set(), Counter(), sorted() on values crafted to collide, for example 300000 ints that all hash to 0) stalled the trusted runner past its alarm, so it was killed with no final record and the attempt was invalid-run, which classify66 ranks above security-failure and not-qualified (one such reply could hide a failed qualification and push toward a re-run). The runner now writes authenticated progress records (the same HMAC key and nonce as the final record) before each test class, before and after each test, and when it records a protocol violation. A runner that produces no final record (killed at the outer timeout, or ended) after a test class or test began is a model-failure (the running test timeout, the later tests not-run), or a security-failure if a protocol violation was recorded first; a runner that stops before any test begins, and a sandbox failure, stay invalid-run. Trade-off: a genuine fault of the trusted runner during a test now counts against the model; the reference-solution validator (tools/validate_calibration_tasks.py: every reference passes its hidden tests in the sandbox under three hash seeds) is what limits it. Only sandbox_grade.py and the outcome-classes text (invalid-run, model-failure, security-failure) changed. Tasks, order, thresholds, labels and request settings are unchanged. No run used version 9 before this commit."
  },
  "task-manifest-sha256": "928554e69adf67d1d3848eee4e85b2b43101c74ab1a4b2d78d95c51579a3b27a",
  "task-order": [
@@ -486,5 +491,5 @@
   }
  ],
  "total-min-pass": 54,
- "version": 8
+ "version": 9
 }
