@@ -354,6 +354,16 @@ After the break test of #179 at 3667ff0 (its contract probes on that delta; test
     /proc line: with a plain proc instance mounted beneath a hidepid=invisible one (move_mount, MOVE_MOUNT_BENEATH),
     the last line was the plain one, a setuid-root sleeper the control left (as uid 1000) was hidden, and B3 passed
     (H7)
+
+After GPT's twenty-third review of #179 (test code only):
+  - a process of the group whose main thread has ended is live while /proc/<pid>/status's Threads count, read once,
+    is above 1, not while a listing of /proc/<pid>/task read thread by thread shows a live one: a thread that started
+    a successor and ended between the listing and the reads made a setuid-root process the control left (as uid
+    1000) read as gone, and B3 passed with the successor running. A record that cannot be parsed, an IndexError
+    included, makes the process unreadable, as a refused read does: a thread record with nothing after its name
+    raised out of the case, and B3 failed with "1 != 0"
+  - a comment states the assumption behind reading hidepid from the first mountinfo line with /proc's device number:
+    lines that share it are bind mounts of one proc instance, and share its options
 """
 from __future__ import annotations
 
@@ -1471,21 +1481,27 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 return f"/proc/self/mountinfo could not be parsed ({e!r})"
             if not opts:
                 return "the mount /proc resolves to is not a proc filesystem in /proc/self/mountinfo"
+            # several lines can match one device number (bind mounts of one proc instance): they share that instance's
+            # superblock options, hidepid among them (set per instance since Linux 5.8), so the first stands for all
             hidepid = [o.split("=", 1)[1] for o in opts[0].split(",") if o.startswith("hidepid=")]  # that mount's
             if hidepid and hidepid[0] not in ("0", "off"):
                 return f"/proc is mounted with hidepid={hidepid[0]}, which hides or locks other users' processes"
             return None
 
-        def thread_live(name):  # whether a thread of process NAME has not ended; a refused read raises to the caller
-            for tid in os.listdir(f"/proc/{name}/task"):
-                try:
-                    with open(f"/proc/{name}/task/{tid}/stat", "rb") as f:
-                        stat = f.read()
-                except (FileNotFoundError, ProcessLookupError):  # that thread is gone
-                    continue
-                if stat[stat.rindex(b")") + 2:].split()[0] not in (b"Z", b"X"):
-                    return True
-            return False
+        def threads_left(name):
+            """Whether process NAME, whose main thread has ended (its stat reads Z), still has another thread. Read
+            from the kernel's own count, /proc/<pid>/status's Threads, in one read: it counts every thread of the
+            process not yet released, the ended main thread included, so 1 means none other is left, and none can
+            start again, as only a live thread of the process could start one. A listing of /proc/<pid>/task read
+            thread by thread was not one snapshot: a thread could start a successor and end between the listing and
+            the reads, and the process read as gone while the successor ran (GPT's twenty-third review). A record
+            without a Threads count raises ValueError, and a refused read OSError, both for the caller to count the
+            process as unreadable."""
+            with open(f"/proc/{name}/status", "rb") as f:
+                counts = [line.split()[1:2] for line in f.read().splitlines() if line.startswith(b"Threads:")]
+            if len(counts) != 1 or len(counts[0]) != 1:
+                raise ValueError(f"/proc/{name}/status gives no Threads count")
+            return int(counts[0][0]) > 1
 
         def live_members(pgid):  # the group's live processes from /proc (a zombie is not one), and why may be short
             try:
@@ -1501,11 +1517,11 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                         state, _, pgrp = stat[stat.rindex(b")") + 2:].split()[:3]
                         pgrp = int(pgrp)
                         # a process whose main thread ended alone reads Z in its stat while another thread runs on:
-                        # it is live while any of its threads is (the break test of 3667ff0, H1)
-                        live = pgrp == pgid and (state not in (b"Z", b"X") or thread_live(name))
+                        # it is live while it has another thread (the break test of 3667ff0, H1)
+                        live = pgrp == pgid and (state not in (b"Z", b"X") or threads_left(name))
                     except (FileNotFoundError, ProcessLookupError):  # gone meanwhile
                         continue
-                    except (OSError, ValueError):  # refused, or not a stat line: it could be one of the group's
+                    except (OSError, ValueError, IndexError):  # refused, or no record: it may be one of the group's
                         unreadable.append(int(name))
                         continue
                     if live:
