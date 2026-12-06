@@ -156,7 +156,25 @@ opt-in OpenRouter real mode described below.
     fetched-at stamp), profiles that get the category only when that
     calibration says `smoke-qualified` (`qualification-level` records it),
     authorization text supplied by the operator, and the remaining budget as
-    the allowance.
+    the allowance. It also writes what the gates need:
+    - each profile's identity (`harness`, `revision` from what OpenRouter
+      reported in the calibration, and `config-revision`, a hash of the request
+      parameters, no tools and dispatch.py's output contract), with the same
+      tuple as `qualified-identity` (Gate 2);
+    - `verifiers.unittest`, the complete permitted whole-suite invocations
+      (`python3 -m unittest`, optionally `discover`, `-s tests`, `-v`)
+      expecting `exit 0`, as `run_checks.py` runs a check; a filter or any
+      extra argument does not satisfy it (Gate 3);
+    - `economics` with the operator's lead (Gate 5). `--lead-model`,
+      `--lead-input-per-mtok`, `--lead-output-per-mtok` and
+      `--direct-max-tokens` are required and have no defaults. Missing or
+      invalid values, or a lead that is also a calibrated model, refuse with
+      exit 2 before any price fetch or write. The generated lead has no
+      capability fingerprint, so Gate 5 finds direct unavailable (the lead
+      fails Gates 1-4), records that on the delegate and does not compare.
+      Once the operator adds the lead's own evidence, a cheap lead with a high
+      `--direct-max-tokens` blocks delegation at Gate 5, because the adapter
+      never dispatches direct.
   - `apply_files.py`: writes returned files only inside permitted effects.
   - `run_checks.py`: runs the brief's `python3` acceptance checks under the
     watchdog, each inside the grader's bubblewrap sandbox (the workspace is
@@ -172,10 +190,13 @@ opt-in OpenRouter real mode described below.
   (`mock-grok-FAKE`), qualification dates, evidence, prices and allowances are
   invented for tests. They are not xAI models, qualifications, prices or
   billing. The shipped `host-policy.json` stays a template and blocks at Gate 1.
-- **Known limits.** Only the `delegate` route is modelled (no direct,
-  speculative or nested routes). `route.py` reads "now" from the brief, so its
+- **Known limits.** Only the `delegate` route is dispatched. Direct is
+  compared at Gate 5 (below) but never dispatched: when direct in the lead
+  wins, the route is blocked at Gate 5 with a reason saying so. Speculative
+  and nested routes are not modelled. `route.py` reads "now" from the brief, so its
   decision is deterministic; `dispatch.py` walks Gates 1-5 again at the real
-  time and refuses a passed deadline, an expired fingerprint or a different
+  time, in the parent and again in the sending child immediately before the
+  POST, and refuses a passed deadline, an expired fingerprint or a different
   profile. A policy that lists one profile id twice blocks at Gate 1. Paths are checked lexically
   against the declared workspace (absolute, `..` and `~` paths are refused;
   symlinks are not resolved). The replay ledger is a local file, not a shared
@@ -204,9 +225,9 @@ opt-in OpenRouter real mode described below.
   and `dispatch.py`).
 - `dispatch.py` — refuses unless a fresh decision on the current brief and
   policy is not blocked and equals the given decision, the hash is unused, and
-  the base URL is loopback (or OpenRouter in real mode); then hands a
-  single-use authorization to a child under `host_watchdog.py`. The child
-  re-verifies everything and sends one POST.
+  the base URL is loopback (or OpenRouter in real mode); then reserves the
+  hash and hands a single-use authorization to a child under
+  `host_watchdog.py`. The child re-verifies everything and sends one POST.
 - `mock_xai.py` — loopback-only OpenAI-compatible
   `POST /v1/chat/completions` that answers a canned reply marked `"mock": true`
   and logs every request (never the Authorization value) as JSON lines.
@@ -221,7 +242,10 @@ opt-in OpenRouter real mode described below.
   host input in gate order, as a presence check only (this skeleton still
   does not apply Gates 1–5). Missing or unusable policy, or missing
   authorization, is Gate 1; missing fingerprints after authorization is
-  Gate 2; missing prices or allowances after those is Gate 4. `HumanGate` is
+  Gate 2; with both present the first failing gate is Gate 3, because
+  without a task brief no acceptance contract or verification check is
+  defined before start (missing prices or allowances are still listed as
+  missing inputs, but Gate 4 is never reached). `HumanGate` is
   always `none` in this skeleton (it has no user-request provenance).
   `Isolation` is `none` because there is no task brief; a valid
   `isolation_lower_bound` is printed separately as `host isolation floor`.
@@ -232,8 +256,10 @@ opt-in OpenRouter real mode described below.
   `tools/host_watchdog.py --cleanup-on-exit`. That is not a model call and
   does not make a profile eligible.
 - A missing, invalid, non-UTF-8, oversized (over 1 MiB), or too-deeply-nested
-  `--policy` file is also `blocked` / advisory-only, and the process exits
-  non-zero.
+  (over 32 levels) `--policy` file is also `blocked` / advisory-only, and the
+  process exits non-zero. So is one with a duplicate key, an integer over 4300
+  digits (on every Python, including 3.10.0-3.10.6, which have no built-in
+  limit), or a lone surrogate escape such as `"\ud800"`.
 
 - `python3 hosts/grok/route.py --policy tests/fixtures/grok-FAKE/policy-FAKE-full.json
   --brief tests/fixtures/grok-FAKE/brief-general.json --decision-out /tmp/d.json`
@@ -243,23 +269,100 @@ opt-in OpenRouter real mode described below.
   the brief, are always refused; the destination, data classes, task,
   category and workspace must be covered by the policy's authorization; every
   path must stay inside the workspace; no project stop; required isolation
-  within the host capability. Gate 2: fingerprint present, not expired, no
+  within the host capability. Gate 2: the profile declares its identity
+  (`id`, `harness`, `provider`, `model`, `revision`, `config-revision`) and its
+  fingerprint's `qualified-identity` (`host-profile-id`, `harness`,
+  `provider`, `model-id`, `revision`, `config-revision`) equals it exactly
+  (gates.md Qualification item 1): change any part, `model` included, and the
+  old evidence no longer counts ("fingerprint is for a different identity").
+  Then: fingerprint present, not expired, no
   older than `fingerprint-max-age-days` (default 30), qualified for the
-  category, tools, vision and headroom. Gate 3: the category's verification
-  must be in the acceptance checks. Gate 4: known prices, strict accounting,
+  category, tools, vision and headroom. Gate 3: every verification name of
+  the category needs a contract in the policy's `verifiers`; a name without
+  one blocks. A contract names the complete permitted invocation, in one of
+  two forms: `{"argv": [["python3", "-m", "unittest", "discover", "-s",
+  "tests", "-v"]], "expect": "exit 0"}` (the whole argv, token for token; one
+  or more alternatives), or `{"argv-prefix": ["python3", "-m", "unittest"],
+  "positional-pattern": "tests\\.test_[a-z0-9_]+", "expect": "exit 0"}` (the
+  prefix, then only positional arguments that each fully match the pattern).
+  A bare prefix is not a contract. An acceptance check satisfies a name only
+  when it is exactly a permitted invocation and its `expect` equals the
+  contract's. Any extra or unlisted argument fails: a test filter (`-k`,
+  `-p`, `--pattern`), an injected option (`--failfast`), `--`, an
+  `X=1` assignment, or any shell syntax (`;`, `&&`, `|`, `$()`, backticks,
+  redirections, quotes, globs). A mention (`echo unittest`) satisfies
+  nothing. This proves that the check, as written, is the contracted
+  verifier invocation; it does not prove the verifier ran or passed. That is
+  outcome evidence after execution (gates.md Gate 3: missing evidence is
+  `unverified`). The runner (the first word of every permitted invocation, a bare command
+  name) must be found on `PATH` (gates.md fixture S15c). That lookup is on the
+  deciding machine, at decide time and again before the send: the same brief
+  and policy can decide `delegate` on one machine and block at Gate 3 on one
+  without the runner. The decision does not record the lookup, so a
+  dispatchable decision is the same wherever it is made. Gate 4: known prices, strict accounting,
   bound within the strict cap and remaining cash (equality passes), a free
-  call slot, deadline strictly after now. Gate 5: delegation allowed. The
+  call slot, deadline strictly after now. Gate 5: `allowDelegate` is not
+  false, and the delegate beats direct as route.mjs requires. `economics`
+  names `lead-direct-profile` (priced, never a delegate candidate) and
+  `direct-max-tokens`. Direct is suitable when the brief's `allowDirect` is
+  not false and the tokens are at most `direct-max-tokens`. A suitable
+  direct is then walked through Gates 1-4 for the lead as kind `direct`, as
+  route.mjs does: its own fingerprint, identity, qualification, tools and
+  headroom, its isolation (`none` on a low-risk category unless the brief
+  requires one), and its own bound (tokens x the lead's rate, no overhead)
+  within the caps. route.mjs's E3 exemption for the lead covers only its
+  typed-evidence policy validator, which this adapter does not have, so it
+  does not apply here. A lead that fails one of these gates makes direct
+  *unavailable*: the delegate may proceed, and its candidate entry records
+  `direct: "direct unavailable: <lead> fails Gate N …"`. Only an available
+  direct takes part in the comparison: a delegate passes only if its all-in
+  bound (work plus `delegate-overhead-usd`, as Gate 4 computes it) is
+  strictly below the full direct bound; otherwise it blocks at Gate 5
+  ("direct … is cheaper"). Economics missing or the lead unpriced: Gate 5
+  fails ("cannot compare against direct"). The
   cheapest eligible profile is chosen; otherwise `blocked` with the lowest
   failing gate as `FirstFailingGate`. A malformed brief is blocked at Gate 1
   and exits 1; it is never replaced with a generic brief. `HumanGate` is
   `none` unless the brief carries `humanGate` with `requested-by: user` and a
-  source. A blocked route writes no decision. Without `--brief` the output is
+  source. A blocked route writes no decision. A delegate decision carries
+  the spec-v2 §10.1 Brief (objective, acceptance checks, sources,
+  permitted-effects, non-goals, isolation, branch-hint, allowance with the
+  all-in bound, the remaining calls and the deadline, `attempts: 1`,
+  stop-triggers, ownership `worker`, `nested-allowed: false`,
+  `max-nesting-depth: 1`) as `brief`, with `brief-fingerprint`, and prints
+  it after the gate walk. It is inside the bound decision, not beside it:
+  `decision-sha256` covers exactly what the worker is given, and the
+  dispatcher's comparison with a fresh decision refuses an edited Brief. The
+  Brief is validated before it is emitted (spec-v2 §14). The mock payload does
+  not carry the Brief yet. Without `--brief` the output is
   unchanged.
 - `python3 hosts/grok/mock_xai.py --log mock.jsonl --port-file port`, then
   `python3 hosts/grok/dispatch.py --brief … --policy … --decision /tmp/d.json
   --base-url http://127.0.0.1:$(cat port) --ledger ledger.txt --state-dir st`
   — one MOCK request. Refusals print `REFUSED: …`, exit 3, and start no
-  process.
+  process. Replay protection holds at the child boundary, not only in the
+  parent. The parent reserves the decision hash in `--ledger` and then
+  issues an authorization: a random nonce, the decision hash and the hashes
+  of brief, policy and payload, in a fresh private directory (0700; files
+  `O_EXCL`, 0600), recorded as issued in `<ledger>.auth`. The child accepts
+  only `--send-child <auth.json>` (mock and real mode alike). It consumes the authorization atomically
+  under a lock: single use, expiring after 10 minutes. A child started by
+  hand with the decision files, a second child on the same authorization, or
+  concurrent children send nothing beyond the one that consumed it. The
+  child then decides again at the real time (Gates 1-5, same profile, the
+  hash recorded as used), rebuilds the payload and requires it to equal the
+  authorized one, and only then sends. Between that recheck and the POST
+  (or the real mode's `chat()` call) there is only local work: hash
+  comparisons and building the request, plus, in real mode, `chat()` taking
+  the spend-ledger lock and reserving before it posts. A
+  refusal there is written to `child-refusal.json`, never to the response
+  file. The parent then prints `REFUSED in the sending child…` and exits 3;
+  nothing is sent or reserved, and the decision hash stays used. Every policy
+  load (route `--brief`, dispatch parent and child) goes through
+  `route.load_host_policy`; a policy whose content cannot be hashed (a lone
+  surrogate) blocks at Gate 1. Integer literals over 4300 digits are refused
+  on every Python. `mock_xai.py --host ::1` binds IPv6 loopback; it logs GET,
+  POST, PUT, PATCH, DELETE, HEAD and OPTIONS and answers the last five 405.
 - `python3 tools/test_grok_host.py` — gate attribution per fixture brief,
   Gates 2–5 by policy variants, exactly one mock request for the general task,
   and no request and no process for blocked, tampered, substituted, replayed

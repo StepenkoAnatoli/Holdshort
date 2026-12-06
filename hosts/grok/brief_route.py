@@ -19,6 +19,8 @@ import math
 import os
 import posixpath
 import re
+import shlex
+import shutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,6 +30,7 @@ TOOLS = HERE.parents[1] / "tools"
 
 BRIEF_MAX_BYTES = 256 * 1024
 MAX_DEPTH = 32  # explicit: Python's recursion limit differs by version (3.10 crashed later at 990 levels)
+MAX_INT_DIGITS = 4300  # explicit: Python 3.10.0-3.10.6 have no int-to-str limit (backported in 3.10.7); same as #184
 DECISION_SCHEMA = "holdshort-grok-decision/1"
 ISOLATION = ("none", "directory", "worktree+branch", "ephemeral-container")
 HUMAN_GATES = ("none", "review-before-dispatch", "review-before-merge", "approval-required")
@@ -41,7 +44,12 @@ REQUIRED = {"taskId", "objective", "category", "workspace", "permittedEffects", 
             "nonGoals", "dataClasses", "acceptanceChecks", "needsVision", "projectStop",
             "deadline", "now"}
 OPTIONAL = {"unit", "estimatedTokens", "requiredTools", "requiredIsolation", "uncertainty",
-            "allowDelegate", "readOnly", "humanGate", "previousResult", "notes"}
+            "allowDelegate", "allowDirect", "readOnly", "humanGate", "previousResult", "notes"}
+# gates.md "Qualification" item 1: the identity tuple a fingerprint is for, as
+# (key in the profile's qualified-identity, the profile field that declares it now)
+IDENTITY = (("host-profile-id", "id"), ("harness", "harness"), ("provider", "provider"),
+            ("model-id", "model"), ("revision", "revision"), ("config-revision", "config-revision"))
+VERIFIER_KEYS = {"argv", "argv-prefix", "positional-pattern", "expect", "note"}
 
 
 class BriefError(ValueError):
@@ -77,6 +85,13 @@ def _no_duplicates(pairs):
     return out
 
 
+def _bounded_int(text: str) -> int:
+    # json.loads hands every integer literal here: refuse long ones before int() sees them, on every Python
+    if len(text.lstrip("-")) > MAX_INT_DIGITS:
+        raise BriefError(f"integer literal longer than {MAX_INT_DIGITS} digits")
+    return int(text)
+
+
 def load_json_bounded(path: Path, what: str, max_bytes: int):
     """Read a JSON object with a size cap, strict UTF-8, no duplicate keys, bounded depth."""
     if not path.is_file():
@@ -85,8 +100,11 @@ def load_json_bounded(path: Path, what: str, max_bytes: int):
         size = path.stat().st_size
         if size > max_bytes:
             raise BriefError(f"{what} exceeds {max_bytes} bytes: {path} ({size} bytes)")
-        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicates)
-    except BriefError:
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicates,
+                          parse_int=_bounded_int)
+    except BriefError as exc:
+        if str(exc).startswith("integer literal"):
+            raise BriefError(f"{what} has an unusable value: {path}: {exc}") from None
         raise
     except OSError as exc:
         raise BriefError(f"{what} unreadable: {path}: {exc}") from None
@@ -187,7 +205,7 @@ def validate_brief(b) -> None:
         raise BriefError("requiredTools must be an array of strings")
     if "requiredIsolation" in b and b["requiredIsolation"] not in ISOLATION:
         raise BriefError("requiredIsolation must be one of " + ", ".join(ISOLATION))
-    for k in ("allowDelegate", "readOnly"):
+    for k in ("allowDelegate", "allowDirect", "readOnly"):
         if k in b and not isinstance(b[k], bool):
             raise BriefError(f"{k} must be boolean")
     if b.get("previousResult") is not None:
@@ -267,9 +285,12 @@ def _category(policy, name):
     return c if isinstance(c, dict) else None
 
 
-def required_isolation(b: dict) -> str:
-    # route.mjs requiredIsolation: an explicit requirement wins; a delegate otherwise gets worktree+branch
-    return b.get("requiredIsolation") or "worktree+branch"
+def required_isolation(b: dict, kind: str = "delegate", risk=None) -> str:
+    # route.mjs requiredIsolation: an explicit requirement wins; direct on a low-risk category needs none;
+    # otherwise worktree+branch
+    if b.get("requiredIsolation"):
+        return b["requiredIsolation"]
+    return "none" if kind == "direct" and risk == "low" else "worktree+branch"
 
 
 def host_capability(policy) -> str:
@@ -278,7 +299,7 @@ def host_capability(policy) -> str:
     return cap if cap in ISOLATION else "none"
 
 
-def gate1(ctx, pr):
+def gate1(ctx, pr, kind="delegate"):
     b, policy = ctx["brief"], ctx["policy"]
     a = _auth(policy)
     forbidden = list(ALWAYS_FORBIDDEN) + [c for c in _list(a, "data-classes-forbidden") if c not in ALWAYS_FORBIDDEN]
@@ -324,7 +345,8 @@ def gate1(ctx, pr):
     for k in ("redSuite", "gateOff", "researchGateFailing"):
         if ps[k]:
             return f"project stop: {k}"
-    need, cap = required_isolation(b), host_capability(policy)
+    need = required_isolation(b, kind, (_category(policy, b["category"]) or {}).get("risk"))
+    cap = host_capability(policy)
     if ISOLATION.index(need) > ISOLATION.index(cap):
         return f"isolation {need} required; host provides at most {cap}"
     return None
@@ -339,10 +361,31 @@ def _tokens(ctx):
     return t if isinstance(t, int) and not isinstance(t, bool) and t > 0 else None
 
 
-def gate2(ctx, pr):
+def declared_identity(pr: dict):
+    """The profile's current identity tuple, or None when any part is not a non-empty string."""
+    ident = {k: pr.get(field) for k, field in IDENTITY}
+    return ident if all(isinstance(v, str) and v.strip() for v in ident.values()) else None
+
+
+def identity_problem(pr: dict):
+    pid = pr.get("id", "?")
+    ident = declared_identity(pr)
+    if ident is None:
+        return (f"profile identity incomplete on {pid}: id, harness, provider, model, revision and "
+                "config-revision must all be declared (gates.md Qualification item 1)")
+    if pr.get("qualified-identity") != ident:
+        return (f"fingerprint is for a different identity: {pid}'s qualified-identity does not equal its "
+                f"declared identity {canonical(ident)} (missing, or the profile changed since qualification)")
+    return None
+
+
+def gate2(ctx, pr, kind="delegate"):
     b, now = ctx["brief"], ctx["now"]
     pid = pr.get("id", "?")
     reasons = []
+    ident = identity_problem(pr)
+    if ident:
+        reasons.append(ident)
     qa, ex = parse_iso(pr.get("qualified-at")), parse_iso(pr.get("expires"))
     max_age = ctx["policy"].get("fingerprint-max-age-days", DEFAULT_FINGERPRINT_MAX_AGE_DAYS)
     if not _num(max_age):
@@ -371,38 +414,125 @@ def gate2(ctx, pr):
     return "; ".join(reasons) or None
 
 
-def gate3(ctx, pr):
-    b = ctx["brief"]
-    checks = b["acceptanceChecks"]
-    if not checks:
-        return "no acceptance contract defined before start (blocked before start)"
-    cat = _category(ctx["policy"], b["category"]) or {}
-    names = _list(cat, "verification")
-    has = lambda n: any(n.lower() in c["command"].lower() or n.lower() in c["expect"].lower() for c in checks)
-    missing = [n for n in names if not has(n)]
-    if missing:
-        return f"verification prerequisite missing: {', '.join(missing)} (blocked before start)"
+def _bare_runner(argv) -> bool:
+    # a bare runner name, looked up on PATH; a path (relative or not) would depend on the cwd or the machine
+    return bool(argv) and not re.search(r"[\\/=]", argv[0])
+
+
+def verifier_contract(policy, name):
+    """The policy's contract for a verification name, or None when it has no usable one.
+
+    Exactly one of two forms, plus "expect" (and an optional "note"):
+      {"argv": [[...], ...]}  the complete permitted invocations, token for token;
+      {"argv-prefix": [...], "positional-pattern": "<regex>"}  the prefix, then only positional
+          arguments (test module names) that each fully match the pattern; no option of any kind.
+    A bare prefix is not a contract: arguments after it could filter the run down to nothing.
+    """
+    vs = policy.get("verifiers")
+    c = vs.get(name) if isinstance(vs, dict) else None
+    if not (isinstance(c, dict) and c.keys() <= VERIFIER_KEYS and isinstance(c.get("expect"), str) and c["expect"]):
+        return None
+    forms = [k for k in ("argv", "argv-prefix") if k in c]
+    if forms == ["argv"] and "positional-pattern" not in c:
+        alts = c["argv"]
+        if isinstance(alts, list) and alts and all(_strs(x) and _bare_runner(x) for x in alts):
+            return c
+        return None
+    if forms == ["argv-prefix"] and isinstance(c.get("positional-pattern"), str) and c["positional-pattern"]:
+        try:
+            re.compile(c["positional-pattern"])
+        except re.error:
+            return None
+        return c if _strs(c["argv-prefix"]) and _bare_runner(c["argv-prefix"]) else None
     return None
 
 
-def bound_usd(ctx, pr):
-    prices = ctx["policy"].get("prices")
-    p = prices.get(pr.get("model")) if isinstance(prices, dict) else None
-    tokens = _tokens(ctx)
-    if not isinstance(p, dict) or tokens is None:
+def verifier_runners(contract) -> list[str]:
+    alts = contract["argv"] if "argv" in contract else [contract["argv-prefix"]]
+    return sorted({x[0] for x in alts})
+
+
+# characters a shell would act on: a check holding one is not the plain invocation the contract allows
+SHELL_META = set(";&|$`<>(){}[]*?!~#'\"\\\n\r\t")
+
+
+def check_argv(command: str):
+    """The check's argv, or None when it is not a plain invocation (shell syntax, env assignment)."""
+    if any(ch in SHELL_META for ch in command):
+        return None
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return None
+    if not argv or any("=" in t for t in argv):  # X=1 python3 ..., or --opt=value smuggled in
+        return None
+    return argv
+
+
+def satisfies(check: dict, contract: dict) -> bool:
+    """A check satisfies a verifier only when it is exactly a permitted invocation and its expect equals the
+    contract's: one of the listed argvs, or the prefix followed only by positional arguments matching the
+    pattern. A mention, an extra option (-k, -p, --failfast, --), a filter or shell syntax satisfies nothing."""
+    argv = check_argv(check["command"])
+    if argv is None or check["expect"] != contract["expect"]:
+        return False
+    if "argv" in contract:
+        return argv in contract["argv"]
+    prefix = contract["argv-prefix"]
+    rest = argv[len(prefix):]
+    return argv[:len(prefix)] == prefix and all(
+        not t.startswith("-") and re.fullmatch(contract["positional-pattern"], t) for t in rest)
+
+
+def gate3(ctx, pr, kind="delegate"):
+    b, policy = ctx["brief"], ctx["policy"]
+    checks = b["acceptanceChecks"]
+    if not checks:
+        return "no acceptance contract defined before start (blocked before start)"
+    cat = _category(policy, b["category"]) or {}
+    names = _list(cat, "verification")
+    contracts = {n: verifier_contract(policy, n) for n in names}
+    uncontracted = [n for n in names if contracts[n] is None]
+    if uncontracted:
+        return ("no usable verifier contract in host policy for: " + ", ".join(uncontracted)
+                + " (verifiers.<name> needs expect and either argv, the complete permitted invocations, or"
+                  " argv-prefix with positional-pattern, each starting with a bare runner name; blocked before start)")
+    missing = [n for n in names if not any(satisfies(c, contracts[n]) for c in checks)]
+    if missing:
+        return f"verification prerequisite missing: {', '.join(missing)} (blocked before start)"
+    # gates.md fixture S15c: a verifier whose runner is unavailable blocks. Looked up on this machine's PATH
+    # when deciding and again before sending, so the same brief and policy can decide differently elsewhere
+    absent = [f"{n} needs '{r}'" for n in names for r in verifier_runners(contracts[n]) if shutil.which(r) is None]
+    if absent:
+        return "verifier runner unavailable on PATH: " + "; ".join(absent) + " (blocked before start)"
+    return None
+
+
+def rate_per_mtok(policy, pr):
+    """route.mjs cost-bound rule: the higher of the two rates (output >= input). None when unpriced."""
+    prices = policy.get("prices")
+    p = prices.get(pr.get("model")) if isinstance(prices, dict) and isinstance(pr, dict) else None
+    if not isinstance(p, dict):
         return None
     rin, rout = p.get("input-per-mtok"), p.get("output-per-mtok")
-    if not (_num(rin) and _num(rout)):
+    return max(rin, rout) if _num(rin) and _num(rout) else None
+
+
+def bound_usd(ctx, pr, kind="delegate"):
+    rate, tokens = rate_per_mtok(ctx["policy"], pr), _tokens(ctx)
+    if rate is None or tokens is None:
         return None
+    if kind == "direct":  # the full direct bound: the lead's own work, no delegation overhead
+        return round(tokens * rate / 1e6, 6)
     econ = ctx["policy"].get("economics")
     overhead = econ.get("delegate-overhead-usd", 0) if isinstance(econ, dict) else 0
     if not _num(overhead):
         return None
     # route.mjs cost-bound rule: tokens x the higher of the two rates (output >= input), plus delegate overhead
-    return round(tokens * max(rin, rout) / 1e6 + overhead, 6)
+    return round(tokens * rate / 1e6 + overhead, 6)
 
 
-def gate4(ctx, pr):
+def gate4(ctx, pr, kind="delegate"):
     policy, b, now = ctx["policy"], ctx["brief"], ctx["now"]
     acc = policy.get("accounting")
     if not (isinstance(acc, dict) and acc.get("mode") == "strict"):
@@ -420,10 +550,13 @@ def gate4(ctx, pr):
         return f"deadline expired: now {now.strftime('%Y-%m-%dT%H:%M:%SZ')} not strictly before {b['deadline']}"
     if not (_num(cap) and _num(left)):
         return "cash cap or remaining allowance unknown"
-    bound = bound_usd(ctx, pr)
+    bound = bound_usd(ctx, pr, kind)
     if bound is None:
         return f"unknown price or token estimate for {pr.get('model')}: the bound cannot be computed (no silent zero)"
-    ctx["bounds"][pr.get("id")] = bound
+    if kind == "direct":
+        ctx["direct-bound"] = bound
+    else:
+        ctx["bounds"][pr.get("id")] = bound
     if not bound <= cap:
         return f"bound ${bound:.6f} > strict per-task cap ${cap:.6f}"
     if not bound <= left:
@@ -431,12 +564,75 @@ def gate4(ctx, pr):
     return None
 
 
-def gate5(ctx, pr):
+def lead_of(policy):
+    """(lead profile, direct-max-tokens, None) from economics, or (None, None, why it cannot compare)."""
+    econ = policy.get("economics")
+    lead_id = econ.get("lead-direct-profile") if isinstance(econ, dict) else None
+    dmax = econ.get("direct-max-tokens") if isinstance(econ, dict) else None
+    if not isinstance(lead_id, str) or not lead_id or not (isinstance(dmax, int) and not isinstance(dmax, bool)
+                                                           and dmax >= 0):
+        return None, None, "economics must name lead-direct-profile and a direct-max-tokens integer"
+    lead = [p for p in _profiles(policy) if p["id"] == lead_id]
+    if len(lead) != 1:
+        return None, None, f"lead-direct-profile '{lead_id}' is not exactly one profile in the host policy"
+    if rate_per_mtok(policy, lead[0]) is None:
+        return None, None, f"the lead-direct profile {lead_id} ({lead[0].get('model')}) has no usable price"
+    return lead[0], dmax, None
+
+
+def direct_walk(ctx) -> dict:
+    """Direct in the lead, walked once per decision as route.mjs walks kind "direct": suitability, then
+    Gates 1-4 for the lead-direct profile (route.mjs's E3 exemption covers only its typed-evidence policy
+    validator, which this adapter does not have, so the lead's Gate 2 is walked in full). Only a lead that
+    passes Gates 1-4 takes part in the Gate 5 comparison.
+
+    state: "unknown" (economics or the lead's price missing: Gate 5 fails), "unsuitable" or "unavailable"
+    (a delegate may proceed; the reason is recorded), or "available" (with the full direct bound)."""
+    if "direct" in ctx:
+        return ctx["direct"]
+    b, policy = ctx["brief"], ctx["policy"]
+    lead, dmax, why = lead_of(policy)
+    tokens = _tokens(ctx)
+    if why:
+        res = {"state": "unknown", "reason": f"cannot compare against direct: {why}"}
+    elif b.get("allowDirect") is False:
+        res = {"state": "unsuitable", "reason": "direct unsuitable: allowDirect is false"}
+    elif tokens is None or tokens > dmax:
+        res = {"state": "unsuitable", "reason": f"direct unsuitable: {tokens} tokens > direct-max-tokens {dmax}"}
+    else:
+        res = None
+        for i, g in enumerate((gate1, gate2, gate3, gate4), start=1):
+            r = g(ctx, lead, kind="direct")
+            if r:
+                res = {"state": "unavailable",
+                       "reason": f"direct unavailable: {lead['id']} fails Gate {i} ({GATE_NAMES[i]}): {r}"}
+                break
+        if res is None:
+            res = {"state": "available", "lead": lead["id"], "bound": ctx["direct-bound"], "dmax": dmax}
+    ctx["direct"] = res
+    return res
+
+
+def gate5(ctx, pr, kind="delegate"):
+    """gates.md Gate 5 as route.mjs applies it: prefer direct where suitable and available; a delegate passes
+    only when its all-in bound is strictly below the full direct bound. This adapter never dispatches direct,
+    so a route where direct wins is blocked here, with a reason saying so."""
     b = ctx["brief"]
-    # every candidate here is a delegated worker (the adapter never routes direct, speculative or nested);
-    # route.mjs gate5 refuses direct when allowDirect is false: the same switch for the only kind offered
     if b.get("allowDelegate") is False:
-        return "delegation unsuitable: allowDelegate is false (direct is not modeled by this adapter)"
+        return "delegation unsuitable: allowDelegate is false"
+    d = direct_walk(ctx)
+    if d["state"] == "unknown":
+        return d["reason"]
+    bound = ctx["bounds"][pr.get("id")]
+    if d["state"] == "available":
+        if not bound < d["bound"]:
+            return (f"direct (in the lead, {d['lead']}) is cheaper: delegate all-in ${bound:.6f} is not below the "
+                    f"full direct bound ${d['bound']:.6f} ({_tokens(ctx)} tokens <= direct-max-tokens {d['dmax']}); "
+                    "this adapter does not dispatch direct")
+        note = f"direct available in {d['lead']} at ${d['bound']:.6f}; delegate all-in ${bound:.6f} is below it"
+    else:
+        note = d["reason"]
+    ctx["direct-notes"][pr.get("id")] = note
     return None
 
 
@@ -452,7 +648,8 @@ def evaluate(ctx, pr):
             walk.extend({"gate": j, "result": "not-reached"} for j in range(i + 1, 6))
             return {"eligible": False, "first-failing-gate": i, "reason": reason, "walkthrough": walk}
         walk.append({"gate": i, "result": "pass"})
-    return {"eligible": True, "walkthrough": walk, "bound": ctx["bounds"][pr.get("id")]}
+    return {"eligible": True, "walkthrough": walk, "bound": ctx["bounds"][pr.get("id")],
+            "direct": ctx["direct-notes"][pr.get("id")]}
 
 
 def _profiles(policy):
@@ -475,8 +672,17 @@ def decide(brief: dict, policy: dict, now: datetime | None = None) -> dict:
     (decided-at, the binding hash) always uses brief["now"], so it stays deterministic;
     hosts/grok/dispatch.py walks the gates again at the real time before it sends.
     """
-    ctx = {"brief": brief, "policy": policy, "now": now or parse_iso(brief["now"]), "bounds": {}}
-    profiles = _profiles(policy)
+    ctx = {"brief": brief, "policy": policy, "now": now or parse_iso(brief["now"]), "bounds": {},
+           "direct-notes": {}}
+    try:
+        canonical(policy).encode("utf-8")  # the binding hash must be computable (a lone surrogate is not)
+    except UnicodeEncodeError:
+        return _blocked_policy(brief, "host policy contains a value not encodable as UTF-8 (a lone surrogate "
+                                      "escape); default deny")
+    econ = policy.get("economics")
+    lead_id = econ.get("lead-direct-profile") if isinstance(econ, dict) else None
+    # the lead-direct profile works direct only (route.mjs): it is never a delegated candidate
+    profiles = [p for p in _profiles(policy) if p["id"] != lead_id]
     dups = duplicate_profile_ids(policy)
     if dups:  # results are keyed by id: two profiles with one id would mix one's gate walk with the other's model
         profiles = []
@@ -518,8 +724,86 @@ def decide(brief: dict, policy: dict, now: datetime | None = None) -> dict:
                 "all-in-bound-usd": results[chosen]["bound"],
                 "calls": f"{al['calls-used']} / {al['calls-limit']}", "first-failing-gate": None,
                 "brief-sha256": sha256_of(brief), "policy-sha256": sha256_of(policy)})
+    sb = spec_brief(brief, dec, al["calls-limit"] - al["calls-used"])
+    why = spec_brief_problem(sb, ctx["now"])
+    if why:  # unreachable while Gates 3 and 4 hold; never emit an invalid Brief (spec-v2 §14)
+        return _blocked_policy(brief, f"refusing to emit an invalid Brief (spec-v2 §10.1, §14): {why}")
+    dec.update({"brief": sb, "brief-fingerprint": sha256_of(sb)})
     dec["decision-sha256"] = binding_hash(brief, policy, dec)
     return dec
+
+
+def _blocked_policy(brief: dict, reason: str) -> dict:
+    dec = blocked_for_brief_error(reason)
+    dec["first-failing-gate"]["reason"] = reason
+    dec.update({"task-id": brief.get("taskId"), "decided-at": brief.get("now"), "deadline": brief.get("deadline")})
+    return dec
+
+
+def _slug(s) -> str:
+    """route.mjs slug(): lower-case, runs of other characters to '-', at most 60 characters."""
+    return re.sub(r"[^a-z0-9]+", "-", str(s).lower()).strip("-")[:60] or "unit"
+
+
+def spec_brief(brief: dict, dec: dict, calls_left: int) -> dict:
+    """The spec-v2 §10.1 Brief for a delegate decision, in route.mjs's shape.
+
+    It is part of the bound decision (decision["brief"]), so decision-sha256 covers exactly what the
+    worker is given, and dispatch.py's fresh-decision comparison refuses an edited Brief.
+    """
+    non_goals = list(brief["nonGoals"])
+    if not any(re.search(r"nest|recursive", g, re.I) for g in non_goals):
+        non_goals.append("no recursive delegation (nested-allowed: false)")
+    deadline = brief["deadline"]
+    return {
+        "objective": brief["objective"],
+        "acceptance": {"checks": [{"command": c["command"], "expect": c["expect"]} for c in brief["acceptanceChecks"]]},
+        "sources": list(brief["sources"]),
+        "permitted-effects": list(brief["permittedEffects"]),
+        "non-goals": non_goals,
+        "isolation": dec["isolation"],
+        "branch-hint": f"build/{_slug(brief.get('unit') or brief['taskId'])}",
+        "allowance": {"cash": dec["all-in-bound-usd"], "calls": calls_left, "deadline": deadline,
+                      "cash-basis": "conservative bound under strict host accounting"},
+        # one dispatch per decision (the replay ledger refuses a second); a repair needs a fresh decision
+        "attempts": 1,
+        "stop-triggers": [
+            "verification failure -> outcome record, then a fresh decision (this decision authorizes one dispatch)",
+            "replayed decision -> refused (one dispatch per decision hash)",
+            f"call slots exhausted ({calls_left} left at decision time) -> blocked",
+            f"deadline {deadline} reached -> blocked",
+            "project stop rule -> blocked",
+        ],
+        "ownership": "worker",
+        "nested-allowed": False,
+        "max-nesting-depth": 1,
+    }
+
+
+def spec_brief_problem(sb: dict, now: datetime):
+    """spec-v2 §14 emit-validation (route.mjs validateBrief): what is wrong with the Brief, or None."""
+    checks = sb["acceptance"]["checks"]
+    if not (isinstance(sb["objective"], str) and sb["objective"]):
+        return "objective"
+    if not checks or not all(isinstance(c.get("command"), str) and c["command"] and isinstance(c.get("expect"), str)
+                             and c["expect"] for c in checks):
+        return "acceptance.checks"
+    for k in ("sources", "permitted-effects", "non-goals", "stop-triggers"):
+        if not (isinstance(sb[k], list) and all(isinstance(x, str) and x for x in sb[k])):
+            return k
+    al = sb["allowance"]
+    if sb["isolation"] not in ISOLATION:
+        return "isolation"
+    if not _num(al["cash"]):
+        return "allowance.cash"
+    if not (isinstance(al["calls"], int) and al["calls"] >= 1):
+        return "allowance.calls"
+    dl = parse_iso(al["deadline"])
+    if dl is None or not now < dl:
+        return "allowance.deadline"
+    if sb["ownership"] != "worker" or sb["nested-allowed"] is not False or sb["max-nesting-depth"] != 1:
+        return "ownership / nesting"
+    return None
 
 
 def binding_hash(brief: dict, policy: dict, dec: dict) -> str:
@@ -544,7 +828,8 @@ def decision_lines(dec: dict) -> list[str]:
                   f"Gate 1: concurrent workers never share a tree; Gate 5: the delegated unit owns its {dec['isolation']}")
     res = ("unknown/blocked" if dec["all-in-bound-usd"] is None
            else f"${dec['all-in-bound-usd']:.6f} conservative all-in bound (tokens x max rate + delegate overhead)")
-    unc = ["direct, speculative and nested routes are not modeled by this adapter",
+    unc = ["direct is compared at Gate 5 but never dispatched by this adapter; speculative and nested routes "
+           "are not modeled",
            "fingerprints, prices and allowances come from the host policy as given"]
     rows = [("Difficulty", dec["difficulty"]), ("Route", route), ("Profile", profile),
             ("Isolation", dec["isolation"]), ("IsolationReason", iso_reason), ("Owner", dec["owner"]),
@@ -567,6 +852,9 @@ def decision_lines(dec: dict) -> list[str]:
         for pid, r in dec["candidates"].items():
             lines.append(f"  {pid}: " + (f"eligible, all-in ${r['bound']:.6f}" if r["eligible"]
                                          else f"gate {r['first-failing-gate']}: {r['reason']}"))
+    if dec.get("brief"):
+        lines.append("Brief (spec-v2 §10.1):")
+        lines.extend(json.dumps(dec["brief"], indent=2, ensure_ascii=False).splitlines())
     return lines
 
 
