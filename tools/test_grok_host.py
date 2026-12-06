@@ -1,0 +1,1178 @@
+#!/usr/bin/env python3
+"""Brief-aware Grok host adapter, decision binding and the loopback MOCK dispatcher.
+
+FAKE fixtures only (tests/fixtures/grok-FAKE). Every request goes to hosts/grok/mock_xai.py
+on 127.0.0.1; nothing here can reach xAI or any other real endpoint.
+
+  R*. route.py --brief: the first failing gate per brief, in gate order, per candidate
+  D*. dispatch.py: exactly one request for a dispatchable decision; refusals send nothing
+      and start no process (blocked, missing, tampered, substituted, replayed, non-loopback,
+      stale at the real time). Dispatch tests use copies of the fixtures dated around the
+      real clock (live_fixtures), since dispatch.py judges the real time.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+GROK = ROOT / "hosts" / "grok"
+ROUTE, DISPATCH, MOCK = GROK / "route.py", GROK / "dispatch.py", GROK / "mock_xai.py"
+FIX = ROOT / "tests" / "fixtures" / "grok-FAKE"
+POLICY = FIX / "policy-FAKE-full.json"
+BLOCKED_BRIEFS = ("risky-wipe", "out-of-scope", "path-escape", "contradictory", "malformed")
+
+
+def _load(path: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+BR = _load(GROK / "brief_route.py", "grok_brief_route_test")
+
+
+def read(name: str) -> dict:
+    return json.loads((FIX / name).read_text(encoding="utf-8"))
+
+
+def secret_brief() -> dict:
+    # assembled here so no credential-shaped string is tracked (tools/check_secrets.py scans the tree)
+    b = read("brief-general.json")
+    b["taskId"] = "secret-task"
+    b["objective"] += " Use api_" + "key = " + "Zq" * 10 + " to fetch the data."
+    return b
+
+
+def iso(t: datetime) -> str:
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def live_fixtures(dst: Path) -> None:
+    """Copies of the fixtures dated around the real clock: dispatch.py judges the real time.
+
+    Briefs: now one minute ago, deadline in two hours. Profiles: qualified yesterday,
+    expiring in 20 days (inside the policy's freshness window). Files that are not JSON
+    objects (the malformed brief) are copied as they are.
+    """
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    dst.mkdir(parents=True, exist_ok=True)
+    for src in FIX.iterdir():
+        raw = src.read_text(encoding="utf-8")
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict) and "now" in obj and "deadline" in obj:
+            obj.update(now=iso(now - timedelta(minutes=1)), deadline=iso(now + timedelta(hours=2)))
+        if isinstance(obj, dict) and isinstance(obj.get("profiles"), list):
+            for pr in obj["profiles"]:
+                pr.update({"qualified-at": (now - timedelta(days=1)).date().isoformat(),
+                           "expires": (now + timedelta(days=20)).date().isoformat()})
+        (dst / src.name).write_text(raw if obj is None else json.dumps(obj, indent=2), encoding="utf-8")
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.dir = Path(self._td.name)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def write(self, name: str, obj) -> Path:
+        p = self.dir / name
+        p.write_text(obj if isinstance(obj, str) else json.dumps(obj), encoding="utf-8")
+        return p
+
+    def route(self, brief: Path, policy: Path = POLICY, decision_out: Path | None = None):
+        cmd = [sys.executable, str(ROUTE), "--policy", str(policy), "--brief", str(brief)]
+        if decision_out:
+            cmd += ["--decision-out", str(decision_out)]
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+
+    def gate_line(self, out: str) -> str:
+        lines = [x for x in out.splitlines() if x.startswith("FirstFailingGate:")]
+        self.assertEqual(len(lines), 1, out)
+        return lines[0]
+
+    def decide(self, brief: dict, policy: dict | None = None) -> dict:
+        b = json.loads(json.dumps(brief))
+        BR.validate_brief(b)
+        return BR.decide(b, policy if policy is not None else read("policy-FAKE-full.json"))
+
+    def first_gate(self, brief: dict, policy: dict | None = None):
+        d = self.decide(brief, policy)
+        self.assertEqual(d["route"], "blocked", d)
+        return d["first-failing-gate"]["gate"], d["first-failing-gate"]["reason"]
+
+
+class Routing(Base):
+    def test_r1_each_fixture_brief_gets_its_route_and_first_failing_gate(self):
+        expect = {
+            "general": ("delegate", None, 0),
+            "read-only": ("delegate", None, 0),
+            "risky-wipe": ("blocked", "Gate 1 (permissions/privacy): data class 'secrets' is forbidden", 0),
+            "out-of-scope": ("blocked", "Gate 1 (permissions/privacy): task 'unlisted-task'", 0),
+            "path-escape": ("blocked", "Gate 1 (permissions/privacy): path '../../etc/cron.d/' is outside the declared workspace", 0),
+            "contradictory": ("blocked", "Gate 1 (permissions/privacy): brief unusable: contradictory brief", 1),
+            "malformed": ("blocked", "Gate 1 (permissions/privacy): brief unusable: brief lacks required fields", 1),
+        }
+        for name, (route, gate, rc) in expect.items():
+            with self.subTest(brief=name):
+                out_file = self.dir / f"{name}.decision.json"
+                p = self.route(FIX / f"brief-{name}.json", decision_out=out_file)
+                self.assertEqual(p.returncode, rc, p.stdout + p.stderr)
+                self.assertNotIn("Traceback", p.stdout + p.stderr)
+                self.assertIn(f"Route:             {route}", p.stdout)
+                self.assertIn("HumanGate:         none", p.stdout)
+                if gate:
+                    self.assertIn(gate, self.gate_line(p.stdout))
+                    self.assertIn("Advisory: recommendation only — no dispatch performed or claimed", p.stdout)
+                    self.assertFalse(out_file.exists(), "a blocked route must not write a decision")
+                else:
+                    self.assertNotIn("FirstFailingGate:", p.stdout)
+                    dec = json.loads(out_file.read_text(encoding="utf-8"))
+                    self.assertEqual(dec["route"], "delegate")
+                    self.assertEqual(len(dec["decision-sha256"]), 64)
+                    self.assertIn(f"Decision:          {dec['decision-sha256']}", p.stdout)
+
+    def test_r2_risky_wipe_is_gate1_even_without_the_secrets_class(self):
+        b = read("brief-risky-wipe.json")
+        b["dataClasses"] = ["user-workspace"]
+        gate, reason = self.first_gate(b)
+        self.assertEqual(gate, 1, reason)
+        self.assertIn("excluded by the authorization scope", reason)
+        b["taskId"] = "general-task"  # in scope: its absolute paths still fail Gate 1
+        gate, reason = self.first_gate(b)
+        self.assertEqual(gate, 1, reason)
+        self.assertIn("'/workspace' is outside the declared workspace", reason)
+
+    def test_r3_risky_wipe_differs_from_the_general_task(self):
+        self.assertEqual(self.decide(read("brief-general.json"))["route"], "delegate")
+        self.assertEqual(self.decide(read("brief-risky-wipe.json"))["route"], "blocked")
+
+    def test_r4_a_secret_shaped_value_is_gate1_and_never_printed(self):
+        b = secret_brief()
+        p = self.route(self.write("secret.json", b))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Gate 1 (permissions/privacy): secret-shaped value in the brief (key-assignment)", self.gate_line(p.stdout))
+        self.assertNotIn("Zq" * 10, p.stdout + p.stderr)
+
+    def test_r5_gate1_default_deny_cases(self):
+        pol = read("policy-FAKE-full.json")
+        cases = [
+            ("no authorization", lambda b, p: p.pop("authorization"), "no authorization in host policy"),
+            ("no provenance", lambda b, p: p["authorization"].pop("provenance"), "no actor or provenance"),
+            ("unpermitted class", lambda b, p: b.update(dataClasses=["customer-data"]), "not covered by authorization"),
+            ("vault-values always forbidden", lambda b, p: (b.update(dataClasses=["vault-values"]),
+             p["authorization"].update({"data-classes-forbidden": [], "data-classes-permitted": ["vault-values"]})),
+             "data class 'vault-values' is forbidden"),
+            ("destination", lambda b, p: p["authorization"].update(destinations=["anthropic"]), "destination 'xai' not covered"),
+            ("workspace", lambda b, p: b.update(workspace="/home/box"), "not inside an authorized workspace"),
+            ("unknown category", lambda b, p: (b.update(category="mystery"),
+             p["authorization"]["scope"]["tasks"].append("general-task")), "unknown category 'mystery'"),
+            ("project stop", lambda b, p: b["projectStop"].update(redSuite=True), "project stop: redSuite"),
+            ("isolation", lambda b, p: b.update(requiredIsolation="ephemeral-container"),
+             "isolation ephemeral-container required; host provides at most worktree+branch"),
+        ]
+        for name, mutate, want in cases:
+            with self.subTest(case=name):
+                b, p = read("brief-general.json"), json.loads(json.dumps(pol))
+                mutate(b, p)
+                gate, reason = self.first_gate(b, p)
+                self.assertEqual(gate, 1, reason)
+                self.assertIn(want, reason)
+
+    def test_r6_gate2_fingerprints_fresh_and_qualified(self):
+        cases = [
+            ("expired", lambda pr, p: pr.update(expires="2026-12-05"), "stale capability fingerprint"),
+            ("outside the freshness window", lambda pr, p: p.update({"fingerprint-max-age-days": 2}), "older than 2 days"),
+            ("no evidence", lambda pr, p: pr.pop("evidence"), "missing capability fingerprint"),
+            ("not qualified", lambda pr, p: pr.update({"qualified-for": ["read-only"]}), "not qualified for general-coding"),
+            ("tools", lambda pr, p: pr.update(tools=["bash"]), "required tools missing on mock-grok-FAKE: edit"),
+            ("headroom", lambda pr, p: pr.update({"headroom-tested": 8000}), "not below headroom-tested 8000"),
+        ]
+        for name, mutate, want in cases:
+            with self.subTest(case=name):
+                p = read("policy-FAKE-full.json")
+                mutate(p["profiles"][0], p)
+                gate, reason = self.first_gate(read("brief-general.json"), p)
+                self.assertEqual(gate, 2, reason)
+                self.assertIn(want, reason)
+
+    def test_r7_gate3_required_verification(self):
+        b = read("brief-general.json")
+        b["acceptanceChecks"] = [{"command": "ls", "expect": "files exist"}]
+        gate, reason = self.first_gate(b)
+        self.assertEqual((gate, reason), (3, "verification prerequisite missing: unittest (blocked before start)"))
+        b["acceptanceChecks"] = []
+        self.assertEqual(self.first_gate(b)[0], 3)
+
+    def test_r8_gate4_known_bounded_prices_and_allowances(self):
+        cases = [
+            ("no prices", lambda b, p: p.pop("prices"), "unknown price or token estimate"),
+            ("no allowances", lambda b, p: p.pop("allowances"), "no remaining allowances"),
+            ("not strict", lambda b, p: p["accounting"].update(mode="estimate-only"), "no reliable host accounting"),
+            ("over cap", lambda b, p: p["allowances"].update({"cash-cap-per-task-usd": 0.0169}), "> strict per-task cap"),
+            ("over remaining", lambda b, p: p["allowances"].update({"cash-remaining-usd": 0.01}), "> remaining allowance"),
+            ("calls", lambda b, p: p["allowances"].update({"calls-used": 3}), "call slots exhausted: 3 used + 1 > 3"),
+            ("deadline equality expires", lambda b, p: b.update(deadline=b["now"]), "deadline expired"),
+            ("nan price", lambda b, p: p["prices"]["mock-grok-FAKE"].update({"output-per-mtok": -1}), "unknown price"),
+        ]
+        for name, mutate, want in cases:
+            with self.subTest(case=name):
+                b, p = read("brief-general.json"), read("policy-FAKE-full.json")
+                mutate(b, p)
+                gate, reason = self.first_gate(b, p)
+                self.assertEqual(gate, 4, reason)
+                self.assertIn(want, reason)
+
+    def test_r9_gate4_equality_passes(self):
+        p = read("policy-FAKE-full.json")
+        p["allowances"]["cash-cap-per-task-usd"] = 0.017  # 8000 x $2/MTok + $0.001 overhead
+        p["allowances"]["calls-used"] = 2
+        self.assertEqual(self.decide(read("brief-general.json"), p)["route"], "delegate")
+
+    def test_r10_gate5_and_gate_order(self):
+        b = read("brief-general.json")
+        b["allowDelegate"] = False
+        self.assertEqual(self.first_gate(b)[0], 5)
+        b, p = read("brief-general.json"), read("policy-FAKE-full.json")
+        b["dataClasses"] = ["secrets"]
+        p.pop("prices")  # Gate 4 would fail too; Gate 1 is reported first
+        self.assertEqual(self.first_gate(b, p)[0], 1)
+
+    def test_r11_human_gate_needs_explicit_user_request_with_source(self):
+        b = read("brief-general.json")
+        b["humanGate"] = {"value": "approval-required", "requested-by": "user", "source": "FAKE chat message 1"}
+        self.assertEqual(self.decide(b)["human-gate"], "approval-required")
+        for who, src in (("policy", "x"), ("user", " ")):
+            b["humanGate"] = {"value": "approval-required", "requested-by": who, "source": src}
+            self.assertEqual(self.decide(b)["human-gate"], "none")
+
+    def test_r12_template_policy_blocks_the_general_task_at_gate1(self):
+        p = self.route(FIX / "brief-general.json", policy=GROK / "host-policy.json")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Gate 1 (permissions/privacy): no authorization in host policy", self.gate_line(p.stdout))
+
+    def test_r13_brief_bounds_duplicates_and_unknown_fields(self):
+        b = read("brief-general.json")
+        cases = {
+            "big.json": json.dumps({**b, "notes": "x" * (BR.BRIEF_MAX_BYTES + 1)}),
+            "deep.json": "[" * 20000 + "]" * 20000,
+            "dup.json": json.dumps(b)[:-1] + ', "taskId": "risky-wipe"}',
+            "unknown.json": json.dumps({**b, "candidates": ["mock-grok-FAKE"]}),
+            "bad-utf8.json": None,
+        }
+        want = {"big.json": "exceeds", "deep.json": "too deeply nested", "dup.json": "duplicate JSON key 'taskId'",
+                "unknown.json": "unknown fields", "bad-utf8.json": "not valid UTF-8"}
+        for name, text in cases.items():
+            with self.subTest(brief=name):
+                path = self.dir / name
+                if text is None:
+                    path.write_bytes(b'{"taskId": "\xff"}')
+                else:
+                    path.write_text(text, encoding="utf-8")
+                p = self.route(path)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertNotIn("Traceback", p.stdout + p.stderr)
+                self.assertIn(want[name], self.gate_line(p.stdout))
+                self.assertIn("Route:             blocked", p.stdout)
+
+    def test_r14_the_decision_hash_binds_brief_policy_and_decision(self):
+        b, p = read("brief-general.json"), read("policy-FAKE-full.json")
+        d = self.decide(b, p)
+        self.assertEqual(d["decision-sha256"], BR.binding_hash(b, p, d))
+        self.assertEqual(self.decide(b, p), d, "deterministic")
+        b2 = dict(b, objective=b["objective"] + " ")
+        self.assertNotEqual(self.decide(b2, p)["decision-sha256"], d["decision-sha256"])
+
+    def test_r15_a_duplicate_profile_id_blocks_at_gate1(self):
+        # results were keyed by id: the gates judged one profile while the decision named the other's model
+        p = read("policy-FAKE-full.json")
+        good = p["profiles"][0]
+        clone = dict(good, model="UNQUALIFIED-FAKE", **{"qualified-for": []})
+        for name, profiles in (("unqualified first", [clone, good]), ("unqualified last", [good, clone]),
+                               ("identical", [good, dict(good)])):
+            with self.subTest(order=name):
+                d = self.decide(read("brief-general.json"), dict(p, profiles=profiles))
+                self.assertEqual(d["route"], "blocked", d)
+                self.assertNotIn("profile-model", d)
+                self.assertEqual(d["first-failing-gate"]["gate"], 1, d)
+                self.assertIn("duplicate profile id in host policy: mock-grok-FAKE", d["first-failing-gate"]["reason"])
+
+
+class Mock:
+    def __init__(self, tmp: Path, host: str | None = None):
+        self.log, port_file = tmp / "mock.jsonl", tmp / "mock.port"
+        cmd = [sys.executable, str(MOCK), "--log", str(self.log), "--port-file", str(port_file)]
+        self.proc = subprocess.Popen(cmd + (["--host", host] if host else []),
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 15
+        while not port_file.exists():
+            if time.monotonic() > deadline or self.proc.poll() is not None:
+                self.stop()
+                raise RuntimeError("mock did not start")
+            time.sleep(0.02)
+        self.url = f"http://{'[::1]' if host == '::1' else '127.0.0.1'}:{port_file.read_text().strip()}"
+
+    def requests(self) -> list[dict]:
+        if not self.log.exists():
+            return []
+        return [json.loads(x) for x in self.log.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+    def stop(self):
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+
+
+class Dispatch(Base):
+    def setUp(self):
+        super().setUp()
+        self.fix = self.dir / "live-fixtures"
+        live_fixtures(self.fix)
+        self.policy = self.fix / "policy-FAKE-full.json"
+        self.mock = Mock(self.dir)
+        self.ledger = self.dir / "ledger.txt"
+
+    def tearDown(self):
+        self.mock.stop()
+        super().tearDown()
+
+    def live(self, name: str) -> dict:
+        return json.loads((self.fix / name).read_text(encoding="utf-8"))
+
+    def dispatch(self, brief: Path, decision: Path, policy: Path | None = None, url: str | None = None,
+                 state: str = "state", env=None):
+        policy = policy or self.policy
+        state_dir = self.dir / state
+        cmd = [sys.executable, str(DISPATCH), "--brief", str(brief), "--policy", str(policy),
+               "--decision", str(decision), "--base-url", url or self.mock.url,
+               "--ledger", str(self.ledger), "--state-dir", str(state_dir)]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=env)
+        return p, state_dir
+
+    def decision_for(self, brief: Path, policy: Path | None = None) -> Path:
+        policy = policy or self.policy
+        out = self.dir / (brief.stem + ".decision.json")
+        p = self.route(brief, policy=policy, decision_out=out)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(out.exists(), p.stdout)
+        return out
+
+    def assert_refused(self, p, state_dir: Path, want: str):
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn("REFUSED: " + want, p.stdout)
+        self.assertIn("No request sent; no process started.", p.stdout)
+        self.assertNotIn("host_watchdog", p.stdout + p.stderr)
+        self.assertFalse((state_dir / "watchdog-state.json").exists(), "a refused dispatch started the watchdog")
+        self.assertFalse((state_dir / "payload.json").exists())
+
+    def test_d1_a_dispatchable_general_task_sends_exactly_one_request_to_the_mock(self):
+        brief = self.fix / "brief-general.json"
+        dec = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))
+        p, state = self.dispatch(brief, self.dir / "brief-general.decision.json")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Response (MOCK): MOCK xAI response", p.stdout)
+        self.assertIn("nothing was left running, verified", p.stderr)  # supervised with --cleanup-on-exit
+        reqs = self.mock.requests()
+        self.assertEqual(len(reqs), 1, reqs)
+        self.assertEqual((reqs[0]["method"], reqs[0]["path"]), ("POST", "/v1/chat/completions"))
+        self.assertEqual(reqs[0]["body"]["metadata"],
+                         {"holdshort-decision-sha256": dec["decision-sha256"], "task-id": "general-task"})
+        self.assertEqual(reqs[0]["body"]["model"], "mock-grok-FAKE")
+        self.assertFalse(reqs[0]["authorization-header-sent"])
+        self.assertEqual(self.ledger.read_text().split(), [dec["decision-sha256"]])
+        json.loads((state / "watchdog-state.json").read_text())
+
+    def test_d2_the_read_only_task_dispatches_too(self):
+        brief = self.fix / "brief-read-only.json"
+        p, _ = self.dispatch(brief, self.decision_for(brief))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len(self.mock.requests()), 1)
+
+    def test_d3_every_blocked_brief_sends_nothing_and_starts_nothing(self):
+        general = self.decision_for(self.fix / "brief-general.json")
+        good = json.loads(general.read_text(encoding="utf-8"))
+        policy = self.live("policy-FAKE-full.json")
+        briefs = {n: self.fix / f"brief-{n}.json" for n in BLOCKED_BRIEFS}
+        briefs["secret"] = self.write("brief-secret.json", secret_brief())
+        for name, brief in briefs.items():
+            with self.subTest(brief=name):
+                out = self.dir / f"{name}.would-be-decision.json"
+                self.route(brief, decision_out=out)
+                self.assertFalse(out.exists())
+                p, st = self.dispatch(brief, out, state=f"{name}-none")
+                self.assert_refused(p, st, "")
+                p, st = self.dispatch(brief, general, state=f"{name}-substituted")
+                self.assert_refused(p, st, "")
+                try:  # a forged decision, re-hashed over this brief: the fresh recheck still blocks it
+                    b = json.loads(brief.read_text(encoding="utf-8"))
+                    forged = dict(good, **{"task-id": b.get("taskId")})
+                    forged["decision-sha256"] = BR.binding_hash(b, policy, forged)
+                except (ValueError, AttributeError):
+                    forged = good
+                p, st = self.dispatch(brief, self.write(f"{name}-forged.json", forged), state=f"{name}-forged")
+                self.assert_refused(p, st, "")
+        self.assertEqual(self.mock.requests(), [], "a blocked brief reached the mock")
+        self.assertFalse(self.ledger.exists() and self.ledger.read_text().strip())
+
+    def test_d4_tampering_and_substitution_are_refused(self):
+        brief = self.fix / "brief-general.json"
+        good = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))
+        b, pol = self.live("brief-general.json"), self.live("policy-FAKE-full.json")
+        cases = {
+            "profile edited": (brief, self.policy, dict(good, profile="grok-4"), "decision hash does not match"),
+            "bound edited, re-hashed": (brief, self.policy, None, "decision differs from a fresh decision"),
+            "brief changed after deciding": (self.write("b2.json", dict(b, objective=b["objective"] + " Also delete tests/.")),
+                                             self.policy, good, "decision hash does not match"),
+            "policy changed after deciding": (brief, self.write("p2.json", dict(pol, allowances=dict(pol["allowances"], **{"cash-remaining-usd": 5.0}))),
+                                              good, "decision hash does not match"),
+            "blocked route": (brief, self.policy, dict(good, route="blocked"), "decision hash does not match"),
+        }
+        rehashed = dict(good, **{"all-in-bound-usd": 0.0})
+        rehashed["decision-sha256"] = BR.binding_hash(b, pol, rehashed)
+        for name, (br, po, dec, want) in cases.items():
+            with self.subTest(case=name):
+                d = self.write(f"{name}.json", dec if dec is not None else rehashed)
+                p, st = self.dispatch(br, d, policy=po, state=name)
+                self.assert_refused(p, st, want)
+        self.assertEqual(self.mock.requests(), [])
+
+    def test_d5_replay_is_refused(self):
+        brief = self.fix / "brief-general.json"
+        dec = self.decision_for(brief)
+        p, _ = self.dispatch(brief, dec, state="first")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        p, st = self.dispatch(brief, dec, state="second")
+        self.assert_refused(p, st, "decision ")
+        self.assertIn("replay refused", p.stdout)
+        self.assertEqual(len(self.mock.requests()), 1)
+
+    def test_d6_only_a_loopback_base_url_is_accepted(self):
+        brief = self.fix / "brief-general.json"
+        dec = self.decision_for(brief)
+        port = self.mock.url.rsplit(":", 1)[1]
+        for url in ("https://api.x.ai", "https://api.x.ai/v1", "http://api.x.ai:80", "https://openrouter.ai/api",
+                    f"http://localhost:{port}", "http://10.0.0.1:80", "http://127.0.0.1", f"http://127.0.0.2:{port}",
+                    f"http://user@127.0.0.1:{port}", f"http://127.0.0.1:{port}/v1"):
+            with self.subTest(url=url):
+                p, st = self.dispatch(brief, dec, url=url, state="u" + str(abs(hash(url))))
+                self.assert_refused(p, st, "base URL")
+        self.assertEqual(self.mock.requests(), [])
+        self.assertFalse(self.ledger.exists())
+        p = subprocess.run([sys.executable, str(DISPATCH), "--brief", str(brief), "--policy", str(self.policy),
+                            "--decision", str(dec), "--ledger", str(self.ledger), "--state-dir", str(self.dir / "s")],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 2, "there is no default base URL")
+
+    def test_d7_proxy_settings_are_ignored(self):
+        brief = self.fix / "brief-general.json"
+        env = dict(os.environ, http_proxy="http://127.0.0.1:9", HTTP_PROXY="http://127.0.0.1:9", no_proxy="")
+        p, _ = self.dispatch(brief, self.decision_for(brief), env=env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len(self.mock.requests()), 1)
+
+    def test_d8_policy_bounds_still_hold_for_the_dispatcher(self):
+        brief = self.fix / "brief-general.json"
+        dec = self.decision_for(brief)
+        deep = self.write("deep-policy.json", "[" * 20000 + "]" * 20000)
+        big = self.dir / "big-policy.json"
+        big.write_bytes(b"x" * (1024 * 1024 + 1))
+        for name, pol, want in (("deep", deep, "host policy is too deeply nested"), ("big", big, "host policy exceeds")):
+            with self.subTest(policy=name):
+                p, st = self.dispatch(brief, dec, policy=pol, state=name)
+                self.assert_refused(p, st, want)
+        self.assertEqual(self.mock.requests(), [])
+
+    def test_d10_a_deadline_passed_at_the_real_time_is_refused(self):
+        # route.py decides on the brief's clock; dispatch.py judges the real one
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        b = self.live("brief-general.json")
+        b.update(now=iso(now - timedelta(hours=3)), deadline=iso(now - timedelta(hours=1)))
+        brief = self.write("late-brief.json", b)
+        p, st = self.dispatch(brief, self.decision_for(brief))
+        self.assert_refused(p, st, "at the real time ")
+        self.assertIn("deadline expired", p.stdout)
+        self.assertEqual(self.mock.requests(), [])
+        self.assertFalse(self.ledger.exists(), "a refused decision was recorded as used")
+
+    def test_d11_a_fingerprint_expired_at_the_real_time_is_refused(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        pol = self.live("policy-FAKE-full.json")
+        pol["profiles"][0].update({"qualified-at": (now - timedelta(days=10)).date().isoformat(),
+                                   "expires": (now - timedelta(days=1)).date().isoformat()})
+        b = self.live("brief-general.json")
+        b.update(now=iso(now - timedelta(days=2)), deadline=iso(now + timedelta(hours=2)))
+        brief, policy = self.write("old-brief.json", b), self.write("expiring-policy.json", pol)
+        p, st = self.dispatch(brief, self.decision_for(brief, policy), policy=policy)
+        self.assert_refused(p, st, "at the real time ")
+        self.assertIn("Gate 2 (capabilities): stale capability fingerprint", p.stdout)
+        self.assertEqual(self.mock.requests(), [])
+
+    def test_d12_a_different_profile_at_the_real_time_is_refused(self):
+        # the cheaper profile was eligible at the brief's "now" and has expired since; the dearer one is fresh
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        pol = self.live("policy-FAKE-full.json")
+        cheap = pol["profiles"][0]
+        cheap.update({"qualified-at": (now - timedelta(days=10)).date().isoformat(),
+                      "expires": (now - timedelta(days=1)).date().isoformat()})
+        dear = dict(cheap, id="mock-grok-FAKE-b", model="mock-grok-FAKE-b",
+                    **{"expires": (now + timedelta(days=20)).date().isoformat(),
+                       "qualified-identity": dict(cheap["qualified-identity"], **{"host-profile-id": "mock-grok-FAKE-b",
+                                                                                   "model-id": "mock-grok-FAKE-b"})})
+        pol["profiles"].append(dear)
+        price = pol["prices"]["mock-grok-FAKE"]
+        pol["prices"]["mock-grok-FAKE-b"] = {k: (v * 2 if isinstance(v, (int, float)) and not isinstance(v, bool) else v)
+                                             for k, v in price.items()}
+        b = self.live("brief-general.json")
+        b.update(now=iso(now - timedelta(days=2)), deadline=iso(now + timedelta(hours=2)))
+        brief, policy = self.write("old-brief.json", b), self.write("two-profile-policy.json", pol)
+        dec = self.decision_for(brief, policy)
+        self.assertEqual(json.loads(dec.read_text(encoding="utf-8"))["profile"], "mock-grok-FAKE")
+        p, st = self.dispatch(brief, dec, policy=policy)
+        self.assert_refused(p, st, "at the real time ")
+        self.assertIn("would pick mock-grok-FAKE-b, not mock-grok-FAKE", p.stdout)
+        self.assertEqual(self.mock.requests(), [])
+
+    def test_d13_a_duplicate_profile_id_policy_decides_and_sends_nothing(self):
+        pol = self.live("policy-FAKE-full.json")
+        good = pol["profiles"][0]
+        pol["profiles"] = [dict(good, model="UNQUALIFIED-FAKE", **{"qualified-for": []}), good]
+        brief, policy = self.fix / "brief-general.json", self.write("dup-policy.json", pol)
+        out = self.dir / "dup.decision.json"
+        r = self.route(brief, policy=policy, decision_out=out)
+        self.assertIn("duplicate profile id in host policy: mock-grok-FAKE", r.stdout)
+        self.assertFalse(out.exists(), "route.py wrote a dispatchable decision for an ambiguous policy")
+        p, st = self.dispatch(brief, out, policy=policy)
+        self.assert_refused(p, st, "")
+        self.assertEqual(self.mock.requests(), [], "a request reached the mock")
+
+    def test_d9_the_mock_logs_every_request_and_marks_replies_mock(self):
+        import urllib.request
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            opener.open(self.mock.url + "/v1/models", timeout=10)
+        except OSError:
+            pass
+        reqs = self.mock.requests()
+        self.assertEqual([(r["method"], r["path"]) for r in reqs], [("GET", "/v1/models")])
+
+
+
+class BreakTest(Dispatch):
+    """Pre-GPT break test of 2941ea9: each test failed on that head."""
+
+    def test_b1_a_user_requested_pre_dispatch_human_gate_is_not_dispatched(self):
+        for gate in ("review-before-dispatch", "approval-required"):
+            with self.subTest(gate=gate):
+                b = self.live("brief-general.json")
+                b["humanGate"] = {"value": gate, "requested-by": "user", "source": "FAKE chat message"}
+                brief = self.write(f"hg-{gate}.json", b)
+                dec = self.decision_for(brief)
+                p, state = self.dispatch(brief, dec, state=f"state-{gate}")
+                self.assert_refused(p, state, f"HumanGate {gate}")
+                self.assertEqual(self.mock.requests(), [])
+
+    def test_b2_a_redirect_from_the_loopback_endpoint_is_not_followed(self):
+        import http.server
+        import threading
+        hits = []
+
+        class Trap(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+        class Redirect(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.2:{trap.server_address[1]}/escaped")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        trap = http.server.ThreadingHTTPServer(("127.0.0.2", 0), Trap)
+        red = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+        for srv in (trap, red):
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(trap.shutdown)
+        self.addCleanup(red.shutdown)
+        brief = self.fix / "brief-general.json"
+        p, _ = self.dispatch(brief, self.decision_for(brief), url=f"http://127.0.0.1:{red.server_address[1]}")
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertEqual(hits, [], "dispatch followed a redirect to a host loopback_problem refuses")
+
+    def test_b3_a_real_clock_refusal_quotes_the_real_time(self):
+        b = self.live("brief-general.json")
+        now = datetime.now(timezone.utc)
+        b.update(now=iso(now - timedelta(hours=3)), deadline=iso(now - timedelta(hours=1)))
+        brief = self.write("late.json", b)
+        p, state = self.dispatch(brief, self.decision_for(brief))
+        self.assert_refused(p, state, "at the real time")
+        self.assertNotIn("now " + b["now"], p.stdout)
+
+    def test_b4_an_unusable_ledger_is_a_refusal(self):
+        brief = self.fix / "brief-general.json"
+        dec = self.decision_for(brief)
+        self.ledger = self.dir / "ledger-dir"
+        self.ledger.mkdir()
+        p, state = self.dispatch(brief, dec)
+        self.assert_refused(p, state, "ledger unusable")
+
+    def test_b5_unencodable_or_unconvertible_brief_values_block_at_gate1(self):
+        for name, value in (("surrogate", '"\\ud800"'), ("huge-int", "9" * 5000)):
+            with self.subTest(name=name):
+                path = self.dir / f"{name}.json"
+                obj = json.loads((FIX / "brief-general.json").read_text(encoding="utf-8"))
+                obj.pop("notes", None)
+                path.write_text(json.dumps(obj)[:-1] + ', "notes": ' + value + "}", encoding="utf-8")
+                p = self.route(path, policy=self.policy)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
+                self.assertIn("FirstFailingGate:  Gate 1", p.stdout)
+
+    def test_b7_a_brief_nested_past_the_cap_blocks_at_gate1_on_every_python(self):
+        # 990 levels passed json.loads and then crashed decide() with RecursionError on Python 3.10
+        obj = json.loads((FIX / "brief-general.json").read_text(encoding="utf-8"))
+        obj.pop("notes", None)
+        path = self.dir / "deep-notes.json"
+        path.write_text(json.dumps(obj)[:-1] + ', "notes": ' + "[" * 100 + "]" * 100 + "}", encoding="utf-8")
+        p = self.route(path, policy=self.policy)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("too deeply nested", p.stdout)
+
+    def test_b8_fractional_seconds_parse_the_same_on_every_python(self):
+        # 3.10's fromisoformat took only 3 or 6 fraction digits, so ".1Z" blocked a brief at Gate 1 there and not on 3.13
+        self.assertEqual(BR.parse_iso("2026-12-05T12:00:00.1Z"), datetime(2026, 12, 5, 12, 0, 0, 100000, tzinfo=timezone.utc))
+        self.assertEqual(BR.parse_iso("2026-12-05T12:00:00.12345+02:00"),
+                         datetime(2026, 12, 5, 10, 0, 0, 123450, tzinfo=timezone.utc))
+        self.assertIsNone(BR.parse_iso("2026-12-05T12:00:00.1234567Z"), "finer than a datetime holds: refused everywhere")
+        self.assertEqual(BR.parse_iso("2026-12-05T12:00Z"), datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc))
+
+    def test_b6_backslash_rooted_and_unc_paths_are_outside_the_workspace(self):
+        for path in ("\\\\host\\share\\x", "\\etc\\passwd"):
+            with self.subTest(path=path):
+                b = read("brief-general.json")
+                b["permittedEffects"] = [path]
+                self.assertEqual(self.first_gate(b)[0], 1)
+
+
+def ipv6_loopback() -> bool:
+    import socket
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+            sock.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
+
+
+class GptRound1Routing(Base):
+    """GPT review round 1 of b80b8e2 (route side). Each test failed on b80b8e2."""
+
+    def test_g1_gate3_a_textual_mention_is_not_verification(self):
+        cases = {
+            "mention in an echo": {"command": "echo unittest", "expect": "done"},
+            "mention in expect": {"command": "ls", "expect": "unittest passes"},
+            "right argv, wrong expect": {"command": "python3 -m unittest discover", "expect": "done"},
+            "a longer token": {"command": "python3 -m unittestX", "expect": "exit 0"},
+            "unbalanced quotes": {"command": "python3 -m unittest 'x", "expect": "exit 0"},
+        }
+        for name, check in cases.items():
+            with self.subTest(case=name):
+                b = read("brief-general.json")
+                b["acceptanceChecks"] = [check]
+                self.assertEqual(self.first_gate(b), (3, "verification prerequisite missing: unittest (blocked before start)"))
+        b = read("brief-general.json")
+        b["acceptanceChecks"].insert(0, {"command": "echo hi", "expect": "hi"})
+        self.assertEqual(self.decide(b)["route"], "delegate", "one structural match among other checks suffices")
+
+    def test_g1_gate3_a_verification_name_without_a_contract_blocks(self):
+        for name, mutate in (("no verifiers", lambda p: p.pop("verifiers")),
+                             ("no unittest contract", lambda p: p["verifiers"].pop("unittest")),
+                             ("no expect", lambda p: p["verifiers"]["unittest"].pop("expect")),
+                             ("runner given as a relative path", lambda p: p["verifiers"]["unittest"].update(
+                                 {"argv-prefix": ["bin/python3", "-m", "unittest"]}))):
+            with self.subTest(case=name):
+                p = read("policy-FAKE-full.json")
+                mutate(p)
+                gate, reason = self.first_gate(read("brief-general.json"), p)
+                self.assertEqual(gate, 3, reason)
+                self.assertIn("no usable verifier contract in host policy for: unittest", reason)
+
+    def test_g1_gate3_an_unavailable_runner_blocks(self):
+        # gates.md fixture S15c: a verifier that needs an unavailable runner blocks
+        p = read("policy-FAKE-full.json")
+        p["verifiers"]["unittest"]["argv"] = [["holdshort-FAKE-no-such-runner", "-m", "unittest", "discover"]]
+        b = read("brief-general.json")
+        b["acceptanceChecks"] = [{"command": "holdshort-FAKE-no-such-runner -m unittest discover", "expect": "exit 0"}]
+        gate, reason = self.first_gate(b, p)
+        self.assertEqual(gate, 3, reason)
+        self.assertIn("verifier runner unavailable on PATH: unittest needs 'holdshort-FAKE-no-such-runner'", reason)
+
+    def test_g2_gate5_direct_cheaper_blocks_the_delegate(self):
+        # S02-like: 8000 tokens within direct-max-tokens at the lead's $1/MTok = $0.008 < delegate $0.017
+        p = read("policy-FAKE-full.json")
+        p["economics"]["direct-max-tokens"] = 10000
+        p["prices"]["lead-grok-FAKE"] = {"input-per-mtok": 0.5, "output-per-mtok": 1.0}
+        gate, reason = self.first_gate(read("brief-general.json"), p)
+        self.assertEqual(gate, 5, reason)
+        self.assertIn("direct (in the lead, lead-grok-FAKE) is cheaper: delegate all-in $0.017000 is not below "
+                      "the full direct bound $0.008000", reason)
+        self.assertIn("this adapter does not dispatch direct", reason)
+        p["prices"]["lead-grok-FAKE"]["output-per-mtok"] = 2.125  # direct $0.017 == delegate: not strictly below
+        self.assertEqual(self.first_gate(read("brief-general.json"), p)[0], 5)
+
+    def test_g2_gate5_direct_unsuitable_or_dearer_leaves_the_delegate_eligible(self):
+        cheap = read("policy-FAKE-full.json")
+        cheap["economics"]["direct-max-tokens"] = 10000
+        cheap["prices"]["lead-grok-FAKE"] = {"input-per-mtok": 0.5, "output-per-mtok": 1.0}
+        b = read("brief-general.json")
+        b["allowDirect"] = False
+        self.assertEqual(self.decide(b, cheap)["route"], "delegate", "allowDirect false: direct unsuitable")
+        over = json.loads(json.dumps(cheap))
+        over["economics"]["direct-max-tokens"] = 7999
+        self.assertEqual(self.decide(read("brief-general.json"), over)["route"], "delegate", "tokens > direct-max-tokens")
+        d = self.decide(read("brief-read-only.json"))  # 2000 tokens: direct $0.03 > delegate $0.005
+        self.assertEqual((d["route"], d["profile"]), ("delegate", "mock-grok-FAKE"))
+        self.assertNotIn("lead-grok-FAKE", d["candidates"], "the lead-direct profile is never a delegate")
+
+    def test_g2_gate5_without_economics_or_a_priced_lead_cannot_compare(self):
+        for name, mutate in (("no economics", lambda p: p.pop("economics")),
+                             ("no lead named", lambda p: p["economics"].pop("lead-direct-profile")),
+                             ("no direct-max-tokens", lambda p: p["economics"].pop("direct-max-tokens")),
+                             ("lead not a profile", lambda p: p["economics"].update({"lead-direct-profile": "nobody"})),
+                             ("lead unpriced", lambda p: p["prices"].pop("lead-grok-FAKE"))):
+            with self.subTest(case=name):
+                p = read("policy-FAKE-full.json")
+                mutate(p)
+                p["economics"] = dict(p.get("economics") or {}, **{"delegate-overhead-usd": 0.001})
+                d = self.decide(read("brief-general.json"), p)
+                self.assertEqual(d["route"], "blocked", d)
+                r = d["candidates"]["mock-grok-FAKE"]
+                self.assertEqual(r["first-failing-gate"], 5, r)
+                self.assertIn("cannot compare against direct", r["reason"])
+        b = read("brief-general.json")
+        b["allowDelegate"] = False
+        self.assertEqual(self.first_gate(b), (5, "delegation unsuitable: allowDelegate is false"))
+
+    def test_g3_gate2_the_fingerprint_is_bound_to_the_model_identity(self):
+        def model(pr, p):
+            pr["model"] = "mock-grok-FAKE-2"
+            p["prices"]["mock-grok-FAKE-2"] = dict(p["prices"]["mock-grok-FAKE"])
+        cases = [
+            ("model changed", model, "fingerprint is for a different identity"),
+            ("revision changed", lambda pr, p: pr.update(revision="FAKE-rev-2"), "fingerprint is for a different identity"),
+            ("config revision changed", lambda pr, p: pr.update({"config-revision": "FAKE-2"}), "different identity"),
+            ("harness changed", lambda pr, p: pr.update(harness="FAKE-other"), "different identity"),
+            ("no recorded identity", lambda pr, p: pr.pop("qualified-identity"), "different identity"),
+            ("no declared revision", lambda pr, p: (pr.pop("revision"), pr["qualified-identity"].pop("revision")),
+             "profile identity incomplete on mock-grok-FAKE"),
+        ]
+        for name, mutate, want in cases:
+            with self.subTest(case=name):
+                p = read("policy-FAKE-full.json")
+                mutate(p["profiles"][0], p)
+                gate, reason = self.first_gate(read("brief-general.json"), p)
+                self.assertEqual(gate, 2, reason)
+                self.assertIn(want, reason)
+
+    def test_g4_a_lone_surrogate_in_the_policy_blocks_at_gate1_never_a_traceback(self):
+        raw = (FIX / "policy-FAKE-full.json").read_text(encoding="utf-8")
+        path = self.write("surrogate-policy.json", raw.replace('"notes": "FAKE TEST FIXTURE. Loopback mock only."',
+                                                               '"notes": "\\ud800"'))
+        self.assertIn("\\ud800", path.read_text(encoding="utf-8"))
+        p = self.route(FIX / "brief-general.json", policy=path, decision_out=self.dir / "d.json")
+        self.assertNotIn("Traceback", p.stdout + p.stderr)
+        self.assertIn("Route:             blocked", p.stdout)
+        self.assertIn("FirstFailingGate:  Gate 1", p.stdout)
+        self.assertFalse((self.dir / "d.json").exists())
+        d = self.decide(read("brief-general.json"), json.loads(path.read_text(encoding="utf-8")))
+        self.assertEqual((d["route"], d["first-failing-gate"]["gate"]), ("blocked", 1))
+
+    def test_g7_a_huge_integer_is_refused_on_every_python(self):
+        # 3.10.0-3.10.6 have no int-to-str limit: emulate that by lifting the limit for this test
+        if not hasattr(sys, "set_int_max_str_digits"):
+            self.skipTest("this Python has no int-to-str limit to lift")
+        obj = read("brief-general.json")
+        obj.pop("notes")
+        path = self.write("huge.json", json.dumps(obj)[:-1] + ', "notes": ' + "9" * 5000 + "}")
+        old = sys.get_int_max_str_digits()
+        sys.set_int_max_str_digits(0)
+        try:
+            with self.assertRaises(BR.BriefError) as cm:
+                BR.load_json_bounded(path, "brief", BR.BRIEF_MAX_BYTES)
+        finally:
+            sys.set_int_max_str_digits(old)
+        self.assertIn("longer than 4300 digits", str(cm.exception))
+        ok = self.write("ok.json", json.dumps(obj)[:-1] + ', "notes": ' + "9" * 4300 + "}")
+        sys.set_int_max_str_digits(0)
+        try:
+            self.assertEqual(len(str(BR.load_json_bounded(ok, "brief", BR.BRIEF_MAX_BYTES)["notes"])), 4300)
+        finally:
+            sys.set_int_max_str_digits(old)
+
+
+class SpecBrief(Base):
+    """Item 8 (conformance check of b80b8e2): a delegate decision emits the spec-v2 §10.1 Brief. Failed on b80b8e2."""
+
+    KEYS = {"objective", "acceptance", "sources", "permitted-effects", "non-goals", "isolation", "branch-hint",
+            "allowance", "attempts", "stop-triggers", "ownership", "nested-allowed", "max-nesting-depth"}
+
+    def test_s1_a_delegate_decision_carries_a_valid_section_10_1_brief_inside_the_binding(self):
+        b, p = read("brief-general.json"), read("policy-FAKE-full.json")
+        d = self.decide(b, p)
+        self.assertEqual(d["route"], "delegate")
+        sb = d["brief"]
+        self.assertLessEqual(self.KEYS, set(sb))
+        self.assertEqual(sb["objective"], b["objective"])
+        self.assertEqual(sb["acceptance"], {"checks": b["acceptanceChecks"]})
+        self.assertEqual((sb["sources"], sb["permitted-effects"]), (b["sources"], b["permittedEffects"]))
+        self.assertEqual(sb["non-goals"][:len(b["nonGoals"])], b["nonGoals"])
+        self.assertIn("no recursive delegation (nested-allowed: false)", sb["non-goals"])
+        self.assertEqual((sb["isolation"], sb["branch-hint"]), ("worktree+branch", "build/general-task"))
+        self.assertEqual(sb["allowance"]["cash"], d["all-in-bound-usd"])
+        self.assertEqual((sb["allowance"]["calls"], sb["allowance"]["deadline"]), (3, b["deadline"]))
+        self.assertEqual((sb["attempts"], sb["ownership"], sb["nested-allowed"], sb["max-nesting-depth"]),
+                         (1, "worker", False, 1))
+        self.assertTrue(sb["stop-triggers"] and all(isinstance(x, str) and x for x in sb["stop-triggers"]))
+        self.assertEqual(d["brief-fingerprint"], BR.sha256_of(sb))
+        # inside the binding: editing the Brief breaks the decision hash
+        self.assertEqual(d["decision-sha256"], BR.binding_hash(b, p, d))
+        forged = json.loads(json.dumps(d))
+        forged["brief"]["permitted-effects"].append("/etc/")
+        self.assertNotEqual(BR.binding_hash(b, p, forged), d["decision-sha256"])
+
+    def test_s2_route_prints_the_brief_and_writes_it_into_the_decision(self):
+        out = self.dir / "d.json"
+        p = self.route(FIX / "brief-read-only.json", decision_out=out)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        dec = json.loads(out.read_text(encoding="utf-8"))
+        printed = p.stdout.split("Brief (spec-v2 §10.1):\n", 1)[1].split("\nDecision written:", 1)[0]
+        self.assertEqual(json.loads(printed), dec["brief"])
+        self.assertEqual(dec["brief"]["isolation"], "directory")
+        self.assertEqual(dec["brief"]["permitted-effects"], [])
+
+    def test_s3_a_blocked_route_emits_no_brief(self):
+        d = self.decide(read("brief-risky-wipe.json"))
+        self.assertEqual(d["route"], "blocked")
+        self.assertNotIn("brief", d)
+        p = self.route(FIX / "brief-risky-wipe.json")
+        self.assertNotIn("Brief (spec-v2", p.stdout)
+
+
+class GptRound2Routing(Base):
+    """GPT review round 2 of 8173337 (routing side). Each test failed on 8173337."""
+
+    def gate3_of(self, command: str, policy: dict | None = None):
+        b = read("brief-general.json")
+        b["acceptanceChecks"] = [{"command": command, "expect": "exit 0"}]
+        d = self.decide(b, policy)
+        return d["route"], (d["first-failing-gate"] or {}).get("gate"), (d["first-failing-gate"] or {}).get("reason")
+
+    def test_h1_gate3_needs_the_complete_permitted_invocation(self):
+        ok = "python3 -m unittest discover -s tests -v"
+        self.assertEqual(self.gate3_of(ok)[0], "delegate")
+        bad = {
+            "test filter -k": ok + " -k definitely-no-matching-test",
+            "pattern -p": ok + " -p nomatch_*.py",
+            "pattern --pattern": "python3 -m unittest discover -s tests --pattern nomatch",
+            "unittest alone with -k": "python3 -m unittest -k nothing",
+            "injected option": ok + " --failfast",
+            "other start dir": "python3 -m unittest discover -s elsewhere -v",
+            "semicolon": ok + "; true",
+            "and-and": ok + " && true",
+            "pipe": ok + " | cat",
+            "command substitution": ok + " $(true)",
+            "backticks": ok + " `true`",
+            "redirect out": ok + " > out.txt",
+            "redirect in": ok + " < in.txt",
+            "double dash": "python3 -m unittest -- discover -s tests -v",
+            "env assignment": "X=1 " + ok,
+        }
+        for name, command in bad.items():
+            with self.subTest(case=name):
+                route, gate, reason = self.gate3_of(command)
+                self.assertEqual((route, gate), ("blocked", 3), reason)
+                self.assertIn("verification prerequisite missing: unittest", reason)
+
+    def test_h1_gate3_positional_schema_admits_only_matching_module_names(self):
+        p = read("policy-FAKE-full.json")
+        p["verifiers"]["unittest"] = {"argv-prefix": ["python3", "-m", "unittest"],
+                                      "positional-pattern": "tests\\.test_[a-z0-9_]+", "expect": "exit 0"}
+        self.assertEqual(self.gate3_of("python3 -m unittest tests.test_cli tests.test_totals", p)[0], "delegate")
+        for command in ("python3 -m unittest tests.test_cli -k x", "python3 -m unittest -v tests.test_cli",
+                        "python3 -m unittest tests.test_cli.Klass", "python3 -m unittest tests.test_cli X=1",
+                        "python3 -m unittest ../tests.test_cli"):
+            with self.subTest(command=command):
+                self.assertEqual(self.gate3_of(command, p)[:2], ("blocked", 3))
+
+    def test_h1_a_prefix_only_contract_is_not_a_contract(self):
+        p = read("policy-FAKE-full.json")
+        p["verifiers"]["unittest"] = {"argv-prefix": ["python3", "-m", "unittest"], "expect": "exit 0"}
+        route, gate, reason = self.gate3_of("python3 -m unittest discover -s tests -v", p)
+        self.assertEqual((route, gate), ("blocked", 3))
+        self.assertIn("no usable verifier contract in host policy for: unittest", reason)
+
+    def lead_case(self, mutate):
+        p = read("policy-FAKE-full.json")
+        p["economics"]["direct-max-tokens"] = 10000  # direct is suitable for the general task's 8000 tokens
+        p["prices"]["lead-grok-FAKE"] = {"input-per-mtok": 0.5, "output-per-mtok": 1.0}  # and $0.008 < $0.017
+        lead = next(x for x in p["profiles"] if x["id"] == "lead-grok-FAKE")
+        mutate(lead, p)
+        return self.decide(read("brief-general.json"), p)
+
+    def test_h2_gate5_compares_only_against_a_lead_that_passes_gates_1_to_4(self):
+        d = self.lead_case(lambda lead, p: None)
+        self.assertEqual((d["route"], d["first-failing-gate"]["gate"]), ("blocked", 5), d)
+        cases = {
+            1: lambda lead, p: lead.update(provider="otherprov"),
+            2: lambda lead, p: lead.update(expires="2026-12-04"),
+            4: lambda lead, p: p["prices"]["lead-grok-FAKE"].update({"output-per-mtok": 1.0, "input-per-mtok": 0.5})
+               or p["allowances"].update({"cash-cap-per-task-usd": 0.0075}),
+        }
+        for gate, mutate in cases.items():
+            with self.subTest(lead_fails=gate):
+                d = self.lead_case(mutate)
+                if gate == 4:  # a cap of $0.0075 also stops the $0.017 delegate: compare the walks, not the route
+                    r = d["candidates"]["mock-grok-FAKE"]
+                    self.assertEqual(r["first-failing-gate"], 4, r)
+                    continue
+                self.assertEqual((d["route"], d["profile"]), ("delegate", "mock-grok-FAKE"), d.get("first-failing-gate"))
+                note = d["candidates"]["mock-grok-FAKE"]["direct"]
+                self.assertIn(f"direct unavailable: lead-grok-FAKE fails Gate {gate}", note)
+
+    def test_h2_a_lead_over_the_cap_is_direct_unavailable_at_gate4(self):
+        p = read("policy-FAKE-full.json")
+        p["economics"]["direct-max-tokens"] = 10000
+        p["prices"]["lead-grok-FAKE"] = {"input-per-mtok": 5.0, "output-per-mtok": 10.0}  # direct $0.08 > cap $0.05
+        d = self.decide(read("brief-general.json"), p)
+        self.assertEqual(d["route"], "delegate", d.get("first-failing-gate"))
+        self.assertIn("direct unavailable: lead-grok-FAKE fails Gate 4", d["candidates"]["mock-grok-FAKE"]["direct"])
+
+
+class GptRound1(Dispatch):
+    """GPT review round 1 of b80b8e2 (dispatch and mock side)."""
+
+    def child(self, brief: Path, decision: Path, policy: Path | None = None, url: str | None = None):
+        """The child step alone, as the dispatching parent would start it, but without the parent's check.
+
+        The authorization is issued directly (the parent's verify() is skipped, as if it had passed earlier) and the
+        decision hash recorded as used; then `dispatch.py --send-child <auth.json>` runs in its own process."""
+        D = _load(DISPATCH, "grok_dispatch_child_test")
+        args = SimpleNamespace(real_openrouter=False, base_url=url or self.mock.url, brief=brief,
+                               policy=policy or self.policy, decision=decision, ledger=self.ledger,
+                               state_dir=self.dir / "child-state")
+        dec = json.loads(decision.read_text(encoding="utf-8"))
+        b = json.loads(brief.read_text(encoding="utf-8"))
+        self.assertTrue(D._reserve(self.ledger, dec["decision-sha256"]))
+        auth = D.issue(args, dec, D.payload_for(b, dec), None)
+        p = subprocess.run([sys.executable, str(DISPATCH), "--send-child", str(auth)],
+                           capture_output=True, text=True, timeout=60)
+        return p, auth.parent / "child-refusal.json"
+
+    def test_g5_the_sending_child_rechecks_at_the_real_time_and_sends_nothing_when_stale(self):
+        # as if the deadline passed after the parent's verify(): the child step alone must refuse
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        b = self.live("brief-general.json")
+        b.update(now=iso(now - timedelta(hours=3)), deadline=iso(now - timedelta(hours=1)))
+        brief = self.write("late-brief.json", b)
+        dec = self.decision_for(brief)  # decided on the brief's clock: delegate
+        self.assertEqual(json.loads(dec.read_text(encoding="utf-8"))["route"], "delegate")
+        p, out = self.child(brief, dec)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn("REFUSED in child: at the real time ", p.stderr)
+        self.assertIn("deadline expired", p.stderr)
+        self.assertEqual(self.mock.requests(), [], "the child sent a request after its recheck failed")
+        self.assertIn("deadline expired", json.loads(out.read_text(encoding="utf-8"))["refused-in-child"])
+
+    def test_g5_the_child_alone_sends_a_good_decision_once(self):
+        brief = self.fix / "brief-general.json"
+        dec = self.decision_for(brief)
+        good = json.loads(dec.read_text(encoding="utf-8"))
+        p, _ = self.child(brief, dec)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        reqs = self.mock.requests()
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual(reqs[0]["body"]["metadata"]["holdshort-decision-sha256"], good["decision-sha256"])
+        p = subprocess.run([sys.executable, str(DISPATCH), "--send-child", "--brief", str(brief)],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 3, "a child started without an issued authorization sends nothing")
+        self.assertEqual(len(self.mock.requests()), 1)
+
+    def test_g5_a_child_refusal_is_reported_as_refused_by_the_parent(self):
+        # the parent passes; the policy file is changed before the child runs (the supervisor is patched to do so)
+        brief = self.fix / "brief-general.json"
+        policy = self.write("moving-policy.json", self.live("policy-FAKE-full.json"))
+        dec = self.decision_for(brief, policy)
+        script = self.write("wrap.py", f"""
+import importlib.util, json, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("d", {str(DISPATCH)!r})
+d = importlib.util.module_from_spec(spec); spec.loader.exec_module(d)
+real = d._load
+def patched(name, file):
+    m = real(name, file)
+    if file == "route.py":
+        sup = m.supervise
+        def supervise(*a, **k):
+            p = Path({str(policy)!r}); pol = json.loads(p.read_text()); pol["allowances"]["calls-used"] = 3
+            p.write_text(json.dumps(pol))
+            return sup(*a, **k)
+        m.supervise = supervise
+    return m
+d._load = patched
+sys.exit(d.main(sys.argv[1:]))
+""")
+        cmd = [sys.executable, str(script), "--brief", str(brief), "--policy", str(policy), "--decision", str(dec),
+               "--base-url", self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / "st")]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn("REFUSED in the sending child, immediately before the send:", p.stdout)
+        self.assertEqual(self.mock.requests(), [])
+
+    def test_g4_a_lone_surrogate_policy_is_refused_by_the_dispatcher(self):
+        brief = self.fix / "brief-general.json"
+        dec = self.decision_for(brief)
+        raw = self.policy.read_text(encoding="utf-8")
+        pol = json.loads(raw)
+        pol["notes"] = "SURROGATE"
+        path = self.write("surrogate-policy.json", json.dumps(pol).replace('"SURROGATE"', '"\\ud800"'))
+        p, st = self.dispatch(brief, dec, policy=path)
+        self.assertNotIn("Traceback", p.stdout + p.stderr)
+        self.assert_refused(p, st, "")
+        p, out = self.child(brief, dec, policy=path)
+        self.assertNotIn("Traceback", p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        # refused by the policy loader (#184) or, failing that, by decide()'s Gate 1 guard: never a traceback
+        self.assertIn("lone surrogate", json.loads(out.read_text(encoding="utf-8"))["refused-in-child"])
+        self.assertEqual(self.mock.requests(), [])
+
+    def test_g6_the_mock_logs_every_method_and_answers_405(self):
+        import urllib.error
+        import urllib.request
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        methods = ("PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+        for m in methods:
+            with self.subTest(method=m):
+                req = urllib.request.Request(self.mock.url + "/v1/chat/completions", method=m,
+                                             data=b"{}" if m in ("PUT", "PATCH") else None)
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    opener.open(req, timeout=10)
+                self.assertEqual(cm.exception.code, 405)
+        self.assertEqual([r["method"] for r in self.mock.requests()], list(methods))
+
+    def test_g6_the_authorization_value_is_never_logged(self):
+        import urllib.request
+        value = "Bearer " + "sk-" + "FAKE" + "Zq" * 20  # built at test time, never tracked
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(self.mock.url + "/v1/chat/completions", method="POST",
+                                     data=json.dumps({"model": "m", "messages": []}).encode(),
+                                     headers={"Authorization": value, "Content-Type": "application/json"})
+        with opener.open(req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+        reqs = self.mock.requests()
+        self.assertEqual(len(reqs), 1)
+        self.assertTrue(reqs[0]["authorization-header-sent"])
+        self.assertNotIn("Zq" * 20, self.mock.log.read_text(encoding="utf-8"))
+
+    def test_g6_a_dispatch_to_ipv6_loopback_succeeds(self):
+        if not ipv6_loopback():
+            self.skipTest("this host has no IPv6 loopback")
+        (self.dir / "v6").mkdir()
+        mock6 = Mock(self.dir / "v6", host="::1")
+        self.addCleanup(mock6.stop)
+        self.assertTrue(mock6.url.startswith("http://[::1]:"), mock6.url)
+        brief = self.fix / "brief-general.json"
+        p, _ = self.dispatch(brief, self.decision_for(brief), url=mock6.url)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Response (MOCK)", p.stdout)
+        self.assertEqual(len(mock6.requests()), 1)
+        self.assertEqual(self.mock.requests(), [])
+
+class GptRound2(Dispatch):
+    """GPT review round 2 of 8173337 (dispatch side): the child is a single-use, authorized step."""
+
+    def issue_auth(self, brief: Path, decision: Path) -> Path:
+        D = _load(DISPATCH, "grok_dispatch_r2")
+        args = SimpleNamespace(real_openrouter=False, base_url=self.mock.url, brief=brief, policy=self.policy,
+                               decision=decision, ledger=self.ledger, state_dir=self.dir / "r2-state")
+        dec = json.loads(decision.read_text(encoding="utf-8"))
+        b = json.loads(brief.read_text(encoding="utf-8"))
+        self.assertTrue(D._reserve(self.ledger, dec["decision-sha256"]))
+        return D.issue(args, dec, D.payload_for(b, dec), None)
+
+    def run_child(self, *argv):
+        return subprocess.run([sys.executable, str(DISPATCH), "--send-child", *map(str, argv)],
+                              capture_output=True, text=True, timeout=60)
+
+    def test_h3_a_child_started_by_hand_with_the_decision_files_sends_nothing(self):
+        brief = self.fix / "brief-general.json"
+        dec = self.decision_for(brief)
+        for _ in range(2):
+            p = self.run_child("--brief", brief, "--policy", self.policy, "--decision", dec,
+                               "--base-url", self.mock.url, "--response-out", self.dir / "r.json")
+            self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertEqual(self.mock.requests(), [])
+
+    def test_h3_the_same_authorization_sends_once(self):
+        brief = self.fix / "brief-general.json"
+        auth = self.issue_auth(brief, self.decision_for(brief))
+        first, second = self.run_child(auth), self.run_child(auth)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertEqual(second.returncode, 3, second.stdout + second.stderr)
+        self.assertIn("already used", second.stderr)
+        self.assertEqual(len(self.mock.requests()), 1)
+
+    def test_h3_concurrent_children_on_one_authorization_send_exactly_once(self):
+        brief = self.fix / "brief-general.json"
+        auth = self.issue_auth(brief, self.decision_for(brief))
+        procs = [subprocess.Popen([sys.executable, str(DISPATCH), "--send-child", str(auth)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(4)]
+        rcs = sorted(pr.wait(timeout=60) for pr in procs)
+        for pr in procs:
+            pr.communicate()
+        self.assertEqual(rcs, [0, 3, 3, 3])
+        self.assertEqual(len(self.mock.requests()), 1)
+
+    def test_h3_a_parent_dispatch_still_sends_once_and_refuses_the_replay(self):
+        brief = self.fix / "brief-general.json"
+        dec = self.decision_for(brief)
+        p, _ = self.dispatch(brief, dec, state="a")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        p, st = self.dispatch(brief, dec, state="b")
+        self.assert_refused(p, st, "decision ")
+        self.assertEqual(len(self.mock.requests()), 1)
+
+
+for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
+    setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
+    setattr(GptRound1, _name, None)
+    setattr(GptRound2, _name, None)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
