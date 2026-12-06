@@ -320,6 +320,9 @@ After GPT's twentieth review of #179 (test code only):
     hidepid=invisible (the root process not listed) and hidepid=noaccess (its stat refused, read as gone), a
     setuid-root sleeper the control left, as uid 1000, ran on and B3 passed. run_bounded's docstring also gives the
     file limit's condition: a child with CAP_SYS_RESOURCE can raise it (not shown here)
+  - B3's probe marker is the line "opened" with a token made by the case for that run, passed in the probe's argv: a
+    startup hook that printed a plain "opened" in every Python child stood for the marker, and with a filter that
+    traps pidfd_open (the 434 mutant) B3 passed, where it fails without the hook
 """
 from __future__ import annotations
 
@@ -1504,10 +1507,15 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # the probe's outputs are files of this case's own (run_bounded): a probe that outlived a refused kill would
     # otherwise hold this case's stderr, which is case()'s pipe, so case() would wait for its own 120 s timeout and
     # report only that (the break test of 5753185, H1 on the delta)
-    rc, opened, probe_err, timed_out, refused = run_bounded([sys.executable, "-c", "import os, signal; "
+    # The probe's marker carries a token made here, fresh for this run, so output that is not the probe's own (a
+    # startup hook that prints "opened" in every Python child) cannot stand for it (GPT's twentieth review: with such a
+    # hook, a filter that traps pidfd_open passed B3). The token is passed in argv; code that reads it and prints it
+    # on purpose is not guarded against, as nothing in a child can be
+    token = os.urandom(16).hex()
+    rc, opened, probe_err, timed_out, refused = run_bounded([sys.executable, "-c", "import os, signal, sys; "
                                                              "fd = os.pidfd_open(os.getpid()); "
-                                                             "print('opened', flush=True); "
-                                                             "signal.pidfd_send_signal(fd, 0)"], 30)
+                                                             "print('opened', sys.argv[1], flush=True); "
+                                                             "signal.pidfd_send_signal(fd, 0)", token], 30)
     if timed_out is not None:
         # A probe that does not end within its time had a call held: pidfd_open before its marker (a tracer, or a
         # notification never answered, as in the control), or pidfd_send_signal after it. That one only a tracer can
@@ -1527,8 +1535,9 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # marker is a line of its own anywhere in the output, not the whole output: a startup hook that prints in every
     # Python child (a sitecustomize or .pth file) made a probe that went through a filter that does not trap read as
     # one without its marker, and B3 skipped where it should fail, and skipped with the real filter too (the break
-    # test of e7eff8b, H6). The output itself is kept for the diagnosis
-    marker = "opened" if "opened" in (line.strip() for line in opened.splitlines()) else ""
+    # test of e7eff8b, H6). The line must be the probe's own, "opened" and this run's token: a plain "opened" from a
+    # hook does not count (GPT's twentieth review). The output itself is kept for the diagnosis
+    marker = "opened" if f"opened {token}" in (line.strip() for line in opened.splitlines()) else ""
     out["trap_works"] = marker == "opened" and rc == -signal.SIGSYS
     out["trap_probe"] = {"marker": marker, "output": opened.strip()[-200:], "returncode": rc,
                          "stderr": probe_err.strip()[-200:]}
@@ -2034,8 +2043,8 @@ class GroupIdReuse(unittest.TestCase):
                    and f"B3 cannot clean up after its probe child here: {r['probe_cleanup_refused']}: {r}")
                or (not r.get("trap_works") and "the trapping filter cannot be shown in force here: its probe child "
                    f"printed {probe.get('output')!r} and ended with {probe.get('returncode')} (the marker line "
-                   f"'opened' and SIGSYS, -{int(signal.SIGSYS)}, expected); something may refuse or handle "
-                   f"pidfd_send_signal before seccomp: {r}"))
+                   f"'opened' with this run's token, and SIGSYS, -{int(signal.SIGSYS)}, expected); something may "
+                   f"refuse or handle pidfd_send_signal before seccomp: {r}"))
         if why:
             if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
                 self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
