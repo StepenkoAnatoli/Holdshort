@@ -350,6 +350,10 @@ After the break test of #179 at 3667ff0 (its contract probes on that delta; test
   - /proc/self/mountinfo is read as bytes, and only its /proc lines are decoded: a mount point that is not UTF-8
     anywhere in the namespace made the table unreadable as text, /proc read as blind, and B3 skipped (failed with
     HOLDSHORT_REQUIRE_SECCOMP=1) though /proc showed everything (H6)
+  - the hidepid check reads the proc mount that /proc resolves to (its device number in mountinfo), not the last
+    /proc line: with a plain proc instance mounted beneath a hidepid=invisible one (move_mount, MOVE_MOUNT_BENEATH),
+    the last line was the plain one, a setuid-root sleeper the control left (as uid 1000) was hidden, and B3 passed
+    (H7)
 """
 from __future__ import annotations
 
@@ -1454,15 +1458,20 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 # /proc was fine (the break test of 3667ff0, H6). Only the /proc lines are decoded
                 with open("/proc/self/mountinfo", "rb") as f:
                     mounts = [line.partition(b" - ") for line in f.read().splitlines()]
+                # the mount /proc resolves to, by its device number: mountinfo's order does not say which of two proc
+                # instances stacked on /proc is on top, and its last /proc line was a plain one mounted beneath a
+                # hidepid one, which hid a root process and B3 passed (the break test of 3667ff0, H7)
+                dev = os.stat("/proc").st_dev
+                here = f"{os.major(dev)}:{os.minor(dev)}".encode()
                 opts = [after.split()[2].decode("ascii", "replace") for before, _, after in mounts
-                        if before.split()[4] == b"/proc" and after.split()[0] == b"proc"]
+                        if before.split()[4] == b"/proc" and after.split()[0] == b"proc" and before.split()[2] == here]
             except OSError as e:
                 return f"/proc could not be read ({e!r})"
             except (IndexError, ValueError) as e:
                 return f"/proc/self/mountinfo could not be parsed ({e!r})"
             if not opts:
-                return "no proc filesystem is mounted on /proc"
-            hidepid = [o.split("=", 1)[1] for o in opts[-1].split(",") if o.startswith("hidepid=")]  # the top mount's
+                return "the mount /proc resolves to is not a proc filesystem in /proc/self/mountinfo"
+            hidepid = [o.split("=", 1)[1] for o in opts[0].split(",") if o.startswith("hidepid=")]  # that mount's
             if hidepid and hidepid[0] not in ("0", "off"):
                 return f"/proc is mounted with hidepid={hidepid[0]}, which hides or locks other users' processes"
             return None
