@@ -1263,5 +1263,50 @@ class T17_BreakTestOfB4ac1f2(unittest.TestCase):
             self.assertTrue(line.endswith(": eol: lf"), line)
 
 
+class T18_ReplyContentThatIsNotText(unittest.TestCase):
+    """Break test of d1e29df (#188 head), H8: a provider reply whose message content is not a string (a list of
+    parts, an object, a number), or a 200 body that is not an object, crashed the paid run (AttributeError) instead
+    of being recorded. It is an invalid-run attempt (a provider fault, never a model result), saved as its JSON."""
+
+    def _attempt(self, response, identity_ok=True):
+        resp = {"status": 200, "error": None, "identity-ok": identity_ok, "model-reported": "m",
+                "provider-reported": "p", "response": response, "prompt-tokens": 1, "completion-tokens": 1,
+                "reasoning-tokens": 0, "cost-usd": 0.0, "cost-source": "stub"}
+        t = {"id": "probe_one", "category": "basic", "v2": True, "tests": TESTS6, "prompt": "p"}
+        with tempfile.TemporaryDirectory() as out, mock.patch.object(C, "call", return_value=resp), \
+                mock.patch.object(C, "grade_files", side_effect=AssertionError("graded")):
+            rec = C._attempt("m/x", t, mock.Mock(max_tokens=100), {}, "m/x:probe_one", Path(out))
+            saved = (Path(out) / "replies" / "m_x" / "probe_one.txt").read_bytes()
+        return rec, saved
+
+    def test_h8_reply_content_that_is_not_text_is_an_invalid_attempt(self):
+        for content in ([{"type": "text", "text": "```python\nx = 1\n```"}], {"text": "x"}, 7, [], {}, 0, False):
+            with self.subTest(content=type(content).__name__):
+                rec, saved = self._attempt({"choices": [{"message": {"content": content}, "finish_reason": "stop"}]})
+                self.assertEqual((rec["outcome"], rec["decided-by"], rec["finish-reason"]), ("invalid-run", None, "stop"))
+                self.assertIn("not text", rec["detail"])
+                self.assertEqual(saved, json.dumps(content, sort_keys=True).encode())
+                self.assertEqual(rec["reply-sha256"], hashlib.sha256(saved).hexdigest())
+        for body in ([1, 2], {"choices": "x"}, {"choices": [7]}):
+            with self.subTest(body=body):
+                rec, saved = self._attempt(body, identity_ok=False)
+                self.assertEqual((rec["outcome"], rec["finish-reason"], saved), ("invalid-run", None, b""), rec)
+
+    def test_h8_a_headroom_probe_whose_content_is_not_text_is_invalid_not_failed(self):
+        def r(content):
+            return {"status": 200, "error": None, "identity-ok": True, "model-reported": "m", "provider-reported": "p",
+                    "response": {"choices": [{"message": {"content": content}, "finish_reason": "stop"}]},
+                    "prompt-tokens": 1, "completion-tokens": 1, "reasoning-tokens": 0, "cost-usd": 0.0,
+                    "cost-source": "stub"}
+        good = C._probe_record(r("working\nANSWER=1"), "ANSWER=1")
+        self.assertEqual((good["passed"], C.probe_problems(good)), (True, []))
+        wrong = C._probe_record(r("ANSWER=2"), "ANSWER=1")   # a wrong text answer stays a model result
+        self.assertEqual((wrong["passed"], C.probe_problems(wrong)), (False, []))
+        for content in (["ANSWER=1"], {"text": "ANSWER=1"}, 0, []):
+            with self.subTest(content=content):
+                bad = C._probe_record(r(content), "ANSWER=1")
+                self.assertEqual((bad["passed"], C.probe_problems(bad)), (False, ["reply content that is not text"]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

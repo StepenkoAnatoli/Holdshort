@@ -351,9 +351,25 @@ def call(model, messages, max_tokens, args, label, prices):
                    label=label, stop_at=args.stop_at, timeout=300)
 
 
+def _reply_content(r):
+    """The reply's message content as the provider sent it ("" when there is none or it is null). Break test of
+    d1e29df, H8: a content that is not a string (a list of parts, an object, a number, false) crashed the run; the
+    callers record it as invalid-run (a provider fault, never a model result). Not OR.content_of, which turns an
+    empty list or 0 into ""."""
+    try:
+        content = r["response"]["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        return ""
+    return "" if content is None else content
+
+
 def _rec(r, extra: dict) -> dict:
+    # break test of d1e29df, H8: a 200 body that is not an object, or choices that are not a list of objects,
+    # crashed the run here; the finish reason is then None
+    choices = r["response"].get("choices") if isinstance(r["response"], dict) else None
+    first = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
     return {**extra, "http-status": r["status"], "error": r["error"], "identity-ok": r.get("identity-ok"),
-            "finish-reason": ((r["response"] or {}).get("choices") or [{}])[0].get("finish_reason"),
+            "finish-reason": first.get("finish_reason"),
             **{k: r[k] for k in ("model-reported", "provider-reported", "prompt-tokens", "completion-tokens",
                                  "reasoning-tokens", "cost-usd", "cost-source")}}
 
@@ -392,9 +408,20 @@ def check_grader(protocol: dict, sources: dict | None = None) -> dict:
     return got
 
 
+def _probe_record(r, want: str) -> dict:
+    """The headroom probe's record: passed when the reply's last line is `want`. Break test of d1e29df, H8: a reply
+    content that is not text is flagged (content-not-text), so probe_problems makes the probe invalid, not failed."""
+    content = _reply_content(r)
+    text = content.strip() if isinstance(content, str) else ""
+    got = text.splitlines()[-1].strip() if text else ""
+    return _rec(r, {"passed": got == want, "want": want, "got": got[:200], "response-missing": r["response"] is None,
+                    "content-not-text": not isinstance(content, str)})
+
+
 def probe_problems(probe: dict | None) -> list[str]:
     """Why a headroom-probe record is not a valid model result (F-06): HTTP status other than 200, a provider
-    error, a missing response or a wrong / unknown reported identity. Empty when the probe is valid."""
+    error, a missing response, a wrong / unknown reported identity or (break test of d1e29df, H8) a reply content
+    that is not text. Empty when the probe is valid."""
     if probe is None:
         return []
     out = []
@@ -406,6 +433,8 @@ def probe_problems(probe: dict | None) -> list[str]:
         out.append("response missing")
     if probe.get("identity-ok") is not True:
         out.append("wrong or unknown reported identity")
+    if probe.get("content-not-text"):
+        out.append("reply content that is not text")
     return out
 
 
@@ -518,17 +547,22 @@ def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, pr
 def _attempt(model, t, args, prices, label, out_dir):
     r = call(model, [{"role": "system", "content": system_for(t)}, {"role": "user", "content": user_message(t)}],
              args.max_tokens, args, label, prices)
-    text = OR.content_of(r["response"]) if r["response"] else ""
+    content = _reply_content(r)
+    text = content if isinstance(content, str) else ""
     reply_path = out_dir / "replies" / model.replace("/", "_") / (label.split(":", 1)[1].replace(":", "_") + ".txt")
     reply_path.parent.mkdir(parents=True, exist_ok=True)
     # break test of b4ac1f2, B3: a reply holding a lone surrogate (it came as a \ud800 escape in the response JSON)
-    # is saved and hashed as it came instead of crashing the run before grading; grade_reply refuses it
-    raw = (text or "").encode("utf-8", "surrogatepass")
+    # is saved and hashed as it came instead of crashing the run before grading; grade_reply refuses it. Break test
+    # of d1e29df, H8: a content that is not a string is saved as its JSON (ASCII) and graded invalid-run below.
+    raw = (text if isinstance(content, str) else json.dumps(content, sort_keys=True)).encode("utf-8", "surrogatepass")
     reply_path.write_bytes(raw)
     if r["status"] != 200 or r["error"] or r["response"] is None:
         g = {"outcome": "invalid-run", "detail": f"provider/HTTP error: status {r['status']} {str(r['error'])[:200]}"}
     elif not r.get("identity-ok"):
         g = {"outcome": "invalid-run", "detail": "response did not report the requested model / provider xAI"}
+    elif not isinstance(content, str):
+        g = {"outcome": "invalid-run",
+             "detail": f"the provider's reply content is {type(content).__name__}, not text (a provider fault)"}
     else:
         try:
             g = grade_reply(t, text)
@@ -648,10 +682,7 @@ def main(argv=None, launch: dict | None = None) -> int:
             # review 6 G-03: the mandatory headroom probe runs FIRST, before any task attempt, so the panel
             # cannot spend the budget it needs
             r = call(model, [{"role": "user", "content": probe_prompt}], 2000, args, f"{model}:headroom", prices)
-            text = OR.content_of(r["response"]).strip() if r["response"] else ""
-            got = text.splitlines()[-1].strip() if text else ""
-            probe = _rec(r, {"passed": got == probe_want, "want": probe_want, "got": got[:200],
-                             "response-missing": r["response"] is None})
+            probe = _probe_record(r, probe_want)
             for t in protocol["task-order"]:
                 rec = _attempt(model, tasks[t["id"]], args, prices, f"{model}:{t['id']}", args.out)
                 attempts.append(rec)
