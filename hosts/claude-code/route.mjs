@@ -116,11 +116,19 @@ const isoOf = (ms) => new Date(ms).toISOString().replace('.000Z', 'Z');
 function slug(s) {
   return String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'unit';
 }
+// the Brief's branch hint for a unit
+const branchHint = (unit) => `build/${slug(unit)}`;
+// the parser's message without the text it quotes near a syntax error. That text may hold a credential, and the part
+// of one it shows (about ten characters either side) matches no pattern, so it could not be redacted; it is not shown
+// at all (break test of #193: H6, H7, H11)
+function jsonError(e) {
+  const kept = String(e.message).replace(/'"'/g, 'a double quote').split('"')[0].replace(/[,\s]*(\.\.\.)?$/, '');
+  return `${kept || 'a syntax error'} (the text near it is not shown)`;
+}
 function readJsonFile(path, what) {
   let text;
   try { text = readFileSync(path, 'utf8'); } catch (e) { throw invalid(`cannot read ${what} ${path}: ${e.message}`); }
-  // the parser quotes the text near a syntax error, which may hold a credential
-  try { return JSON.parse(text); } catch (e) { throw invalid(`${what} ${path} is not JSON: ${redactText(e.message)}`); }
+  try { return JSON.parse(text); } catch (e) { throw invalid(`${what} ${path} is not JSON: ${jsonError(e)}`); }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -189,14 +197,23 @@ export const SECRET_PATTERNS = [
 // the pattern names that match a string, in pattern order
 export const secretClassesOf = (s) => SECRET_PATTERNS.filter((p) => p.re.test(s)).map((p) => p.name);
 
-// every credential-shaped string in a JSON value, keys included: [{ path, classes }] in document order. A key is named
-// '<key>' in a path when it matches itself, so a path never carries a credential
+// the pattern names that match a key and its scalar value as the one line JSON.stringify(_, null, n) writes them on,
+// `"key": value`: check_secrets.py reads each line, and its key-assignment and bearer-token patterns span the two
+// (break test of #193: H1). An object or array value starts its own lines, so it has none
+const isScalar = (x) => x === null || ['string', 'number', 'boolean'].includes(typeof x);
+const pairClassesOf = (k, x) => (isScalar(x) ? secretClassesOf(`${JSON.stringify(k)}: ${JSON.stringify(x)}`) : []);
+
+// every credential-shaped string in a JSON value, keys included, and every key with a scalar value whose line is
+// credential-shaped when neither is: [{ path, classes }], each object in its key order (integer-like keys first). A key
+// is named '<key>' in a path when it matches itself, and a path that matches once its keys are joined is redacted, so a
+// path never carries a credential
 export function secretFindings(value) {
   const found = [];
+  const add = (path, classes) => found.push({ path: redactText(path), classes });
   const walk = (v, path) => {
     if (typeof v === 'string') {
       const classes = secretClassesOf(v);
-      if (classes.length) found.push({ path, classes });
+      if (classes.length) add(path, classes);
     } else if (Array.isArray(v)) {
       v.forEach((x, i) => walk(x, `${path}[${i}]`));
     } else if (v && typeof v === 'object') {
@@ -204,7 +221,8 @@ export function secretFindings(value) {
         const classes = secretClassesOf(k);
         const at = classes.length ? '<key>' : k;
         const child = path ? `${path}.${at}` : at;
-        if (classes.length) found.push({ path: child, classes });
+        if (classes.length) add(child, classes);
+        else if (!(typeof x === 'string' && secretClassesOf(x).length) && pairClassesOf(k, x).length) add(child, pairClassesOf(k, x));
         walk(x, child);
       }
     }
@@ -220,11 +238,51 @@ export function redactText(s) {
   for (const p of SECRET_PATTERNS) out = out.replace(new RegExp(p.re.source, `${p.re.flags}g`), `[redacted: ${p.name}]`);
   return secretClassesOf(out).length ? '[redacted]' : out;
 }
+// a JSON value with every finding of secretFindings redacted: a scalar whose line with its key is credential-shaped is
+// replaced whole, and a redacted key takes the first of '<text>', '<text> #2', ... that no other key holds, so two keys
+// that redact alike both stay and no entry is lost (break test of #193: H14)
 function redactDeep(v) {
   if (typeof v === 'string') return redactText(v);
   if (Array.isArray(v)) return v.map(redactDeep);
-  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [redactText(k), redactDeep(x)]));
+  if (v && typeof v === 'object') {
+    const entries = Object.entries(v);
+    const taken = new Set(entries.map(([k]) => k).filter((k) => !secretClassesOf(k).length));
+    return Object.fromEntries(entries.map(([k, x]) => {
+      let key = k;
+      if (secretClassesOf(k).length) {
+        const text = redactText(k);
+        key = text;
+        for (let n = 2; taken.has(key); n += 1) key = `${text} #${n}`;
+        taken.add(key);
+      }
+      const value = redactDeep(x);
+      const pair = pairClassesOf(key, value);
+      return [key, pair.length ? `[redacted: ${pair.join(', ')}]` : value];
+    }));
+  }
   return v;
+}
+
+// Gate 1's findings for a request: secretFindings, and the Brief's branch hint, which is built from the unit and can be
+// credential-shaped when the unit is not (lower-cased, each run of other characters a '-': break test of #193: H4)
+export function requestSecretFindings(req) {
+  const found = secretFindings(req);
+  if (isStr(req?.unit) && !secretClassesOf(req.unit).length) {
+    const classes = secretClassesOf(branchHint(req.unit));
+    if (classes.length) found.push({ path: "unit, as the Brief's branch hint", classes });
+  }
+  return found;
+}
+
+// a task id is printed and names files with its sequence number after it (<id>-<seq>.json, the outcome references):
+// the pattern names that match it alone or with any sequence number after it. The longest run a pattern needs is 24, so
+// '-' and 24 digits stand for every sequence number (break test of #193: H5)
+const taskIdClassesOf = (id) => [...new Set([...secretClassesOf(id), ...secretClassesOf(`${id}-${'0'.repeat(24)}`)])];
+// a task id given on the command line or in an Outcome, checked before it is printed or names a file (H11)
+function checkTaskId(taskId) {
+  if (!isStr(taskId) || !TASK_ID.test(taskId)) throw invalid(`invalid task id ${redactText(String(taskId))}`);
+  const classes = taskIdClassesOf(taskId);
+  if (classes.length) throw invalid(`invalid task id (shaped like a credential: ${classes.join(', ')})`);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -671,11 +729,11 @@ function validateRequest(r, policy) {
   if (!isStr(r.taskId) || !TASK_ID.test(r.taskId)) fail('taskId must match [A-Za-z0-9][A-Za-z0-9._-]*');
   // Gate 1 denies a credential-shaped value anywhere in the request, but these ids are printed and written as given (the
   // task id names the decision file and every ledger record; a candidate id heads its gate-walk line), so they are refused
-  const shaped = (what, s) => {
-    const classes = secretClassesOf(s);
-    if (classes.length) fail(`${what} is shaped like a credential (${classes.join(', ')}); ids are printed and written as given, so nothing is written`);
+  const shaped = (what, s, classes = secretClassesOf(s), when = '') => {
+    if (classes.length) fail(`${what} is shaped like a credential${when} (${classes.join(', ')}); ids are printed and written as given, so nothing is written`);
   };
   shaped('taskId', r.taskId);
+  shaped('taskId', r.taskId, taskIdClassesOf(r.taskId), ' once a sequence number follows it');
   if (Array.isArray(r.candidates)) r.candidates.forEach((c, i) => { if (typeof c === 'string') shaped(`candidates[${i}]`, c); });
   for (const k of ['objective', 'category', 'unit']) if (!isStr(r[k])) fail(k);
   for (const k of ['permittedEffects', 'sources', 'nonGoals', 'dataClasses']) if (!isStrArray(r[k])) fail(`${k} must be an array of strings`);
@@ -702,7 +760,11 @@ function validateRequest(r, policy) {
   if (r.uncertainty !== undefined && typeof r.uncertainty !== 'string') fail('uncertainty');
   if (r.requiredIsolation !== undefined && !ISOLATION.includes(r.requiredIsolation)) fail('requiredIsolation');
   // D3: the form is checked under any policy; the floor only under an enforced one (requestTier)
-  if (r.difficultyTier !== undefined && !TIERS.includes(r.difficultyTier)) fail(`difficultyTier must be "T1", "T2" or "T3" when present (got ${redactText(JSON.stringify(r.difficultyTier) ?? String(r.difficultyTier))})`);
+  // the value is scanned as given, not as JSON writes it: an escaped tab or quote no longer matches (break test of #193: H3)
+  if (r.difficultyTier !== undefined && !TIERS.includes(r.difficultyTier)) {
+    const classes = [...new Set(secretFindings({ difficultyTier: r.difficultyTier }).flatMap((f) => f.classes))];
+    fail(`difficultyTier must be "T1", "T2" or "T3" when present (got ${classes.length ? `"[redacted: ${classes.join(', ')}]"` : JSON.stringify(r.difficultyTier)})`);
+  }
 }
 
 // the floor (D3, proposal Item 1 rule 1): the mechanical part of the tier predicates, from the request's structural
@@ -1381,7 +1443,7 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
     tokens: req.estimatedTokens ?? category?.['median-tokens'] ?? 0,
     requiredTools: req.requiredTools ?? category?.['required-tools'] ?? [],
     reviewer: null, reviewWalk: {},
-    usage: null, tier: tiering.tier, secrets: secretFindings(req)
+    usage: null, tier: tiering.tier, secrets: requestSecretFindings(req)
   };
   if (policy['usage-windows']) {
     const reading = latestReading(readings, nowMs);
@@ -1467,7 +1529,7 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
       'permitted-effects': [...req.permittedEffects],
       'non-goals': nonGoals,
       isolation,
-      'branch-hint': `build/${slug(req.unit)}`,
+      'branch-hint': branchHint(req.unit),
       allowance: { cash: route === 'speculative' ? specSet['shared-budget'].cash : chosen['all-in-bound-usd'], calls: st.callsLimit - st.callsUsed, deadline: deadlineIso, 'cash-basis': 'estimate-only' },
       attempts: st.repairsAllowed - st.repairsUsed - repair,
       'stop-triggers': [
@@ -1550,7 +1612,7 @@ export function decide(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
   const { text, brief, 'brief-fingerprint': fp, counters: ctr, ...decision } = d;
   // a request Gate 1 denied for a credential-shaped value is stored with every such span redacted (gates.md Gate 1:
   // checked before any cache write); its digest is of the stored copy, so the file stays self-consistent
-  const stored = secretFindings(req).length ? redactDeep(req) : req;
+  const stored = requestSecretFindings(req).length ? redactDeep(req) : req;
   const file = {
     request: stored,
     'inputs-sha256': sha256(canonicalJson(stored)),
@@ -1638,13 +1700,15 @@ function assertBriefUnchanged(stored, again, dec) {
 }
 
 export function dispatch(taskId, profileId, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString(), deviation = null, projectStop = null } = {}) {
-  if (!isStr(taskId) || !TASK_ID.test(taskId)) throw invalid(`invalid task id ${taskId}`);
+  checkTaskId(taskId);
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
+  // the reason is written to the ledger and printed as given (break test of #193: H11)
+  if (isStr(deviation) && secretClassesOf(deviation).length) throw invalid(`--deviation is shaped like a credential (${secretClassesOf(deviation).join(', ')}); it is written to the ledger as given, so nothing is written`);
   // gates.md binding item 3 rechecks current permission: Gate 1's project stops are part of it, so no default
   if (!isProjectStop(projectStop)) throw invalid(`dispatch needs the current project-stop state: ${PROJECT_STOP_USAGE} (missing or malformed; each of redSuite, gateOff, researchGateFailing a boolean)`);
   const policy = loadPolicy(policyPath);
   const pr = policy.profiles.find((p) => p.id === profileId);
-  if (!pr) throw invalid(`unknown profile ${profileId}`);
+  if (!pr) throw invalid(`unknown profile ${redactText(String(profileId))}`);
   const records = readLedger(traceDir);
   const st = taskState(records, taskId, policy);
   assertClock(st, now, taskId);
@@ -1723,11 +1787,12 @@ export function dispatch(taskId, profileId, { policyPath = DEFAULT_POLICY, trace
 
 export function recordOutcome(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
   validateOutcome(o);
+  checkTaskId(o['task-id']);
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
   const policy = loadPolicy(policyPath);
   const ownerId = tupleId(o['owner-profile']);
   const pr = policy.profiles.find((p) => p.id === ownerId);
-  if (!pr) throw invalid(`owner-profile ${o['owner-profile']} is not a policy profile`);
+  if (!pr) throw invalid(`owner-profile ${redactText(String(o['owner-profile']))} is not a policy profile`);
   const records = readLedger(traceDir);
   const st = taskState(records, o['task-id'], policy);
   if (!st.records.length) throw refused(`unknown task ${o['task-id']}: no ledger records`);
@@ -1757,6 +1822,7 @@ export function recordOutcome(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAU
 }
 
 export function status(taskId, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE } = {}) {
+  checkTaskId(taskId);
   const policy = loadPolicy(policyPath);
   const st = taskState(readLedger(traceDir), taskId, policy);
   if (!st.records.length) throw invalid(`unknown task ${taskId}: no ledger records`);
@@ -2018,7 +2084,7 @@ export function main(argv = process.argv.slice(2)) {
     } else if (cmd === 'dispatch' && a && b) {
       let projectStop = null;
       if (opt['project-stop'] !== undefined) {
-        try { projectStop = JSON.parse(opt['project-stop']); } catch (e) { throw invalid(`--project-stop is not JSON (${e.message}); expected ${PROJECT_STOP_USAGE}`); }
+        try { projectStop = JSON.parse(opt['project-stop']); } catch (e) { throw invalid(`--project-stop is not JSON (${jsonError(e)}); expected ${PROJECT_STOP_USAGE}`); }
       }
       const r = dispatch(a, b, { ...base, now, deviation: opt.deviation ?? null, projectStop });
       process.stdout.write(`dispatch recorded: ${r['task-id']} seq ${r.seq} ${r.profile} (calls ${r.counters['calls-used']} / ${r.counters['calls-limit']}, repairs ${r.counters['repairs-used']} / ${r.counters['repairs-allowed']})\n${r.detail}\n`);

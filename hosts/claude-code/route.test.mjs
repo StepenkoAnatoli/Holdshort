@@ -312,6 +312,111 @@ test('Gate 1: a credential-shaped taskId, candidate id, difficultyTier or reques
   assert.ok(!existsSync(join(trace, 'decisions')) && !existsSync(join(trace, 'ledger.jsonl')), 'nothing written');
 });
 
+// The break test of #193's head 648a48d (contract probes from a fresh reader, H1-H15) found what the request's written
+// forms, the names built from it and the error messages could still carry. `shapedLines` is check_secrets.py's reading
+// (each line on its own) with this adapter's patterns, which find at least what Python's do
+const shapedLines = (text) => text.split('\n').filter((l) => route.secretClassesOf(l).length);
+const PW = `pass${'word'}`;
+const TOK = `tok${'en'}`;
+
+test('Gate 1: a key and its value are scanned as the one line the decision file writes them on, a path that names a field is redacted, and a unit whose branch hint would be credential-shaped is denied (break test of #193: H1, H2, H4)', () => {
+  const policy = loadPolicy(POLICY_PATH);
+  const cases = [
+    // H1: neither the key nor the value is credential-shaped alone; the line `"password": "..."` is
+    [{ [PW]: `correct${'horsebatterystaple'}` }, `key-assignment at ${PW}`],
+    [{ [TOK]: 1234567890123 }, `key-assignment at ${TOK}`],
+    [{ previousResult: outcome({ evidence: { ...outcome().evidence, [TOK]: `abcdef${'ghijklmn'}` } }) }, `key-assignment at previousResult.evidence.${TOK}`],
+    // H4: the Brief's branch hint is build/<the unit, lower-cased, each run of other characters a '-'>
+    [{ unit: `SK ANT ${'A'.repeat(24)}` }, 'anthropic-key, generic-sk-key at unit, as the Brief\'s branch hint'],
+    [{ unit: `Sk.Proj.${'Abcdefghijklmnopq'}` }, 'openai-style-key at unit, as the Brief\'s branch hint'],
+    // H2: two keys that are clean alone join into a bearer-token-shaped path; the path is redacted
+    [{ [`authorization: bearer ${'abcdefgh'}`]: { ijklmnop: SECRET['anthropic-key'] } }, 'anthropic-key, generic-sk-key at [redacted: bearer-token]']
+  ];
+  for (const [over, where] of cases) {
+    const d = computeDecision(req(over), policy, []);
+    assert.equal(d.route, 'blocked', where);
+    for (const [id, c] of Object.entries(d.candidates)) {
+      assert.equal(c['first-failing-gate'], 1, `${where}: ${id}`);
+      assert.equal(c.reason, `credential-shaped value in the request (${where}): a brief never carries credentials; denied before any transmission to anthropic (value not shown)`, `${where}: ${id}`);
+    }
+    assert.deepEqual(shapedLines(d.text), [], where);
+    assert.deepEqual(shapedLines(JSON.stringify({ ...d, text: '' }, null, 1)), [], `${where}: the decision object`);
+  }
+  // a key that is not a keyword, and a short value, are not credentials
+  for (const over of [{ notes: `correct${'horsebatterystaple'}` }, { [PW]: 'short' }, { unit: 'SK ANT short' }]) assert.equal(computeDecision(req(over), policy, []).route, 'delegate', JSON.stringify(over));
+});
+
+test('Gate 1: decide writes no credential-shaped line - a key and its value, a joined path, two keys that redact alike keep both entries (break test of #193: H1, H2, H14)', () => {
+  const trace = tmp();
+  const check = (request, name) => {
+    const r = cli(['decide', writeJson(request), '--trace', trace]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /^Route: {13}blocked$/m, name);
+    const text = readFileSync(join(trace, 'decisions', `${request.taskId}-1.json`), 'utf8');
+    assert.deepEqual(shapedLines(r.stdout + r.stderr), [], `${name}: stdout`);
+    assert.deepEqual(shapedLines(text), [], `${name}: decision file`);
+    assert.deepEqual(shapedLines(readFileSync(join(trace, 'ledger.jsonl'), 'utf8')), [], `${name}: ledger`);
+    return JSON.parse(text);
+  };
+  const h1 = check(req({ taskId: 'bt-1', [PW]: `correct${'horsebatterystaple'}`, [TOK]: 1234567890123 }), 'H1');
+  assert.deepEqual([h1.request[PW], h1.request[TOK]], ['[redacted: key-assignment]', '[redacted: key-assignment]']);
+  assert.equal(h1['inputs-sha256'], createHash('sha256').update(route.canonicalJson(h1.request)).digest('hex'));
+  check(req({ taskId: 'bt-2', [`authorization: bearer ${'abcdefgh'}`]: { ijklmnop: SECRET['anthropic-key'] } }), 'H2');
+  // H14: the stored copy keeps every entry, so its digest binds the whole request
+  const keyA = `sk-${'ant-'}${'A'.repeat(20)}1`;
+  const keyB = `sk-${'ant-'}${'A'.repeat(20)}2`;
+  const h14 = check(req({ taskId: 'bt-3', [keyA]: 'first', [keyB]: 'second', '[redacted: anthropic-key] #2': 'literal' }), 'H14');
+  // in the request's order: a key kept as given keeps its text, so the second redacted key skips '#2'
+  assert.deepEqual(Object.entries(h14.request).filter(([k]) => k.startsWith('[redacted')), [['[redacted: anthropic-key]', 'first'], ['[redacted: anthropic-key] #3', 'second'], ['[redacted: anthropic-key] #2', 'literal']]);
+});
+
+test('Gate 1: no error message echoes a credential or part of one - a difficultyTier shaped through a tab or quote, a task id shaped once its sequence number follows, a JSON excerpt, dispatch and status ids, --project-stop, --deviation (break test of #193: H3, H5, H6, H7, H11)', () => {
+  const trace = tmp();
+  const material = ['Zq'.repeat(4), 'A1'.repeat(4), 'D4'.repeat(4), 'Ws'.repeat(4), `${'A'.repeat(8)}`];
+  const quiet = (r, name) => { assert.deepEqual(material.filter((m) => (r.stdout + r.stderr).includes(m)), [], name); assert.deepEqual(shapedLines(r.stdout + r.stderr), [], name); };
+  // H3: credential-shaped only through a character JSON escapes
+  for (const tier of [`${TOK}\t=${'Zq'.repeat(10)}`, `${TOK}"=${'Zq'.repeat(10)}`, `Authorization:\nBearer ${'D4'.repeat(10)}`]) {
+    const r = cli(['decide', writeJson(req({ taskId: 'bt-4', difficultyTier: tier })), '--trace', trace]);
+    assert.equal(r.code, 2, r.stdout);
+    assert.match(r.stderr, /difficultyTier must be "T1", "T2" or "T3" when present \(got "\[redacted: (key-assignment|bearer-token)\]"\)/);
+    quiet(r, JSON.stringify(tier));
+  }
+  // H5: the task id names <id>-<seq>.json and the outcome references; one shaped once '-<seq>' follows is refused
+  for (const id of [`sk-${'ant-'}${'A'.repeat(19)}`, `sk-${'A'.repeat(23)}`, `x.sk-${'A'.repeat(4)}`]) {
+    const r = cli(['decide', writeJson(req({ taskId: id })), '--trace', trace]);
+    assert.equal(r.code, 2, id);
+    assert.match(r.stderr, /^route\.mjs: invalid request: taskId is shaped like a credential once a sequence number follows it \([a-z-, ]+\); ids are printed and written as given, so nothing is written$/m, id);
+    quiet(r, id);
+  }
+  assert.equal(cli(['decide', writeJson(req({ taskId: 'task-safe' })), '--trace', tmp()]).code, 0, 'a word that ends in sk is not a key');
+  // H6, H7: the parser quotes about ten characters either side of a syntax error, or the whole text when it is short; a
+  // fragment of a credential matches no pattern, so the excerpt is not shown at all
+  for (const text of [`{"a": ["${SECRET['anthropic-key']}",], "b": "padding padding padding"}`, `api_${'key='}${'Zq'.repeat(6)}`, `{"x": ${'A'.repeat(8)}x}`]) {
+    const bad = join(tmp(), 'in.json');
+    writeFileSync(bad, text);
+    const r = cli(['decide', bad, '--trace', trace]);
+    assert.equal(r.code, 2);
+    assert.match(r.stderr, /is not JSON: .*\(the text near it is not shown\)$/m);
+    quiet(r, text);
+  }
+  // H11: dispatch and status take a task id from the command line; --project-stop and --deviation are the lead's text
+  const ps = '{"redSuite":false,"gateOff":false,"researchGateFailing":false}';
+  for (const [args, re] of [
+    [['dispatch', SECRET['anthropic-key'], 'cc-opus-high', '--project-stop', ps], /^route\.mjs: invalid task id \(shaped like a credential: anthropic-key, generic-sk-key\)$/m],
+    [['dispatch', `${TOK}=${'Zq'.repeat(8)}`, 'cc-opus-high', '--project-stop', ps], /^route\.mjs: invalid task id \[redacted: key-assignment\]$/m],
+    [['status', SECRET['anthropic-key']], /^route\.mjs: invalid task id \(shaped like a credential: anthropic-key, generic-sk-key\)$/m],
+    [['outcome', writeJson(outcome({ 'task-id': `sk-${'ant-'}${'A'.repeat(19)}` }))], /^route\.mjs: invalid task id \(shaped like a credential: anthropic-key, generic-sk-key\)$/m],
+    [['dispatch', 'bt-5', SECRET['anthropic-key'], '--project-stop', ps], /^route\.mjs: unknown profile \[redacted: anthropic-key\]$/m],
+    [['dispatch', 'bt-5', 'cc-opus-high', '--project-stop', `api_${'key='}${'Zq'.repeat(6)}`], /^route\.mjs: --project-stop is not JSON \(.*\(the text near it is not shown\)\); expected/m],
+    [['dispatch', 'bt-5', 'cc-opus-high', '--project-stop', ps, '--deviation', `see ${SECRET['bearer-token']}`], /^route\.mjs: --deviation is shaped like a credential \(bearer-token\); it is written to the ledger as given, so nothing is written$/m]
+  ]) {
+    const r = cli([...args, '--trace', trace]);
+    assert.equal(r.code, 2, `${args[0]}: ${r.stderr}`);
+    assert.match(r.stderr, re);
+    quiet(r, args.join(' '));
+  }
+});
+
 test('Gate 3: a loaded frozen copy edited in memory is read structurally; the content decides, at every decision (break test of #193: H12)', () => {
   const p = loadPolicy(HP9_POLICY_PATH);
   assert.equal(route.archivedTextRule(p), true);
@@ -6126,7 +6231,8 @@ test('README: Verification contracts (host-policy-10) - the old text match and w
   for (const j of ['J1', 'J2', 'J3', 'J4', 'J5']) assert.match(applied, new RegExp(`\\n- \\*\\*${j}\\.\\*\\*`), j);
   // the enforcement rows
   const rowOf = (head) => readme.split('\n').find((l) => l.startsWith(`| ${head} |`));
-  for (const s of ['denies every candidate at Gate 1 whatever data classes are declared', '`[redacted: <class>]`', '`inputs-sha256` is of that copy', 'A credential-shaped `taskId` or candidate id', 'never less than `check_secrets.py` finds', 'U+001C to U+001F and U+0085']) assert.ok(rowOf('Permissions, data classes, project stops').includes(s), s);
+  for (const s of ['denies every candidate at Gate 1 whatever data classes are declared', '`[redacted: <class>]`', '`inputs-sha256` is of that copy', 'A credential-shaped `taskId` or candidate id', 'never less than `check_secrets.py` finds', 'U+001C to U+001F and U+0085',
+    'the one line the decision file writes them on', 'the Brief\'s branch hint', 'once a sequence number follows it', 'without the text near the error', 'a credential-shaped `--deviation` reason', 'are numbered, `#2`']) assert.ok(rowOf('Permissions, data classes, project stops').includes(s), s);
   for (const s of ['**enforced** structurally (host-policy-10)', 'a name with no contract blocks Gate 3', '(`echo unittest` does not satisfy `unittest`)', 'keeps the archived text rule', 'what may follow it', 'with the content it was frozen with']) assert.ok(rowOf('Verification prerequisites').includes(s), s);
   // the findings, before revision 9's; the fixture row; the current revision
   const fStart = readme.indexOf('## Policy findings (host-policy-10)');
