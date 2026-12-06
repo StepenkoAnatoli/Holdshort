@@ -32,6 +32,7 @@ import json
 import multiprocessing
 import os
 import stat
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1243,8 +1244,11 @@ class GPT5_ReviewOfE0d53ff(Base):
         # (break test of 5f57d23, H5: under the separate convention ct >= rt was undercounted before)
         self.assertEqual(OR.settlement(200, {"usage": included}, price, 1, 1, True)[0], 1400)
         self.assertEqual(OR.settlement(200, {"usage": separate}, price, 1, 1, True)[0], 500)
-        # with a usage.cost, reasoning within completion is not added again (the reported cost is the bill)
-        self.assertEqual(OR.settlement(200, {"usage": {**included, "cost": 0.0001}}, price, 1, 1, True)[0], 1000)
+        # with a usage.cost, reasoning is kept inside completion only when total_tokens proves that convention
+        # (GPT review of aa4e45d, F3); with no total the conventions are ambiguous and it is counted on top
+        self.assertEqual(OR.settlement(200, {"usage": {**included, "cost": 0.0001, "total_tokens": 1000}},
+                                       price, 1, 1, True)[0], 1000)
+        self.assertEqual(OR.settlement(200, {"usage": {**included, "cost": 0.0001}}, price, 1, 1, True)[0], 1400)
 
 
 
@@ -1777,6 +1781,175 @@ class GPT10_ReviewOf5184083(Base):
                     ledger=self.spend, request_log=self.log, kind="t", label="t", timeout=5.0)
         self.assertEqual((r["status"], r["error"]), (200, None))
         self.assertEqual(OR.content_of(r["response"]), OR.content_of(reply()))
+
+
+class GPT11_ReviewOfAa4e45d(Base):
+    """GPT review of aa4e45d (full diff): TLS socket outside the deadline, a short body accepted, reasoning under a
+    low usage.cost, a malformed duplicate written, fractional stop-at, key in the logged body, a leaked log fd."""
+
+    def _serve(self, handler, tls=False):
+        import socket as _s
+        import ssl as _ssl
+        import threading as _t
+        srv = _s.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(2)
+        stop = _t.Event()
+        sctx = None
+        if tls:
+            d = self.dir / "tls"
+            d.mkdir(exist_ok=True)
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(d / "k.pem"),
+                            "-out", str(d / "c.pem"), "-days", "1", "-subj", "/CN=127.0.0.1",
+                            "-addext", "subjectAltName=IP:127.0.0.1"], check=True, capture_output=True)
+            sctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+            sctx.load_cert_chain(d / "c.pem", d / "k.pem")
+            orig = _ssl._create_default_https_context
+            _ssl._create_default_https_context = lambda *a, **k: _ssl.create_default_context(cafile=str(d / "c.pem"))
+            self.addCleanup(setattr, _ssl, "_create_default_https_context", orig)
+
+        def run():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            try:
+                if sctx:
+                    conn = sctx.wrap_socket(conn, server_side=True)
+                conn.settimeout(2)
+                try:  # the whole request (headers, then Content-Length bytes), so closing never resets the client
+                    buf = b""
+                    while b"\r\n\r\n" not in buf:
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    head, _, rest = buf.partition(b"\r\n\r\n")
+                    n = 0
+                    for line in head.split(b"\r\n"):
+                        if line.lower().startswith(b"content-length:"):
+                            n = int(line.split(b":")[1])
+                    while len(rest) < n:
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        rest += chunk
+                except OSError:
+                    pass
+                handler(conn, stop)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+        th = _t.Thread(target=run, daemon=True)
+        th.start()
+        self.addCleanup(lambda: (stop.set(), srv.close(), th.join(5)))
+        return srv.getsockname()[1]
+
+    def _chat_to(self, OR, url, timeout):
+        OR.OPENROUTER_BASE = url
+        OR.OPENER_FACTORY = OR._opener
+        return OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                       ledger=self.spend, request_log=self.log, kind="t", label="t", timeout=timeout)
+
+    @unittest.skipUnless(shutil.which("openssl"), "needs the openssl command for a test certificate")
+    def test_f1_the_deadline_reaches_the_tls_socket(self):
+        body = json.dumps(reply()).encode()
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode()
+        for where in ("headers", "body"):
+            with self.subTest(where):
+                def drip(conn, stop, where=where):
+                    data = head + b"\r\n\r\n" + body
+                    split = len(head) // 2 if where == "headers" else len(head) + 4
+                    conn.sendall(data[:split])
+                    for i in range(split, len(data)):
+                        if stop.wait(0.2):
+                            return
+                        conn.sendall(data[i:i + 1])
+                OR = load("openrouter.py")
+                port = self._serve(drip, tls=True)
+                t0 = time.monotonic()
+                r = self._chat_to(OR, f"https://127.0.0.1:{port}/api/v1", 1.0)
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 3.0, f"HTTPS: the 1 s deadline let the call run {elapsed:.1f} s")
+                self.assertEqual(r["cost-micro"], r["worst-case-micro"])
+                self.assertIn("deadline", r["error"] or "")
+
+    @unittest.skipUnless(shutil.which("openssl"), "needs the openssl command for a test certificate")
+    def test_f1_control_a_prompt_https_reply_is_kept(self):
+        body = json.dumps(reply()).encode()
+
+        def answer(conn, stop):
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                         + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        OR = load("openrouter.py")
+        port = self._serve(answer, tls=True)
+        r = self._chat_to(OR, f"https://127.0.0.1:{port}/api/v1", 5.0)
+        self.assertEqual((r["status"], r["error"]), (200, None))
+
+    def test_f2_a_body_shorter_than_its_content_length_is_not_accepted(self):
+        body = json.dumps(reply()).encode()
+
+        def short(conn, stop):
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                         + str(len(body) + 50).encode() + b"\r\n\r\n" + body)
+        OR = load("openrouter.py")
+        port = self._serve(short)
+        r = self._chat_to(OR, f"http://127.0.0.1:{port}/api/v1", 5.0)
+        self.assertIsNone(r["response"], "a truncated reply was accepted as complete")
+        self.assertEqual(r["cost-micro"], r["worst-case-micro"])
+        self.assertIn("incomplete", r["error"] or "")
+
+    def test_f3_a_total_showing_separate_reasoning_is_not_undercut_by_a_low_cost(self):
+        OR = load("openrouter.py")
+        u = {"prompt_tokens": 100, "completion_tokens": 900, "completion_tokens_details": {"reasoning_tokens": 400},
+             "cost": 0.00475}
+        sep = OR.settlement(200, {"usage": {**u, "total_tokens": 1400}}, PRICE, 10**9, 2000, True)[0]
+        self.assertGreaterEqual(sep, 100 * 25 // 10 + 1300 * 5)  # 6750
+        amb = OR.settlement(200, {"usage": u}, PRICE, 10**9, 2000, True)[0]
+        self.assertGreaterEqual(amb, 6750, "no total: the conventions are ambiguous, so count conservatively")
+        inc = OR.settlement(200, {"usage": {**u, "total_tokens": 1000}}, PRICE, 10**9, 2000, True)[0]
+        self.assertEqual(inc, 4750, "control: a total of prompt + completion proves reasoning is inside completion")
+
+    def test_f4_a_path_repeated_in_a_malformed_block_is_never_written(self):
+        A = load("apply_files.py")
+        (self.ws / "txncli").mkdir()
+        text = "=== FILE: txncli/out.txt ===\nA\n=== END FILE ===\n=== FILE: txncli/out.txt ===\nB\n"
+        written, discarded = A.apply(self.brief(), text)
+        self.assertEqual(written, [])
+        self.assertFalse((self.ws / "txncli" / "out.txt").exists())
+
+    def test_f5_a_fractional_microdollar_stop_at_rounds_down(self):
+        OR = load("openrouter.py")
+        with self.assertRaises(OR.BudgetError):
+            OR.reserve(self.spend, 1, 0.0000001, {})
+
+    def test_f6_the_key_is_removed_from_the_logged_request_body(self):
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Recorder(payload=reply()).factory
+        OR.chat({"model": MODEL, "messages": [{"role": "user", "content": f"use {DUMMY} here"}], "max_tokens": 100},
+                PRICE, ledger=self.spend, request_log=self.log, kind="t", label="t")
+        self.assertNotIn(DUMMY, self.log.read_text(encoding="utf-8"))
+
+    def test_f7_a_failing_log_identity_check_closes_the_descriptor(self):
+        OR = load("openrouter.py")
+        opened = []
+        fake = SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")})
+        fake.open = lambda *a, **k: opened.append(os.open(*a, **k)) or opened[-1]
+        fake.fstat = lambda fd: (_ for _ in ()).throw(OSError(5, "I/O error"))
+        OR.os = fake
+        try:
+            with self.assertRaises(OSError):
+                OR._open_log(self.log, [self.spend])
+        finally:
+            OR.os = os
+        self.assertEqual(len(opened), 1)
+        try:
+            os.fstat(opened[0])
+        except OSError:
+            return  # closed, as it should be
+        os.close(opened[0])
+        self.fail("the log descriptor leaked when its identity check raised")
 
 
 if __name__ == "__main__":
