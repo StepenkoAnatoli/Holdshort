@@ -1,8 +1,13 @@
 # Grok / xAI host adapter (template)
 
-Skeleton for integrating Holdshort into a Grok / xAI coding-agent host
-(e.g. Grok in the xAI app, a local Grok Code agent, or a custom host that
-calls the xAI API).
+Skeleton for integrating Holdshort into a host that routes tasks to Grok
+models. Per the owner's provider decision, real calls go only through
+OpenRouter (model slugs such as `x-ai/grok-4.20` and `x-ai/grok-4.7`,
+requested from xAI's own endpoints only, with no fallback; a reply that
+reports another model or provider is recorded as an identity mismatch and not
+counted as a success, and the spend ledger books it at the reservation's
+worst case, computed from xAI prices, even when the reply reports a higher
+cost); nothing here calls the xAI API directly.
 
 This is a starting point only. The policy and tools live in `skills/` and
 `tools/`; this adapter shows where to wire model calls, billing, and
@@ -103,11 +108,20 @@ opt-in OpenRouter real mode described below.
     run records which applied (`provider-limit-check` in `run.json`).
   - **Settlement.**
     - Unsettled reservations count at their worst case.
-    - Missing, invalid or contradictory usage, any HTTP or transport error,
-      or a reply whose model or provider is not exactly the requested one,
-      settles at the worst case.
-    - Otherwise the cost is the larger of `usage.cost` and tokens × price,
-      with reasoning tokens beyond `completion_tokens` added.
+    - A transport error, any status other than 200, a reply that is not a
+      JSON object, a reply whose model or provider is not exactly the
+      requested one, missing `usage`, missing or invalid `prompt_tokens` /
+      `completion_tokens`, or an invalid `usage.cost` books the reservation's
+      worst-case amount, even when `usage.cost` reports a higher amount.
+      Exception: an error `chat()` does not catch (a `RecursionError` from
+      a deeply nested body, a `MemoryError`) escapes before settlement and
+      leaves the reservation unsettled; it still counts at its worst case.
+    - Otherwise the cost is the larger of `usage.cost` and tokens × price
+      (tokens × price alone when there is no `usage.cost`). The output
+      tokens are `completion_tokens`, and a `reasoning_tokens` larger than
+      `completion_tokens` is added to it in full. An invalid
+      `completion_tokens_details.reasoning_tokens` is ignored (the
+      completion count is used).
     - A wrong-identity HTTP 200 is not a successful dispatch; its content goes
       to `response-content.UNVERIFIED.txt`.
   - **Exact task grants.** A policy grants specific tasks by default. A
@@ -205,21 +219,58 @@ opt-in OpenRouter real mode described below.
 ## Responsibilities
 
 1. Load `skills/holdshort/SKILL.md` and the host contract (`spec-v2.md`).
-2. Provide authorized data/actions, model profiles (e.g. `grok-3`, `grok-4`),
-   qualification evidence, acceptance checks, price bounds, and remaining
-   allowances.
+2. Provide authorized data/actions, model profiles (e.g. the OpenRouter
+   slugs `x-ai/grok-4.20`, `x-ai/grok-4.7`), qualification evidence,
+   acceptance checks, price bounds, and remaining allowances.
 3. Supervise bounded commands via `tools/host_watchdog.py`.
-4. Use an approved dispatch path (or `tools/dispatch_adapter.py` style) for
-   xAI API calls. Never send credentials or private data until Gate 1 passes.
+4. Send real model calls only through OpenRouter: `dispatch.py
+   --real-openrouter` for tasks, `calibrate66.py` for a calibration run.
+   - Task dispatch sends credentials and workspace data only after Gate 1
+     passes for that brief.
+   - Calibration has no brief and no Gate 1. It runs only through
+     `calibrate66.py`, the trusted launcher of the opt-in calibration protocol
+     described above. It sends the key to OpenRouter with the protocol's
+     prompts: for each model, the headroom probe first (a generated CSV), then
+     the task prompts and the repeat panel. By default it also uses authenticated `GET /key` to check the
+     provider-side spending limit; `--allow-no-provider-limit` skips that check
+     (and that request) and relies on the local ledger instead. Prices come
+     from `GET /models` and `GET /models/{id}/endpoints`, without the key.
 5. Record decisions/outcomes per `spec-v2.md`.
 
 ## Files
 
 - `route.py` — wiring skeleton. It validates the canonical skill, loads
-  `host-policy.json`, and prints a fail-closed decision. Replace the
-  model-call section with the xAI API / Grok agent integration.
-- `host-policy.json` — example policy fragment (copy and adapt from
-  `hosts/claude-code/host-policy.json`).
+  `host-policy.json`, and prints a fail-closed decision. It makes no model
+  call; real calls go only through OpenRouter, via `dispatch.py
+  --real-openrouter` (tasks) or `calibrate66.py` (calibration).
+- `host-policy.json` — template. `route.py` blocks it at Gate 1, and
+  `dispatch.py --real-openrouter` refuses it before any gate because it does
+  not say `"FAKE": false`. Its example profiles
+  (`x-ai/grok-4.20`, `x-ai/grok-4.7` via OpenRouter) have no qualification,
+  prices or allowances. Do not adapt it from `hosts/claude-code/host-policy.json`
+  (a different schema). The shape the Grok route reads is
+  `tests/fixtures/grok-FAKE/policy-FAKE-full.json` (FAKE values):
+  `authorization` (destinations, data classes, task/workspace scope),
+  `isolation.capability`, `categories`, `verifiers`, `profiles` (identity
+  `id`, `harness`, `provider`, `model`, `revision`, `config-revision`, plus
+  `qualified-for`, `qualified-at`, `expires`, `qualified-identity`,
+  `evidence` and `headroom-tested`, and `tools` / `vision` when a brief needs
+  them), `prices`, `accounting`, `allowances`, `economics` and
+  `fingerprint-max-age-days`, plus `"FAKE": false` for real mode (which also
+  needs authorization destinations `openrouter` and `xai`). `route-via` is a
+  label: no code reads it or branches on it. For real runs,
+  `openrouter_run_policy.py` generates that shape outside the repository.
+  `human_gate` is not a policy input: no code reads it, and HumanGate comes
+  only from the task brief's `humanGate` (the generator and the FAKE fixture
+  still write it). Neither key changes a route, but like every value of the
+  policy as parsed both are covered by the decision hash: editing either after
+  a decision makes `dispatch.py` refuse that decision. The hash is over the
+  parsed policy, so reformatting the file or reordering its keys does not
+  change it; separately, the sending child (mock and real) refuses a policy
+  file whose sha256 differs from the one the parent authorized.
+  `isolation_lower_bound` is read only by
+  `route.py` without `--brief`, to print `host isolation floor`;
+  `brief_route.py` ignores it and reads `isolation.capability`.
 - `brief_route.py` — brief validation, Gates 1–5 per candidate profile, and
   the decision with its `decision-sha256` binding (used by `route.py --brief`
   and `dispatch.py`).
@@ -373,7 +424,8 @@ opt-in OpenRouter real mode described below.
 - Live routing remains experimental (see README current-status note). The
   regression gate exercises the brief-aware route and dispatcher against the
   loopback mock and a patched transport only. Real OpenRouter calls happen only
-  when an operator runs `--real-openrouter` with an approved budget.
+  when an operator runs `dispatch.py --real-openrouter` or `calibrate66.py`
+  with an approved budget.
 - Start with the local checks (`validate_skills`, `host_watchdog`, dry-run
   dispatch) before any real model calls.
 - Keep project-specific credentials and consumer code outside this repository.

@@ -1,0 +1,98 @@
+{
+  "headroom-probe-sha256": "70fa557175617e7b1a52c2e11627b6558598c7edcb65a019f11d4595731d7046",
+  "models": [
+    "x-ai/grok-4.7",
+    "x-ai/grok-4.20"
+  ],
+  "pass-rule": {
+    "category": "general-coding",
+    "coding-min-pass": 5,
+    "coding-prompts": 6,
+    "headroom-probe": "must pass; headroom-tested = its prompt + completion tokens",
+    "model-identity": "every response reports a model id starting with the requested id, provider xAI",
+    "note": "smoke qualification for one host test run, not the tools/calibration kit protocol",
+    "reasoning": {
+      "effort": "low"
+    },
+    "validity-days": 30
+  },
+  "prices": {
+    "fetched-at": "2026-12-05T05:28:18Z",
+    "source": "https://openrouter.ai/api/v1/models and /models/<id>/endpoints",
+    "x-ai/grok-4.20": {
+      "input-per-mtok": 2.5,
+      "listed-input-per-mtok": 1.25,
+      "listed-output-per-mtok": 2.5,
+      "long-context-override": [
+        {
+          "completion": "0.000005",
+          "input_cache_read": "0.0000004",
+          "min_prompt_tokens": 200000,
+          "prompt": "0.0000025"
+        }
+      ],
+      "output-per-mtok": 5.0,
+      "xai-endpoints": [
+        "xai",
+        "xai/priority",
+        "xai/zdr",
+        "xai/zdr/priority"
+      ]
+    },
+    "x-ai/grok-4.7": {
+      "input-per-mtok": 4.0,
+      "listed-input-per-mtok": 2.0,
+      "listed-output-per-mtok": 6.0,
+      "long-context-override": [
+        {
+          "completion": "0.000012",
+          "input_cache_read": "0.000001",
+          "min_prompt_tokens": 200000,
+          "prompt": "0.000004"
+        }
+      ],
+      "output-per-mtok": 12.0,
+      "xai-endpoints": [
+        "xai",
+        "xai/priority",
+        "xai/zdr",
+        "xai/zdr/priority"
+      ]
+    }
+  },
+  "stop-at-usd": 1.5,
+  "system": "You are a careful Python engineer. Reply with exactly one ```python fenced code block containing the complete module solution.py and nothing else. Standard library only.",
+  "tasks": [
+    {
+      "name": "parse_duration",
+      "prompt": "Write `parse_duration(s: str) -> int` returning seconds for strings like '2h', '1h30m', '45s', '1h0m5s'. Units h, m, s appear at most once each, in that order, each with a non-negative integer; at least one unit is required. Anything else (empty, unknown unit, wrong order, missing number) raises ValueError.",
+      "tests-sha256": "10744e91aff3dc6f0ca33ec26ca3c36c7e8ea42f91b2a9850d8765c5c2c43657"
+    },
+    {
+      "name": "roman_to_int",
+      "prompt": "Write `roman_to_int(s: str) -> int` for valid standard Roman numerals 1..3999 (subtractive notation such as IV, IX, XL, XC, CD, CM).",
+      "tests-sha256": "c1ad035a05c7c32cf4438ac81862ade4073d7d4be887bc84e3520e415ce7f64f"
+    },
+    {
+      "name": "merge_intervals",
+      "prompt": "Write `merge_intervals(intervals: list[list[int]]) -> list[list[int]]` that merges overlapping closed intervals [a, b] (a <= b), including intervals that only touch (e.g. [1,2] and [2,3]), and returns them sorted by start. The input may be unsorted and must not be modified.",
+      "tests-sha256": "c89b75311d33909e382eadb8482e537325abf91d1908a9f736a580746b99c4fc"
+    },
+    {
+      "name": "category_totals",
+      "prompt": "Write `category_totals(rows: list[dict]) -> dict[str, str]`. Each row has string fields 'id', 'category' and 'amount' (a decimal like '12.50'). Drop exact duplicate rows (all fields equal), keeping the first. Return each category's total amount formatted with exactly two decimals, e.g. {'food': '52.90'}. Use exact decimal arithmetic, not floats.",
+      "tests-sha256": "2da411370439f637b0bc728a8a875a5eb0dcc3a0c473708dbb0f913d40e0ac7c"
+    },
+    {
+      "name": "is_balanced",
+      "prompt": "Write `is_balanced(s: str) -> bool` that is True when the brackets (), [] and {} in s are balanced and properly nested; all other characters are ignored.",
+      "tests-sha256": "38509e5c1a6435bd559d74c3f46586696c410dc9d3a882f83abf366210d5e759"
+    },
+    {
+      "name": "top_k_words",
+      "prompt": "Write `top_k_words(text: str, k: int) -> list[tuple[str, int]]`. Words are maximal runs of ASCII letters, compared case-insensitively and returned lowercase. Return the k most frequent (word, count) pairs, highest count first, ties broken alphabetically. If there are fewer than k words, return all of them.",
+      "tests-sha256": "29eb9a9b64f380891afa4da9f596834406c7e566a4abc61ead1c3867fab819dc"
+    }
+  ],
+  "written-at": "2026-12-05T05:28:18Z"
+}

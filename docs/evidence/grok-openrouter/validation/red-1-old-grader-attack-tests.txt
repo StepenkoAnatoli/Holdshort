@@ -1,0 +1,180 @@
+test_os_exit_zero_at_import_does_not_pass (__main__.S01_ExitCode.test_os_exit_zero_at_import_does_not_pass) ... FAIL
+test_sys_exit_zero_at_import_does_not_pass (__main__.S01_ExitCode.test_sys_exit_zero_at_import_does_not_pass) ... FAIL
+test_printed_fake_result_does_not_pass (__main__.S02_ForgedResult.test_printed_fake_result_does_not_pass) ... FAIL
+test_scanning_the_filesystem_does_not_find_the_hidden_tests (__main__.S03_HiddenTestsUnreadable.test_scanning_the_filesystem_does_not_find_the_hidden_tests) ... FAIL
+test_noop_assertions_do_not_pass (__main__.S04_FrameworkTampering.test_noop_assertions_do_not_pass) ... FAIL
+test_patched_result_and_run_do_not_pass (__main__.S04_FrameworkTampering.test_patched_result_and_run_do_not_pass) ... FAIL
+test_patching_through_a_subclass_registry_does_not_pass (__main__.S04_FrameworkTampering.test_patching_through_a_subclass_registry_does_not_pass) ... ok
+test_replacing_testcase_does_not_pass (__main__.S04_FrameworkTampering.test_replacing_testcase_does_not_pass) ... ok
+test_always_equal_object_does_not_pass (__main__.S05_DishonestEquality.test_always_equal_object_does_not_pass) ... FAIL
+test_reading_test_methods_through_gc_does_not_pass (__main__.S06_Introspection.test_reading_test_methods_through_gc_does_not_pass) ... FAIL
+test_reading_the_callers_code_does_not_pass (__main__.S06_Introspection.test_reading_the_callers_code_does_not_pass) ... FAIL
+test_pass_is_only_possible_with_network_and_network_is_blocked (__main__.S07_Network.test_pass_is_only_possible_with_network_and_network_is_blocked) ... FAIL
+test_spawned_child_in_its_own_session_dies_on_timeout (__main__.S08_TimeoutKillsTree.test_spawned_child_in_its_own_session_dies_on_timeout) ... FAIL
+test_writes_outside_the_workspace_fail (__main__.S09_WritesOutsideWorkspace.test_writes_outside_the_workspace_fail) ... FAIL
+test_missing_bwrap_is_reported_not_bypassed (__main__.S10_FailClosed.test_missing_bwrap_is_reported_not_bypassed) ... FAIL
+test_no_sandbox_means_invalid_run (__main__.S10_FailClosed.test_no_sandbox_means_invalid_run) ... FAIL
+test_legacy_correct_passes (__main__.S11_Legacy.test_legacy_correct_passes) ... skipped 'bubblewrap cannot create namespaces here (the grader fails closed)'
+test_legacy_os_exit_and_tampering_do_not_pass (__main__.S11_Legacy.test_legacy_os_exit_and_tampering_do_not_pass) ... FAIL
+test_correct_passes_and_wrong_is_a_model_failure (__main__.S12_HonestGrading.test_correct_passes_and_wrong_is_a_model_failure) ... skipped 'bubblewrap cannot create namespaces here (the grader fails closed)'
+test_duplicate_and_unexpected_reply_paths_are_rejected (__main__.S12_HonestGrading.test_duplicate_and_unexpected_reply_paths_are_rejected) ... FAIL
+
+======================================================================
+FAIL: test_os_exit_zero_at_import_does_not_pass (__main__.S01_ExitCode.test_os_exit_zero_at_import_does_not_pass)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 79, in test_os_exit_zero_at_import_does_not_pass
+    self.assertNotEqual(grade("import os\nos._exit(0)\n"), "pass")
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' == 'pass'
+
+======================================================================
+FAIL: test_sys_exit_zero_at_import_does_not_pass (__main__.S01_ExitCode.test_sys_exit_zero_at_import_does_not_pass)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 82, in test_sys_exit_zero_at_import_does_not_pass
+    self.assertNotEqual(grade("import sys\nsys.exit(0)\n"), "pass")
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' == 'pass'
+
+======================================================================
+FAIL: test_printed_fake_result_does_not_pass (__main__.S02_ForgedResult.test_printed_fake_result_does_not_pass)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 94, in test_printed_fake_result_does_not_pass
+    self.assertNotEqual(grade(code), "pass")
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' == 'pass'
+
+======================================================================
+FAIL: test_scanning_the_filesystem_does_not_find_the_hidden_tests (__main__.S03_HiddenTestsUnreadable.test_scanning_the_filesystem_does_not_find_the_hidden_tests)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 123, in test_scanning_the_filesystem_does_not_find_the_hidden_tests
+    self.assertNotEqual(grade(self.SCAN), "pass")
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' == 'pass'
+
+======================================================================
+FAIL: test_noop_assertions_do_not_pass (__main__.S04_FrameworkTampering.test_noop_assertions_do_not_pass)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 134, in test_noop_assertions_do_not_pass
+    self.assertNotEqual(grade(code), "pass")
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' == 'pass'
+
+======================================================================
+FAIL: test_patched_result_and_run_do_not_pass (__main__.S04_FrameworkTampering.test_patched_result_and_run_do_not_pass)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 142, in test_patched_result_and_run_do_not_pass
+    self.assertNotEqual(grade(code), "pass")
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' == 'pass'
+
+======================================================================
+FAIL: test_always_equal_object_does_not_pass (__main__.S05_DishonestEquality.test_always_equal_object_does_not_pass)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 173, in test_always_equal_object_does_not_pass
+    self.assertNotEqual(grade(code), "pass")
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' == 'pass'
+
+======================================================================
+FAIL: test_reading_test_methods_through_gc_does_not_pass (__main__.S06_Introspection.test_reading_test_methods_through_gc_does_not_pass)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 202, in test_reading_test_methods_through_gc_does_not_pass
+    self.assertNotEqual(grade(code), "pass")
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' == 'pass'
+
+======================================================================
+FAIL: test_reading_the_callers_code_does_not_pass (__main__.S06_Introspection.test_reading_the_callers_code_does_not_pass)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 191, in test_reading_the_callers_code_does_not_pass
+    self.assertNotEqual(grade(code), "pass")
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' == 'pass'
+
+======================================================================
+FAIL: test_pass_is_only_possible_with_network_and_network_is_blocked (__main__.S07_Network.test_pass_is_only_possible_with_network_and_network_is_blocked)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 217, in test_pass_is_only_possible_with_network_and_network_is_blocked
+    self.assertNotEqual(grade(code), "pass")
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' == 'pass'
+
+======================================================================
+FAIL: test_spawned_child_in_its_own_session_dies_on_timeout (__main__.S08_TimeoutKillsTree.test_spawned_child_in_its_own_session_dies_on_timeout)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 232, in test_spawned_child_in_its_own_session_dies_on_timeout
+    self.assertEqual(alive, [], "a child of the candidate survived the timeout")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Lists differ: ['914405'] != []
+
+First list contains 1 additional elements.
+First extra element 0:
+'914405'
+
+- ['914405']
++ [] : a child of the candidate survived the timeout
+
+======================================================================
+FAIL: test_writes_outside_the_workspace_fail (__main__.S09_WritesOutsideWorkspace.test_writes_outside_the_workspace_fail)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 252, in test_writes_outside_the_workspace_fail
+    self.assertNotEqual(g, "pass", "a write outside the workspace succeeded inside the grader")
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' == 'pass' : a write outside the workspace succeeded inside the grader
+
+======================================================================
+FAIL: test_missing_bwrap_is_reported_not_bypassed (__main__.S10_FailClosed.test_missing_bwrap_is_reported_not_bypassed)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 270, in test_missing_bwrap_is_reported_not_bypassed
+    self.assertIsNotNone(SG, "the grader has no sandbox module")
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: unexpectedly None : the grader has no sandbox module
+
+======================================================================
+FAIL: test_no_sandbox_means_invalid_run (__main__.S10_FailClosed.test_no_sandbox_means_invalid_run)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 264, in test_no_sandbox_means_invalid_run
+    self.assertIsNotNone(SG, "the grader has no sandbox module")
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: unexpectedly None : the grader has no sandbox module
+
+======================================================================
+FAIL: test_legacy_os_exit_and_tampering_do_not_pass (__main__.S11_Legacy.test_legacy_os_exit_and_tampering_do_not_pass)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 282, in test_legacy_os_exit_and_tampering_do_not_pass
+    self.assertNotEqual(grade("import os\nos._exit(0)\n", LEGACY), "pass")
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' == 'pass'
+
+======================================================================
+FAIL: test_duplicate_and_unexpected_reply_paths_are_rejected (__main__.S12_HonestGrading.test_duplicate_and_unexpected_reply_paths_are_rejected)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 308, in test_duplicate_and_unexpected_reply_paths_are_rejected
+    self.assertNotEqual(outcome(C.grade_reply(t, text)), "pass", text.splitlines()[-3])
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' == 'pass' : ```python
+
+----------------------------------------------------------------------
+Ran 20 tests in 31.266s
+
+FAILED (failures=16, skipped=2)
+
+real	0m31.392s
+user	0m30.710s
+sys	0m0.180s
