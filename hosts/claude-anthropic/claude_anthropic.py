@@ -400,11 +400,12 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     settle(ledger, call_id, cost, meta)
     _log(request_log, {"ts": now_iso(), "call-id": call_id, "ok": ok, "stop-reason": stop, "contract-violation": violation,
                        "model-reported": meta["model-reported"], "usage": usage, "error": meta["error"]})
-    return {"status": 200 if doc is not None else None, "response": doc, "error": error, "identity-ok": doc is not None,
+    # status: the HTTP status observed; provider-reported: Anthropic's API reports none (break test of #192, H-8)
+    return {"status": recorder.seen.get("http-status"), "response": doc, "error": error, "identity-ok": doc is not None,
             "contract-ok": ok, "contract-violation": violation, "ok": ok, "stop-reason": stop, "cost-micro": cost,
             "cost-usd": micro_to_usd(cost), "worst-case-micro": worst, "worst-case-usd": micro_to_usd(worst),
             "cost-source": source, "max-tokens": mt, "prompt-estimate": est, "model-reported": meta["model-reported"],
-            "provider-reported": PROVIDER_LABEL if doc is not None else None, "prompt-tokens": meta["prompt-tokens"],
+            "provider-reported": None, "transport": "api.anthropic.com", "prompt-tokens": meta["prompt-tokens"],
             "completion-tokens": meta["completion-tokens"], "reasoning-tokens": thinking,
             "http-status": meta["http-status"], "response-headers": meta["response-headers"],
             "usage": usage}

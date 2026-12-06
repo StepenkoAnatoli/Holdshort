@@ -753,7 +753,10 @@ def report_real(args, rc: int, response: Path, provider: str = "xai") -> int:
     ok = rc == 0 and real_success(provider, r)
     out = args.state_dir / ("response-content.txt" if ok else "response-content.UNVERIFIED.txt")
     out.write_text(content, encoding="utf-8")
-    print(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
+    transport = "Anthropic API" if provider == "anthropic" else "OpenRouter"  # GPT review of e781db9; break test H-8
+    reported = (r.get("provider-reported") or "not reported (the Anthropic API names none)") if provider == "anthropic" \
+        else r.get("provider-reported")
+    print(f"Response (REAL {transport}): HTTP {r['status']}, model {r['model-reported']}, provider {reported}, "
           f"identity {'ok' if r.get('identity-ok') else 'NOT the requested model/provider'}, tokens {r['prompt-tokens']}+"
           f"{r['completion-tokens']} (reasoning {r['reasoning-tokens']}), cost ${r['cost-usd']:.6f} ({r['cost-source']}); "
           f"content {len(content)} chars -> {out}")

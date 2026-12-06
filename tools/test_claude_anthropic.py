@@ -236,7 +236,7 @@ class ClaudeTransport(Base):
         self.assertEqual((r["ok"], r["stop-reason"], r["cost-micro"]), (False, "refusal", 700 * 2 + 20 * 10))
         self.assertIn("refusal", r["contract-violation"])
         r = self.run_chat([{"status": 529, "body": {"type": "error", "error": {"type": "overloaded_error"}}}])
-        self.assertEqual((r["ok"], r["status"], r["cost-micro"]), (False, None, self.worst()))
+        self.assertEqual((r["ok"], r["status"], r["cost-micro"]), (False, 529, self.worst()))
         self.assertEqual((r["http-status"], r["response-headers"]["request-id"]), (529, "req_mock_1"))
         est = self.CA.prompt_tokens_estimate(self.body())
         r = self.run_chat([{"body": M.reply(input_tokens=est + 1)}])
@@ -300,6 +300,15 @@ class ClaudeTransport(Base):
                 self.assertIn("malformed", self.CA.preflight_problem(self.body()) or "")
         os.environ["ANTHROPIC_API_KEY"] = ADUMMY  # control: a well-formed dummy key is sent
         self.assertTrue(self.run_chat([{"body": M.reply()}])["ok"])
+
+    def test_a5d_break_test_h8_status_and_provider_are_what_was_observed(self):
+        # break test of #192, H-8: status was 200 whenever a document existed and None on an HTTP error, and
+        # provider-reported was a constant label; Anthropic's API reports no provider
+        r = self.run_chat([{"body": M.reply()}])
+        self.assertEqual((r["status"], r["http-status"], r["provider-reported"], r["transport"]),
+                         (200, 200, None, "api.anthropic.com"))
+        r = self.run_chat([{"status": 529, "body": {"type": "error", "error": {"type": "overloaded_error"}}}])
+        self.assertEqual((r["status"], r["http-status"], r["ok"]), (529, 529, False))
 
     def test_a6_refusals_before_any_reservation_or_request(self):
         os.environ.pop("ANTHROPIC_API_KEY")
@@ -533,6 +542,35 @@ class CrossProviderRouting(Base):
         body, why = plan("long-tier", claude_only((0.5, 2.5)))  # control: priced at the long tier, the parent passes
         self.assertIsNone(why)
         self.assertGreater(load_claude("ca_h4").prompt_tokens_estimate(body), 100000)
+
+    def test_c7f_break_test_h8_the_real_report_names_the_transport_used(self):
+        # GPT review of e781db9 (nit) and break test H-8: report_real printed "Response (REAL OpenRouter)" for Claude
+        import contextlib
+        import io
+        D = T.load("grok_dispatch_ca_h8", "dispatch.py")
+        cases = {"anthropic": ({"status": 200, "identity-ok": True, "contract-ok": True, "model-reported": HAIKU,
+                                "provider-reported": None, "transport": "api.anthropic.com", "prompt-tokens": 25,
+                                "completion-tokens": 4, "reasoning-tokens": 0, "cost-usd": 5e-06,
+                                "cost-source": "tokens x pinned price", "error": None,
+                                "response": M.reply(model=HAIKU, text="OK")}, "Response (REAL Anthropic API)"),
+                 "xai": ({**T.ok_payload(model="mock-grok-FAKE"), "status": 200, "identity-ok": True,
+                          "model-reported": "mock-grok-FAKE", "provider-reported": "xAI", "prompt-tokens": 700,
+                          "completion-tokens": 900, "reasoning-tokens": 400, "cost-usd": 0.0123,
+                          "cost-source": "usage.cost", "error": None,
+                          "response": T.ok_payload(model="mock-grok-FAKE")}, "Response (REAL OpenRouter)")}
+        for provider, (doc, want) in cases.items():
+            with self.subTest(provider=provider):
+                state = self.dir / f"state-h8-{provider}"
+                state.mkdir()
+                resp = state / "response.json"
+                resp.write_text(json.dumps(doc))
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = D.report_real(SimpleNamespace(state_dir=state), 0, resp, provider)
+                self.assertEqual(rc, 0, out.getvalue())
+                self.assertIn(want, out.getvalue())
+                other = "OpenRouter" if provider == "anthropic" else "Anthropic"
+                self.assertNotIn(other, out.getvalue())
 
     def test_c7c_a_grok_decision_still_goes_to_openrouter(self):
         dec, body, rc, out, grec, reqs = self.dispatch((2.0, 10.0), "grok")
