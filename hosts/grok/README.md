@@ -210,17 +210,20 @@ opt-in OpenRouter real mode described below.
    slugs `x-ai/grok-4.20`, `x-ai/grok-4.7`), qualification evidence,
    acceptance checks, price bounds, and remaining allowances.
 3. Supervise bounded commands via `tools/host_watchdog.py`.
-4. Send real model calls only through `dispatch.py --real-openrouter` (the
-   approved OpenRouter path). Never send credentials or private data until
-   Gate 1 passes.
+4. Send real model calls only through OpenRouter: `dispatch.py
+   --real-openrouter` for tasks, `calibrate66.py` for a calibration run. Never
+   send credentials or private data until Gate 1 passes.
 5. Record decisions/outcomes per `spec-v2.md`.
 
 ## Files
 
 - `route.py` — wiring skeleton. It validates the canonical skill, loads
   `host-policy.json`, and prints a fail-closed decision. It makes no model
-  call; real calls go only through `dispatch.py --real-openrouter`.
-- `host-policy.json` — template that blocks at Gate 1. Its example profiles
+  call; real calls go only through OpenRouter, via `dispatch.py
+  --real-openrouter` (tasks) or `calibrate66.py` (calibration).
+- `host-policy.json` — template. `route.py` blocks it at Gate 1, and
+  `dispatch.py --real-openrouter` refuses it before any gate because it does
+  not say `"FAKE": false`. Its example profiles
   (`x-ai/grok-4.20`, `x-ai/grok-4.7` via OpenRouter) have no qualification,
   prices or allowances. Do not adapt it from `hosts/claude-code/host-policy.json`
   (a different schema). The shape the Grok route reads is
@@ -228,13 +231,16 @@ opt-in OpenRouter real mode described below.
   `authorization` (destinations, data classes, task/workspace scope),
   `isolation.capability`, `categories`, `verifiers`, `profiles` (identity
   `id`, `harness`, `provider`, `model`, `revision`, `config-revision`, plus
-  `qualified-for`, `qualified-at`, `expires`, `qualified-identity` and
-  `evidence`), `prices`, `accounting`, `allowances`, `economics` and
+  `qualified-for`, `qualified-at`, `expires`, `qualified-identity`,
+  `evidence` and `headroom-tested`, and `tools` / `vision` when a brief needs
+  them), `prices`, `accounting`, `allowances`, `economics` and
   `fingerprint-max-age-days`. For real runs,
   `openrouter_run_policy.py` generates that shape outside the repository.
-  Keys `brief_route.py` ignores: `human_gate` (HumanGate comes from the
-  brief's `humanGate`) and `isolation_lower_bound` (read only by `route.py`
-  without `--brief`, to print `host isolation floor`).
+  `human_gate` is not a policy input: no code reads it, and HumanGate comes
+  only from the task brief's `humanGate` (the generator and the FAKE fixture
+  still write it; it has no effect). `isolation_lower_bound` is read only by
+  `route.py` without `--brief`, to print `host isolation floor`;
+  `brief_route.py` ignores it and reads `isolation.capability`.
 - `brief_route.py` — brief validation, Gates 1–5 per candidate profile, and
   the decision with its `decision-sha256` binding (used by `route.py --brief`
   and `dispatch.py`).

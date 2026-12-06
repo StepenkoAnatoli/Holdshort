@@ -121,6 +121,32 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertNotIn("xAI API / Grok agent", readme)
         self.assertNotIn("`grok-3`", readme)
 
+    def test_grok_template_docs_name_every_real_path_and_gate2_key(self):
+        # break test of 6d27ac2 (PR #191). H1: calibrate66.py also sends paid OpenRouter calls without
+        # dispatch.py, so "real calls go only through dispatch.py" was false. H2: brief_route Gate 2 also
+        # needs headroom-tested (and tools / vision when the brief asks), which the "usable profile" list left out.
+        policy = self._template_policy()
+        readme = (ROOT / "hosts" / "grok" / "README.md").read_text(encoding="utf-8")
+        route_src = GROK_ROUTE.read_text(encoding="utf-8")
+        for text in (policy["description"], readme, route_src):
+            self.assertIn("calibrate66.py", text)
+        self.assertNotIn("real calls go only through `dispatch.py", readme)
+        self.assertNotIn("real calls go only through dispatch.py", route_src)
+        for key in ("headroom-tested", "tools", "vision"):
+            for p in policy["profiles"]:
+                self.assertIn(key, p["notes"])
+            self.assertIn(f"`{key}`", readme)
+        # GPT review of 6d27ac2: human_gate must not read as a supported policy input
+        self.assertIn("`human_gate` is not a policy input", readme)
+        # Gate 2 really needs headroom-tested: dropping it from the FAKE full policy blocks there
+        br = _load(ROOT / "hosts" / "grok" / "brief_route.py", "grok_brief_route_h2")
+        full = json.loads((ROOT / "tests" / "fixtures" / "grok-FAKE" / "policy-FAKE-full.json").read_text(encoding="utf-8"))
+        brief = br.load_brief(ROOT / "tests" / "fixtures" / "grok-FAKE" / "brief-general.json")
+        self.assertNotEqual(br.decide(brief, full)["route"], "blocked")
+        for p in full["profiles"]:
+            p.pop("headroom-tested", None)
+        self.assertEqual(br.decide(brief, full)["route"], "blocked")
+
     def test_grok_supervise_demo_runs_a_local_command_without_dispatching(self):
         proc = subprocess.run(
             [sys.executable, str(GROK_ROUTE), "--supervise-demo"],

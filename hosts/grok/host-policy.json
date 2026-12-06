@@ -1,20 +1,20 @@
 {
   "host": "grok",
-  "description": "Template policy for the Grok host. Real calls go only through OpenRouter (hosts/grok/dispatch.py --real-openrouter), never to the xAI API directly. This file blocks at Gate 1: it has no authorization, prices, allowances or capability fingerprints. The full policy shape is tests/fixtures/grok-FAKE/policy-FAKE-full.json (FAKE values); real run policies are generated outside the repository by hosts/grok/openrouter_run_policy.py.",
+  "description": "Template policy for the Grok host. Real calls go only through OpenRouter, never to the xAI API directly: hosts/grok/dispatch.py --real-openrouter for tasks, hosts/grok/calibrate66.py for calibration. route.py blocks this file at Gate 1 (dispatch.py --real-openrouter refuses it earlier, since it does not say \"FAKE\": false): it has no authorization, prices, allowances or capability fingerprints. The full policy shape is tests/fixtures/grok-FAKE/policy-FAKE-full.json (FAKE values); real run policies are generated outside the repository by hosts/grok/openrouter_run_policy.py.",
   "profiles": [
     {
       "id": "openrouter-x-ai-grok-4.20",
       "provider": "xai",
       "route-via": "openrouter",
       "model": "x-ai/grok-4.20",
-      "notes": "Example only. A usable profile also needs harness, revision, config-revision, qualified-for, qualified-at, expires, qualified-identity and evidence from a calibration, as openrouter_run_policy.py writes them."
+      "notes": "Example only. A usable profile also needs harness, revision, config-revision, qualified-for, qualified-at, expires, qualified-identity, evidence and headroom-tested from a calibration (plus tools and vision when a brief needs them), as openrouter_run_policy.py writes them."
     },
     {
       "id": "openrouter-x-ai-grok-4.7",
       "provider": "xai",
       "route-via": "openrouter",
       "model": "x-ai/grok-4.7",
-      "notes": "Example only. A usable profile also needs harness, revision, config-revision, qualified-for, qualified-at, expires, qualified-identity and evidence from a calibration, as openrouter_run_policy.py writes them."
+      "notes": "Example only. A usable profile also needs harness, revision, config-revision, qualified-for, qualified-at, expires, qualified-identity, evidence and headroom-tested from a calibration (plus tools and vision when a brief needs them), as openrouter_run_policy.py writes them."
     }
   ],
   "isolation": {
