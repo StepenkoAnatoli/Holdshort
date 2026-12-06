@@ -213,14 +213,16 @@
       "run",
       "typecheck"
      ],
-     "expect": "exit 0"
+     "expect": "exit 0",
+     "extra-args": "none"
     },
     {
      "argv": [
       "node",
       "--check"
      ],
-     "expect": "exit 0"
+     "expect": "exit 0",
+     "extra-args": "one-or-more-operands"
     },
     {
      "argv": [
@@ -228,7 +230,8 @@
       "-m",
       "py_compile"
      ],
-     "expect": "exit 0"
+     "expect": "exit 0",
+     "extra-args": "one-or-more-operands"
     }
    ]
   },
@@ -241,21 +244,24 @@
       "run",
       "lint"
      ],
-     "expect": "exit 0"
+     "expect": "exit 0",
+     "extra-args": "none"
     },
     {
      "argv": [
       "npx",
       "eslint"
      ],
-     "expect": "exit 0"
+     "expect": "exit 0",
+     "extra-args": "one-or-more-operands"
     },
     {
      "argv": [
       "python3",
       "tools/check_secrets.py"
      ],
-     "expect": "exit 0"
+     "expect": "exit 0",
+     "extra-args": "none"
     }
    ]
   },
@@ -268,14 +274,16 @@
       "vitest",
       "run"
      ],
-     "expect": "red before the change, exit 0 after"
+     "expect": "red before the change, exit 0 after",
+     "extra-args": "one-or-more-operands"
     },
     {
      "argv": [
       "node",
       "--test"
      ],
-     "expect": "red before the change, exit 0 after"
+     "expect": "red before the change, exit 0 after",
+     "extra-args": "one-or-more-operands"
     },
     {
      "argv": [
@@ -283,7 +291,8 @@
       "-m",
       "unittest"
      ],
-     "expect": "red before the change, exit 0 after"
+     "expect": "red before the change, exit 0 after",
+     "extra-args": "one-or-more-operands"
     }
    ]
   },
@@ -296,14 +305,16 @@
       "vitest",
       "run"
      ],
-     "expect": "exit 0; each guard removal turns a new test red"
+     "expect": "exit 0; each guard removal turns a new test red",
+     "extra-args": "one-or-more-operands"
     },
     {
      "argv": [
       "node",
       "--test"
      ],
-     "expect": "exit 0; each guard removal turns a new test red"
+     "expect": "exit 0; each guard removal turns a new test red",
+     "extra-args": "one-or-more-operands"
     },
     {
      "argv": [
@@ -311,7 +322,8 @@
       "-m",
       "unittest"
      ],
-     "expect": "exit 0; each guard removal turns a new test red"
+     "expect": "exit 0; each guard removal turns a new test red",
+     "extra-args": "one-or-more-operands"
     }
    ]
   },
@@ -323,7 +335,8 @@
       "python3",
       "tools/run_regression.py"
      ],
-     "expect": "REGRESSION GATE: all checks PASS"
+     "expect": "REGRESSION GATE: all checks PASS",
+     "extra-args": "none"
     },
     {
      "argv": [
@@ -331,14 +344,16 @@
       "vitest",
       "run"
      ],
-     "expect": "no test that passed on the baseline fails"
+     "expect": "no test that passed on the baseline fails",
+     "extra-args": "none"
     },
     {
      "argv": [
       "node",
       "--test"
      ],
-     "expect": "no test that passed on the baseline fails"
+     "expect": "no test that passed on the baseline fails",
+     "extra-args": "none"
     },
     {
      "argv": [
@@ -346,7 +361,8 @@
       "-m",
       "unittest"
      ],
-     "expect": "no test that passed on the baseline fails"
+     "expect": "no test that passed on the baseline fails",
+     "extra-args": "none"
     }
    ]
   },
@@ -362,14 +378,16 @@
       "vitest",
       "run"
      ],
-     "expect": "each new test red before its fix, exit 0 after"
+     "expect": "each new test red before its fix, exit 0 after",
+     "extra-args": "one-or-more-operands"
     },
     {
      "argv": [
       "node",
       "--test"
      ],
-     "expect": "each new test red before its fix, exit 0 after"
+     "expect": "each new test red before its fix, exit 0 after",
+     "extra-args": "one-or-more-operands"
     },
     {
      "argv": [
@@ -377,7 +395,8 @@
       "-m",
       "unittest"
      ],
-     "expect": "each new test red before its fix, exit 0 after"
+     "expect": "each new test red before its fix, exit 0 after",
+     "extra-args": "one-or-more-operands"
     }
    ]
   },
@@ -393,14 +412,16 @@
       "vitest",
       "run"
      ],
-     "expect": "exit 0"
+     "expect": "exit 0",
+     "extra-args": "one-or-more-operands"
     },
     {
      "argv": [
       "node",
       "--test"
      ],
-     "expect": "exit 0"
+     "expect": "exit 0",
+     "extra-args": "one-or-more-operands"
     },
     {
      "argv": [
@@ -408,7 +429,8 @@
       "-m",
       "unittest"
      ],
-     "expect": "exit 0"
+     "expect": "exit 0",
+     "extra-args": "one-or-more-operands"
     }
    ]
   },
@@ -421,14 +443,16 @@
       "vitest",
       "run"
      ],
-     "expect": "each guard removal turns a new test red"
+     "expect": "each guard removal turns a new test red",
+     "extra-args": "one-or-more-operands"
     },
     {
      "argv": [
       "node",
       "--test"
      ],
-     "expect": "each guard removal turns a new test red"
+     "expect": "each guard removal turns a new test red",
+     "extra-args": "one-or-more-operands"
     },
     {
      "argv": [
@@ -436,7 +460,8 @@
       "-m",
       "unittest"
      ],
-     "expect": "each guard removal turns a new test red"
+     "expect": "each guard removal turns a new test red",
+     "extra-args": "one-or-more-operands"
     }
    ]
   }

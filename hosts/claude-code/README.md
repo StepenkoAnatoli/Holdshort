@@ -13,7 +13,7 @@ itself. Every output it prints carries `Advisory: recommendation only — no dis
 |---|---|
 | `host-policy.json` | The host's declared inputs: harness, authorization, accounting mode, prices, categories, profiles with qualification evidence, economics constants, opt-ins. Edited only by the lead. Current revision: `host-policy-10` (the `verification-contracts` block Gate 3 reads, section 'Verification contracts (host-policy-10)'; since `host-policy-9` the four fable profiles re-bound to `claude-fable-5-2` on calibration-4, -9 and -10, the hold lifted for medium and high, review blocked for all four, and a 5-2 price row, section 'Fable re-bind on claude-fable-5-2 (host-policy-9)'; since `host-policy-8` calibration run 4's grade entries and the qualifications the rules allow on them, section 'Calibration run 4 (host-policy-8)', with the owner's amendment A1, section 'Amendment A1'; since `host-policy-7` `rate` reads a calibration task object's category and the gate task, section 'Calibration task categories'; calibration-first evidence since `host-policy-6`: every qualification backed by a typed evidence entry, section 'Calibration-first evidence'; difficulty tiers enforced since `host-policy-5`, section 'Difficulty tiers'). |
 | `route.mjs` | The adapter: CLI plus named exports. Node built-ins only. |
-| `route.test.mjs` | `node --test` suite, one test per Holdshort fixture it mirrors, plus the three golden hand-walked decisions. The base tests and the goldens run on `host-policy-1`, the usage-window and host-policy-2 tests on `host-policy-2`, the host-policy-3 tests on `host-policy-3`, the host-policy-4 tests on `host-policy-4`, the host-policy-5 tests on `host-policy-5`, the host-policy-6 tests on `host-policy-6`, the host-policy-7 tests on `host-policy-7`, the host-policy-8 tests on `host-policy-8`, the host-policy-9 tests on `host-policy-9` (the fixtures below), the live policy on its own tests. Since host-policy-6 the tests write the live policy's derivatives beside a copy of the committed store, because its typed references resolve against the policy file's directory. Since host-policy-10 a copy or derivative of revisions 1-9 is written under a `trace/policies/` folder, so it keeps the archived text rule of Gate 3 as its frozen copy does (section 'Verification contracts (host-policy-10)'). |
+| `route.test.mjs` | `node --test` suite, one test per Holdshort fixture it mirrors, plus the three golden hand-walked decisions. The base tests and the goldens run on `host-policy-1`, the usage-window and host-policy-2 tests on `host-policy-2`, the host-policy-3 tests on `host-policy-3`, the host-policy-4 tests on `host-policy-4`, the host-policy-5 tests on `host-policy-5`, the host-policy-6 tests on `host-policy-6`, the host-policy-7 tests on `host-policy-7`, the host-policy-8 tests on `host-policy-8`, the host-policy-9 tests on `host-policy-9` (the fixtures below), the live policy on its own tests. Since host-policy-6 the tests write the live policy's derivatives beside a copy of the committed store, because its typed references resolve against the policy file's directory. Since host-policy-10 a copy or derivative of revisions 1-9 is written under a `trace/policies/` folder: an unchanged copy keeps the archived text rule of Gate 3 as its frozen copy does, and a changed one, which is read structurally, carries a contract per verification name (`run '<name>'`, expect `pass`) that the tests' checks satisfy (section 'Verification contracts (host-policy-10)'). |
 | `trace/ledger.jsonl` | The Outcome Ledger: spec-v2 §10.5 records, append-only, never rewritten. |
 | `trace/decisions/<task>-<seq>.json` | One file per decision: the request, input and policy digests, the per-candidate gate walkthrough with reasons, the chosen profile, estimates vs accounting, the Brief. `hand-*.json` are the lead's hand-walked decisions from before the adapter existed. |
 | `trace/policies/host-policy-1.json` | The policy before revision 2, byte-identical to the one the hand-walked decisions and `sr-policy-2-1` were decided under. A test fixture, never edited: the goldens decide against it with `--policy`. It lives apart from `trace/decisions/`, whose `<task>-<seq>.json` names belong to decisions (a fixture there would block a task named `host-policy` at seq 1). `sr-policy-2-1`'s Brief names the fixture's first path, `trace/decisions/host-policy-1.json`; the decision file is a record and is not rewritten. |
@@ -109,10 +109,10 @@ it, and the fix is to add the missing newline, which changes no record.
 
 | Concern | Status | Where |
 |---|---|---|
-| Permissions, data classes, project stops | **enforced**: Gate 1 denies before anything else; a forbidden data class never reaches Gate 2. A request that declares no data class is invalid (exit 2): every dispatch transmits at least the objective and sources. A credential-shaped value anywhere in the request (the `tools/check_secrets.py` patterns, mirrored in `route.mjs` as `SECRET_PATTERNS` and drift-tested against it) denies every candidate at Gate 1 whatever data classes are declared: a brief never carries credentials. The reason names the pattern classes and the field paths, never the value; the decision file, stdout and the ledger keep a redacted copy of the request (`[redacted: <class>]`), and `inputs-sha256` is of that copy. A credential-shaped `taskId` or candidate id, a `difficultyTier` or a policy or request file that is not JSON is exit 2 with the value redacted, since ids are printed and written as given. `dispatch` re-walks Gate 1 with the project-stop state the lead passes as `--project-stop` (required), never with the snapshot taken at decide time | `decide`, `dispatch` |
+| Permissions, data classes, project stops | **enforced**: Gate 1 denies before anything else; a forbidden data class never reaches Gate 2. A request that declares no data class is invalid (exit 2): every dispatch transmits at least the objective and sources. A credential-shaped value anywhere in the request (the `tools/check_secrets.py` patterns, mirrored in `route.mjs` as `SECRET_PATTERNS` and drift-tested against it) denies every candidate at Gate 1 whatever data classes are declared: a brief never carries credentials. The scan finds never less than `check_secrets.py` finds, under any Python's Unicode version: the patterns are translated with Python's whitespace (JavaScript's, U+001C to U+001F and U+0085, and every code point this Node has unassigned), Python's two extra case partners of `i` under `(?i)` (U+0130, U+0131) and a word boundary wherever some Python's `\b` could be one; a construct the translation does not know is refused when `route.mjs` loads, and a test compares each piece with the python3 at hand over every code point. The reason names the pattern classes and the field paths, never the value; the decision file, stdout and the ledger keep a redacted copy of the request (`[redacted: <class>]`), and `inputs-sha256` is of that copy. A credential-shaped `taskId` or candidate id, a `difficultyTier` or a policy or request file that is not JSON is exit 2 with the value redacted, since ids are printed and written as given. `dispatch` re-walks Gate 1 with the project-stop state the lead passes as `--project-stop` (required), never with the snapshot taken at decide time | `decide`, `dispatch` |
 | Capability qualification and fingerprint freshness | **enforced**: declared `qualified-for`, `qualified-at`, `expires`, `headroom-tested`; equality with `expires` is expiry | `decide` |
 | Difficulty tier (host-policy-5) | **enforced** under `"difficulty-tiers": "enforced"`: a declared `difficultyTier` below the mechanical floor is exit 2; Gate 2 passes a profile only at the request's tier or above; the required reviewer is walked at `review@T1`; the tier is printed (`DifficultyTier`) and recorded on the decision, the Brief and the ledger decision record, so `dispatch`'s recheck binds it. Whether the declared tier is honest is **the lead's duty** (the rubric in 'Difficulty tiers') | `decide`, `dispatch`, lead |
-| Verification prerequisites | **enforced** structurally (host-policy-10): the policy's `verification-contracts` gives each verification name a contract, and a name with no contract blocks Gate 3, as does a category with no verification. A command contract is one or more alternatives, each an argv prefix and the exact `expect`; a check satisfies it only when its `command` is one plain argv (no operator, redirection, expansion, comment or control character, as a POSIX shell would read it) that starts with an alternative's argv, and its `expect` is that alternative's, character for character. Text that names the verification satisfies nothing (`echo unittest` does not satisfy `unittest`). A review contract is satisfied by the required reviewer. Only a frozen copy of revisions 1-9 (a policy under `trace/policies/` with no contracts) keeps the archived text rule, a case-insensitive match of the name in a check's command or expect, so its goldens stand. A required review needs a reviewer drawn from the request's `candidates` (never the lead-direct profile) that passes Gate 1 and Gate 2 for the `review` category, with headroom checked against the review median, and has a price. The decision file lists each would-be reviewer's first failing gate under `review-candidates` | `decide` |
+| Verification prerequisites | **enforced** structurally (host-policy-10): the policy's `verification-contracts` gives each verification name a contract, and a name with no contract blocks Gate 3, as does a category with no verification. A command contract is one or more alternatives, each an argv prefix and the exact `expect`; a check satisfies it only when its `command` is one plain argv (no operator, redirection, expansion, unquoted pathname pattern, brace or tilde, comment or control character, as a POSIX shell would read it) that starts with an alternative's argv, the words after it are what may follow it (the alternative's `extra-args`: nothing, operands only, one or more operands, or anything; an option is never an operand), and its `expect` is that alternative's, character for character. Text that names the verification satisfies nothing (`echo unittest` does not satisfy `unittest`). A review contract is satisfied by the required reviewer. Only a frozen copy of revisions 1-9 (a policy under `trace/policies/` with no contracts, with the content it was frozen with: a relabelled or edited copy is structural) keeps the archived text rule, a case-insensitive match of the name in a check's command or expect, so its goldens stand. A required review needs a reviewer drawn from the request's `candidates` (never the lead-direct profile) that passes Gate 1 and Gate 2 for the `review` category, with headroom checked against the review median, and has a price. The decision file lists each would-be reviewer's first failing gate under `review-candidates` | `decide` |
 | Call slots (6 per task) | **enforced**: `used + 1 <= limit` in `decide` and again in `dispatch` | `decide`, `dispatch` |
 | Same-profile repairs (1 per task) | **enforced**: counted from the ledger by identity (harness, provider, model, effort, config); renaming a profile in the policy does not reset them | `decide`, `dispatch` |
 | Reconcile first | **enforced**: `dispatch` refuses while an earlier dispatch of the task has no later outcome naming its dispatch seq, whatever profile either names, so two workers never own one task and no provider switch follows effects of unknown acceptance (SKILL.md 'Hard prohibitions', spec-v2 §7, §12). The other members of the same speculative decision are the only exception | `dispatch` |
@@ -990,38 +990,50 @@ name appeared anywhere in a check's command or expect, so `{"command": "echo uni
 key is named, so a misspelt one is refused (exit 2), and a contract for a name no category lists is refused too.
 
 ```json
-"typecheck": {"kind": "command", "any-of": [{"argv": ["npm", "run", "typecheck"], "expect": "exit 0"},
-                                            {"argv": ["node", "--check"], "expect": "exit 0"}]},
+"typecheck": {"kind": "command", "any-of": [
+  {"argv": ["npm", "run", "typecheck"], "expect": "exit 0", "extra-args": "none"},
+  {"argv": ["node", "--check"], "expect": "exit 0", "extra-args": "one-or-more-operands"}]},
 "refute-first review": {"kind": "review"}
 ```
 
 - A **command contract** is satisfied by an acceptance check whose `command` is one plain argv that starts with an
-  alternative's `argv`, and whose `expect` is that alternative's, character for character. Plain means what a POSIX
-  shell would run as one command: words split on spaces and tabs, quotes and backslashes removed as the shell removes
-  them, and no unquoted `; & | < > ( )`, no `$` or backtick outside single quotes, no comment, line break or other
+  alternative's `argv`, whose words after that argv are what the alternative's `"extra-args"` admits, and whose
+  `expect` is that alternative's, character for character. Plain means what a POSIX shell would run as one command
+  with the words as written: words split on spaces and tabs, quotes and backslashes removed as the shell removes them,
+  and no unquoted `; & | < > ( )`, no unquoted `* ? [ ] { } ~` (a pathname pattern, a brace or a tilde, which the shell
+  expands before the program sees its argv), no `$` or backtick outside single quotes, no comment, line break or other
   control character, no unterminated quote. So `node --test a.test.mjs` with `"expect": "exit 0"` satisfies
-  `the new tests green`; `node --test || true`, `echo node --test`, `NODE_OPTIONS=x node --test` and
-  `node --test` with another expect do not.
+  `the new tests green`; `node --test || true`, `echo node --test`, `NODE_OPTIONS=x node --test`, `node --test *.mjs`
+  and `node --test a.test.mjs` with another expect do not.
+- **`"extra-args"`**, required in every alternative, says what may follow the argv: `"none"` (nothing: the argv is the
+  whole command), `"operands"` (words that are not options: none starts with `-` and none is empty),
+  `"one-or-more-operands"` (the same, and at least one) or `"any"`. An option that skips or narrows the run satisfies
+  nothing where the contract admits operands only: `npm run typecheck --if-present` (exit 0 when the script is
+  missing), `node --test --test-name-pattern='^NEVER_MATCH$'`, `npx vitest run -t never`, `--passWithNoTests`. A file
+  checker or a new test needs its file: `node --check` alone exits 0 having checked nothing, and `node --test` alone in
+  a folder with no test file exits 0.
 - A **review contract** is satisfied by the required independent reviewer (drawn from the candidates, never the lead),
   never by a check.
 - A name with **no contract** blocks Gate 3: `<name> (no verification contract in the policy)`. A category with no
   verification blocks too.
 
 **The contracts of host-policy-10** (a draft for the owner's ratification, from the commands the ledger's decisions
-record; the test runners are `npx vitest run`, `node --test` and `python3 -m unittest`):
+record: they name their test files; the test runners are `npx vitest run`, `node --test` and `python3 -m unittest`):
 
-| Name | Alternatives (argv prefix) | Expect |
-|---|---|---|
-| `typecheck` | `npm run typecheck`, `node --check`, `python3 -m py_compile` | `exit 0` |
-| `lint` | `npm run lint`, `npx eslint`, `python3 tools/check_secrets.py` | `exit 0` |
-| `unit tests red-first` | the three test runners | `red before the change, exit 0 after` |
-| `the new tests green, guard-removal proofs` | the three test runners | `exit 0; each guard removal turns a new test red` |
-| `full-suite comparison vs baseline` | `python3 tools/run_regression.py` | `REGRESSION GATE: all checks PASS` |
-| | the three test runners | `no test that passed on the baseline fails` |
-| `red-first pin per finding` | the three test runners | `each new test red before its fix, exit 0 after` |
-| `the new tests green` | the three test runners | `exit 0` |
-| `guard-removal proof` | the three test runners | `each guard removal turns a new test red` |
-| `refute-first review`, `fresh re-review` | review contract | the required reviewer |
+| Name | Alternatives (argv prefix) | After the argv | Expect |
+|---|---|---|---|
+| `typecheck` | `npm run typecheck` | nothing | `exit 0` |
+| | `node --check`, `python3 -m py_compile` | one or more operands | `exit 0` |
+| `lint` | `npm run lint`, `python3 tools/check_secrets.py` | nothing | `exit 0` |
+| | `npx eslint` | one or more operands | `exit 0` |
+| `unit tests red-first` | the three test runners | one or more operands | `red before the change, exit 0 after` |
+| `the new tests green, guard-removal proofs` | the three test runners | one or more operands | `exit 0; each guard removal turns a new test red` |
+| `full-suite comparison vs baseline` | `python3 tools/run_regression.py` | nothing | `REGRESSION GATE: all checks PASS` |
+| | the three test runners | nothing | `no test that passed on the baseline fails` |
+| `red-first pin per finding` | the three test runners | one or more operands | `each new test red before its fix, exit 0 after` |
+| `the new tests green` | the three test runners | one or more operands | `exit 0` |
+| `guard-removal proof` | the three test runners | one or more operands | `each guard removal turns a new test red` |
+| `refute-first review`, `fresh re-review` | review contract | | the required reviewer |
 
 No contract: `findings carry reproductions; proofs re-run`, `preflight PASS`, `handoff 0`, `refute-first verifier`,
 `lead reads the diff` and `the lead reads the diff`. They are not commands (a reading, a preflight, a handoff count, a
@@ -1029,10 +1041,15 @@ verifier), so `review`, `research-collect`, `docs-mechanical` and `pin-tests` bl
 until the owner defines them.
 
 **Frozen copies keep the old rule.** A policy loaded from `trace/policies/` (the fixture-root rule, E1) whose revision
-is `host-policy-1` to `host-policy-9` and that has no `verification-contracts` keeps the archived text rule, a
-case-insensitive match of the name in a check's command or expect, so the hand-walked goldens and every archived
-revision's tests stand unchanged. Every other policy is structural: the live policy, a copy anywhere else, any
-revision from 10, and any policy with contracts.
+is `host-policy-1` to `host-policy-9`, that has no `verification-contracts`, and whose content is the content that
+revision was frozen with keeps the archived text rule, a case-insensitive match of the name in a check's command or
+expect, so the hand-walked goldens and every archived revision's tests stand unchanged. The content is the identity,
+not the folder or the label: the sha256 of the policy's canonical JSON must be its frozen copy's, or that copy's with
+the `usage-windows` block removed (the feature-off form the tests read); `route.mjs` holds the 18 digests as
+`ARCHIVED_CONTENT_SHA256` and a test pins them to `trace/policies/host-policy-<n>.json`. So a relabelled or edited copy
+is read structurally, wherever it is placed, as is every other policy: the live policy, a copy outside
+`trace/policies/`, any revision from 10, and any policy with contracts. The tests' changed copies of revisions 1-9 carry
+a contract per name (`run '<name>'` with expect `pass`) so their checks still satisfy Gate 3.
 
 **The routing consequence.** A sweep of revision 9 (frozen copy) against revision 10 (every category, every tier and
 undeclared, every breakpoint; the default candidates and each profile alone) gives each request the revision-9 prose
@@ -1838,10 +1855,12 @@ recorded whole at its outcome, so such a pair cannot say what they cost.
 
 ## Policy findings (host-policy-10)
 
-1. **A contract fixes the argv prefix and the expect, not what follows.** `npm run typecheck --if-present` (no script:
-   exit 0), `node --test` with a name filter that matches nothing (exit 0), or `npx eslint` on a file the change did not
-   touch satisfy their contracts and check nothing of the change. The scope of a check stays the brief's and the
-   reviewer's to judge.
+1. **A contract fixes the argv, what follows it and the expect; not which files.** Options are refused where an
+   alternative admits operands only, so `npm run typecheck --if-present` (no script: exit 0), a name filter that
+   matches nothing and `--passWithNoTests` satisfy nothing, and a file checker or a new test names its file. Which
+   operands remains open: `npx eslint` on a file the change did not touch, or `node --test` on a file that defines no
+   test (node runs it as one test, exit 0 if it loads), satisfy their contracts and check nothing of the change. The
+   scope of a check stays the brief's and the reviewer's to judge.
 2. **An environment prefix satisfies nothing.** `NODE_OPTIONS=--max-old-space-size=2048 npm run typecheck` and
    `TMPDIR=$(mktemp -d) npx vitest run` start with the assignment, not the command; the ledger records both. The
    environment belongs to the harness, or the owner adds an alternative.
@@ -1856,6 +1875,12 @@ recorded whole at its outcome, so such a pair cannot say what they cost.
    `references/gates.md` are unchanged: both are policy sources that the six frozen comparison manifests
    (`tools/comparison/manifest-*.json`) and their task set pin by digest, and the harness refuses a changed source
    (`policy source changed after freeze`). Adding the line needs the owner's decision on a new freeze.
+7. **Gate 1 denies a little more than `check_secrets.py`.** Where Pythons could differ, the scan takes the wider
+   reading: a position next to a non-ASCII letter or digit can be a word boundary, and a code point this Node has
+   unassigned counts as whitespace; U+FEFF is whitespace to JavaScript and not to Python. So `ésk-` followed by 24 key
+   characters, a key that ends in a non-ASCII letter, or `token` and U+FEFF before `=`, is denied here and passed by
+   `check_secrets.py` on this python3; the corpus test lists each such string. A brief that puts a credential-shaped
+   run of characters right after a non-ASCII letter is reworded.
 
 ## Policy findings (host-policy-9)
 

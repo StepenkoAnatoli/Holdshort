@@ -126,16 +126,57 @@ function readJsonFile(path, what) {
 // ---------------------------------------------------------------------------------------------
 // credential-shaped values (Gate 1)
 // ---------------------------------------------------------------------------------------------
-// tools/check_secrets.py's PATTERNS, held as their Python sources (this adapter is Node built-ins only) and translated:
-// (?i) becomes the i flag, \" a plain ", and \b Python's Unicode word boundary (a word character is a letter, a number or
-// '_', as Python's str patterns read it; JavaScript's \b knows ASCII only). A test pins the sources to the module and
-// the matches to Python's on a corpus of edge cases
-const PY_WORD = '[\\p{L}\\p{N}_]';
-const PY_BOUNDARY = `(?:(?<=${PY_WORD})(?!${PY_WORD})|(?<!${PY_WORD})(?=${PY_WORD}))`;
-function fromPython(source) {
-  const i = source.startsWith('(?i)');
-  const body = (i ? source.slice(4) : source).replaceAll('\\"', '"').replaceAll('\\b', PY_BOUNDARY);
-  return new RegExp(body, i ? 'iu' : 'u');
+// tools/check_secrets.py's PATTERNS, held as their Python sources (this adapter is Node built-ins only) and translated so
+// that the JavaScript pattern matches every string Python's re matches, under any Python's Unicode version (GPT review of
+// #193): never less than check_secrets.py, a little more where Pythons could differ. A test checks every piece of every
+// pattern over all code points against the python3 at hand, and the matches on a corpus
+// - \s: JavaScript's \s with what Python's adds (U+001C-U+001F and U+0085, the Unicode B and S separators) and every code
+//   point this runtime has unassigned (a Python on a later Unicode could call one whitespace)
+// - (?i): the i flag with Python's two extra case partners of i (U+0130 and U+0131), in literals and in classes
+// - \b: Python's word characters (letters, numbers, '_') differ between Unicode versions, and any of them may be the
+//   Python at hand, so a position is a boundary when it is one for some set between the sure word characters (ASCII's)
+//   and the possible ones (those plus every non-ASCII code point): only more boundaries, so only more matches
+// - anything else that is not a literal, a class, a group, an alternation or a quantifier is refused at load, rather
+//   than read with JavaScript's meaning (., ^, $, other escapes)
+export const PY_WORD = Object.freeze({ sure: '[A-Za-z0-9_]', maybe: '[A-Za-z0-9_\\P{ASCII}]' });
+const PY_SPACE_ITEMS = '\\s\\x1c-\\x1f\\x85\\p{Cn}';
+const PY_BOUNDARY = `(?:(?<=${PY_WORD.maybe})(?!${PY_WORD.sure})|(?<!${PY_WORD.sure})(?=${PY_WORD.maybe}))`;
+const PY_I = '\\u0130\\u0131';
+export function pythonRegex(source) {
+  const fold = source.startsWith('(?i)');
+  const src = fold ? source.slice(4) : source;
+  const refuse = (why) => { throw new Error(`credential pattern ${JSON.stringify(source)}: ${why} is not translated`); };
+  let out = '';
+  let cls = null;   // the raw text of the class being read, or null outside one
+  for (let k = 0; k < src.length; k += 1) {
+    const ch = src[k];
+    if (ch === '\\') {
+      const e = src[k + 1];
+      k += 1;
+      if (e === undefined) refuse('a trailing backslash');
+      let piece;
+      if (e === 's') piece = cls === null ? `[${PY_SPACE_ITEMS}]` : PY_SPACE_ITEMS;
+      else if (e === 'b' && cls === null) piece = PY_BOUNDARY;
+      else if (/[A-Za-z0-9]/.test(e)) refuse(`\\${e}`);
+      else if ('^$\\.*+?()[]{}|/'.includes(e) || (e === '-' && cls !== null)) piece = `\\${e}`;
+      else piece = e;   // \" and the like: the character itself
+      if (cls === null) out += piece; else cls += piece;
+    } else if (cls !== null) {
+      if (ch === ']') {
+        out += `[${cls}${fold && /A-Z|a-z|[iI]/.test(cls) ? PY_I : ''}]`;
+        cls = null;
+      } else if (ch === '[') refuse('a nested [');
+      else cls += ch;
+    } else if (ch === '[') {
+      if (src[k + 1] === '^') refuse('a negated class');
+      cls = '';
+    } else if ('.^$'.includes(ch)) refuse(ch);
+    else if (ch === '(' && src[k + 1] === '?') refuse('a (? group');
+    else if (fold && (ch === 'i' || ch === 'I')) out += `[i${PY_I}]`;
+    else out += ch;
+  }
+  if (cls !== null) refuse('an unterminated class');
+  return new RegExp(out, fold ? 'iu' : 'u');
 }
 export const SECRET_PATTERNS = [
   ['anthropic-key', 'sk-ant-[A-Za-z0-9_\\-]{20,}'],
@@ -143,7 +184,7 @@ export const SECRET_PATTERNS = [
   ['generic-sk-key', '\\bsk-[A-Za-z0-9_\\-]{24,}\\b'],
   ['key-assignment', '(?i)\\b(api_?key|secret|token|password)\\b[\'"\\s]*[=:]\\s*["\']?[A-Za-z0-9_\\-]{12,}'],
   ['bearer-token', '(?i)authorization[\'\\"]?\\s*[:=]\\s*[\'\\"]?bearer\\s+[A-Za-z0-9_\\-\\.]{16,}']
-].map(([name, python]) => Object.freeze({ name, python, re: fromPython(python) }));
+].map(([name, python]) => Object.freeze({ name, python, re: pythonRegex(python) }));
 
 // the pattern names that match a string, in pattern order
 export const secretClassesOf = (s) => SECRET_PATTERNS.filter((p) => p.re.test(s)).map((p) => p.name);
@@ -198,10 +239,27 @@ export function policyRoot(path) {
 }
 
 // Gate 3's text rule (a verification name read as text in a check's command or expect) is kept only for an archived
-// revision, host-policy-1..9, loaded as its frozen copy under <root>/trace/policies/ with no verification-contracts, so
-// the decisions recorded under it are reproduced as they were made. Every other policy is read structurally (gate3)
+// revision, host-policy-1..9, loaded under <root>/trace/policies/ with the content it was frozen with, so the decisions
+// recorded under it are reproduced as they were made. The content is its identity, not the folder or the label (GPT
+// review of #193: a policy placed there with an archived label would otherwise switch structural Gate 3 off): the
+// sha256 of its canonical JSON must be its frozen copy's, or that copy's with the usage-windows block removed (the
+// feature-off form the tests read). Every other policy is read structurally (gate3). A test pins these digests to
+// trace/policies/host-policy-<n>.json
 export const ARCHIVED_REVISION = /^host-policy-[1-9]$/;
+export const ARCHIVED_CONTENT_SHA256 = Object.freeze({
+  'host-policy-1': ['851c04f96cd2c78a95306e2a2bf5fe500ab54189f6e5f4b79b61adc3e177993e', '2396b9171fbeba832691a982bac9862ae5306e2aba56aa7e61f0c46468613362'],
+  'host-policy-2': ['49ba688f29cc3c236b73bfae0a3528a723089f3416f6f20dfcfd5baed3557057', 'd521a4dd6dd689a725fc829c186ecf10344df33b8f6474b5994cdc1825bd7b34'],
+  'host-policy-3': ['ac98e2efeb9231e19a01b0f754ad54d0ea5a20abea18a63b640287677352af48', 'b86e18ae3d505d18c14aadc999bccca87e9d162f43952496860d541fcada3e48'],
+  'host-policy-4': ['43b07e6dbec99d52135c93e314b1051fab5436c1733fc1791b1269a6532f7d69', '1ca92be011395796174dfb55643effafa4a5b4255cec763436bbfb7939a2c312'],
+  'host-policy-5': ['254d6768c9ef6c5bcff809a03d3fcffd9dd2387a2708c1532a27b346096445e5', 'df8f2ab99381f415e38c31f92716ea28b9fa0a2048ae90fdfce72052bde23503'],
+  'host-policy-6': ['c3f8d567e3117ff275ecc236dc635fb92dfae4d88db49385aed37d863a2fcc52', 'da28f91d22a971bc1b547d96e9624be276c2f69c4d38677290f265a952de7829'],
+  'host-policy-7': ['0f9f3ed778fc1132f359b24b23db68f939f666ecfa6e6d2aa8787cd08bface3c', '0612a1012f43d8ea58246dd6add5e12ceb4eed61e57664cfad1ba19d2f6baec4'],
+  'host-policy-8': ['9953b19a876aeeecd9830cb48e73ae60c12a9ef7c142c3093938df1f90a74e08', '69369904ae4b9aa786f814a9d10a289f103339c504762ba583e9b0f96a2da216'],
+  'host-policy-9': ['4395af836ab63f4337aad7f827cd4037061ecdf5916a44e5eb84a7cb08e9e1b6', '6f75a91d7c30c7615e9b74dc4d4d85d5f211147de2d17fe32ccca0624914892f']
+});
 const ARCHIVED_TEXT_RULE = new WeakSet();
+// whether Gate 3 reads a loaded policy by the archived text rule
+export const archivedTextRule = (policy) => ARCHIVED_TEXT_RULE.has(policy);
 
 export function loadPolicy(path = DEFAULT_POLICY) {
   const p = readJsonFile(path, 'policy');
@@ -209,7 +267,8 @@ export function loadPolicy(path = DEFAULT_POLICY) {
   const root = policyRoot(path);
   const frozen = root !== dirname(resolve(path));
   validatePolicy(p, root, frozen);
-  if (frozen && ARCHIVED_REVISION.test(p['policy-revision'] ?? '') && p['verification-contracts'] === undefined) ARCHIVED_TEXT_RULE.add(p);
+  const rev = p['policy-revision'];
+  if (frozen && ARCHIVED_REVISION.test(rev ?? '') && p['verification-contracts'] === undefined && ARCHIVED_CONTENT_SHA256[rev].includes(sha256(canonicalJson(p)))) ARCHIVED_TEXT_RULE.add(p);
   return p;
 }
 
@@ -379,10 +438,12 @@ function validatePolicy(p, baseDir, frozen = false) {
 }
 
 // verification-contracts (Gate 3): for each verification name a category lists, how an acceptance check is known to run
-// it. A command contract is one or more alternatives, each an argv prefix and the exact expect; a check satisfies it when
-// its command is a plain argv (plainArgv) starting with an alternative's argv and its expect is that alternative's. A
-// review contract is satisfied by the required independent reviewer (reviewerFor), never by a check. Every key is
-// named, so a misspelt one is refused rather than ignored; a name with no contract blocks at Gate 3
+// it. A command contract is one or more alternatives, each an argv prefix, the exact expect and what may follow the
+// prefix (extra-args: "none", the argv exactly; "operands", words that are not options, so no flag can skip or narrow
+// the run; "any"); a check satisfies it when its command is a plain argv (plainArgv) that an alternative admits and its
+// expect is that alternative's. A review contract is satisfied by the required independent reviewer (reviewerFor),
+// never by a check. Every key is named, so a misspelt one is refused rather than ignored; a name with no contract
+// blocks at Gate 3
 function validateContracts(vc, categories, fail) {
   const at = 'verification-contracts';
   if (!vc || typeof vc !== 'object' || Array.isArray(vc)) fail(`${at} must be an object of verification names`);
@@ -403,16 +464,18 @@ function validateContracts(vc, categories, fail) {
     c['any-of'].forEach((alt, i) => {
       const ai = `${here}.any-of[${i}]`;
       if (!isObj(alt)) fail(`${ai} must be an object`);
-      if (extra(alt, ['argv', 'expect']).length) fail(`${ai}: unknown key ${extra(alt, ['argv', 'expect'])[0]}`);
+      if (extra(alt, ['argv', 'expect', 'extra-args']).length) fail(`${ai}: unknown key ${extra(alt, ['argv', 'expect', 'extra-args'])[0]}`);
       if (!Array.isArray(alt.argv) || alt.argv.length === 0 || !alt.argv.every(isStr)) fail(`${ai}.argv must be a non-empty array of non-empty strings`);
       if (!isStr(alt.expect)) fail(`${ai}.expect must be a non-empty string`);
+      if (!EXTRA_ARGS.includes(alt['extra-args'])) fail(`${ai}.extra-args must be "none", "operands", "one-or-more-operands" or "any"`);
     });
   }
 }
 
 // the argv a POSIX shell would run for `command`, or null when the shell would do more than run one argv: an unquoted
-// operator, redirection or grouping (; & | < > ( )), an expansion ($ or ` outside single quotes), a comment, a line
-// break or another control character, or an unterminated quote or escape. Words are split on spaces and tabs; quotes
+// operator, redirection or grouping (; & | < > ( )), an expansion ($ or ` outside single quotes; an unquoted pathname
+// pattern * ? [ ], brace { } or tilde ~, which bash expands before the program sees its argv: GPT review of #193), a
+// comment, a line break or another control character, or an unterminated quote or escape. Words are split on spaces and tabs; quotes
 // and backslashes are removed as the shell removes them. A command that is not one plain argv satisfies no contract:
 // `|| true` or `; echo` would decide the exit status its expect reports
 export function plainArgv(command) {
@@ -444,7 +507,7 @@ export function plainArgv(command) {
       if (i + 1 >= command.length) return null;
       word = (word ?? '') + command[i + 1];
       i += 1;
-    } else if (';&|<>()$`'.includes(ch) || (ch === '#' && word === null)) {
+    } else if (';&|<>()$`*?[]{}~'.includes(ch) || (ch === '#' && word === null)) {
       return null;
     } else {
       word = (word ?? '') + ch;
@@ -454,11 +517,27 @@ export function plainArgv(command) {
   return words.length ? words : null;
 }
 
-// whether an acceptance check satisfies a command contract
+// whether an acceptance check satisfies a command contract: its argv starts with an alternative's, what follows is what
+// the alternative admits, and its expect is the alternative's exactly. What may follow (GPT review of #193): nothing
+// ('none'), operands only ('operands'; an operand is a non-empty word that does not start with '-'), at least one operand and
+// operands only ('one-or-more-operands': a file checker given no file checks nothing, and node --check alone exits 0),
+// or anything ('any')
+const EXTRA_ARGS = ['none', 'operands', 'one-or-more-operands', 'any'];
+function admits(alt, argv) {
+  if (alt.argv.length > argv.length || !alt.argv.every((t, i) => argv[i] === t)) return false;
+  const rest = argv.slice(alt.argv.length);
+  const extra = alt['extra-args'];
+  if (extra === 'any') return true;
+  if (extra === 'none') return rest.length === 0;
+  return rest.every((w) => w !== '' && !w.startsWith('-')) && (extra === 'operands' || rest.length > 0);
+}
 function satisfies(check, contract) {
   const argv = plainArgv(check.command);
-  return Boolean(argv) && contract['any-of'].some((alt) => check.expect === alt.expect && alt.argv.length <= argv.length && alt.argv.every((t, i) => argv[i] === t));
+  return Boolean(argv) && contract['any-of'].some((alt) => check.expect === alt.expect && admits(alt, argv));
 }
+// how Gate 3 names an alternative no check satisfied
+const ALT_AFTER = { operands: ' then operands only (no option)', 'one-or-more-operands': ' then one or more operands (no option)', any: '' };
+const altText = (a) => `an argv ${a['extra-args'] === 'none' ? `${JSON.stringify(a.argv)} exactly` : `starting ${JSON.stringify(a.argv)}${ALT_AFTER[a['extra-args']]}`} and expect ${JSON.stringify(a.expect)}`;
 
 // the optional usage-windows block: when present it is required whole. Unknown is not allowed for a coefficient: a
 // window with no coefficient cannot be projected, so the lead declares one with its basis rather than gate blind
@@ -1137,7 +1216,7 @@ function gate3(ctx) {
       const c = Object.hasOwn(contracts, n) ? contracts[n] : null;
       if (!c) missing.push(`${n} (no verification contract in the policy)`);
       else if (c.kind === 'command' && !checks.some((k) => satisfies(k, c))) {
-        missing.push(`${n} (no acceptance check has ${c['any-of'].map((a) => `an argv starting ${JSON.stringify(a.argv)} and expect ${JSON.stringify(a.expect)}`).join(', or ')})`);
+        missing.push(`${n} (no acceptance check has ${c['any-of'].map(altText).join(', or ')})`);
       }
     }
   }

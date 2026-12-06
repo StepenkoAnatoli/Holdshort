@@ -82,6 +82,20 @@ function tmp() { return mkdtempSync(join(TMP_ROOT, 'sr-host-test-')); }
 // a copy of an archived revision (host-policy-1..9) is written where its frozen copy is, under <dir>/trace/policies/:
 // Gate 3 keeps the text rule those revisions were decided under only there (loadPolicy). Its typed references still
 // resolve against <dir> (policyRoot)
+// a changed copy of an archived revision is not that revision's frozen content, so Gate 3 reads it structurally (GPT
+// review of #193, finding 2). The tests that change one change something else, so the copy carries contracts that give
+// the request helpers' checks (run '<name>', expect 'pass') Gate 3's outcome under the text rule: a command contract per
+// name, a review contract per review name. Frozen content, and its feature-off form, is written as it is
+function policyJson(p) {
+  const digest = createHash('sha256').update(route.canonicalJson(p)).digest('hex');
+  const frozen = (route.ARCHIVED_CONTENT_SHA256[p['policy-revision']] ?? []).includes(digest);
+  if (!frozen && p['verification-contracts'] === undefined) {
+    const names = [...new Set(Object.values(p.categories).flatMap((c) => c.verification))];
+    p['verification-contracts'] = Object.fromEntries(names.map((n) => [n, /review/i.test(n) ? { kind: 'review' } : { kind: 'command', 'any-of': [{ argv: ['run', n], expect: 'pass', 'extra-args': 'none' }] }]));
+  }
+  return JSON.stringify(p, null, 2);
+}
+
 function archivedPath(dir, name = 'host-policy.json') {
   const d = join(dir, 'trace', 'policies');
   mkdirSync(d, { recursive: true });
@@ -93,7 +107,7 @@ const CLEAR = { redSuite: false, gateOff: false, researchGateFailing: false };
 const CLEAR_JSON = JSON.stringify(CLEAR);
 
 function checksFor(category) {
-  return POLICY.categories[category].verification.map((name) => ({ command: `run ${name}`, expect: 'pass' }));
+  return POLICY.categories[category].verification.map((name) => ({ command: `run '${name}'`, expect: 'pass' }));
 }
 
 function req(over = {}) {
@@ -110,7 +124,7 @@ function policyWith(mutate) {
   const p = JSON.parse(POLICY_TEXT);
   mutate(p);
   const path = archivedPath(tmp());
-  writeFileSync(path, JSON.stringify(p, null, 2));
+  writeFileSync(path, policyJson(p));
   return path;
 }
 
@@ -215,7 +229,12 @@ test('Gate 1: a credential-shaped value anywhere in the request denies every can
     [{ [SECRET['key-assignment']]: 'x' }, 'key-assignment at <key>'],
     // a data class and a category are scanned before Gate 1 prints either
     [{ dataClasses: [SECRET['generic-sk-key']] }, 'generic-sk-key at dataClasses[0]'],
-    [() => ({ ...req(), category: SECRET['openai-style-key'] }), 'openai-style-key, generic-sk-key at category']
+    [() => ({ ...req(), category: SECRET['openai-style-key'] }), 'openai-style-key, generic-sk-key at category'],
+    // GPT review of #193: what Python's re reads as whitespace (U+001C-U+001F, U+0085) or as i under (?i) (U+0130,
+    // U+0131) and JavaScript's did not
+    ...['\u001c', '\u001d', '\u001e', '\u001f', '\u0085'].map((ws, i) => [{ unit: `token${ws}=${'Ws'.repeat(6)}`, sources: [`docs/${i}.md`] }, 'key-assignment at unit']),
+    [{ objective: `ap\u0130_key = ${'Zq'.repeat(10)}` }, 'key-assignment at objective'],
+    [{ objective: `Author\u0131zation: Bearer ${'D4'.repeat(10)}` }, 'bearer-token at objective']
   ];
   for (const [over, where] of cases) {
     const d = computeDecision(typeof over === 'function' ? over() : req(over), policy, []);
@@ -257,6 +276,14 @@ test('Gate 1: decide never writes a credential-shaped value - the stored request
   assert.deepEqual(file.request.acceptanceChecks.slice(1), request.acceptanceChecks.slice(1), 'the rest is stored as given');
   assert.equal(file['inputs-sha256'], createHash('sha256').update(route.canonicalJson(file.request)).digest('hex'));
   assert.equal(file.decision.route, 'blocked');
+  // GPT review of #193: a value behind U+0085 (whitespace to Python's re) is denied and redacted too
+  const nel = req({ taskId: 'sec-5', objective: `token\u0085=${'Nl'.repeat(10)}` });
+  const rn = cli(['decide', writeJson(nel), '--trace', trace]);
+  assert.equal(rn.code, 0, rn.stderr);
+  assert.match(rn.stdout, /^Route: {13}blocked$/m);
+  const nelFile = readFileSync(join(trace, 'decisions', 'sec-5-1.json'), 'utf8');
+  assert.ok(!(rn.stdout + nelFile + readFileSync(join(trace, 'ledger.jsonl'), 'utf8')).includes('Nl'.repeat(10)), 'the value is nowhere');
+  assert.equal(JSON.parse(nelFile).request.objective, '[redacted: key-assignment]');
   // a request with no credential-shaped value is stored exactly as given (every decision before this rule)
   const clean = req({ taskId: 'sec-2' });
   assert.equal(cli(['decide', writeJson(clean), '--trace', trace]).code, 0);
@@ -287,7 +314,7 @@ test('Gate 1: a credential-shaped taskId, candidate id, difficultyTier or reques
 
 // the adapter is Node built-ins only, so it holds the patterns of tools/check_secrets.py as their Python sources and
 // translates them; this pins the sources to the module and the translation to Python's own matching
-test('Gate 1: the credential patterns are tools/check_secrets.py\'s - the same names and Python sources in the same order, and on a corpus of edge cases each matches exactly where Python\'s does', () => {
+test('Gate 1: the credential patterns are tools/check_secrets.py\'s - the same names and Python sources in the same order; on a corpus of edge cases each matches wherever Python\'s does, and beyond it only next to a non-ASCII letter or digit (listed)', () => {
   const py = (code, input = '') => {
     const r = spawnSync('python3', ['-I', '-c', code, join(HERE, '..', '..', 'tools')], { encoding: 'utf8', input });
     assert.equal(r.status, 0, `python3 is required for this check (CONTRIBUTING.md): ${r.error ?? r.stderr}`);
@@ -304,11 +331,66 @@ test('Gate 1: the credential patterns are tools/check_secrets.py\'s - the same n
     'sk-' + pad(24), 'sk-' + pad(23), 'ask-' + pad(30), 'é' + 'sk-' + pad(30), 'sk-' + pad(23, 'A') + '-é', 'sk-' + pad(30) + 'é', '_sk-' + pad(30),
     'sk-' + 'ant-' + pad(19), 'sk-' + 'ant-' + pad(20), 'sk-' + 'proj-' + pad(15), 'sk-' + 'proj-' + pad(16), 'ſecret=' + pad(12), 'toKen=' + pad(12),
     'authorization: bearer ' + pad(16), 'Authorization="Bearer ' + pad(15), "authorization' = 'BEARER  " + pad(20, 'a.b-'), 'Authorization: Basic ' + pad(20),
-    'password\n=\n' + pad(12), 'token=\u00a0' + pad(12), '١token=' + pad(12), 'token٢=' + pad(12), 'Ⅻsk-' + pad(30), 'api_key=' + pad(11) + 'é' + pad(3)
+    'password\n=\n' + pad(12), 'token=\u00a0' + pad(12), '١token=' + pad(12), 'token٢=' + pad(12), 'Ⅻsk-' + pad(30), 'api_key=' + pad(11) + 'é' + pad(3),
+    // GPT review of #193: Python's whitespace beyond JavaScript's, its (?i) i, and U+FEFF (whitespace to JavaScript only)
+    ...['\u001c', '\u001d', '\u001e', '\u001f', '\u0085', '\ufeff'].flatMap((ws) => [`token${ws}=${pad(12)}`, `authorization:${ws}bearer${ws}${pad(16)}`, `api_key=${ws}"${pad(12)}`]),
+    'ap\u0130_key=' + pad(12), 'AP\u0131KEY: ' + pad(12), 'author\u0130zation: bearer ' + pad(16), 'Author\u0131zation=bearer ' + pad(16),
+    '\u0130sk-' + pad(30), 'sk-' + pad(24) + '\u0131', 'tok\u0130n=' + pad(12), '\u2c00sk-' + pad(30), 'sk-' + pad(24, 'A') + '\u{1e030}'
   ];
   const got = corpus.map((s) => route.SECRET_PATTERNS.map((p) => p.re.test(s)));
   const pyGot = py(`${load}; print(json.dumps([[bool(p.search(s)) for _, p in P] for s in json.load(sys.stdin)]))`, JSON.stringify(corpus));
-  corpus.forEach((s, i) => assert.deepEqual(got[i], pyGot[i], JSON.stringify(s)));
+  // never less than Python: a credential check_secrets.py flags is flagged here
+  corpus.forEach((s, i) => pyGot[i].forEach((hit, k) => { if (hit) assert.ok(got[i][k], `${route.SECRET_PATTERNS[k].name} misses ${JSON.stringify(s)}`); }));
+  // beyond it only where a \b next to a non-ASCII letter or digit is read as a boundary (a Python of another Unicode
+  // version may read it so), or where U+FEFF separates, or an unassigned code point
+  const beyond = corpus.flatMap((s, i) => got[i].flatMap((hit, k) => (hit && !pyGot[i][k] ? [`${route.SECRET_PATTERNS[k].name} ${JSON.stringify(s)}`] : [])));
+  assert.deepEqual(beyond, [
+    `generic-sk-key ${JSON.stringify('é' + 'sk-' + pad(30))}`, `generic-sk-key ${JSON.stringify('sk-' + pad(30) + 'é')}`,
+    `key-assignment ${JSON.stringify('١token=' + pad(12))}`, `generic-sk-key ${JSON.stringify('Ⅻsk-' + pad(30))}`,
+    `key-assignment ${JSON.stringify('token\ufeff=' + pad(12))}`, `bearer-token ${JSON.stringify(`authorization:\ufeffbearer\ufeff${pad(16)}`)}`, `key-assignment ${JSON.stringify(`api_key=\ufeff"${pad(12)}`)}`,
+    `generic-sk-key ${JSON.stringify('\u0130sk-' + pad(30))}`, `generic-sk-key ${JSON.stringify('sk-' + pad(24) + '\u0131')}`,
+    `generic-sk-key ${JSON.stringify('\u2c00sk-' + pad(30))}`, `generic-sk-key ${JSON.stringify('sk-' + pad(24, 'A') + '\u{1e030}')}`
+  ]);
+});
+
+// GPT review of #193, finding 1: the translation is checked over every code point, not a corpus. Each piece a pattern is
+// built from (a class, \s, a letter under (?i)) matches every code point Python's re matches with it, and \b's word
+// characters lie between the adapter's sure and possible sets, so no Python of any Unicode version flags what this misses
+test('Gate 1: over every code point, each piece of each credential pattern matches wherever Python\'s re does (\\s, classes, (?i) letters), and Python\'s \\w lies between the adapter\'s sure and possible word characters', () => {
+  const pieces = new Set();
+  for (const { python } of route.SECRET_PATTERNS) {
+    const flags = python.startsWith('(?i)') ? '(?i)' : '';
+    const body = python.slice(flags.length);
+    for (const c of body.match(/\[(?:\\.|[^\]\\])*\]/g) ?? []) pieces.add(flags + c);
+    if (body.includes('\\s')) pieces.add(`${flags}\\s`);
+    for (const l of body.replace(/\[(?:\\.|[^\]\\])*\]/g, '').replace(/\\./g, '').match(/[A-Za-z]/g) ?? []) pieces.add(flags + l);
+  }
+  const list = [...pieces, '\\w'];
+  const code = `import re, json, sys
+chars = ''.join(chr(c) for c in range(0x110000) if not 0xD800 <= c <= 0xDFFF)
+print(json.dumps({p: [ord(m.group()) for m in re.finditer(p, chars)] for p in json.load(sys.stdin)}))`;
+  const r = spawnSync('python3', ['-I', '-c', code], { encoding: 'utf8', input: JSON.stringify(list), maxBuffer: 1 << 28 });
+  assert.equal(r.status, 0, `python3 is required for this check (CONTRIBUTING.md): ${r.error ?? r.stderr}`);
+  const py = JSON.parse(r.stdout);
+  let chars = '';
+  for (let c = 0; c < 0x110000; c += 1) if (c < 0xd800 || c > 0xdfff) chars += String.fromCodePoint(c);
+  const members = (re) => new Set([...chars.matchAll(new RegExp(re.source, `${re.flags}g`))].map((m) => m[0].codePointAt(0)));
+  const hex = (cs) => cs.slice(0, 8).map((c) => `U+${c.toString(16).toUpperCase().padStart(4, '0')}`).join(' ');
+  for (const piece of pieces) {
+    const js = members(route.pythonRegex(piece));
+    const missed = py[piece].filter((c) => !js.has(c));
+    assert.deepEqual(missed, [], `${piece}: Python matches ${hex(missed)}${missed.length > 8 ? ' ...' : ''}, the adapter does not`);
+  }
+  const sure = members(new RegExp(route.PY_WORD.sure, 'u'));
+  const maybe = members(new RegExp(route.PY_WORD.maybe, 'u'));
+  const w = new Set(py['\\w']);
+  assert.deepEqual([...sure].filter((c) => !w.has(c)), [], 'every sure word character is Python\'s');
+  assert.deepEqual(py['\\w'].filter((c) => !maybe.has(c)), [], 'every Python word character is a possible one');
+  assert.ok(pieces.size >= 10, [...pieces].join(' '));
+  // what is read with another meaning in JavaScript, or not checked above, is refused rather than translated
+  for (const bad of ['a.b', '^sk-', 'sk-$', '\\d{4}', '\\w+', '[^a]', '(?:a)', '[a[b]]', '[ab', 'a\\']) {
+    assert.throws(() => route.pythonRegex(bad), /^Error: credential pattern .* is not translated$/, bad);
+  }
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -388,14 +470,18 @@ test('S10/S15c: a missing required verification check blocks at Gate 3 before st
 // or a review contract (the required independent reviewer). A name with no contract blocks. These derivatives of
 // host-policy-1 are written outside trace/policies/, so the archived text rule does not apply to them
 const CONTRACTS = {
-  typecheck: { kind: 'command', 'any-of': [{ argv: ['npm', 'run', 'typecheck'], expect: 'exit 0' }, { argv: ['node', '--check'], expect: 'exit 0' }] },
-  lint: { kind: 'command', 'any-of': [{ argv: ['npx', 'eslint'], expect: 'exit 0' }] },
-  'unit tests red-first': { kind: 'command', 'any-of': [{ argv: ['node', '--test'], expect: 'red before the change, exit 0 after' }] },
-  'full-suite comparison vs baseline': { kind: 'command', 'any-of': [{ argv: ['python3', 'tools/run_regression.py'], expect: 'REGRESSION GATE: all checks PASS' }] },
+  typecheck: { kind: 'command', 'any-of': [{ argv: ['npm', 'run', 'typecheck'], expect: 'exit 0', 'extra-args': 'any' }, { argv: ['node', '--check'], expect: 'exit 0', 'extra-args': 'operands' }] },
+  lint: { kind: 'command', 'any-of': [{ argv: ['npx', 'eslint'], expect: 'exit 0', 'extra-args': 'operands' }] },
+  'unit tests red-first': { kind: 'command', 'any-of': [{ argv: ['node', '--test'], expect: 'red before the change, exit 0 after', 'extra-args': 'operands' }] },
+  'full-suite comparison vs baseline': { kind: 'command', 'any-of': [{ argv: ['python3', 'tools/run_regression.py'], expect: 'REGRESSION GATE: all checks PASS', 'extra-args': 'none' }] },
   'refute-first review': { kind: 'review' },
   'fresh re-review': { kind: 'review' },
-  'red-first pin per finding': { kind: 'command', 'any-of': [{ argv: ['node', '--test'], expect: 'each new test red before its fix, exit 0 after' }] }
+  'red-first pin per finding': { kind: 'command', 'any-of': [{ argv: ['node', '--test'], expect: 'each new test red before its fix, exit 0 after', 'extra-args': 'operands' }] }
 };
+// how Gate 3 names an alternative a check did not satisfy
+const ALT_AFTER = { operands: ' then operands only (no option)', 'one-or-more-operands': ' then one or more operands (no option)', any: '' };
+const altText = (a) => `an argv ${a['extra-args'] === 'none' ? `${JSON.stringify(a.argv)} exactly` : `starting ${JSON.stringify(a.argv)}${ALT_AFTER[a['extra-args']]}`} and expect ${JSON.stringify(a.expect)}`;
+const missingText = (name, c) => `${name} (no acceptance check has ${c['any-of'].map(altText).join(', or ')})`;
 function contractPolicyPath(mutate = () => {}) {
   const p = JSON.parse(POLICY_TEXT);
   p['verification-contracts'] = structuredClone(CONTRACTS);
@@ -408,9 +494,9 @@ function contractPolicyPath(mutate = () => {}) {
 function contractChecks(policy, category) {
   const contracts = policy['verification-contracts'];
   return policy.categories[category].verification.filter((n) => contracts[n]?.kind === 'command')
-    .map((n) => ({ command: contracts[n]['any-of'][0].argv.join(' '), expect: contracts[n]['any-of'][0].expect }));
+    .map((n) => contracts[n]['any-of'][0]).map((a) => ({ command: a.argv.join(' ') + (a['extra-args'] === 'one-or-more-operands' ? ' a.test.mjs' : ''), expect: a.expect }));
 }
-const TYPECHECK_MISSING = 'verification prerequisite missing: typecheck (no acceptance check has an argv starting ["npm","run","typecheck"] and expect "exit 0", or an argv starting ["node","--check"] and expect "exit 0") (blocked before start)';
+const TYPECHECK_MISSING = 'verification prerequisite missing: typecheck (no acceptance check has an argv starting ["npm","run","typecheck"] and expect "exit 0", or an argv starting ["node","--check"] then operands only (no option) and expect "exit 0") (blocked before start)';
 
 test('Gate 3 (structural): a check satisfies a name only as a plain argv starting with its contract\'s prefix and with its exact expect - text that names it does not ("echo unittest" satisfied unittest)', () => {
   const policy = loadPolicy(contractPolicyPath());
@@ -442,8 +528,15 @@ test('Gate 3 (structural): a check satisfies a name only as a plain argv startin
     'npm run typecheck > /dev/null', 'npm run typecheck 2>&1', 'npm run typecheck < x', 'npm run typecheck &', 'npm run typecheck $(true)',
     'npm run typecheck `true`', 'npm run typecheck "$X"', 'npm run typecheck "`x`"', 'npm run typecheck $X', '(npm run typecheck)',
     'npm run typecheck\nrm -rf x', 'npm run typecheck\r', '# npm run typecheck', "npm run 'typecheck", 'npm run "typecheck', 'npm run typecheck \\',
-    'npm run typecheck\u0000', 'npm\u00a0run typecheck']) {
+    'npm run typecheck\u0000', 'npm\u00a0run typecheck',
+    // GPT review of #193, finding 3: pathname, brace and tilde expansion change the argv the program receives
+    'npm run typecheck *.ts', 'npm run typecheck src/?.ts', 'npm run typecheck [ab].ts', 'npm run typecheck a]', 'npm run typecheck {a,b}.ts',
+    'npm run typecheck {x..y}', 'npm run typecheck a}', 'npm run typecheck ~/x', 'npm run typecheck ~', 'npm run typecheck --dir=~/x', 'npm run typecheck "a"*']) {
     blocked({ command: cmd, expect: 'exit 0' }, 'not a plain argv');
+  }
+  // quoted or escaped, those characters are literal
+  for (const cmd of ["npm run typecheck '*.ts'", 'npm run typecheck "src/?.ts"', 'npm run typecheck \\[ab\\].ts', "npm run typecheck '{a,b}'", 'npm run typecheck "~/x"', 'npm run typecheck \\~']) {
+    passes({ command: cmd, expect: 'exit 0' }, 'quoted or escaped expansion characters');
   }
   // quoting, escapes, extra spaces and tabs and arguments after the prefix are the same argv
   passes({ command: 'npm run typecheck', expect: 'exit 0' }, 'the prefix');
@@ -452,6 +545,26 @@ test('Gate 3 (structural): a check satisfies a name only as a plain argv startin
   passes({ command: 'npm run typecheck \'a;b|c>d$e`f\' "g;h" i\\;j', expect: 'exit 0' }, 'operators quoted or escaped are literal');
   passes({ command: 'npm run typecheck x#y', expect: 'exit 0' }, 'a # inside a word');
   passes({ command: 'node --check hosts/claude-code/route.mjs', expect: 'exit 0' }, 'the second alternative');
+  // GPT review of #193, finding 4: each alternative says what may follow its argv - nothing ('none'), operands only, no
+  // option ('operands'), or anything ('any'); an option that skips or narrows the run (--if-present, a name filter)
+  // satisfies nothing where the contract allows none
+  const strictTc = loadPolicy(contractPolicyPath((p) => { p['verification-contracts'].typecheck['any-of'] = [{ argv: ['npm', 'run', 'typecheck'], expect: 'exit 0', 'extra-args': 'none' }, { argv: ['node', '--check'], expect: 'exit 0', 'extra-args': 'operands' }]; }));
+  const tc = (command) => computeDecision(req({ category: 'build-core', acceptanceChecks: [{ command, expect: 'exit 0' }, ...good.slice(1)] }), strictTc, []);
+  for (const c of ['npm run typecheck', ' npm  run typecheck ', "'npm' run typecheck", 'node --check a.mjs b.mjs', 'node --check']) assert.equal(tc(c).route, 'delegate', c);
+  for (const c of ['npm run typecheck --if-present', 'npm run typecheck x', 'npm run typecheck -- --x', 'node --check --eval x', 'node --check a.mjs -e x', 'node --check -- a.mjs', "node --check '-x'", 'node --check a.mjs -']) {
+    const d = tc(c);
+    assert.equal(d.route, 'blocked', c);
+    assert.equal(d.candidates['cc-opus-high'].reason, 'verification prerequisite missing: typecheck (no acceptance check has an argv ["npm","run","typecheck"] exactly and expect "exit 0", or an argv starting ["node","--check"] then operands only (no option) and expect "exit 0") (blocked before start)', c);
+  }
+  // 'one-or-more-operands': the same, and at least one operand (node --check with no file exits 0 having checked nothing)
+  const fileTc = loadPolicy(contractPolicyPath((p) => { p['verification-contracts'].typecheck['any-of'] = [{ argv: ['node', '--check'], expect: 'exit 0', 'extra-args': 'one-or-more-operands' }]; }));
+  const ftc = (command) => computeDecision(req({ category: 'build-core', acceptanceChecks: [{ command, expect: 'exit 0' }, ...good.slice(1)] }), fileTc, []);
+  for (const c of ['node --check a.mjs', 'node --check a.mjs b.mjs', "node --check 'a b.mjs'"]) assert.equal(ftc(c).route, 'delegate', c);
+  for (const c of ['node --check', ' node  --check ', 'node --check -e x', 'node --check a.mjs --x', "node --check ''", "node --check a.mjs ''", 'node --check -']) {
+    const d = ftc(c);
+    assert.equal(d.route, 'blocked', c);
+    assert.equal(d.candidates['cc-opus-high'].reason, 'verification prerequisite missing: typecheck (no acceptance check has an argv starting ["node","--check"] then one or more operands (no option) and expect "exit 0") (blocked before start)', c);
+  }
   // a review contract is satisfied by the required reviewer, never by a check
   assert.ok(good.every((c) => !/review/i.test(c.command + c.expect)));
   const noReviewer = loadPolicy(contractPolicyPath((p) => { for (const x of p.profiles) x['qualified-for'] = x['qualified-for'].filter((c) => c !== 'review'); }));
@@ -484,28 +597,58 @@ test('Gate 3 (structural): a name with no contract blocks, whatever the checks s
   assert.equal(e.candidates['cc-opus-high'].reason, 'verification prerequisite missing: category build-ui names no verification (blocked before start)');
 });
 
-test('Gate 3: the text rule is kept only for an archived revision (host-policy-1..9) loaded as its frozen copy under trace/policies/ with no contracts - the same bytes elsewhere, or under a later revision there, are structural', () => {
-  const at = (dir, p) => {
-    mkdirSync(dir, { recursive: true });
-    const path = join(dir, 'host-policy.json');
-    writeFileSync(path, JSON.stringify(p, null, 2));
+test('Gate 3: the text rule is kept only for the content of an archived revision (host-policy-1..9, as frozen, or with its usage-windows block removed) loaded under trace/policies/ - a relabelled or edited copy there, the same content elsewhere, a later revision or contracts are structural', () => {
+  // beside a copy of the committed store (LIVE_OFF_DIR), where revision 6 on resolves its typed references
+  const dir = () => join(LIVE_OFF_DIR, 'trace', 'policies');
+  let k = 0;
+  const at = (d, p, name = 'host-policy.json') => {
+    mkdirSync(d, { recursive: true });
+    const path = join(d, `tr${k += 1}-${name}`);
+    writeFileSync(path, typeof p === 'string' ? p : JSON.stringify(p, null, 2));
     return loadPolicy(path);
   };
-  const base = JSON.parse(POLICY_TEXT);
-  // host-policy-1 names the upstream block smartrouter, which ADR-0003 allows only revisions 1-5 (and 6 frozen)
-  const as = (rev) => { const { smartrouter, ...rest } = base; return { ...rest, holdshort: smartrouter, 'policy-revision': rev }; };
-  const textual = req({ category: 'build-core' });   // checksFor: 'run <name>' / 'pass'
+  const frozen = (n) => readFileSync(join(HERE, 'trace', 'policies', `host-policy-${n}.json`), 'utf8');
+  const off = (n) => { const { 'usage-windows': _, ...rest } = JSON.parse(frozen(n)); return rest; };
+  // every archived revision's frozen bytes, its feature-off form, and the same content reformatted keep the text rule
+  for (let n = 1; n <= 9; n += 1) {
+    assert.ok(route.archivedTextRule(at(dir(), frozen(n))), `host-policy-${n} as frozen`);
+    assert.ok(route.archivedTextRule(at(dir(), off(n), `host-policy-${n}-off.json`)), `host-policy-${n} without usage-windows`);
+    const reordered = Object.fromEntries(Object.entries(JSON.parse(frozen(n))).reverse());
+    assert.ok(route.archivedTextRule(at(dir(), JSON.stringify(reordered))), `host-policy-${n} reformatted`);
+  }
+  // and it decides by text: the request helpers' 'run <name>' checks pass Gate 3 on host-policy-1
+  const textual = req({ category: 'build-core' });
   const routeOf = (policy) => computeDecision(textual, policy, []).route;
-  assert.equal(routeOf(at(join(tmp(), 'trace', 'policies'), base)), 'delegate', 'host-policy-1 as its frozen copy: the text rule');
-  for (const n of [2, 5, 9]) assert.equal(routeOf(at(join(tmp(), 'trace', 'policies'), n < 6 ? { ...base, 'policy-revision': `host-policy-${n}` } : as(`host-policy-${n}`))), 'delegate', `host-policy-${n}`);
-  assert.equal(routeOf(at(tmp(), base)), 'blocked', 'the same bytes outside trace/policies/');
-  assert.equal(routeOf(at(join(tmp(), 'policies'), base)), 'blocked', 'a policies/ folder not under trace/');
-  assert.equal(routeOf(at(join(tmp(), 'trace', 'policies'), as('host-policy-10'))), 'blocked', 'a later revision');
-  assert.equal(routeOf(at(join(tmp(), 'trace', 'policies'), as('host-policy-09'))), 'blocked', 'not an archived revision');
-  // a frozen copy that has contracts is read by them
-  const withContracts = at(join(tmp(), 'trace', 'policies'), { ...base, 'verification-contracts': CONTRACTS });
+  assert.equal(routeOf(at(dir(), off(1))), 'delegate');
+  // GPT review of #193, finding 2: a policy placed under trace/policies/ with an archived revision's label but other
+  // content (here revision 9 with one economics constant changed, or revision 1 relabelled) is read structurally
+  const rogue = JSON.parse(frozen(9));
+  rogue.economics['direct-max-tokens'] += 1;
+  for (const [p, why] of [[rogue, 'edited revision 9'], [{ ...off(1), 'policy-revision': 'host-policy-2' }, 'revision 1 relabelled 2'], [{ ...off(1), _comment: 'x' }, 'one comment changed']]) {
+    const policy = at(dir(), p, 'host-policy-rogue.json');
+    assert.ok(!route.archivedTextRule(policy), why);
+  }
+  assert.equal(routeOf(at(dir(), { ...off(1), _comment: 'x' })), 'blocked', 'a changed copy of revision 1 decides structurally');
+  // a symbolic link under trace/policies/ is read for the content it reaches
+  const real = join(tmp(), 'elsewhere.json');
+  writeFileSync(real, JSON.stringify(rogue));
+  const d = dir();
+  mkdirSync(d, { recursive: true });
+  const link = join(d, `tr-link-${k += 1}.json`);
+  symlinkSync(real, link);
+  assert.ok(!route.archivedTextRule(loadPolicy(link)), 'a link to edited content');
+  writeFileSync(real, frozen(9));
+  assert.ok(route.archivedTextRule(loadPolicy(link)), 'a link to the frozen content');
+  // the same content outside trace/policies/, a later revision, a revision that is not archived, or contracts: structural
+  assert.ok(!route.archivedTextRule(at(tmp(), off(1))), 'the same content outside trace/policies/');
+  assert.ok(!route.archivedTextRule(at(join(tmp(), 'policies'), off(1))), 'a policies/ folder not under trace/');
+  for (const rev of ['host-policy-10', 'host-policy-09']) assert.ok(!route.archivedTextRule(at(dir(), { ...JSON.parse(frozen(9)), 'policy-revision': rev })), rev);
+  const withContracts = at(dir(), { ...off(1), 'verification-contracts': CONTRACTS });
+  assert.ok(!route.archivedTextRule(withContracts));
   assert.equal(routeOf(withContracts), 'blocked');
   assert.equal(computeDecision(req({ category: 'build-core', acceptanceChecks: contractChecks(withContracts, 'build-core') }), withContracts, []).route, 'delegate');
+  // the live policy is never archived
+  assert.ok(!route.archivedTextRule(loadPolicy(COMMITTED_POLICY_PATH)));
 });
 
 test('Gate 3: verification-contracts is validated at load - an object of names the categories use, each a command contract (any-of: argv prefix, expect) or a review contract, nothing else (exit 2)', () => {
@@ -528,6 +671,10 @@ test('Gate 3: verification-contracts is validated at load - an object of names t
   bad(lint({ kind: 'command', 'any-of': [{ argv: ['npx'], expect: '' }] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\]\.expect must be a non-empty string$/);
   bad(lint({ kind: 'command', 'any-of': [{ argv: ['npx'], expect: 'exit 0', exact: true }] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\]: unknown key exact$/);
   bad(lint({ kind: 'command', 'any-of': ['npx eslint'] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\] must be an object$/);
+  // GPT review of #193, finding 4: what may follow the argv is always stated
+  for (const v of [undefined, null, '', 'all', 'paths', 'one-or-more', 1]) {
+    bad(lint({ kind: 'command', 'any-of': [{ argv: ['npx', 'eslint'], expect: 'exit 0', ...(v === undefined ? {} : { 'extra-args': v }) }] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\]\.extra-args must be "none", "operands", "one-or-more-operands" or "any"$/);
+  }
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -1860,7 +2007,7 @@ function policyWithUsage(mutate) {
   const p = JSON.parse(JSON.stringify(USAGE_POLICY));
   mutate(p['usage-windows']);
   const path = archivedPath(tmp());
-  writeFileSync(path, JSON.stringify(p, null, 2));
+  writeFileSync(path, policyJson(p));
   return path;
 }
 
@@ -2123,7 +2270,7 @@ const hp2PolicyWith = (mutate) => {
   const p = JSON.parse(readFileSync(HP2_OFF_PATH, 'utf8'));
   mutate(p);
   const path = archivedPath(tmp());
-  writeFileSync(path, JSON.stringify(p, null, 2));
+  writeFileSync(path, policyJson(p));
   return path;
 };
 // the host-policy-3 fixture's feature-off derivative (R1(a)), for the host-policy-3 assertions; written only when the
@@ -2134,7 +2281,7 @@ const hp3PolicyWith = (mutate) => {
   const p = JSON.parse(readFileSync(HP3_OFF_PATH, 'utf8'));
   mutate(p);
   const path = archivedPath(tmp());
-  writeFileSync(path, JSON.stringify(p, null, 2));
+  writeFileSync(path, policyJson(p));
   return path;
 };
 // the host-policy-4 fixture's feature-off derivative (R1(a)), for the host-policy-4 assertions; written only when the
@@ -2319,7 +2466,7 @@ test('host-policy-2 routing: review and fix still route to cc-opus-high, with th
 test('host-policy-2 routing: a pin-tests request routes to cc-haiku-low at the output-rate bound $0.06 (no reviewer); equal bounds rank the lower effort first', () => {
   const live = loadPolicy(HP2_OFF_PATH);
   // req() draws its checks from the base fixture, which has no pin-tests: the live category's checks are named here
-  const pinReq = () => ({ ...req(), category: 'pin-tests', acceptanceChecks: live.categories['pin-tests'].verification.map((name) => ({ command: `run ${name}`, expect: 'pass' })) });
+  const pinReq = () => ({ ...req(), category: 'pin-tests', acceptanceChecks: live.categories['pin-tests'].verification.map((name) => ({ command: `run '${name}'`, expect: 'pass' })) });
   const d = computeDecision(pinReq(), live, []);
   assert.equal(d.route, 'delegate');
   assert.equal(d.profile, 'cc-haiku-low');
@@ -2495,7 +2642,7 @@ const HP3_TABLE = {
   'cc-fable-max': { new: [], headroom: 230000 }
 };
 const HP3_REVIEWER = 'host-declared (lead) from calibration-1 and calibration-2 grades';
-const reqFor = (policy, category, over = {}) => ({ ...req(over), category, acceptanceChecks: policy.categories[category].verification.map((name) => ({ command: `run ${name}`, expect: 'pass' })) });
+const reqFor = (policy, category, over = {}) => ({ ...req(over), category, acceptanceChecks: policy.categories[category].verification.map((name) => ({ command: `run '${name}'`, expect: 'pass' })) });
 
 test('fixture: trace/policies/host-policy-2.json is the pre-revision policy, byte-identical to the policy the sr-policy-3 decisions were bound to', () => {
   assert.ok(existsSync(HP2_POLICY_PATH), 'the host-policy-2 fixture exists');
@@ -3294,7 +3441,7 @@ const hp4PolicyWith = (mutate) => {
   const p = JSON.parse(readFileSync(HP4_OFF_PATH, 'utf8'));
   mutate(p);
   const path = archivedPath(tmp());
-  writeFileSync(path, JSON.stringify(p, null, 2));
+  writeFileSync(path, policyJson(p));
   return path;
 };
 const enforce = (p) => { p['difficulty-tiers'] = 'enforced'; };
@@ -3974,7 +4121,7 @@ function refPolicy(mutate, dir = null) {
   mutate(p);
   refN += 1;
   const path = dir ? join(dir, `host-policy-ref-${refN}.json`) : archivedPath(REF_STORE, `host-policy-ref-${refN}.json`);
-  writeFileSync(path, JSON.stringify(p, null, 2));
+  writeFileSync(path, policyJson(p));
   return path;
 }
 const withLine = (id, line, dir) => refPolicy((p) => { profileOf(p, id).evidence.push(line); }, dir);
@@ -4347,7 +4494,7 @@ test('host-policy-6: every calibration-derived entry is supported by its own PAS
     const p = JSON.parse(readFileSync(HP6_OFF_PATH, 'utf8'));
     mutate(p);
     const path = archivedPath(LIVE_OFF_DIR, `host-policy-hp6-${refN += 1}.json`);
-    writeFileSync(path, JSON.stringify(p, null, 2));
+    writeFileSync(path, policyJson(p));
     return path;
   };
   assert.ok(loadPolicy(HP6_OFF_PATH));
@@ -4880,7 +5027,7 @@ test('G3: the grade entry form is unchanged - a policy may cite calibration-5: b
     pr.evidence.push(...entries);
     pr['qualified-for'].push(qual);
     const path = archivedPath(LIVE_OFF_DIR, `host-policy-g3-${refN += 1}.json`);
-    writeFileSync(path, JSON.stringify(p, null, 2));
+    writeFileSync(path, policyJson(p));
     return path;
   };
   assert.ok(loadPolicy(with_(['calibration-5: build-core PASS (n=1)'], 'build-core')));
@@ -5134,7 +5281,7 @@ test('host-policy-8 (H3): the qualified-for changes are exactly the normal- and 
     const p = JSON.parse(readFileSync(HP8_OFF_PATH, 'utf8'));
     profileOf(p, id).evidence = profileOf(p, id).evidence.filter((e) => e !== `calibration-${n}: ${entry} PASS (n=1)`);
     const path = archivedPath(LIVE_OFF_DIR, `host-policy-hp8-${refN += 1}.json`);
-    writeFileSync(path, JSON.stringify(p, null, 2));
+    writeFileSync(path, policyJson(p));
     exit2(() => loadPolicy(path), unsupported(id, entry, entry, 'T1'));
   }
   // withheld: each high-risk (category, tier) run 4 graded holds one pass for the profile, and the profile does not hold
@@ -5189,7 +5336,7 @@ test('host-policy-8 routing: build-tests, research-collect and docs-mechanical d
   const hp7 = loadPolicy(HP7_OFF_PATH);
   // the ratified revision 8 (before A1), feature-off, beside the store copy as the live derivative is
   const hp8rPath = archivedPath(LIVE_OFF_DIR, 'host-policy-8-ratified-off.json');
-  writeFileSync(hp8rPath, featureOff(JSON.parse(unamendA1(readFileSync(HP8_POLICY_PATH, 'utf8')))));
+  writeFileSync(hp8rPath, policyJson(JSON.parse(featureOff(JSON.parse(unamendA1(readFileSync(HP8_POLICY_PATH, 'utf8')))))));
   const hp8r = loadPolicy(hp8rPath);
   const decideOnP = (policy, category, over) => computeDecision(reqFor(policy, category, over), policy, []);
   const pick = (d) => [d.route, d.profile, d['review-profile'], d['difficulty-tier'], d['all-in-bound-usd']];
@@ -5528,7 +5675,7 @@ test('host-policy-9 (I3): medium\'s and high\'s qualified-for fail validation wi
     const p = JSON.parse(readFileSync(HP9_OFF_PATH, 'utf8'));
     profileOf(p, id).evidence = profileOf(p, id).evidence.filter((e) => !fiveTwoLine(e));
     const path = archivedPath(LIVE_OFF_DIR, `host-policy-hp9-${refN += 1}.json`);
-    writeFileSync(path, JSON.stringify(p, null, 2));
+    writeFileSync(path, policyJson(p));
     exit2(() => loadPolicy(path), unsupported(id, 'fix', 'fix', 'T1'));
     // without only calibration-9's or only calibration-10's lines the entry still validates (the validator counts no
     // passes; the two-pass rule is the lead's), so the pin is on the 5-2 lines as a whole
@@ -5771,13 +5918,15 @@ test('README: Fable re-bind on claude-fable-5-2 (host-policy-9) - the runs, 5-1 
 const HP9_SHA256 = '82f58ce602bb09ea6ce05494fa660df4883607015e5540719dba390561eb6a3d';
 // the draft the owner ratifies: a command contract per name with a clear command, a review contract per review name
 const HP10_TESTS = [['npx', 'vitest', 'run'], ['node', '--test'], ['python3', '-m', 'unittest']];
-const hp10Tests = (expect) => ({ kind: 'command', 'any-of': HP10_TESTS.map((argv) => ({ argv, expect })) });
+// a unit's test run names its test files (operands, no option: a name filter, --test-only or --passWithNoTests could run
+// none); the full suite is the runner alone, nothing after it (GPT review of #193, finding 4)
+const hp10Tests = (expect, extra = 'one-or-more-operands') => ({ kind: 'command', 'any-of': HP10_TESTS.map((argv) => ({ argv, expect, 'extra-args': extra })) });
 const HP10_CONTRACTS = {
-  typecheck: { kind: 'command', 'any-of': [{ argv: ['npm', 'run', 'typecheck'], expect: 'exit 0' }, { argv: ['node', '--check'], expect: 'exit 0' }, { argv: ['python3', '-m', 'py_compile'], expect: 'exit 0' }] },
-  lint: { kind: 'command', 'any-of': [{ argv: ['npm', 'run', 'lint'], expect: 'exit 0' }, { argv: ['npx', 'eslint'], expect: 'exit 0' }, { argv: ['python3', 'tools/check_secrets.py'], expect: 'exit 0' }] },
+  typecheck: { kind: 'command', 'any-of': [{ argv: ['npm', 'run', 'typecheck'], expect: 'exit 0', 'extra-args': 'none' }, { argv: ['node', '--check'], expect: 'exit 0', 'extra-args': 'one-or-more-operands' }, { argv: ['python3', '-m', 'py_compile'], expect: 'exit 0', 'extra-args': 'one-or-more-operands' }] },
+  lint: { kind: 'command', 'any-of': [{ argv: ['npm', 'run', 'lint'], expect: 'exit 0', 'extra-args': 'none' }, { argv: ['npx', 'eslint'], expect: 'exit 0', 'extra-args': 'one-or-more-operands' }, { argv: ['python3', 'tools/check_secrets.py'], expect: 'exit 0', 'extra-args': 'none' }] },
   'unit tests red-first': hp10Tests('red before the change, exit 0 after'),
   'the new tests green, guard-removal proofs': hp10Tests('exit 0; each guard removal turns a new test red'),
-  'full-suite comparison vs baseline': { kind: 'command', 'any-of': [{ argv: ['python3', 'tools/run_regression.py'], expect: 'REGRESSION GATE: all checks PASS' }, ...hp10Tests('no test that passed on the baseline fails')['any-of']] },
+  'full-suite comparison vs baseline': { kind: 'command', 'any-of': [{ argv: ['python3', 'tools/run_regression.py'], expect: 'REGRESSION GATE: all checks PASS', 'extra-args': 'none' }, ...hp10Tests('no test that passed on the baseline fails', 'none')['any-of']] },
   'refute-first review': { kind: 'review' },
   'red-first pin per finding': hp10Tests('each new test red before its fix, exit 0 after'),
   'fresh re-review': { kind: 'review' },
@@ -5865,7 +6014,7 @@ test('host-policy-10 routing: a sweep of revision 9 against revision 10 (every c
   assert.ok(compared > 10000, `${compared} requests swept`);
   // the stored build request as written: Gate 3 names each command contract it misses, with every alternative
   const stored = computeDecision(STORED_BUILD.request, live, []);
-  const missing = (n) => `${n} (no acceptance check has ${HP10_CONTRACTS[n]['any-of'].map((x) => `an argv starting ${JSON.stringify(x.argv)} and expect ${JSON.stringify(x.expect)}`).join(', or ')})`;
+  const missing = (n) => missingText(n, HP10_CONTRACTS[n]);
   assert.equal(stored.candidates['cc-opus-high'].reason, `verification prerequisite missing: ${['typecheck', 'lint', 'unit tests red-first', 'full-suite comparison vs baseline'].map(missing).join(', ')} (blocked before start)`);
   // the CLI records the revision
   const decided = cliDecide({ ...reqFor(live, 'fix', { taskId: 'hp10-fix', difficultyTier: 'T1' }), acceptanceChecks: contractChecks(live, 'fix') }, LIVE_OFF_PATH);
@@ -5883,8 +6032,34 @@ test('host-policy-10 contracts: what satisfies them - a plain argv starting with
   for (const [command, e] of [
     ['echo node --test', expect], ['node --test || true', expect], ['node --test; true', expect], ['node --test > /dev/null', expect],
     ['NODE_OPTIONS=x node --test', expect], ['npx node --test', expect], ['node --check', expect], ['node  --test-only', expect],
-    ['node --test $(ls)', expect], ['red-first pin per finding', expect], ['node --test', 'exit 0'], ['node --test', `${expect} `]
+    ['node --test $(ls)', expect], ['red-first pin per finding', expect], ['node --test', 'exit 0'], ['node --test', `${expect} `],
+    // GPT review of #193, finding 4: an option that narrows or empties the run
+    ["node --test --test-name-pattern='^NEVER_MATCH$'", expect], ['node --test --test-only a.test.mjs', expect], ['npx vitest run -t never', expect],
+    ['npx vitest run --passWithNoTests', expect], ['python3 -m unittest -k never', expect], ['node --test a.test.mjs --test-skip-pattern=x', expect],
+    // a new test is named: the runner alone runs whatever it discovers, and node --test in a folder with no test file exits 0
+    ['node --test', expect], ['npx vitest run', expect], ['python3 -m unittest', expect], ["node --test ''", expect]
   ]) assert.equal(pin({ command, expect: e }), 'blocked', `${command} / ${e}`);
+  // the full suite is the runner with nothing after it
+  const [pinCheck, suite] = contractChecks(live, 'fix');
+  const full = (command, e = suite.expect) => computeDecision(req({ category: 'fix', difficultyTier: 'T1', acceptanceChecks: [pinCheck, { command, expect: e }] }), live, []).route;
+  assert.deepEqual([full('python3 tools/run_regression.py'), full('npx vitest run', 'no test that passed on the baseline fails'), full('node --test', 'no test that passed on the baseline fails')], ['delegate', 'delegate', 'delegate']);
+  for (const [command, e] of [['python3 tools/run_regression.py --only x', suite.expect], ['npx vitest run tests/a.test.ts', 'no test that passed on the baseline fails'], ['node --test a.test.mjs', 'no test that passed on the baseline fails']]) {
+    assert.equal(full(command, e), 'blocked', command);
+  }
+  // typecheck and lint by script: the script alone (npm run typecheck --if-present exits 0 when there is no script)
+  const build = contractChecks(live, 'build-ui');
+  const tcLive = (command) => computeDecision(req({ category: 'build-ui', acceptanceChecks: [{ command, expect: 'exit 0' }, ...build.slice(1)] }), live, []);
+  assert.equal(tcLive('npm run typecheck').route, 'delegate');
+  assert.equal(tcLive('npm run typecheck --if-present').route, 'blocked');
+  assert.equal(tcLive('node --check --eval 1').route, 'blocked');
+  // a file checker with no file checks nothing (node --check alone exits 0): node --check, python3 -m py_compile and npx
+  // eslint need an operand
+  for (const c of ['node --check hosts/claude-code/route.mjs', 'python3 -m py_compile tools/check_secrets.py', 'node --check a.mjs b.mjs']) assert.equal(tcLive(c).route, 'delegate', c);
+  for (const c of ['node --check', 'python3 -m py_compile', 'node --check -']) assert.equal(tcLive(c).route, 'blocked', c);
+  const lintLive = (command) => computeDecision(req({ category: 'build-ui', acceptanceChecks: [build[0], { command, expect: 'exit 0' }, ...build.slice(2)] }), live, []).route;
+  assert.equal(live.categories['build-ui'].verification[1], 'lint');
+  for (const c of ['npx eslint .', 'npx eslint hosts/claude-code/route.mjs', 'npm run lint', 'python3 tools/check_secrets.py']) assert.equal(lintLive(c), 'delegate', c);
+  for (const c of ['npx eslint', 'npx eslint --max-warnings=999 .', 'npm run lint --if-present', 'python3 tools/check_secrets.py x']) assert.equal(lintLive(c), 'blocked', c);
 });
 
 test('README: Verification contracts (host-policy-10) - the old text match and why, the contract format, the contracts table matching the live policy, the uncontracted names and the four blocked categories, the frozen-copy rule, the routing consequence, J1-J5; the Gate 1 and Gate 3 rows; policy findings (host-policy-10); the fixture row; the current revision', () => {
@@ -5898,33 +6073,37 @@ test('README: Verification contracts (host-policy-10) - the old text match and w
     '`node --test || true`, `echo node --test`, `NODE_OPTIONS=x node --test`', '`<name> (no verification contract in the policy)`',
     '`review`, `research-collect`, `docs-mechanical` and `pin-tests` block at Gate 3', '`host-policy-1` to `host-policy-9`',
     'case-insensitive match of the name in a check\'s command or expect', 'decide exactly as under revision 9',
-    '(sha256 `82f58ce6...`)', 'becomes host-policy-11'
+    '(sha256 `82f58ce6...`)', 'becomes host-policy-11',
+    // GPT review of #193: expansions (finding 3), what may follow the argv (finding 4), content identity (finding 2)
+    'no unquoted `* ? [ ] { } ~`', '`"extra-args"`', '`"one-or-more-operands"`', 'a relabelled or edited copy is read structurally'
   ]) assert.ok(flat.includes(s), `the section lacks: ${s}`);
-  // the contracts table: one row per contract (the two review names share one), each alternative and expect as the live policy has it
+  // the contracts table: one row per contract (the two review names share one), each alternative, what may follow its argv
+  // and its expect as the live policy has it
   const rows = section.split('\n').filter((l) => /^\| (`|\|)/.test(l) && !l.startsWith('|---')).map((l) => l.split('|').slice(1, -1).map((c) => c.trim()));
   const runners = HP10_TESTS.map((a) => a.join(' '));
+  const AFTER = { nothing: 'none', 'operands only': 'operands', 'one or more operands': 'one-or-more-operands', anything: 'any' };
   const shown = [];
   let name = null;
-  for (const [n, alts, expect] of rows) {
+  for (const [n, alts, after, expect] of rows) {
     if (n) name = n;
     if (alts === 'review contract') { for (const r of n.split(', ')) shown.push([r.replace(/`/g, ''), 'review']); continue; }
     const argvs = alts === 'the three test runners' ? runners : alts.split(', ').map((a) => a.replace(/`/g, ''));
-    for (const a of argvs) shown.push([name.replace(/`/g, ''), a, expect.replace(/`/g, '')]);
+    for (const a of argvs) shown.push([name.replace(/`/g, ''), a, AFTER[after], expect.replace(/`/g, '')]);
   }
-  const want = Object.entries(COMMITTED_POLICY['verification-contracts']).flatMap(([n, c]) => (c.kind === 'review' ? [[n, 'review']] : c['any-of'].map((x) => [n, x.argv.join(' '), x.expect])));
+  const want = Object.entries(COMMITTED_POLICY['verification-contracts']).flatMap(([n, c]) => (c.kind === 'review' ? [[n, 'review']] : c['any-of'].map((x) => [n, x.argv.join(' '), x['extra-args'], x.expect])));
   assert.deepEqual(shown.sort(), want.sort());
   for (const n of HP10_UNCONTRACTED) assert.ok(flat.includes(`\`${n}\``), n);
   const applied = section.slice(section.indexOf('### How host-policy-10 was applied'));
   for (const j of ['J1', 'J2', 'J3', 'J4', 'J5']) assert.match(applied, new RegExp(`\\n- \\*\\*${j}\\.\\*\\*`), j);
   // the enforcement rows
   const rowOf = (head) => readme.split('\n').find((l) => l.startsWith(`| ${head} |`));
-  for (const s of ['denies every candidate at Gate 1 whatever data classes are declared', '`[redacted: <class>]`', '`inputs-sha256` is of that copy', 'A credential-shaped `taskId` or candidate id']) assert.ok(rowOf('Permissions, data classes, project stops').includes(s), s);
-  for (const s of ['**enforced** structurally (host-policy-10)', 'a name with no contract blocks Gate 3', '(`echo unittest` does not satisfy `unittest`)', 'keeps the archived text rule']) assert.ok(rowOf('Verification prerequisites').includes(s), s);
+  for (const s of ['denies every candidate at Gate 1 whatever data classes are declared', '`[redacted: <class>]`', '`inputs-sha256` is of that copy', 'A credential-shaped `taskId` or candidate id', 'never less than `check_secrets.py` finds', 'U+001C to U+001F and U+0085']) assert.ok(rowOf('Permissions, data classes, project stops').includes(s), s);
+  for (const s of ['**enforced** structurally (host-policy-10)', 'a name with no contract blocks Gate 3', '(`echo unittest` does not satisfy `unittest`)', 'keeps the archived text rule', 'what may follow it', 'with the content it was frozen with']) assert.ok(rowOf('Verification prerequisites').includes(s), s);
   // the findings, before revision 9's; the fixture row; the current revision
   const fStart = readme.indexOf('## Policy findings (host-policy-10)');
   assert.ok(fStart >= 0 && fStart < readme.indexOf('## Policy findings (host-policy-9)'), 'the revision-10 findings come first');
   const findings = readme.slice(fStart, readme.indexOf('## Policy findings (host-policy-9)')).replace(/\s+/g, ' ');
-  for (const s of ['`npm run typecheck --if-present`', 'An environment prefix satisfies nothing', 'The expect is matched exactly', 'has no alternative', 'Four categories block', 'The skill\'s text does not say it yet', '`policy source changed after freeze`']) assert.ok(findings.includes(s), s);
+  for (const s of ['`npm run typecheck --if-present`', 'An environment prefix satisfies nothing', 'The expect is matched exactly', 'has no alternative', 'Four categories block', 'The skill\'s text does not say it yet', '`policy source changed after freeze`', 'Gate 1 denies a little more than `check_secrets.py`']) assert.ok(findings.includes(s), s);
   const row = readme.split('\n').find((l) => l.startsWith('| `trace/policies/host-policy-9.json` |'));
   assert.ok(row && row.includes(`(sha256 \`${HP9_SHA256.slice(0, 8)}...\`)`) && row.includes('never edited') && row.includes('archived text rule'), row);
   assert.ok(rowOf('`host-policy.json`').includes('Current revision: `host-policy-10`'));
