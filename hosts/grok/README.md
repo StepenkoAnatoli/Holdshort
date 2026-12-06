@@ -143,12 +143,16 @@ opt-in OpenRouter real mode described below.
       `reasoning.max_tokens` at or above `max_tokens` is refused.
     - A wrong-identity HTTP 200 is not a successful dispatch; its content goes
       to `response-content.UNVERIFIED.txt`.
-    - Each real dispatch first removes the three `response-content*.txt`
-      files from its state directory, before its arguments are checked and
-      before any check can refuse it, so `response-content.txt` is there only
-      when the last real dispatch succeeded. A content file that cannot be
-      removed (a read-only directory) refuses the dispatch (exit 3) and the
-      message names it: it is not this dispatch's reply.
+    - A verified success also writes `response-content.txt.binding.json`: the
+      decision's hash (a decision is used once, so it names the attempt), the
+      attempt and the SHA-256 of the content file. `apply_files.py` applies a
+      reply only under `--decision` naming that hash and only if the digest
+      still matches, so a reply left by an earlier attempt is never applied
+      for a later one, whatever its name.
+    - As hygiene, each real dispatch removes the content files and the binding
+      from its state directory once its arguments are parsed, before any check
+      can refuse it. A content file that cannot be removed (a read-only
+      directory) refuses the dispatch (exit 3) and the message names it.
     - A reply cut off at `max_tokens` (`finish_reason: "length"`) is not a
       success (owner decision). Its true cost is settled as reported. The
       child exits 7, its content goes to
@@ -177,15 +181,18 @@ opt-in OpenRouter real mode described below.
       - 6: budget refusal;
       - 7: INCOMPLETE;
       - 8: the child left no record, or a real record that is malformed (a
-        field missing or of the wrong type, `settled` absent, or a number
-        that is not finite).
+        field missing or of the wrong type, `settled` absent, a number that is
+        negative, not finite or too large, or nesting too deep to decode). A
+        record that carries an `error` is never a success (exit 5).
     - **One `--state-dir` per task.** Before the decision is used, the parent
       checks the watchdog state there with the watchdog's own validation, that
       the directory is writable, and that the watchdog's lock can be taken. A
       state directory of another task, a task the watchdog has stopped, an
       interrupted attempt, a directory it cannot write, a lock another
       dispatch holds, or a `watchdog-state.json.tmp` that is a symlink is
-      refused (exit 3) and the decision stays unused.
+      refused (exit 3) and the decision stays unused. A regular
+      `watchdog-state.json.tmp` can only be left by an interrupted save; it is
+      removed while the watchdog's lock is held.
   - **Exact task grants.** A policy grants specific tasks by default. A
     category-wide grant counts only with `"allow-category-grants": true` in
     the authorization scope.
@@ -227,10 +234,12 @@ opt-in OpenRouter real mode described below.
       Once the operator adds the lead's own evidence, a cheap lead with a high
       `--direct-max-tokens` blocks delegation at Gate 5, because the adapter
       never dispatches direct.
-  - `apply_files.py`: writes returned files only inside permitted effects.
-    It refuses (exit 3, nothing applied) a reply file named
-    `*.INCOMPLETE.*` or `*.UNVERIFIED.*`. The check is by name, so it guards
-    against applying such a file by mistake, not against renaming it.
+  - `apply_files.py --brief B --reply R --decision D`: writes returned files
+    only inside permitted effects, and only from a reply whose
+    `R.binding.json` names decision `D` and the digest of exactly the bytes
+    it reads (exit 3, nothing applied, otherwise). It also refuses a reply
+    file named `*.INCOMPLETE.*` or `*.UNVERIFIED.*`; those never have a
+    binding.
 - **Mock is the default.** `--brief` routing walks Gates 1–5 against a task
   brief. Without `--real-openrouter`, `dispatch.py` sends one request, and only
   to `mock_xai.py` on 127.0.0.1. It refuses any base URL that is not

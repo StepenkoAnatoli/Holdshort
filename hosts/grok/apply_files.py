@@ -17,10 +17,14 @@ Everything else is listed as discarded: a header with no parsed block, an END li
 cut short), a path given more than once (no copy is written), and a block that contains another FILE header (an
 unterminated block that ran into the next file; neither is written). Exit 0 when at least one file was written and none was
 discarded, 1 otherwise.
+
+A reply is applied only under --decision: its <reply>.binding.json, written by dispatch.py for a verified success, must
+name that decision's hash and the SHA-256 of exactly the bytes read; otherwise exit 3 and nothing is applied.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -185,6 +189,31 @@ def shown(text) -> str:
                    for ch in str(text))
 
 
+BINDING_SCHEMA = "holdshort.grok.reply-binding.v1"
+MAX_BINDING_BYTES = 4096
+
+
+def bound_reply(reply: Path, decision: Path):
+    """(the reply's bytes, None) when <reply>.binding.json, written by dispatch.py for a verified success, names this
+    decision and the digest of exactly these bytes; else (None, why). A file name alone is not evidence: an earlier
+    attempt's reply that could not be removed is never applied for a later one (GPT review of ee8183b)."""
+    try:
+        want = json.loads(decision.read_text(encoding="utf-8")).get("decision-sha256")
+        binding = json.loads(reply.with_name(reply.name + ".binding.json").read_bytes()[:MAX_BINDING_BYTES + 1])
+        raw = reply.read_bytes()
+    except (OSError, ValueError, AttributeError, RecursionError) as exc:
+        return None, f"no readable reply, decision or binding ({type(exc).__name__}: {exc})"
+    if not (isinstance(want, str) and re.fullmatch(r"[0-9a-f]{64}", want)):
+        return None, f"{decision} has no decision-sha256"
+    if not isinstance(binding, dict) or binding.get("schema") != BINDING_SCHEMA:
+        return None, f"{reply.name}.binding.json is not a reply binding"
+    if binding.get("decision-sha256") != want:
+        return None, f"{reply} is not the reply of decision {want} (its binding names {binding.get('decision-sha256')!r})"
+    if binding.get("content-sha256") != hashlib.sha256(raw).hexdigest():
+        return None, f"{reply} does not match the digest in its binding (changed after the dispatch wrote it)"
+    return raw, None
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):  # as route.py: a cp1252 console gets escapes, never an error mid-output
         reconfigure = getattr(stream, "reconfigure", None)
@@ -193,14 +222,20 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--brief", type=Path, required=True)
     ap.add_argument("--reply", type=Path, required=True)
+    ap.add_argument("--decision", type=Path, required=True,
+                    help="the decision the reply must belong to (its <reply>.binding.json must name it)")
     a = ap.parse_args()
     if ".INCOMPLETE." in a.reply.name or ".UNVERIFIED." in a.reply.name:
         # dispatch.py writes a reply cut off at max_tokens, or one not verified as the requested model's, under these
         # names: it is never applied, not even its complete blocks
         print(shown(f"refused: {a.reply.name} is an incomplete or unverified reply; nothing applied"), file=sys.stderr)
         return 3
+    raw, why = bound_reply(a.reply, a.decision)
+    if why:
+        print(shown(f"refused: {why}; nothing applied"), file=sys.stderr)
+        return 3
     brief = json.loads(a.brief.read_text(encoding="utf-8"))
-    written, discarded = apply(brief, a.reply.read_text(encoding="utf-8"))
+    written, discarded = apply(brief, raw.decode("utf-8"))
     for w in written:
         print(shown(f"written:   {w}"))
     for rel, why in discarded:

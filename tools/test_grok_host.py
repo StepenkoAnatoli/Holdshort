@@ -1657,8 +1657,34 @@ class GPT8StateDir(Dispatch):
         st = self.dir / "ro"
         st.mkdir()
         os.chmod(st, 0o555)
-        self.addCleanup(os.chmod, st, 0o755)
-        self.check("ro")
+        try:  # restored before tearDown removes the tree (GPT on ee8183b)
+            self.check("ro")
+        finally:
+            os.chmod(st, 0o755)
+
+    def test_p2b_a_stale_watchdog_temp_file_is_removed_under_the_lock(self):
+        # GPT on ee8183b: a regular watchdog-state.json.tmp the user cannot write (0400) passed the check, and the
+        # watchdog's first save raised PermissionError after the decision was used. A temp file is only ever left by an
+        # interrupted save, so it is removed while the watchdog's lock is held
+        D = TGH_load_dispatch()
+        st = self.dir / "staletmp"
+        st.mkdir()
+        tmp = st / "watchdog-state.json.tmp"
+        tmp.write_text("{}")
+        os.chmod(tmp, 0o400)
+        self.assertIsNone(D.supervisor_problem(st, "general-task"))
+        self.assertFalse(os.path.lexists(tmp))
+
+    @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "permission bits do not bind root")
+    def test_p2b_a_read_only_stale_watchdog_temp_file_does_not_stop_the_dispatch(self):
+        st = self.dir / "ro-tmp"
+        st.mkdir()
+        tmp = st / "watchdog-state.json.tmp"
+        tmp.write_text("{}")
+        os.chmod(tmp, 0o400)
+        brief = self.fix / "brief-general.json"
+        p, _ = self.dispatch(brief, self.decision_for(brief), state="ro-tmp")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
 
 def TGH_load_dispatch():

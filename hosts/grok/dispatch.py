@@ -650,24 +650,10 @@ def _console_safe() -> None:
             reconfigure(errors="backslashreplace")
 
 
-class _LenientParser(argparse.ArgumentParser):
-    """For the pre-scan only: an error is raised to the caller, never printed and never an exit."""
-
-    def error(self, message):
-        raise ValueError(message)
-
-
-def _parser(strict: bool = True) -> argparse.ArgumentParser:
-    """The command line. strict=False is the pre-scan's: the same options and abbreviations, but no types, no required
-    options, every value optional and no -h, so only an ambiguous abbreviation can still fail it."""
-    ap = (argparse.ArgumentParser(description="Dispatch one bound decision to a loopback MOCK endpoint (default) or, with "
-                                              "--real-openrouter, to OpenRouter.")
-          if strict else _LenientParser(add_help=False))
-
-    def add(name, **kw):
-        if not strict:
-            kw = {"action": "store_true"} if kw.get("action") == "store_true" else {"nargs": "?"}
-        ap.add_argument(name, **kw)
+def _parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Dispatch one bound decision to a loopback MOCK endpoint (default) or, with "
+                                             "--real-openrouter, to OpenRouter.")
+    add = ap.add_argument
     add("--brief", type=Path, required=True)
     add("--policy", type=Path, required=True)
     add("--decision", type=Path, required=True)
@@ -688,38 +674,19 @@ def _parser(strict: bool = True) -> argparse.ArgumentParser:
     return ap
 
 
-def _prescan(argv):
-    """--real-openrouter and --state-dir as the full parser reads them (the same options, abbreviations and = form),
-    before it can exit on an argument error: an earlier success's content is removed even then (GPT review of
-    f99624a)."""
-    try:
-        known, _ = _parser(strict=False).parse_known_args(argv)
-        return argparse.Namespace(real_openrouter=known.real_openrouter,
-                                  state_dir=Path(known.state_dir) if known.state_dir else None)
-    except ValueError:  # an ambiguous abbreviation: fall back to the exact spellings
-        state = None
-        for i, tok in enumerate(argv):
-            if tok == "--state-dir" and i + 1 < len(argv):
-                state = argv[i + 1]
-            elif tok.startswith("--state-dir="):
-                state = tok.split("=", 1)[1]
-        return argparse.Namespace(real_openrouter="--real-openrouter" in argv, state_dir=Path(state) if state else None)
-
-
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     _console_safe()
     if argv[:1] == ["--send-child"]:
         return send_child(argv)
-    pre = _prescan(argv)
-    clear_problem = _clear_content(pre.state_dir) if pre is not None and pre.real_openrouter and pre.state_dir else None
     ap = _parser()
     args = ap.parse_args(argv)
     if args.timeout is None:
         args.timeout = (_load("grok_openrouter", "openrouter.py").CHAT_TIMEOUT_S + 30) if args.real_openrouter else MOCK_TIMEOUT_S
-    if args.real_openrouter and clear_problem is None:
-        clear_problem = _clear_content(args.state_dir)  # before any refusal: an earlier success must not outlive it
-    if args.real_openrouter and clear_problem:
+    # an earlier success's files go before any check can refuse this attempt. They are hygiene, not the guarantee:
+    # apply_files.py applies a reply only under the decision its binding names (GPT review of ee8183b)
+    clear_problem = _clear_content(args.state_dir) if args.real_openrouter else None
+    if clear_problem:
         print(shown(f"REFUSED: {clear_problem}"))
         print("No request sent; no process started.")
         return REFUSED
@@ -767,7 +734,7 @@ def main(argv=None) -> int:
         print("No request sent (the decision hash stays recorded as used).")
         return REFUSED
     if args.real_openrouter:
-        return report_real(args, rc, response)
+        return report_real(args, rc, response, dec)
     # the verdict comes from the child's record, never from the watchdog's exit code
     if not response.exists():
         print(f"Supervised send failed: the child left no record (watchdog rc={rc})")
@@ -853,6 +820,13 @@ def supervisor_problem(state_dir: Path, task_id: str):
         return (f"the supervisor lock in {state_dir} is held by another dispatch; wait for it or use another --state-dir"
                 if got == lock.BUSY else f"the supervisor lock in {state_dir} cannot be taken ({lock.error})")
     try:
+        # a regular temp file is only ever left by an interrupted save (the watchdog writes it under this lock and
+        # renames it): remove it, or the next save may fail on it (mode 0400) after the decision is used (GPT, ee8183b)
+        if os.path.lexists(tmp):
+            try:
+                tmp.unlink()
+            except OSError as exc:
+                return f"{tmp} is left from an interrupted save and cannot be removed ({exc.strerror or exc})"
         state = wd.load_state(state_dir / WATCHDOG_STATE, f"grok-dispatch-{task_id}")
     except SystemExit as exc:
         return f"{exc} (use a separate --state-dir for each task)"
@@ -864,6 +838,15 @@ def supervisor_problem(state_dir: Path, task_id: str):
     if "in_flight" in state:
         return f"an earlier attempt for {task_id} in {state_dir} was interrupted; reconcile it or use a new --state-dir"
     return None
+
+
+def _write_binding(out: Path, dec: dict, attempt: str) -> None:
+    """Bind a successful reply file to its decision and attempt (a decision is used once, so its hash names the attempt)
+    and to the bytes written: apply_files.py --decision applies it only under that decision and digest."""
+    data = out.read_bytes()
+    _replace_private(out.with_name(out.name + BINDING_SUFFIX), json.dumps(
+        {"schema": BINDING_SCHEMA, "decision-sha256": dec["decision-sha256"], "attempt": attempt,
+         "content-sha256": hashlib.sha256(data).hexdigest()}, sort_keys=True).encode())
 
 
 def _content_file(out: Path, content: str):
@@ -878,6 +861,8 @@ def _content_file(out: Path, content: str):
 
 
 CONTENT_FILES = ("response-content.txt", INCOMPLETE_CONTENT, "response-content.UNVERIFIED.txt")
+BINDING_SUFFIX = ".binding.json"  # response-content.txt.binding.json: the decision, attempt and digest of a success
+BINDING_SCHEMA = "holdshort.grok.reply-binding.v1"
 
 
 def _clear_content(state_dir: Path):
@@ -887,7 +872,7 @@ def _clear_content(state_dir: Path):
     directory (a directory is not content apply_files.py can read). Returns why a content file that is still there
     could not be removed, or None: the dispatch is then refused, and the message names the file."""
     stuck = []
-    for name in CONTENT_FILES:
+    for name in (CONTENT_FILES[0] + BINDING_SUFFIX, *CONTENT_FILES):  # the binding first: never a binding without its file
         path = state_dir / name
         try:
             path.unlink()
@@ -903,11 +888,17 @@ def _clear_content(state_dir: Path):
 
 
 def _num(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)  # json reads NaN and Infinity
+    """A finite, non-negative number: json reads NaN and Infinity, and an int too large for a float overflows."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        return math.isfinite(v) and v >= 0
+    except OverflowError:
+        return False
 
 
 def _int_or_none(v) -> bool:
-    return v is None or (isinstance(v, int) and not isinstance(v, bool))
+    return v is None or (isinstance(v, int) and not isinstance(v, bool) and v >= 0)
 
 
 def _str_or_none(v) -> bool:
@@ -941,15 +932,17 @@ def _record_problem(r: dict):
     return None
 
 
-def report_real(args, rc: int, response: Path) -> int:
+def report_real(args, rc: int, response: Path, dec: dict | None = None) -> int:
     # content files belong to the last real dispatch only: an earlier decision's response-content.txt must not sit
     # beside this one's failure, where apply_files.py would take it (break test of 3d215f8, H8)
-    _clear_content(args.state_dir)  # already empty since the start of this dispatch; a new file here is not ours
+    stuck = _clear_content(args.state_dir)  # already empty since the start of this dispatch; a new file is not ours
+    if stuck:
+        print(shown(stuck))
     try:
         r = json.loads(response.read_text(encoding="utf-8"))
         if not isinstance(r, dict):
             raise ValueError("response file is not a JSON object")
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:  # RecursionError: nested too deep to decode
         print(f"Supervised real send failed: rc={rc}; no response ({type(exc).__name__}); see the spend ledger")
         return NO_RECORD_RC
     prob = _record_problem(r)
@@ -973,9 +966,11 @@ def report_real(args, rc: int, response: Path) -> int:
     # choices is UNVERIFIED, never response-content.txt
     # the record, not rc: one well-formed choice ("stop", a message object, string content), HTTP 200, the right
     # identity, and the call settled in the spend ledger
-    ok = (settled and r["status"] == 200 and r.get("identity-ok") is True
-          and success_content(r.get("response")) is not None)
+    ok = (settled and r["status"] == 200 and r.get("identity-ok") is True and not r.get("error")
+          and success_content(r.get("response")) is not None)  # a record carrying an error is never a success
     out = _content_file(args.state_dir / CONTENT_FILES[0 if ok else 2], content)
+    if ok and out is not None and dec is not None:
+        _write_binding(out, dec, response.parent.name.removeprefix("dispatch-"))
     print(shown(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
           f"identity {'ok' if r.get('identity-ok') else 'NOT the requested model/provider'}, tokens {r['prompt-tokens']}+"
           f"{r['completion-tokens']} (reasoning {r['reasoning-tokens']}), cost ${r['cost-usd']:.6f} ({r['cost-source']}); "

@@ -59,6 +59,17 @@ def load(file: str):
     return m
 
 
+def bind(reply: Path, where: Path) -> Path:
+    """A decision file and the reply's binding, as dispatch.py writes them for a verified success."""
+    sha = "ab" * 32
+    dec = where / "bound-decision.json"
+    dec.write_text(json.dumps({"decision-sha256": sha}), encoding="utf-8")
+    reply.with_name(reply.name + ".binding.json").write_text(json.dumps(
+        {"schema": "holdshort.grok.reply-binding.v1", "decision-sha256": sha, "attempt": "0" * 32,
+         "content-sha256": hashlib.sha256(reply.read_bytes()).hexdigest()}), encoding="utf-8")
+    return dec
+
+
 def now_iso(delta_s: int = 0) -> str:
     t = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=delta_s)
     return t.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -705,10 +716,11 @@ class F12_IncompleteReply(Base):
             with self.subTest(reply=name):
                 r = self.dir / name
                 r.write_text(text, encoding="utf-8")
+                dec = bind(r, self.dir)
                 target = self.ws / "txncli" / "a.py"
                 target.unlink(missing_ok=True)
-                p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), "--reply", str(r)],
-                                   capture_output=True, text=True, timeout=60)
+                p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), "--reply", str(r),
+                                    "--decision", str(dec)], capture_output=True, text=True, timeout=60)
                 self.assertEqual(p.returncode, want_rc, p.stdout + p.stderr)
                 self.assertEqual(target.exists(), want_rc == 0)
 
@@ -1937,23 +1949,43 @@ class GPT9_ReviewOfF99624a(Base):
         self.assertTrue((self.dir / "state" / "response-content.txt").exists())
         return bp, pp, dp
 
-    def test_p2a_an_argument_error_in_real_mode_leaves_no_earlier_success_content(self):
-        # _clear_content() ran after parse_args(): argparse exits on a bad option before it
-        self.succeed()
-        D = load("dispatch.py")
+    def apply_cli(self, reply: Path, decision: Path):
+        brief = self.write("apply-brief.json", {"workspace": str(self.ws), "permittedEffects": ["txncli/"]})
+        (self.ws / "txncli" / "a.py").unlink(missing_ok=True)
+        return subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), "--reply",
+                               str(reply), "--decision", str(decision)], capture_output=True, text=True, timeout=60)
+
+    def test_binding_a_reply_is_applied_only_under_its_own_decision(self):
+        # GPT on ee8183b (P2): applying depended on a shared file name, so a stale success that could not be removed
+        # (a read-only directory, an argument error before any cleanup) could be applied for a later attempt. A
+        # success now carries response-content.txt.binding.json (decision hash, attempt, content digest), and
+        # apply_files.py requires --decision and checks it
+        bp, pp, dp = self.succeed()
+        dp_a = self.dir / "decision-a.json"  # decided() rewrites decision.json: keep this one
+        dp_a.write_bytes(dp.read_bytes())
         st = self.dir / "state"
-        for argv in (["--real-openrouter", "--state-dir", str(st), "--no-such-option"],
-                     ["--real-openrouter", f"--state-dir={st}", "--brief"],
-                     ["--real-openrouter", "--state-dir", str(st), "--re", "x"]):  # ambiguous: the token fallback
-            with self.subTest(argv=argv[-1]):
-                (st / "response-content.txt").write_text("earlier success")
-                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                    D.main(argv)
-                self.assertFalse((st / "response-content.txt").exists())
-        (st / "response-content.txt").write_text("earlier success")  # control: mock mode leaves content alone
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            D.main(["--state-dir", str(st), "--no-such-option"])
-        self.assertTrue((st / "response-content.txt").exists())
+        reply = st / "response-content.txt"
+        binding = json.loads((st / "response-content.txt.binding.json").read_text())
+        self.assertEqual(binding["decision-sha256"], json.loads(dp_a.read_text())["decision-sha256"])
+        D = load("dispatch.py")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):  # an argument error: no cleanup
+            D.main(["--real-openrouter", "--state-dir", str(st), "--no-such-option"])
+        self.assertTrue(reply.exists())
+        _, _, dp_b, _ = self.decided(self.brief(estimatedTokens=16001))
+        p = self.apply_cli(reply, dp_b)  # another decision: the stale reply is not applied
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn("not the reply of decision", p.stderr)
+        self.assertFalse((self.ws / "txncli" / "a.py").exists())
+        p = self.apply_cli(reply, dp_a)  # its own decision: applied
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue((self.ws / "txncli" / "a.py").exists())
+        reply.write_text(reply.read_text() + "\n=== FILE: txncli/b.py ===\nb=1\n=== END FILE ===\n")  # tampered
+        p = self.apply_cli(reply, dp_a)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn("digest", p.stderr)
+        (st / "response-content.txt.binding.json").unlink()
+        p = self.apply_cli(reply, dp_a)  # no binding: never applied
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
 
     def test_p2a_content_that_cannot_be_removed_refuses_the_dispatch(self):
         # _clear_content() suppressed every OSError: an unremovable earlier success stayed beside a refusal
@@ -1982,8 +2014,10 @@ class GPT9_ReviewOfF99624a(Base):
         bp, pp, dp, _ = self.decided(self.brief(estimatedTokens=16001))
         st = self.dir / "state"
         os.chmod(st, 0o555)
-        self.addCleanup(os.chmod, st, 0o755)
-        rc, rec, _, _ = self.dispatch(bp, pp, dp)
+        try:  # restored before tearDown removes the tree (GPT on ee8183b)
+            rc, rec, _, _ = self.dispatch(bp, pp, dp)
+        finally:
+            os.chmod(st, 0o755)
         self.assertEqual((rc, rec.calls), (3, []), self.out)
         self.assertIn("could not be removed", self.out)
 
@@ -2007,6 +2041,32 @@ class GPT9_ReviewOfF99624a(Base):
         del rec["settled"]
         got, out, content, D = self.report(rec)
         self.assertEqual(got, D.NO_RECORD_RC, out)
+        self.assertFalse(content)
+
+    def test_p2c_huge_negative_or_deep_records_are_malformed_never_raised(self):
+        # GPT on ee8183b: 10**400 raised OverflowError in the check, a deeply nested record RecursionError in decoding,
+        # and a negative cost was accepted
+        D = load("dispatch.py")
+        cases = {"huge int cost": self.record(**{"cost-usd": 10 ** 400}),
+                 "negative cost": self.record(**{"cost-usd": -0.01}),
+                 "negative worst case": self.record(**{"worst-case-usd": -1}),
+                 "negative tokens": self.record(**{"prompt-tokens": -1})}
+        for name, rec in cases.items():
+            with self.subTest(name):
+                got, out, content, _ = self.report(rec)
+                self.assertEqual(got, D.NO_RECORD_RC, out)
+                self.assertFalse(content)
+        st = self.dir / "deep"
+        st.mkdir()
+        resp = st / "r.json"
+        resp.write_text("[" * 100000 + "]" * 100000)
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(D.report_real(SimpleNamespace(state_dir=st), 0, resp), D.NO_RECORD_RC)
+        self.assertNotIn("Traceback", buf.getvalue())
+
+    def test_p2c_a_record_carrying_an_error_is_never_a_success(self):
+        got, out, content, D = self.report(self.record(error="overall deadline passed"))
+        self.assertEqual(got, D.UNVERIFIED_RC, out)
         self.assertFalse(content)
 
     def test_p2c_a_non_finite_number_is_malformed(self):
