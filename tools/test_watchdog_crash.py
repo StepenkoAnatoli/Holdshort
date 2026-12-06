@@ -329,6 +329,14 @@ After GPT's twenty-first review of #179 (test code only):
     a line that cannot be parsed) means the group cannot be shown empty, an unmet prerequisite. Each of the three
     refusals raised in the case process, which ended, and B3 failed with "1 != 0" whatever
     HOLDSHORT_REQUIRE_SECCOMP said
+
+After the break test of #179 at 3667ff0 (its contract probes on that delta; test code only):
+  - B3's group kill is sent every time again, whatever /proc shows (the break test of e7eff8b's F15 reverted). Sent
+    only when /proc showed a live member, it missed a member whose main thread had ended alone (its stat reads Z while
+    another thread runs: B3 passed with it running, H1; a control doing so at its timeout ran on unkilled) and a
+    member that forked between the listing and the read (B3 passed with a fork-hopper running, H2), and the
+    docstrings said no kill was sent where a blind /proc sent one (H3). Under a policy that traps kill(2), B3 fails
+    again (-31): a failure there, never a pass
 """
 from __future__ import annotations
 
@@ -1359,11 +1367,13 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         pipe of case()'s is inherited.
 
         The child leads a session and process group of its own, and what it leaves in that group is sent SIGKILL when
-        it ends, by SIGSYS, normally or at the timeout (GPT's sixteenth review). The kill is sent only when /proc shows
-        a live process in the group (the child at its timeout, or what it left): with nothing left, this case makes no
-        kill(2) call, so a policy that traps kill(2) does not end it there, as it did not before the group kill (the
-        break test of e7eff8b, H3: B3 failed with -31 where c6aead8 passed); with something left, it still would, and
-        B3 fails. The child's exit is seen without reaping it (waitid with WNOWAIT): until it is reaped, its pid, and
+        it ends, by SIGSYS, normally or at the timeout (GPT's sixteenth review). The kill is sent every time, whatever
+        /proc shows: kill(2) on a group reaches every member, one whose main thread has ended (reading Z in /proc)
+        included, and a member that forks races it safely, where a kill sent only when /proc showed a live member
+        missed both, and B3 passed with them running (the break test of 3667ff0, H1 and H2). So a policy that traps
+        kill(2) ends this case by SIGSYS, and B3 fails (-31), as it did at e7eff8b (whose break test, H3, made the kill
+        conditional; reverted here): a failure in that environment, never a pass. The child's exit is seen without
+        reaping it (waitid with WNOWAIT): until it is reaped, its pid, and
         with it the group's id, cannot name another process or group, so the group signal reaches only the child's own
         group; the child is reaped after it. Then the group is shown empty, not assumed so from the kill's result:
         kill(2) on a group succeeds when it reaches any member, the child's own zombie included, so a member it may not
@@ -1457,16 +1467,14 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         with tempfile.TemporaryFile() as child_out, tempfile.TemporaryFile() as child_err:
             child = subprocess.Popen(argv, stdout=child_out, stderr=child_err, start_new_session=True)
             exited, in_time = ended(child.pid, time.monotonic() + seconds)
-            blind = proc_blind()
-            members, unknown = live_members(child.pid)
             refused = None
-            if blind or members or unknown:  # the child at its timeout, what it left in its group, or not known
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except OSError as e:
-                    refused = f"the kill of its group was refused ({e!r})"
+            try:  # the child's group: the child (unreaped) and whatever it left in it; at the timeout, the child too
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError as e:
+                refused = f"the kill of its group was refused ({e!r})"
+            blind = proc_blind()
             timed_out = None if in_time else subprocess.TimeoutExpired(argv, seconds)
             if not exited:
                 exited, _ = ended(child.pid, time.monotonic() + 10)  # bounded: after a refused kill it may never end
