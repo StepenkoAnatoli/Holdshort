@@ -105,7 +105,7 @@ class _Deadline:
     def __init__(self, seconds: float):
         self.at = time.monotonic() + seconds
         self.lock = threading.Lock()
-        self.sockets = []
+        self.sockets = []  # duplicates of each connection's descriptor (see register)
         self.expired = False
 
     def expire(self):
@@ -119,15 +119,29 @@ class _Deadline:
                 pass
 
     def register(self, sock) -> bool:
+        """Track sock through a duplicate of its descriptor: HTTPSConnection wraps the TCP socket for TLS, which detaches
+        the original object (its fileno becomes -1), and shutdown() acts on the connection, not the descriptor, so
+        the duplicate still ends a blocked TLS handshake, send or read (GPT review of aa4e45d, F1)."""
         with self.lock:
-            if not self.expired:
-                self.sockets.append(sock)
+            if not self.expired and time.monotonic() < self.at:
+                self.sockets.append(sock.dup())
                 return True
+            self.expired = True
         try:
             sock.close()
         except OSError:
             pass
         return False
+
+    def close(self):
+        with self.lock:
+            self.expired = True  # nothing registers after the call
+            socks, self.sockets = self.sockets, []
+        for sock in socks:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 def _deadline_connect(create, call: _Deadline, args, kwargs):
@@ -732,7 +746,9 @@ def spent_usd(ledger: Path) -> float:
 
 
 def _stop_micro(stop_at_usd) -> int:
-    return min(usd_to_micro(stop_at_usd), STOP_AT_MICRO, HARD_CAP_MICRO)
+    # a limit rounds down (charges and reservations round up): a stop-at of $0.0000001 allows nothing (GPT on aa4e45d F5)
+    stop = int((Decimal(str(stop_at_usd)) * MICRO).to_integral_value(rounding=ROUND_FLOOR))
+    return min(stop, STOP_AT_MICRO, HARD_CAP_MICRO)
 
 
 def budget_problem(ledger: Path, worst_micro: int, stop_at_usd: float = STOP_AT_USD):
@@ -811,9 +827,12 @@ def _proven_cost(parsed: dict, price: dict):
     cost_bad = rep is not None and reported is None
     computed = None
     if pt is not None and ct is not None:
-        # with no usable usage.cost the counts are the only proof, so reasoning is counted on top of the completion:
-        # an upper bound whether the provider bills it inside or beside completion_tokens (break test of 5f57d23, H5)
-        if rt is not None and (rt > ct or reported is None):
+        # reasoning is counted inside completion_tokens only when a total_tokens of exactly prompt + completion proves
+        # that convention; otherwise (no total, or a total that includes reasoning) it is counted on top, an upper
+        # bound under either convention, even when a lower usage.cost is reported (break test of 5f57d23 H5; GPT
+        # review of aa4e45d F3)
+        inclusive = usage.get("total_tokens") is not None and _count(usage.get("total_tokens")) == pt + ct
+        if rt is not None and (rt > ct or not inclusive):
             out_tokens = ct + rt
         else:
             out_tokens = ct
@@ -897,7 +916,7 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
         _write_log(log_fd, {"ts": now_iso(), "call-id": call_id, "method": "POST",
                             "url": OPENROUTER_BASE + "/chat/completions",
                             "headers": {"Authorization": "Bearer [REDACTED]", "Content-Type": "application/json"},
-                            "body": body})
+                            "body": _redact_key(body)})  # a key the caller put in the prompt is not logged (F6)
     except Exception as exc:  # nothing has been sent: release the reservation and refuse
         try:
             settle(ledger, call_id, 0, {"kind": kind, "label": label, "cost-source": "not sent (request log failed)"})
@@ -919,7 +938,15 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
     try:
         with OPENER_FACTORY().open(req, timeout=timeout) as resp:
             status = resp.status
-            parsed = json.loads(resp.read(16 * 1024 * 1024))
+            data = resp.read(MAX_REPLY_BYTES + 1)
+            if len(data) > MAX_REPLY_BYTES:
+                raise ValueError(f"reply larger than {MAX_REPLY_BYTES} bytes")
+            # read(n) returns a short prefix at an early EOF without raising: a body shorter than its Content-Length
+            # is a transport failure, never a complete reply (GPT review of aa4e45d, F2)
+            left = getattr(resp, "length", None)
+            if isinstance(left, int) and not isinstance(left, bool) and left > 0:
+                raise ValueError(f"incomplete reply: {left} bytes of the declared Content-Length never arrived")
+            parsed = json.loads(data)
     except urllib.error.HTTPError as exc:
         status = exc.code
         try:
@@ -932,7 +959,9 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
     finally:
         timer.cancel()
         _CALL.deadline = None
-    if (call.expired or time.monotonic() >= call.at) and (parsed is None or error):
+        call_expired = call.expired or time.monotonic() >= call.at
+        call.close()
+    if call_expired and (parsed is None or error):
         parsed = None
         error = f"overall deadline of {timeout:g} s passed before the reply was complete" + (f" ({error})" if error else "")
     error = _redact(error)
@@ -1072,11 +1101,13 @@ def _open_log(path: Path, protected: list | None = None) -> int:
     link made after any earlier check is caught too). Raises LedgerError or OSError."""
     ensure_parent(path)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    if protected:
-        prob = _same_inode_problem(os.fstat(fd), path, protected)
+    try:
+        prob = _same_inode_problem(os.fstat(fd), path, protected) if protected else None
         if prob:
-            os.close(fd)
             raise LedgerError(prob)
+    except BaseException:  # the descriptor is closed on every failure before chat() owns it (GPT on aa4e45d, F7)
+        os.close(fd)
+        raise
     return fd
 
 
@@ -1095,6 +1126,7 @@ def _log(path: Path, entry: dict, protected: list | None = None) -> None:
 
 
 MAX_REPLY_DEPTH = 64
+MAX_REPLY_BYTES = 16 * 1024 * 1024
 SHORT_FIELD_CHARS = 256
 
 

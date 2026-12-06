@@ -93,11 +93,12 @@ def apply(brief: dict, reply: str) -> tuple[list[str], list[tuple[str, str]]]:
         return [], [(rel, "permittedEffects is not a list of strings") for rel, _ in parse(reply)]
     blocks = parse(reply)
     discarded += unparsed(reply, blocks)
-    counts = {}
-    for rel, _ in blocks:
+    counts = {}  # every header counts, parsed or not: a path repeated in a malformed block is ambiguous too (F4)
+    for m in HEADER.finditer(reply):
+        rel = m.group("path").strip()
         counts[rel] = counts.get(rel, 0) + 1
     for rel, body in blocks:
-        if counts[rel] > 1:  # which copy is meant is ambiguous: none is written
+        if counts.get(rel, 1) > 1:  # which copy is meant is ambiguous: none is written
             discarded.append((rel, "path given more than once in the reply"))
             continue
         if HEADER.search(body):  # an unterminated block ran into the next file: neither is written (GPT on 0ceffd8, P1)

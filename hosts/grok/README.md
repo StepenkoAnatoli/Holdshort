@@ -18,6 +18,7 @@ opt-in OpenRouter real mode described below.
   true or a string is refused) whose authorization names destinations
   `openrouter` and `xai`, and `OPENROUTER_API_KEY` in the environment (read in
   Python only, never printed or logged; request logs say `Bearer [REDACTED]`,
+  the exact key is removed from the request body before it is logged,
   and an error body that echoes the key or a bearer token is redacted before it
   reaches the ledger, the log or the response file; the exact key is also removed
   from a successful reply before it is returned or written).
@@ -25,13 +26,17 @@ opt-in OpenRouter real mode described below.
   must be at least, 330 s (`chat()` waits up to 300 s for a reply; that is one
   deadline for the whole call, connection set-up included, not per socket read:
   a DNS lookup or TCP connect still running at the deadline is abandoned and
-  its socket closed unused, and at 300 s the call's sockets are shut down, so
-  nothing is sent after the deadline, a reply dripped slowly cannot outlast
-  the watchdog, and the call settles at its worst case). Redirects are
+  its socket closed unused, and at 300 s the call's connections are shut down
+  (through a duplicate of each descriptor, so this reaches the TLS socket too),
+  so nothing is sent after the deadline, a reply dripped slowly cannot outlast
+  the watchdog, and the call settles at its worst case. A body shorter than
+  its `Content-Length`, or larger than 16 MiB, is a transport failure and
+  settles at the worst case, never as a complete reply). Redirects are
   never followed (the key stays on openrouter.ai). Every mock-mode check still applies. In
   addition, `max_tokens` is set so the worst case fits the decision's
   reservation, and the call is refused when that worst case plus the user's
-  spend ledger (below) would pass `allowances.stop-at-usd`. That limit can never exceed
+  spend ledger (below) would pass `allowances.stop-at-usd` (a limit rounds down to
+  whole microdollars; charges round up). That limit can never exceed
   `openrouter.py` `STOP_AT_USD` ($4.50) under `HARD_CAP_USD` ($5.00). The
   regression tests for real mode are offline: `tools/test_grok_openrouter.py`
   and `tools/test_grok_review_fixes.py` patch the transport, or the case is
@@ -127,9 +132,11 @@ opt-in OpenRouter real mode described below.
       valid token counts alone, counts as proof). Absurd values (a cost above
       $1,000,000 or a count above 10^12) prove nothing.
     - Otherwise the cost is the larger of `usage.cost` and tokens × price,
-      with reasoning tokens beyond `completion_tokens` added. With no usable
-      `usage.cost`, reasoning tokens are always added on top of
-      `completion_tokens` (an upper bound under either billing convention).
+      with reasoning tokens added on top of `completion_tokens` unless a
+      `total_tokens` of exactly prompt + completion proves they are inside it
+      (or they exceed it): with no total, or a total that includes reasoning,
+      the token count is the upper bound under either billing convention,
+      even when a lower `usage.cost` is reported.
       A `total_tokens` that equals neither prompt + completion nor prompt +
       completion + reasoning makes the usage incomplete.
     - The recorded spend can therefore pass the stop-at by one call when a
@@ -205,9 +212,10 @@ opt-in OpenRouter real mode described below.
     symlinked ancestor swapped after the check cannot redirect a write.
     A header with no parsed block (unterminated, CRLF line ends), an END line
     outside any block (content cut short), a path given twice (no copy is
-    written) and a block that contains another FILE header (an unterminated
-    block that ran into the next file; neither file is written) are listed as
-    discarded, so the exit code is then 1.
+    written, counting every header, parsed or not) and a block that contains
+    another FILE header (an unterminated block that ran into the next file;
+    neither file is written) are listed as discarded, so the exit code is then
+    1.
 - **Real-run helpers (operator tools, not run by the regression gate):**
   - `openrouter_run_policy.py`: writes an untracked run policy outside the
     repo. It holds live prices (the dearest xAI endpoint as the bound, conditional
