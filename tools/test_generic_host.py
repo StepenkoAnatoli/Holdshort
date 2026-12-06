@@ -172,9 +172,10 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertIn("`route-via` is a label", readme)
         self.assertIn("route-via is a label", policy["notes"])
         # the code facts the docs state, checked in the code rather than only as text. Every module under
-        # hosts/grok is parsed and each READ of these keys is collected: x.get("k"), x["k"] (load) and
-        # "k" in x, with any quoting. Dict-literal keys are writes (route.py prints human_gate "none";
-        # the generator writes all three) and are not reads. A key built at run time would escape this.
+        # hosts/grok is parsed and each READ of these keys is collected: x.get/pop/setdefault("k"), x["k"]
+        # (load) and "k" in x, with any quoting. Dict-literal keys are writes (route.py prints human_gate
+        # "none"; the generator writes all three) and are not reads. Not covered: a key built at run time,
+        # getattr, iteration over the policy, and whole-policy hashing (the decision hash; tested below).
         import ast
         keys = ("human_gate", "route-via", "isolation_lower_bound")
         grok = ROOT / "hosts" / "grok"
@@ -183,18 +184,59 @@ class GenericHostSmoke(unittest.TestCase):
             rel = f.relative_to(grok).as_posix()
             for node in ast.walk(ast.parse(f.read_text(encoding="utf-8"), str(f))):
                 hit = None
-                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr in ("get", "pop", "setdefault")
                         and node.args and isinstance(node.args[0], ast.Constant)):
                     hit = node.args[0].value
                 elif (isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load)
                         and isinstance(node.slice, ast.Constant)):
                     hit = node.slice.value
                 elif (isinstance(node, ast.Compare) and isinstance(node.left, ast.Constant)
-                        and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops)):
+                        and isinstance(node.ops[0], (ast.In, ast.NotIn))):  # "k" in x, not "k" == a in b
                     hit = node.left.value
                 if hit in reads:
                     reads[hit].add(rel)
         self.assertEqual(reads, {"human_gate": set(), "route-via": set(), "isolation_lower_bound": {"route.py"}})
+
+
+    def test_grok_unread_policy_keys_still_bind_the_decision(self):
+        # break test of bf83038 (H2): route-via and human_gate are read by no code, but the decision hash
+        # covers the whole policy, so editing either leaves the route alone and invalidates an issued decision
+        br = _load(ROOT / "hosts" / "grok" / "brief_route.py", "grok_brief_route_bind")
+        full = json.loads((ROOT / "tests" / "fixtures" / "grok-FAKE" / "policy-FAKE-full.json").read_text(encoding="utf-8"))
+        brief = br.load_brief(ROOT / "tests" / "fixtures" / "grok-FAKE" / "brief-general.json")
+        base = br.decide(brief, full)
+        self.assertEqual(base["route"], "delegate")
+        edited = json.loads(json.dumps(full))
+        edited["human_gate"] = "review-before-merge"
+        for p in edited["profiles"]:
+            p["route-via"] = "elsewhere"
+        after = br.decide(brief, edited)
+        self.assertEqual((after["route"], after["profile"], after["human-gate"]),
+                         (base["route"], base["profile"], base["human-gate"]))
+        self.assertNotEqual(after["decision-sha256"], base["decision-sha256"])
+        readme = " ".join((ROOT / "hosts" / "grok" / "README.md").read_text(encoding="utf-8").split())
+        self.assertIn("covered by the decision hash", readme)
+        self.assertNotIn("it has no effect", readme)
+        self.assertIn("decision hash", self._template_policy()["notes"])
+
+    def test_grok_price_fetches_never_carry_the_key(self):
+        # break test of bf83038 (H3): the README says prices come from GET /models and
+        # GET /models/{id}/endpoints without the key; check the calls openrouter.live_prices makes
+        orm = _load(ROOT / "hosts" / "grok" / "openrouter.py", "grok_openrouter_prices")
+        calls = []
+        ep = {"tag": "xai", "pricing": {"prompt": "0.000002", "completion": "0.00001"}}
+
+        def fake_get_json(path, auth):
+            calls.append((path, auth))
+            if path == "/models":
+                return {"data": [{"id": "x-ai/m", "pricing": {"prompt": "0.000002", "completion": "0.00001"}}]}
+            return {"data": {"endpoints": [ep]}}
+        orm._get_json = fake_get_json
+        orm.live_prices(["x-ai/m"])
+        self.assertEqual(calls, [("/models", False), ("/models/x-ai/m/endpoints", False)])
+        readme = " ".join((ROOT / "hosts" / "grok" / "README.md").read_text(encoding="utf-8").split())
+        self.assertIn("headroom probe", readme)  # H5: the first prompt calibration sends
 
     def test_grok_supervise_demo_runs_a_local_command_without_dispatching(self):
         proc = subprocess.run(

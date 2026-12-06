@@ -218,7 +218,8 @@ opt-in OpenRouter real mode described below.
      passes for that brief.
    - Calibration has no brief and no Gate 1. It runs only through
      `calibrate66.py`, the trusted launcher of the opt-in calibration protocol
-     described above. It sends the key to OpenRouter with the protocol's task
+     described above. It sends the key to OpenRouter with the protocol's
+     prompts: the headroom probe first (a generated CSV), then the task
      prompts. By default it also uses authenticated `GET /key` to check the
      provider-side spending limit; `--allow-no-provider-limit` skips that check
      (and that request) and relies on the local ledger instead. Prices come
@@ -246,11 +247,13 @@ opt-in OpenRouter real mode described below.
   them), `prices`, `accounting`, `allowances`, `economics` and
   `fingerprint-max-age-days`, plus `"FAKE": false` for real mode (which also
   needs authorization destinations `openrouter` and `xai`). `route-via` is a
-  label only; no code reads it. For real runs,
+  label: no code reads it or branches on it. For real runs,
   `openrouter_run_policy.py` generates that shape outside the repository.
   `human_gate` is not a policy input: no code reads it, and HumanGate comes
   only from the task brief's `humanGate` (the generator and the FAKE fixture
-  still write it; it has no effect). `isolation_lower_bound` is read only by
+  still write it). Neither key changes a route, but like every byte of the
+  policy both are covered by the decision hash: editing either after a
+  decision makes `dispatch.py` refuse that decision. `isolation_lower_bound` is read only by
   `route.py` without `--brief`, to print `host isolation floor`;
   `brief_route.py` ignores it and reads `isolation.capability`.
 - `brief_route.py` — brief validation, Gates 1–5 per candidate profile, and
