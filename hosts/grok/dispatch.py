@@ -683,6 +683,11 @@ def main(argv=None) -> int:
         body = price = None
         if why is None and args.real_openrouter:
             body, price, why = real_plan(args, brief, dec)
+        elif why is None:
+            try:  # before the reservation, as real_plan: a refused source never burns the decision (break test, H4)
+                body = payload_for(brief, dec)
+            except ValueError as exc:  # a secret-shaped or non-UTF-8 source
+                why = str(exc)
         if why is None and not _reserve(args.ledger, dec["decision-sha256"]):
             why = f"decision {dec['decision-sha256']} was already used (replay refused)"
     except OSError as exc:
@@ -693,9 +698,12 @@ def main(argv=None) -> int:
         return REFUSED
 
     route = _load("grok_route", "route.py")
-    if body is None:
-        body = payload_for(brief, dec)
-    auth = issue(args, dec, body, price)
+    try:
+        auth = issue(args, dec, body, price)
+    except OSError as exc:
+        print(shown(f"REFUSED: the hand-off could not be prepared ({type(exc).__name__}: {exc})"))
+        print("No request sent; no process started (the decision hash stays recorded as used).")
+        return REFUSED
     mode = f"REAL, model {dec['profile-model']}, provider xAI only; {args.plan_note}" if args.real_openrouter else "MOCK only"
     print(shown(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} ({mode})"),
           flush=True)

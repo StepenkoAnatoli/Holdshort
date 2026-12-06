@@ -1517,6 +1517,23 @@ class BreakTest3d215f8(IncompleteMock):
                        encoding="utf-8")
         return bp, pol
 
+    def test_h4_a_secret_shaped_source_is_refused_before_the_decision_is_used(self):
+        # mock mode built the payload after reserving the decision and outside the refusal handler: a traceback,
+        # exit 1, and the decision burned
+        bp, pol = self.workspace_with("api_" + "key = " + "Zq" * 10 + "\n")
+        dp = self.decision_for(bp, policy=pol)
+        p, _ = self.dispatch(bp, dp, policy=pol, state="h4")
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertIn("REFUSED: source fixtures/transactions.csv holds a secret-shaped value", p.stdout)
+        self.assertNotIn(json.loads(dp.read_text())["decision-sha256"],
+                         self.ledger.read_text() if self.ledger.exists() else "", "the decision was burned")
+
+    def test_h4_control_a_clean_source_is_sent(self):
+        bp, pol = self.workspace_with("a,b\n1,2\n")
+        p, _ = self.dispatch(bp, self.decision_for(bp, policy=pol), policy=pol, state="h4c")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
     def test_h6_a_cut_off_reply_from_another_model_is_not_verified(self):
         # the length check ran before the model check: a wrong-model cut-off was INCOMPLETE (7), not 5
         brief = self.fix / "brief-general.json"
