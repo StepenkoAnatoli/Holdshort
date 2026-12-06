@@ -1212,6 +1212,34 @@ class GenericHostSmoke(unittest.TestCase):
             else:
                 self.fail(f"{name}: more than 200 lines")
 
+    def test_grok_supervise_demo_setup_failure_keeps_exit_code_precedence(self):
+        # GPT review of bcd711a (P2): an OSError while setting up the demo (ENOSPC creating the temporary directory)
+        # escaped main() as a traceback, so a validation failure (rc 7 here) was never returned. It is now a supervise
+        # failure, reported and ranked after validation and policy.
+        import contextlib
+        import errno
+        import io
+        from unittest import mock
+        grok = _load(GROK_ROUTE, "grok_route")
+
+        def no_space(*a, **k):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        with tempfile.TemporaryDirectory() as td:
+            missing = str(Path(td) / "no-such-policy.json")
+            for check_rc, argv, expected in ((7, ["--supervise-demo"], 7),
+                                             (0, ["--supervise-demo", "--policy", missing], 1),
+                                             (0, ["--supervise-demo"], 1)):
+                with self.subTest(check_rc=check_rc, argv=argv):
+                    out = io.StringIO()
+                    with mock.patch.object(grok, "run_policy_check", lambda: check_rc), \
+                            mock.patch.object(grok.tempfile, "TemporaryDirectory", no_space), \
+                            contextlib.redirect_stdout(out):
+                        rc = grok.main(argv)
+                    self.assertEqual(rc, expected, out.getvalue())
+                    self.assertIn("supervise demo could not run or clean up", out.getvalue())
+                    self.assertIn("No space left on device", out.getvalue())
+                    self.assertIn("Route:             blocked", out.getvalue())
+
 
 
 if __name__ == "__main__":

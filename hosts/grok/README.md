@@ -53,7 +53,10 @@ supervision. It does not call the xAI API and does not perform live routing.
   `tools/host_watchdog.py --cleanup-on-exit`. That is not a model call and
   does not make a profile eligible. `supervise rc=0` means the command
   completed; host_watchdog returns 0 whatever its exit cleanup could verify,
-  and its own `after the command exited` line on stderr says which.
+  and its own `after the command exited` line on stderr says which. A demo
+  that cannot create its temporary directory, start the supervisor or clean
+  up prints `supervise demo could not run or clean up: ...` and counts as a
+  supervise failure (exit 1), ranked after a validation or policy failure.
 - A missing, not-a-regular-file (a directory, a device), invalid, non-UTF-8,
   oversized (over 1 MiB), or too-deeply-nested
   (over 32 levels) `--policy` file is also `blocked` / advisory-only, and the

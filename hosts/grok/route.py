@@ -441,20 +441,24 @@ def print_assessment(assessment: dict | None, policy_error: str | None) -> None:
 
 def run_supervise_demo() -> int:
     print("Supervise demo (local host_watchdog only; not a model dispatch):")
-    with tempfile.TemporaryDirectory(prefix="grok-supervise-demo-") as directory:
-        state = Path(directory) / "state.json"
-        rc = supervise(
-            [sys.executable, "-c", "print('ok')"],
-            "grok-supervise-demo",
-            state,
-            timeout=30,
-        )
-        if rc == 0:  # host_watchdog returns 0 for a completed command whatever its exit cleanup could verify
-            print("  supervise rc=0 (the command completed; host_watchdog's \"after the command exited\" line "
-                  "on stderr says whether its cleanup was verified)")
-        else:
-            print(f"  supervise rc={rc}")
-        return rc
+    try:
+        with tempfile.TemporaryDirectory(prefix="grok-supervise-demo-") as directory:
+            state = Path(directory) / "state.json"
+            rc = supervise(
+                [sys.executable, "-c", "print('ok')"],
+                "grok-supervise-demo",
+                state,
+                timeout=30,
+            )
+            if rc == 0:  # host_watchdog returns 0 for a completed command whatever its exit cleanup could verify
+                print("  supervise rc=0 (the command completed; host_watchdog's \"after the command exited\" line "
+                      "on stderr says whether its cleanup was verified)")
+            else:
+                print(f"  supervise rc={rc}")
+            return rc
+    except OSError as exc:  # no temporary directory (ENOSPC, unwritable), no supervisor process, or a failed cleanup
+        print(f"  supervise demo could not run or clean up: {shown(exc)}")
+        return 1
 
 
 def main(argv: list[str] | None = None) -> int:
