@@ -3,15 +3,20 @@
 
 `GET https://openrouter.ai/api/v1/models/<model id>/endpoints` is public and free
 (no key is sent). For each profile row it names a model and the first-party base
-provider slug its manifest route pins (`openai`, `deepseek`), and this module
+provider slug its manifest route pins (`openai`, `deepseek`, `xai`), and this module
 keeps exactly that provider's **standard** endpoint:
 
   * the endpoint whose `tag` is the slug and whose `service_tier` is null; tier
     endpoints (`openai/flex`, `openai/fast`, `.../ultrafast`) are never priced
     and never served, since a base slug does not match them;
   * refused when no such endpoint exists, or when another non-tier endpoint
-    shares the slug (`openai/eu`, `deepseek/fp8`): a base slug would route to it
-    too, so one row could not price every endpoint the request may reach;
+    shares the slug (`openai/eu`, `deepseek/fp8`, `xai/zdr`): a base slug would
+    route to it too. Such a sibling is accepted only when one row prices it as
+    well: the same provider and endpoint name, unquantized, and a `pricing`
+    object equal to the standard endpoint's (overrides included). Accepted
+    siblings are listed in the row's `sibling_endpoints`;
+  * the slug is the maker's (`comparison_manifest.openrouter_maker_slug`): the
+    model's namespace, except `x-ai`, whose endpoints are tagged `xai`;
   * refused when the endpoint reports a quantization (fp8, fp4, int8, ...);
   * a `min_prompt_tokens` price override becomes the row's `long_context`; any
     other override (time of day) may only lower a rate, so the base row stays the
@@ -86,12 +91,21 @@ def row_from_endpoints(doc, model: str, slug: str) -> dict:
     standard = [e for e in rows if e.get("tag") == slug and e.get("service_tier") is None]
     siblings = [e for e in rows if type(e.get("tag")) is str and e["tag"].startswith(slug + "/")
                 and e.get("service_tier") is None]
+    maker = cm.openrouter_maker_slug(match.group(1))
+    if slug != maker:
+        raise PriceSheetError(f"{model}: slug {slug!r} is not {maker!r}, the provider slug of the model's maker")
     if not standard:
         raise PriceSheetError(f"{model} has no standard endpoint tagged {slug!r}")
-    if len(standard) + len(siblings) > 1:
-        raise PriceSheetError(f"{model} has more than one non-tier endpoint under {slug!r}; the base slug would route "
-                              "to each of them, so one row cannot price them")
+    if len(standard) > 1:
+        raise PriceSheetError(f"{model} has more than one standard endpoint tagged {slug!r}; one row cannot price both")
     endpoint = standard[0]
+    for sibling in siblings:
+        if (sibling.get("provider_name") != endpoint.get("provider_name") or sibling.get("name") != endpoint.get("name")
+                or sibling.get("quantization") not in UNQUANTIZED or not isinstance(sibling.get("pricing"), dict)
+                or sibling["pricing"] != endpoint.get("pricing")):
+            raise PriceSheetError(f"{model} has more than one non-tier endpoint under {slug!r} ({sibling['tag']!r} "
+                                  "differs in provider, model, quantization or pricing); the base slug would route to "
+                                  "each of them, so one row cannot price them")
     provider = endpoint.get("provider_name")
     if type(provider) is not str or not cm.OPENROUTER_PROVIDER_NAME.fullmatch(provider):
         raise PriceSheetError(f"{model}: provider_name is not a short display name")
@@ -122,6 +136,10 @@ def row_from_endpoints(doc, model: str, slug: str) -> dict:
     else:
         row["cache_write_rate_per_mtok"] = _per_mtok(write, "cache-write")
     _apply_overrides(row, pricing.get("overrides"), model)
+    if siblings:
+        row["sibling_endpoints"] = sorted(e["tag"] for e in siblings)
+        row["sibling_endpoints_note"] = ("The base slug also routes to these endpoints of the same provider; each lists "
+                                         "the same model, no quantization and pricing equal to this row's endpoint.")
     return row
 
 
