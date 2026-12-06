@@ -138,7 +138,11 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
             f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path} ({size} bytes)"
         )
     try:
-        policy = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicate_keys,
+        with path.open("rb") as fh:  # stat() above can be stale: never read past the bound
+            raw = fh.read(POLICY_MAX_BYTES + 1)
+        if len(raw) > POLICY_MAX_BYTES:
+            return None, f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path}"
+        policy = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys,
                             parse_int=_bounded_int)
     except OSError as exc:
         return None, f"host policy unreadable: {path}: {exc}"
@@ -230,10 +234,19 @@ def assess_policy(policy: dict) -> dict:
 
 
 
+def shown(value: object) -> str:
+    """A policy-controlled value as one inert line of text: every character that is not printable (newlines,
+    tabs, terminal escape sequences, Unicode line or paragraph separators, format characters) is written as its
+    escape, so policy content can never start a line of its own or forge a decision field."""
+    text = str(value)
+    return "".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in text)
+
+
 def ineligible_closing_line(profile_ids: list[str]) -> str:
     """Fail-closed closing line from the profiles actually assessed."""
     if not profile_ids:
         return "No dispatch. No profile is eligible."
+    profile_ids = [shown(pid) for pid in profile_ids]
     if len(profile_ids) == 1:
         return f"No dispatch. {profile_ids[0]} is not eligible."
     if len(profile_ids) == 2:
@@ -243,33 +256,32 @@ def ineligible_closing_line(profile_ids: list[str]) -> str:
 
 
 def first_failing_gate_line(policy: dict | None, policy_error: str | None = None) -> str:
-    """Presence-based first failing gate. This skeleton does not apply Gates 1-5.
+    """The first failing gate, only where this skeleton can establish it. It does not apply Gates 1-5.
 
-    Spec order (SKILL.md / spec-v2.md §4): Gate 1, then 2, then 3. Without a task
-    brief there is no acceptance contract and no verification check, so Gate 3
-    cannot pass, and Gate 4 is never reached: missing prices or allowances are
-    listed as missing inputs but are not the first failing gate. There is no
-    FirstFailingGate key in the §9 decision block; this is a reason line after it.
+    Spec order (SKILL.md / spec-v2.md §4) is Gate 1, then 2, then 3. A missing or invalid policy, or one with no
+    authorization at all, fails Gate 1, and Gate 1 is first. Anything else cannot be placed: a present authorization
+    or fingerprint is not shown to be valid (so Gates 1 and 2 are not established), and without a task brief there
+    is no acceptance contract (Gate 3). The line then says so and lists the missing inputs instead of naming a gate.
+    There is no FirstFailingGate key in the §9 decision block; this is a reason line after it.
     """
     note = " (presence check only; this skeleton does not apply Gates 1-5)"
     if policy_error or policy is None:
-        body = "Gate 1 (permissions/privacy): host policy is missing or invalid"
-    else:
-        missing = missing_host_inputs(policy)
-        if "authorization" in missing:
-            body = "Gate 1 (permissions/privacy): no authorization in host policy"
-        elif "capability fingerprints" in missing:
-            body = "Gate 2 (capabilities): no capability fingerprints in host policy"
-        else:
-            body = ("Gate 3 (verification): no task brief, so no acceptance contract "
-                    "or verification check is defined before start")
-    return "FirstFailingGate:  " + body + note
+        return "FirstFailingGate:  Gate 1 (permissions/privacy): host policy is missing or invalid" + note
+    missing = missing_host_inputs(policy)
+    if "authorization" in missing:
+        return "FirstFailingGate:  Gate 1 (permissions/privacy): no authorization in host policy" + note
+    head = "FirstFailingGate:  not determined (presence check only; this skeleton does not apply Gates 1-5): "
+    if "capability fingerprints" in missing:
+        return (head + "Gate 2 (capabilities) fails: no capability fingerprints in host policy; "
+                "Gate 1 is not established (authorization is present but not validated)")
+    return (head + "Gate 3 (verification) fails: no task brief, so no acceptance contract or verification "
+            "check is defined before start; Gates 1-2 are not established (their inputs are present but not validated)")
 
 
 def print_assessment(assessment: dict | None, policy_error: str | None) -> None:
     print("Host policy:")
     if policy_error:
-        print(f"  error: {policy_error}")
+        print(f"  error: {shown(policy_error)}")
         print("Difficulty:        high-or-ambiguous")
         print("Route:             blocked")
         print("Profile:           none — blocked")
@@ -292,16 +304,16 @@ def print_assessment(assessment: dict | None, policy_error: str | None) -> None:
     assert assessment is not None
     print(f"  host: {assessment.get('host')!r}")
     if _present(assessment.get("notes")):
-        print(f"  notes: {assessment['notes']}")
+        print(f"  notes: {shown(assessment['notes'])}")
     missing = list(assessment["missing"])
     if missing:
         print("  missing required host inputs: " + ", ".join(missing))
     if assessment.get("template"):
         print("  this file is a template only")
     if assessment.get("isolation_floor"):
-        print(f"  host isolation floor: {assessment['isolation_floor']}")
+        print(f"  host isolation floor: {shown(assessment['isolation_floor'])}")
     for candidate in assessment["candidates"]:
-        print(f"  candidate {candidate['id']}: not eligible — {candidate['reason']}")
+        print(f"  candidate {shown(candidate['id'])}: not eligible — {shown(candidate['reason'])}")
     if not assessment["candidates"]:
         print("  no profiles listed; none are eligible")
 
