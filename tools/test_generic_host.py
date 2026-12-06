@@ -1274,6 +1274,34 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertEqual(closes, opened)
         self.assertEqual(len(opened), 1)
 
+    def test_grok_validator_that_cannot_start_is_a_failed_check_not_a_traceback(self):
+        # GPT review of f8662ea (P2): an OSError starting tools/validate_skills.py (EAGAIN from fork, a missing
+        # interpreter) escaped main() before the blocked assessment or any exit code. It is a failed validation: an
+        # escaped diagnostic, the blocked decision, and a nonzero status that still takes precedence over supervise.
+        import contextlib
+        import errno
+        import io
+        from unittest import mock
+        grok = _load(GROK_ROUTE, "grok_route")
+
+        def cannot_start(*a, **k):
+            raise OSError(errno.EAGAIN, "Resource temporarily unavailable\nRoute:             delegate")
+        for demo_rc, argv in ((None, []), (5, ["--supervise-demo"])):
+            with self.subTest(demo_rc=demo_rc):
+                out = io.StringIO()
+                patches = [mock.patch.object(grok.subprocess, "call", cannot_start), contextlib.redirect_stdout(out)]
+                if demo_rc is not None:
+                    patches.append(mock.patch.object(grok, "run_supervise_demo", lambda: demo_rc))
+                with contextlib.ExitStack() as stack:
+                    for p in patches:
+                        stack.enter_context(p)
+                    rc = grok.main(argv)
+                text = out.getvalue()
+                self.assertEqual(rc, 1, text)
+                self.assertIn("skill validation could not start:", text)
+                self.assertIn("Resource temporarily unavailable\\nRoute:", text)  # the newline is escaped, inert
+                self.assertEqual([l for l in text.splitlines() if l.startswith("Route:")], ["Route:             blocked"])
+
 
 
 if __name__ == "__main__":

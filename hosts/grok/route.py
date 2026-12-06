@@ -49,8 +49,13 @@ _ISOLATION = frozenset({"none", "directory", "worktree+branch", "ephemeral-conta
 
 
 def run_policy_check() -> int:
-    """Validate the canonical skill before any routing decision."""
-    return subprocess.call([sys.executable, str(TOOLS / "validate_skills.py"), "--strict"])
+    """Validate the canonical skill before any routing decision. A validator that cannot be started (an OSError from
+    subprocess, such as EAGAIN from fork) is a failed check: an escaped diagnostic and status 1."""
+    try:
+        return subprocess.call([sys.executable, str(TOOLS / "validate_skills.py"), "--strict"])
+    except OSError as exc:
+        print(f"skill validation could not start: {shown(exc)}", flush=True)
+        return 1
 
 
 def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30) -> int:
