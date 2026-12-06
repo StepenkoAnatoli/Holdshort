@@ -269,6 +269,13 @@ After the break test of #179 at c6aead8 (its contract probes on that delta; test
     skipped, H5). The comment names the two limits that stay: something before seccomp that emulates success fails
     B3 (H2, as GPT's fifteenth review accepted), and under an outer errno policy a filter that does not trap skips
     outside CI's watchdog job (H4)
+
+After GPT's sixteenth review of #179 (test code only):
+  - each of B3's children leads a session and group of its own, and what it leaves in that group is killed when it
+    ends, by SIGSYS, normally or at its timeout; its exit is seen without reaping it (waitid with WNOWAIT), so the
+    group's id cannot name another group when the signal is sent, and the child is reaped after it. A descendant
+    that left the group is not reached (only a PID namespace or a cgroup bounds that). Each output is read as its
+    last 64 KiB
 """
 from __future__ import annotations
 
@@ -1289,33 +1296,50 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         limit, also after a refused kill (GPT's thirteenth review; the break test of 5753185, H1 and H3 on the delta).
         What is waited for is the child's own exit, not the end of its output: a descendant that keeps the output open
         cannot make a child that ended look like one that did not (the break test of c6aead8, H6 on the delta), and no
-        pipe of case()'s is inherited. Returns (returncode, stdout, stderr, None), or, when the child ran past SECONDS,
-        (None, stdout, stderr, (its TimeoutExpired, the kill's error or None)). A kill that raises ProcessLookupError
-        (the child ended) is no error; a child whose kill was refused may run on."""
+        pipe of case()'s is inherited.
+
+        The child leads a session and process group of its own, and what it leaves in that group is killed when it
+        ends, by SIGSYS, normally or at the timeout (GPT's sixteenth review). The child's exit is seen without reaping
+        it (waitid with WNOWAIT): until it is reaped, its pid, and with it the group's id, cannot name another process
+        or group, so the group signal reaches only the child's own group; the child is reaped after it. A descendant
+        that left the group (setsid or setpgid of its own) is not reached: only a PID namespace or a cgroup bounds that.
+
+        Returns (returncode, stdout, stderr, None), or, when the child ran past SECONDS, (None, stdout, stderr, (its
+        TimeoutExpired, the group kill's error or None)); each output is its last 64 KiB. A child whose kill was
+        refused may run on, unreaped."""
         import tempfile
+
+        def ended(pid, deadline):  # the child's exit, seen without reaping it
+            while os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.01)
+            return True
+
+        def tail(f, limit=65536):  # the output's last LIMIT bytes, so a flood of output cannot fill this case's memory
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - limit))
+            return f.read().decode(errors="replace")
+
         with tempfile.TemporaryFile() as child_out, tempfile.TemporaryFile() as child_err:
-            child = subprocess.Popen(argv, stdout=child_out, stderr=child_err)
-            stalled = None
-            try:
-                child.wait(timeout=seconds)
-            except subprocess.TimeoutExpired as timed_out:
-                refused = None
-                try:
-                    child.kill()  # this process's own child, not yet reaped
-                except ProcessLookupError:
-                    pass  # it ended meanwhile: the wait below reaps it
-                except OSError as e:
-                    refused = e
-                try:
-                    child.wait(timeout=10)  # bounded: after a refused kill the child may never end
-                except subprocess.TimeoutExpired:
-                    pass
-                stalled = (timed_out, refused)
-            texts = []
-            for f in (child_out, child_err):
-                f.seek(0)
-                texts.append(f.read().decode(errors="replace"))
-            return (None if stalled else child.returncode), texts[0], texts[1], stalled
+            child = subprocess.Popen(argv, stdout=child_out, stderr=child_err, start_new_session=True)
+            stalled, refused = None, None
+            done = ended(child.pid, time.monotonic() + seconds)
+            try:  # the child's group: the child (unreaped) and whatever it left in it; at the timeout, the child too
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError as e:
+                refused = e
+            if not done:
+                stalled = (subprocess.TimeoutExpired(argv, seconds), refused)
+                done = ended(child.pid, time.monotonic() + 10)  # bounded: after a refused kill it may never end
+            if done:
+                child.wait()  # reaped only now, after the group signal
+            err = tail(child_err)
+            if refused is not None and stalled is None:  # the child ended, but what it left may run on: say so
+                err += f"\n[run_bounded: the kill of the child's group was refused ({refused!r})]"
+            return (None if stalled else child.returncode), tail(child_out), err, stalled
 
     # The positive control the filter's check needs. It shows only that this Python exposes pidfd_send_signal (the
     # attribute is read, the call is not made) and that pidfd_open works; whether pidfd_send_signal reaches seccomp is
