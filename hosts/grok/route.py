@@ -154,12 +154,19 @@ def _depth(obj) -> int:
 
 def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
     """Return (policy, None) on success, or (None, error) if unusable."""
-    try:  # is_file() re-raises OSErrors other than ENOENT/ENOTDIR/EBADF/ELOOP (ENAMETOOLONG, EACCES on a parent)
-        if not path.is_file():
-            return None, f"host policy missing: {path}"
-        size = path.stat().st_size
+    # One stat(), not Path.is_file(): is_file() turns some OSErrors (ENAMETOOLONG, EACCES on a parent; from Python 3.14
+    # every OSError) into False, so an unreadable path would be reported as missing, differently on each Python.
+    try:
+        st = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None, f"host policy missing: {path}"
     except OSError as exc:
         return None, f"host policy unreadable: {path}: {exc}"
+    except ValueError:  # an embedded NUL
+        return None, f"host policy missing: {path}"
+    if not stat.S_ISREG(st.st_mode):
+        return None, f"host policy missing: {path}"
+    size = st.st_size
     if size > POLICY_MAX_BYTES:
         return None, (
             f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path} ({size} bytes)"

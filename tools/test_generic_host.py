@@ -734,15 +734,17 @@ class GenericHostSmoke(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
     def test_grok_policy_swapped_for_a_fifo_after_the_check_does_not_hang(self):
-        # break-test follow-up on ccfa8ef: is_file() then open() is check-then-act; a FIFO there made open() wait for a
-        # writer forever. is_file() is forced True to stand in for the swap.
+        # break-test follow-up on ccfa8ef: stat() then open() is check-then-act; a FIFO there made open() wait for a
+        # writer forever. stat() is made to report a regular file to stand in for the swap.
         script = (
             "import importlib.util, sys\n"
             "from pathlib import Path\n"
             "from unittest import mock\n"
             "spec = importlib.util.spec_from_file_location('grok_route', sys.argv[1])\n"
             "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
-            "with mock.patch.object(Path, 'is_file', lambda self: True):\n"
+            "real = Path.stat\n"
+            "regular = real(Path(sys.argv[3]))\n"
+            "with mock.patch.object(Path, 'stat', lambda self, *a, **k: regular):\n"
             "    policy, err = m.load_host_policy(Path(sys.argv[2]))\n"
             "print(policy is None, err)\n"
         )
@@ -750,7 +752,7 @@ class GenericHostSmoke(unittest.TestCase):
             fifo = Path(td) / "policy.json"
             os.mkfifo(fifo)
             try:
-                proc = subprocess.run([sys.executable, "-c", script, str(GROK_ROUTE), str(fifo)],
+                proc = subprocess.run([sys.executable, "-c", script, str(GROK_ROUTE), str(fifo), str(GROK_ROUTE)],
                                       capture_output=True, text=True, timeout=20)
             except subprocess.TimeoutExpired:
                 self.fail("load_host_policy() blocked opening a FIFO")
