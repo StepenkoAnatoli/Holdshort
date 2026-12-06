@@ -276,6 +276,19 @@ After GPT's sixteenth review of #179 (test code only):
     group's id cannot name another group when the signal is sent, and the child is reaped after it. A descendant
     that left the group is not reached (only a PID namespace or a cgroup bounds that). Each output is read as its
     last 64 KiB
+
+After GPT's seventeenth review of #179 (test code only):
+  - a child of B3's whose exit is first seen at or after its deadline has timed out: the exit counts as in time only
+    if the clock, read after the waitid that saw it, is still before the deadline. The poll that saw it could come
+    after the deadline, and a probe that ran 31 s passed B3 (its call held 31 s, the case's poll delayed past it);
+    it is now a stalled probe, an unmet prerequisite
+  - a refused kill of the control's or the probe's group is an unmet prerequisite (skip, or fail with
+    HOLDSHORT_REQUIRE_SECCOMP=1), reported in the case's result, not only as a note in the child's stderr: with the
+    kill refused, B3 passed and a sleeper the control or the probe left in its group ran on. A probe's result is still
+    checked for the filter's own defects first
+  - each child, and what it starts, writes at most 1 MiB to any file (RLIMIT_FSIZE: a write beyond it fails with
+    EFBIG, or SIGXFSZ ends a writer that does not ignore it; Python ignores it): a probe that wrote 50 MiB to its
+    output filled the case's temporary file with all of it
 """
 from __future__ import annotations
 
@@ -1304,17 +1317,28 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         or group, so the group signal reaches only the child's own group; the child is reaped after it. A descendant
         that left the group (setsid or setpgid of its own) is not reached: only a PID namespace or a cgroup bounds that.
 
-        Returns (returncode, stdout, stderr, None), or, when the child ran past SECONDS, (None, stdout, stderr, (its
-        TimeoutExpired, the group kill's error or None)); each output is its last 64 KiB. A child whose kill was
-        refused may run on, unreaped."""
+        Returns (returncode, stdout, stderr, timed_out, refused): returncode is None when the child ran past SECONDS,
+        and timed_out is then its TimeoutExpired (else None); refused is the group kill's error, or None when the kill
+        was sent or found nothing to signal. A refused kill means what the child left may run on, so the callers
+        treat it as an unmet prerequisite of their own, never as a clean end (GPT's seventeenth review). Each output is
+        its last 64 KiB, and each file is bounded too: the child and what it starts write at most 1 MiB to any file
+        (RLIMIT_FSIZE, inherited: a write beyond it fails with EFBIG, or SIGXFSZ ends a writer that does not ignore
+        it), so a flood fills neither this case's memory nor its disk (GPT's seventeenth review). A child whose kill
+        was refused may run on, unreaped."""
         import tempfile
 
-        def ended(pid, deadline):  # the child's exit, seen without reaping it
-            while os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
-                if time.monotonic() >= deadline:
-                    return False
+        def ended(pid, deadline):
+            """Waits until DEADLINE for the child's exit, seen without reaping it. Returns (exited, in_time). The exit
+            is in time only if the clock, read after the waitid that saw it, is still before DEADLINE: an exit seen at
+            or after the deadline is a timeout, though the child may have ended just before it, and never the other
+            way, so a child that ran past its time is never taken for one that ended within it (GPT's seventeenth
+            review: the poll that saw the exit could come after the deadline, and it counted as in time)."""
+            while True:
+                exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+                in_time = time.monotonic() < deadline
+                if exited or not in_time:
+                    return exited, exited and in_time
                 time.sleep(0.01)
-            return True
 
         def tail(f, limit=65536):  # the output's last LIMIT bytes, so a flood of output cannot fill this case's memory
             size = f.seek(0, os.SEEK_END)
@@ -1322,24 +1346,27 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             return f.read().decode(errors="replace")
 
         with tempfile.TemporaryFile() as child_out, tempfile.TemporaryFile() as child_err:
-            child = subprocess.Popen(argv, stdout=child_out, stderr=child_err, start_new_session=True)
-            stalled, refused = None, None
-            done = ended(child.pid, time.monotonic() + seconds)
+            soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+            bound = min(v for v in (1 << 20, soft, hard) if v != resource.RLIM_INFINITY)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (bound, hard))  # the child inherits it; this case writes nothing
+            try:
+                child = subprocess.Popen(argv, stdout=child_out, stderr=child_err, start_new_session=True)
+            finally:
+                resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+            exited, in_time = ended(child.pid, time.monotonic() + seconds)
+            refused = None
             try:  # the child's group: the child (unreaped) and whatever it left in it; at the timeout, the child too
                 os.killpg(child.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             except OSError as e:
                 refused = e
-            if not done:
-                stalled = (subprocess.TimeoutExpired(argv, seconds), refused)
-                done = ended(child.pid, time.monotonic() + 10)  # bounded: after a refused kill it may never end
-            if done:
+            timed_out = None if in_time else subprocess.TimeoutExpired(argv, seconds)
+            if not exited:
+                exited, _ = ended(child.pid, time.monotonic() + 10)  # bounded: after a refused kill it may never end
+            if exited:
                 child.wait()  # reaped only now, after the group signal
-            err = tail(child_err)
-            if refused is not None and stalled is None:  # the child ended, but what it left may run on: say so
-                err += f"\n[run_bounded: the kill of the child's group was refused ({refused!r})]"
-            return (None if stalled else child.returncode), tail(child_out), err, stalled
+            return (None if timed_out else child.returncode), tail(child_out), tail(child_err), timed_out, refused
 
     # The positive control the filter's check needs. It shows only that this Python exposes pidfd_send_signal (the
     # attribute is read, the call is not made) and that pidfd_open works; whether pidfd_send_signal reaches seccomp is
@@ -1351,11 +1378,18 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # child, so a policy that traps or kills on pidfd_open ends the child, not this case (the break test of c9d5db0,
     # H2 on the delta); one that holds pidfd_open (a notification never answered, a tracer) leaves the child running
     # past its 30 s, and pidfds are not usable here either (the break test of 5753185, H3 on the delta).
-    rc, _, ctl_err, stalled = run_bounded([sys.executable, "-c", "import os, signal; signal.pidfd_send_signal; "
-                                           "os.close(os.pidfd_open(os.getpid()))"], 30)
-    if stalled is not None:
+    rc, _, ctl_err, timed_out, refused = run_bounded([sys.executable, "-c", "import os, signal; "
+                                                      "signal.pidfd_send_signal; os.close(os.pidfd_open(os.getpid()))"],
+                                                     30)
+    if timed_out is not None:
         out["unusable"] = ("the control child did not end within 30 s (pidfd_open held?)"
-                           + (f"; killing it was refused ({stalled[1]!r}), so it may run on" if stalled[1] else ""))
+                           + (f"; killing it was refused ({refused!r}), so it may run on" if refused else ""))
+    elif refused is not None:
+        # The control ended, but the kill of its group was refused: what it left there may run on, and this case
+        # cannot clean up after its children here, so nothing it runs next would start clean (GPT's seventeenth
+        # review: B3 went on as if the control had ended clean)
+        out["unusable"] = (f"the control child ended with {rc}, but the kill of its group was refused ({refused!r}): "
+                           "what it left may run on, and B3 cannot clean up after its children here")
     elif rc != 0:  # no pidfd_send_signal in this Python, or pidfd_open missing, refused or trapped
         out["unusable"] = ("this Python lacks pidfd_send_signal, or pidfd_open does not work here (the control child "
                            f"ended with {rc}): {ctl_err.strip()[-200:]}")
@@ -1369,24 +1403,35 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # the probe's outputs are files of this case's own (run_bounded): a probe that outlived a refused kill would
     # otherwise hold this case's stderr, which is case()'s pipe, so case() would wait for its own 120 s timeout and
     # report only that (the break test of 5753185, H1 on the delta)
-    rc, opened, probe_err, stalled = run_bounded([sys.executable, "-c", "import os, signal; fd = os.pidfd_open("
-                                                  "os.getpid()); print('opened', flush=True); "
-                                                  "signal.pidfd_send_signal(fd, 0)"], 30)
-    if stalled is not None:
-        # A probe that does not end held its call before seccomp could trap it (a tracer, a notification never
-        # answered; B3's own filter only traps, it never holds): the filter cannot be shown in force, an unmet
-        # prerequisite like a refusal there, as the control's own stall is (the break test of c6aead8, H3 on the
-        # delta). The timeout and a refused kill are in the reason, so neither is masked (GPT's thirteenth review)
-        refused = f"; killing it was refused ({stalled[1]!r}), so it may run on" if stalled[1] else ""
+    rc, opened, probe_err, timed_out, refused = run_bounded([sys.executable, "-c", "import os, signal; "
+                                                             "fd = os.pidfd_open(os.getpid()); "
+                                                             "print('opened', flush=True); "
+                                                             "signal.pidfd_send_signal(fd, 0)"], 30)
+    if timed_out is not None:
+        # A probe that does not end within its time held its call before seccomp could trap it (a tracer, a
+        # notification never answered; B3's own filter only traps, it never holds): the filter cannot be shown in
+        # force, an unmet prerequisite like a refusal there, as the control's own stall is (the break test of
+        # c6aead8, H3 on the delta). The timeout and a refused kill are in the reason, so neither is masked (GPT's
+        # thirteenth review)
+        killing = f"; killing it was refused ({refused!r}), so it may run on" if refused else ""
         so_far = (f"; its output so far: {opened.strip()[-80:]!r}, {probe_err.strip()[-120:]!r}"
                   if opened.strip() or probe_err.strip() else "")
-        out["probe_stalled"] = f"its probe child did not end within 30 s (its call held before seccomp?){refused}{so_far}"
+        out["probe_stalled"] = ("its probe child did not end within 30 s (its call held before seccomp?)"
+                                f"{killing}{so_far}")
         print(json.dumps(out))
         sys.exit(0)
     # the filter is in force: pidfd_open works, and the pidfd_send_signal after it ends the caller by SIGSYS
     out["trap_works"] = opened.strip() == "opened" and rc == -signal.SIGSYS
-    out["trap_probe"] = {"marker": opened.strip(), "returncode": rc,  # for the skip's diagnosis
-                         "stderr": probe_err.strip()[-200:]}
+    out["trap_probe"] = {"marker": opened.strip()[-200:], "returncode": rc,  # for the skip's diagnosis (the
+                         "stderr": probe_err.strip()[-200:]}                  # marker's end: "opened" alone or not)
+    if refused is not None:
+        # The probe ended, but the kill of its group was refused: what it left may run on, so B3 cannot show that
+        # its own children are gone, and the cleanup under test does not run (GPT's seventeenth review: a probe ended
+        # by SIGSYS passed B3 here). What the probe showed of the filter is kept for the test's own checks
+        out["probe_cleanup_refused"] = (f"its probe child ended with {rc}, but the kill of its group was refused "
+                                        f"({refused!r}): what it left may run on")
+        print(json.dumps(out))
+        sys.exit(0)
     he._become_subreaper()
     proc = subprocess.Popen(["true"], start_new_session=True)
     proc.wait()  # the tree is empty when the cleanup runs
@@ -1859,6 +1904,9 @@ class GroupIdReuse(unittest.TestCase):
         # A limit remains: under an outer policy that refuses pidfd_send_signal with an errno, a filter that does not
         # trap ends the probe as a refusal before seccomp would (marker, exit 1), and B3 skips; CI's watchdog job,
         # with the variable, still fails there (the break test of c6aead8, H4).
+        # B3's own cleanup is a prerequisite too: when the kill of the control's or the probe's group is refused, what
+        # that child left may run on, and B3 skips, or fails with the variable (GPT's seventeenth review). The two
+        # checks above still apply to what the probe showed before its group kill was refused.
         probe = r.get("trap_probe") or {}
         went_through = (probe.get("marker"), probe.get("returncode")) == ("opened", 0)
         trapped_early = (probe.get("marker"), probe.get("returncode")) == ("", -int(signal.SIGSYS))
@@ -1870,6 +1918,8 @@ class GroupIdReuse(unittest.TestCase):
         why = (r.get("unusable") or (r.get("filter") and f"no seccomp filter here: {r['filter']}")
                or (r.get("probe_stalled")
                    and f"the trapping filter cannot be shown in force here: {r['probe_stalled']}")
+               or (r.get("probe_cleanup_refused")
+                   and f"B3 cannot clean up after its probe child here: {r['probe_cleanup_refused']}: {r}")
                or (not r.get("trap_works") and "the trapping filter cannot be shown in force here: its probe child "
                    f"printed {probe.get('marker')!r} and ended with {probe.get('returncode')} (the marker 'opened' "
                    f"and SIGSYS, -{int(signal.SIGSYS)}, expected); something may refuse or handle pidfd_send_signal "
