@@ -50,6 +50,8 @@ fails closed (invalid-run) without a sandbox.
       PROTOCOL-66 version 9, GPT review of ceabc8c)
   S37 the host counts only progress records with the run's key and nonce (forged ones change nothing), and a final
       record that contradicts them (violations, completed outcomes, seq) is invalid-run
+  S39 every grade result says what decided it (decided_by): the final record, the progress records (a runner that
+      stopped without a final record after a candidate interaction) or none (PROTOCOL-66 v9, amended in place)
 """
 from __future__ import annotations
 
@@ -1505,6 +1507,7 @@ class S36_RunnerStallOnCandidateData(unittest.TestCase):
         self.assertIn("timeout", r["detail"])
         self.assertEqual(r["tests"], {"test_hidden.T.test_a_first": "pass", "test_hidden.T.test_b_count": "timeout",
                                       "test_hidden.T.test_c_after": "not-run"})
+        self.assertEqual(r["decided_by"], "progress-records")
 
     @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
     def test_a_stall_in_module_code_after_a_candidate_call_is_a_model_failure(self):
@@ -1725,6 +1728,69 @@ class S38_StringBytesSubclassMembership(unittest.TestCase):
                  "        self.assertFalse(arrived('03f5-AS-KRAM'))\n        self.assertTrue(arrived('devirra'))\n")
         r = _sg({"solution.py": self.CODE}, tests)
         self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+class S39_DecidedBy(unittest.TestCase):
+    """PROTOCOL-66 v9, amended in place (owner-approved): every grade result carries decided_by, so a consumer (the
+    task validator) can tell a grade decided by the trusted runner's final record from one decided by its progress
+    records after it stopped without a final record, without reading the detail text. Reuses S37's helpers."""
+    EXPECTED, BEGUN, TOUCHED = S37_ProgressRecordUnit.EXPECTED, S37_ProgressRecordUnit.BEGUN, S37_ProgressRecordUnit.TOUCHED
+    _line = staticmethod(S37_ProgressRecordUnit._line)
+    _run, _progress = S37_ProgressRecordUnit._run, S37_ProgressRecordUnit._progress
+    _final, _classify = S37_ProgressRecordUnit._final, S37_ProgressRecordUnit._classify
+
+    def test_classify_says_what_decided_each_result(self):
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        passed = {t: "pass" for t in self.EXPECTED}
+        viol = self.TOUCHED + [{"event": "violation", "why": "unknown handle"}]
+        cases = {
+            "pass": (self._progress(key, nonce, self.TOUCHED) + [self._final(key, nonce, 3)], {}, "pass", "final-record"),
+            "a failed test": (self._progress(key, nonce, self.TOUCHED)
+                              + [self._final(key, nonce, 3, {**passed, "test_hidden.T.test_a": "fail"})], {},
+                              "model-failure", "final-record"),
+            "violation in the final record": (self._progress(key, nonce, viol)
+                                              + [self._final(key, nonce, 4, violations=["unknown handle"])], {},
+                                              "security-failure", "final-record"),
+            "the executor never started": ([self._line(key, {"kind": "final", "nonce": nonce, "started": False, "why": "x",
+                                                             "progress_seq": 0})], {}, "invalid-run", "final-record"),
+            "no final record after an interaction": (self._progress(key, nonce, self.TOUCHED), {"hung": True},
+                                                     "model-failure", "progress-records"),
+            "a violation record, then no final record": (self._progress(key, nonce, viol), {"hung": True},
+                                                         "security-failure", "progress-records"),
+            "no final record and no interaction": (self._progress(key, nonce, self.BEGUN), {"hung": True},
+                                                   "invalid-run", "none"),
+            "no record at all": ([], {"hung": True}, "invalid-run", "none"),
+            "a final record that contradicts the progress records": (
+                self._progress(key, nonce, self.TOUCHED) + [self._final(key, nonce, 5)], {}, "invalid-run", "none"),
+        }
+        for name, (lines, kw, outcome, decided) in cases.items():
+            with self.subTest(case=name):
+                kw = {"hung": False, "rc": 0, **kw}
+                r = self._classify(lines, key, nonce, **kw)
+                self.assertEqual(r["outcome"], outcome, r["detail"])
+                self.assertEqual(r.get("decided_by"), decided, r)
+
+    def test_a_runner_error_in_the_final_record_is_decided_by_it(self):
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        line = self._line(key, {"kind": "final", "nonce": nonce, "started": True, "import_errors": {}, "violations": [],
+                                "progress_seq": 3, "tests": {}, "executor": {}, "runner_error": "MemoryError"})
+        r = self._classify(self._progress(key, nonce, self.TOUCHED) + [line], key, nonce, hung=False, rc=0)
+        self.assertEqual((r["outcome"], r.get("decided_by")), ("invalid-run", "final-record"), r)
+
+    def test_results_before_any_runner_are_decided_by_none(self):
+        if SG is None:
+            self.skipTest("grader module unavailable")
+        tests = [("test_hidden.py", "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")]
+        with mock.patch.object(SG, "sandbox_status", return_value=(False, "no bwrap here")):
+            r = SG.grade({"solution.py": "x = 1\n"}, tests)
+        self.assertEqual((r["outcome"], r.get("decided_by")), ("invalid-run", "none"), r)
+        with mock.patch.object(SG, "sandbox_status", return_value=(True, "")):
+            r = SG.grade({"solution.py": "x = 1\n"}, [("test_hidden.py", "this does not parse(")])
+            self.assertEqual((r["outcome"], r.get("decided_by")), ("invalid-run", "none"), r)
+            with mock.patch.object(SG, "_run_pair", side_effect=OSError("cannot start")):
+                r = SG.grade({"solution.py": "x = 1\n"}, tests)
+            self.assertEqual((r["outcome"], r.get("decided_by")), ("invalid-run", "none"), r)
+        self.assertEqual(SG.DECIDED_BY, ("final-record", "progress-records", "none"))
 
 
 if __name__ == "__main__":

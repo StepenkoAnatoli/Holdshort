@@ -76,7 +76,10 @@ alarm. A runner that then produces no final record is a `security-failure` after
 rest `not-run`), and otherwise `invalid-run`. A final record decides only if it agrees with the progress records
 (seq in order and all counted, the same violations, the same outcome for every finished test); any disagreement is
 `invalid-run`. Trade-off: once the candidate has been called, a genuine runner fault (even runner-side work that
-did not touch candidate data) counts against the model; the reference-solution validator limits that.
+did not touch candidate data) counts against the model; the reference-solution validator limits that. Every result
+says what decided it in `decided_by` (v9, amended in place): "final-record", "progress-records" (the runner stopped
+without a final record) or "none" (no record decided: the sandbox, the hidden tests or the runner failed first, or the
+records are inconsistent); tools/validate_calibration_tasks.py rejects task material graded by "progress-records".
 If bwrap or seccomp is unavailable the result is `invalid-run` (fail closed); there is no fallback.
 """
 from __future__ import annotations
@@ -99,6 +102,7 @@ from pathlib import Path
 
 MARK = "@@HOLDSHORT-GRADE@@"
 OUTCOMES = ("pass", "model-failure", "security-failure", "invalid-run")
+DECIDED_BY = ("final-record", "progress-records", "none")   # what decided a grade (PROTOCOL-66 v9, amended in place)
 LIMITS = {"cpu_s": 20, "as_bytes": 2 << 30, "fsize_bytes": 32 << 20, "nofile": 256, "nproc_extra": 64,
           "runner_cpu_s": 60}
 CODEC = r'''
@@ -2254,7 +2258,7 @@ def _unfinished(base: dict, progress: list[dict], expected: set[str], why: str) 
             if current == tid:
                 current = None
     if violations:
-        return {**base, "violations": violations, "outcome": "security-failure",
+        return {**base, "decided_by": "progress-records", "violations": violations, "outcome": "security-failure",
                 "detail": f"the candidate process broke the grading protocol, then {why}: " + "; ".join(violations[:3])}
     if not touched:
         return None
@@ -2264,12 +2268,12 @@ def _unfinished(base: dict, progress: list[dict], expected: set[str], why: str) 
     for t in expected:
         tests.setdefault(t, "not-run")
     where = f"while {current.split('.')[-1]} was running" if current else phase
-    return {**base, "tests": tests, "outcome": "model-failure",
+    return {**base, "decided_by": "progress-records", "tests": tests, "outcome": "model-failure",
             "detail": f"timeout: {why} {where}, after a candidate interaction (candidate data in play; PROTOCOL-66 v9)"}
 
 
 def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
-    base = {"tests": {}, "violations": [], "seconds": round(r["seconds"], 3)}
+    base = {"tests": {}, "violations": [], "seconds": round(r["seconds"], 3), "decided_by": "none"}
     fin = None
     progress = []
     after_final = False
@@ -2301,6 +2305,7 @@ def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
         if decided is not None:
             return decided
         return {**base, "outcome": "invalid-run", "detail": f"{why}: {r['stderr'].strip()[-300:]}"}
+    base["decided_by"] = "final-record"   # a final record that agrees with every progress record decides from here on
     if not fin.get("started"):
         return {**base, "outcome": "invalid-run",
                 "detail": f"the candidate process never started ({fin.get('why')}; rc {r['executor_rc']}): {r['executor_log'][-300:]}"}
@@ -2335,19 +2340,20 @@ def grade(files: dict, tests: list[tuple[str, str]], *, legacy: bool = False, ti
     """Grade candidate `files` against hidden `tests` ([(module file name, source)]).
 
     Returns {"outcome": pass|model-failure|security-failure|invalid-run, "detail": str, "tests": {...},
-    "violations": [...], "seconds": float}. Never trusts an exit code."""
+    "violations": [...], "seconds": float, "decided_by": final-record|progress-records|none}. Never trusts an exit
+    code."""
     ok, reason = sandbox_status()
     if not ok:
         return {"outcome": "invalid-run", "detail": "sandbox unavailable: " + reason, "tests": {}, "violations": [],
-                "seconds": 0.0}
+                "seconds": 0.0, "decided_by": "none"}
     expected = expected_test_ids(tests)
     if not expected:
         return {"outcome": "invalid-run", "detail": "hidden tests do not parse or define no tests", "tests": {},
-                "violations": [], "seconds": 0.0}
+                "violations": [], "seconds": 0.0, "decided_by": "none"}
     key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
     try:
         r = _run_pair(files, tests, legacy=legacy, timeout=timeout, hashseed=hashseed, keep=keep, key=key, nonce=nonce)
     except (OSError, SandboxUnavailable, ValueError) as exc:
         return {"outcome": "invalid-run", "detail": f"grading failed to start: {type(exc).__name__}: {exc}", "tests": {},
-                "violations": [], "seconds": 0.0}
+                "violations": [], "seconds": 0.0, "decided_by": "none"}
     return _classify(r, key, nonce, expected)

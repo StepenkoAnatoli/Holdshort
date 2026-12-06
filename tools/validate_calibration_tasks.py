@@ -238,7 +238,12 @@ def _expected_ok(tests: str) -> bool:
 
 
 def _grade(t: dict, files: dict, tests: dict, seed: str = "0") -> dict:
-    return C.grade_files(files, tests, legacy=t.get("schema") == "legacy", hashseed=seed)
+    g = C.grade_files(files, tests, legacy=t.get("schema") == "legacy", hashseed=seed)
+    if g.get("decided_by") not in SG.DECIDED_BY:
+        # fail closed: without it a no-final-record grade could not be told apart (grader and validator out of step)
+        return {**g, "outcome": "invalid-run",
+                "detail": f"the grade result has no valid decided_by ({str(g.get('decided_by'))[:40]}): {g.get('detail')}"}
+    return g
 
 
 def _files_for(t: dict, overlay: dict | None) -> dict:
@@ -252,24 +257,11 @@ def _tests_for(t: dict, visible: bool = False) -> dict:
     return {"test_visible.py": t["visible_tests"]} if visible else {name: t["tests"]}
 
 
-# PROTOCOL-66 v9 (break test F3 of #188): when the trusted runner produces no final record after a candidate
-# interaction, sandbox_grade._unfinished grades from the authenticated progress records, with these detail texts.
-# sandbox_grade.py is pinned (execution-path-sha256), so they change only with a re-pin, and
-# tools/test_calibration_tasks.py T16 checks them against the grader's own _classify. A final-record grade never
-# starts with either prefix ("timeout (the candidate ...", "the candidate process broke the grading protocol: ...").
-UNFINISHED_PREFIX = {"model-failure": "timeout: the trusted runner ",
-                     "security-failure": "the candidate process broke the grading protocol, then the trusted runner "}
-UNFINISHED_MARK = "after a candidate interaction (candidate data in play; PROTOCOL-66 v9)"
-
-
 def graded_without_final_record(g: dict) -> bool:
-    """True when the grade came from the trusted runner stopping without a final record (sandbox_grade._unfinished)."""
-    outcome, detail = g.get("outcome"), str(g.get("detail") or "")
-    if outcome == "model-failure":
-        return detail.startswith(UNFINISHED_PREFIX[outcome]) and UNFINISHED_MARK in detail
-    if outcome == "security-failure":
-        return detail.startswith(UNFINISHED_PREFIX[outcome])
-    return False
+    """True when the grade came from the trusted runner stopping without a final record after a candidate interaction
+    (PROTOCOL-66 v9, break test F3 of #188): sandbox_grade decided it from the authenticated progress records and
+    says so in decided_by. The detail text is not read."""
+    return g.get("decided_by") == "progress-records"
 
 
 def _no_final_record(tid, kind: str, g: dict) -> str:

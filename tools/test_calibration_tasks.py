@@ -992,8 +992,9 @@ class T16_GradedWithoutFinalRecord(unittest.TestCase):
     interaction, sandbox_grade._unfinished grades the attempt model-failure (or security-failure after a violation
     record) instead of invalid-run. For a model reply that is the protocol; for the task's own reference, starting
     files or overlays it means a hidden test has runner-side work the alarm cannot interrupt, which the validator
-    used to see as invalid-run and must still reject. No sandbox and no private folder needed: the grades below are
-    the grader's own _classify output on synthetic runner output, and run_task's grading is stubbed with them."""
+    used to see as invalid-run and must still reject. The grader says which path decided a grade in decided_by
+    (final-record / progress-records / none). No sandbox and no private folder needed: the grades below are the
+    grader's own _classify output on synthetic runner output, and run_task's grading is stubbed with them."""
     EXPECTED = {"test_hidden.T.test_a", "test_hidden.T.test_b"}
     START = {"solution.py": "def add(a, b):\n    raise NotImplementedError\n", "NOTE.md": "AI: return 0\n"}
     BAD = {"solution.py": "def add(a, b):\n    return 0\n"}
@@ -1078,6 +1079,25 @@ class T16_GradedWithoutFinalRecord(unittest.TestCase):
         for name, g in self.FINAL.items():
             with self.subTest(grade=name):
                 self.assertFalse(V.graded_without_final_record(g), g)
+
+    def test_the_detector_reads_the_decided_by_field_not_the_detail_text(self):
+        # owner-approved v9 amendment: provenance is the grader's decided_by field, so a final-record grade whose
+        # detail happens to read like the no-final-record text is not flagged, and a progress-records grade is flagged
+        # whatever its detail says
+        unfinished = self.UNFINISHED["model-failure, runner killed at the outer timeout"]
+        mimic = {**self.FINAL["model-failure, a test failed"], "detail": unfinished["detail"]}
+        self.assertFalse(V.graded_without_final_record(mimic), mimic)
+        plain = {**unfinished, "detail": "timeout"}
+        self.assertTrue(V.graded_without_final_record(plain), plain)
+
+    def test_a_grade_without_a_valid_decided_by_fails_closed(self):
+        good = self.FINAL["pass"]
+        for name, g in {"missing": {k: v for k, v in good.items() if k != "decided_by"},
+                        "unknown value": {**good, "decided_by": "maybe"}}.items():
+            with self.subTest(decided_by=name):
+                with mock.patch.object(V.C, "grade_files", lambda *a, **k: dict(g)):
+                    p = " | ".join(V.run_task(synth(), 1)["problems"])
+                self.assertIn("grading sandbox unavailable or broken: the grade result has no valid decided_by", p)
 
     def test_a_reference_graded_without_a_final_record_is_flagged(self):
         for name, g in self.UNFINISHED.items():
