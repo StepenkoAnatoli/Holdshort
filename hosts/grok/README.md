@@ -70,7 +70,10 @@ supervision. It does not call the xAI API and does not perform live routing.
   host input in gate order, as a presence check only (this skeleton still
   does not apply Gates 1–5). Missing or unusable policy, or missing
   authorization, is Gate 1; missing fingerprints after authorization is
-  Gate 2; missing prices or allowances after those is Gate 4. `HumanGate` is
+  Gate 2; with both present the first failing gate is Gate 3, because
+  without a task brief no acceptance contract or verification check is
+  defined before start (missing prices or allowances are still listed as
+  missing inputs, but Gate 4 is never reached). `HumanGate` is
   always `none` in this skeleton (it has no user-request provenance).
   `Isolation` is `none` because there is no task brief; a valid
   `isolation_lower_bound` is printed separately as `host isolation floor`.
@@ -81,8 +84,10 @@ supervision. It does not call the xAI API and does not perform live routing.
   `tools/host_watchdog.py --cleanup-on-exit`. That is not a model call and
   does not make a profile eligible.
 - A missing, invalid, non-UTF-8, oversized (over 1 MiB), or too-deeply-nested
-  `--policy` file is also `blocked` / advisory-only, and the process exits
-  non-zero.
+  (over 32 levels) `--policy` file is also `blocked` / advisory-only, and the
+  process exits non-zero. So is one with a duplicate key, an integer over 4300
+  digits (on every Python, including 3.10.0-3.10.6, which have no built-in
+  limit), or a lone surrogate escape such as `"\ud800"`.
 
 - `python3 hosts/grok/route.py --policy tests/fixtures/grok-FAKE/policy-FAKE-full.json
   --brief tests/fixtures/grok-FAKE/brief-general.json --decision-out /tmp/d.json`
