@@ -1,0 +1,37 @@
+# Offline rehearsal transcript, 2026-12-06. Head: #187 de8987a (GPT review F1, F2, F4; checked out alone, no grader, sandbox steps skipped). No network, no key, no paid call.
+# Command: env -u OPENROUTER_API_KEY python3 docs/evidence/grok-openrouter/readiness/rehearse_offline.py
+# The 'model' is a hand-written canned reply; prices are a slice of the 2026-12-06 key-less GET /models payloads, including conditional tiers; the per-user ledger directory is redirected to a temp root in-process; the lead model and prices are rehearsal placeholders.
+work dir: <work>
+[0] no sandbox_grade.py in this checkout (#187 without #188): sandbox steps [0] and [7] skipped
+[1] brief written (brief.json) and fixture (12 rows, 2 duplicate ids)
+[2a] per-user ledger directory (test root): user-state/holdshort/grok, mode 0o700
+[2] run policy built by openrouter_run_policy.build(): FAKE=False, stop-at $4.5, cash remaining $4.5
+      bound price x-ai/grok-4.20: $5.0/$10.0 per MTok (listed $1.25/$2.5; the dearest of listed, xAI endpoint and conditional tier is the bound on a head with F1)
+      bound price x-ai/grok-4.7: $8.0/$24.0 per MTok (listed $2.0/$6.0; the dearest of listed, xAI endpoint and conditional tier is the bound on a head with F1)
+      lead price claude-sonnet-5-5: $2.0/$10.0 per MTok (operator-supplied)
+[3] route.py rc=0
+      Route:             delegate
+      Profile:           openrouter-x-ai-grok-4.20 (xai/x-ai/grok-4.20)
+      Reservations:      $0.160000 conservative all-in bound (tokens x max rate + delegate overhead)
+      Decision:          d53cb8b1a7ffba3432a6909b764c3ffb444937b07afabee40595890931c283b7 (route.py sends nothing; hosts/grok/dispatch.py sends only on this decision: the loopback mock by default, OpenRouter only with --real-openrouter)
+        openrouter-x-ai-grok-4.20: eligible, all-in $0.160000
+        openrouter-x-ai-grok-4.7: eligible, all-in $0.384000
+[4] smoke_one_call.py: dry run rc=0 (no request), --go rc=0; plan: model x-ai/grok-4.20 (xAI endpoints only), max_tokens 1000, prompt upper bound 2119, bound price $5.0/$10.0 per MTok (x1.25 margin), worst case $0.025744, ledger spent $0.000000, stop-at $0.100000
+[4b] key_usage.py snapshot keeps numbers only: ['limit-remaining-usd', 'limit-usd', 'taken-at', 'usage-daily-usd', 'usage-usd']
+[4c] summarize_calibration.py drops detail/want/got (checked with planted marker strings)
+[4d] first use of a fresh per-user state dir: calibration order 0o700, accepted=True; chat() first 0o700, accepted=True; a ledger reader first 0o700, accepted=True (reported only)
+     reserve() on another path refused: False; state dir created by that refusal: False
+     (not asserted: #187 alone does not make reserve() refuse another path; #188 does)
+[5] dispatch.py --real-openrouter rc=0, transport saw 1 request(s) to ['https://openrouter.ai/api/v1/chat/completions']
+      Dispatching decision d53cb8b1a7ffba3432a6909b764c3ffb444937b07afabee40595890931c283b7 for txn-report to https://openrouter.ai/api/v1 (REAL, model x-ai/grok-4.20, provider xAI only; max_tokens 10956 (prompt upper bound 3687); worst case $0.159994 (prices x1.25) within the reservation $0.160000; spent so far $0.000975)
+      Response (REAL OpenRouter): HTTP 200, model x-ai/grok-4.20, provider xAI, identity ok, tokens 788+7787 (reasoning 6544), cost $0.081810 (tokens x bound price (usage.cost was lower)); content 2042 chars -> <work>/state/response-content.txt
+    replay of the same decision: rc=3; REFUSED: decision d53cb8b1a7ffba3432a6909b764c3ffb444937b07afabee40595890931c283b7 was already used (replay refused); requests still 1
+    no key in the environment: rc=3; REFUSED: OPENROUTER_API_KEY is not set; requests still 1
+    spend ledger (shared by the smoke call and the dispatch) total $0.082785; entries 4
+[6] apply_files.py rc=0: written:   txncli/__init__.py; written:   txncli/report.py; written:   txncli/__main__.py; written:   tests/test_txncli.py
+[7] run_checks.py rc=0 (skipped: no sandbox in this checkout)
+      check 1: SKIPPED (no grader in this checkout)
+      check 2: SKIPPED (no grader in this checkout)
+[8] dummy key found in files: none; request log Authorization marker: [REDACTED] only
+
+REHEARSAL PASS

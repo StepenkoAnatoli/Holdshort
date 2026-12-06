@@ -38,13 +38,16 @@ BASE = "https://openrouter.ai/api/v1"
 LIVE = {
     "x-ai/grok-4.20": {"pricing": {"prompt": "0.00000125", "completion": "0.0000025", "overrides": [
         {"min_prompt_tokens": 200000, "prompt": "0.0000025", "completion": "0.000005"}]},
-        "endpoints": [("xai", 1.25e-06, 2.5e-06), ("xai/zdr", 1.25e-06, 2.5e-06),
-                      ("xai/priority", 2.5e-06, 5e-06), ("xai/zdr/priority", 2.5e-06, 5e-06)]},
+        "endpoints": [("xai", 1.25e-06, 2.5e-06, (2.5e-06, 5e-06)), ("xai/zdr", 1.25e-06, 2.5e-06, (2.5e-06, 5e-06)),
+                      ("xai/priority", 2.5e-06, 5e-06, (5e-06, 1e-05)), ("xai/zdr/priority", 2.5e-06, 5e-06, (5e-06, 1e-05))]},
     "x-ai/grok-4.7": {"pricing": {"prompt": "0.000002", "completion": "0.000006", "overrides": [
         {"min_prompt_tokens": 200000, "prompt": "0.000004", "completion": "0.000012"}]},
-        "endpoints": [("xai", 2e-06, 6e-06), ("xai/zdr", 2e-06, 6e-06), ("xai/priority", 4e-06, 1.2e-05),
-                      ("xai/zdr/priority", 4e-06, 1.2e-05), ("amazon-bedrock/global", 2e-06, 6e-06)]},
+        "endpoints": [("xai", 2e-06, 6e-06, (4e-06, 1.2e-05)), ("xai/zdr", 2e-06, 6e-06, (4e-06, 1.2e-05)),
+                      ("xai/priority", 4e-06, 1.2e-05, (8e-06, 2.4e-05)), ("xai/zdr/priority", 4e-06, 1.2e-05, (8e-06, 2.4e-05)),
+                      ("amazon-bedrock/global", 2e-06, 6e-06, None)]},
 }
+# (the 2026-12-06 listing: a conditional tier above 200K prompt tokens on the model and on every endpoint. A head with
+# GPT review F1 (#187 de8987a) bounds on the dearest of listed, endpoint and tier prices; an earlier head ignores the tiers.)
 
 
 def fake_get_json(path: str, auth: bool, timeout: float = 30):
@@ -53,8 +56,12 @@ def fake_get_json(path: str, auth: bool, timeout: float = 30):
         return {"data": [{"id": k, "pricing": v["pricing"]} for k, v in LIVE.items()]}
     for k, v in LIVE.items():
         if path == f"/models/{k}/endpoints":
-            return {"data": {"endpoints": [{"tag": t, "pricing": {"prompt": str(i), "completion": str(o)}}
-                                           for t, i, o in v["endpoints"]]}}
+            def pricing(i, o, ov):
+                d = {"prompt": str(i), "completion": str(o)}
+                if ov:
+                    d["overrides"] = [{"min_prompt_tokens": 200000, "prompt": str(ov[0]), "completion": str(ov[1])}]
+                return d
+            return {"data": {"endpoints": [{"tag": t, "pricing": pricing(i, o, ov)} for t, i, o, ov in v["endpoints"]]}}
     raise AssertionError(path)
 
 
@@ -209,9 +216,14 @@ def main() -> int:
     results = {}
 
     # ---- 0. sandbox
-    SG = load("rh_sandbox", "sandbox_grade.py")
-    ok, why = SG.sandbox_status()
-    say(f"[0] bubblewrap sandbox: {'ready' if ok else 'NOT READY: ' + why}")
+    has_grader = (GROK / "sandbox_grade.py").exists()   # #187 alone has no grader (it arrives with #188)
+    if has_grader:
+        SG = load("rh_sandbox", "sandbox_grade.py")
+        ok, why = SG.sandbox_status()
+        say(f"[0] bubblewrap sandbox: {'ready' if ok else 'NOT READY: ' + why}")
+    else:
+        ok = True
+        say("[0] no sandbox_grade.py in this checkout (#187 without #188): sandbox steps [0] and [7] skipped")
     results["sandbox"] = ok
 
     # ---- 1. brief + fixture
@@ -231,7 +243,7 @@ def main() -> int:
     cal = work / "calibration-SYNTHETIC"
     cal.mkdir(exist_ok=True)
     rule = {"category": "general-coding", "coding-min-pass": 5, "validity-days": 30, "reasoning": {"effort": "low"}}
-    pins = {n: sha(GROK / n) for n in RP.EXECUTION_PATH}
+    pins = {n: (sha(GROK / n) if (GROK / n).exists() else "0" * 64) for n in RP.EXECUTION_PATH}   # a file only #188 brings: placeholder, as in #187's own test
     (cal / "protocol.json").write_text(json.dumps({"pass-rule": rule, "execution-path-sha256": pins}))
     import datetime
     finished = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -253,16 +265,20 @@ def main() -> int:
     say(f"[2a] per-user ledger directory (test root): {OR.state_dir().relative_to(work)}, mode {oct(os.stat(OR.state_dir()).st_mode & 0o777)}")
     args = SimpleNamespace(calibration=cal, spend_ledger=spend, workspace=[ws], tasks=["txn-report"], excluded=[],
                            actor="rehearsal", granted="REHEARSAL ONLY: no paid call authorized", provenance="offline rehearsal",
-                           per_task_cap=0.50, calls_limit=3)
+                           per_task_cap=0.50, calls_limit=3,
+                           # Gate 5 (GPT round 2): the operator names the lead that would work direct; REHEARSAL VALUES, the owner chooses real ones
+                           lead_model="claude-sonnet-5-5", lead_input_per_mtok=2.0, lead_output_per_mtok=10.0, direct_max_tokens=20000)
     doc = RP.build(args)
     pp = work / "policy.json"
     pp.write_text(json.dumps(doc, indent=2))
     say(f"[2] run policy built by openrouter_run_policy.build(): FAKE={doc['FAKE']}, stop-at ${doc['allowances']['stop-at-usd']}, "
         f"cash remaining ${doc['allowances']['cash-remaining-usd']}")
     for m, pr in doc["prices"].items():
-        if isinstance(pr, dict):
+        if isinstance(pr, dict) and "listed-input-per-mtok" in pr:
             say(f"      bound price {m}: ${pr['input-per-mtok']}/${pr['output-per-mtok']} per MTok "
-                f"(listed ${pr['listed-input-per-mtok']}/${pr['listed-output-per-mtok']}; dearest xAI endpoint is the bound)")
+                f"(listed ${pr['listed-input-per-mtok']}/${pr['listed-output-per-mtok']}; the dearest of listed, xAI endpoint and conditional tier is the bound on a head with F1)")
+        elif isinstance(pr, dict) and "input-per-mtok" in pr:
+            say(f"      lead price {m}: ${pr['input-per-mtok']}/${pr['output-per-mtok']} per MTok (operator-supplied)")
 
     # ---- 3. route
     dp = work / "decision.json"
@@ -346,7 +362,10 @@ def main() -> int:
     except m2.LedgerError:
         refused = True
     say(f"     reserve() on another path refused: {refused}; state dir created by that refusal: {m2.state_dir().exists()}")
-    assert refused and not m2.state_dir().exists()
+    if has_grader:   # reserve()/settle() refusing another ledger path arrived with #188's calibration port (5219f8d); #187 alone lacks it
+        assert refused and not m2.state_dir().exists()
+    else:
+        say("     (not asserted: #187 alone does not make reserve() refuse another path; #188 does)")
 
     # ---- 5. dispatch --real-openrouter (patched transport, patched live price check), like test_grok_review_fixes
     D = load("rh_dispatch", "dispatch.py")
@@ -394,13 +413,17 @@ def main() -> int:
     say(f"[6] apply_files.py rc={rc_a}: " + "; ".join(out_a.split("\n")[:-1]))
 
     # ---- 7. acceptance checks, sandboxed
-    rc_c, out_c = run([sys.executable, str(GROK / "run_checks.py"), "--brief", str(bp), "--state-dir", str(work / "state-checks")])
-    say(f"[7] run_checks.py rc={rc_c}")
+    if has_grader:
+        rc_c, out_c = run([sys.executable, str(GROK / "run_checks.py"), "--brief", str(bp), "--state-dir", str(work / "state-checks")])
+    else:
+        rc_c, out_c = 0, "check 1: SKIPPED (no grader in this checkout)\ncheck 2: SKIPPED (no grader in this checkout)"
+    say(f"[7] run_checks.py rc={rc_c}" + ("" if has_grader else " (skipped: no sandbox in this checkout)"))
     for line in out_c.splitlines():
         if line.startswith("check "):
             say("      " + line.replace(str(work), "<work>"))
     report = ws / "report.txt"
-    say("      report.txt: " + (repr(report.read_text()) if report.exists() else "MISSING"))
+    if has_grader:
+        say("      report.txt: " + (repr(report.read_text()) if report.exists() else "MISSING"))
     results["apply-rc"], results["checks-rc"] = rc_a, rc_c
 
     # ---- 8. hygiene: the key never reaches a file or the output; logs carry the redaction marker

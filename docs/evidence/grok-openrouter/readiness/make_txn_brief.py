@@ -3,8 +3,8 @@
 
 dispatch.py walks Gates 1-5 again at the real clock, so a brief's `now` and `deadline` must be live:
 a brief written for an earlier run is past its deadline and is refused. Run this just before step (b).
-The brief is a reconstruction of PR #186's txn-report task: the two acceptance checks are verbatim from
-docs/evidence/grok-openrouter/run-*/acceptance-checks-txn.txt; the objective text and the CSV are NOT
+The brief is a reconstruction of PR #186's txn-report task: the two acceptance check COMMANDS are verbatim from
+docs/evidence/grok-openrouter/run-*/acceptance-checks-txn.txt (check 1's expect text is shortened to the exact "exit 0" the current Gate 3 requires); the objective text and the CSV are NOT
 in the evidence (they stayed on the operator's machine), so they are written here to fit those checks
 (12 rows, 2 exact duplicates, 10 unique transactions, totals food 52.90, transport 27.00, office 28.74,
 utilities 101.20).
@@ -56,7 +56,7 @@ def brief(workspace: Path, hours: float = 3.0) -> dict:
         "dataClasses": ["user-workspace"],
         "acceptanceChecks": [
             {"command": "python3 -m unittest discover -s tests -v",
-             "expect": "exit 0; tests cover dedupe and per-category totals"},
+             "expect": "exit 0"},   # exactly "exit 0": since #185 GPT round 2, Gate 3 needs the verifier contract's own expect text (run 1 and 2 wrote more after "exit 0" and would now block)
             {"command": "python3 -m txncli fixtures/transactions.csv -o report.txt",
              "expect": "exit 0; report lists category totals that match the deduped sample (food 52.90, transport 27.00, "
                        "office 28.74, utilities 101.20); 10 unique transactions after dropping 2 duplicate rows"},
