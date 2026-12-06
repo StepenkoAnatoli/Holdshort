@@ -1500,13 +1500,14 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         SECONDS, and timed_out is then its TimeoutExpired (else None); refused says why the session is not shown empty
         (the kill refused, a live process left in it, or a /proc that cannot show every process), or is None. Either
         way the callers treat it as an unmet prerequisite of their own, never as a clean end (GPT's seventeenth review).
-        Each output is its last 64 KiB, and cut says whether stdout was longer, read from its size, never from its text
-        (the break test of 71dbfc5, H5). Each output file is bounded too: the child and what it starts write at most
-        1 MiB to any one file (this case's RLIMIT_FSIZE, soft and hard, inherited: a write beyond it fails with EFBIG,
-        or SIGXFSZ ends a writer that does not ignore it), so a flood fills neither this case's memory nor a file of
-        its (GPT's seventeenth and eighteenth reviews). That holds for a child without CAP_SYS_RESOURCE: one with it (a
-        test run as real root, or a setuid program the control starts) can raise the hard limit; not shown here, as
-        the break test's root lacked the capability. A child whose kill was refused may run on, unreaped."""
+        Each output is its last 64 KiB at most, and cut says whether stdout was longer or grew while it was read, from
+        its size, never from its text (the break test of 71dbfc5, H5; GPT's twenty-seventh review). Each output file is
+        bounded too: the child and what it starts write at most 1 MiB to any one file (this case's RLIMIT_FSIZE, soft
+        and hard, inherited: a write beyond it fails with EFBIG, or SIGXFSZ ends a writer that does not ignore it), so a
+        flood fills neither this case's memory nor a file of its (GPT's seventeenth and eighteenth reviews). That holds
+        for a child without CAP_SYS_RESOURCE: one with it (a test run as real root, or a setuid program the control
+        starts) can raise the hard limit; not shown here, as the break test's root lacked the capability. A child whose
+        kill was refused may run on, unreaped."""
         import tempfile
 
         def ended(pid, deadline):
@@ -1525,10 +1526,16 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         def tail(f, limit=65536):  # the output's last LIMIT bytes, so a flood of output cannot fill this case's memory
             # and whether it was cut, from its size. A cut output's text starts with CUT, for a reader, but whether it
             # was cut is never read from the text: a startup hook in the probe printed CUT first, and a filter that
-            # traps another call skipped B3 instead of failing it (the break test of 71dbfc5, H5)
+            # traps another call skipped B3 instead of failing it (the break test of 71dbfc5, H5). At most LIMIT bytes
+            # are read, and an output that grew while it was read (a process that left the session can still write to
+            # it) counts as cut: what was read may not be its end (GPT's twenty-seventh review: a file that grew
+            # between the size and the read gave more than LIMIT bytes, marked not cut)
             size = f.seek(0, os.SEEK_END)
-            f.seek(max(0, size - limit))
-            return (CUT if size > limit else "") + f.read().decode(errors="replace"), size > limit
+            start = max(0, size - limit)
+            f.seek(start)
+            data = f.read(size - start)
+            cut = start > 0 or f.seek(0, os.SEEK_END) != size
+            return (CUT if cut else "") + data.decode(errors="replace"), cut
 
         # Both fail closed: a /proc that cannot be read or parsed is one that cannot show the group empty, never an
         # empty listing, and never an error that ends this case (GPT's twenty-first review: a refused read of
