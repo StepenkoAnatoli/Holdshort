@@ -63,9 +63,11 @@ supervision. It does not call the xAI API and does not perform live routing.
   `-X int_max_str_digits` refuses shorter integers too), or a lone surrogate
   escape such as `"\ud800"`. At most 1 MiB + 1 byte is ever read from the
   file (the descriptor is read directly, with no read-ahead buffer), whatever
-  its size was a moment earlier, and the
-  open never waits: a path that is not a regular file when it is opened (a
-  FIFO swapped in after the check, say) is refused.
+  its size was a moment earlier. The file is opened non-blocking, so a FIFO
+  swapped in after the check cannot make the open wait; a path that is not a
+  regular file when it is opened is refused, and an open or read that would
+  have to wait is reported as unreadable. (A hung network or FUSE mount can
+  still block inside the open.)
 - Policy text that is printed (host, profile ids, notes, reasons) is shown with
   every non-printable character escaped (`\n`, `\x1b`, `\u2028`, ...) and the
   backslash itself doubled, so a policy cannot start an output line of its

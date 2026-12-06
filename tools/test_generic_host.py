@@ -800,7 +800,7 @@ class GenericHostSmoke(unittest.TestCase):
             policy, err = grok.load_host_policy(ROOT / "hosts" / "grok" / "host-policy.json")
         self.assertIsNone(policy)
         self.assertIn("host policy unreadable", err)
-        self.assertIn("the read would block", err)
+        self.assertIn("the open or read would block", err)
 
     def test_grok_supervise_runs_when_there_is_no_stdout(self):
         # break-test of 76c3100: supervise() flushed sys.stdout unguarded; with no stdout (pythonw, or fd 1 closed at
@@ -969,6 +969,22 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertTrue(fired, "the interrupt was never injected")
         self.assertEqual(closes.count(opened[0]), 1,
                          f"descriptor closed {closes.count(opened[0])} times after an interrupt at line {fired[0]}")
+
+    def test_grok_policy_open_that_would_block_is_not_reported_as_a_read(self):
+        # break-test of 67ee531: os.open() is inside the try since 67ee531, and an O_NONBLOCK open can itself fail with
+        # EWOULDBLOCK (Linux: another process holds a write lease on the file); that was reported as "the read would
+        # block". The message must not say which of the two it was when it cannot know.
+        import errno
+        from unittest import mock
+        grok = _load(GROK_ROUTE, "grok_route")
+
+        def lease_held(*a, **k):
+            raise BlockingIOError(errno.EWOULDBLOCK, "Resource temporarily unavailable")
+        with mock.patch.object(os, "open", lease_held):
+            policy, err = grok.load_host_policy(ROOT / "hosts" / "grok" / "host-policy.json")
+        self.assertIsNone(policy)
+        self.assertIn("host policy unreadable", err)
+        self.assertIn("the open or read would block", err)
 
 
 

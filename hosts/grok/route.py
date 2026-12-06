@@ -193,8 +193,9 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
                 chunks.append(chunk)
                 left -= len(chunk)
             raw = b"".join(chunks)
-        except BlockingIOError:  # O_NONBLOCK: a file whose read would block (a FUSE or /proc file)
-            return None, f"host policy unreadable: {path}: the read would block"
+        except BlockingIOError:  # O_NONBLOCK: an open (Linux: a write lease held elsewhere) or a read (a FUSE or /proc
+            # file) that would have to wait
+            return None, f"host policy unreadable: {path}: the open or read would block"
         finally:
             if fd >= 0:
                 os.close(fd)
