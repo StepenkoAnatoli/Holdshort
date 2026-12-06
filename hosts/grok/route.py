@@ -177,19 +177,23 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
         # O_NONBLOCK: if the path became a FIFO after the checks above, open() must not wait for a writer. The
         # descriptor's own fstat() then decides whether this is a regular file.
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
-        try:  # check the raw descriptor first: fdopen() of a directory raises and would leave it open
-            regular = stat.S_ISREG(os.fstat(fd).st_mode)
-        except BaseException:
-            os.close(fd)
-            raise
-        if not regular:
-            os.close(fd)
-            return None, f"host policy is not a regular file: {path}"
-        # From here the file object owns the descriptor; nothing else closes it.
-        with os.fdopen(fd, "rb") as fh:  # stat() above can be stale: never read past the bound
-            raw = fh.read(POLICY_MAX_BYTES + 1)
-        if raw is None:  # O_NONBLOCK: a file whose read would block (a FUSE or /proc file) gives no data
+        # No file object: this function alone owns fd, and the finally below is its only close, whatever fails or
+        # interrupts (a file object could own it too, or fail before it did, and then close it twice or never).
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None, f"host policy is not a regular file: {path}"
+            chunks, left = [], POLICY_MAX_BYTES + 1  # stat() above can be stale: never read past the bound
+            while left:
+                chunk = os.read(fd, left)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                left -= len(chunk)
+            raw = b"".join(chunks)
+        except BlockingIOError:  # O_NONBLOCK: a file whose read would block (a FUSE or /proc file)
             return None, f"host policy unreadable: {path}: the read would block"
+        finally:
+            os.close(fd)
         if len(raw) > POLICY_MAX_BYTES:
             return None, f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path}"
         policy = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys,

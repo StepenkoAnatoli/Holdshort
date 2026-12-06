@@ -788,32 +788,19 @@ class GenericHostSmoke(unittest.TestCase):
 
     def test_grok_policy_read_that_would_block_is_unreadable_not_a_traceback(self):
         # break-test of 76c3100: the policy is opened O_NONBLOCK, and a regular file whose read would block (a FUSE or
-        # /proc file that honours O_NONBLOCK) makes BufferedReader.read() return None; len(None) was an uncaught TypeError
-        import io
+        # /proc file that honours O_NONBLOCK) gave no data, which ended in an uncaught TypeError. The loader reads the
+        # descriptor with os.read, which raises BlockingIOError (EAGAIN) there.
+        import errno
         from unittest import mock
         grok = _load(GROK_ROUTE, "grok_route")
 
-        class WouldBlock(io.RawIOBase):
-            def __init__(self, fd):
-                self.fd = fd
-
-            def readable(self):
-                return True
-
-            def readinto(self, b):
-                return None  # what a raw read returns on EAGAIN
-
-            def fileno(self):
-                return self.fd
-
-            def close(self):
-                if not self.closed:
-                    os.close(self.fd)
-                super().close()
-        with mock.patch.object(os, "fdopen", lambda fd, mode: io.BufferedReader(WouldBlock(fd))):
+        def would_block(fd, n):
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+        with mock.patch.object(os, "read", would_block):
             policy, err = grok.load_host_policy(ROOT / "hosts" / "grok" / "host-policy.json")
         self.assertIsNone(policy)
         self.assertIn("host policy unreadable", err)
+        self.assertIn("the read would block", err)
 
     def test_grok_supervise_runs_when_there_is_no_stdout(self):
         # break-test of 76c3100: supervise() flushed sys.stdout unguarded; with no stdout (pythonw, or fd 1 closed at
@@ -834,18 +821,15 @@ class GenericHostSmoke(unittest.TestCase):
         ids = [c["id"] for c in grok.assess_policy(policy)["candidates"]]
         self.assertEqual(ids, ["4", "0", "unknown", "unknown"])
 
-    def test_grok_policy_loader_does_not_swallow_an_interrupt_after_fdopen(self):
-        # break-test of 39dfc8a: an interrupt after os.fdopen() took the descriptor ran `except BaseException:
-        # os.close(fd)` on a descriptor the file object owned; that close failed with EBADF, the OSError replaced the
-        # KeyboardInterrupt and the loader reported "unreadable ... Bad file descriptor" instead of stopping
+    def test_grok_policy_loader_does_not_swallow_an_interrupt_while_reading(self):
+        # break-test of 39dfc8a: an interrupt while the policy descriptor was being read ran a second close on it; the
+        # EBADF from that close replaced the KeyboardInterrupt ("unreadable ... Bad file descriptor")
         grok = _load(GROK_ROUTE, "grok_route")
         from unittest import mock
-        real_fdopen = os.fdopen
 
-        def fdopen_then_interrupt(fd, *a, **k):
-            real_fdopen(fd, *a, **k)  # the file object owns fd, and closes it when it is dropped here
+        def interrupted(fd, n):
             raise KeyboardInterrupt
-        with mock.patch.object(os, "fdopen", fdopen_then_interrupt):
+        with mock.patch.object(os, "read", interrupted):
             with self.assertRaises(KeyboardInterrupt):
                 grok.load_host_policy(ROOT / "hosts" / "grok" / "host-policy.json")
 
@@ -859,6 +843,82 @@ class GenericHostSmoke(unittest.TestCase):
                 policy, err = grok.load_host_policy(path)
                 self.assertIsNone(policy)
                 self.assertIn("host policy is not a regular file", err)
+
+    def test_grok_policy_descriptor_is_closed_exactly_once_whatever_fails(self):
+        # GPT review of 3c37d25 (P2): os.fdopen() failing before it returned an owner left the descriptor open. Every
+        # failure after os.open() must close that descriptor exactly once, and let the failure through.
+        import errno
+        from unittest import mock
+        grok = _load(GROK_ROUTE, "grok_route")
+        policy_path = ROOT / "hosts" / "grok" / "host-policy.json"
+        real_open, real_close, real_fstat = os.open, os.close, os.fstat
+        cases = {
+            "fdopen or read raises MemoryError": (MemoryError, None),
+            "fdopen or read raises KeyboardInterrupt": (KeyboardInterrupt, None),
+            "fstat fails": (None, OSError(errno.EIO, "I/O error")),
+        }
+        for name, (raised, fstat_error) in cases.items():
+            with self.subTest(name):
+                opened, closes = [], []
+
+                def spy_open(*a, **k):
+                    fd = real_open(*a, **k)
+                    opened.append(fd)
+                    return fd
+
+                def spy_close(fd):
+                    closes.append(fd)
+                    return real_close(fd)
+
+                def fail(*a, **k):
+                    raise raised()
+
+                def fstat(fd):
+                    if fstat_error is not None and opened and fd == opened[0]:
+                        raise fstat_error
+                    return real_fstat(fd)
+                patches = [mock.patch.object(os, "open", spy_open), mock.patch.object(os, "close", spy_close),
+                           mock.patch.object(os, "fstat", fstat)]
+                if raised is not None:
+                    patches += [mock.patch.object(os, "fdopen", fail), mock.patch.object(os, "read", fail)]
+                for p in patches:
+                    p.start()
+                try:
+                    if raised is not None:
+                        with self.assertRaises(raised):
+                            grok.load_host_policy(policy_path)
+                    else:
+                        policy, err = grok.load_host_policy(policy_path)
+                        self.assertIsNone(policy)
+                        self.assertIn("host policy unreadable", err)
+                finally:
+                    for p in reversed(patches):
+                        p.stop()
+                self.assertEqual(len(opened), 1)
+                self.assertEqual(closes.count(opened[0]), 1, f"descriptor {opened[0]} closed {closes.count(opened[0])} times")
+
+    def test_grok_policy_read_takes_at_most_the_bound_from_the_file(self):
+        # break-test of 39dfc8a: a buffered read took 1 MiB + 4 KiB from a large file for a 1 MiB + 1 byte bound; the
+        # loader reads the descriptor itself and asks for no more than the bound
+        from unittest import mock
+        grok = _load(GROK_ROUTE, "grok_route")
+        real_read, taken = os.read, []
+
+        def spy_read(fd, n):
+            data = real_read(fd, n)
+            taken.append(len(data))
+            return data
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "big.json"
+            path.write_bytes(b" " * (3 * grok.POLICY_MAX_BYTES))
+            real_stat = Path.stat
+            small = real_stat(GROK_ROUTE)  # a regular file under the bound: stands in for a stale stat()
+            with mock.patch.object(Path, "stat", lambda self_, *a, **k: small if self_ == path else real_stat(self_)), \
+                    mock.patch.object(os, "read", spy_read):
+                policy, err = grok.load_host_policy(path)
+        self.assertIsNone(policy)
+        self.assertIn("exceeds", err)
+        self.assertEqual(sum(taken), grok.POLICY_MAX_BYTES + 1)
 
 
 

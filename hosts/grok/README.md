@@ -61,9 +61,9 @@ supervision. It does not call the xAI API and does not perform live routing.
   digits (on every Python, including 3.10.0-3.10.6, which have no built-in
   limit; from 3.10.7, a lower limit set with `PYTHONINTMAXSTRDIGITS` or
   `-X int_max_str_digits` refuses shorter integers too), or a lone surrogate
-  escape such as `"\ud800"`. At most 1 MiB + 1 byte is kept (Python's read
-  buffer may take a few KiB more from the file), whatever the file's size
-  was a moment earlier, and the
+  escape such as `"\ud800"`. At most 1 MiB + 1 byte is ever read from the
+  file (the descriptor is read directly, with no read-ahead buffer), whatever
+  its size was a moment earlier, and the
   open never waits: a path that is not a regular file when it is opened (a
   FIFO swapped in after the check, say) is refused.
 - Policy text that is printed (host, profile ids, notes, reasons) is shown with
