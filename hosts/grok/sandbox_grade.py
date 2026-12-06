@@ -92,13 +92,18 @@ LIMITS = {"cpu_s": 20, "as_bytes": 2 << 30, "fsize_bytes": 32 << 20, "nofile": 2
           "runner_cpu_s": 60}
 CODEC = r'''
 import base64 as _b64, builtins as _bi, collections as _co, datetime as _dt, decimal as _dec, fractions as _fr
-import json as _json, keyword as _kw
+import json as _json, keyword as _kw, sys as _sys
 _JSON_DUMPS, _JSON_LOADS = _json.dumps, _json.loads
 
 MAX_MSG = 16 << 20
 MAX_DEPTH = 64
 MAX_INT_BITS = 1 << 15
+# break test of PR #188: json needs int <-> str for every integer, and the default 4300-digit limit is below
+# MAX_INT_BITS (about 9865 digits), so a correct 10**5000 answer killed the executor (ExecutorGone)
+if hasattr(_sys, "set_int_max_str_digits"):
+    _sys.set_int_max_str_digits(max(_sys.get_int_max_str_digits(), 10000))
 MAX_STR = 4 << 20
+MAX_EXPANDED = 1 << 24   # nodes one decoded value may expand to through {"~": "a"} references: above any 16 MB reply without them
 MAX_HASH_BUCKET = 32   # members of one set / mapping that may share one hash value (hash flooding, see _spread)
 EXC_NAMES = frozenset(n for n in dir(_bi) if isinstance(getattr(_bi, n), type) and issubclass(getattr(_bi, n), BaseException))
 BASE_ONLY = frozenset(("BaseException", "SystemExit", "KeyboardInterrupt", "GeneratorExit", "BaseExceptionGroup"))
@@ -116,7 +121,7 @@ def dumps(obj):
     return _JSON_DUMPS(obj, separators=(",", ":"), allow_nan=False, ensure_ascii=True)
 
 
-def _spread(members):
+def _spread(members, is_proxy=lambda x: False):
     """Refuse a set or mapping whose members share one hash value more than MAX_HASH_BUCKET times.
 
     Building such a container takes quadratic time inside set() / dict() / frozenset(), C code that the
@@ -128,6 +133,8 @@ def _spread(members):
         return
     seen = {}
     for x in members:
+        if is_proxy(x):  # compared by Python code the alarm can interrupt (and honest weak __hash__ is legal)
+            continue
         try:
             h = hash(x)
         except TypeError:
@@ -184,6 +191,11 @@ class Codec:
         # the first occurrence of a candidate list / dict / set / bytearray carries "k", later ones are {"~": "a"}
         self.memo = None       # encoding: id(obj) -> (k, obj) while enc_value runs
         self.dmemo = None      # decoding: k -> obj while dec_value runs
+        # break test of PR #188: value references let a short reply decode to a tuple DAG whose hash / repr /
+        # comparison is exponential C work the runner's alarm cannot interrupt (invalid-run); every decoded
+        # value is charged the size it expands to, and more than MAX_EXPANDED nodes is a protocol error
+        self.dsize = None      # k -> expanded size of the referenced value
+        self.dcount = 0
         self.next_k = 1
         self.building = set()  # ids of tuples / frozensets whose contents are being encoded (review 5 N-02)
 
@@ -195,11 +207,12 @@ class Codec:
             self.memo = saved
 
     def dec_value(self, v):
-        saved, self.dmemo = self.dmemo, {}
+        saved = self.dmemo, self.dsize, self.dcount
+        self.dmemo, self.dsize, self.dcount = {}, {}, 0
         try:
             return self.dec(v)
         finally:
-            self.dmemo = saved
+            self.dmemo, self.dsize, self.dcount = saved
 
     # ------------------------------------------------------------------ helpers implemented per side
     def make_proxy(self, tag, h, meta):  # pragma: no cover - overridden
@@ -207,6 +220,9 @@ class Codec:
 
     def proxy_handle(self, x):  # (tag, handle) when x is a proxy for the other side's object, else None
         return None
+
+    def _is_proxy(self, x):
+        return self.proxy_handle(x) is not None
 
     def export(self, x):
         h = self.own_id.get(id(x))
@@ -401,7 +417,7 @@ class Codec:
             except TypeError:
                 raise ProtocolError("unhashable key")
             out.append((key, self.dec(val, d + 1)))
-        _spread([key for key, _ in out])
+        _spread([key for key, _ in out], self._is_proxy)
         return out
 
     def _register(self, v):
@@ -429,7 +445,7 @@ class Codec:
             return out
         if tag == "S":
             items = self._items(v.get("v"), d)
-            _spread(items)
+            _spread(items, self._is_proxy)
             try:
                 out = set(items)
             except TypeError:
@@ -470,9 +486,21 @@ class Codec:
         # here, a shared container compared during a sync) must not send a request, so it falls back to identity
         self.quiet += 1
         try:
-            return self._dec(v, d)
+            if self.dsize is None:
+                return self._dec(v, d)
+            before = self.dcount
+            self._charge(1)
+            out = self._dec(v, d)
+            if type(v) is dict and type(v.get("k")) is int and v.get("~") != "a":
+                self.dsize[v["k"]] = self.dcount - before
+            return out
         finally:
             self.quiet -= 1
+
+    def _charge(self, n):
+        self.dcount += n
+        if self.dcount > MAX_EXPANDED:
+            raise ProtocolError("value expands to too many nodes through repeated references")
 
     def _dec(self, v, d=0):
         if d > MAX_DEPTH:
@@ -503,6 +531,8 @@ class Codec:
                 k = v.get("k")
                 if self.dmemo is None or type(k) is not int or k not in self.dmemo:
                     raise ProtocolError("unknown value reference")
+                if self.dsize is not None:
+                    self._charge(self.dsize.get(k, 1) - 1)   # a container still being built (a cycle) counts once
                 return self.dmemo[k]
             if tag == "T":
                 k = self._register(v)
@@ -513,7 +543,7 @@ class Codec:
             if tag == "F":
                 k = self._register(v)
                 items = self._items(v["v"], d)
-                _spread(items)
+                _spread(items, self._is_proxy)
                 try:
                     out = frozenset(items)
                 except TypeError:
@@ -574,7 +604,7 @@ class Codec:
                 return self.make_proxy(tag, h, v)
         except ProtocolError:
             raise
-        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        except (KeyError, TypeError, ValueError, ArithmeticError) as exc:  # OverflowError is an ArithmeticError
             raise ProtocolError(f"bad {tag!r} value: {type(exc).__name__}")
         raise ProtocolError(f"unknown tag {tag!r}")
 '''
@@ -1585,8 +1615,18 @@ def _stdlib_names():
     return set(getattr(sys, "stdlib_module_names", ())) | set(sys.builtin_module_names)
 
 
+def _installed(name):
+    # break test of PR #188: a candidate file named like an installed third-party package (pytest.py, numpy.py)
+    # would otherwise replace the package a hidden test imports (pytest.fail -> a no-op: a wrong answer passes).
+    # This process's sys.path holds no /work or /tmp entry, so whatever it finds is installed, not candidate code.
+    try:
+        return importlib.machinery.PathFinder.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return True
+
+
 TOPS = frozenset(t for t in MSG["tops"] if isinstance(t, str) and t.isidentifier() and t not in _stdlib_names()
-                 and t not in sys.modules and t != "holdshort_grade")
+                 and t not in sys.modules and t != "holdshort_grade" and not _installed(t))
 
 
 class _Loader(importlib.abc.Loader):

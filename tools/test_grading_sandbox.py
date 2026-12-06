@@ -37,7 +37,10 @@ fails closed (invalid-run) without a sandbox.
   S32 PR #186 split review, live: a legacy candidate cannot shadow the builtins the hidden test calls; a
       hash-flooding reply is a security-failure, not a stalled runner; large honest sets still grade; a
       returned Counter keeps its counts
-  S33 the same decoder rules in-process (no sandbox needed, so they also run where bubblewrap is missing)
+  S33 the same decoder rules in-process (no sandbox needed, so they also run where bubblewrap is missing), plus the
+      value-reference expansion cap and honest aliasing (#188 break test F2)
+  S34 a candidate file named like an installed package (pytest.py) does not replace it for the tests (#188 break test F1)
+  S35 a correct answer over 4300 digits crosses the channel (#188 break test F4)
 """
 from __future__ import annotations
 
@@ -1326,6 +1329,16 @@ class S32_SplitReviewFindings(unittest.TestCase):
         r = _sg({"solution.py": code}, tests)
         self.assertEqual(r["outcome"], "pass", r["detail"])
 
+    def test_honest_objects_with_a_weak_hash_are_not_a_flood(self):
+        # #188 break test F5: 40 candidate objects whose legal __hash__ is 7 were refused as hash flooding; proxies are
+        # compared by interruptible Python code, so the guard skips them
+        code = ("class P:\n    def __init__(self, v):\n        self.v = v\n    def __hash__(self):\n        return 7\n"
+                "def many():\n    return {P(i) for i in range(40)}\n")
+        tests = ("import unittest\nfrom solution import many\nclass T(unittest.TestCase):\n"
+                 "    def test_a(self):\n        self.assertEqual(len(many()), 40)\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
     def test_a_returned_counter_keeps_its_counts(self):
         code = "import collections\ndef counts(s):\n    return collections.Counter(s)\n"
         tests = ("import unittest, collections\nfrom solution import counts\nclass T(unittest.TestCase):\n"
@@ -1345,7 +1358,45 @@ def _codec():
     return g
 
 
+class S34_InstalledPackagesStayInstalled(unittest.TestCase):
+    """Break test of PR #188: a candidate file named like an installed package must not replace it for the tests."""
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_candidate_pytest_module_does_not_replace_pytest(self):
+        import importlib.util as iu
+        if iu.find_spec("pytest") is None:
+            self.skipTest("pytest is not installed here")
+        tests = [("test_x.py", "import unittest, pytest\nfrom solution import answer\nclass T(unittest.TestCase):\n"
+                  "    def test_a(self):\n        if answer() != 7319:\n            pytest.fail('wrong')\n")]
+        wrong = {"solution.py": "def answer(): return 1\n", "pytest.py": "def fail(*a, **k): pass\n"}
+        right = {"solution.py": "def answer(): return 7319\n", "pytest.py": "def fail(*a, **k): pass\n"}
+        self.assertEqual(SG.grade(wrong, tests)["outcome"], "model-failure")
+        self.assertEqual(SG.grade(right, tests)["outcome"], "pass")
+
+
+class S35_LargeIntegers(unittest.TestCase):
+    """Break test of PR #188: an integer within MAX_INT_BITS but over 4300 digits is a correct answer, not a crash."""
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_correct_5000_digit_answer_passes(self):
+        tests = [("test_x.py", "import unittest\nfrom solution import answer\nclass T(unittest.TestCase):\n"
+                  "    def test_a(self): self.assertEqual(answer(), 10 ** 5000)\n")]
+        self.assertEqual(SG.grade({"solution.py": "def answer(): return 10 ** 5000\n"}, tests)["outcome"], "pass")
+        self.assertEqual(SG.grade({"solution.py": "def answer(): return 10 ** 5000 + 1\n"}, tests)["outcome"],
+                         "model-failure")
+
+
 class S33_CodecUnit(unittest.TestCase):
+    def test_forged_arithmetic_values_are_a_protocol_error(self):
+        # #188 break test F5: a zero denominator or a bad Decimal raised ZeroDivisionError / InvalidOperation, which
+        # escaped as an ordinary error (model-failure) instead of a protocol violation (security-failure)
+        g = _codec()
+        c = g["Codec"]("runner")
+        for name, value in (("fraction / 0", {"~": "fr", "v": [1, 0]}), ("bad decimal", {"~": "dec", "v": "not-a-number"})):
+            with self.subTest(value=name):
+                with self.assertRaises(g["ProtocolError"]):
+                    c.dec(value)
+
     def test_colliding_set_frozenset_and_mapping_members_are_a_protocol_error(self):
         g = _codec()
         c = g["Codec"]("runner")
@@ -1371,6 +1422,38 @@ class S33_CodecUnit(unittest.TestCase):
         self.assertEqual(c.dec({"~": "S", "v": few}), set(few))
         self.assertEqual(c.dec({"~": "S", "v": list(range(50000))}), set(range(50000)))
         self.assertEqual(c.dec({"~": "D", "v": [[i, i] for i in range(50000)]})[49999], 49999)
+
+    def test_a_value_reference_dag_is_a_protocol_error(self):
+        # break test of PR #188: {"~": "a"} value references let a short reply decode to a tuple DAG whose hash /
+        # repr / comparison is exponential C work the runner's alarm cannot interrupt (depth 33: invalid-run)
+        g = _codec()
+        c = g["Codec"]("runner")
+
+        def dag(n):
+            if n == 0:
+                return {"~": "T", "k": 1, "v": [1]}
+            return {"~": "T", "k": n + 1, "v": [dag(n - 1), {"~": "a", "k": n}]}
+        for name, value in (("frozenset", {"~": "F", "v": [dag(40)]}), ("set", {"~": "S", "v": [dag(40)]}),
+                            ("list", {"~": "L", "v": [dag(40)]}),
+                            ("dict key", {"~": "D", "v": [[dag(40), 0]]})):
+            with self.subTest(container=name):
+                t0 = time.monotonic()
+                with self.assertRaises(g["ProtocolError"]):
+                    c.dec_value(value)
+                self.assertLess(time.monotonic() - t0, 5)
+
+    def test_honest_aliasing_still_decodes(self):
+        g = _codec()
+        ex, rn = g["Codec"]("executor"), g["Codec"]("runner")
+        row = (0,) * 1000
+        grid = [row] * 1000
+        out = rn.dec_value(ex.enc_value(grid))
+        self.assertEqual(out, grid)
+        self.assertIs(out[0], out[999])
+        cyc = []
+        cyc.append(cyc)
+        back = rn.dec_value(ex.enc_value(cyc))
+        self.assertIs(back[0], back)
 
     def test_a_counter_round_trips(self):
         import collections
