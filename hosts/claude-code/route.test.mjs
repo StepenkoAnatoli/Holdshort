@@ -602,6 +602,16 @@ test('a decision or Outcome file never stands without its ledger line: a failed 
   // the removal fails too: both are named, and the file is left for the lead to remove
   assert.throws(() => withFs({ appendFileSync: failing('ENOSPC'), unlinkSync: failing('EPERM') }, () => run(req({ taskId: 'pw-2' }), { traceDir: trace })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); decision file pw-2-1.json could not be removed (EPERM) and stands without its ledger line: remove it, then run the command again' });
   assert.ok(existsSync(join(trace, 'decisions', 'pw-2-1.json')));
+  rmSync(join(trace, 'decisions', 'pw-2-1.json'));
+  // another run appends its whole line before this run's append fails halfway: its line is never cut. The part left has
+  // no newline at its end, so the next run refuses the ledger (exit 4) rather than append to it, and nothing is lost
+  const other = `${JSON.stringify(JSON.parse(ledger().trim().split('\n').pop()))}\n`;
+  const kept = ledger();
+  const racing = (orig) => (path, text) => { orig(path, other); orig(path, String(text).slice(0, 10)); throw fsError('ENOSPC'); };
+  assert.throws(() => withFs({ appendFileSync: racing }, () => run(req({ taskId: 'pw-4' }), { traceDir: trace })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); decision file pw-4-1.json was removed again, so nothing is recorded' });
+  assert.ok(ledger().startsWith(`${kept}${other}`), "the other run's line is kept");
+  assert.throws(() => readLedger(trace), { code: 4, message: /does not end with a newline/ });
+  writeFileSync(join(trace, 'ledger.jsonl'), kept);
   // usage.jsonl: a part-written reading is cut
   const ut = tmp();
   const reading = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };

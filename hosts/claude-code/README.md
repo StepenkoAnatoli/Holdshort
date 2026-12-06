@@ -103,7 +103,9 @@ is monotonic), a `difficultyTier` below the floor under an enforced policy, and 
 a seq gap, or a last line with no trailing newline; the same for an unparseable or unterminated `usage.jsonl`).
 The adapter refuses to append to a ledger it cannot read; it never skips a line. An append that fails (a full disk,
 a ledger it cannot write) is exit 4 and leaves `ledger.jsonl` or `usage.jsonl` as it was: a part-written line is cut
-off, and the decision or Outcome file written with that line is removed again, so no file stands without its ledger
+off when everything after the old end is that line's own beginning (so a line another run appended meanwhile is never
+cut; a part that is not cut has no newline at its end, so the next run refuses the file), and the decision or Outcome
+file written with that line is removed again, so no file stands without its ledger
 line and the same command can run again; if the removal fails too, the message names the file to remove. When writing a
 ledger line by hand, end it with a newline: the adapter refuses an unterminated last line rather than append onto
 it, and the fix is to add the missing newline, which changes no record.

@@ -857,15 +857,22 @@ function ledgerLine(policy, rec) {
   if (why) throw new RouterError(2, `refusing to append an invalid LedgerRecord (${why})`);
   return { marked, line: { name: 'ledger.jsonl', text: `${JSON.stringify(marked)}\n` } };
 }
-// an append that fails leaves the file as it was (GPT review of #193, round 5): a part of the line it wrote is cut off, and
-// a file it created is removed. If that fails too, the part left has no newline at its end, so readLedger and readUsage
-// refuse the file rather than append to it
+// an append that fails leaves the file as it was (GPT review of #193, round 5): the part of the line it wrote is cut off,
+// and a file it created is removed. Only this run's own part is cut: everything after the old end must be a beginning
+// of the line, so a line another run appended meanwhile is never cut. Whatever is not cut (that case, or a cut that
+// fails) leaves a last line with no newline, which readLedger and readUsage refuse rather than append to
 function appendWhole(path, text) {
   const before = existsSync(path) ? statSync(path).size : null;
   try {
     appendFileSync(path, text);
   } catch (e) {
-    try { if (before !== null) truncateSync(path, before); else if (existsSync(path)) unlinkSync(path); } catch { /* refused at the next read */ }
+    try {
+      const tail = existsSync(path) ? readFileSync(path).subarray(before ?? 0) : null;
+      if (tail?.length && Buffer.from(text).subarray(0, tail.length).equals(tail)) {
+        if (before === null) unlinkSync(path);
+        else truncateSync(path, before);
+      }
+    } catch { /* refused at the next read */ }
     throw new RouterError(4, `cannot append to ${basename(path)} (${e.code ?? 'error'})`);
   }
 }
