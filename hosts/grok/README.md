@@ -11,8 +11,9 @@ opt-in OpenRouter real mode described below.
 
 ## Status (honest)
 
-- **Real mode (opt-in, OpenRouter only).** `dispatch.py --real-openrouter` sends one
-  chat completion to `https://openrouter.ai/api/v1` (no other real host is
+- **Real mode (opt-in; OpenRouter for Grok).** `dispatch.py --real-openrouter` sends one
+  chat completion to `https://openrouter.ai/api/v1` for an `xai` profile (a Claude profile goes
+  to `https://api.anthropic.com` instead; see **Providers** below; no other real host is
   accepted), routed to xAI's own endpoints only (`provider.only: ["xai"]`, no
   fallbacks). It needs a policy with `"FAKE": false` exactly (missing, null,
   true or a string is refused) whose authorization names destinations
@@ -29,11 +30,13 @@ opt-in OpenRouter real mode described below.
   and `tools/test_grok_review_fixes.py` patch the transport, or the case is
   refused before any request is built.
 - **Providers.** Real mode picks the transport from the decided profile's `provider`
-  (`dispatch.py` `TRANSPORTS`): `xai` uses `openrouter.py` (above), `anthropic` uses
-  `hosts/openrouter-claude/claude_openrouter.py` (Anthropic's own endpoints, no system prompt, cache usage is a
-  contract violation; see that directory's README). Any other provider is refused, and the destinations must
-  name `openrouter` and the decided provider. A brief is routed between Grok and Claude profiles by the same
-  Gates 1-5 (cheapest eligible bound). `openrouter.py` itself is unchanged (it is pinned by PROTOCOL-66).
+  (`dispatch.py` `TRANSPORTS`). `xai` uses `openrouter.py` (above) at `https://openrouter.ai/api/v1`.
+  `anthropic` goes straight to `https://api.anthropic.com` through `hosts/claude-anthropic/claude_anthropic.py`:
+  `tools/dispatch_adapter.py`'s request shape and billing qualification, no system prompt, cache usage refused,
+  and a spend ledger of its own (see that directory's README). Any other provider is refused. The base URL,
+  destinations and key are those of the decided provider (`--real` is an alias of `--real-openrouter`). A brief is
+  routed between Grok and Claude profiles by the same Gates 1-5 (cheapest eligible bound). `openrouter.py` itself
+  is unchanged (it is pinned by PROTOCOL-66).
 - **Hardening after the PR #186 review:**
   - **Child authorization.** The send child accepts only
     `--send-child <auth.json>` issued by a dispatching parent. The parent

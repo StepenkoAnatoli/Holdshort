@@ -27,12 +27,15 @@ and requires it to equal the authorized payload (sha256), and takes the price an
 the policy, never from an argument or a file it did not verify. A direct or replayed child
 invocation therefore sends nothing.
 
-REAL mode (off by default) needs --real-openrouter, the exact base URL
-https://openrouter.ai/api/v1, a policy with "FAKE": false (exactly) whose authorization names destinations
-openrouter AND the decided profile's provider, OPENROUTER_API_KEY in the environment, --spend-ledger and
---request-log. The transport is chosen by that provider (TRANSPORTS): "xai" is hosts/grok/openrouter.py (xAI's
-own endpoints), "anthropic" is hosts/openrouter-claude/claude_openrouter.py (Anthropic's own endpoints, cold-cache
-contract); any other provider is refused.
+REAL mode (off by default) needs --real-openrouter (alias --real), a policy with "FAKE": false (exactly),
+--spend-ledger and --request-log. The transport is chosen by the decided profile's provider (TRANSPORTS):
+  * "xai": hosts/grok/openrouter.py, base URL exactly https://openrouter.ai/api/v1, destinations openrouter AND
+    xai, OPENROUTER_API_KEY in the environment;
+  * "anthropic": hosts/claude-anthropic/claude_anthropic.py, straight to Anthropic's API (no OpenRouter hop), base
+    URL exactly https://api.anthropic.com, destination anthropic, ANTHROPIC_API_KEY (or Antropic_API), a host-
+    reviewed billing qualification (--anthropic-qualification; tools/dispatch_adapter.py refuses without one) and a
+    spend ledger of its own (the two accounts are funded separately);
+  * any other provider is refused.
 It keeps every check above and adds the money check: max_tokens is set so the worst case
 (conservative prompt estimate x input price + max_tokens x output price, at the dearest endpoint
 of the pinned provider) stays within the decision's reservation, and the call is refused when that worst case
@@ -91,8 +94,8 @@ def _load(name: str, file: str):
 # interface (chat, live_price_problem, snapshot_problem, prompt_tokens_estimate, max_tokens_within, worst_case_micro,
 # budget_problem, spent_usd, content_of, BudgetError, MICRO, PRICE_MARGIN).
 TRANSPORTS = {
-    "xai": ("grok_openrouter", "openrouter.py", "xAI"),
-    "anthropic": ("openrouter_claude", "../openrouter-claude/claude_openrouter.py", "Anthropic"),
+    "xai": ("grok_openrouter", "openrouter.py", "xAI via OpenRouter"),
+    "anthropic": ("claude_anthropic", "../claude-anthropic/claude_anthropic.py", "Anthropic (direct API)"),
 }
 
 
@@ -109,17 +112,47 @@ def real_success(provider, r) -> bool:
     return provider != "anthropic" or transport_for(provider).success(r)
 
 
-def real_provider_problem(policy: dict, dec: dict):
-    """Real mode sends only to a provider with a transport, and only when openrouter and it are both destinations."""
+def _base_of(T) -> str:
+    return getattr(T, "BASE_URL", None) or T.OPENROUTER_BASE
+
+
+def _destinations_of(T, provider) -> tuple:
+    return getattr(T, "DESTINATIONS", None) or ("openrouter", provider)
+
+
+def real_provider_problem(policy: dict, dec: dict, base_url: str):
+    """Real mode sends only to a provider with a transport, at that transport's base URL, to authorized destinations,
+    with that transport's key present."""
     provider = dec.get("profile-provider")
-    if transport_for(provider) is None:
-        return f"real mode has no OpenRouter transport for provider {provider!r} (supported: {', '.join(sorted(TRANSPORTS))})"
+    T = transport_for(provider)
+    if T is None:
+        return f"real mode has no transport for provider {provider!r} (supported: {', '.join(sorted(TRANSPORTS))})"
+    base = _base_of(T)
+    if base_url not in (base, base + "/"):
+        return f"real mode for provider {provider} accepts only the base URL {base}"
     auth = policy.get("authorization")
     dests = auth.get("destinations") if isinstance(auth, dict) else None
     firsts = {d.split()[0].lower() for d in dests if isinstance(d, str) and d.split()} if isinstance(dests, list) else set()
-    missing = [d for d in ("openrouter", provider) if d not in firsts]
+    need = _destinations_of(T, provider)
+    missing = [d for d in need if d not in firsts]
     if missing:
-        return f"real mode needs authorization destinations openrouter and {provider}; missing: {', '.join(missing)}"
+        return f"real mode needs authorization destinations {' and '.join(need)}; missing: {', '.join(missing)}"
+    if not T.has_key():
+        return f"{T.KEY_ENV} is not set"
+    return None
+
+
+def ledger_account_problem(T, ledger: Path):
+    """A spend ledger belongs to one account: OpenRouter entries carry no account, Anthropic's carry "anthropic-api"."""
+    want = getattr(T, "ACCOUNT", None)
+    try:
+        entries = T.read_ledger(ledger)
+    except T.BudgetError as exc:
+        return str(exc)
+    foreign = [e for e in entries if e.get("entry") == "reserve" and e.get("account") != want]
+    if foreign:
+        return (f"spend ledger {ledger} holds {len(foreign)} reservation(s) of another account than "
+                f"{want or 'OpenRouter'}; use one ledger per account")
     return None
 
 
@@ -207,8 +240,6 @@ def real_policy_problem(policy: dict):
     stop = al.get("stop-at-usd")
     if not (isinstance(stop, (int, float)) and not isinstance(stop, bool) and 0 < stop <= OR.STOP_AT_USD):
         return f"real mode needs allowances.stop-at-usd in (0, {OR.STOP_AT_USD}]"
-    if not OR.has_key():
-        return f"{OR.KEY_ENV} is not set"
     return None
 
 
@@ -221,8 +252,10 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
     route, br = _load("grok_route", "route.py"), _load("grok_brief_route", "brief_route.py")
     if args.real_openrouter:
         OR = _load("grok_openrouter", "openrouter.py")
-        if args.base_url.rstrip("/") != OR.OPENROUTER_BASE or args.base_url not in (OR.OPENROUTER_BASE, OR.OPENROUTER_BASE + "/"):
-            return None, None, f"real mode accepts only the base URL {OR.OPENROUTER_BASE}"
+        bases = [_base_of(transport_for(p)) for p in sorted(TRANSPORTS)]
+        if args.base_url not in [b + tail for b in bases for tail in ("", "/")]:
+            return None, None, (f"real mode accepts only the base URLs {OR.OPENROUTER_BASE} (OpenRouter) or "
+                                f"{_base_of(transport_for('anthropic'))} (Claude, direct)")
         if args.spend_ledger is None or args.request_log is None:
             return None, None, "real mode needs --spend-ledger and --request-log"
     else:
@@ -265,7 +298,7 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
     if live["profile"] != given["profile"]:
         return None, None, f"at the real time {stamp} the decision would pick {live['profile']}, not {given['profile']} (stale)"
     if args.real_openrouter:
-        prob = real_provider_problem(policy, given)
+        prob = real_provider_problem(policy, given, args.base_url)
         if prob:
             return None, None, prob
     try:
@@ -350,10 +383,18 @@ def real_plan(args, brief: dict, dec: dict, live_check: bool = True):
     reservation = int((Decimal(str(dec["all-in-bound-usd"])) - Decimal(str(overhead))).scaleb(6).to_integral_value(rounding=ROUND_FLOOR))
     try:
         body["max_tokens"] = OR.max_tokens_within(reservation, est, price)
+        if hasattr(OR, "max_tokens_cap"):  # Claude: never above the billing qualification's output ceiling
+            cap = OR.max_tokens_cap(model, getattr(args, "anthropic_qualification", None))
+            if cap is not None:
+                body["max_tokens"] = min(body["max_tokens"], cap)
         if body["max_tokens"] < MIN_COMPLETION_TOKENS:
             return None, None, (f"reservation ${reservation / OR.MICRO:.6f} leaves {body['max_tokens']} completion tokens "
                                 f"after a {est}-token prompt upper bound (< {MIN_COMPLETION_TOKENS})")
         prob = OR.request_problem(body) if hasattr(OR, "request_problem") else None
+        if prob is None and hasattr(OR, "preflight_problem"):
+            prob = OR.preflight_problem(body, getattr(args, "anthropic_qualification", None))
+        if prob is None:
+            prob = ledger_account_problem(OR, args.spend_ledger)
         if prob:
             return None, None, prob
         worst = OR.worst_case_micro(est, body["max_tokens"], price)
@@ -428,6 +469,8 @@ def issue(args, dec: dict, body: dict, price: dict | None) -> Path:
     if args.real_openrouter:
         price_bytes = _canon(price)
         _write_private(priv / "price.json", price_bytes)
+        qual = getattr(args, "anthropic_qualification", None)
+        doc.update({"anthropic-qualification": str(Path(qual).resolve()) if qual else None})
         doc.update({"price-sha256": _sha(price_bytes), "spend-ledger": str(args.spend_ledger.resolve()),
                     "request-log": str(args.request_log.resolve()),
                     "stop-at-usd": args.policy_doc["allowances"]["stop-at-usd"], "max-tokens": body["max_tokens"]})
@@ -473,6 +516,8 @@ def child_verify(auth_path: Path):
         args = argparse.Namespace(real_openrouter=real, base_url=auth["base-url"], brief=Path(auth["brief"]),
                                   policy=Path(auth["policy"]), decision=Path(auth["decision"]), ledger=ledger,
                                   spend_ledger=Path(auth["spend-ledger"]) if real else None,
+                                  anthropic_qualification=Path(auth["anthropic-qualification"])
+                                  if real and auth.get("anthropic-qualification") else None,
                                   request_log=Path(auth["request-log"]) if real else None)
         if _sha(args.brief.read_bytes()) != auth["brief-file-sha256"] or _sha(args.policy.read_bytes()) != auth["policy-file-sha256"]:
             return (*none, "brief or policy changed after the parent verified them")
@@ -521,8 +566,10 @@ def send_child(argv) -> int:
     if args.real_openrouter:
         OR = transport_for(dec["profile-provider"])
         try:
+            extra = ({"qualification_path": args.anthropic_qualification}
+                     if dec["profile-provider"] == "anthropic" and args.anthropic_qualification else {})
             r = OR.chat(body, price, ledger=args.spend_ledger, request_log=args.request_log, kind="dispatch",
-                        label=dec["task-id"], stop_at=args.policy_doc["allowances"]["stop-at-usd"])
+                        label=dec["task-id"], stop_at=args.policy_doc["allowances"]["stop-at-usd"], **extra)
         except OR.BudgetError as exc:
             _write_private(response, json.dumps({"refused": str(exc)}).encode())
             return 6
@@ -556,10 +603,14 @@ def main(argv=None) -> int:
     ap.add_argument("--timeout", type=int, default=None,
                     help=f"watchdog seconds (default {MOCK_TIMEOUT_S} for the mock; real mode defaults to, and needs at least, "
                          "openrouter.CHAT_TIMEOUT_S + 30)")
-    ap.add_argument("--real-openrouter", action="store_true",
-                    help="REAL mode: one call to https://openrouter.ai/api/v1 (off by default; see the module doc)")
+    ap.add_argument("--real-openrouter", "--real", dest="real_openrouter", action="store_true",
+                    help="REAL mode: one paid call, to OpenRouter (xai) or straight to Anthropic (anthropic); off by default, "
+                         "see the module doc")
     ap.add_argument("--spend-ledger", type=Path, help="real mode: spend ledger (hash-chained JSON lines)")
     ap.add_argument("--request-log", type=Path, help="real mode: redacted request log (JSON lines)")
+    ap.add_argument("--anthropic-qualification", type=Path, default=None,
+                    help="real mode, Claude profiles: the host-reviewed billing qualification record "
+                         "(default tools/live_billing_qualification.json, which is unqualified and refuses)")
     args = ap.parse_args(argv)
     if args.timeout is None:
         args.timeout = (_load("grok_openrouter", "openrouter.py").CHAT_TIMEOUT_S + 30) if args.real_openrouter else MOCK_TIMEOUT_S
