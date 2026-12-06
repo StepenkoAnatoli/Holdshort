@@ -2223,6 +2223,13 @@ class GroupIdReuse(unittest.TestCase):
                    and f"the trapping filter cannot be shown in force here: {r['probe_stalled']}")
                or (r.get("probe_cleanup_refused")
                    and f"B3 cannot clean up after its probe child here: {r['probe_cleanup_refused']}: {r}")
+               # a cut output without the marker says only that the marker cannot be seen, whatever the probe's end:
+               # its skip blamed something before seccomp when the probe ended by SIGSYS, as expected, and only its
+               # output had been cut (the break test of 71dbfc5, H3)
+               or (not r.get("trap_works") and probe.get("marker") == "unclear"
+                   and "the trapping filter cannot be shown in force here: its probe child's output was longer than "
+                   "64 KiB, and its last 64 KiB hold no marker ('opened' with this run's token), so whether the call "
+                   f"after the marker was reached cannot be seen (the probe ended with {probe.get('returncode')}): {r}")
                or (not r.get("trap_works") and "the trapping filter cannot be shown in force here: its probe child "
                    f"printed {probe.get('output')!r} and ended with {probe.get('returncode')} (the marker "
                    f"'opened' with this run's token, and SIGSYS, -{int(signal.SIGSYS)}, expected); something may "
