@@ -115,7 +115,8 @@ def _has_any(obj: object, keys: tuple[str, ...]) -> bool:
 POLICY_MAX_DEPTH = 32
 # Python 3.11+ (and 3.10.7+) refuse to convert integers over 4300 digits, but 3.10.0-3.10.6 have no limit:
 # an explicit cap makes the loader behave the same on every supported Python. A lower limit the user sets
-# (PYTHONINTMAXSTRDIGITS, -X int_max_str_digits) still applies first and refuses shorter integers (fail-closed).
+# (PYTHONINTMAXSTRDIGITS, -X int_max_str_digits, from 3.10.7) also applies: int() checks it after this cap, so it
+# refuses shorter integers too (fail-closed).
 POLICY_MAX_INT_DIGITS = 4300
 
 
@@ -467,8 +468,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    # Printed policy text can hold characters the stdout encoding lacks (a piped stdout on Windows without
-    # PYTHONUTF8 is cp1252): write those as escapes instead of failing in the middle of the decision block.
+    # Printed text can hold characters the stdout encoding lacks (a piped stdout on Windows without PYTHONUTF8 uses
+    # the ANSI code page, such as cp1252 or cp932): write those as escapes instead of failing in the middle of the
+    # decision block. That applies to the fixed text too: on cp932 the em dash in "none — blocked" prints as \u2014.
     reconfigure = getattr(sys.stdout, "reconfigure", None)
     if reconfigure is not None:
         reconfigure(errors="backslashreplace")
