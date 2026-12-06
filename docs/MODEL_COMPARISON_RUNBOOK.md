@@ -194,15 +194,24 @@ v2):
 | `deepseek-v4.1-flash-1017` | `deepseek/deepseek-v4.1-flash-1017` | `deepseek` | 0.30 / 1.20 / 0.30 |
 
 The rates are `tools/comparison/prices-openrouter.json` (revision
-`openrouter-endpoints-2026-11-30`). DeepSeek's own endpoint lists $0.30/$1.20,
-as its base rate; it also lists time-of-day overrides at $0.15/$0.60 (weekends
-and some weekday UTC windows), the figure first noted. The base rate is the
-worst case and is what the runner reserves and prices; no credit is claimed for a
-cheaper window (the row's `price_overrides_note`). Every cheaper third-party host
-of this model is quantized (fp4, fp8, mxfp4). The GPT rows carry OpenAI's
-long-context rates as `long_context` (2x input, 1.5x output, from 272,000 prompt
-tokens); this prompt is far below that. `tools/openrouter_prices.py` refuses an
-override above the base rate, a quantized endpoint and a discount. Worst case
+`openrouter-endpoints-2026-11-30`). On 2026-11-30 DeepSeek's own endpoint
+listed $0.30/$1.20 as its base rate, with time-of-day overrides at $0.15/$0.60
+(weekends and some weekday UTC windows). By 2026-12-06 the listing had been
+restated: base $0.15/$0.60, with two weekday windows (01:00-04:00 and
+06:00-10:00 UTC, Monday to Friday) at $0.30/$1.20. `tools/openrouter_prices.py` prices a row at its **dearest
+window**, rate by rate: the worst case at any hour, which is what the runner
+reserves and prices. No credit is claimed for a cheaper window, so a DeepSeek
+call outside the peak windows is priced at up to twice what it is billed (the
+billed figure is `provider_reported_cost_usd`). When a window raises a rate the
+listed base is kept as `listed_base`. The dearest window, $0.30/$1.20, equals
+the pinned row, so v4 stands. Every cheaper third-party host of this model is
+quantized (fp4, fp8, mxfp4). The GPT rows carry OpenAI's long-context rates as
+`long_context` (2x input, 1.5x output, from 272,000 prompt tokens); this prompt
+is far below that. `tools/openrouter_prices.py` refuses a quantized endpoint, a
+discount, an override that is neither long-context pricing nor a readable
+time-of-day window, a window above the base beside long-context pricing (how the
+two combine is not listed), and a window above the base that does not restate a
+listed cache-write price. Worst case
 (`comparison_runner._reservation_usd` at the longest run id): luna $0.16,
 6.1-sol $3.06, astra $15.30, DeepSeek $0.37, **$18.87 in all**;
 `run_limits.max_usd` is 19.
@@ -246,20 +255,28 @@ gateway attestation, as with Arena: OpenRouter reports the serving provider, the
 maker does not confirm it. `usage.cost` is recorded as
 `provider_reported_cost_usd`.
 
-Re-read the prices before going live (a changed rate is a new revision and a
-new manifest):
+Re-read the prices before going live. `--check` re-reads every row of the
+pinned sheet (public, no key), writes nothing, and exits 0 only when each row is
+the same endpoint (slug, provider, dated model, tier, quantization) and no rate
+at any prompt length (input, output, cache write; dearest window; long context
+included) is above the pinned one:
+
+```bash
+python tools/openrouter_prices.py --check tools/comparison/prices-openrouter.json
+```
+
+A rate above the pinned one, a changed endpoint or a listing the reader refuses
+fails the check and needs a new sheet revision and manifest. A rate below the
+pinned one passes, and the check prints how much the pinned row overstates it.
+On 2026-12-06 all four v4 rows were within, DeepSeek at exactly its pinned
+$0.30/$1.20. To build a fresh sheet instead:
 
 ```bash
 python tools/openrouter_prices.py --revision openrouter-endpoints-YYYY-MM-DD \
   --row gpt-6-luna-medium=openai/gpt-6-luna@openai --row gpt-6.1-sol-medium=openai/gpt-6.1-sol@openai \
   --row gpt-6-astra-medium=openai/gpt-6-astra@openai \
   --row deepseek-v4.1-flash-1017=deepseek/deepseek-v4.1-flash-1017@deepseek --out /tmp/prices-openrouter.json
-diff <(python -m json.tool tools/comparison/prices-openrouter.json) <(python -m json.tool /tmp/prices-openrouter.json)
 ```
-
-Only `source`, `bounds_source` and the `source_sha256` values should differ;
-any rate, `endpoint_model` or `provider_name` change needs a new sheet revision
-and manifest.
 
 The held-out set (manifest-heldout-v1) may later run on OpenRouter only with
 `private_task_sets: "approved"` in its authorization record; the transport then

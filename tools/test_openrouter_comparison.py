@@ -31,6 +31,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import hashlib
+import io
 import json
 import math
 import sys
@@ -464,6 +465,35 @@ def endpoints_doc(model="openai/gpt-6-luna", dated="openai/gpt-6-luna-20260922",
     return {"data": {"id": model, "name": "OpenAI: GPT-6 Luna", "endpoints": rows}}
 
 
+DEEPSEEK_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday"]
+DEEPSEEK_WINDOWS = [  # GET /api/v1/models/deepseek/deepseek-v4.1-flash-1017/endpoints, the `deepseek` endpoint, 2026-12-06
+    {"utc_days": ["saturday", "sunday"], "prompt": "0.00000015", "completion": "0.0000006",
+     "input_cache_read": "0.000000003"},
+    {"utc_start": 0, "utc_end": 100, "utc_days": WEEKDAYS, "prompt": "0.00000015", "completion": "0.0000006",
+     "input_cache_read": "0.000000003"},
+    {"utc_start": 100, "utc_end": 400, "utc_days": WEEKDAYS, "prompt": "0.0000003", "completion": "0.0000012",
+     "input_cache_read": "0.000000006"},
+    {"utc_start": 400, "utc_end": 600, "utc_days": WEEKDAYS, "prompt": "0.00000015", "completion": "0.0000006",
+     "input_cache_read": "0.000000003"},
+    {"utc_start": 600, "utc_end": 1000, "utc_days": WEEKDAYS, "prompt": "0.0000003", "completion": "0.0000012",
+     "input_cache_read": "0.000000006"},
+    {"utc_start": 1000, "utc_end": 0, "utc_days": WEEKDAYS, "prompt": "0.00000015", "completion": "0.0000006",
+     "input_cache_read": "0.000000003"}]
+
+
+def deepseek_endpoints_doc(windows=None):
+    """DeepSeek's own endpoint as listed on 2026-12-06 (base $0.15/$0.60, no cache-write price), beside a quantized
+    third-party host the base slug never reaches."""
+    dated = "deepseek/deepseek-v4.1-flash-20261017"
+    own = {"name": f"DeepSeek | {dated}", "tag": "deepseek", "provider_name": "DeepSeek", "service_tier": None,
+           "quantization": "unknown",
+           "pricing": {"prompt": "0.00000015", "completion": "0.0000006", "input_cache_read": "0.000000003",
+                       "discount": 0, "overrides": copy.deepcopy(DEEPSEEK_WINDOWS if windows is None else windows)}}
+    host = endpoint("cohere/fp8", "Cohere", dated, prompt="0.000000045", completion="0.00000027", quantization="fp8")
+    return {"data": {"id": DEEPSEEK_MODEL, "name": "DeepSeek: V4.1 Flash", "endpoints": [host, own]}}
+
+
 class PriceSheet(unittest.TestCase):
     def test_the_standard_first_party_endpoint_is_priced(self):
         row = op.row_from_endpoints(endpoints_doc(), "openai/gpt-6-luna", "openai")
@@ -519,11 +549,67 @@ class PriceSheet(unittest.TestCase):
         self.assertEqual(rn._reservation_usd(row, 300000, 0), 300000 * 0.25 / 1e6)  # long-context write rate
         self.assertEqual(rn._reservation_usd(row, 1000, 0), 1000 * 0.125 / 1e6)
         doc["data"]["endpoints"][2]["pricing"]["overrides"] = [{"utc_days": ["monday"], "prompt": "0.000001"}]
-        with self.assertRaisesRegex(op.PriceSheetError, "raises a rate"):
+        with self.assertRaisesRegex(op.PriceSheetError, "does not restate the listed cache-write price"):
             op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")
         doc["data"]["endpoints"][2]["pricing"]["overrides"] = "x"
         with self.assertRaisesRegex(op.PriceSheetError, "overrides"):
             op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")
+
+    def test_a_window_above_the_base_is_priced_at_the_dearest_window(self):
+        """DeepSeek's listing on 2026-12-06: base $0.15/$0.60, two weekday windows at $0.30/$1.20, no write price."""
+        row = op.row_from_endpoints(deepseek_endpoints_doc(), DEEPSEEK_MODEL, "deepseek")
+        self.assertEqual((row["input_rate_per_mtok"], row["output_rate_per_mtok"], row["cache_write_rate_per_mtok"]),
+                         (0.3, 1.2, 0.3))
+        self.assertEqual(row["listed_base"], {"input_rate_per_mtok": 0.15, "output_rate_per_mtok": 0.6,
+                                              "cache_write_rate_per_mtok": 0.15})
+        self.assertIn("6 time-of-day price window(s); 2 raise a rate", row["price_overrides_note"])
+        self.assertNotIn("long_context", row)
+        self.assertEqual(rn._reservation_usd(row, 1_000_000, 1_000_000), 0.3 + 1.2)
+        # rate by rate: one window raises only the input, another only the output
+        doc = deepseek_endpoints_doc(windows=[{"utc_days": ["monday"], "prompt": "0.0000004", "completion": "0.0000006"},
+                                              {"utc_start": 100, "utc_end": 400, "prompt": "0.00000015",
+                                               "completion": "0.000002"}])
+        row = op.row_from_endpoints(doc, DEEPSEEK_MODEL, "deepseek")
+        self.assertEqual((row["input_rate_per_mtok"], row["output_rate_per_mtok"], row["cache_write_rate_per_mtok"]),
+                         (0.4, 2.0, 0.4))
+        # windows at or below the base keep the base, as before
+        doc = deepseek_endpoints_doc(windows=[{"utc_days": ["sunday"], "prompt": "0.0000001", "completion": "0.0000006"}])
+        row = op.row_from_endpoints(doc, DEEPSEEK_MODEL, "deepseek")
+        self.assertEqual((row["input_rate_per_mtok"], row["output_rate_per_mtok"]), (0.15, 0.6))
+        self.assertNotIn("listed_base", row)
+        self.assertIn("each at or below the base rates", row["price_overrides_note"])
+
+    def test_a_raising_window_with_a_listed_write_price_must_restate_it(self):
+        doc = endpoints_doc()
+        doc["data"]["endpoints"][2]["pricing"]["overrides"] = [
+            {"utc_days": ["monday"], "prompt": "0.0000002", "input_cache_write": "0.0000003"}]
+        row = op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")
+        self.assertEqual((row["input_rate_per_mtok"], row["cache_write_rate_per_mtok"]), (0.2, 0.3))
+        self.assertEqual(row["listed_base"]["cache_write_rate_per_mtok"], 0.125)
+
+    def test_unreadable_or_uncombinable_windows_refuse(self):
+        cases = [
+            ([{"prompt": "0.0000003"}], "neither long-context pricing nor a readable"),
+            ([{"utc_days": ["funday"], "prompt": "0.0000003"}], "readable"),
+            ([{"utc_days": [], "prompt": "0.0000003"}], "readable"),
+            ([{"utc_days": "monday", "prompt": "0.0000003"}], "readable"),
+            ([{"utc_start": 2500, "prompt": "0.0000003"}], "readable"),
+            ([{"utc_start": 175, "prompt": "0.0000003"}], "readable"),
+            ([{"utc_end": True, "prompt": "0.0000003"}], "readable"),
+            ([{"utc_days": ["monday"], "prompt": "-1"}], "rate"),
+            ([{"min_prompt_tokens": 100000, "utc_days": ["monday"], "prompt": "0.0000003", "completion": "0.000002"}],
+             "long-context override is malformed"),
+            ([{"min_prompt_tokens": 100000, "prompt": "0.0000003", "completion": "0.000002"},
+              {"utc_days": ["monday"], "prompt": "0.0000003"}], "how the two combine is not listed"),
+        ]
+        for windows, words in cases:
+            with self.assertRaisesRegex(op.PriceSheetError, words, msg=str(windows)):
+                op.row_from_endpoints(deepseek_endpoints_doc(windows=windows), DEEPSEEK_MODEL, "deepseek")
+        # a long-context override beside a window that only lowers is still accepted
+        row = op.row_from_endpoints(deepseek_endpoints_doc(windows=[
+            {"min_prompt_tokens": 100000, "prompt": "0.0000003", "completion": "0.000002"},
+            {"utc_days": ["monday"], "prompt": "0.0000001"}]), DEEPSEEK_MODEL, "deepseek")
+        self.assertEqual(row["long_context"]["threshold_input_tokens"], 99999)
 
     def test_the_report_prices_long_context_writes_as_the_runner_does(self):
         row = json.loads(SHEET_PATH.read_text(encoding="utf-8"))["profiles"]["gpt-6.1-sol-medium"]
@@ -581,6 +667,101 @@ class PriceSheet(unittest.TestCase):
             self.assertEqual(row["long_context"]["threshold_input_tokens"], 271999)
             self.assertEqual(row["long_context"]["input_rate_per_mtok"], 2 * row["input_rate_per_mtok"])
         self.assertIn("time-of-day", sheet["profiles"]["deepseek-v4.1-flash-1017"]["price_overrides_note"])
+
+
+# --------------------------------------------------------------------------- re-read check
+
+class PriceCheck(Temp):
+    def pinned(self):
+        return json.loads(SHEET_PATH.read_text(encoding="utf-8"))["profiles"]
+
+    def test_the_live_deepseek_tiers_stay_within_the_pinned_row(self):
+        """The 2026-12-06 listing (base $0.15/$0.60, dearest window $0.30/$1.20) against the row pinned on 2026-11-30
+        ($0.30/$1.20): no tier exceeds it."""
+        current = op.row_from_endpoints(deepseek_endpoints_doc(), DEEPSEEK_MODEL, "deepseek")
+        self.assertEqual(op.compare_row(self.pinned()["deepseek-v4.1-flash-1017"], current), ("within", []))
+
+    def test_a_dearer_window_exceeds_and_a_cheaper_one_is_within(self):
+        pinned = self.pinned()["deepseek-v4.1-flash-1017"]
+        windows = copy.deepcopy(DEEPSEEK_WINDOWS)
+        windows[2]["completion"] = "0.0000014"
+        status, lines = op.compare_row(pinned, op.row_from_endpoints(deepseek_endpoints_doc(windows), DEEPSEEK_MODEL,
+                                                                     "deepseek"))
+        self.assertEqual(status, "exceeds")
+        self.assertEqual(lines, ["output at 0+ prompt tokens: now 1.4 > pinned 1.2 per Mtok"])
+        windows = [w for w in DEEPSEEK_WINDOWS if w["prompt"] == "0.00000015"]
+        status, lines = op.compare_row(pinned, op.row_from_endpoints(deepseek_endpoints_doc(windows), DEEPSEEK_MODEL,
+                                                                     "deepseek"))
+        self.assertEqual(status, "within")
+        self.assertIn("output at 0+ prompt tokens: now 0.6 < pinned 1.2 per Mtok (pinned overstates)", lines)
+
+    def test_long_context_is_compared_at_every_prompt_length(self):
+        pinned = self.pinned()["gpt-6.1-sol-medium"]
+        current = copy.deepcopy(pinned)
+        self.assertEqual(op.compare_row(pinned, current), ("within", []))
+        current["long_context"]["threshold_input_tokens"] = 199999  # long-context rates now start earlier
+        status, lines = op.compare_row(pinned, current)
+        self.assertEqual(status, "exceeds")
+        self.assertTrue(all(line.startswith(("input at 200000+", "output at 200000+", "cache write at 200000+"))
+                            for line in lines), lines)
+        current = copy.deepcopy(pinned)
+        del current["long_context"]
+        self.assertEqual(op.compare_row(pinned, current)[0], "within")
+        status, lines = op.compare_row(current, pinned)
+        self.assertEqual(status, "exceeds")
+        self.assertIn("input at 272000+ prompt tokens: now 4 > pinned 2 per Mtok", lines)
+
+    def test_a_changed_endpoint_is_not_within(self):
+        pinned = self.pinned()["deepseek-v4.1-flash-1017"]
+        for field, value in (("endpoint_model", "deepseek/deepseek-v4.1-flash-20261201"), ("provider_name", "Deep"),
+                             ("quantization", "fp8"), ("service_tier", "flex")):
+            current = {**pinned, field: value}
+            status, lines = op.compare_row(pinned, current)
+            self.assertEqual(status, "changed")
+            self.assertTrue(lines[0].startswith(field))
+
+    def test_check_reads_each_row_with_no_key_and_exits_by_the_worst_row(self):
+        calls = []
+        docs = {"deepseek/deepseek-v4.1-flash-1017": deepseek_endpoints_doc(), "openai/gpt-6-luna": endpoints_doc()}
+
+        class Opener:
+            def open(self, request, timeout):
+                calls.append((request.full_url, dict(request.header_items())))
+                model = request.full_url.split("/models/", 1)[1].rsplit("/endpoints", 1)[0]
+                return base.Response(json.dumps(docs[model]).encode("utf-8"))
+        sheet = {"profiles": {k: v for k, v in self.pinned().items()
+                              if k in ("deepseek-v4.1-flash-1017", "gpt-6-luna-medium")}}
+        path = self.tmp / "sheet.json"
+        path.write_text(json.dumps(sheet), encoding="utf-8")
+        out = io.StringIO()
+        code = op.check_sheet(path, opener=Opener(), out=out)
+        text = out.getvalue()
+        self.assertFalse(any(k.lower() == "authorization" for _, headers in calls for k in headers))
+        self.assertEqual(len(calls), 2)
+        # the synthetic luna listing has no long-context override, and its pinned row does: within
+        self.assertEqual(code, 0, text)
+        self.assertIn("deepseek-v4.1-flash-1017: within", text)
+        self.assertIn("listed base 0.15/0.6/0.15", text)
+        self.assertIn("2 of 2 row(s) within", text)
+        docs["deepseek/deepseek-v4.1-flash-1017"]["data"]["endpoints"][1]["pricing"]["overrides"][2]["prompt"] = \
+            "0.0000005"
+        out = io.StringIO()
+        self.assertEqual(op.check_sheet(path, opener=Opener(), out=out), 1)
+        self.assertIn("deepseek-v4.1-flash-1017: exceeds", out.getvalue())
+        docs["deepseek/deepseek-v4.1-flash-1017"]["data"]["endpoints"][1]["quantization"] = "fp8"
+        out = io.StringIO()
+        self.assertEqual(op.check_sheet(path, opener=Opener(), out=out), 1)
+        self.assertIn("deepseek-v4.1-flash-1017: refused", out.getvalue())
+
+    def test_check_takes_no_build_arguments(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            for argv in (["--check", "x.json", "--out", "y.json"], ["--revision", "r"], []):
+                with self.assertRaises(SystemExit):
+                    op.main(argv)
+        missing = self.tmp / "missing.json"
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(op.main(["--check", str(missing)]), 1)
+        self.assertIn("refused", err.getvalue())
 
 
 # --------------------------------------------------------------------------- manifest-v4
