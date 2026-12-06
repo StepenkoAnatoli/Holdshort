@@ -621,7 +621,7 @@ class F12_IncompleteReply(Base):
         st.mkdir()
         base = {"status": 200, "identity-ok": True, "model-reported": MODEL, "provider-reported": "xAI",
                 "prompt-tokens": 1, "completion-tokens": 1, "reasoning-tokens": 0, "cost-usd": 0.0123,
-                "cost-source": "usage.cost"}
+                "cost-source": "usage.cost", "settled": True}
         for finish, want in (("content_filter", 5), ("length", 7), ("stop", 0)):
             for rc in (0, 1, 2):
                 with self.subTest(finish=finish, watchdog_rc=rc):
@@ -645,7 +645,7 @@ class F12_IncompleteReply(Base):
         st.mkdir()
         base = {"status": 200, "identity-ok": True, "model-reported": MODEL, "provider-reported": "xAI",
                 "prompt-tokens": 1, "completion-tokens": 1, "reasoning-tokens": 0, "cost-usd": 0.0123,
-                "cost-source": "usage.cost"}
+                "cost-source": "usage.cost", "settled": True}
         cases = {
             "no message": [{"finish_reason": "stop"}],
             "message not an object": [{"finish_reason": "stop", "message": "hi"}],
@@ -678,7 +678,7 @@ class F12_IncompleteReply(Base):
         st.mkdir()
         base = {"status": 200, "identity-ok": True, "model-reported": MODEL, "provider-reported": "xAI",
                 "prompt-tokens": 1, "completion-tokens": 1, "reasoning-tokens": 0, "cost-usd": 0.0123,
-                "cost-source": "usage.cost"}
+                "cost-source": "usage.cost", "settled": True}
         shapes = [None, [], "stop", 7, {}, {"choices": None}, {"choices": {}}, {"choices": "stop"}, {"choices": []},
                   {"choices": [None]}, {"choices": ["stop"]}, {"choices": [[]]}, {"choices": [{"finish_reason": "stop"}] * 2},
                   {"choices": [{"finish_reason": "stop", "message": None}]},
@@ -1300,7 +1300,8 @@ class BT187_BreakTestOf4addb7d(Base):
         resp = self.dir / "response.json"
         resp.write_text(json.dumps({"status": 200, "identity-ok": True, "response": reply(), "model-reported": MODEL,
                                     "provider-reported": "xAI", "prompt-tokens": 1, "completion-tokens": 1,
-                                    "reasoning-tokens": None, "cost-usd": 0.0, "cost-source": "t"}), encoding="utf-8")
+                                    "reasoning-tokens": None, "cost-usd": 0.0, "cost-source": "t", "settled": True}),
+                                   encoding="utf-8")
         with contextlib.redirect_stdout(io.StringIO()):
             D.report_real(SimpleNamespace(state_dir=state), 0, resp)
         self.assertEqual(target.read_text(encoding="utf-8"), "keep\n")
@@ -1519,7 +1520,8 @@ class BT187_BreakTestOfBfc09fa(Base):
         doc = reply(content="x\ud800y")
         resp.write_text(json.dumps({"status": 200, "identity-ok": True, "response": doc, "model-reported": MODEL,
                                     "provider-reported": "xAI", "prompt-tokens": 1, "completion-tokens": 1,
-                                    "reasoning-tokens": None, "cost-usd": 0.0, "cost-source": "t"}), encoding="utf-8")
+                                    "reasoning-tokens": None, "cost-usd": 0.0, "cost-source": "t", "settled": True}),
+                                   encoding="utf-8")
         with contextlib.redirect_stdout(io.StringIO()):
             rc = D.report_real(SimpleNamespace(state_dir=state), 0, resp)
         self.assertEqual(rc, 0)
@@ -1559,7 +1561,7 @@ class BT_BreakTestOf3d215f8(Base):
 
     RECORD = {"status": 200, "identity-ok": True, "model-reported": MODEL, "provider-reported": "xAI",
               "prompt-tokens": 1, "completion-tokens": 1, "reasoning-tokens": 0, "cost-usd": 0.0123,
-              "cost-source": "usage.cost", "worst-case-usd": 0.08}
+              "cost-source": "usage.cost", "worst-case-usd": 0.08, "settled": True}
 
     def test_h2_a_lone_surrogate_in_a_record_never_crashes_the_report(self):
         # report_real encoded content strictly: a lone surrogate raised UnicodeEncodeError after the paid call
@@ -1922,6 +1924,101 @@ class GPT8_ReviewOf2dcf97f(Base):
                 resp.write_text(json.dumps(rec))
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(D.report_real(SimpleNamespace(state_dir=st), 0, resp), 0 if name == "full" else 5)
+
+
+class GPT9_ReviewOfF99624a(Base):
+    """GPT review of f99624a: stale content after an argument error or an unremovable file (P2a), a record without
+    "settled" reported as a success, and non-finite numbers in a record."""
+
+    def succeed(self):
+        bp, pp, dp, _ = self.decided()
+        rc, *_ = self.dispatch(bp, pp, dp)
+        self.assertEqual(rc, 0, self.out)
+        self.assertTrue((self.dir / "state" / "response-content.txt").exists())
+        return bp, pp, dp
+
+    def test_p2a_an_argument_error_in_real_mode_leaves_no_earlier_success_content(self):
+        # _clear_content() ran after parse_args(): argparse exits on a bad option before it
+        self.succeed()
+        D = load("dispatch.py")
+        st = self.dir / "state"
+        for argv in (["--real-openrouter", "--state-dir", str(st), "--no-such-option"],
+                     ["--real-openrouter", f"--state-dir={st}", "--brief"],
+                     ["--real-openrouter", "--state-dir", str(st), "--re", "x"]):  # ambiguous: the token fallback
+            with self.subTest(argv=argv[-1]):
+                (st / "response-content.txt").write_text("earlier success")
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    D.main(argv)
+                self.assertFalse((st / "response-content.txt").exists())
+        (st / "response-content.txt").write_text("earlier success")  # control: mock mode leaves content alone
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            D.main(["--state-dir", str(st), "--no-such-option"])
+        self.assertTrue((st / "response-content.txt").exists())
+
+    def test_p2a_content_that_cannot_be_removed_refuses_the_dispatch(self):
+        # _clear_content() suppressed every OSError: an unremovable earlier success stayed beside a refusal
+        bp, pp, dp = self.succeed()
+        bp, pp, dp, _ = self.decided(self.brief(estimatedTokens=16001))
+        orig = Path.unlink
+
+        def unlink(path, *a, **k):
+            if path.name == "response-content.txt":
+                raise PermissionError(13, "Permission denied", str(path))
+            return orig(path, *a, **k)
+        Path.unlink = unlink
+        try:
+            rc, rec, _, _ = self.dispatch(bp, pp, dp)
+        finally:
+            Path.unlink = orig
+        self.assertEqual((rc, rec.calls), (3, []), self.out)
+        self.assertIn("response-content.txt", self.out)
+        self.assertIn("could not be removed", self.out)
+        self.assertNotIn(dp.read_text() and json.loads(dp.read_text())["decision-sha256"],
+                         self.used.read_text() if self.used.exists() else "", "the decision was burned")
+
+    @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "permission bits do not bind root")
+    def test_p2a_an_unwritable_state_dir_with_an_earlier_success_is_refused_and_says_so(self):
+        self.succeed()
+        bp, pp, dp, _ = self.decided(self.brief(estimatedTokens=16001))
+        st = self.dir / "state"
+        os.chmod(st, 0o555)
+        self.addCleanup(os.chmod, st, 0o755)
+        rc, rec, _, _ = self.dispatch(bp, pp, dp)
+        self.assertEqual((rc, rec.calls), (3, []), self.out)
+        self.assertIn("could not be removed", self.out)
+
+    def record(self, **over):
+        r = dict(GPT8_ReviewOf2dcf97f.FULL)
+        r.update(over)
+        return r
+
+    def report(self, rec):
+        D = load("dispatch.py")
+        st = self.dir / "strec"
+        st.mkdir(exist_ok=True)
+        resp = st / "r.json"
+        resp.write_text(json.dumps(rec, allow_nan=True))
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            got = D.report_real(SimpleNamespace(state_dir=st), 0, resp)
+        return got, buf.getvalue(), (st / "response-content.txt").exists(), D
+
+    def test_p2c_a_record_without_settled_is_never_a_success(self):
+        rec = self.record()
+        del rec["settled"]
+        got, out, content, D = self.report(rec)
+        self.assertEqual(got, D.NO_RECORD_RC, out)
+        self.assertFalse(content)
+
+    def test_p2c_a_non_finite_number_is_malformed(self):
+        for key in ("cost-usd", "worst-case-usd"):
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(key=key, value=bad):
+                    got, out, content, D = self.report(self.record(**{key: bad}))
+                    self.assertEqual(got, D.NO_RECORD_RC, out)
+                    self.assertIn("malformed", out)
+                    self.assertFalse(content)
+        got, *_ = self.report(self.record())
+        self.assertEqual(got, 0, "control: the full record is a success")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

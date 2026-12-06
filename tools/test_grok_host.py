@@ -1642,6 +1642,16 @@ class GPT8StateDir(Dispatch):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.check("busy")
 
+    def test_p2b_a_symlinked_watchdog_temp_file_is_refused(self):
+        # GPT on f99624a: host_watchdog.save_state() writes <state>.tmp with open(), which follows a symlink
+        st = self.dir / "tmplink"
+        st.mkdir()
+        target = self.dir / "elsewhere.txt"
+        target.write_text("not the watchdog's")
+        os.symlink(target, st / "watchdog-state.json.tmp")
+        self.check("tmplink")
+        self.assertEqual(target.read_text(), "not the watchdog's")
+
     @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "permission bits do not bind root")
     def test_p2b_an_unwritable_state_directory_is_refused(self):
         st = self.dir / "ro"

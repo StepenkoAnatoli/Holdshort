@@ -59,6 +59,7 @@ import stat
 import importlib.util
 import ipaddress
 import json
+import math
 import os
 import sys
 import urllib.parse
@@ -649,34 +650,79 @@ def _console_safe() -> None:
             reconfigure(errors="backslashreplace")
 
 
+class _LenientParser(argparse.ArgumentParser):
+    """For the pre-scan only: an error is raised to the caller, never printed and never an exit."""
+
+    def error(self, message):
+        raise ValueError(message)
+
+
+def _parser(strict: bool = True) -> argparse.ArgumentParser:
+    """The command line. strict=False is the pre-scan's: the same options and abbreviations, but no types, no required
+    options, every value optional and no -h, so only an ambiguous abbreviation can still fail it."""
+    ap = (argparse.ArgumentParser(description="Dispatch one bound decision to a loopback MOCK endpoint (default) or, with "
+                                              "--real-openrouter, to OpenRouter.")
+          if strict else _LenientParser(add_help=False))
+
+    def add(name, **kw):
+        if not strict:
+            kw = {"action": "store_true"} if kw.get("action") == "store_true" else {"nargs": "?"}
+        ap.add_argument(name, **kw)
+    add("--brief", type=Path, required=True)
+    add("--policy", type=Path, required=True)
+    add("--decision", type=Path, required=True)
+    add("--base-url", required=True, help="http://127.0.0.1:<port> of hosts/grok/mock_xai.py (no default)")
+    add("--ledger", type=Path,
+        help="used decision hashes, one per line (required for the mock; real mode uses this user's one "
+             "replay ledger, and a given path must be that file)")
+    add("--state-dir", type=Path, required=True, help="watchdog state and the private hand-off directories")
+    add("--timeout", type=int, default=None,
+        help=f"watchdog seconds (default {MOCK_TIMEOUT_S} for the mock; real mode defaults to, and needs at least, "
+             "openrouter.CHAT_TIMEOUT_S + 30)")
+    add("--real-openrouter", action="store_true",
+        help="REAL mode: one call to https://openrouter.ai/api/v1 (off by default; see the module doc)")
+    add("--spend-ledger", type=Path,
+        help="real mode: this user's one spend ledger (the default; a given path must be that file)")
+    add("--request-log", type=Path,
+        help="real mode: redacted request log (JSON lines; default requests.jsonl in the state directory)")
+    return ap
+
+
+def _prescan(argv):
+    """--real-openrouter and --state-dir as the full parser reads them (the same options, abbreviations and = form),
+    before it can exit on an argument error: an earlier success's content is removed even then (GPT review of
+    f99624a)."""
+    try:
+        known, _ = _parser(strict=False).parse_known_args(argv)
+        return argparse.Namespace(real_openrouter=known.real_openrouter,
+                                  state_dir=Path(known.state_dir) if known.state_dir else None)
+    except ValueError:  # an ambiguous abbreviation: fall back to the exact spellings
+        state = None
+        for i, tok in enumerate(argv):
+            if tok == "--state-dir" and i + 1 < len(argv):
+                state = argv[i + 1]
+            elif tok.startswith("--state-dir="):
+                state = tok.split("=", 1)[1]
+        return argparse.Namespace(real_openrouter="--real-openrouter" in argv, state_dir=Path(state) if state else None)
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     _console_safe()
     if argv[:1] == ["--send-child"]:
         return send_child(argv)
-    ap = argparse.ArgumentParser(description="Dispatch one bound decision to a loopback MOCK endpoint (default) or, with --real-openrouter, to OpenRouter.")
-    ap.add_argument("--brief", type=Path, required=True)
-    ap.add_argument("--policy", type=Path, required=True)
-    ap.add_argument("--decision", type=Path, required=True)
-    ap.add_argument("--base-url", required=True, help="http://127.0.0.1:<port> of hosts/grok/mock_xai.py (no default)")
-    ap.add_argument("--ledger", type=Path,
-                    help="used decision hashes, one per line (required for the mock; real mode uses this user's one "
-                         "replay ledger, and a given path must be that file)")
-    ap.add_argument("--state-dir", type=Path, required=True, help="watchdog state and the private hand-off directories")
-    ap.add_argument("--timeout", type=int, default=None,
-                    help=f"watchdog seconds (default {MOCK_TIMEOUT_S} for the mock; real mode defaults to, and needs at least, "
-                         "openrouter.CHAT_TIMEOUT_S + 30)")
-    ap.add_argument("--real-openrouter", action="store_true",
-                    help="REAL mode: one call to https://openrouter.ai/api/v1 (off by default; see the module doc)")
-    ap.add_argument("--spend-ledger", type=Path,
-                    help="real mode: this user's one spend ledger (the default; a given path must be that file)")
-    ap.add_argument("--request-log", type=Path,
-                    help="real mode: redacted request log (JSON lines; default requests.jsonl in the state directory)")
+    pre = _prescan(argv)
+    clear_problem = _clear_content(pre.state_dir) if pre is not None and pre.real_openrouter and pre.state_dir else None
+    ap = _parser()
     args = ap.parse_args(argv)
     if args.timeout is None:
         args.timeout = (_load("grok_openrouter", "openrouter.py").CHAT_TIMEOUT_S + 30) if args.real_openrouter else MOCK_TIMEOUT_S
-    if args.real_openrouter:
-        _clear_content(args.state_dir)  # before any refusal: an earlier success must not outlive a new attempt
+    if args.real_openrouter and clear_problem is None:
+        clear_problem = _clear_content(args.state_dir)  # before any refusal: an earlier success must not outlive it
+    if args.real_openrouter and clear_problem:
+        print(shown(f"REFUSED: {clear_problem}"))
+        print("No request sent; no process started.")
+        return REFUSED
 
     try:
         brief = dec = None
@@ -798,6 +844,9 @@ def supervisor_problem(state_dir: Path, task_id: str):
         os.unlink(probe)
     except OSError as exc:
         return f"--state-dir {state_dir} is not writable ({exc.strerror or exc}); the supervisor could not keep its state"
+    tmp = state_dir / (WATCHDOG_STATE + ".tmp")  # host_watchdog.save_state() writes it with open(): it follows a link
+    if os.path.lexists(tmp) and (tmp.is_symlink() or not tmp.is_file()):
+        return f"{tmp} is a symlink or not a regular file; the supervisor would write its state through it"
     lock = wd._TaskLock(state_dir / WATCHDOG_STATE)
     got = lock.acquire()
     if got != lock.OK:
@@ -831,17 +880,30 @@ def _content_file(out: Path, content: str):
 CONTENT_FILES = ("response-content.txt", INCOMPLETE_CONTENT, "response-content.UNVERIFIED.txt")
 
 
-def _clear_content(state_dir: Path) -> None:
+def _clear_content(state_dir: Path):
     """Remove the reply content files: they belong to the last real dispatch only (break test of 3d215f8, H8). Run
-    when a real dispatch starts, before any check can refuse it (GPT review of 2dcf97f, P2a), and again in
-    report_real(). unlink() removes a symlink itself, never its target, and never a directory."""
+    when a real dispatch starts, before its arguments are checked or anything can refuse it (GPT reviews of 2dcf97f
+    and f99624a), and again in report_real(). unlink() removes a symlink itself, never its target, and never a
+    directory (a directory is not content apply_files.py can read). Returns why a content file that is still there
+    could not be removed, or None: the dispatch is then refused, and the message names the file."""
+    stuck = []
     for name in CONTENT_FILES:
-        with contextlib.suppress(OSError):  # missing, or not a file (a directory: EISDIR, EPERM on macOS)
-            (state_dir / name).unlink()
+        path = state_dir / name
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if os.path.lexists(path) and not path.is_dir():
+                stuck.append(f"{path} ({exc.strerror or exc})")
+    if stuck:
+        return (f"reply content from an earlier dispatch could not be removed: {'; '.join(stuck)}. It is not this "
+                "dispatch's reply: do not apply it; remove it, or use another --state-dir")
+    return None
 
 
 def _num(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)  # json reads NaN and Infinity
 
 
 def _int_or_none(v) -> bool:
@@ -856,16 +918,16 @@ RECORD_REQUIRED = {  # the fields report_real() indexes, of the type chat() writ
     "status": _int_or_none, "cost-usd": _num, "cost-source": lambda v: isinstance(v, str),
     "model-reported": _str_or_none, "provider-reported": _str_or_none, "prompt-tokens": _int_or_none,
     "completion-tokens": _int_or_none, "reasoning-tokens": _int_or_none,
+    "settled": lambda v: isinstance(v, bool),  # chat() always writes it; absent is never taken as settled
 }
 RECORD_OPTIONAL = {  # read with .get(): absent is allowed (it never makes a success), a wrong type is not
-    "identity-ok": lambda v: isinstance(v, bool), "error": _str_or_none, "settled": lambda v: isinstance(v, bool),
-    "worst-case-usd": _num,
+    "identity-ok": lambda v: isinstance(v, bool), "error": _str_or_none, "worst-case-usd": _num,
 }
 
 
 def _record_problem(r: dict):
     """Why a real response record cannot be reported, or None: a budget refusal {"refused": <text>}, or a record with
-    every field report_real() indexes, and every field it reads, of the type chat() writes."""
+    every field report_real() indexes, and every field it reads, of the type chat() writes (numbers finite)."""
     if "refused" in r:
         return None if isinstance(r["refused"], str) else "refused is not text"
     for key, ok in RECORD_REQUIRED.items():
@@ -882,7 +944,7 @@ def _record_problem(r: dict):
 def report_real(args, rc: int, response: Path) -> int:
     # content files belong to the last real dispatch only: an earlier decision's response-content.txt must not sit
     # beside this one's failure, where apply_files.py would take it (break test of 3d215f8, H8)
-    _clear_content(args.state_dir)
+    _clear_content(args.state_dir)  # already empty since the start of this dispatch; a new file here is not ours
     try:
         r = json.loads(response.read_text(encoding="utf-8"))
         if not isinstance(r, dict):
@@ -900,7 +962,7 @@ def report_real(args, rc: int, response: Path) -> int:
     content = _load("grok_openrouter", "openrouter.py").content_of(r.get("response"))
     content = content if isinstance(content, str) else ""  # any reply shape: the paid call is already settled
     finish = finish_reason(r.get("response"))
-    settled = r.get("settled", True) is not False  # chat() keeps the reply when settling failed after the send (da52177)
+    settled = r["settled"]  # chat() keeps the reply when settling failed after the send (da52177); checked above
     if settled and r.get("status") == 200 and r.get("identity-ok") is True and finish == "length":
         out = _content_file(args.state_dir / INCOMPLETE_CONTENT, content)
         print(shown(f"INCOMPLETE: the reply was cut off at max_tokens (finish_reason length); cost "

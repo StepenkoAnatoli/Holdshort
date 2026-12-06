@@ -139,9 +139,11 @@ opt-in OpenRouter real mode described below.
     - A wrong-identity HTTP 200 is not a successful dispatch; its content goes
       to `response-content.UNVERIFIED.txt`.
     - Each real dispatch first removes the three `response-content*.txt`
-      files from its state directory, before any check can refuse it, so
-      `response-content.txt` is there only when the last real dispatch
-      succeeded.
+      files from its state directory, before its arguments are checked and
+      before any check can refuse it, so `response-content.txt` is there only
+      when the last real dispatch succeeded. A content file that cannot be
+      removed (a read-only directory) refuses the dispatch (exit 3) and the
+      message names it: it is not this dispatch's reply.
     - A reply cut off at `max_tokens` (`finish_reason: "length"`) is not a
       success (owner decision). Its true cost is settled as reported. The
       child exits 7, its content goes to
@@ -170,13 +172,15 @@ opt-in OpenRouter real mode described below.
       - 6: budget refusal;
       - 7: INCOMPLETE;
       - 8: the child left no record, or a real record that is malformed (a
-        field missing or of the wrong type).
+        field missing or of the wrong type, `settled` absent, or a number
+        that is not finite).
     - **One `--state-dir` per task.** Before the decision is used, the parent
       checks the watchdog state there with the watchdog's own validation, that
       the directory is writable, and that the watchdog's lock can be taken. A
       state directory of another task, a task the watchdog has stopped, an
-      interrupted attempt, a directory it cannot write, or a lock another
-      dispatch holds is refused (exit 3) and the decision stays unused.
+      interrupted attempt, a directory it cannot write, a lock another
+      dispatch holds, or a `watchdog-state.json.tmp` that is a symlink is
+      refused (exit 3) and the decision stays unused.
   - **Exact task grants.** A policy grants specific tasks by default. A
     category-wide grant counts only with `"allow-category-grants": true` in
     the authorization scope.
