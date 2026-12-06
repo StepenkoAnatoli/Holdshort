@@ -35,12 +35,14 @@ supervision. It does not call the xAI API and does not perform live routing.
   `blocked`, the result is advisory-only, and no profile is eligible. Nothing
   is dispatched. A `FirstFailingGate` reason line reports the first missing
   host input in gate order, as a presence check only (this skeleton still
-  does not apply Gates 1–5). Missing or unusable policy, or missing
-  authorization, is Gate 1; missing fingerprints after authorization is
-  Gate 2; with both present the first failing gate is Gate 3, because
-  without a task brief no acceptance contract or verification check is
-  defined before start (missing prices or allowances are still listed as
-  missing inputs, but Gate 4 is never reached). `HumanGate` is
+  does not apply Gates 1–5). A missing or unusable policy, or one with no
+  authorization, fails Gate 1, which is first. Otherwise the first failing
+  gate is reported as `not determined`: a present authorization or
+  fingerprint is not shown to be valid, so Gates 1–2 are not established.
+  The line still says which gate certainly fails (Gate 2 with no
+  fingerprints; otherwise Gate 3, because without a task brief no
+  acceptance contract or verification check is defined before start); the
+  missing inputs are listed under `Host policy:`. `HumanGate` is
   always `none` in this skeleton (it has no user-request provenance).
   `Isolation` is `none` because there is no task brief; a valid
   `isolation_lower_bound` is printed separately as `host isolation floor`.
@@ -54,7 +56,11 @@ supervision. It does not call the xAI API and does not perform live routing.
   (over 32 levels) `--policy` file is also `blocked` / advisory-only, and the
   process exits non-zero. So is one with a duplicate key, an integer over 4300
   digits (on every Python, including 3.10.0-3.10.6, which have no built-in
-  limit), or a lone surrogate escape such as `"\ud800"`.
+  limit), or a lone surrogate escape such as `"\ud800"`. At most 1 MiB + 1
+  byte is ever read, whatever the file's size was a moment earlier.
+- Policy text that is printed (profile ids, notes, reasons) is shown with
+  every non-printable character escaped (`\n`, `\x1b`, `\u2028`, ...), so a
+  policy cannot start an output line of its own or forge a decision field.
 
 ## Notes
 
