@@ -384,7 +384,7 @@ def run_brief(policy: dict, brief_path: Path, decision_out: Path | None) -> int:
     for line in br.decision_lines(dec):
         print(line)
     if dec["route"] == "blocked":
-        print(br.shown(ineligible_closing_line(list(dec["candidates"]))))
+        print(ineligible_closing_line(list(dec["candidates"])))  # it escapes each id itself (shown once, not twice)
     elif decision_out is not None:
         decision_out.write_text(json.dumps(dec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(f"Decision written: {decision_out}")

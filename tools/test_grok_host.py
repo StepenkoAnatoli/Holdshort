@@ -884,6 +884,95 @@ class SpecBrief(Base):
         self.assertNotIn("Brief (spec-v2", p.stdout)
 
 
+class BreakTest993(Base):
+    """Break test of 993e637 (contract probes; hypotheses from a fresh reader). Each test failed on 993e637."""
+
+    def test_k1_the_printed_brief_parses_back_unchanged_whatever_its_text(self):
+        # H1: shown() doubled the backslash of every JSON escape: a quote broke the JSON, other escapes changed it
+        for text in ('fix the "login" bug', "R\u00e9sum\u00e9 tool", "C:\\work", "a\nb", "del\x7fchar", "tab\there"):
+            with self.subTest(text=text):
+                b = read("brief-general.json")
+                b["objective"] = "FAKE " + text
+                out = self.dir / "k1.json"
+                out.unlink(missing_ok=True)
+                p = self.route(self.write("k1-brief.json", b), decision_out=out)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                printed = p.stdout.split("Brief (spec-v2 §10.1):\n", 1)[1].split("\nDecision written:", 1)[0]
+                self.assertEqual(json.loads(printed), json.loads(out.read_text(encoding="utf-8"))["brief"])
+                self.assertTrue(all(" " <= ch <= "~" for ch in printed.replace("\n", "")), "printed Brief is printable ASCII")
+
+    def test_k2_a_profile_id_is_escaped_once_in_every_line(self):
+        # H2: run_brief wrapped ineligible_closing_line (which escapes each id since #184) in shown() again
+        for pid in ("mock-grok-FAKE\\x", "mock-grok-FAKE\nx", "mock-grok-FAKE\\nx"):
+            with self.subTest(pid=pid):
+                p = read("policy-FAKE-full.json")
+                p["profiles"][0]["id"] = pid
+                r = self.route(FIX / "brief-risky-wipe.json", policy=self.write("k2-policy.json", p))
+                once = BR.shown(pid)
+                walk = [x for x in r.stdout.splitlines() if x.startswith("  mock-grok-FAKE")]
+                close = [x for x in r.stdout.splitlines() if x.startswith("No dispatch.")]
+                self.assertEqual(len(walk), 1, r.stdout)
+                self.assertTrue(walk[0].startswith(f"  {once}: "), walk)
+                self.assertIn(f" {once} is not eligible" if r.stdout.count("lead-grok-FAKE") == 0 else f"{once} and", close[0])
+
+    def test_k3_a_refusal_prints_even_when_brief_route_cannot_be_loaded(self):
+        # H3: dispatch.shown() reloaded brief_route.py on every call, so an OSError loading it (the very error being
+        # reported) raised again from the REFUSED print: a traceback, exit 1, no refusal
+        import contextlib
+        import io
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_k3")
+        real = D._load
+
+        def broken(name, file):
+            if file == "brief_route.py":
+                raise PermissionError(13, "Permission denied", file)
+            return real(name, file)
+        args = ["--brief", str(FIX / "brief-general.json"), "--policy", str(POLICY), "--decision", str(self.dir / "d.json"),
+                "--base-url", "http://127.0.0.1:9", "--ledger", str(self.dir / "l.txt"), "--state-dir", str(self.dir / "st")]
+        out = io.StringIO()
+        with mock.patch.object(D, "_load", broken), contextlib.redirect_stdout(out):
+            rc = D.main(args)
+        self.assertEqual(rc, 3, out.getvalue())
+        self.assertIn("REFUSED: PermissionError", out.getvalue())
+        self.assertEqual(D.shown("a\\b\n\x1b"), BR.shown("a\\b\n\x1b"), "the same escaping as brief_route.shown()")
+
+    def test_k4_a_trailing_newline_in_task_id_is_refused_and_cannot_dodge_an_exclusion(self):
+        # H4b: TASK_ID.match with "$" accepted "general-task\n", which then slipped past excluded-tasks ["general-task"]
+        p = read("policy-FAKE-full.json")
+        p["authorization"]["scope"].update({"excluded-tasks": ["general-task"], "categories": ["general-coding"],
+                                            "allow-category-grants": True})
+        self.assertEqual(self.first_gate(read("brief-general.json"), p)[0], 1, "control: the plain id is excluded")
+        for tid in ("general-task\n", "general-task\r\n", "general-task "):
+            with self.subTest(task_id=tid):
+                b = read("brief-general.json")
+                b["taskId"] = tid
+                with self.assertRaises(BR.BriefError):
+                    BR.validate_brief(b)
+
+    def test_k5_the_brief_loader_reads_no_more_than_its_bound_after_a_stale_stat(self):
+        # H5: the size was checked with stat() and the file then read in full: a file grown in between was loaded
+        import os
+        from unittest import mock
+        b = read("brief-general.json")
+        b["notes"] = "x" * (BR.BRIEF_MAX_BYTES + 10)
+        path = self.write("k5-brief.json", b)
+        real_stat = Path.stat
+
+        def stale(self_, *a, **k):
+            st = real_stat(self_, *a, **k)
+            if self_ == path:
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 10,
+                                       int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
+            return st
+        with mock.patch.object(Path, "stat", stale):
+            with self.assertRaises(BR.BriefError) as cm:
+                BR.load_json_bounded(path, "brief", BR.BRIEF_MAX_BYTES)
+        self.assertIn("exceeds", str(cm.exception))
+        small = self.write("k5-ok.json", read("brief-general.json"))
+        self.assertEqual(BR.load_json_bounded(small, "brief", BR.BRIEF_MAX_BYTES)["taskId"], "general-task")
+
+
 class GptRound2Routing(Base):
     """GPT review round 2 of 8173337 (routing side). Each test failed on 8173337."""
 

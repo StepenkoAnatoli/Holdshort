@@ -94,8 +94,11 @@ def _load(name: str, file: str):
 
 
 def shown(text) -> str:
-    """brief_route.shown(): brief-, policy- and reply-derived text printed on one line, controls escaped."""
-    return _load("grok_brief_route", "brief_route.py").shown(text)
+    """brief-, policy- and reply-derived text printed on one line, controls escaped: the same escaping as
+    brief_route.shown() and route.shown(), kept here so that printing a refusal never depends on loading a module
+    (an error loading brief_route.py is itself what a refusal may have to report; break test of 993e637)."""
+    return "".join("\\\\" if ch == "\\" else ch if ch.isprintable()
+                   else ch.encode("unicode_escape", "backslashreplace").decode("ascii") for ch in str(text))
 
 
 def loopback_problem(url: str):
