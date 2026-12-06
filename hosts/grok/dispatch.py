@@ -13,8 +13,12 @@ It refuses, before any request leaves and before any process starts, unless:
   * the decision hash is not already in --ledger (replay is refused; the hash is
     recorded before the send, so a failed send still consumes it).
 The send runs as a child under hosts/grok/route.py supervise() (tools/host_watchdog.py
---cleanup-on-exit) and ignores proxy settings. Exit 0 sent, 3 refused, other non-zero
-the supervised send failed.
+--cleanup-on-exit) and ignores proxy settings. The sending child loads the brief, policy
+and decision again and repeats every check above but the ledger, at the real time,
+immediately before its POST, and builds the payload itself from what it checked: time
+spent between the parent's check and the send cannot carry a passed deadline or an
+expired fingerprint through. Exit 0 sent, 3 refused, other non-zero the supervised send
+failed.
 """
 from __future__ import annotations
 
@@ -86,24 +90,28 @@ def _reserve(path: Path, h: str) -> bool:
     return True
 
 
-def verify(args) -> tuple[dict | None, dict | None, str | None]:
-    """Return (brief, decision, None) when dispatch may proceed, else (None, None, reason)."""
+def recheck(brief_path: Path, policy_path: Path, decision_path: Path, base_url: str):
+    """Every pre-send check but the ledger. Returns (brief, decision, None) or (None, None, reason).
+
+    Run by the parent before it reserves the decision hash, and by the sending child
+    immediately before its POST (gates.md binding item 3: recheck immediately before dispatch).
+    """
     route, br = _load("grok_route", "route.py"), _load("grok_brief_route", "brief_route.py")
-    prob = loopback_problem(args.base_url)
+    prob = loopback_problem(base_url)
     if prob:
         return None, None, prob
-    policy, err = route.load_host_policy(args.policy)
+    policy, err = route.load_host_policy(policy_path)  # the one policy loader (route.py, shared with #184)
     if policy is None:
         return None, None, err
     try:
-        brief = br.load_brief(args.brief)
+        brief = br.load_brief(brief_path)
     except br.BriefError as exc:
         return None, None, f"brief unusable (Gate 1): {exc}"
     try:
-        given = br.load_json_bounded(args.decision, "decision", DECISION_MAX_BYTES)
+        given = br.load_json_bounded(decision_path, "decision", DECISION_MAX_BYTES)
     except br.BriefError as exc:
         return None, None, f"no valid decision: {exc}"
-    fresh = br.decide(brief, policy)
+    fresh = br.decide(brief, policy)  # blocks at Gate 1 (never raises) on a policy that cannot be hashed
     if fresh["route"] == "blocked":
         f = fresh["first-failing-gate"]
         return None, None, f"the current brief and policy decide blocked: Gate {f['gate']} ({f['name']}): {f['reason']}"
@@ -123,6 +131,14 @@ def verify(args) -> tuple[dict | None, dict | None, str | None]:
         return None, None, f"at the real time {stamp} the brief and policy decide blocked: Gate {f['gate']} ({f['name']}): {f['reason']}"
     if live["profile"] != given["profile"]:
         return None, None, f"at the real time {stamp} the decision would pick {live['profile']}, not {given['profile']} (stale)"
+    return brief, given, None
+
+
+def verify(args) -> tuple[dict | None, dict | None, str | None]:
+    """Return (brief, decision, None) when dispatch may proceed, else (None, None, reason)."""
+    brief, given, why = recheck(args.brief, args.policy, args.decision, args.base_url)
+    if why is not None:
+        return None, None, why
     try:
         used = _ledger_has(args.ledger, given["decision-sha256"])
     except (OSError, UnicodeError) as exc:
@@ -151,16 +167,24 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def send_child(argv) -> int:
+    """The sending step. It re-decides at the real time on the same brief, policy and decision
+    immediately before the POST and sends only the payload it builds from what it checked."""
     ap = argparse.ArgumentParser()
-    ap.add_argument("--send-child", type=Path, required=True)
+    ap.add_argument("--send-child", action="store_true", required=True)
+    ap.add_argument("--brief", type=Path, required=True)
+    ap.add_argument("--policy", type=Path, required=True)
+    ap.add_argument("--decision", type=Path, required=True)
     ap.add_argument("--base-url", required=True)
     ap.add_argument("--response-out", type=Path, required=True)
     a = ap.parse_args(argv)
-    prob = loopback_problem(a.base_url)
-    if prob:
-        print(f"REFUSED in child: {prob}", file=sys.stderr)
+    brief, dec, why = recheck(a.brief, a.policy, a.decision, a.base_url)
+    if why is not None:
+        print(f"REFUSED in child: {why}", flush=True)
+        print("No request sent.", flush=True)
+        # the supervisor does not pass the child's exit code or output through: the response file carries it
+        a.response_out.write_text(json.dumps({"refused-in-child": why}), encoding="utf-8")
         return REFUSED
-    data = a.send_child.read_bytes()
+    data = json.dumps(payload_for(brief, dec), indent=2).encode("utf-8")
     req = urllib.request.Request(a.base_url.rstrip("/") + "/v1/chat/completions", data=data,
                                  headers={"Content-Type": "application/json"}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy
@@ -201,12 +225,23 @@ def main(argv=None) -> int:
     args.state_dir.mkdir(parents=True, exist_ok=True)
     payload = args.state_dir / "payload.json"
     response = args.state_dir / "response.json"
-    payload.write_text(json.dumps(payload_for(brief, dec), indent=2), encoding="utf-8")
+    payload.write_text(json.dumps(payload_for(brief, dec), indent=2), encoding="utf-8")  # the record; the child rebuilds it
+    response.unlink(missing_ok=True)  # a stale response from an earlier run must not be read as this one's
     print(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} (MOCK only)", flush=True)
-    rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(payload),
+    rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child",
+                          "--brief", str(args.brief.absolute()), "--policy", str(args.policy.absolute()),
+                          "--decision", str(args.decision.absolute()),
                           "--base-url", args.base_url, "--response-out", str(response)],
                          f"grok-dispatch-{dec['task-id']}", args.state_dir / "watchdog-state.json", args.timeout)
     if rc != 0:
+        try:
+            refused = json.loads(response.read_text(encoding="utf-8")).get("refused-in-child")
+        except (OSError, ValueError, AttributeError):
+            refused = None
+        if isinstance(refused, str):
+            print(f"REFUSED in the sending child, immediately before the send: {refused}")
+            print("No request sent (the decision hash stays recorded as used).")
+            return REFUSED
         print(f"Supervised send failed: rc={rc}")
         return rc
     try:
