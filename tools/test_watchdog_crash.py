@@ -307,6 +307,11 @@ After the break test of #179 at e7eff8b (its contract probes on that delta; test
   - B3's probe marker is a line of its own anywhere in the probe's output, not the whole output: with a startup hook
     that prints a line in every Python child, a filter that does not trap (its TRAP made ALLOW) skipped B3 instead of
     failing it, and the real filter skipped it too (H6; since 5753185). The output is kept for the diagnosis
+  - a probe that stalls is no longer put down to a call held "before seccomp" only: after its marker, an outer seccomp
+    notifier never answered holds pidfd_send_signal only when B3's filter does not trap it (TRAP outranks
+    USER_NOTIF), and with the filter's TRAP made ALLOW B3 skipped there, outside CI's watchdog job (H4). The two cannot
+    be told apart from a tracer's hold, so the stall stays an unmet prerequisite; the message and the test's comment
+    name the limit, next to the errno policy's
 """
 from __future__ import annotations
 
@@ -1463,16 +1468,18 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                                                              "print('opened', flush=True); "
                                                              "signal.pidfd_send_signal(fd, 0)"], 30)
     if timed_out is not None:
-        # A probe that does not end within its time held its call before seccomp could trap it (a tracer, a
-        # notification never answered; B3's own filter only traps, it never holds): the filter cannot be shown in
-        # force, an unmet prerequisite like a refusal there, as the control's own stall is (the break test of
-        # c6aead8, H3 on the delta). The timeout and a refused kill are in the reason, so neither is masked (GPT's
-        # thirteenth review)
+        # A probe that does not end within its time had a call held: pidfd_open before its marker (a tracer, or a
+        # notification never answered, as in the control), or pidfd_send_signal after it. That one only a tracer can
+        # hold before seccomp: an outer seccomp notifier holds it only if B3's filter does not trap it, since TRAP
+        # outranks USER_NOTIF (the break test of e7eff8b, H4), and the two cannot be told apart here. Either way the
+        # filter cannot be shown in force, an unmet prerequisite like a refusal there, as the control's own stall is
+        # (the break test of c6aead8, H3 on the delta); the test names the limit. The timeout and a refused kill are
+        # in the reason, so neither is masked (GPT's thirteenth review)
         killing = f"; {refused}, so it may run on" if refused else ""
         so_far = (f"; its output so far: {opened.strip()[-80:]!r}, {probe_err.strip()[-120:]!r}"
                   if opened.strip() or probe_err.strip() else "")
-        out["probe_stalled"] = ("its probe child did not end within 30 s (its call held before seccomp?)"
-                                f"{killing}{so_far}")
+        out["probe_stalled"] = ("its probe child did not end within 30 s (a call held by a tracer, or by an outer "
+                                f"seccomp notifier that B3's filter did not outrank?){killing}{so_far}")
         print(json.dumps(out))
         sys.exit(0)
     # the filter is in force: pidfd_open works, and the pidfd_send_signal after it ends the caller by SIGSYS. The
@@ -1961,9 +1968,11 @@ class GroupIdReuse(unittest.TestCase):
         #   coverage (GPT's fifteenth review);
         # - SIGSYS before the marker: the probe was trapped before pidfd_send_signal, though the control showed
         #   pidfd_open working without the filter, so the filter traps another call (the break test of c6aead8, H5).
-        # A limit remains: under an outer policy that refuses pidfd_send_signal with an errno, a filter that does not
-        # trap ends the probe as a refusal before seccomp would (marker, exit 1), and B3 skips; CI's watchdog job,
-        # with the variable, still fails there (the break test of c6aead8, H4).
+        # Two limits remain, where a filter that does not trap looks like an unmet prerequisite, and B3 skips; CI's
+        # watchdog job, with the variable, still fails there: under an outer policy that refuses pidfd_send_signal
+        # with an errno, the probe ends as a refusal before seccomp would (marker, exit 1; the break test of c6aead8,
+        # H4); under an outer seccomp notifier on it that is never answered, the probe stalls after its marker as
+        # under a tracer (the break test of e7eff8b, H4).
         # B3's own cleanup is a prerequisite too: when the control's or the probe's group is not shown empty after its
         # kill (the kill refused, or a live process left in the group), what that child left may run on, and B3
         # skips, or fails with the variable (GPT's seventeenth review; the break test of e7eff8b, H1 and H2). The two
@@ -1982,9 +1991,9 @@ class GroupIdReuse(unittest.TestCase):
                or (r.get("probe_cleanup_refused")
                    and f"B3 cannot clean up after its probe child here: {r['probe_cleanup_refused']}: {r}")
                or (not r.get("trap_works") and "the trapping filter cannot be shown in force here: its probe child "
-                   f"printed {probe.get('output')!r} and ended with {probe.get('returncode')} (the marker line 'opened' "
-                   f"and SIGSYS, -{int(signal.SIGSYS)}, expected); something may refuse or handle pidfd_send_signal "
-                   f"before seccomp: {r}"))
+                   f"printed {probe.get('output')!r} and ended with {probe.get('returncode')} (the marker line "
+                   f"'opened' and SIGSYS, -{int(signal.SIGSYS)}, expected); something may refuse or handle "
+                   f"pidfd_send_signal before seccomp: {r}"))
         if why:
             if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
                 self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
