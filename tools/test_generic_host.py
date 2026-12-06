@@ -177,8 +177,25 @@ class GenericHostSmoke(unittest.TestCase):
         worst = 10**9
         def booked(usage, identity_ok=True):
             return orm.settlement(200, {"usage": usage}, price, worst, 100, identity_ok)[0]
-        self.assertNotEqual(booked({"prompt_tokens": 100, "completion_tokens": 200,
-                                    "completion_tokens_details": {"reasoning_tokens": -50}}), worst)
+        # GPT nit on f78b8ae: the exact token-derived cost, not just "not worst": 100 x $3 + 200 x $15 per Mtok
+        self.assertEqual(booked({"prompt_tokens": 100, "completion_tokens": 200,
+                                 "completion_tokens_details": {"reasoning_tokens": -50}}), 3300)
+        self.assertEqual(booked({"prompt_tokens": 100, "completion_tokens": 200,
+                                 "completion_tokens_details": "x"}), 3300)
+        # break test of f78b8ae (H1): reasoning_tokens above completion_tokens are added in full, not the excess
+        self.assertEqual(booked({"prompt_tokens": 0, "completion_tokens": 100,
+                                 "completion_tokens_details": {"reasoning_tokens": 150}}), 250 * 15)
+        self.assertIn("a `reasoning_tokens` larger than `completion_tokens` is added to it in full", readme)
+        self.assertNotIn("with reasoning tokens beyond `completion_tokens` added", readme)
+        # "the larger of usage.cost and tokens x price"
+        self.assertEqual(booked({"prompt_tokens": 100, "completion_tokens": 200, "cost": 1.0}), 1_000_000)
+        self.assertEqual(booked({"prompt_tokens": 100, "completion_tokens": 200, "cost": 0}), 3300)
+        # H3: any status other than 200, and a body that is not a JSON object, book the worst case
+        self.assertEqual(orm.settlement(201, {"usage": {"prompt_tokens": 1, "completion_tokens": 1}},
+                                        price, worst, 100, True)[0], worst)
+        self.assertEqual(orm.settlement(200, [1], price, worst, 100, True)[0], worst)
+        self.assertIn("any status other than 200", readme)
+        self.assertIn("a reply that is not a JSON object", readme)
         for usage in ({}, {"prompt_tokens": 100}, {"prompt_tokens": -1, "completion_tokens": 1},
                       {"prompt_tokens": 1, "completion_tokens": 1, "cost": "x"}):
             self.assertEqual(booked(usage), worst, usage)

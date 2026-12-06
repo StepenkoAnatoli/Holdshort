@@ -108,16 +108,17 @@ opt-in OpenRouter real mode described below.
     run records which applied (`provider-limit-check` in `run.json`).
   - **Settlement.**
     - Unsettled reservations count at their worst case.
-    - Any HTTP or transport error, an unreadable reply, a reply whose model
-      or provider is not exactly the requested one, missing `usage`, missing
-      or invalid `prompt_tokens` / `completion_tokens`, or an invalid
-      `usage.cost` books the reservation's worst-case amount, even when
-      `usage.cost` reports a higher amount.
-    - An invalid `completion_tokens_details.reasoning_tokens` is ignored (the
-      completion count is used); with no `usage.cost` the cost is tokens ×
-      price.
-    - Otherwise the cost is the larger of `usage.cost` and tokens × price,
-      with reasoning tokens beyond `completion_tokens` added.
+    - A transport error, any status other than 200, a reply that is not a
+      JSON object, a reply whose model or provider is not exactly the
+      requested one, missing `usage`, missing or invalid `prompt_tokens` /
+      `completion_tokens`, or an invalid `usage.cost` books the reservation's
+      worst-case amount, even when `usage.cost` reports a higher amount.
+    - Otherwise the cost is the larger of `usage.cost` and tokens × price
+      (tokens × price alone when there is no `usage.cost`). The output
+      tokens are `completion_tokens`, and a `reasoning_tokens` larger than
+      `completion_tokens` is added to it in full. An invalid
+      `completion_tokens_details.reasoning_tokens` is ignored (the
+      completion count is used).
     - A wrong-identity HTTP 200 is not a successful dispatch; its content goes
       to `response-content.UNVERIFIED.txt`.
   - **Exact task grants.** A policy grants specific tasks by default. A
