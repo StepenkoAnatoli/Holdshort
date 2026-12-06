@@ -508,6 +508,13 @@ REFUSAL_FILE = "child-refusal.json"
 # reported; it is INCOMPLETE: the child exits INCOMPLETE_RC, the content goes to INCOMPLETE_CONTENT, nothing applies it
 # (the same convention as #192's Claude transport)
 INCOMPLETE_RC = 7
+# The parent's exit codes, decided from the child's record, never taken from the watchdog: 0 sent and verified,
+# 3 refused, 4 reply unreadable or not marked MOCK, 5 not verified (wrong identity, unknown finish, HTTP or transport
+# error), 6 refused by the budget, 7 incomplete, 8 the supervised child left no record. The child itself exits 0
+# whenever it has recorded an outcome, so a reply's verdict never spends a watchdog repair (GPT on 14e2e7f).
+UNVERIFIED_RC = 5
+BUDGET_RC = 6
+NO_RECORD_RC = 8
 INCOMPLETE_CONTENT = "response-content.INCOMPLETE.txt"
 
 
@@ -577,12 +584,9 @@ def send_child(argv) -> int:
                         label=dec["task-id"], stop_at=args.policy_doc["allowances"]["stop-at-usd"])
         except OR.BudgetError as exc:
             _write_private(response, json.dumps({"refused": str(exc)}).encode())
-            return 6
+            return 0  # recorded: the parent reports the budget refusal
         _write_private(response, json.dumps(r).encode())
-        if not (r["status"] == 200 and r["identity-ok"]):
-            return 5
-        f = finish_reason(r.get("response"))
-        return INCOMPLETE_RC if f == "length" else 0 if f == SUCCESS_FINISH else 5
+        return 0  # recorded: the parent judges the reply (identity, finish) from the record
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy
@@ -591,16 +595,13 @@ def send_child(argv) -> int:
             data = resp.read(1024 * 1024)
             status = resp.status
     except OSError as exc:
-        _write_private(response, json.dumps({"error": str(exc)}).encode())
-        return 5
-    _write_private(response, data)
+        _write_private(response, json.dumps({"transport-error": str(exc)}).encode())
+        return 0  # recorded: the parent reports it
     if status != 200:
-        return 5
-    try:
-        f = finish_reason(json.loads(data))
-    except ValueError:
-        f = None
-    return INCOMPLETE_RC if f == "length" else 0 if f == SUCCESS_FINISH else 5
+        _write_private(response, json.dumps({"transport-error": f"HTTP {status}"}).encode())
+        return 0
+    _write_private(response, data)
+    return 0  # recorded: the parent judges the reply (model, finish, mock flag) from the record
 
 
 def _console_safe() -> None:
@@ -672,26 +673,33 @@ def main(argv=None) -> int:
         return REFUSED
     if args.real_openrouter:
         return report_real(args, rc, response)
-    try:  # the watchdog does not pass the child's exit code on: the reply itself says how it finished
-        reply_doc = json.loads(response.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        reply_doc = None
-    if reply_doc is not None:
-        f = finish_reason(reply_doc)
-        if f == "length":
-            print("INCOMPLETE: the MOCK reply was cut off at max_tokens (finish_reason length); not a successful dispatch")
-            return INCOMPLETE_RC
-        if f != SUCCESS_FINISH:
-            print(shown(f"NOT a successful dispatch: the MOCK reply's finish_reason is {f!r}, not 'stop' "
-                        "(or it does not have exactly one choice)"))
-            return 5
-    if rc != 0:
-        print(f"Supervised send failed: rc={rc}")
-        return rc
+    # the verdict comes from the child's record, never from the watchdog's exit code
+    if not response.exists():
+        print(f"Supervised send failed: the child left no record (watchdog rc={rc})")
+        return NO_RECORD_RC
     try:
         reply = json.loads(response.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(shown(f"Response unreadable: {exc}"))
+        return 4
+    if isinstance(reply, dict) and "transport-error" in reply:
+        print(shown(f"NOT a successful dispatch: {reply['transport-error']}"))
+        return UNVERIFIED_RC
+    f = finish_reason(reply)
+    if f == "length":
+        print("INCOMPLETE: the MOCK reply was cut off at max_tokens (finish_reason length); not a successful dispatch")
+        return INCOMPLETE_RC
+    if f != SUCCESS_FINISH:
+        print(shown(f"NOT a successful dispatch: the MOCK reply's finish_reason is {f!r}, not 'stop' "
+                    "(or it does not have exactly one choice)"))
+        return UNVERIFIED_RC
+    if reply.get("model") != dec["profile-model"]:
+        print(shown(f"NOT a successful dispatch: the MOCK reply's model is {reply.get('model')!r}, not the requested "
+                    f"{dec['profile-model']!r}"))
+        return UNVERIFIED_RC
+    try:
         content = reply["choices"][0]["message"]["content"]
-    except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+    except (KeyError, IndexError, TypeError) as exc:
         print(shown(f"Response unreadable: {exc}"))
         return 4
     print(f"Response ({'MOCK' if reply.get('mock') is True else 'NOT marked MOCK'}): {shown(content)}")
@@ -705,10 +713,10 @@ def report_real(args, rc: int, response: Path) -> int:
             raise ValueError("response file is not a JSON object")
     except (OSError, ValueError) as exc:
         print(f"Supervised real send failed: rc={rc}; no response ({type(exc).__name__}); see the spend ledger")
-        return rc or 4
+        return NO_RECORD_RC
     if "refused" in r:
         print(shown(f"REFUSED in child (budget): {r['refused']}"))
-        return rc or 6
+        return BUDGET_RC
     content = _load("grok_openrouter", "openrouter.py").content_of(r.get("response"))
     content = content if isinstance(content, str) else ""  # any reply shape: the paid call is already settled
     finish = finish_reason(r.get("response"))
@@ -721,7 +729,7 @@ def report_real(args, rc: int, response: Path) -> int:
         return INCOMPLETE_RC
     # a success needs the one choice to have finished with "stop": missing, null, non-string, unknown or several
     # choices is UNVERIFIED, never response-content.txt
-    ok = rc == 0 and r["status"] == 200 and r.get("identity-ok") is True and finish == SUCCESS_FINISH
+    ok = r["status"] == 200 and r.get("identity-ok") is True and finish == SUCCESS_FINISH  # the record, not rc
     out = args.state_dir / ("response-content.txt" if ok else "response-content.UNVERIFIED.txt")
     out.write_text(content, encoding="utf-8")
     print(shown(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
@@ -733,8 +741,10 @@ def report_real(args, rc: int, response: Path) -> int:
     if not ok:
         if r.get("status") == 200 and r.get("identity-ok") is True and finish != SUCCESS_FINISH:
             print(shown(f"finish_reason {finish!r} is not 'stop' (or the reply does not have exactly one choice)"))
-        print("NOT an authorized successful dispatch (the reservation is kept at its worst case).")
-        return rc or 5
+        # the ledger has settled the call (chat() settles every reply): say what it settled, and from what
+        print(shown(f"NOT an authorized successful dispatch; the call is settled at ${r['cost-usd']:.6f} "
+                    f"({r['cost-source']})."))
+        return UNVERIFIED_RC
     return 0
 
 

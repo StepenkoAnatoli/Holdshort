@@ -1326,7 +1326,7 @@ class GptRound2(Dispatch):
 class IncompleteMock(Dispatch):
     """Owner decision: a reply with finish_reason "length" is INCOMPLETE in mock mode too (exit 7)."""
 
-    def serve(self, finish):
+    def serve(self, finish, model=None):
         import http.server
         import threading
 
@@ -1335,9 +1335,9 @@ class IncompleteMock(Dispatch):
                 pass
 
             def do_POST(self):
-                self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                body = json.dumps({"mock": True, "choices": [{"finish_reason": finish,
-                                                              "message": {"content": "MOCK cut"}}]}).encode()
+                req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                body = json.dumps({"mock": True, "model": model if model is not None else req.get("model"),
+                                   "choices": [{"finish_reason": finish, "message": {"content": "MOCK cut"}}]}).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -1362,6 +1362,34 @@ class IncompleteMock(Dispatch):
                 self.ledger.unlink(missing_ok=True)
                 p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve(finish), state=f"s{finish}")
                 self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertNotIn("Response (MOCK)", p.stdout)
+                self.assertIn("NOT a successful dispatch", p.stdout)
+
+    def watchdog_state(self, state_dir: Path) -> dict:
+        return json.loads((state_dir / "watchdog-state.json").read_text(encoding="utf-8"))
+
+    def test_i3_an_unverified_or_incomplete_reply_spends_no_watchdog_repair(self):
+        # GPT on 14e2e7f (P2): the child exited 5 or 7, the watchdog counted a failed attempt and spent a repair, and
+        # the parent's exit code came from the watchdog. Now the child records the reply and exits 0; the parent maps
+        # the record to its own exit code
+        brief = self.fix / "brief-general.json"
+        for finish, want in (("content_filter", 5), ("length", 7), ("stop", 0)):
+            with self.subTest(finish=finish):
+                self.ledger.unlink(missing_ok=True)
+                p, st = self.dispatch(brief, self.decision_for(brief), url=self.serve(finish), state=f"w-{finish}")
+                self.assertEqual(p.returncode, want, p.stdout + p.stderr)
+                ws = self.watchdog_state(st)
+                self.assertEqual(ws["repairs_used"], 0, ws)
+                self.assertEqual(ws["history"][-1]["outcome"], "success", ws)
+
+    def test_i4_a_mock_reply_from_another_model_is_not_a_success(self):
+        # GPT on 14e2e7f (P2): mock mode did not check the reply's model
+        brief = self.fix / "brief-general.json"
+        for model in ("different-model", ""):
+            with self.subTest(model=model):
+                self.ledger.unlink(missing_ok=True)
+                p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve("stop", model=model), state=f"m{model}")
+                self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
                 self.assertNotIn("Response (MOCK)", p.stdout)
                 self.assertIn("NOT a successful dispatch", p.stdout)
 

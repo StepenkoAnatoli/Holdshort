@@ -610,6 +610,30 @@ class F12_IncompleteReply(Base):
                 self.assertFalse((st / "response-content.INCOMPLETE.txt").exists())
                 self.assertGreater(OR.spent_usd(self.spend), before)
 
+    def test_f12_the_exit_code_comes_from_the_record_not_the_watchdog(self):
+        # GPT on 14e2e7f (P2, P3): report_real returned the watchdog's code (rc or 5 became 1) and claimed the
+        # reservation was kept at its worst case although the ledger had settled it
+        D = load("dispatch.py")
+        st = self.dir / "st12"
+        st.mkdir()
+        base = {"status": 200, "identity-ok": True, "model-reported": MODEL, "provider-reported": "xAI",
+                "prompt-tokens": 1, "completion-tokens": 1, "reasoning-tokens": 0, "cost-usd": 0.0123,
+                "cost-source": "usage.cost"}
+        for finish, want in (("content_filter", 5), ("length", 7), ("stop", 0)):
+            for rc in (0, 1, 2):
+                with self.subTest(finish=finish, watchdog_rc=rc):
+                    doc = reply()
+                    doc["choices"][0]["finish_reason"] = finish
+                    resp = st / f"r-{finish}-{rc}.json"
+                    resp.write_text(json.dumps(dict(base, response=doc)))
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        got = D.report_real(SimpleNamespace(state_dir=st), rc, resp)
+                    self.assertEqual(got, want, buf.getvalue())
+                    self.assertNotIn("kept at its worst case", buf.getvalue())
+                    if want == 5:
+                        self.assertIn("settled at $0.012300 (usage.cost)", buf.getvalue())
+
     def test_f12_apply_files_refuses_an_incomplete_reply(self):
         brief = self.write("b12.json", {"workspace": str(self.ws), "permittedEffects": ["txncli/"]})
         text = "=== FILE: txncli/a.py ===\nx = 1\n=== END FILE ===\n"

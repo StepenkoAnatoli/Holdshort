@@ -114,6 +114,21 @@ opt-in OpenRouter real mode described below.
       more than one choice, is UNVERIFIED: its cost is settled, its content
       goes to `response-content.UNVERIFIED.txt`, and it exits 5. The mock
       prints `NOT a successful dispatch` and exits 5.
+    - The mock reply's `model` must equal the requested model; otherwise it is
+      `NOT a successful dispatch` (exit 5).
+    - **Exit codes.** The sending child exits 0 whenever it has recorded an
+      outcome: any reply, a transport error, or a budget refusal. A reply's
+      verdict therefore never counts as a failed watchdog attempt or spends a
+      repair. The parent decides only from that record, never from the
+      watchdog's exit code:
+      - 0: sent and verified;
+      - 3: refused;
+      - 4: reply unreadable, or not marked MOCK;
+      - 5: not verified (wrong model or provider, an unknown finish, an HTTP
+        or transport error), printed with the cost the ledger settled;
+      - 6: budget refusal;
+      - 7: INCOMPLETE;
+      - 8: the child left no record.
   - **Exact task grants.** A policy grants specific tasks by default. A
     category-wide grant counts only with `"allow-category-grants": true` in
     the authorization scope.
