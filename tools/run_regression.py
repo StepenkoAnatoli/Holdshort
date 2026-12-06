@@ -178,6 +178,7 @@ CHECKS = [
     ("test_grok_host", [sys.executable, "tools/test_grok_host.py"]),
     ("test_grok_openrouter", [sys.executable, "tools/test_grok_openrouter.py"]),
     ("test_grok_review_fixes", [sys.executable, "tools/test_grok_review_fixes.py"]),
+    ("test_claude_anthropic", [sys.executable, "tools/test_claude_anthropic.py"]),
     ("test_calibration_tasks", [sys.executable, "tools/test_calibration_tasks.py"]),
     ("test_grading_sandbox", [sys.executable, "tools/test_grading_sandbox.py"]),
     ("test_package_cli", [sys.executable, "tools/test_package_cli.py"]),

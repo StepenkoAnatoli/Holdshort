@@ -11,8 +11,9 @@ opt-in OpenRouter real mode described below.
 
 ## Status (honest)
 
-- **Real mode (opt-in, OpenRouter only).** `dispatch.py --real-openrouter` sends one
-  chat completion to `https://openrouter.ai/api/v1` (no other real host is
+- **Real mode (opt-in; OpenRouter for Grok).** `dispatch.py --real-openrouter` sends one
+  chat completion to `https://openrouter.ai/api/v1` for an `xai` profile (a Claude profile goes
+  to `https://api.anthropic.com` instead; see **Providers** below; no other real host is
   accepted), routed to xAI's own endpoints only (`provider.only: ["xai"]`, no
   fallbacks). It needs a policy with `"FAKE": false` exactly (missing, null,
   true or a string is refused) whose authorization names destinations
@@ -58,6 +59,15 @@ opt-in OpenRouter real mode described below.
   - Tests set `openrouter.TEST_STATE_ROOT` in-process (the subprocess cases
     start `dispatch.py` through a small launcher that sets it), so they never
     touch the user's state. No flag or environment variable reaches it.
+- **Providers.** Real mode picks the transport from the decided profile's `provider`
+  (`dispatch.py` `TRANSPORTS`). `xai` uses `openrouter.py` (above) at `https://openrouter.ai/api/v1`.
+  `anthropic` goes straight to `https://api.anthropic.com` through `hosts/claude-anthropic/claude_anthropic.py`:
+  `tools/dispatch_adapter.py`'s request shape and billing qualification, no system prompt, cache usage refused,
+  and a spend ledger of its own (`<home>/.local/state/holdshort/anthropic/spend.jsonl`, beside the one below; the
+  replay ledger stays one per user for every provider; see that directory's README). Any other provider is refused. The base URL,
+  destinations and key are those of the decided provider (`--real` is an alias of `--real-openrouter`). A brief is
+  routed between Grok and Claude profiles by the same Gates 1-5 (cheapest eligible bound). `openrouter.py` itself
+  is unchanged (it is pinned by PROTOCOL-66).
 - **Hardening after the PR #186 review:**
   - **Child authorization.** The send child accepts only
     `--send-child <auth.json>` issued by a dispatching parent. The parent
