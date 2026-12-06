@@ -260,31 +260,56 @@ def run_files_tests(files: dict, test_texts: dict, timeout: int | None = None) -
     return r["outcome"] == "pass", f"{r['outcome']}: {r['detail']}", r["seconds"]
 
 
+def unwritable(files: dict) -> str:
+    """'' when the host can write every file as given; otherwise why not. Break test of b4ac1f2, B3: a reply path
+    that is also a directory of another path (solution.py and solution.py/x.py), a path component over 255 bytes
+    (NAME_MAX) or a lone surrogate in a path or in a file made the grader fail to start (invalid-run, which makes
+    the whole run invalid-run). Each path is checked alone in parse_reply_files; this checks the set as written."""
+    for name, text in files.items():
+        try:
+            name.encode("utf-8")
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            return f"{name!r}: not valid UTF-8 text"
+        if any(len(part.encode("utf-8")) > 255 for part in name.split("/")):
+            return f"{name!r}: a path component is longer than 255 bytes"
+        if any(other.startswith(name + "/") for other in files):
+            return f"{name!r} is a file and also a directory of another path"
+    return ""
+
+
 def grade_reply(t: dict, text: str) -> dict:
     """Grade one model reply for a loaded task, in the sandbox. Local only; never trusts an exit code.
 
-    Returns the grader's dict; `outcome` is pass, model-failure, security-failure or invalid-run."""
+    Returns the grader's dict; `outcome` is pass, model-failure, security-failure or invalid-run. A reply refused
+    before grading is a model-failure decided by no record (decided_by "none")."""
     def fail(why):
-        return {"outcome": "model-failure", "detail": why, "tests": {}, "violations": [], "seconds": 0.0}
-    if not t.get("v2") or t.get("schema") == "legacy":
+        return {"outcome": "model-failure", "detail": why, "tests": {}, "violations": [], "seconds": 0.0,
+                "decided_by": "none"}
+    legacy = not t.get("v2") or t.get("schema") == "legacy"
+    if legacy:
         code = code_of(text or "")
         if code is None:
             return fail("no python code block in the reply")
-        return grade_files({"candidate.py": code}, {"test_candidate.py": t["tests"]}, legacy=True)
-    if not t.get("files"):
-        code = code_of(text or "")
-        if code is None:
-            return fail("no python code block in the reply")
-        files = {"solution.py": code}
+        files, tests = {"candidate.py": code}, {"test_candidate.py": t["tests"]}
     else:
-        reply, why = parse_reply_files(text, t["files"])
-        if reply is None:
-            return fail(why)
-        files = {**t["files"], **reply}
-    tests = {"test_hidden.py": t["tests"]}
-    if t.get("visible_tests"):
-        tests["test_visible.py"] = t["visible_tests"]
-    return grade_files(files, tests)
+        if not t.get("files"):
+            code = code_of(text or "")
+            if code is None:
+                return fail("no python code block in the reply")
+            files = {"solution.py": code}
+        else:
+            reply, why = parse_reply_files(text, t["files"])
+            if reply is None:
+                return fail(why)
+            files = {**t["files"], **reply}
+        tests = {"test_hidden.py": t["tests"]}
+        if t.get("visible_tests"):
+            tests["test_visible.py"] = t["visible_tests"]
+    why = unwritable(files)
+    if why:
+        return fail(f"unusable reply files: {why}")
+    return grade_files(files, tests, legacy=legacy)
 
 
 def run_prepended_tests(code: str, tests: str) -> tuple[bool, str]:
@@ -496,7 +521,10 @@ def _attempt(model, t, args, prices, label, out_dir):
     text = OR.content_of(r["response"]) if r["response"] else ""
     reply_path = out_dir / "replies" / model.replace("/", "_") / (label.split(":", 1)[1].replace(":", "_") + ".txt")
     reply_path.parent.mkdir(parents=True, exist_ok=True)
-    reply_path.write_text(text or "", encoding="utf-8")
+    # break test of b4ac1f2, B3: a reply holding a lone surrogate (it came as a \ud800 escape in the response JSON)
+    # is saved and hashed as it came instead of crashing the run before grading; grade_reply refuses it
+    raw = (text or "").encode("utf-8", "surrogatepass")
+    reply_path.write_bytes(raw)
     if r["status"] != 200 or r["error"] or r["response"] is None:
         g = {"outcome": "invalid-run", "detail": f"provider/HTTP error: status {r['status']} {str(r['error'])[:200]}"}
     elif not r.get("identity-ok"):
@@ -508,7 +536,8 @@ def _attempt(model, t, args, prices, label, out_dir):
             g = {"outcome": "invalid-run", "detail": f"grading crashed: {type(exc).__name__}"}
     return _rec(r, {"task": t["id"], "category": t["category"], "outcome": g["outcome"], "passed": g["outcome"] == "pass",
                     "detail": None if g["outcome"] == "pass" else g["detail"][:400],
-                    "reply-sha256": hashlib.sha256((text or "").encode()).hexdigest()})
+                    "decided-by": g.get("decided_by"),   # break test of b4ac1f2, B9 (None: not graded)
+                    "reply-sha256": hashlib.sha256(raw).hexdigest()})
 
 
 def _usable_usd(v) -> bool:

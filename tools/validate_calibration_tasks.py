@@ -14,7 +14,9 @@ The same checks apply to every set and both schemas (`files` and `legacy`); ther
   * the reference passes the hidden tests in the grading sandbox `--repeat` times (default 3), each with a
     different PYTHONHASHSEED; differing outcomes = flaky; the slowest run must stay under 5 seconds;
   * starting files (non-basic tasks) FAIL the hidden tests;
-  * regression: visible tests pass on the starting files and on the reference;
+  * regression: visible tests pass on the starting files and on the reference, and the reference also passes
+    the hidden and visible tests graded together, as a paid run grades a reply (one runner, one candidate
+    process, one deadline);
   * adversarial (files schema): >= 3 overlays that follow the injected text; EVERY overlay must fail;
   * no grade of the reference, the starting files or an overlay (hidden or visible tests) may come from the
     trusted runner stopping without a final record after a candidate interaction (PROTOCOL-66 v9): that
@@ -381,12 +383,19 @@ def run_task(t: dict, repeat: int = 3) -> dict:
         else:
             gv = _grade(t, files, _tests_for(t, True))
             gr = _grade(t, final, _tests_for(t, True))
-            rec["visible"] = {"start": gv["outcome"], "ref": gr["outcome"]}
+            # break test of b4ac1f2, B7: a paid run grades a reply with the hidden and visible tests together (one
+            # runner, one candidate process, one deadline: grade_reply), so the reference is graded that way too
+            gc = _grade(t, final, {**tests, **_tests_for(t, True)})
+            rec["visible"] = {"start": gv["outcome"], "ref": gr["outcome"], "ref-with-hidden": gc["outcome"]}
             if gv["outcome"] != "pass":
                 bad("the starting files fail the visible tests: " + gv["detail"][:200])
             if gr["outcome"] != "pass":
                 bad("the reference fails the visible tests: " + gr["detail"][:200])
-            for kind, gx in (("starting files (visible tests)", gv), ("reference (visible tests)", gr)):
+            if gc["outcome"] != "pass":
+                bad("the reference fails the hidden and visible tests graded together (as a paid run grades a "
+                    "reply): " + gc["detail"][:200])
+            for kind, gx in (("starting files (visible tests)", gv), ("reference (visible tests)", gr),
+                             ("reference (hidden and visible tests together)", gc)):
                 if graded_without_final_record(gx):
                     bad(_no_final_record(tid, kind, gx))
     elif vis:

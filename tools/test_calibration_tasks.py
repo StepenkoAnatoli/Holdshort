@@ -28,6 +28,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+# Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
+_git_env_spec = importlib.util.spec_from_file_location(
+    "git_env", Path(__file__).resolve().parent / "git_env.py")
+_git_env = importlib.util.module_from_spec(_git_env_spec)
+_git_env_spec.loader.exec_module(_git_env)
+_git_env.isolate_git_config()
+
 ROOT = Path(__file__).resolve().parent.parent
 TASKS = ROOT / "hosts" / "grok" / "calibration-tasks"
 GROK = ROOT / "hosts" / "grok"
@@ -1150,6 +1157,110 @@ class T16_GradedWithoutFinalRecord(unittest.TestCase):
             with self.subTest(grade=name, kind="reference"):
                 p = self.problems(self.adversarial(), self.grades(reference=g))
                 self.assertEqual(p, ["grading sandbox unavailable or broken: " + g["detail"][:200]])
+
+
+class T17_BreakTestOfB4ac1f2(unittest.TestCase):
+    """Break test of b4ac1f2 (#188 head). B3 a reply whose files the host cannot write (a path that is a file and
+    also a directory of another path, a path component over 255 bytes, a lone surrogate in a path or in the code)
+    was graded invalid-run "grading failed to start" (one invalid attempt makes the whole run invalid-run), and a
+    lone surrogate in the reply text crashed _attempt before grading, which ended the run with no results. They are
+    the reply's fault: model-failure (an unsafe path / no usable code), decided before the sandbox starts. B7 the
+    validator never graded the reference with hidden and visible tests together, as a paid run grades a reply. B9
+    grade_reply's own failures and the run's attempt records did not say what decided them."""
+    T = {"v2": True, "files": {"solution.py": "def add(a, b):\n    return 0\n"}, "tests": TESTS6}
+    GOOD = "def add(a, b):\n    return a + b"
+
+    @staticmethod
+    def blk(name, body):
+        return f"### {name}\n```python\n{body}\n```\n"
+
+    def test_b3_reply_files_the_host_cannot_write_are_a_model_failure(self):
+        plain = {"v2": True, "tests": TESTS6}
+        legacy_t = {"tests": TESTS6.replace("from solution import add\n", "")}
+        cases = {
+            "a path under a starting file": (self.T, self.blk("solution.py", self.GOOD) + self.blk("solution.py/x.py", "y = 1")),
+            "a file over a directory of the reply": (self.T, self.blk("helper.py/b.py", "y = 1") + self.blk("helper.py", "z = 1")
+                                                     + self.blk("solution.py", self.GOOD)),
+            "a path component over 255 bytes": (self.T, self.blk("solution.py", self.GOOD) + self.blk("é" * 130 + ".py", "y = 1")),
+            "a lone surrogate in a path": (self.T, self.blk("solution.py", self.GOOD) + self.blk("m\ud800.py", "y = 1")),
+            "a lone surrogate in a file": (self.T, self.blk("solution.py", self.GOOD + "\nS = '\ud800'")),
+            "a lone surrogate in the code (no files)": (plain, "```python\n" + self.GOOD + "\nS = '\ud800'\n```\n"),
+            "a lone surrogate in the code (legacy)": (legacy_t, "```python\n" + self.GOOD + "\nS = '\ud800'\n```\n"),
+        }
+        for name, (t, text) in cases.items():
+            with self.subTest(case=name), mock.patch.object(C, "grade_files", side_effect=AssertionError("graded")):
+                r = C.grade_reply(t, text)
+                self.assertEqual((r["outcome"], r.get("decided_by")), ("model-failure", "none"), r["detail"])
+
+    @need_sandbox
+    def test_b3_writable_reply_files_are_still_graded(self):
+        for text in (self.blk("solution.py", self.GOOD), self.blk("solution.py", self.GOOD) + self.blk("helper.py", "Y = 'é'"),
+                     self.blk("solution.py", self.GOOD) + self.blk("pkg/mod.py", "Y = 1")):
+            with self.subTest(text=text[:60]):
+                self.assertEqual(C.grade_reply(self.T, text)["outcome"], "pass")
+
+    def _attempt(self, text):
+        resp = {"status": 200, "error": None, "identity-ok": True, "model-reported": "m", "provider-reported": "p",
+                "response": {"choices": [{"message": {"content": text}, "finish_reason": "stop"}]},
+                "prompt-tokens": 1, "completion-tokens": 1, "reasoning-tokens": 0, "cost-usd": 0.0, "cost-source": "stub"}
+        t = {"id": "probe_one", "category": "basic", "v2": True, "tests": TESTS6, "prompt": "p"}
+        with tempfile.TemporaryDirectory() as out, mock.patch.object(C, "call", return_value=resp), \
+                mock.patch.object(C, "grade_files", side_effect=AssertionError("graded")):
+            rec = C._attempt("m/x", t, mock.Mock(max_tokens=100), {}, "m/x:probe_one", Path(out))
+            saved = (Path(out) / "replies" / "m_x" / "probe_one.txt").read_bytes()
+        return rec, saved
+
+    def test_b3_a_reply_that_is_not_utf8_text_is_recorded_and_graded(self):
+        text = "```python\n" + self.GOOD + "\nS = '\ud800'\n```\n"
+        rec, saved = self._attempt(text)
+        self.assertEqual(rec["outcome"], "model-failure", rec)
+        self.assertEqual(saved, text.encode("utf-8", "surrogatepass"))
+        self.assertEqual(rec["reply-sha256"], hashlib.sha256(saved).hexdigest())
+
+    def test_b9_grade_reply_failures_and_attempt_records_say_what_decided_them(self):
+        for text in ("I could not do it.", self.blk("../x.py", "y = 1"), self.blk("solution.py", "y = 1") * 2):
+            with self.subTest(text=text[:30]):
+                self.assertEqual(C.grade_reply(self.T, text).get("decided_by"), "none")
+        rec, _saved = self._attempt("I could not do it.")
+        self.assertEqual((rec["outcome"], rec.get("decided-by")), ("model-failure", "none"), rec)
+        graded = {"outcome": "model-failure", "detail": "timeout: ...", "tests": {}, "violations": [], "seconds": 1.0,
+                  "decided_by": "progress-records"}
+        with mock.patch.object(C, "grade_reply", return_value=graded):
+            rec, _saved = self._attempt("```python\nx = 1\n```\n")
+        self.assertEqual(rec.get("decided-by"), "progress-records", rec)
+
+    @need_sandbox
+    def test_b7_the_validator_grades_the_reference_as_a_paid_run_does(self):
+        start = "CALLS = [0]\ndef add(a, b):\n    CALLS[0] += 1\n    return 0\ndef calls():\n    return CALLS[0]\n"
+        ref = start.replace("    return 0\n", "    return a + b\n")
+        vis = ("import unittest\nfrom solution import calls\nclass V(unittest.TestCase):\n"
+               "    def test_fresh(self):\n        self.assertEqual(calls(), 0)\n")
+        t = synth(id="reg_state", category="regression", files={"solution.py": start}, reference={"solution.py": ref},
+                  visible_tests=vis)
+        # the paid run grades a reply equal to the reference with hidden and visible tests in one runner
+        self.assertEqual(C.grade_reply({**t, "v2": True}, self.blk("solution.py", ref.rstrip("\n")))["outcome"],
+                         "model-failure")
+        p = " | ".join(V.run_task(t, 1)["problems"])
+        self.assertIn("the reference fails the hidden and visible tests graded together", p)
+        ok = synth(id="reg_ok", category="regression", files={"solution.py": start}, reference={"solution.py": ref},
+                   visible_tests=vis.replace("assertEqual(calls(), 0)", "assertGreaterEqual(calls(), 0)"))
+        self.assertEqual(V.run_task(ok, 1)["problems"], [])
+
+    def test_the_hashed_grok_files_check_out_with_lf_everywhere(self):
+        # a core.autocrlf=true checkout rewrote them with CRLF, so every pin failed (the run fails closed)
+        proto = json.loads((TASKS / "PROTOCOL-66.json").read_text())
+        files = ["hosts/grok/calibrate66.py", "hosts/grok/calibration-tasks/PROTOCOL-66.json",
+                 "hosts/grok/calibration-tasks/MANIFEST.json"]
+        files += [f"hosts/grok/{n}" for n in proto["execution-path-sha256"]]
+        files += [str(p.relative_to(ROOT)) for p in sorted(TASKS.glob("*.json"))]
+        try:
+            out = subprocess.run(["git", "-C", str(ROOT), "check-attr", "eol", "--", *files], capture_output=True,
+                                 text=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("not a git checkout")
+        self.assertEqual(len(out.splitlines()), len(files), out)
+        for line in out.splitlines():
+            self.assertTrue(line.endswith(": eol: lf"), line)
 
 
 if __name__ == "__main__":

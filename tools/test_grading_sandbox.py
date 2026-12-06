@@ -52,6 +52,9 @@ fails closed (invalid-run) without a sandbox.
       record that contradicts them (violations, completed outcomes, seq) is invalid-run
   S39 every grade result says what decided it (decided_by): the final record, the progress records (a runner that
       stopped without a final record after a candidate interaction) or none (PROTOCOL-66 v9, amended in place)
+  S40 break test of b4ac1f2: the runner's alarm never leaves a progress-record gap or stays blocked; a TestCase bound
+      to two names runs once; the runner's alarm before any candidate request is invalid-run; no interaction record
+      for a request that was never sent; a reaped process group is never signalled
 """
 from __future__ import annotations
 
@@ -60,6 +63,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1791,6 +1795,145 @@ class S39_DecidedBy(unittest.TestCase):
                 r = SG.grade({"solution.py": "x = 1\n"}, tests)
             self.assertEqual((r["outcome"], r.get("decided_by")), ("invalid-run", "none"), r)
         self.assertEqual(SG.DECIDED_BY, ("final-record", "progress-records", "none"))
+
+
+# A hidden-test seam: the runner's own dumps() is wrapped so that, just before the chosen progress record is
+# serialised, the runner sends itself SIGALRM (its alarm: deadline + 2 s, then every second). That puts the alarm
+# between the record's bookkeeping (the seq number, the violation list) and its write, which a real tick can hit.
+_ALARM_SEAM = ("import os, signal, unittest, __main__\n"
+               "_real = __main__.dumps\n_armed = [{event!r}]\n"
+               "def _dumps(obj, *a, **k):\n"
+               "    if _armed[0] and isinstance(obj, dict) and obj.get('kind') == 'progress' and obj.get('event') == _armed[0]:\n"
+               "        _armed[0] = None\n        os.kill(os.getpid(), signal.SIGALRM)\n"
+               "    return _real(obj, *a, **k)\n"
+               "__main__.dumps = _dumps\n")
+# A hidden-test seam: the runner's `signal` is replaced by a shim. Once armed, the next SIG_BLOCK starts a 50 ms
+# timer (period 1 s, like the runner's) and passes a long mask iterator, so the timer expires while CPython converts
+# the mask in C; CPython then runs the alarm handler when pthread_sigmask returns, after the mask has changed.
+_MASK_SEAM = ("import itertools, signal as _sig, unittest, __main__\n"
+              "class _Shim:\n    armed = False\n"
+              "    def __getattr__(self, k):\n        return getattr(_sig, k)\n"
+              "    def pthread_sigmask(self, how, mask):\n"
+              "        if _Shim.armed and how == _sig.SIG_BLOCK:\n            _Shim.armed = False\n"
+              "            _sig.setitimer(_sig.ITIMER_REAL, 0.05, 1.0)\n"
+              "            mask = itertools.chain(mask, itertools.repeat(_sig.SIGALRM, 60_000_000))\n"
+              "        return _sig.pthread_sigmask(how, mask)\n"
+              "__main__.signal = _Shim()\n")
+_TWO_CLASSES = ("class A(unittest.TestCase):\n    def test_a(self):\n        from solution import f\n"
+                "        self.assertEqual(f(), 1)\n"
+                "class B(unittest.TestCase):\n    def test_b(self):\n        from solution import f\n"
+                "        self.assertEqual(f(), 1)\n")
+
+
+class S40_BreakTestOfB4ac1f2(unittest.TestCase):
+    """Break test of b4ac1f2 (#188 head): the runner's alarm, the interaction record and the host's attribution.
+    B1 an alarm between a progress record's seq number (or a violation's entry) and its write left a seq gap:
+    invalid-run, which also laundered a security-failure. B2 an alarm whose handler ran inside the
+    pthread_sigmask(SIG_BLOCK) call left SIGALRM blocked, so the alarm no longer bounded runner-side Python.
+    B4 a TestCase bound to two names ran twice and its two outcomes disagreed: invalid-run. B5 the runner's own
+    alarm before any candidate request was graded a candidate timeout (model-failure) when the runner finished.
+    B6 the interaction record was written for a request that missed the deadline and was never sent. B8 the
+    executor's process group was signalled after its leader was reaped (its id can then name another group)."""
+    TIMEOUT = 4
+
+    def _grade(self, files, tests, timeout=None):
+        r = SG.grade(files, [("test_hidden.py", tests)], timeout=timeout or self.TIMEOUT)
+        self.assertLess(r["seconds"], (timeout or self.TIMEOUT) + 20 + 15, r)
+        return r
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_b1_an_alarm_while_a_progress_record_is_written_leaves_the_records_consistent(self):
+        ok = "def f(cb=None):\n    return 1\n"
+        bad = S23_ProtocolViolationsAreSecurityFailures.SEND + (
+            "def f(cb=None):\n    if cb is not None:\n"
+            "        _bad(lambda h: {'cb': 1, 'op': 'len', 'h': 987654, 'a': []})\n        return cb()\n    return 1\n")
+        viol = ("class A(unittest.TestCase):\n    def test_a(self):\n        from solution import f\n"
+                "        try:\n            f(lambda: 7)\n        except BaseException:\n            pass\n"
+                "class B(unittest.TestCase):\n    def test_b(self):\n        from solution import f\n"
+                "        self.assertEqual(f(), 1)\n")
+        cases = {"end": (ok, _TWO_CLASSES, "model-failure"), "interaction": (ok, _TWO_CLASSES, "model-failure"),
+                 "violation": (bad, viol, "security-failure")}
+        for event, (code, body, outcome) in cases.items():
+            with self.subTest(event=event):
+                r = self._grade({"solution.py": code}, _ALARM_SEAM.format(event=event) + body, timeout=20)
+                self.assertEqual((r["outcome"], r["decided_by"]), (outcome, "final-record"), r["detail"])
+                if event == "violation":
+                    self.assertEqual(r["violations"], ["bad callback request"], r)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_b2_an_alarm_inside_the_block_call_never_leaves_the_alarm_blocked(self):
+        body = (_TWO_CLASSES.replace("        self.assertEqual(f(), 1)\nclass B", "        self.assertEqual(f(), 1)\n"
+                                     "        _Shim.armed = True   # the next SIG_BLOCK: test_a's end record\nclass B", 1)
+                .replace("    def test_b(self):\n        from solution import f\n        self.assertEqual(f(), 1)\n",
+                         "    def test_b(self):\n        self.assertNotIn(_sig.SIGALRM, _sig.pthread_sigmask(_sig.SIG_BLOCK, []))\n")
+                + "class C(unittest.TestCase):\n    def test_c(self):\n        while True:\n            pass\n")
+        self.assertIn("_Shim.armed = True", body)
+        r = self._grade({"solution.py": "def f():\n    return 1\n"}, _MASK_SEAM + body)
+        self.assertEqual(r["tests"], {"test_hidden.A.test_a": "pass", "test_hidden.B.test_b": "pass",
+                                      "test_hidden.C.test_c": "error:RunnerTimeout"}, r["detail"])
+        self.assertEqual((r["outcome"], r["decided_by"]), ("model-failure", "final-record"), r["detail"])
+        self.assertLess(r["seconds"], self.TIMEOUT + 20, r)   # the alarm cut test_c: no outer kill
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_b4_a_test_case_bound_to_two_names_runs_once(self):
+        code = "N = [0]\ndef f():\n    N[0] += 1\n    return 1 if N[0] == 1 else 2\n"
+        tests = ("import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        from solution import f\n"
+                 "        self.assertEqual(f(), 1)\nAgain = T\n")
+        r = self._grade({"solution.py": code}, tests, timeout=20)
+        self.assertEqual((r["outcome"], r["tests"]), ("pass", {"test_hidden.T.test_a": "pass"}), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_b5_the_runner_alarm_before_any_candidate_request_is_invalid_run(self):
+        ok = {"solution.py": "def f():\n    return 1\n"}
+        test_a = "    def test_a(self):\n        from solution import f\n        self.assertEqual(f(), 1)\n"
+        stalls = {
+            "setUpClass": "import unittest\nclass T(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls):\n"
+                          "        while True:\n            pass\n" + test_a,
+            "hidden-module loading": "import unittest\nwhile True:\n    pass\nclass T(unittest.TestCase):\n" + test_a,
+        }
+        for where, tests in stalls.items():
+            with self.subTest(where=where):
+                r = self._grade(ok, tests)
+                self.assertEqual((r["outcome"], r["decided_by"]), ("invalid-run", "final-record"), r["detail"])
+                self.assertIn("timeout before any candidate request", r["detail"])
+        # after a candidate interaction the same runner-side stall stays the model's (the run-wide v9 trade-off)
+        after = ("import unittest\nclass A(unittest.TestCase):\n" + test_a + "class T(unittest.TestCase):\n"
+                 "    @classmethod\n    def setUpClass(cls):\n        while True:\n            pass\n"
+                 "    def test_b(self):\n        pass\n")
+        r = self._grade(ok, after)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_b6_no_interaction_record_for_a_request_that_was_never_sent(self):
+        # the candidate writes a marker when it is imported; the request that would import it misses the deadline
+        code = "open('/work/IMPORTED', 'w').write('x')\ndef f():\n    return 1\n"
+        late = ("import time, unittest, __main__\nclass A(unittest.TestCase):\n    def test_a(self):\n"
+                "        while time.monotonic() < __main__.CHAN.deadline + 0.2:\n            pass\n"
+                "        from solution import f\n")
+        stall = "class B(unittest.TestCase):\n    def test_b(self):\n        sum(range(10 ** 12))\n"
+        for name, tests in (("then the runner stalls", late + stall), ("then the runner finishes", late)):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as keep:
+                r = SG.grade({"solution.py": code}, [("test_hidden.py", tests)], timeout=self.TIMEOUT, keep=Path(keep))
+                self.assertFalse((Path(keep) / "IMPORTED").exists(), "the candidate was imported")
+                self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+                self.assertNotEqual(r["decided_by"], "progress-records", r)
+
+    def test_b8_a_reaped_process_group_is_never_signalled(self):
+        if SG is None:
+            self.skipTest("grader module unavailable")
+        p = subprocess.Popen(["sleep", "0"], start_new_session=True)
+        p.wait()
+        with mock.patch.object(SG.os, "killpg") as killpg:
+            SG._kill_tree(p)
+        killpg.assert_not_called()
+        q = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        try:
+            SG._kill_tree(q)
+            self.assertEqual(q.wait(timeout=10), -signal.SIGKILL)
+        finally:
+            if q.poll() is None:
+                q.kill()
+                q.wait()
 
 
 if __name__ == "__main__":
