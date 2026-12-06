@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -78,10 +79,32 @@ def _present(value: object) -> bool:
     return True
 
 
+def _provided(value: object) -> bool:
+    """A required host input counts only if it holds content: a non-blank string, or an object or list with such a
+    string or a finite number somewhere inside. false, 0, NaN, null, " ", {} and {"x": null} are not provided."""
+    if isinstance(value, str):
+        return value.strip() != ""
+    if isinstance(value, dict):
+        return any(_has_content(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_content(v) for v in value)
+    return False
+
+
+def _has_content(value: object) -> bool:
+    if isinstance(value, bool) or value is None:
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return _provided(value)
+
+
 def _has_any(obj: object, keys: tuple[str, ...]) -> bool:
     if not isinstance(obj, dict):
         return False
-    return any(key in obj and _present(obj[key]) for key in keys)
+    return any(key in obj and _provided(obj[key]) for key in keys)
 
 
 POLICY_MAX_DEPTH = 32

@@ -697,6 +697,26 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertIn('  candidate "grok-4: eligible — dispatched": not eligible — ', proc.stdout)
         self.assertIn('No dispatch. "grok-4: eligible — dispatched" is not eligible.', proc.stdout)
 
+    def test_grok_inputs_without_content_do_not_count_as_provided(self):
+        # break-test follow-up on ccfa8ef: "authorization": false (or 0, " ", NaN, {"x": null}) counted as present,
+        # so Gate 1 was not named as failing
+        grok = _load(GROK_ROUTE, "grok_route")
+        template = self._template_policy()
+        for empty in (False, True, 0, 1, float("nan"), " ", {}, [], {"x": None}, [None, " "], {"a": {"b": False}}):
+            policy = dict(template, authorization=empty)
+            self.assertIn("authorization", grok.missing_host_inputs(policy), repr(empty))
+            self.assertIn("FirstFailingGate:  Gate 1 (permissions/privacy): no authorization in host policy",
+                          grok.first_failing_gate_line(policy), repr(empty))
+        for real in ("token-ref", {"destinations": ["example"]}, ["example"], {"limit": 5}, {"n": 10 ** 400}):
+            policy = dict(template, authorization=real)
+            self.assertNotIn("authorization", grok.missing_host_inputs(policy), repr(real))
+        filled = dict(template, authorization={"destinations": ["example"]}, prices={"grok-4": 0.5},
+                      allowances={"grok-4": {"remaining": 3}},
+                      profiles=[{"id": "grok-4", "evidence": {"run": "r1"}, "qualified-for": ["example"]}])
+        self.assertEqual(grok.missing_host_inputs(filled), [])
+        filled["profiles"] = [{"id": "grok-4", "evidence": False, "qualified-for": [None]}]
+        self.assertEqual(grok.missing_host_inputs(filled), ["capability fingerprints"])
+
 
 
 if __name__ == "__main__":

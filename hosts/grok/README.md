@@ -35,7 +35,10 @@ supervision. It does not call the xAI API and does not perform live routing.
   `blocked`, the result is advisory-only, and no profile is eligible. Nothing
   is dispatched. A `FirstFailingGate` reason line reports the first missing
   host input in gate order, as a presence check only (this skeleton still
-  does not apply Gates 1–5). A missing or unusable policy, or one with no
+  does not apply Gates 1–5). An input is present only if it holds content:
+  a non-blank string, or an object or list with a non-blank string or a
+  finite number inside; `false`, `0`, `null`, `NaN`, blank strings and empty
+  containers are missing. A missing or unusable policy, or one with no
   authorization, fails Gate 1, which is first. Otherwise the first failing
   gate is reported as `not determined`: a present authorization or
   fingerprint is not shown to be valid, so Gates 1–2 are not established.
