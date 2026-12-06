@@ -380,6 +380,24 @@ After GPT's twenty-fifth review of #179 (test code only):
     passed with the child running. A member that outlives the kill and keeps the counter unchanged now needs
     privileges the case holds itself. The case reads the flag back and B3 checks it (a case without it fails B3)
   - the docstring says the 10 s bound the retries of the scan, not one scan: at most 10 s and one scan
+
+After the break test of #179 at 71dbfc5 (its contract probes on that delta; test code only):
+  - B3's scan after a child's group kill reads the child's whole session, not only its group: a descendant that
+    left the group with setpgid was out of the kill's reach and came back into the group after the scan had read it
+    (setpgid takes no pid), and B3 passed with it in the group (H1). One that left the session (setsid) is the limit
+    left, stated in run_bounded's docstring
+  - a process seen live in the session after the kill counts while it lives, wherever it goes: under an outer policy
+    that answered the case's kill(2) with ESRCH, a member seen by the scans then left (setsid), and B3 passed (H2)
+  - B3's case is non-dumpable (PR_SET_DUMPABLE 0), read back and checked by B3, so a child cannot trace it without
+    CAP_SYS_PTRACE: as uid 1000 with no Yama policy, a member traced the case, skipped its kill(2), left the session
+    while the case was stopped, and B3 passed (H8)
+  - a process's state, thread count and session come from one read of /proc/<pid>/status: read from stat and then
+    status, they were of two tasks when the last other thread of a process whose main thread had ended exec'd
+    between the reads, and the process read as gone while it ran the new program (H4)
+  - whether the probe's output was cut is read from its size, not its text: a startup hook that printed the CUT line
+    first made a filter that traps pidfd_open skip B3 instead of failing it (H5); a cut output without the marker
+    has its own skip reason, not one that blames something before seccomp (H3); the reason given when the last scan
+    was not settled says what that scan saw (H6)
 """
 from __future__ import annotations
 
@@ -1636,8 +1654,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             elif unknown:
                 left = f"{unknown}, so its session cannot be shown empty"
             elif not settled:
-                left = ("processes kept starting in this PID namespace while its session was read, for 10 s, so its "
-                        "session cannot be shown empty")
+                left = ("its last scan, at 10 s, found nothing live in its session, but this PID namespace gave out "
+                        "a pid while it ran, so its session cannot be shown empty")
             else:
                 left = None
             if left:
