@@ -119,7 +119,71 @@ function slug(s) {
 function readJsonFile(path, what) {
   let text;
   try { text = readFileSync(path, 'utf8'); } catch (e) { throw invalid(`cannot read ${what} ${path}: ${e.message}`); }
-  try { return JSON.parse(text); } catch (e) { throw invalid(`${what} ${path} is not JSON: ${e.message}`); }
+  // the parser quotes the text near a syntax error, which may hold a credential
+  try { return JSON.parse(text); } catch (e) { throw invalid(`${what} ${path} is not JSON: ${redactText(e.message)}`); }
+}
+
+// ---------------------------------------------------------------------------------------------
+// credential-shaped values (Gate 1)
+// ---------------------------------------------------------------------------------------------
+// tools/check_secrets.py's PATTERNS, held as their Python sources (this adapter is Node built-ins only) and translated:
+// (?i) becomes the i flag, \" a plain ", and \b Python's Unicode word boundary (a word character is a letter, a number or
+// '_', as Python's str patterns read it; JavaScript's \b knows ASCII only). A test pins the sources to the module and
+// the matches to Python's on a corpus of edge cases
+const PY_WORD = '[\\p{L}\\p{N}_]';
+const PY_BOUNDARY = `(?:(?<=${PY_WORD})(?!${PY_WORD})|(?<!${PY_WORD})(?=${PY_WORD}))`;
+function fromPython(source) {
+  const i = source.startsWith('(?i)');
+  const body = (i ? source.slice(4) : source).replaceAll('\\"', '"').replaceAll('\\b', PY_BOUNDARY);
+  return new RegExp(body, i ? 'iu' : 'u');
+}
+export const SECRET_PATTERNS = [
+  ['anthropic-key', 'sk-ant-[A-Za-z0-9_\\-]{20,}'],
+  ['openai-style-key', 'sk-proj-[A-Za-z0-9_\\-]{16,}'],
+  ['generic-sk-key', '\\bsk-[A-Za-z0-9_\\-]{24,}\\b'],
+  ['key-assignment', '(?i)\\b(api_?key|secret|token|password)\\b[\'"\\s]*[=:]\\s*["\']?[A-Za-z0-9_\\-]{12,}'],
+  ['bearer-token', '(?i)authorization[\'\\"]?\\s*[:=]\\s*[\'\\"]?bearer\\s+[A-Za-z0-9_\\-\\.]{16,}']
+].map(([name, python]) => Object.freeze({ name, python, re: fromPython(python) }));
+
+// the pattern names that match a string, in pattern order
+export const secretClassesOf = (s) => SECRET_PATTERNS.filter((p) => p.re.test(s)).map((p) => p.name);
+
+// every credential-shaped string in a JSON value, keys included: [{ path, classes }] in document order. A key is named
+// '<key>' in a path when it matches itself, so a path never carries a credential
+export function secretFindings(value) {
+  const found = [];
+  const walk = (v, path) => {
+    if (typeof v === 'string') {
+      const classes = secretClassesOf(v);
+      if (classes.length) found.push({ path, classes });
+    } else if (Array.isArray(v)) {
+      v.forEach((x, i) => walk(x, `${path}[${i}]`));
+    } else if (v && typeof v === 'object') {
+      for (const [k, x] of Object.entries(v)) {
+        const classes = secretClassesOf(k);
+        const at = classes.length ? '<key>' : k;
+        const child = path ? `${path}.${at}` : at;
+        if (classes.length) found.push({ path: child, classes });
+        walk(x, child);
+      }
+    }
+  };
+  walk(value, '');
+  return found;
+}
+
+// a string with every credential-shaped span replaced by '[redacted: <class>]'; a string that still matches after that
+// (a span only a later pattern's replacement exposes) is replaced whole
+export function redactText(s) {
+  let out = s;
+  for (const p of SECRET_PATTERNS) out = out.replace(new RegExp(p.re.source, `${p.re.flags}g`), `[redacted: ${p.name}]`);
+  return secretClassesOf(out).length ? '[redacted]' : out;
+}
+function redactDeep(v) {
+  if (typeof v === 'string') return redactText(v);
+  if (Array.isArray(v)) return v.map(redactDeep);
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [redactText(k), redactDeep(x)]));
+  return v;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -427,6 +491,14 @@ function validateRequest(r, policy) {
   const fail = (m) => { throw invalid(`invalid request: ${m}`); };
   if (!r || typeof r !== 'object' || Array.isArray(r)) fail('not an object');
   if (!isStr(r.taskId) || !TASK_ID.test(r.taskId)) fail('taskId must match [A-Za-z0-9][A-Za-z0-9._-]*');
+  // Gate 1 denies a credential-shaped value anywhere in the request, but these ids are printed and written as given (the
+  // task id names the decision file and every ledger record; a candidate id heads its gate-walk line), so they are refused
+  const shaped = (what, s) => {
+    const classes = secretClassesOf(s);
+    if (classes.length) fail(`${what} is shaped like a credential (${classes.join(', ')}); ids are printed and written as given, so nothing is written`);
+  };
+  shaped('taskId', r.taskId);
+  if (Array.isArray(r.candidates)) r.candidates.forEach((c, i) => { if (typeof c === 'string') shaped(`candidates[${i}]`, c); });
   for (const k of ['objective', 'category', 'unit']) if (!isStr(r[k])) fail(k);
   for (const k of ['permittedEffects', 'sources', 'nonGoals', 'dataClasses']) if (!isStrArray(r[k])) fail(`${k} must be an array of strings`);
   // Gate 1 is default-deny and a read-only call still transmits prompt bytes (gates.md Gate 1): every dispatch
@@ -452,7 +524,7 @@ function validateRequest(r, policy) {
   if (r.uncertainty !== undefined && typeof r.uncertainty !== 'string') fail('uncertainty');
   if (r.requiredIsolation !== undefined && !ISOLATION.includes(r.requiredIsolation)) fail('requiredIsolation');
   // D3: the form is checked under any policy; the floor only under an enforced one (requestTier)
-  if (r.difficultyTier !== undefined && !TIERS.includes(r.difficultyTier)) fail(`difficultyTier must be "T1", "T2" or "T3" when present (got ${JSON.stringify(r.difficultyTier)})`);
+  if (r.difficultyTier !== undefined && !TIERS.includes(r.difficultyTier)) fail(`difficultyTier must be "T1", "T2" or "T3" when present (got ${redactText(JSON.stringify(r.difficultyTier) ?? String(r.difficultyTier))})`);
 }
 
 // the floor (D3, proposal Item 1 rule 1): the mechanical part of the tier predicates, from the request's structural
@@ -898,6 +970,11 @@ function requiredIsolation(ctx, kind) {
 
 function gate1(ctx, pr, id, kind) {
   const a = ctx.policy.authorization;
+  // first, before any reason below names a value of the request: a brief never carries credentials, whatever data
+  // classes it declares (gates.md Gate 1, SKILL.md); the classes and fields are named, never the value
+  if (ctx.secrets.length) {
+    return `credential-shaped value in the request (${ctx.secrets.map((f) => `${f.classes.join(', ')} at ${f.path}`).join('; ')}): a brief never carries credentials; denied before any transmission to ${PROVIDER} (value not shown)`;
+  }
   for (const c of ctx.req.dataClasses) {
     if (a['data-classes-forbidden'].includes(c)) return `data class '${c}' is forbidden (${a['data-classes-forbidden'].join(', ')}); denied before any transmission to ${PROVIDER}`;
   }
@@ -1102,7 +1179,7 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
     tokens: req.estimatedTokens ?? category?.['median-tokens'] ?? 0,
     requiredTools: req.requiredTools ?? category?.['required-tools'] ?? [],
     reviewer: null, reviewWalk: {},
-    usage: null, tier: tiering.tier
+    usage: null, tier: tiering.tier, secrets: secretFindings(req)
   };
   if (policy['usage-windows']) {
     const reading = latestReading(readings, nowMs);
@@ -1269,9 +1346,12 @@ export function decide(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
   const st = taskState(records, req.taskId, policy);
   const seq = st.lastSeq + 1;
   const { text, brief, 'brief-fingerprint': fp, counters: ctr, ...decision } = d;
+  // a request Gate 1 denied for a credential-shaped value is stored with every such span redacted (gates.md Gate 1:
+  // checked before any cache write); its digest is of the stored copy, so the file stays self-consistent
+  const stored = secretFindings(req).length ? redactDeep(req) : req;
   const file = {
-    request: req,
-    'inputs-sha256': sha256(canonicalJson(req)),
+    request: stored,
+    'inputs-sha256': sha256(canonicalJson(stored)),
     bindings: policyBindings(policy, policyPath),
     'ledger-before': { 'last-seq': st.lastSeq, ...ctr },
     decision,

@@ -13,6 +13,9 @@ import {
   ADVISORY, CASH_UNCERTAINTY, RouterError, TIERS, TIERS_OFF, briefFingerprint, computeDecision, decide, dispatch,
   loadPolicy, rate, readLedger, recordOutcome, requestTier, status, validateBrief
 } from './route.mjs';
+// the exports added after the named import list above are read through the namespace, so a missing one fails only the
+// tests that use it (red first), never the whole file at load
+import * as route from './route.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROUTE = join(HERE, 'route.mjs');
@@ -172,6 +175,127 @@ test('S09: a project stop rule (red suite) blocks new work at Gate 1 and names t
   }
   const g = computeDecision(req({ projectStop: { redSuite: false, gateOff: true, researchGateFailing: false } }), loadPolicy(POLICY_PATH), []);
   assert.match(g.candidates['cc-opus-high'].reason, /^project stop: GATE_OFF or --no-verify in use/);
+});
+
+// Gate 1 and credentials (gates.md Gate 1; tools/check_secrets.py's patterns). Every value is assembled at run time, so
+// no credential-shaped string is tracked in this file (check_secrets scans the tree)
+const SECRET = {
+  'key-assignment': `api_${'key = '}${'Zq'.repeat(10)}`,
+  'anthropic-key': `sk-${'ant-'}${'A1'.repeat(12)}`,
+  'openai-style-key': `sk-${'proj-'}${'B2'.repeat(10)}`,
+  'generic-sk-key': `sk-${'C3'.repeat(13)}`,
+  'bearer-token': `Authorization: ${'Bearer '}${'D4'.repeat(10)}`
+};
+const SECRET_VALUES = Object.values(SECRET).map((s) => s.replace(/^.*?(sk-|= |Bearer )/, ''));
+const leaks = (text) => SECRET_VALUES.filter((v) => text.includes(v));
+
+test('Gate 1: a credential-shaped value anywhere in the request denies every candidate at Gate 1, first, and names the class and field, never the value', () => {
+  const policy = loadPolicy(POLICY_PATH);
+  const cases = [
+    [{ objective: `fetch the data with ${SECRET['key-assignment']}` }, 'key-assignment at objective'],
+    [{ sources: ['docs/src.md', `see ${SECRET['anthropic-key']}`] }, 'anthropic-key, generic-sk-key at sources[1]'],
+    [{ acceptanceChecks: [{ command: `curl -H '${SECRET['bearer-token']}' x`, expect: 'pass' }, ...checksFor('review')] }, 'bearer-token at acceptanceChecks[0].command'],
+    [{ nonGoals: [SECRET['openai-style-key']] }, 'openai-style-key, generic-sk-key at nonGoals[0]'],
+    [{ unit: `unit ${SECRET['generic-sk-key']}` }, 'generic-sk-key at unit'],
+    [{ previousResult: outcome({ evidence: { ...outcome().evidence, notes: SECRET['key-assignment'] } }) }, 'key-assignment at previousResult.evidence.notes'],
+    // a key of the request is scanned too, and is not named by its text
+    [{ [SECRET['key-assignment']]: 'x' }, 'key-assignment at <key>'],
+    // a data class and a category are scanned before Gate 1 prints either
+    [{ dataClasses: [SECRET['generic-sk-key']] }, 'generic-sk-key at dataClasses[0]'],
+    [() => ({ ...req(), category: SECRET['openai-style-key'] }), 'openai-style-key, generic-sk-key at category']
+  ];
+  for (const [over, where] of cases) {
+    const d = computeDecision(typeof over === 'function' ? over() : req(over), policy, []);
+    assert.equal(d.route, 'blocked', where);
+    for (const [id, c] of Object.entries(d.candidates)) {
+      assert.equal(c['first-failing-gate'], 1, `${where}: ${id}`);
+      assert.equal(c.reason, `credential-shaped value in the request (${where}): a brief never carries credentials; denied before any transmission to anthropic (value not shown)`, `${where}: ${id}`);
+      assert.deepEqual(c.walkthrough.slice(1).map((g) => g.result), ['not-reached', 'not-reached', 'not-reached', 'not-reached'], `${where}: ${id}`);
+    }
+    assert.deepEqual(leaks(d.text), [], where);
+    assert.deepEqual(leaks(JSON.stringify({ ...d, text: '' })), [], `${where}: nothing in the decision object`);
+  }
+  // several findings are all named, in request order
+  const two = computeDecision(req({ objective: SECRET['key-assignment'], nonGoals: [SECRET['anthropic-key']] }), policy, []);
+  assert.match(two.candidates['cc-opus-high'].reason, /\(key-assignment at objective; anthropic-key, generic-sk-key at nonGoals\[0\]\)/);
+  // a policy that permits a 'secrets' data class and forbids nothing still denies it: the rule is not a data class
+  const lax = loadPolicy(policyWith((p) => { p.authorization['data-classes-permitted'].push('secrets'); p.authorization['data-classes-forbidden'] = []; }));
+  const d = computeDecision(req({ dataClasses: ['repo-code', 'secrets'], objective: SECRET['bearer-token'] }), lax, []);
+  assert.equal(d.route, 'blocked');
+  assert.match(d.candidates['cc-opus-high'].reason, /^credential-shaped value in the request \(bearer-token at objective\)/);
+  // ordinary words are not credentials
+  const plain = computeDecision(req({ objective: 'rotate the token: see docs; the password reset flow and task-0123456789abcdefghijklmnop' }), policy, []);
+  assert.equal(plain.route, 'delegate');
+});
+
+test('Gate 1: decide never writes a credential-shaped value - the stored request is redacted (its digest is of the stored copy), stdout, stderr and the ledger carry no value; the route is blocked, exit 0', () => {
+  const trace = tmp();
+  const request = req({ taskId: 'sec-1', objective: `use ${SECRET['key-assignment']} then ${SECRET['anthropic-key']}`, acceptanceChecks: [{ command: `curl -H '${SECRET['bearer-token']}'`, expect: 'pass' }, ...checksFor('review')] });
+  const r = cli(['decide', writeJson(request), '--trace', trace]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(leaks(r.stdout + r.stderr), []);
+  assert.match(r.stdout, /^Route: {13}blocked$/m);
+  const text = readFileSync(join(trace, 'decisions', 'sec-1-1.json'), 'utf8');
+  assert.deepEqual(leaks(text), []);
+  assert.deepEqual(leaks(readFileSync(join(trace, 'ledger.jsonl'), 'utf8')), []);
+  const file = JSON.parse(text);
+  assert.equal(file.request.objective, 'use [redacted: key-assignment] then [redacted: anthropic-key]');
+  assert.equal(file.request.acceptanceChecks[0].command, "curl -H '[redacted: bearer-token]'");
+  assert.deepEqual(file.request.acceptanceChecks.slice(1), request.acceptanceChecks.slice(1), 'the rest is stored as given');
+  assert.equal(file['inputs-sha256'], createHash('sha256').update(route.canonicalJson(file.request)).digest('hex'));
+  assert.equal(file.decision.route, 'blocked');
+  // a request with no credential-shaped value is stored exactly as given (every decision before this rule)
+  const clean = req({ taskId: 'sec-2' });
+  assert.equal(cli(['decide', writeJson(clean), '--trace', trace]).code, 0);
+  assert.deepEqual(JSON.parse(readFileSync(join(trace, 'decisions', 'sec-2-1.json'), 'utf8')).request, clean);
+});
+
+test('Gate 1: a credential-shaped taskId, candidate id, difficultyTier or request file is refused (exit 2) without writing or echoing the value', () => {
+  const trace = tmp();
+  for (const [request, re] of [
+    // the task id names the decision file and every ledger record, and a candidate id is printed in the gate walk
+    [req({ taskId: SECRET['anthropic-key'] }), /^route\.mjs: invalid request: taskId is shaped like a credential \(anthropic-key, generic-sk-key\); ids are printed and written as given, so nothing is written$/m],
+    [req({ taskId: 'sec-4', candidates: ['cc-opus-high', SECRET['generic-sk-key']] }), /^route\.mjs: invalid request: candidates\[1\] is shaped like a credential \(generic-sk-key\); ids are printed and written as given, so nothing is written$/m],
+    [req({ taskId: 'sec-3', difficultyTier: SECRET['generic-sk-key'] }), /difficultyTier must be "T1", "T2" or "T3" when present \(got "\[redacted: generic-sk-key\]"\)/]
+  ]) {
+    const r = cli(['decide', writeJson(request), '--trace', trace]);
+    assert.equal(r.code, 2, r.stdout);
+    assert.match(r.stderr, re);
+    assert.deepEqual(leaks(r.stdout + r.stderr), []);
+  }
+  const bad = join(tmp(), 'in.json');
+  writeFileSync(bad, `{"objective": ${SECRET['key-assignment']}}`);
+  const r = cli(['decide', bad, '--trace', trace]);
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /is not JSON/);
+  assert.deepEqual(leaks(r.stdout + r.stderr), []);
+  assert.ok(!existsSync(join(trace, 'decisions')) && !existsSync(join(trace, 'ledger.jsonl')), 'nothing written');
+});
+
+// the adapter is Node built-ins only, so it holds the patterns of tools/check_secrets.py as their Python sources and
+// translates them; this pins the sources to the module and the translation to Python's own matching
+test('Gate 1: the credential patterns are tools/check_secrets.py\'s - the same names and Python sources in the same order, and on a corpus of edge cases each matches exactly where Python\'s does', () => {
+  const py = (code, input = '') => {
+    const r = spawnSync('python3', ['-I', '-c', code, join(HERE, '..', '..', 'tools')], { encoding: 'utf8', input });
+    assert.equal(r.status, 0, `python3 is required for this check (CONTRIBUTING.md): ${r.error ?? r.stderr}`);
+    return JSON.parse(r.stdout);
+  };
+  const load = 'import sys, json; sys.path.insert(0, sys.argv[1]); import check_secrets as c; P = c.PATTERNS';
+  const want = py(`${load}; print(json.dumps([[n, p.pattern] for n, p in P]))`);
+  assert.ok(Array.isArray(route.SECRET_PATTERNS), 'route.mjs exports SECRET_PATTERNS');
+  assert.deepEqual(route.SECRET_PATTERNS.map((p) => [p.name, p.python]), want);
+  const pad = (n, s = 'Ab1_') => s.repeat(n).slice(0, n);
+  const corpus = [
+    ...Object.values(SECRET), 'plain text', 'a token: short', 'TOKEN=' + pad(12), 'Token := ' + pad(11), 'passWORD: "' + pad(14) + '"',
+    `secret'  : '${pad(12)}`, 'xapi_key=' + pad(12), 'apikey=' + pad(12), 'ApiKey: ' + pad(30), 'my_token=' + pad(20), 'tokenizer=' + pad(20),
+    'sk-' + pad(24), 'sk-' + pad(23), 'ask-' + pad(30), 'é' + 'sk-' + pad(30), 'sk-' + pad(23, 'A') + '-é', 'sk-' + pad(30) + 'é', '_sk-' + pad(30),
+    'sk-' + 'ant-' + pad(19), 'sk-' + 'ant-' + pad(20), 'sk-' + 'proj-' + pad(15), 'sk-' + 'proj-' + pad(16), 'ſecret=' + pad(12), 'toKen=' + pad(12),
+    'authorization: bearer ' + pad(16), 'Authorization="Bearer ' + pad(15), "authorization' = 'BEARER  " + pad(20, 'a.b-'), 'Authorization: Basic ' + pad(20),
+    'password\n=\n' + pad(12), 'token= ' + pad(12), '١token=' + pad(12), 'token٢=' + pad(12), 'Ⅻsk-' + pad(30), 'api_key=' + pad(11) + 'é' + pad(3)
+  ];
+  const got = corpus.map((s) => route.SECRET_PATTERNS.map((p) => p.re.test(s)));
+  const pyGot = py(`${load}; print(json.dumps([[bool(p.search(s)) for _, p in P] for s in json.load(sys.stdin)]))`, JSON.stringify(corpus));
+  corpus.forEach((s, i) => assert.deepEqual(got[i], pyGot[i], JSON.stringify(s)));
 });
 
 // ---------------------------------------------------------------------------------------------
