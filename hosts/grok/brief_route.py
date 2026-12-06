@@ -638,6 +638,11 @@ def decide(brief: dict, policy: dict, now: datetime | None = None) -> dict:
                 "all-in-bound-usd": results[chosen]["bound"],
                 "calls": f"{al['calls-used']} / {al['calls-limit']}", "first-failing-gate": None,
                 "brief-sha256": sha256_of(brief), "policy-sha256": sha256_of(policy)})
+    sb = spec_brief(brief, dec, al["calls-limit"] - al["calls-used"])
+    why = spec_brief_problem(sb, ctx["now"])
+    if why:  # unreachable while Gates 3 and 4 hold; never emit an invalid Brief (spec-v2 §14)
+        return _blocked_policy(brief, f"refusing to emit an invalid Brief (spec-v2 §10.1, §14): {why}")
+    dec.update({"brief": sb, "brief-fingerprint": sha256_of(sb)})
     dec["decision-sha256"] = binding_hash(brief, policy, dec)
     return dec
 
@@ -647,6 +652,72 @@ def _blocked_policy(brief: dict, reason: str) -> dict:
     dec["first-failing-gate"]["reason"] = reason
     dec.update({"task-id": brief.get("taskId"), "decided-at": brief.get("now"), "deadline": brief.get("deadline")})
     return dec
+
+
+def _slug(s) -> str:
+    """route.mjs slug(): lower-case, runs of other characters to '-', at most 60 characters."""
+    return re.sub(r"[^a-z0-9]+", "-", str(s).lower()).strip("-")[:60] or "unit"
+
+
+def spec_brief(brief: dict, dec: dict, calls_left: int) -> dict:
+    """The spec-v2 §10.1 Brief for a delegate decision, in route.mjs's shape.
+
+    It is part of the bound decision (decision["brief"]), so decision-sha256 covers exactly what the
+    worker is given, and dispatch.py's fresh-decision comparison refuses an edited Brief.
+    """
+    non_goals = list(brief["nonGoals"])
+    if not any(re.search(r"nest|recursive", g, re.I) for g in non_goals):
+        non_goals.append("no recursive delegation (nested-allowed: false)")
+    deadline = brief["deadline"]
+    return {
+        "objective": brief["objective"],
+        "acceptance": {"checks": [{"command": c["command"], "expect": c["expect"]} for c in brief["acceptanceChecks"]]},
+        "sources": list(brief["sources"]),
+        "permitted-effects": list(brief["permittedEffects"]),
+        "non-goals": non_goals,
+        "isolation": dec["isolation"],
+        "branch-hint": f"build/{_slug(brief.get('unit') or brief['taskId'])}",
+        "allowance": {"cash": dec["all-in-bound-usd"], "calls": calls_left, "deadline": deadline,
+                      "cash-basis": "conservative bound under strict host accounting"},
+        # one dispatch per decision (the replay ledger refuses a second); a repair needs a fresh decision
+        "attempts": 1,
+        "stop-triggers": [
+            "verification failure -> outcome record, then a fresh decision (this decision authorizes one dispatch)",
+            "replayed decision -> refused (one dispatch per decision hash)",
+            f"call slots exhausted ({calls_left} left at decision time) -> blocked",
+            f"deadline {deadline} reached -> blocked",
+            "project stop rule -> blocked",
+        ],
+        "ownership": "worker",
+        "nested-allowed": False,
+        "max-nesting-depth": 1,
+    }
+
+
+def spec_brief_problem(sb: dict, now: datetime):
+    """spec-v2 §14 emit-validation (route.mjs validateBrief): what is wrong with the Brief, or None."""
+    checks = sb["acceptance"]["checks"]
+    if not (isinstance(sb["objective"], str) and sb["objective"]):
+        return "objective"
+    if not checks or not all(isinstance(c.get("command"), str) and c["command"] and isinstance(c.get("expect"), str)
+                             and c["expect"] for c in checks):
+        return "acceptance.checks"
+    for k in ("sources", "permitted-effects", "non-goals", "stop-triggers"):
+        if not (isinstance(sb[k], list) and all(isinstance(x, str) and x for x in sb[k])):
+            return k
+    al = sb["allowance"]
+    if sb["isolation"] not in ISOLATION:
+        return "isolation"
+    if not _num(al["cash"]):
+        return "allowance.cash"
+    if not (isinstance(al["calls"], int) and al["calls"] >= 1):
+        return "allowance.calls"
+    dl = parse_iso(al["deadline"])
+    if dl is None or not now < dl:
+        return "allowance.deadline"
+    if sb["ownership"] != "worker" or sb["nested-allowed"] is not False or sb["max-nesting-depth"] != 1:
+        return "ownership / nesting"
+    return None
 
 
 def binding_hash(brief: dict, policy: dict, dec: dict) -> str:
@@ -695,6 +766,9 @@ def decision_lines(dec: dict) -> list[str]:
         for pid, r in dec["candidates"].items():
             lines.append(f"  {pid}: " + (f"eligible, all-in ${r['bound']:.6f}" if r["eligible"]
                                          else f"gate {r['first-failing-gate']}: {r['reason']}"))
+    if dec.get("brief"):
+        lines.append("Brief (spec-v2 §10.1):")
+        lines.extend(json.dumps(dec["brief"], indent=2, ensure_ascii=False).splitlines())
     return lines
 
 

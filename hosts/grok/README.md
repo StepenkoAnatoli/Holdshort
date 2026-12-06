@@ -166,7 +166,10 @@ opt-in OpenRouter real mode described below.
   host input in gate order, as a presence check only (this skeleton still
   does not apply Gates 1–5). Missing or unusable policy, or missing
   authorization, is Gate 1; missing fingerprints after authorization is
-  Gate 2; missing prices or allowances after those is Gate 4. `HumanGate` is
+  Gate 2; with both present the first failing gate is Gate 3, because
+  without a task brief no acceptance contract or verification check is
+  defined before start (missing prices or allowances are still listed as
+  missing inputs, but Gate 4 is never reached). `HumanGate` is
   always `none` in this skeleton (it has no user-request provenance).
   `Isolation` is `none` because there is no task brief; a valid
   `isolation_lower_bound` is printed separately as `host isolation floor`.
@@ -177,8 +180,10 @@ opt-in OpenRouter real mode described below.
   `tools/host_watchdog.py --cleanup-on-exit`. That is not a model call and
   does not make a profile eligible.
 - A missing, invalid, non-UTF-8, oversized (over 1 MiB), or too-deeply-nested
-  `--policy` file is also `blocked` / advisory-only, and the process exits
-  non-zero.
+  (over 32 levels) `--policy` file is also `blocked` / advisory-only, and the
+  process exits non-zero. So is one with a duplicate key, an integer over 4300
+  digits (on every Python, including 3.10.0-3.10.6, which have no built-in
+  limit), or a lone surrogate escape such as `"\ud800"`.
 
 - `python3 hosts/grok/route.py --policy tests/fixtures/grok-FAKE/policy-FAKE-full.json
   --brief tests/fixtures/grok-FAKE/brief-general.json --decision-out /tmp/d.json`
@@ -222,7 +227,17 @@ opt-in OpenRouter real mode described below.
   failing gate as `FirstFailingGate`. A malformed brief is blocked at Gate 1
   and exits 1; it is never replaced with a generic brief. `HumanGate` is
   `none` unless the brief carries `humanGate` with `requested-by: user` and a
-  source. A blocked route writes no decision. Without `--brief` the output is
+  source. A blocked route writes no decision. A delegate decision carries
+  the spec-v2 §10.1 Brief (objective, acceptance checks, sources,
+  permitted-effects, non-goals, isolation, branch-hint, allowance with the
+  all-in bound, the remaining calls and the deadline, `attempts: 1`,
+  stop-triggers, ownership `worker`, `nested-allowed: false`,
+  `max-nesting-depth: 1`) as `brief`, with `brief-fingerprint`, and prints
+  it after the gate walk. It is inside the bound decision, not beside it:
+  `decision-sha256` covers exactly what the worker is given, and the
+  dispatcher's comparison with a fresh decision refuses an edited Brief. The
+  Brief is validated before it is emitted (spec-v2 §14). The mock payload does
+  not carry the Brief yet. Without `--brief` the output is
   unchanged.
 - `python3 hosts/grok/mock_xai.py --log mock.jsonl --port-file port`, then
   `python3 hosts/grok/dispatch.py --brief … --policy … --decision /tmp/d.json
