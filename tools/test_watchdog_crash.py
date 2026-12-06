@@ -347,6 +347,9 @@ After the break test of #179 at 3667ff0 (its contract probes on that delta; test
     it, not when /proc/self names getpid(): in an ancestor namespace's /proc where the case's pid was the same number
     by chance, its control's group id was not, a sleeper the control left was neither seen nor (before F18) killed,
     and B3 went on to a production result that this /proc could not give (H5)
+  - /proc/self/mountinfo is read as bytes, and only its /proc lines are decoded: a mount point that is not UTF-8
+    anywhere in the namespace made the table unreadable as text, /proc read as blind, and B3 skipped (failed with
+    HOLDSHORT_REQUIRE_SECCOMP=1) though /proc showed everything (H6)
 """
 from __future__ import annotations
 
@@ -1446,10 +1449,13 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 if nspid != [[str(os.getpid()).encode()]]:
                     return ("this /proc is another PID namespace's" if nspid
                             else "/proc/self/status gives no NSpid, so whose PID namespace /proc shows is not known")
-                with open("/proc/self/mountinfo") as f:
-                    mounts = [line.partition(" - ") for line in f.read().splitlines()]
-                opts = [after.split()[2] for before, _, after in mounts
-                        if before.split()[4] == "/proc" and after.split()[0] == "proc"]
+                # read as bytes: a mount point is any bytes, and one that is not UTF-8 anywhere in this namespace made
+                # the whole table unreadable as text, so /proc read as blind and B3 skipped (failed in CI) though
+                # /proc was fine (the break test of 3667ff0, H6). Only the /proc lines are decoded
+                with open("/proc/self/mountinfo", "rb") as f:
+                    mounts = [line.partition(b" - ") for line in f.read().splitlines()]
+                opts = [after.split()[2].decode("ascii", "replace") for before, _, after in mounts
+                        if before.split()[4] == b"/proc" and after.split()[0] == b"proc"]
             except OSError as e:
                 return f"/proc could not be read ({e!r})"
             except (IndexError, ValueError) as e:
