@@ -1115,6 +1115,103 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertEqual(closes, opened)
         self.assertEqual(len(opened), 1)
 
+    def test_grok_policy_descriptor_is_closed_once_wherever_an_interrupt_lands(self):
+        # GPT review of bcd711a (P2): the not-a-regular-file branch set fd to -1 before closing it, so an interrupt
+        # between the two left the descriptor open and nothing closed it. A line tracer raises KeyboardInterrupt at
+        # every line load_host_policy reaches after os.open() returned, one run per line, for each result path, and
+        # the descriptor must then be closed exactly once. Lines inside the inner finally, up to its close, are the
+        # documented pure-Python window and are not injected.
+        import errno
+        import inspect
+        import types
+        from unittest import mock
+        grok = _load(GROK_ROUTE, "grok_route")
+        func = grok.load_host_policy
+        lines, first = inspect.getsourcelines(func)
+        fin = next(first + i for i, l in enumerate(lines) if l.strip() == "finally:")
+        close_line = max(first + i for i, l in enumerate(lines)  # the last close call of the inner finally
+                         if first + i > fin and "close" in l.split("#")[0] and "(" in l.split("#")[0]
+                         and all(x.strip() == "" or x.startswith(" " * 12) or x.strip().startswith("#")
+                                 for x in lines[fin - first + 1:i + 1]))
+        window = set(range(fin, close_line + 1))
+        policy_path = ROOT / "hosts" / "grok" / "host-policy.json"
+        real_open, real_close, real_fstat, real_read = os.open, os.close, os.fstat, os.read
+
+        def directory_mode(fd):
+            return types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o755)
+
+        def would_block(fd, n):
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+
+        def read_error(fd, n):
+            raise OSError(errno.EIO, "Input/output error")
+        import stat
+        scenarios = {"read": {}, "not a regular file": {"fstat": directory_mode},
+                     "would block": {"read": would_block}, "read error": {"read": read_error}}
+        for name, patched in scenarios.items():
+            for k in range(200):
+                opened, closes, fired = [], [], []
+
+                def spy_open(*a, **kw):
+                    fd = real_open(*a, **kw)
+                    opened.append(fd)
+                    return fd
+
+                def spy_close(fd):
+                    closes.append(fd)
+                    return real_close(fd)
+                seen = [0]
+
+                def tracer(frame, event, arg):
+                    if frame.f_code is not func.__code__:
+                        return None
+
+                    def local(frame, event, arg):
+                        if event == "line" and opened and not fired and frame.f_lineno not in window:
+                            if seen[0] == k:
+                                fired.append(frame.f_lineno)
+                                raise KeyboardInterrupt
+                            seen[0] += 1
+                        return local
+                    return local
+                patches = [mock.patch.object(os, "open", spy_open), mock.patch.object(os, "close", spy_close)]
+                if "fstat" in patched:
+                    patches.append(mock.patch.object(os, "fstat", patched["fstat"]))
+                if "read" in patched:
+                    patches.append(mock.patch.object(os, "read", patched["read"]))
+                old = sys.gettrace()
+                for p in patches:
+                    p.start()
+                try:
+                    sys.settrace(tracer)
+                    try:
+                        func(policy_path)
+                        interrupted = False
+                    except KeyboardInterrupt:
+                        interrupted = True
+                    finally:
+                        sys.settrace(old)
+                finally:
+                    for p in reversed(patches):
+                        p.stop()
+                    for fd in opened:
+                        if fd not in closes:
+                            try:
+                                real_close(fd)
+                            except OSError:
+                                pass
+                if not fired:
+                    self.assertGreater(k, 0, f"{name}: no line after os.open() was reached")
+                    break
+                with self.subTest(path=name, line=fired[0]):
+                    self.assertTrue(interrupted)
+                    self.assertEqual(len(opened), 1)
+                    self.assertEqual(closes.count(opened[0]), 1,
+                                     f"{name}: an interrupt at line {fired[0]} closed the descriptor "
+                                     f"{closes.count(opened[0])} times")
+            else:
+                self.fail(f"{name}: more than 200 lines")
+
 
 
 if __name__ == "__main__":
