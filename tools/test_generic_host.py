@@ -845,16 +845,17 @@ class GenericHostSmoke(unittest.TestCase):
                 self.assertIn("host policy is not a regular file", err)
 
     def test_grok_policy_descriptor_is_closed_exactly_once_whatever_fails(self):
-        # GPT review of 3c37d25 (P2): os.fdopen() failing before it returned an owner left the descriptor open. Every
-        # failure after os.open() must close that descriptor exactly once, and let the failure through.
+        # GPT review of 3c37d25 (P2): os.fdopen() failing before it returned an owner left the descriptor open. The
+        # loader now reads the descriptor itself (os.read); every failure after os.open() must close it exactly once,
+        # and let the failure through.
         import errno
         from unittest import mock
         grok = _load(GROK_ROUTE, "grok_route")
         policy_path = ROOT / "hosts" / "grok" / "host-policy.json"
         real_open, real_close, real_fstat = os.open, os.close, os.fstat
         cases = {
-            "fdopen or read raises MemoryError": (MemoryError, None),
-            "fdopen or read raises KeyboardInterrupt": (KeyboardInterrupt, None),
+            "read raises MemoryError": (MemoryError, None),
+            "read raises KeyboardInterrupt": (KeyboardInterrupt, None),
             "fstat fails": (None, OSError(errno.EIO, "I/O error")),
         }
         for name, (raised, fstat_error) in cases.items():
@@ -880,7 +881,7 @@ class GenericHostSmoke(unittest.TestCase):
                 patches = [mock.patch.object(os, "open", spy_open), mock.patch.object(os, "close", spy_close),
                            mock.patch.object(os, "fstat", fstat)]
                 if raised is not None:
-                    patches += [mock.patch.object(os, "fdopen", fail), mock.patch.object(os, "read", fail)]
+                    patches += [mock.patch.object(os, "read", fail)]
                 for p in patches:
                     p.start()
                 try:
@@ -919,6 +920,55 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertIsNone(policy)
         self.assertIn("exceeds", err)
         self.assertEqual(sum(taken), grok.POLICY_MAX_BYTES + 1)
+
+    def test_grok_policy_descriptor_is_closed_on_an_interrupt_right_after_it_is_acquired(self):
+        # GPT review of 81c2b3c (P2): os.open() ran before the try whose finally closes the descriptor, so an interrupt
+        # at the first line after the descriptor was acquired, before that try was entered, leaked it. A line tracer
+        # raises KeyboardInterrupt at the first line load_host_policy reaches after os.open() returned.
+        from unittest import mock
+        grok = _load(GROK_ROUTE, "grok_route")
+        real_open, real_close = os.open, os.close
+        opened, closes, fired = [], [], []
+
+        def spy_open(*a, **k):
+            fd = real_open(*a, **k)
+            opened.append(fd)
+            return fd
+
+        def spy_close(fd):
+            closes.append(fd)
+            return real_close(fd)
+
+        def tracer(frame, event, arg):
+            if frame.f_code is not grok.load_host_policy.__code__:
+                return None
+
+            def local(frame, event, arg):
+                if event == "line" and opened and not fired:
+                    fired.append(frame.f_lineno)
+                    raise KeyboardInterrupt
+                return local
+            return local
+        old = sys.gettrace()
+        try:
+            with mock.patch.object(os, "open", spy_open), mock.patch.object(os, "close", spy_close):
+                sys.settrace(tracer)
+                try:
+                    with self.assertRaises(KeyboardInterrupt):
+                        grok.load_host_policy(ROOT / "hosts" / "grok" / "host-policy.json")
+                finally:
+                    sys.settrace(old)
+        finally:
+            for fd in opened:
+                if fd not in closes:
+                    try:
+                        real_close(fd)
+                    except OSError:
+                        pass
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(fired, "the interrupt was never injected")
+        self.assertEqual(closes.count(opened[0]), 1,
+                         f"descriptor closed {closes.count(opened[0])} times after an interrupt at line {fired[0]}")
 
 
 
