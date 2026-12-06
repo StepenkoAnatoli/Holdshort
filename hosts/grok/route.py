@@ -389,7 +389,11 @@ def run_supervise_demo() -> int:
             state,
             timeout=30,
         )
-        print(f"  supervise rc={rc}")
+        if rc == 0:  # host_watchdog returns 0 for a completed command whatever its exit cleanup could verify
+            print("  supervise rc=0 (the command completed; host_watchdog's \"after the command exited\" line "
+                  "on stderr says whether its cleanup was verified)")
+        else:
+            print(f"  supervise rc={rc}")
         return rc
 
 
