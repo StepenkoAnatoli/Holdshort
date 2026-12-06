@@ -48,6 +48,7 @@ DUMMY = "test-dummy-value-not-a-credential"
 MODEL = "mock-grok-FAKE"
 PRICE = {"input-per-mtok": 2.5, "output-per-mtok": 5.0}
 _N = [0]
+_STATE_ROOT: list = [None]   # the running test's stand-in for ~/.local/state (Base.use_state_root)
 
 
 def load(file: str):
@@ -55,6 +56,8 @@ def load(file: str):
     spec = importlib.util.spec_from_file_location(f"grok_rf_{_N[0]}", GROK / file)
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
+    if file == "openrouter.py":
+        m.TEST_STATE_ROOT = _STATE_ROOT[0]   # the per-user spend ledger lives under the test's temporary root
     return m
 
 
@@ -147,6 +150,7 @@ class Base(unittest.TestCase):
     def use_state_root(self, root: Path) -> None:
         """The stand-in for ~/.local/state: real mode's per-user ledgers live in <root>/holdshort/grok."""
         self.state_root, self.canon = root, root / "holdshort" / "grok"
+        _STATE_ROOT[0] = root
         self.canon.mkdir(parents=True, exist_ok=True)
         os.chmod(self.canon, 0o700)
         self.spend, self.log = self.canon / "spend.jsonl", self.canon / "requests.jsonl"
@@ -165,7 +169,9 @@ class Base(unittest.TestCase):
         live_profile_dates(p, self._today)
         p["authorization"]["destinations"] = ["openrouter (transport)", "xai (provider)"]
         p["authorization"]["scope"]["workspaces"] = [str(self.ws)]
-        p["prices"] = {"source": "test", "fetched-at": now_iso(-60), MODEL: dict(PRICE)}
+        # the lead-direct profile keeps its price: Gate 5 compares every delegate against direct in the lead
+        p["prices"] = {"source": "test", "fetched-at": now_iso(-60), MODEL: dict(PRICE),
+                       "lead-grok-FAKE": p["prices"]["lead-grok-FAKE"]}
         p["allowances"].update({"stop-at-usd": 4.5, "cash-cap-per-task-usd": 0.5})
         p["profiles"][0]["request-params"] = {"reasoning": {"effort": "low"}, "temperature": 0}
         return p
@@ -469,12 +475,13 @@ class F06_Identity(Base):
     def test_f06_http_200_with_the_wrong_identity_is_not_a_success(self):
         cases = {"other model": reply(model="x-ai/grok-4.20-multi-agent"), "no model": reply(model=None),
                  "other provider": reply(provider="Amazon Bedrock"), "no provider": reply(provider=None)}
-        for name, payload in cases.items():
+        for i, (name, payload) in enumerate(cases.items()):
             with self.subTest(case=name):
+                self.use_state_root(self.dir / f"root-f06-{i}")   # a fresh user's ledger for each case
                 OR = load("openrouter.py")
                 OR.OPENER_FACTORY = Recorder(payload=payload).factory
                 body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1000}
-                r = OR.chat(body, PRICE, ledger=self.dir / f"{name}.jsonl", request_log=self.log, kind="t", label="t", stop_at=4.5)
+                r = OR.chat(body, PRICE, ledger=self.spend, request_log=self.log, kind="t", label="t", stop_at=4.5)
                 self.assertFalse(r["identity-ok"])
                 self.assertEqual(r["cost-usd"], r["worst-case-usd"])
                 bp, pp, dp, _ = self.decided()
@@ -573,7 +580,8 @@ class F10_SmokeLabel(Base):
                 G.OR.live_prices = lambda ids: {"fetched-at": now_iso(), **{i: dict(PRICE) for i in ids}}
                 doc = G.build(SimpleNamespace(calibration=cal, spend_ledger=self.spend, workspace=[self.ws], tasks=["t"],
                                               excluded=[], actor="a", granted="g", provenance="p", per_task_cap=0.5,
-                                              calls_limit=3))
+                                              calls_limit=3, lead_model="x-ai/lead-FAKE", lead_input_per_mtok=3.0,
+                                              lead_output_per_mtok=15.0, direct_max_tokens=4000))
                 ev = doc["profiles"][0]["evidence"]
                 self.assertEqual(ev["qualification-level"], "smoke-qualified")
                 self.assertNotIn("qualified", ev)
@@ -770,6 +778,7 @@ class BT4_PerUserLedgers(Base):
 
     def test_bt4_the_state_directory_is_per_user_private_and_ignores_home_and_xdg(self):
         OR = load("openrouter.py")
+        OR.TEST_STATE_ROOT = None   # the real location is computed below, never created
         import pwd
         home = Path(pwd.getpwuid(os.getuid()).pw_dir)
         saved = {k: os.environ.get(k) for k in ("HOME", "XDG_STATE_HOME")}
@@ -795,13 +804,55 @@ class BT4_PerUserLedgers(Base):
 
     def test_bt4_the_spend_ledger_itself_is_never_read_through_a_symlink(self):
         OR = load("openrouter.py")
-        real = self.dir / "real.jsonl"
-        call = OR.reserve(real, 1000, 4.5, {})
-        OR.settle(real, call, 1000, {})
+        call = OR.reserve(self.spend, 1000, 4.5, {})
+        OR.settle(self.spend, call, 1000, {})
         link = self.dir / "link.jsonl"
-        link.symlink_to(real)
+        link.symlink_to(self.spend)
         with self.assertRaisesRegex(OR.LedgerError, "symlink|without following"):
             OR.spent_micro(link)
+
+
+# ---- BT4 follow-up (2026-12-06): every writer of the spend ledger uses the per-user one. reserve() (and so chat())
+# and settle() refuse any other ledger; TEST_STATE_ROOT only moves where the per-user ledger is, it never lifts the check.
+class BT4b_OneLedgerForEveryWriter(Base):
+    def test_bt4b_reserve_chat_and_settle_refuse_another_ledger(self):
+        OR = load("openrouter.py")
+        OR.TEST_STATE_ROOT = self.state_root
+        other = self.dir / "elsewhere" / "spend.jsonl"
+        body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        with self.assertRaisesRegex(OR.LedgerError, "one spend ledger per user"):
+            OR.reserve(other, 1000, 4.5, {})
+        with self.assertRaisesRegex(OR.LedgerError, "one spend ledger per user"):
+            OR.chat(body, PRICE, ledger=other, request_log=self.log, kind="t", label="t")
+        self.assertEqual(rec.calls, [])
+        self.assertFalse(other.parent.exists(), "something was written next to the other ledger")
+        call = OR.reserve(self.spend, 1000, 4.5, {})       # the per-user ledger works
+        with self.assertRaisesRegex(OR.LedgerError, "one spend ledger per user"):
+            OR.settle(other, call, 0, {})
+        OR.settle(self.spend, call, 900, {})
+        self.assertEqual(OR.spent_micro(self.spend), 900)
+
+    def test_bt4b_a_symlinked_ledger_is_refused_by_reserve(self):
+        OR = load("openrouter.py")
+        OR.TEST_STATE_ROOT = self.state_root
+        target = self.dir / "target.jsonl"
+        target.touch()
+        self.spend.symlink_to(target)
+        with self.assertRaisesRegex(OR.LedgerError, "symlink"):
+            OR.reserve(self.spend, 1000, 4.5, {})
+        self.assertEqual(target.read_text(), "")
+
+    def test_bt4b_without_the_hook_another_ledger_is_refused_before_anything_is_created(self):
+        OR = load("openrouter.py")
+        OR.TEST_STATE_ROOT = None       # unset: the real per-user location
+        real = OR.state_dir()
+        existed = os.path.lexists(real)
+        with self.assertRaisesRegex(OR.LedgerError, "one spend ledger per user"):
+            OR.reserve(self.dir / "spend.jsonl", 1000, 4.5, {})
+        self.assertEqual(os.path.lexists(real), existed, "the refusal created the user's state directory")
+        self.assertFalse((self.dir / "spend.jsonl").exists())
 
 
 if __name__ == "__main__":

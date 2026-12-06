@@ -22,7 +22,8 @@ The child (--send-child) trusts nothing it is handed. The parent writes the payl
 and a dispatch authorization into a fresh private directory (0700; files O_EXCL, 0600) and
 issues the authorization in <ledger>.auth under a lock. The child accepts exactly
 `--send-child <auth.json>`, opens everything without following symlinks, checks ownership and
-modes, consumes the authorization once (single use, expiring), and then decides again itself:
+modes, consumes the authorization once (single use, expiring), and then decides again itself,
+at the real time and immediately before the send (Gates 1-5, same profile):
 it reloads brief, policy and decision, re-verifies the binding, rebuilds the payload from them
 and requires it to equal the authorized payload (sha256), and takes the price and stop-at from
 the policy, never from an argument or a file it did not verify. A direct or replayed child
@@ -494,6 +495,26 @@ def child_verify(auth_path: Path):
         return (*none, f"authorization unusable: {type(exc).__name__}: {exc}")
 
 
+def _report_refusal(priv: Path, why: str) -> None:
+    """Tell the parent why the child refused: the supervisor passes on neither its exit code nor its output.
+    Written only into a verified private directory, never over an existing file."""
+    if _private_dir_problem(priv):
+        return
+    try:
+        _write_private(priv / "response.json", json.dumps({"refused-in-child": why}).encode("utf-8"))
+    except OSError:
+        pass
+
+
+def _child_refusal(response: Path):
+    try:
+        r = json.loads(response.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    why = r.get("refused-in-child") if isinstance(r, dict) else None
+    return why if isinstance(why, str) else None
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None  # never follow a redirect: the next hop would bypass loopback_problem()
@@ -504,9 +525,13 @@ def send_child(argv) -> int:
         print("REFUSED in child: the child accepts exactly --send-child <auth.json> from a dispatching parent", file=sys.stderr)
         return REFUSED
     auth_path = Path(argv[1])
+    # child_verify() runs verify(child=True): Gates 1-5 again at the real time, same profile required, immediately
+    # before the send (gates.md binding item 3), so time spent after the parent's check cannot carry a passed deadline
+    # or an expired fingerprint through
     args, brief, dec, body, price, why = child_verify(auth_path)
     if why:
         print(f"REFUSED in child: {why}; nothing sent", file=sys.stderr)
+        _report_refusal(auth_path.parent, why)
         return REFUSED
     response = auth_path.parent / "response.json"
     if args.real_openrouter:
@@ -585,6 +610,11 @@ def main(argv=None) -> int:
     rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(auth)],
                          f"grok-dispatch-{dec['task-id']}", args.state_dir / "watchdog-state.json", args.timeout)
     response = auth.parent / "response.json"
+    refused = _child_refusal(response)
+    if refused is not None:
+        print(f"REFUSED in the sending child, immediately before the send: {refused}")
+        print("No request sent (the decision hash stays recorded as used).")
+        return REFUSED
     if args.real_openrouter:
         return report_real(args, rc, response)
     if rc != 0:

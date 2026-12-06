@@ -87,10 +87,24 @@ def _has_any(obj: object, keys: tuple[str, ...]) -> bool:
 
 
 POLICY_MAX_DEPTH = 32
+# Python 3.11+ (and 3.10.7+) refuse to convert integers over 4300 digits, but 3.10.0-3.10.6 have no limit:
+# an explicit cap makes the loader behave the same on every supported Python.
+POLICY_MAX_INT_DIGITS = 4300
 
 
 class _AmbiguousJSON(ValueError):
     pass
+
+
+class _UnusableValue(ValueError):
+    pass
+
+
+def _bounded_int(text: str) -> int:
+    digits = len(text.lstrip("-"))
+    if digits > POLICY_MAX_INT_DIGITS:
+        raise _UnusableValue(f"an integer with {digits} digits (more than {POLICY_MAX_INT_DIGITS})")
+    return int(text)
 
 
 def _no_duplicate_keys(pairs):
@@ -126,7 +140,8 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
             f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path} ({size} bytes)"
         )
     try:
-        policy = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicate_keys)
+        policy = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicate_keys,
+                            parse_int=_bounded_int)
     except OSError as exc:
         return None, f"host policy unreadable: {path}: {exc}"
     except UnicodeError as exc:
@@ -141,6 +156,10 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
         return None, f"host policy has an unusable value: {path}: {exc}"
     if _depth(policy) > POLICY_MAX_DEPTH:
         return None, f"host policy is too deeply nested (more than {POLICY_MAX_DEPTH} levels): {path}"
+    try:  # a lone surrogate escape ("\ud800") decodes, but cannot be printed or hashed as UTF-8 later
+        json.dumps(policy, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        return None, f"host policy has an unusable value: a lone surrogate escape (not encodable as UTF-8): {path}"
     if not isinstance(policy, dict):
         return None, f"host policy must be a JSON object: {path}"
     return policy, None
@@ -228,9 +247,11 @@ def ineligible_closing_line(profile_ids: list[str]) -> str:
 def first_failing_gate_line(policy: dict | None, policy_error: str | None = None) -> str:
     """Presence-based first failing gate. This skeleton does not apply Gates 1-5.
 
-    Spec order (SKILL.md / spec-v2.md §4): Gate 1, then 2, then 4 for the
-    host-input fields this adapter can see. There is no FirstFailingGate
-    key in the §9 decision block; this is a reason line after it.
+    Spec order (SKILL.md / spec-v2.md §4): Gate 1, then 2, then 3. Without a task
+    brief there is no acceptance contract and no verification check, so Gate 3
+    cannot pass, and Gate 4 is never reached: missing prices or allowances are
+    listed as missing inputs but are not the first failing gate. There is no
+    FirstFailingGate key in the §9 decision block; this is a reason line after it.
     """
     note = " (presence check only; this skeleton does not apply Gates 1-5)"
     if policy_error or policy is None:
@@ -241,14 +262,9 @@ def first_failing_gate_line(policy: dict | None, policy_error: str | None = None
             body = "Gate 1 (permissions/privacy): no authorization in host policy"
         elif "capability fingerprints" in missing:
             body = "Gate 2 (capabilities): no capability fingerprints in host policy"
-        elif "prices" in missing or "remaining allowances" in missing:
-            bits = [m for m in ("prices", "remaining allowances") if m in missing]
-            body = "Gate 4 (affordability): no " + " or ".join(bits) + " in host policy"
         else:
-            return (
-                "FirstFailingGate:  not evaluated — this skeleton does not apply "
-                "Gates 1-5 (presence checks passed)"
-            )
+            body = ("Gate 3 (verification): no task brief, so no acceptance contract "
+                    "or verification check is defined before start")
     return "FirstFailingGate:  " + body + note
 
 

@@ -830,5 +830,162 @@ class T13_RunPolicyExactPathAndFiniteBudget(unittest.TestCase):
                 self.assertIn("finite", str(cm.exception))
 
 
+class T14_RunPolicyHashesActualFilesAndProviderLimit(unittest.TestCase):
+    """Review 8: the run-policy writer hashes the actual execution-path files (matching but wrong pin dicts are
+    refused) and re-verifies immediately before producing the policy (a file changed after the first check is
+    refused). A paid calibration refuses to start unless GET /key shows a usable OpenRouter key limit, unless the
+    operator passes --allow-no-provider-limit."""
+
+    def _cal(self, td, pins):
+        proto = {"execution-path-sha256": pins, "pass-rule": {"category": "basic", "validity-days": 1,
+                                                              "reasoning": {"effort": "low"}}}
+        raw = json.dumps(proto, sort_keys=True).encode()
+        cal = Path(td) / "cal"
+        cal.mkdir()
+        (cal / "protocol.json").write_bytes(raw)
+        (cal / "results.json").write_text(json.dumps({"protocol-sha256": hashlib.sha256(raw).hexdigest(),
+                                                      "execution-path-sha256": pins,
+                                                      "finished-at": "2026-12-05T10:00:00Z", "models": {}}))
+        return cal
+
+    def _args(self, cal, td):
+        return type("A", (), {"calibration": cal, "spend_ledger": Path(td) / "s.jsonl", "workspace": [], "tasks": [],
+                              "excluded": [], "actor": "a", "granted": "g", "provenance": "p", "per_task_cap": 0.5,
+                              "calls_limit": 1, "lead_model": "x-ai/lead-FAKE", "lead_input_per_mtok": 3.0, "lead_output_per_mtok": 15.0, "direct_max_tokens": 4000})()
+
+    def _copy(self, td):
+        d = Path(td) / "grok"
+        shutil.copytree(GROK, d, ignore=shutil.ignore_patterns("__pycache__", "calibration-tasks"))
+        return d, {n: hashlib.sha256((d / n).read_bytes()).hexdigest() for n in EXEC_PATH}
+
+    def test_matching_dicts_with_wrong_hashes_for_the_other_files_are_refused(self):
+        G = load("grok_run_policy_t14a", GROK / "openrouter_run_policy.py")
+        pins = {n: "b" * 64 for n in EXEC_PATH}
+        pins["openrouter_run_policy.py"] = hashlib.sha256((GROK / "openrouter_run_policy.py").read_bytes()).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            cal = self._cal(td, pins)
+            with mock.patch.object(G.OR, "live_prices", return_value={}):
+                with self.assertRaises(SystemExit) as cm:
+                    G.build(self._args(cal, td))
+        msg = str(cm.exception)
+        for n in EXEC_PATH:
+            if n != "openrouter_run_policy.py":
+                self.assertIn(n, msg)
+        self.assertNotIn("openrouter_run_policy.py,", msg)
+
+    def test_correct_pins_build_and_a_file_changed_after_verification_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            d, pins = self._copy(td)
+            G = load("grok_run_policy_t14b", d / "openrouter_run_policy.py")
+            cal = self._cal(td, pins)
+            with mock.patch.object(G.OR, "live_prices", return_value={}):
+                doc = G.build(self._args(cal, td))
+            # the operator's lead-direct profile is always present (Gate 5 baseline); no delegate qualified
+            self.assertEqual([x for x in doc["profiles"] if x["id"] != "lead-x-ai-lead-FAKE"], [])
+            for victim in ("sandbox_grade.py", "openrouter.py", "openrouter_run_policy.py"):
+                with self.subTest(changed=victim):
+                    orig = (d / victim).read_bytes()
+
+                    def tamper(ids, victim=victim):
+                        (d / victim).write_bytes(orig + b"\n# changed after the first verification\n")
+                        return {}
+                    try:
+                        with mock.patch.object(G.OR, "live_prices", side_effect=tamper):
+                            with self.assertRaises(SystemExit) as cm:
+                                G.build(self._args(cal, td))
+                        self.assertIn(victim, str(cm.exception))
+                        self.assertIn("changed since verification", str(cm.exception))
+                    finally:
+                        (d / victim).write_bytes(orig)
+
+    def test_openrouter_bytes_consumed_are_the_bytes_verified(self):
+        with tempfile.TemporaryDirectory() as td:
+            d, pins = self._copy(td)
+            G = load("grok_run_policy_t14c", d / "openrouter_run_policy.py")
+            (d / "openrouter.py").write_bytes((d / "openrouter.py").read_bytes() + b"\n# swapped after import\n")
+            pins2 = dict(pins, **{"openrouter.py": hashlib.sha256((d / "openrouter.py").read_bytes()).hexdigest()})
+            cal = self._cal(td, pins2)
+            with mock.patch.object(G.OR, "live_prices", return_value={}):
+                with self.assertRaises(SystemExit) as cm:
+                    G.build(self._args(cal, td))
+            self.assertIn("openrouter.py", str(cm.exception))
+
+    def test_provider_limit_must_be_established_before_any_paid_request(self):
+        C = load("cal_limit_t14", GROK / "openrouter_calibrate.py")
+
+        def boom():
+            raise OSError("no network")
+        bad = [boom, lambda: {"limit": None, "limit_remaining": None}, lambda: {"limit": float("nan"), "limit_remaining": 1.0},
+               lambda: {"limit": 5.0, "limit_remaining": 0}, lambda: {"limit": True, "limit_remaining": 1.0},
+               lambda: {"limit": "5", "limit_remaining": 1.0}, lambda: None]
+        for f in bad:
+            with self.subTest(f=f):
+                self.assertIsNotNone(C.provider_limit_problem(f))
+        self.assertIsNone(C.provider_limit_problem(lambda: {"limit": 5.0, "limit_remaining": 4.0}))
+        src = (GROK / "openrouter_calibrate.py").read_text()
+        body = src[src.index("def main("):]
+        i = body.index("provider_limit_problem(OR.key_status)")
+        for later in ("args.out.mkdir(", "OR.live_prices(args.models)", "f\"{model}:headroom\""):
+            self.assertLess(i, body.index(later), later)
+        self.assertIn('"--allow-no-provider-limit", action="store_true"', src)   # default: required (fail closed)
+
+
+class T15_CalibrationUsesTheOnePerUserSpendLedger(unittest.TestCase):
+    """BT4 follow-up: a paid calibration spends against this user's one spend ledger (openrouter.spend_ledger_path(),
+    the one dispatch.py --real-openrouter uses). Another --ledger path or a symlink is refused before any request;
+    without --ledger the per-user ledger is used. main() runs in-process with a verified-launch stub, the steps before
+    the ledger check stubbed, and openrouter.TEST_STATE_ROOT on a temporary directory."""
+
+    def _run(self, td, ledger_args):
+        C = load("cal_ledger_t15", GROK / "openrouter_calibrate.py")
+        C._VERIFIED = {"ok": True}
+        C.OR.TEST_STATE_ROOT = Path(td) / "state-root"
+        proto = json.loads((TASKS / "PROTOCOL-66.json").read_text())
+        tasks = [{"id": t["id"], "category": t["category"]} for t in proto["task-order"]]
+        calls = []
+
+        def stop(_ks):
+            calls.append("provider-limit")
+            return "stub: stop here"
+        argv = ["--models", "x-ai/grok-test", "--out", str(Path(td) / "o"), "--request-log", str(Path(td) / "r"),
+                *ledger_args]
+        with mock.patch.object(C, "load_protocol", return_value=(proto, "0" * 64)), \
+                mock.patch.object(C, "check_grader", return_value={}), \
+                mock.patch.object(C, "load_tasks", return_value=tasks), \
+                mock.patch.object(C.SG, "sandbox_status", return_value=(True, "")), \
+                mock.patch.object(C, "provider_limit_problem", stop), \
+                mock.patch("urllib.request.urlopen", lambda *a, **k: calls.append("urlopen")):
+            with self.assertRaises(SystemExit) as cm:
+                C.main(argv, launch={"protocol-sha256": "0" * 64, "sources": {}})
+        self.assertFalse((Path(td) / "o").exists())
+        return C, str(cm.exception), calls
+
+    def test_another_ledger_path_or_a_symlink_is_refused_before_any_request(self):
+        with tempfile.TemporaryDirectory() as td:
+            link = Path(td) / "link.jsonl"
+            link.symlink_to(Path(td) / "state-root" / "holdshort" / "grok" / "spend.jsonl")
+            for given, want in ((Path(td) / "other.jsonl", "one spend ledger per user"), (link, "symlink")):
+                with self.subTest(given=given.name):
+                    C, msg, calls = self._run(td, ["--ledger", str(given)])
+                    self.assertIn(want, msg)
+                    self.assertEqual(calls, [], "the provider check or a request ran before the ledger check")
+            self.assertFalse((Path(td) / "other.jsonl").exists())
+
+    def test_without_ledger_the_per_user_ledger_is_used(self):
+        with tempfile.TemporaryDirectory() as td:
+            C, msg, calls = self._run(td, [])
+            self.assertIn("stub: stop here", msg)   # past the ledger check, stopped at the (stubbed) provider check
+            self.assertEqual(calls, ["provider-limit"])
+            d = Path(td) / "state-root" / "holdshort" / "grok"
+            self.assertEqual(os.stat(d).st_mode & 0o777, 0o700)
+            C2, msg2, _ = self._run(td, ["--ledger", str(d / "spend.jsonl")])   # naming it explicitly is the same
+            self.assertIn("stub: stop here", msg2)
+
+    def test_the_calibration_passes_its_ledger_to_every_chat(self):
+        src = (GROK / "openrouter_calibrate.py").read_text()
+        self.assertEqual(src.count("OR.chat("), 1)
+        self.assertIn("OR.chat(body, prices[model], ledger=args.ledger,", src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

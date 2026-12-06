@@ -338,7 +338,9 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("FirstFailingGate:  Gate 2 (capabilities): no capability fingerprints in host policy", proc.stdout)
 
-    def test_grok_first_failing_gate_is_gate4_when_prices_or_allowances_are_missing(self):
+    def test_grok_first_failing_gate_is_gate3_when_prices_or_allowances_are_missing(self):
+        # GPT review of ebb68a1: this reported Gate 4 although Gate 3 (an acceptance contract and verification checks
+        # defined before start) was never established; without a task brief it cannot be, so Gate 3 is first
         grok = _load(GROK_ROUTE, "grok_route")
         base = self._template_policy()
         base["authorization"] = {"destinations": ["example"]}
@@ -356,14 +358,14 @@ class GenericHostSmoke(unittest.TestCase):
                 else:
                     policy["prices"] = {"grok-4": {"note": "not a real price list"}}
                 line = grok.first_failing_gate_line(policy)
-                self.assertIn("Gate 4 (affordability):", line)
-                self.assertNotIn("Gate 1 (permissions/privacy)", line)
-                self.assertNotIn("Gate 2 (capabilities)", line)
+                self.assertIn("Gate 3 (verification): no task brief", line)
+                self.assertNotIn("Gate 4", line)
                 proc = self._run_grok_route_with_policy(policy)
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                self.assertIn("FirstFailingGate:  Gate 4 (affordability):", proc.stdout)
+                self.assertIn("FirstFailingGate:  Gate 3 (verification): no task brief", proc.stdout)
+                self.assertIn(missing if missing == "prices" else "remaining allowances", proc.stdout)
 
-    def test_grok_first_failing_gate_not_evaluated_when_presence_checks_pass(self):
+    def test_grok_first_failing_gate_is_gate3_when_presence_checks_pass(self):
         grok = _load(GROK_ROUTE, "grok_route")
         policy = {
             "host": "grok",
@@ -378,8 +380,8 @@ class GenericHostSmoke(unittest.TestCase):
             }],
         }
         line = grok.first_failing_gate_line(policy)
-        self.assertIn("not evaluated", line)
-        self.assertIn("presence checks passed", line)
+        self.assertIn("Gate 3 (verification): no task brief", line)
+        self.assertIn("presence check only", line)
         assessment = grok.assess_policy(policy)
         self.assertEqual(assessment["route"], "blocked")
         self.assertFalse(assessment["candidates"][0]["eligible"])
@@ -438,6 +440,101 @@ class GenericHostSmoke(unittest.TestCase):
                 self.assertNotIn("Traceback", proc.stdout + proc.stderr)
                 self.assertIn(want, proc.stdout)
                 self.assertIn("Route:             blocked", proc.stdout)
+
+    def test_grok_policy_integer_limit_is_the_same_on_every_python(self):
+        # GPT review of ebb68a1: the 5000-digit case relied on Python's int/str limit, which 3.10.0-3.10.6 lack.
+        # With that limit switched off (as on those versions) the loader must still refuse, by its own digit cap.
+        grok = _load(GROK_ROUTE, "grok_route")
+        body = json.dumps(self._template_policy())[1:-1]
+        saved = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else None
+        try:
+            if saved is not None:
+                sys.set_int_max_str_digits(0)
+            with tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "p.json"
+                cap = getattr(grok, "POLICY_MAX_INT_DIGITS", 4300)
+                for digits, ok in ((cap, True), (cap + 1, False),
+                                   (5000, False)):
+                    for sign in ("", "-"):
+                        with self.subTest(digits=digits, sign=sign):
+                            path.write_text("{" + body + ', "n": ' + sign + "9" * digits + "}", encoding="utf-8")
+                            policy, err = grok.load_host_policy(path)
+                            if ok:
+                                self.assertIsNone(err)
+                                self.assertEqual(len(str(abs(policy["n"]))), digits)
+                            else:
+                                self.assertTrue(policy is None, f"a {digits}-digit integer was accepted")
+                                self.assertIn("unusable value", err)
+                                self.assertIn(f"{digits} digits", err)
+        finally:
+            if saved is not None:
+                sys.set_int_max_str_digits(saved)
+
+    def test_grok_policy_with_a_lone_surrogate_is_blocked_without_a_traceback(self):
+        # GPT review of #185 at b80b8e2: an escaped lone surrogate decodes, passed this loader, and later crashed
+        # whatever printed or hashed the policy as UTF-8 (here: a profile id printed in the closing line)
+        grok = _load(GROK_ROUTE, "grok_route")
+        policy = self._template_policy()
+        policy["authorization"] = {"destinations": ["example"]}
+        cases = {"value": dict(policy, notes="\ud800"),
+                 "profile-id": dict(policy, profiles=[{"id": "\ud800", "model": "grok-4"}]),
+                 "key": dict(policy, **{"\udfff": 1})}
+        for name, pol in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "p.json"
+                path.write_text(json.dumps(pol), encoding="utf-8")  # ensure_ascii: the file holds the escape
+                self.assertIn("\\ud", path.read_text(encoding="utf-8"))
+                loaded, err = grok.load_host_policy(path)
+                self.assertIsNone(loaded)
+                self.assertIn("lone surrogate", err)
+                proc = subprocess.run([sys.executable, str(GROK_ROUTE), "--policy", str(path)],
+                                      capture_output=True, text=True, timeout=60, encoding="utf-8", errors="replace")
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+                self.assertIn("lone surrogate", proc.stdout)
+                self.assertIn("Route:             blocked", proc.stdout)
+
+    def test_grok_policy_loader_boundaries(self):
+        # GPT review of ebb68a1 (coverage gaps): the exact size and depth limits, a non-object top level, and an
+        # unreadable file
+        grok = _load(GROK_ROUTE, "grok_route")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "p.json"
+            head = '{"host": "grok", "pad": "'
+            for size, ok in ((grok.POLICY_MAX_BYTES, True), (grok.POLICY_MAX_BYTES + 1, False)):
+                with self.subTest(size=size):
+                    path.write_bytes((head + "x" * (size - len(head) - 2) + '"}').encode("utf-8"))
+                    self.assertEqual(path.stat().st_size, size)
+                    policy, err = grok.load_host_policy(path)
+                    self.assertEqual(err is None, ok, err)
+                    if not ok:
+                        self.assertIn("exceeds", err)
+            for depth, ok in ((grok.POLICY_MAX_DEPTH, True), (grok.POLICY_MAX_DEPTH + 1, False)):
+                with self.subTest(depth=depth):  # the top-level object is level 1
+                    path.write_text('{"n": ' + "[" * (depth - 1) + "]" * (depth - 1) + "}", encoding="utf-8")
+                    policy, err = grok.load_host_policy(path)
+                    self.assertEqual(err is None, ok, err)
+                    if not ok:
+                        self.assertIn("too deeply nested", err)
+            for text in ("[]", '"grok"', "1", "null"):
+                with self.subTest(top=text):
+                    path.write_text(text, encoding="utf-8")
+                    policy, err = grok.load_host_policy(path)
+                    self.assertIsNone(policy)
+                    self.assertIn("must be a JSON object", err)
+            with self.subTest(case="unreadable"):
+                path.write_text('{"host": "grok"}', encoding="utf-8")
+                real = Path.read_text
+
+                def refuse(self_, *a, **k):
+                    if self_ == path:
+                        raise PermissionError(13, "Permission denied", str(path))
+                    return real(self_, *a, **k)
+                from unittest import mock
+                with mock.patch.object(Path, "read_text", refuse):
+                    policy, err = grok.load_host_policy(path)
+                self.assertIsNone(policy)
+                self.assertIn("unreadable", err)
 
     @unittest.skipUnless(LINUX, "normal-exit descendant cleanup is verified through the Linux subreaper")
     def test_grok_supervise_cleanup_on_exit_kills_a_background_child(self):

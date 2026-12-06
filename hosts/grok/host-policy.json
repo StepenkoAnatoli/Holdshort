@@ -7,14 +7,14 @@
       "provider": "xai",
       "route-via": "openrouter",
       "model": "x-ai/grok-4.20",
-      "notes": "Example only. A usable profile needs qualified-for, qualified-at, expires and evidence from a calibration, as openrouter_run_policy.py writes them."
+      "notes": "Example only. A usable profile also needs harness, revision, config-revision, qualified-for, qualified-at, expires, qualified-identity and evidence from a calibration, as openrouter_run_policy.py writes them."
     },
     {
       "id": "openrouter-x-ai-grok-4.7",
       "provider": "xai",
       "route-via": "openrouter",
       "model": "x-ai/grok-4.7",
-      "notes": "Example only. A usable profile needs qualified-for, qualified-at, expires and evidence from a calibration, as openrouter_run_policy.py writes them."
+      "notes": "Example only. A usable profile also needs harness, revision, config-revision, qualified-for, qualified-at, expires, qualified-identity and evidence from a calibration, as openrouter_run_policy.py writes them."
     }
   ],
   "isolation": {
