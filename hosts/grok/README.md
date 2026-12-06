@@ -59,8 +59,10 @@ supervision. It does not call the xAI API and does not perform live routing.
   limit), or a lone surrogate escape such as `"\ud800"`. At most 1 MiB + 1
   byte is ever read, whatever the file's size was a moment earlier.
 - Policy text that is printed (host, profile ids, notes, reasons) is shown with
-  every non-printable character escaped (`\n`, `\x1b`, `\u2028`, ...), so a
-  policy cannot start an output line of its own or forge a decision field.
+  every non-printable character escaped (`\n`, `\x1b`, `\u2028`, ...) and
+  every backslash doubled, so a policy cannot start an output line of its own
+  or forge a decision field, and a literal `\n` in the policy never reads as
+  an escaped newline.
 
 ## Notes
 

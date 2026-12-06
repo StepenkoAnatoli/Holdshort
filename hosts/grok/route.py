@@ -237,9 +237,11 @@ def assess_policy(policy: dict) -> dict:
 def shown(value: object) -> str:
     """A policy-controlled value as one inert line of text: every character that is not printable (newlines,
     tabs, terminal escape sequences, Unicode line or paragraph separators, format characters) is written as its
-    escape, so policy content can never start a line of its own or forge a decision field."""
+    escape, so policy content can never start a line of its own or forge a decision field. A backslash is
+    doubled, so a literal backslash-n in the policy never reads as an escaped newline."""
     text = str(value)
-    return "".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in text)
+    return "".join(ch if ch.isprintable() and ch != "\\" else ch.encode("unicode_escape").decode("ascii")
+                   for ch in text)
 
 
 def ineligible_closing_line(profile_ids: list[str]) -> str:

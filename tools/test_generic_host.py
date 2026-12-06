@@ -675,6 +675,14 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertNotIn("\x1b", proc.stdout)
         self.assertNotIn(" ", proc.stdout)
 
+    def test_grok_shown_escapes_backslash_so_escapes_are_unambiguous(self):
+        # break-test follow-up on ccfa8ef: a literal backslash-n in policy text printed exactly like an escaped newline
+        grok = _load(GROK_ROUTE, "grok_route")
+        self.assertEqual(grok.shown("a\nb"), "a\\nb")
+        self.assertEqual(grok.shown("a\\nb"), "a\\\\nb")
+        self.assertNotEqual(grok.shown("a\nb"), grok.shown("a\\nb"))
+        self.assertEqual(grok.shown("C:\\x"), "C:\\\\x")
+
 
 
 if __name__ == "__main__":
