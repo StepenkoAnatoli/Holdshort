@@ -1441,8 +1441,12 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         kill(2) on a group succeeds when it reaches any member, the child's own zombie included, so a member it may not
         signal (a setuid program the child started) ran on unseen, and an ESRCH answered by a sandbox read as nothing
         left (the break test of e7eff8b, H1 and H2 on the delta). /proc is read, while the child is still unreaped,
-        until the group holds no live process, for at most 10 s. A descendant that left the group (setsid or setpgid
-        of its own) is not reached: only a PID namespace or a cgroup bounds that.
+        until the child's session, not only its group, holds no live process, for at most 10 s: a descendant that left
+        the group with setpgid stays in the session, out of the kill's reach, and could come back into the group after
+        the scan had read it (setpgid takes no pid), so a scan of the group read it as empty with that process in it
+        (the break test of 71dbfc5, H1). A process of the session the kill did not reach is seen, wherever its group.
+        A descendant that left the session (setsid), which it cannot come back into, is neither reached nor seen: only
+        a PID namespace or a cgroup bounds that.
 
         An empty listing shows an empty group only where /proc shows every process of this case's PID namespace:
         /proc's NSpid for this process is its own pid alone (not another namespace's /proc), the proc mount on /proc
@@ -1549,7 +1553,7 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             with open("/proc/sys/kernel/ns_last_pid", "rb") as f:
                 return int(f.read())
 
-        def live_members(pgid):  # the group's live processes from /proc (a zombie is not one), and why may be short
+        def live_members(sid):  # the session's live processes from /proc (a zombie is not one), and why may be short
             try:
                 names = os.listdir("/proc")
             except OSError as e:
@@ -1560,14 +1564,14 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                     try:
                         with open(f"/proc/{name}/stat", "rb") as f:
                             stat = f.read()
-                        state, _, pgrp = stat[stat.rindex(b")") + 2:].split()[:3]
-                        pgrp = int(pgrp)
+                        state, _, _, session = stat[stat.rindex(b")") + 2:].split()[:4]
+                        session = int(session)
                         # a process whose main thread ended alone reads Z in its stat while another thread runs on:
                         # it is live while it has another thread (the break test of 3667ff0, H1)
-                        live = pgrp == pgid and (state not in (b"Z", b"X") or threads_left(name))
+                        live = session == sid and (state not in (b"Z", b"X") or threads_left(name))
                     except (FileNotFoundError, ProcessLookupError):  # gone meanwhile
                         continue
-                    except (OSError, ValueError, IndexError):  # refused, or no record: it may be one of the group's
+                    except (OSError, ValueError, IndexError):  # refused, or no record: it may be the session's
                         unreadable.append(int(name))
                         continue
                     if live:
@@ -1588,7 +1592,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             timed_out = None if in_time else subprocess.TimeoutExpired(argv, seconds)
             if not exited:
                 exited, _ = ended(child.pid, time.monotonic() + 10)  # bounded: after a refused kill it may never end
-            # still unreaped, so the group's id is the child's own; bounded, as a member may never end. A scan of /proc
+            # still unreaped, so the group's and the session's id is the child's own (the session is read, not only the
+            # group: see the docstring); bounded, as a member may never end. A scan of /proc
             # is not one snapshot: a member the kill could not reach could start a process the listing did not hold,
             # or take a freed pid between two reads of it, and end, so the scan read the group as empty while that
             # process ran (GPT's twenty-fourth review: a root fork-hopper, and a root member that reaped a zombie of
@@ -1608,20 +1613,20 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                     break
                 time.sleep(0.01)
             if blind:
-                left = f"{blind}, so its group cannot be shown empty"
+                left = f"{blind}, so its session cannot be shown empty"
             elif members:
-                left = f"its group still held live processes {members} after the kill"
+                left = f"its session still held live processes {members} after its group's kill"
             elif unknown:
-                left = f"{unknown}, so its group cannot be shown empty"
+                left = f"{unknown}, so its session cannot be shown empty"
             elif not settled:
-                left = ("processes kept starting in this PID namespace while its group was read, for 10 s, so its "
-                        "group cannot be shown empty")
+                left = ("processes kept starting in this PID namespace while its session was read, for 10 s, so its "
+                        "session cannot be shown empty")
             else:
                 left = None
             if left:
                 refused = f"{refused}; {left}" if refused else left
             if exited:
-                child.wait()  # reaped only now, after the group signal and the check that the group is empty
+                child.wait()  # reaped only now, after the group signal and the check that the session is empty
             return (None if timed_out else child.returncode), tail(child_out), tail(child_err), timed_out, refused
 
     # The positive control the filter's check needs. It shows only that this Python exposes pidfd_send_signal (the
@@ -2183,11 +2188,12 @@ class GroupIdReuse(unittest.TestCase):
         # with an errno, the probe ends as a refusal before seccomp would (marker, exit 1; the break test of c6aead8,
         # H4); under an outer seccomp notifier on it that is never answered, the probe stalls after its marker as
         # under a tracer (the break test of e7eff8b, H4).
-        # B3's own cleanup is a prerequisite too: when the control's or the probe's group is not shown empty after its
-        # kill (the kill refused, a live process left in the group, or a /proc that cannot show every process: another
-        # namespace's, mounted with hidepid, or refusing a process's stat), what that child left may run on, and B3
-        # skips, or fails with the variable (GPT's seventeenth and twentieth reviews; the break test of e7eff8b, H1
-        # and H2). The two checks above still apply to what the probe showed before its group was found not empty.
+        # B3's own cleanup is a prerequisite too: when the control's or the probe's session is not shown empty after
+        # its group's kill (the kill refused, a live process left in it, or a /proc that cannot show every process:
+        # another namespace's, mounted with hidepid, or refusing a process's stat), what that child left may run on,
+        # and B3 skips, or fails with the variable (GPT's seventeenth and twentieth reviews; the break test of
+        # e7eff8b, H1 and H2). The two checks above still apply to what the probe showed before its session was found
+        # not empty.
         probe = r.get("trap_probe") or {}
         went_through = (probe.get("marker"), probe.get("returncode")) == ("opened", 0)
         trapped_early = (probe.get("marker"), probe.get("returncode")) == ("", -int(signal.SIGSYS))
