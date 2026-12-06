@@ -835,6 +835,54 @@ class GptRound1Routing(Base):
             sys.set_int_max_str_digits(old)
 
 
+class SpecBrief(Base):
+    """Item 8 (conformance check of b80b8e2): a delegate decision emits the spec-v2 §10.1 Brief. Failed on b80b8e2."""
+
+    KEYS = {"objective", "acceptance", "sources", "permitted-effects", "non-goals", "isolation", "branch-hint",
+            "allowance", "attempts", "stop-triggers", "ownership", "nested-allowed", "max-nesting-depth"}
+
+    def test_s1_a_delegate_decision_carries_a_valid_section_10_1_brief_inside_the_binding(self):
+        b, p = read("brief-general.json"), read("policy-FAKE-full.json")
+        d = self.decide(b, p)
+        self.assertEqual(d["route"], "delegate")
+        sb = d["brief"]
+        self.assertLessEqual(self.KEYS, set(sb))
+        self.assertEqual(sb["objective"], b["objective"])
+        self.assertEqual(sb["acceptance"], {"checks": b["acceptanceChecks"]})
+        self.assertEqual((sb["sources"], sb["permitted-effects"]), (b["sources"], b["permittedEffects"]))
+        self.assertEqual(sb["non-goals"][:len(b["nonGoals"])], b["nonGoals"])
+        self.assertIn("no recursive delegation (nested-allowed: false)", sb["non-goals"])
+        self.assertEqual((sb["isolation"], sb["branch-hint"]), ("worktree+branch", "build/general-task"))
+        self.assertEqual(sb["allowance"]["cash"], d["all-in-bound-usd"])
+        self.assertEqual((sb["allowance"]["calls"], sb["allowance"]["deadline"]), (3, b["deadline"]))
+        self.assertEqual((sb["attempts"], sb["ownership"], sb["nested-allowed"], sb["max-nesting-depth"]),
+                         (1, "worker", False, 1))
+        self.assertTrue(sb["stop-triggers"] and all(isinstance(x, str) and x for x in sb["stop-triggers"]))
+        self.assertEqual(d["brief-fingerprint"], BR.sha256_of(sb))
+        # inside the binding: editing the Brief breaks the decision hash
+        self.assertEqual(d["decision-sha256"], BR.binding_hash(b, p, d))
+        forged = json.loads(json.dumps(d))
+        forged["brief"]["permitted-effects"].append("/etc/")
+        self.assertNotEqual(BR.binding_hash(b, p, forged), d["decision-sha256"])
+
+    def test_s2_route_prints_the_brief_and_writes_it_into_the_decision(self):
+        out = self.dir / "d.json"
+        p = self.route(FIX / "brief-read-only.json", decision_out=out)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        dec = json.loads(out.read_text(encoding="utf-8"))
+        printed = p.stdout.split("Brief (spec-v2 §10.1):\n", 1)[1].split("\nDecision written:", 1)[0]
+        self.assertEqual(json.loads(printed), dec["brief"])
+        self.assertEqual(dec["brief"]["isolation"], "directory")
+        self.assertEqual(dec["brief"]["permitted-effects"], [])
+
+    def test_s3_a_blocked_route_emits_no_brief(self):
+        d = self.decide(read("brief-risky-wipe.json"))
+        self.assertEqual(d["route"], "blocked")
+        self.assertNotIn("brief", d)
+        p = self.route(FIX / "brief-risky-wipe.json")
+        self.assertNotIn("Brief (spec-v2", p.stdout)
+
+
 class GptRound1(Dispatch):
     """GPT review round 1 of b80b8e2 (dispatch and mock side)."""
 

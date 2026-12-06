@@ -131,7 +131,17 @@ supervision. It does not call the xAI API and does not perform live routing.
   failing gate as `FirstFailingGate`. A malformed brief is blocked at Gate 1
   and exits 1; it is never replaced with a generic brief. `HumanGate` is
   `none` unless the brief carries `humanGate` with `requested-by: user` and a
-  source. A blocked route writes no decision. Without `--brief` the output is
+  source. A blocked route writes no decision. A delegate decision carries
+  the spec-v2 §10.1 Brief (objective, acceptance checks, sources,
+  permitted-effects, non-goals, isolation, branch-hint, allowance with the
+  all-in bound, the remaining calls and the deadline, `attempts: 1`,
+  stop-triggers, ownership `worker`, `nested-allowed: false`,
+  `max-nesting-depth: 1`) as `brief`, with `brief-fingerprint`, and prints
+  it after the gate walk. It is inside the bound decision, not beside it:
+  `decision-sha256` covers exactly what the worker is given, and the
+  dispatcher's comparison with a fresh decision refuses an edited Brief. The
+  Brief is validated before it is emitted (spec-v2 §14). The mock payload does
+  not carry the Brief yet. Without `--brief` the output is
   unchanged.
 - `python3 hosts/grok/mock_xai.py --log mock.jsonl --port-file port`, then
   `python3 hosts/grok/dispatch.py --brief … --policy … --decision /tmp/d.json
