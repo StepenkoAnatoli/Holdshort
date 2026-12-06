@@ -1089,12 +1089,15 @@ class GenericHostSmoke(unittest.TestCase):
     def test_grok_not_a_regular_file_result_survives_a_failing_close(self):
         # break-test of 38e7e6b: the "not a regular file" return (a directory swapped in after stat()) ran through the
         # finally, so a close that failed there (EIO) replaced it with "unreadable ... I/O error", the pattern 7dc39fb
-        # fixed for the would-block result. The result stands and the descriptor is closed exactly once.
+        # fixed for the would-block result. The result stands and the descriptor is closed exactly once. A real
+        # regular file is opened and fstat() reports a directory (GPT review of bcd711a, P3: Windows refuses to open a
+        # directory at all, so the test must not depend on that).
         import errno
+        import stat
+        import types
         from unittest import mock
         grok = _load(GROK_ROUTE, "grok_route")
         real_open, real_close, opened, closes = os.open, os.close, [], []
-        regular = Path.stat(GROK_ROUTE)
 
         def spy_open(*a, **k):
             fd = real_open(*a, **k)
@@ -1105,11 +1108,11 @@ class GenericHostSmoke(unittest.TestCase):
             closes.append(fd)
             real_close(fd)
             raise OSError(errno.EIO, "Input/output error")
-        with tempfile.TemporaryDirectory() as td:
-            directory = Path(td)
-            with mock.patch.object(Path, "stat", lambda self_, *a, **k: regular), \
-                    mock.patch.object(os, "open", spy_open), mock.patch.object(os, "close", failing_close):
-                policy, err = grok.load_host_policy(directory)
+        def directory_mode(fd):
+            return types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o755)
+        with mock.patch.object(os, "open", spy_open), mock.patch.object(os, "fstat", directory_mode), \
+                mock.patch.object(os, "close", failing_close):
+            policy, err = grok.load_host_policy(ROOT / "hosts" / "grok" / "host-policy.json")
         self.assertIsNone(policy)
         self.assertIn("host policy is not a regular file", err)
         self.assertEqual(closes, opened)
