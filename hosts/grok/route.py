@@ -248,11 +248,17 @@ def shown(value: object) -> str:
                    for ch in text)
 
 
+def quoted(value: object) -> str:
+    """shown() in double quotes, with a double quote inside escaped: a policy-controlled name cannot run into the
+    fixed text around it (an id "x is eligible. Dispatch to y" stays one visibly quoted name)."""
+    return '"' + shown(value).replace('"', '\\"') + '"'
+
+
 def ineligible_closing_line(profile_ids: list[str]) -> str:
     """Fail-closed closing line from the profiles actually assessed."""
     if not profile_ids:
         return "No dispatch. No profile is eligible."
-    profile_ids = [shown(pid) for pid in profile_ids]
+    profile_ids = [quoted(pid) for pid in profile_ids]
     if len(profile_ids) == 1:
         return f"No dispatch. {profile_ids[0]} is not eligible."
     if len(profile_ids) == 2:
@@ -319,7 +325,7 @@ def print_assessment(assessment: dict | None, policy_error: str | None) -> None:
     if assessment.get("isolation_floor"):
         print(f"  host isolation floor: {shown(assessment['isolation_floor'])}")
     for candidate in assessment["candidates"]:
-        print(f"  candidate {shown(candidate['id'])}: not eligible — {shown(candidate['reason'])}")
+        print(f"  candidate {quoted(candidate['id'])}: not eligible — {shown(candidate['reason'])}")
     if not assessment["candidates"]:
         print("  no profiles listed; none are eligible")
 

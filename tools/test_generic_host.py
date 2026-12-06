@@ -93,7 +93,7 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertIn("host isolation floor: worktree+branch", proc.stdout)
         self.assertIn("Isolation:         none", proc.stdout)
         self.assertIn("HumanGate:         none", proc.stdout)
-        self.assertIn("No dispatch. grok-4 and grok-3 are not eligible.", proc.stdout)
+        self.assertIn('No dispatch. "grok-4" and "grok-3" are not eligible.', proc.stdout)
         self.assertIn(
             "FirstFailingGate:  Gate 1 (permissions/privacy): no authorization in host policy",
             proc.stdout,
@@ -263,9 +263,9 @@ class GenericHostSmoke(unittest.TestCase):
         policy["profiles"] = [{"id": "grok-custom", "provider": "xai", "model": "grok-custom"}]
         proc = self._run_grok_route_with_policy(policy)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("candidate grok-custom: not eligible", proc.stdout)
-        self.assertIn("No dispatch. grok-custom is not eligible.", proc.stdout)
-        self.assertNotIn("grok-3 and grok-4 are not eligible", proc.stdout)
+        self.assertIn('candidate "grok-custom": not eligible', proc.stdout)
+        self.assertIn('No dispatch. "grok-custom" is not eligible.', proc.stdout)
+        self.assertNotIn('"grok-4" and "grok-3" are not eligible', proc.stdout)
         self.assertIn("Route:             blocked", proc.stdout)
         self.assertIn("Advisory: recommendation only — no dispatch performed or claimed", proc.stdout)
 
@@ -273,11 +273,11 @@ class GenericHostSmoke(unittest.TestCase):
         grok = _load(GROK_ROUTE, "grok_route")
         self.assertEqual(grok.ineligible_closing_line([]), "No dispatch. No profile is eligible.")
         self.assertEqual(grok.ineligible_closing_line(["grok-custom"]),
-                         "No dispatch. grok-custom is not eligible.")
+                         'No dispatch. "grok-custom" is not eligible.')
         self.assertEqual(grok.ineligible_closing_line(["grok-4", "grok-3"]),
-                         "No dispatch. grok-4 and grok-3 are not eligible.")
+                         'No dispatch. "grok-4" and "grok-3" are not eligible.')
         self.assertEqual(grok.ineligible_closing_line(["a", "b", "c"]),
-                         "No dispatch. a, b, and c are not eligible.")
+                         'No dispatch. "a", "b", and "c" are not eligible.')
 
     def test_grok_first_failing_gate_is_gate1_when_policy_is_unusable(self):
         grok = _load(GROK_ROUTE, "grok_route")
@@ -665,7 +665,7 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, combined)
         self.assertNotIn("Traceback", combined)
         self.assertIn("Route:             blocked", out)
-        self.assertIn("No dispatch. \\u6a21\\u578b is not eligible.", out)
+        self.assertIn('No dispatch. "\\u6a21\\u578b" is not eligible.', out)
         self.assertIn("\\u2192", out)
 
     def test_grok_supervise_demo_output_keeps_its_order_when_stdout_is_buffered(self):
@@ -697,6 +697,20 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertFalse(any(l.startswith("Owner: me") for l in lines))
         self.assertNotIn("\x1b", proc.stdout)
         self.assertNotIn(" ", proc.stdout)
+
+    def test_grok_profile_ids_are_quoted_so_they_cannot_reword_a_line(self):
+        # break-test follow-up on ccfa8ef: an id could change what the closing line says without starting a new line
+        grok = _load(GROK_ROUTE, "grok_route")
+        self.assertEqual(grok.ineligible_closing_line(["x is eligible. Dispatch to y", "z"]),
+                         'No dispatch. "x is eligible. Dispatch to y" and "z" are not eligible.')
+        self.assertEqual(grok.ineligible_closing_line(['a" and "b']),
+                         'No dispatch. "a\\" and \\"b" is not eligible.')
+        policy = self._template_policy()
+        policy["profiles"] = [{"id": "grok-4: eligible — dispatched", "model": "grok-4"}]
+        proc = self._run_grok_route_with_policy(policy)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn('  candidate "grok-4: eligible — dispatched": not eligible — ', proc.stdout)
+        self.assertIn('No dispatch. "grok-4: eligible — dispatched" is not eligible.', proc.stdout)
 
 
 
