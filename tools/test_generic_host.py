@@ -597,6 +597,32 @@ class GenericHostSmoke(unittest.TestCase):
                         pid = None
                 if pid and _proc_alive(pid):
                     os.kill(pid, signal.SIGKILL)
+    def test_grok_route_unstatable_policy_path_is_blocked_without_a_traceback(self):
+        # break-test of ccfa8ef: Path.is_file() re-raises OSErrors other than ENOENT/ENOTDIR/EBADF/ELOOP (here
+        # ENAMETOOLONG), so a traceback replaced the blocked decision block
+        proc = subprocess.run(
+            [sys.executable, str(GROK_ROUTE), "--policy", "p" * 300 + ".json"],
+            capture_output=True, text=True, timeout=60)
+        combined = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, combined)
+        self.assertNotIn("Traceback", combined)
+        self.assertIn("host policy unreadable", proc.stdout)
+        self.assertIn("Route:             blocked", proc.stdout)
+        self.assertIn("Execution blocker:", proc.stdout)
+        self.assertIn("No dispatch. No profile is eligible.", proc.stdout)
+
+    def test_grok_policy_loader_reports_a_stat_permission_error_as_unreadable(self):
+        # break-test of ccfa8ef: EACCES on a parent directory takes the same is_file() branch (as a non-root user)
+        grok = _load(GROK_ROUTE, "grok_route")
+        from unittest import mock
+
+        def denied(self_, *a, **k):
+            raise PermissionError(13, "Permission denied", str(self_))
+        with mock.patch.object(Path, "stat", denied):
+            policy, err = grok.load_host_policy(Path("some-dir") / "policy.json")
+        self.assertIsNone(policy)
+        self.assertIn("host policy unreadable", err)
+
 
 
 if __name__ == "__main__":
