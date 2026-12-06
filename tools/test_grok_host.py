@@ -1569,6 +1569,42 @@ class BreakTest3d215f8(IncompleteMock):
         self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
         self.assertNotIn("INCOMPLETE", p.stdout)
 
+    def test_h7_after_two_child_refusals_the_next_decision_is_refused_unused_not_burned(self):
+        # a refusal in the child exits 3 (by design: it is not a reply) and spends the watchdog's repair; the second
+        # made the task terminal, and the next valid dispatch for it in that state dir burned its decision and exited 8
+        # ("the child left no record"). Now it is refused before the reservation and its decision stays usable
+        D = TGH_load_dispatch()
+        route = D._load("grok_route", "route.py")
+        orig, pol = route.supervise, self.policy
+        good = pol.read_bytes()
+        refuse = {"on": True}
+
+        def wrapped(cmd, task_id, state, timeout=30):
+            if refuse["on"]:
+                pol.write_bytes(good + b"\n ")  # the child's file check fails: it refuses before sending
+            try:
+                return orig(cmd, task_id, state, timeout)
+            finally:
+                pol.write_bytes(good)
+        route.supervise = wrapped
+        st = self.dir / "st7"
+        got = []
+        for i, on in enumerate((True, True, False)):
+            refuse["on"] = on
+            b = json.loads((self.fix / "brief-general.json").read_text(encoding="utf-8"))
+            b["estimatedTokens"] = 1000 + i  # a fresh decision each time
+            bp = self.write(f"brief-h7-{i}.json", b)
+            dp = self.decision_for(bp)
+            argv = ["--brief", str(bp), "--policy", str(pol), "--decision", str(dp), "--base-url", self.mock.url,
+                    "--ledger", str(self.ledger), "--state-dir", str(st)]
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                rc = D.main(argv)
+            got.append((rc, bool(self.watchdog_state(st).get("terminal_reason"))))
+        self.assertEqual(got, [(3, False), (3, True), (3, True)], buf.getvalue())
+        self.assertIn("REFUSED: the supervisor has stopped task general-task", buf.getvalue())
+        p, _ = self.dispatch(bp, dp, state="st7-new")  # the third decision was never used
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
 
 def TGH_load_dispatch():
     spec = importlib.util.spec_from_file_location(f"grok_dispatch_bt_{time.monotonic_ns()}", DISPATCH)
