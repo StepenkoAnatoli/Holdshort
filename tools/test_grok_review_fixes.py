@@ -1387,5 +1387,68 @@ class BT187_BreakTestOfBfc09fa(Base):
         self.assertEqual(r["cost-micro"], r["worst-case-micro"])
 
 
+
+class GPT7_ReviewOfDa52177(Base):
+    """GPT review of da52177: a writable state root (F1); an OSError while settling after the send (F2)."""
+
+    def test_f1_a_group_or_world_writable_state_root_is_refused(self):
+        OR = load("openrouter.py")
+        OR.TEST_STATE_ROOT = self.state_root
+        for mode in (0o777, 0o775, 0o757):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(self.state_root, mode)
+                led, prob = OR.spend_ledger_problem()
+                self.assertIsNone(led)
+                self.assertIn("writable", prob or "")
+        os.chmod(self.state_root, 0o755)
+        led, prob = OR.spend_ledger_problem()
+        self.assertIsNotNone(led, f"control: a 0755 state root is fine ({prob})")
+
+    def test_f1_a_symlinked_state_root_is_refused(self):
+        OR = load("openrouter.py")
+        real = self.dir / "real-root"
+        real.mkdir(mode=0o700)
+        link = self.dir / "linked-root"
+        link.symlink_to(real)
+        OR.TEST_STATE_ROOT = link
+        led, prob = OR.spend_ledger_problem()
+        self.assertIsNone(led)
+        self.assertIn("symlink", prob or "")
+
+    def test_f1_the_real_home_path_checks_home_and_dot_local_too(self):
+        OR = load("openrouter.py")
+        OR.TEST_STATE_ROOT = None
+        home = self.dir / "home"
+        home.mkdir(mode=0o700)
+        OR._home = lambda: home
+        self.assertIsNone(OR.spend_ledger_problem()[1], "control: a fresh private home is fine")
+        for target, mode in ((home / ".local", 0o777), (home, 0o775)):
+            with self.subTest(str(target.name), mode=oct(mode)):
+                old = os.stat(target).st_mode
+                os.chmod(target, mode)
+                try:
+                    led, prob = OR.spend_ledger_problem()
+                finally:
+                    os.chmod(target, old)
+                self.assertIsNone(led)
+                self.assertIn("writable", prob or "")
+
+    def test_f2_an_oserror_while_settling_after_the_send_keeps_the_reply(self):
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Recorder(payload=reply()).factory
+        orig = OR.settle
+        OR.settle = lambda *a, **k: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+        try:
+            r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                        ledger=self.spend, request_log=self.log, kind="t", label="t")
+        except OSError:
+            self.fail("an OSError after the paid call escaped chat(): the reply would be lost")
+        finally:
+            OR.settle = orig
+        self.assertFalse(r["settled"])
+        self.assertIn("No space left", r["error"])
+        self.assertEqual(OR.content_of(r["response"]), OR.content_of(reply()))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
