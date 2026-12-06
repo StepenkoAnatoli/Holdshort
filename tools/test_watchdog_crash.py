@@ -1499,7 +1499,10 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         hidepid=invisible or hidepid=noaccess, a setuid-root sleeper the control left (as uid 1000) ran on and B3
         passed (GPT's twentieth review). And an empty scan counts only when no pid was given out in this namespace
         while it ran (ns_last_pid unchanged), else /proc is read again: a process started during the scan, or onto a
-        pid the scan had already read, was not seen (GPT's twenty-fourth review). The 10 s bound the retries, not one
+        pid the scan had already read, was not seen (GPT's twenty-fourth review). Read again, the session shows such a
+        process if it is still in it; one that has left it by then (setsid) is the limit above, as one that left before
+        the kill is. A read error is not retried away: the first one any scan met is kept to the end, so the session
+        cannot be shown empty (GPT's twenty-eighth review). The 10 s bound the retries, not one
         scan: the deadline is read between scans, so a scan that has started runs to its end (milliseconds here; with
         very many processes, longer), and the wait is at most 10 s and one scan. The counter is cyclic, so only a full
         cycle brings it back unchanged, or a process with CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE over this PID
@@ -1662,6 +1665,13 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             # The deadline bounds the retries: it is read between scans, so the wait is at most 10 s and one scan
             deadline = time.monotonic() + 10
             seen = set()  # every process seen live in the session after the kill: it counts while it lives
+            # The first read error any scan met (a process's record, the listing or the counter) is kept to the end: a
+            # later settled scan shows the session at its end, not what an earlier one could not read. A process whose
+            # record was refused, or one started while the counter could not be read, left the session before the next
+            # scan, and B3 passed (GPT's twenty-eighth review). A counter that moved is ordinary activity, not an
+            # error: the scan is read again, and a process started during it that has left the session by then
+            # (setsid) is the limit the docstring states, as one that left before the kill is
+            trouble = None
             while True:
                 # What a scan saw is kept whatever the counter's reads give: a failed read makes the scan unsettled,
                 # never empty. A failed second read discarded the live process the scan had just found, and once the
@@ -1679,6 +1689,7 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                     settled, counter = False, e
                 if counter is not None and unknown is None:
                     unknown = f"/proc/sys/kernel/ns_last_pid could not be read ({counter!r})"
+                trouble = trouble or unknown
                 if (not members and settled) or time.monotonic() >= deadline:
                     break
                 time.sleep(0.01)
@@ -1686,8 +1697,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 left = f"{blind}, so its session cannot be shown empty"
             elif members:
                 left = f"processes {members}, seen live in its session after its group's kill, were still live"
-            elif unknown:
-                left = f"{unknown}, so its session cannot be shown empty"
+            elif trouble:
+                left = f"{trouble}, so its session cannot be shown empty"
             elif not settled:
                 left = ("its last scan, at 10 s, found nothing live in its session, but this PID namespace gave out "
                         "a pid while it ran, so its session cannot be shown empty")
