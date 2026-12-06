@@ -1,0 +1,31 @@
+test_membership_operand_never_reaches_the_executor (tools.test_grading_sandbox.S32_StringBytesSubclassMembership.test_membership_operand_never_reaches_the_executor) ... FAIL
+test_positive_and_negative_membership_without_candidate_contains (tools.test_grading_sandbox.S32_StringBytesSubclassMembership.test_positive_and_negative_membership_without_candidate_contains) ... FAIL
+
+======================================================================
+FAIL: test_membership_operand_never_reaches_the_executor (tools.test_grading_sandbox.S32_StringBytesSubclassMembership.test_membership_operand_never_reaches_the_executor)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/red-r8-XKdz/tools/test_grading_sandbox.py", line 1154, in test_membership_operand_never_reaches_the_executor
+    self.assertEqual(r["outcome"], "pass", r["detail"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'pass'
+- model-failure
++ pass
+ : 1/1 tests not passed: test_t=error:RuntimeError
+
+======================================================================
+FAIL: test_positive_and_negative_membership_without_candidate_contains (tools.test_grading_sandbox.S32_StringBytesSubclassMembership.test_positive_and_negative_membership_without_candidate_contains)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/red-r8-XKdz/tools/test_grading_sandbox.py", line 1144, in test_positive_and_negative_membership_without_candidate_contains
+    self.assertEqual(r["outcome"], "pass", r["detail"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'pass'
+- model-failure
++ pass
+ : 4/4 tests not passed: test_bytearray=error:RuntimeError, test_bytes=error:RuntimeError, test_str=error:RuntimeError, test_zz_never_called=fail
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.184s
+
+FAILED (failures=2)
