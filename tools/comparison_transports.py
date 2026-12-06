@@ -115,10 +115,11 @@ AUTH_FIELDS = {"schema_version", "provider", "status", "endpoint", "manifest_sha
                "spend_allowance_usd", "max_calls", "approved_by", "approved_at", "expires_at", "notes"}
 # Optional: the owner's statement, written at run time and never committed, that this provider may receive a private
 # (held-out) task set because it does not train on API inputs. Its only value is "approved".
-# The owner's run-time approval, per profile, of an openrouter route that declares data_collection "allow"
-DATA_COLLECTION_FIELD = "data_collection_allowed"
 PRIVATE_SETS_FIELD = "private_task_sets"
 PRIVATE_SETS_APPROVED = "approved"
+# Optional, also written at run time and never committed: the profiles whose openrouter route declares
+# data_collection "allow" that the owner lets run (a list of distinct profile ids)
+DATA_COLLECTION_FIELD = "data_collection_allowed"
 OPTIONAL_AUTH_FIELDS = {PRIVATE_SETS_FIELD, DATA_COLLECTION_FIELD}
 COUNTERS = ua.COUNTER_FIELDS
 
