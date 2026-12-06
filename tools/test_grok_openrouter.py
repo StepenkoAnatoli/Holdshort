@@ -21,6 +21,7 @@ import importlib.util
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -223,6 +224,25 @@ class OpenRouterTransport(Base):
         self.assertLessEqual(self.OR.worst_case_micro(est, mt, PRICE), 80000)
         self.assertGreater(self.OR.worst_case_micro(est, mt + 1, PRICE), 80000)
 
+
+    def test_o9_a_ledger_reader_that_runs_first_creates_a_private_state_directory(self):
+        # a reader on a fresh machine made <state>/holdshort/grok 0755 (default mkdir mode under umask 022), and
+        # spend_ledger_problem() then refused it as "not private"
+        for name, first in (("spent_usd", lambda m: m.spent_usd(m.spend_ledger_path())),
+                            ("read_ledger", lambda m: m.read_ledger(m.spend_ledger_path())),
+                            ("request log", lambda m: m._log(m.state_dir() / m.REQUEST_LOG_NAME, {"x": 1}))):
+            with self.subTest(first=name):
+                m = load(f"grok_openrouter_o9_{name.replace(' ', '_')}", "openrouter.py")
+                m.TEST_STATE_ROOT = self.dir / f"fresh-{name.replace(' ', '-')}"
+                old = os.umask(0o022)
+                try:
+                    first(m)
+                finally:
+                    os.umask(old)
+                self.assertEqual(stat.S_IMODE(os.lstat(m.state_dir()).st_mode), 0o700)
+                path, prob = m.spend_ledger_problem()
+                self.assertIsNone(prob)
+                self.assertEqual(path, m.spend_ledger_path())
 
     def test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers(self):
         OR = self.OR

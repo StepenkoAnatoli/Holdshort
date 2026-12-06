@@ -294,6 +294,16 @@ def ensure_state_dir() -> Path:
     return d
 
 
+def ensure_parent(path: Path) -> None:
+    """Create the directory a ledger or log file lives in. This user's state directory is made only by
+    ensure_state_dir() (0700, owner and symlink checks), whichever ledger code runs first; any other
+    directory (a test's or an explicit path) is created 0700 too."""
+    if os.path.abspath(path.parent) == os.path.abspath(state_dir()):
+        ensure_state_dir()
+    else:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
 def own_file_problem(path: Path):
     """Why an existing per-user ledger file is unusable (a symlink, not a regular file, another owner), or None."""
     try:
@@ -360,7 +370,7 @@ def locked(ledger: Path):
         import fcntl
     except ImportError as exc:
         raise LedgerError("cross-process locking (fcntl.flock) is unavailable; real mode fails closed") from exc
-    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ensure_parent(ledger)
     fd = os.open(ledger.with_name(ledger.name + ".lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -595,7 +605,7 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
 
 
 def _log(path: Path, entry: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_parent(path)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry, sort_keys=True) + "\n")
