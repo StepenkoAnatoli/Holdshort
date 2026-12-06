@@ -244,6 +244,50 @@ class ClaudeTransport(Base):
         self.assertIn("prompt upper bound", r["contract-violation"])
         self.assertEqual(r["cost-micro"], self.worst())
 
+    def test_a5b_break_test_h1_http_client_errors_after_the_reservation_are_settled(self):
+        # break test of #192, H-1: IncompleteRead, BadStatusLine and LineTooLong are not OSError; they escaped chat()
+        # after reserve(), leaving the reservation unsettled and the child without a response
+        import http.client
+
+        class Stub:
+            def __init__(self, exc):
+                self.exc, self.calls = exc, 0
+
+            def open(self, req, timeout=None):
+                self.calls += 1
+                exc = self.exc
+
+                class R:
+                    status, headers = 200, {}
+
+                    def read(self, *a):
+                        if exc is None:
+                            return json.dumps(M.reply()).encode()
+                        raise exc
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *a):
+                        return False
+                return R()
+
+        for exc in (http.client.IncompleteRead(b""), http.client.BadStatusLine("x"), http.client.LineTooLong("header"), None):
+            with self.subTest(exc=type(exc).__name__):
+                stub, real = Stub(exc), self.CA.DA._HTTP_OPENER
+                self.CA.DA._HTTP_OPENER = stub
+                try:
+                    r = self.run_chat([{"body": M.reply()}])
+                finally:
+                    self.CA.DA._HTTP_OPENER = real
+                self.assertEqual(stub.calls, 1)
+                self.assertEqual(self.CA.read_ledger(self.ledger)[-1]["entry"], "settle")
+                if exc is None:  # control: the same stub with no error is an ordinary success
+                    self.assertTrue(r["ok"])
+                    continue
+                self.assertEqual((r["ok"], r["cost-micro"]), (False, r["worst-case-micro"]))
+                self.assertIn(type(exc).__name__, r["error"])
+
     def test_a6_refusals_before_any_reservation_or_request(self):
         os.environ.pop("ANTHROPIC_API_KEY")
         self.assert_refused_before_anything("ANTHROPIC_API_KEY (or Antropic_API) is not set")

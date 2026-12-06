@@ -36,6 +36,7 @@ written or passed anywhere but the adapter. Request logs carry "x-api-key: [REDA
 from __future__ import annotations
 
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
@@ -346,7 +347,8 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
         doc = fn.complete(pid, body["messages"][0]["content"])
     except DA.DispatchRefused as exc:  # HTTP, identity, cache or scope refusal: what was billed is unknown
         error = f"refused: {exc}"
-    except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as exc:
+        # http.client's IncompleteRead, BadStatusLine and LineTooLong are not OSError (break test of #192, H-1)
         error = f"{type(exc).__name__}: {exc}"
     finally:
         DA._HTTP_OPENER = opener
