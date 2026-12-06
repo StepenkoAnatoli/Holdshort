@@ -901,6 +901,20 @@ class BreakTest993(Base):
                 self.assertEqual(json.loads(printed), json.loads(out.read_text(encoding="utf-8"))["brief"])
                 self.assertTrue(all(" " <= ch <= "~" for ch in printed.replace("\n", "")), "printed Brief is printable ASCII")
 
+    def test_k2_a_profile_id_is_escaped_once_in_every_line(self):
+        # H2: run_brief wrapped ineligible_closing_line (which escapes each id since #184) in shown() again
+        for pid in ("mock-grok-FAKE\\x", "mock-grok-FAKE\nx", "mock-grok-FAKE\\nx"):
+            with self.subTest(pid=pid):
+                p = read("policy-FAKE-full.json")
+                p["profiles"][0]["id"] = pid
+                r = self.route(FIX / "brief-risky-wipe.json", policy=self.write("k2-policy.json", p))
+                once = BR.shown(pid)
+                walk = [x for x in r.stdout.splitlines() if x.startswith("  mock-grok-FAKE")]
+                close = [x for x in r.stdout.splitlines() if x.startswith("No dispatch.")]
+                self.assertEqual(len(walk), 1, r.stdout)
+                self.assertTrue(walk[0].startswith(f"  {once}: "), walk)
+                self.assertIn(f" {once} is not eligible" if r.stdout.count("lead-grok-FAKE") == 0 else f"{once} and", close[0])
+
 
 class GptRound2Routing(Base):
     """GPT review round 2 of 8173337 (routing side). Each test failed on 8173337."""
