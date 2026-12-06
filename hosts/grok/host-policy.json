@@ -21,5 +21,5 @@
     "capability": "worktree+branch"
   },
   "isolation_lower_bound": "worktree+branch",
-  "notes": "This file is a template only. route-via is a label: no code reads it, but like every policy byte it is covered by the decision hash. brief_route.py reads isolation.capability; isolation_lower_bound is read only by route.py without --brief, to print the host isolation floor. HumanGate comes from the task brief's humanGate, never from this policy."
+  "notes": "This file is a template only. route-via is a label: no code reads it, but like every value of the parsed policy it is covered by the decision hash. brief_route.py reads isolation.capability; isolation_lower_bound is read only by route.py without --brief, to print the host isolation floor. HumanGate comes from the task brief's humanGate, never from this policy."
 }

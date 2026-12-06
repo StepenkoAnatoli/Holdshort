@@ -175,7 +175,8 @@ class GenericHostSmoke(unittest.TestCase):
         # hosts/grok is parsed and each READ of these keys is collected: x.get/pop/setdefault("k"), x["k"]
         # (load) and "k" in x, with any quoting. Dict-literal keys are writes (route.py prints human_gate
         # "none"; the generator writes all three) and are not reads. Not covered: a key built at run time,
-        # getattr, iteration over the policy, and whole-policy hashing (the decision hash; tested below).
+        # getattr, dict.get(p, "k"), operator.itemgetter, match mapping patterns, iteration over the
+        # policy, readers outside hosts/grok, and whole-policy hashing (the decision hash; tested below).
         import ast
         keys = ("human_gate", "route-via", "isolation_lower_bound")
         grok = ROOT / "hosts" / "grok"
@@ -219,6 +220,14 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertIn("covered by the decision hash", readme)
         self.assertNotIn("it has no effect", readme)
         self.assertIn("decision hash", self._template_policy()["notes"])
+        # break test of 179eb20 (H1): the hash covers the policy's parsed values, not its bytes:
+        # the same policy reformatted and with its keys reordered gives the same decision hash
+        reformatted = json.loads(json.dumps(dict(reversed(list(full.items()))), indent=7))
+        self.assertEqual(br.binding_hash(brief, reformatted, base), base["decision-sha256"])
+        self.assertNotIn("every byte", readme)
+        self.assertNotIn("every policy byte", self._template_policy()["notes"])
+        self.assertIn("every value of the policy as parsed", readme)
+        self.assertIn("the sending child (mock and real) refuses a policy file whose sha256 differs", readme)
 
     def test_grok_price_fetches_never_carry_the_key(self):
         # break test of bf83038 (H3): the README says prices come from GET /models and
@@ -232,11 +241,39 @@ class GenericHostSmoke(unittest.TestCase):
             if path == "/models":
                 return {"data": [{"id": "x-ai/m", "pricing": {"prompt": "0.000002", "completion": "0.00001"}}]}
             return {"data": {"endpoints": [ep]}}
+        real_get_json = orm._get_json
         orm._get_json = fake_get_json
         orm.live_prices(["x-ai/m"])
         self.assertEqual(calls, [("/models", False), ("/models/x-ai/m/endpoints", False)])
+        # break test of 179eb20 (H4): and _get_json itself sends no Authorization header when auth=False.
+        # A dummy key is set so that a _get_json which ignored auth would add it; the real key is never read.
+        from unittest import mock
+        sent = []
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n):
+                return b"{}"
+
+        class _Opener:
+            def open(self, req, timeout):
+                sent.append((req.full_url, dict(req.header_items())))
+                return _Resp()
+        orm.OPENER_FACTORY = _Opener
+        with mock.patch.dict(os.environ, {orm.KEY_ENV: "dummy-not-a-key"}):
+            real_get_json("/models", auth=False)
+            real_get_json("/key", auth=True)
+        self.assertEqual([url for url, _ in sent], [orm.OPENROUTER_BASE + "/models", orm.OPENROUTER_BASE + "/key"])
+        self.assertNotIn("Authorization", sent[0][1])
+        self.assertEqual(sent[1][1].get("Authorization"), "Bearer dummy-not-a-key")
         readme = " ".join((ROOT / "hosts" / "grok" / "README.md").read_text(encoding="utf-8").split())
-        self.assertIn("headroom probe", readme)  # H5: the first prompt calibration sends
+        # H5 of bf83038 / H2 of 179eb20: for each model, the headroom probe is the first prompt
+        self.assertIn("for each model, the headroom probe first", readme)
 
     def test_grok_supervise_demo_runs_a_local_command_without_dispatching(self):
         proc = subprocess.run(
