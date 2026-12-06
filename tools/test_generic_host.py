@@ -512,14 +512,14 @@ class GenericHostSmoke(unittest.TestCase):
                     self.assertIn("must be a JSON object", err)
             with self.subTest(case="unreadable"):
                 path.write_text('{"host": "grok"}', encoding="utf-8")
-                real = Path.open
+                real = os.open
 
-                def refuse(self_, *a, **k):
-                    if self_ == path:
+                def refuse(file, *a, **k):  # the loader opens the policy with os.open (O_NONBLOCK)
+                    if Path(file) == path:
                         raise PermissionError(13, "Permission denied", str(path))
-                    return real(self_, *a, **k)
+                    return real(file, *a, **k)
                 from unittest import mock
-                with mock.patch.object(Path, "open", refuse):
+                with mock.patch.object(os, "open", refuse):
                     policy, err = grok.load_host_policy(path)
                 self.assertIsNone(policy)
                 self.assertIn("unreadable", err)
@@ -731,6 +731,31 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertEqual(grok.missing_host_inputs(filled), [])
         filled["profiles"] = [{"id": "grok-4", "evidence": {"run": None}, "qualified-for": [" "]}]
         self.assertEqual(grok.missing_host_inputs(filled), ["capability fingerprints"])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_grok_policy_swapped_for_a_fifo_after_the_check_does_not_hang(self):
+        # break-test follow-up on ccfa8ef: is_file() then open() is check-then-act; a FIFO there made open() wait for a
+        # writer forever. is_file() is forced True to stand in for the swap.
+        script = (
+            "import importlib.util, sys\n"
+            "from pathlib import Path\n"
+            "from unittest import mock\n"
+            "spec = importlib.util.spec_from_file_location('grok_route', sys.argv[1])\n"
+            "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+            "with mock.patch.object(Path, 'is_file', lambda self: True):\n"
+            "    policy, err = m.load_host_policy(Path(sys.argv[2]))\n"
+            "print(policy is None, err)\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            fifo = Path(td) / "policy.json"
+            os.mkfifo(fifo)
+            try:
+                proc = subprocess.run([sys.executable, "-c", script, str(GROK_ROUTE), str(fifo)],
+                                      capture_output=True, text=True, timeout=20)
+            except subprocess.TimeoutExpired:
+                self.fail("load_host_policy() blocked opening a FIFO")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(proc.stdout.startswith("True host policy is not a regular file"), proc.stdout + proc.stderr)
 
 
 

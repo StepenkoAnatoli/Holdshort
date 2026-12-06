@@ -57,7 +57,9 @@ supervision. It does not call the xAI API and does not perform live routing.
   process exits non-zero. So is one with a duplicate key, an integer over 4300
   digits (on every Python, including 3.10.0-3.10.6, which have no built-in
   limit), or a lone surrogate escape such as `"\ud800"`. At most 1 MiB + 1
-  byte is ever read, whatever the file's size was a moment earlier.
+  byte is ever read, whatever the file's size was a moment earlier, and the
+  open never waits: a path that is not a regular file when it is opened (a
+  FIFO swapped in after the check, say) is refused.
 - Policy text that is printed (host, profile ids, notes, reasons) is shown with
   every non-printable character escaped (`\n`, `\x1b`, `\u2028`, ...) and the
   backslash itself doubled, so a policy cannot start an output line of its

@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -163,7 +165,12 @@ def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
             f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path} ({size} bytes)"
         )
     try:
-        with path.open("rb") as fh:  # stat() above can be stale: never read past the bound
+        # O_NONBLOCK: if the path became a FIFO after the checks above, open() must not wait for a writer. The
+        # descriptor's own fstat() then decides whether this is a regular file.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as fh:  # stat() above can be stale: never read past the bound
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None, f"host policy is not a regular file: {path}"
             raw = fh.read(POLICY_MAX_BYTES + 1)
         if len(raw) > POLICY_MAX_BYTES:
             return None, f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path}"
