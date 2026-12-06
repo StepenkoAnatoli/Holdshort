@@ -399,22 +399,119 @@ test('Gate 1: no error message echoes a credential or part of one - a difficulty
     assert.match(r.stderr, /is not JSON: .*\(the text near it is not shown\)$/m);
     quiet(r, text);
   }
-  // H11: dispatch and status take a task id from the command line; --project-stop and --deviation are the lead's text
+  // H11: dispatch and status take a task id from the command line; --project-stop and --deviation are the lead's text. A
+  // credential-shaped word on the command line is refused before these checks (GPT review of #193, round 3: the test
+  // below), so each is checked here through the API, where it stands on its own, and through the command line with text
+  // that is no credential itself
   const ps = '{"redSuite":false,"gateOff":false,"researchGateFailing":false}';
   for (const [args, re] of [
-    [['dispatch', SECRET['anthropic-key'], 'cc-opus-high', '--project-stop', ps], /^route\.mjs: invalid task id \(shaped like a credential: anthropic-key, generic-sk-key\)$/m],
-    [['dispatch', `${TOK}=${'Zq'.repeat(8)}`, 'cc-opus-high', '--project-stop', ps], /^route\.mjs: invalid task id \[redacted: key-assignment\]$/m],
-    [['status', SECRET['anthropic-key']], /^route\.mjs: invalid task id \(shaped like a credential: anthropic-key, generic-sk-key\)$/m],
     [['outcome', writeJson(outcome({ 'task-id': `sk-${'ant-'}${'A'.repeat(19)}` }))], /^route\.mjs: invalid task id \(shaped like a credential: anthropic-key, generic-sk-key\)$/m],
-    [['dispatch', 'bt-5', SECRET['anthropic-key'], '--project-stop', ps], /^route\.mjs: unknown profile \[redacted: anthropic-key\]$/m],
-    [['dispatch', 'bt-5', 'cc-opus-high', '--project-stop', `api_${'key='}${'Zq'.repeat(6)}`], /^route\.mjs: --project-stop is not JSON \(.*\(the text near it is not shown\)\); expected/m],
-    [['dispatch', 'bt-5', 'cc-opus-high', '--project-stop', ps, '--deviation', `see ${SECRET['bearer-token']}`], /^route\.mjs: --deviation is shaped like a credential \(bearer-token\); it is written to the ledger as given, so nothing is written$/m]
+    [['dispatch', 'bt-5', 'cc-opus-high', '--project-stop', `{"redSuite": ${'Zq'.repeat(4)}x}`], /^route\.mjs: --project-stop is not JSON \(.*\(the text near it is not shown\)\); expected/m]
   ]) {
     const r = cli([...args, '--trace', trace]);
     assert.equal(r.code, 2, `${args[0]}: ${r.stderr}`);
     assert.match(r.stderr, re);
     quiet(r, args.join(' '));
   }
+  const api = { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW };
+  for (const [call, message] of [
+    [() => dispatch(SECRET['anthropic-key'], 'cc-opus-high', api), 'invalid task id (shaped like a credential: anthropic-key, generic-sk-key)'],
+    [() => dispatch(`${TOK}=${'Zq'.repeat(8)}`, 'cc-opus-high', api), 'invalid task id [redacted: key-assignment]'],
+    [() => status(SECRET['anthropic-key'], api), 'invalid task id (shaped like a credential: anthropic-key, generic-sk-key)'],
+    [() => dispatch('bt-5', SECRET['anthropic-key'], api), 'unknown profile [redacted: anthropic-key]'],
+    [() => dispatch('bt-5', 'cc-opus-high', { ...api, deviation: `see ${SECRET['bearer-token']}` }), '--deviation is shaped like a credential (bearer-token); it is written to the ledger as given, so nothing is written']
+  ]) assert.throws(call, { code: 2, message });
+});
+
+// GPT review of #193, round 3: a credential-shaped command-line word reached stderr through a file that could not be read
+// (its path, and Node's message, which repeats it). A word of the command line can be printed or written as given, so a
+// credential-shaped one is refused before anything is read; every line route.mjs prints is redacted, for text that comes
+// from elsewhere (the working directory); and an Outcome or a usage reading that holds a credential-shaped value is
+// refused, since its fields are written to the trace as given
+function filesUnder(dir) {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? filesUnder(join(dir, e.name)) : [join(dir, e.name)]));
+}
+const ARGV_REFUSED = /^route\.mjs: command-line argument \d+ is shaped like a credential \([a-z-, ]+\); an argument can be printed or written as given \(a path in a message, a task id, a --deviation reason\), so nothing is read or written\n$/;
+
+test('Gate 1: no line route.mjs prints or writes holds a credential-shaped command-line word, path or field - a file that cannot be read, an option name, a --trace folder, the working directory, an Outcome, a usage reading (GPT review of #193, round 3)', () => {
+  const clean = (r, name, dir) => {
+    assert.deepEqual(shapedLines(r.stdout + r.stderr), [], `${name}: printed`);
+    for (const f of filesUnder(dir)) assert.deepEqual(shapedLines(readFileSync(f, 'utf8')), [], `${name}: ${f}`);
+  };
+  // a credential-shaped word anywhere on the command line: refused first, nothing read or written
+  for (const w of [SECRET['anthropic-key'], `${TOK}=${'Zq'.repeat(8)}`]) {
+    const folder = join(tmp(), w);
+    for (const args of [
+      ['decide', w], ['decide', join(tmp(), `${w}.json`)], ['decide', writeJson(req()), '--policy', join(tmp(), `${w}.json`)],
+      ['outcome', join(tmp(), w)], ['usage', join(tmp(), w), '--now', NOW], ['status', 't-1', `--${w}`, 'x'], ['status', 't-1', `--${w}`],
+      ['dispatch', w, 'cc-opus-high', '--project-stop', CLEAR_JSON], ['dispatch', 't-1', w, '--project-stop', CLEAR_JSON],
+      ['dispatch', 't-1', 'cc-opus-high', '--project-stop', CLEAR_JSON, '--deviation', w], ['status', w], ['rate', '--now', NOW, '--trace', folder],
+      ['usage', '--now', NOW, '--trace', folder]
+    ]) {
+      const trace = tmp();
+      const r = cli(['--trace', trace, ...args]);
+      assert.equal(r.code, 2, `${args.join(' ')}: ${r.stdout}`);
+      assert.match(r.stderr, ARGV_REFUSED, args.join(' '));
+      clean(r, args.join(' '), trace);
+      assert.deepEqual(filesUnder(trace), [], `${args.join(' ')}: nothing written`);
+      assert.ok(!existsSync(folder), `${args.join(' ')}: no --trace folder made`);
+    }
+  }
+  // text that is no command-line word: a working directory whose name is credential-shaped is in every absolute path
+  // route.mjs prints, and in an unexpected error's message; each printed line is redacted, and a file that cannot be read
+  // is named with its error code, not Node's message (which repeats the path)
+  const cwd = join(tmp(), SECRET['anthropic-key']);
+  mkdirSync(cwd);
+  writeFileSync(join(cwd, 'afile'), '');
+  for (const [args, code, re] of [
+    [['decide', writeJson(req()), '--trace', 'trace', '--policy', 'missing.json'], 2, /^route\.mjs: cannot read policy \/.*\/\[redacted: anthropic-key\]\/missing\.json \(ENOENT\)$/m],
+    [['decide', 'missing.json', '--trace', 'trace', '--policy', POLICY_PATH], 2, /^route\.mjs: cannot read request missing\.json \(ENOENT\)$/m],
+    [['decide', writeJson(req()), '--trace', 'afile/trace', '--policy', POLICY_PATH], 1, /^route\.mjs: unexpected error: .*ENOTDIR.*\[redacted: anthropic-key\]/m],
+    [['rate', '--trace', 'trace', '--now', NOW, '--policy', POLICY_PATH], 0, /\/\[redacted: anthropic-key\]\/trace\/qualification-stats\.json regenerated/],
+    [['usage', '--trace', 'trace', '--now', NOW, '--policy', USAGE_POLICY_PATH], 0, /^no usage reading recorded in \/.*\/\[redacted: anthropic-key\]\/trace\/usage\.jsonl;/m]
+  ]) {
+    const r = spawnSync(process.execPath, [ROUTE, ...args], { encoding: 'utf8', cwd });
+    assert.equal(r.status, code, `${args.join(' ')}: ${r.stderr}`);
+    assert.match(r.stdout + r.stderr, re, args.join(' '));
+    clean(r, args.join(' '), join(cwd, 'trace'));
+  }
+  // an Outcome's fields are written to trace/outcomes/ as given: one that holds a credential-shaped value is refused
+  const trace = tmp();
+  const d = run(req({ taskId: 'oc-1' }), { traceDir: trace });
+  dispatch('oc-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+  const ledger = readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
+  const ev = outcome().evidence;
+  for (const [over, where] of [
+    [{ evidence: { ...ev, notes: SECRET['anthropic-key'] } }, 'anthropic-key, generic-sk-key at evidence.notes'],
+    [{ evidence: { ...ev, 'files-touched': [`${TOK}=${'Zq'.repeat(8)}`] } }, 'key-assignment at evidence.files-touched[0]'],
+    [{ evidence: { ...ev, checks: [{ ...ev.checks[0], 'output-ref': SECRET['bearer-token'] }] } }, 'bearer-token at evidence.checks[0].output-ref'],
+    [{ evidence: { ...ev, [PW]: `correct${'horsebatterystaple'}` } }, `key-assignment at evidence.${PW}`],
+    [{ [SECRET['openai-style-key']]: 'x' }, 'openai-style-key, generic-sk-key at <key>']
+  ]) {
+    const r = cli(['outcome', writeJson(outcome({ 'task-id': 'oc-1', 'original-brief-fingerprint': d.briefFingerprint, ...over })), '--trace', trace, '--now', NOW]);
+    assert.equal(r.code, 2, `${where}: ${r.stdout}`);
+    assert.equal(r.stderr, `route.mjs: credential-shaped value in the Outcome (${where}): its fields are written to the trace as given, so nothing is written (value not shown)\n`);
+    clean(r, where, trace);
+  }
+  assert.equal(readFileSync(join(trace, 'ledger.jsonl'), 'utf8'), ledger, 'no outcome record');
+  assert.ok(!existsSync(join(trace, 'outcomes')), 'no Outcome stored');
+  // a usage reading's note is written to usage.jsonl as given, and its values are printed in messages
+  const ut = tmp();
+  const windows = (five) => ({ five_hour: { utilization: five, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } });
+  for (const [raw, where] of [
+    [{ windows: windows(0.2), note: SECRET['anthropic-key'] }, 'anthropic-key, generic-sk-key at note'],
+    [{ windows: windows(SECRET['generic-sk-key']) }, 'generic-sk-key at windows.five_hour.utilization']
+  ]) {
+    const r = cli(['usage', writeJson(raw), '--trace', ut, '--now', NOW, '--policy', USAGE_POLICY_PATH]);
+    assert.equal(r.code, 2, `${where}: ${r.stdout}`);
+    assert.equal(r.stderr, `route.mjs: credential-shaped value in the usage reading (${where}): its fields are written to the trace and printed as given, so nothing is written (value not shown)\n`);
+    clean(r, where, ut);
+  }
+  assert.deepEqual(filesUnder(ut), [], 'no reading stored');
+  // a clean reading, Outcome and command line still record
+  assert.equal(cli(['usage', writeJson({ windows: windows(0.2), note: 'synthetic' }), '--trace', ut, '--now', NOW, '--policy', USAGE_POLICY_PATH]).code, 0);
+  assert.equal(cli(['outcome', writeJson(outcome({ 'task-id': 'oc-1', 'original-brief-fingerprint': d.briefFingerprint })), '--trace', trace, '--now', NOW]).code, 0);
 });
 
 test('Gate 3: a loaded frozen copy edited in memory is read structurally; the content decides, at every decision (break test of #193: H12)', () => {

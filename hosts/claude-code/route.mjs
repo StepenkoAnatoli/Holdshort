@@ -125,10 +125,12 @@ function jsonError(e) {
   const kept = String(e.message).replace(/'"'/g, 'a double quote').split('"')[0].replace(/[,\s]*(\.\.\.)?$/, '');
   return `${kept || 'a syntax error'} (the text near it is not shown)`;
 }
+// a file named on the command line or in the policy: a message names it redacted, with the error's code, never Node's
+// message, which repeats the path (GPT review of #193, round 3)
 function readJsonFile(path, what) {
   let text;
-  try { text = readFileSync(path, 'utf8'); } catch (e) { throw invalid(`cannot read ${what} ${path}: ${e.message}`); }
-  try { return JSON.parse(text); } catch (e) { throw invalid(`${what} ${path} is not JSON: ${jsonError(e)}`); }
+  try { text = readFileSync(path, 'utf8'); } catch (e) { throw invalid(`cannot read ${what} ${redactText(String(path))} (${e.code ?? 'unreadable'})`); }
+  try { return JSON.parse(text); } catch (e) { throw invalid(`${what} ${redactText(String(path))} is not JSON: ${jsonError(e)}`); }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -262,6 +264,9 @@ function redactDeep(v) {
   }
   return v;
 }
+
+// findings as a reason names them: the classes and where, never the value
+const findingsText = (found) => found.map((f) => `${f.classes.join(', ')} at ${f.path}`).join('; ');
 
 // Gate 1's findings for a request: secretFindings, and the Brief's branch hint, which is built from the unit and can be
 // credential-shaped when the unit is not (lower-cased, each run of other characters a '-': break test of #193: H4)
@@ -904,6 +909,10 @@ function normaliseReading(raw, cfg, ts) {
 }
 
 export function recordUsage(raw, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
+  // the reading's note is written to usage.jsonl as given and its values are printed in messages (GPT review of #193,
+  // round 3)
+  const found = secretFindings(raw);
+  if (found.length) throw invalid(`credential-shaped value in the usage reading (${findingsText(found)}): its fields are written to the trace and printed as given, so nothing is written (value not shown)`);
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
   const cfg = usageConfig(loadPolicy(policyPath));
   const readings = readUsage(traceDir);
@@ -1213,7 +1222,7 @@ function gate1(ctx, pr, id, kind) {
   // first, before any reason below names a value of the request: a brief never carries credentials, whatever data
   // classes it declares (gates.md Gate 1, SKILL.md); the classes and fields are named, never the value
   if (ctx.secrets.length) {
-    return `credential-shaped value in the request (${ctx.secrets.map((f) => `${f.classes.join(', ')} at ${f.path}`).join('; ')}): a brief never carries credentials; denied before any transmission to ${PROVIDER} (value not shown)`;
+    return `credential-shaped value in the request (${findingsText(ctx.secrets)}): a brief never carries credentials; denied before any transmission to ${PROVIDER} (value not shown)`;
   }
   for (const c of ctx.req.dataClasses) {
     if (a['data-classes-forbidden'].includes(c)) return `data class '${c}' is forbidden (${a['data-classes-forbidden'].join(', ')}); denied before any transmission to ${PROVIDER}`;
@@ -1788,6 +1797,9 @@ export function dispatch(taskId, profileId, { policyPath = DEFAULT_POLICY, trace
 export function recordOutcome(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
   validateOutcome(o);
   checkTaskId(o['task-id']);
+  // the Outcome is written to trace/outcomes/ as given (GPT review of #193, round 3)
+  const found = secretFindings(o);
+  if (found.length) throw invalid(`credential-shaped value in the Outcome (${findingsText(found)}): its fields are written to the trace as given, so nothing is written (value not shown)`);
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
   const policy = loadPolicy(policyPath);
   const ownerId = tupleId(o['owner-profile']);
@@ -2071,8 +2083,22 @@ function parseArgs(argv) {
   return { pos, opt };
 }
 
+// a word of the command line can be printed or written as given (a path in a message, a task id, a --deviation reason, an
+// option's name), so a credential-shaped one is refused before anything is read (GPT review of #193, round 3)
+function checkArgv(argv) {
+  argv.forEach((a, i) => {
+    const classes = secretClassesOf(String(a));
+    if (classes.length) throw invalid(`command-line argument ${i + 1} is shaped like a credential (${classes.join(', ')}); an argument can be printed or written as given (a path in a message, a task id, a --deviation reason), so nothing is read or written`);
+  });
+}
+// what route.mjs prints, each line redacted as check_secrets.py reads it: text that is no command-line word (a path built
+// from the working directory, a value read from a file) is printed without a credential-shaped span (round 3)
+const print = (stream, text) => stream.write(String(text).split('\n').map(redactText).join('\n'));
+
 export function main(argv = process.argv.slice(2)) {
+  const out = (text) => print(process.stdout, text);
   try {
+    checkArgv(argv);
     const { pos, opt } = parseArgs(argv);
     const unknown = Object.keys(opt).filter((k) => !['trace', 'policy', 'now', 'deviation', 'project-stop'].includes(k));
     if (unknown.length) throw invalid(`unknown option --${unknown[0]}`);
@@ -2080,42 +2106,45 @@ export function main(argv = process.argv.slice(2)) {
     const now = opt.now ?? new Date().toISOString();
     const [cmd, a, b] = pos;
     if (cmd === 'decide' && a) {
-      process.stdout.write(decide(readJsonFile(a, 'request'), base).text);
+      out(decide(readJsonFile(a, 'request'), base).text);
     } else if (cmd === 'dispatch' && a && b) {
       let projectStop = null;
       if (opt['project-stop'] !== undefined) {
         try { projectStop = JSON.parse(opt['project-stop']); } catch (e) { throw invalid(`--project-stop is not JSON (${jsonError(e)}); expected ${PROJECT_STOP_USAGE}`); }
       }
       const r = dispatch(a, b, { ...base, now, deviation: opt.deviation ?? null, projectStop });
-      process.stdout.write(`dispatch recorded: ${r['task-id']} seq ${r.seq} ${r.profile} (calls ${r.counters['calls-used']} / ${r.counters['calls-limit']}, repairs ${r.counters['repairs-used']} / ${r.counters['repairs-allowed']})\n${r.detail}\n`);
+      out(`dispatch recorded: ${r['task-id']} seq ${r.seq} ${r.profile} (calls ${r.counters['calls-used']} / ${r.counters['calls-limit']}, repairs ${r.counters['repairs-used']} / ${r.counters['repairs-allowed']})\n${r.detail}\n`);
     } else if (cmd === 'outcome' && a) {
       const r = recordOutcome(readJsonFile(a, 'outcome'), { ...base, now });
-      process.stdout.write(`outcome recorded: ${r['task-id']} seq ${r.seq} ${r.detail}\n`);
+      out(`outcome recorded: ${r['task-id']} seq ${r.seq} ${r.detail}\n`);
     } else if (cmd === 'status' && a) {
-      process.stdout.write(status(a, base).text);
+      out(status(a, base).text);
     } else if (cmd === 'rate') {
-      process.stdout.write(rate({ ...base, now }).text);
+      out(rate({ ...base, now }).text);
     } else if (cmd === 'usage' && a) {
       const r = recordUsage(readJsonFile(a, 'usage reading'), { ...base, now });
-      process.stdout.write(`usage reading recorded: ${r.ts} ${Object.entries(r.windows).map(([w, x]) => `${w} ${x.utilization} (resets ${x['resets-at']})`).join(', ')}\n`);
+      out(`usage reading recorded: ${r.ts} ${Object.entries(r.windows).map(([w, x]) => `${w} ${x.utilization} (resets ${x['resets-at']})`).join(', ')}\n`);
       // ts is the observation time staleness is measured from; the paste can come long after the event (SW-4)
-      if (opt.now === undefined) process.stderr.write(`route.mjs: note: no --now, so the reading's ts is the clock (${r.ts}); pass --now <the rate_limit_event's own timestamp>, because staleness is measured from ts\n`);
+      if (opt.now === undefined) print(process.stderr, `route.mjs: note: no --now, so the reading's ts is the clock (${r.ts}); pass --now <the rate_limit_event's own timestamp>, because staleness is measured from ts\n`);
     } else if (cmd === 'usage') {
-      process.stdout.write(usageSummary({ ...base, now }).text);
+      out(usageSummary({ ...base, now }).text);
     } else {
       throw invalid('usage: route.mjs decide <request.json> | dispatch <task-id> <profile-id> --project-stop <json> | outcome <outcome.json> | status <task-id> | rate | usage [<reading.json>]  [--trace <dir>] [--policy <file>] [--now <iso>] [--deviation <reason>]');
     }
     return 0;
   } catch (e) {
     if (e instanceof RouterError) {
-      process.stderr.write(`route.mjs: ${e.message}\n`);
+      print(process.stderr, `route.mjs: ${e.message}\n`);
       return e.code;
     }
     if (e?.code === 'EEXIST') {
-      process.stderr.write(`route.mjs: refusing to overwrite ${e.path}\n`);
+      print(process.stderr, `route.mjs: refusing to overwrite ${e.path}\n`);
       return 4;
     }
-    throw e;
+    // any other error is printed like every line, redacted (its message can carry a path), with the exit code an uncaught
+    // error has
+    print(process.stderr, `route.mjs: unexpected error: ${e?.stack ?? e}\n`);
+    return 1;
   }
 }
 
