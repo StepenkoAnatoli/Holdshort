@@ -22,7 +22,10 @@ opt-in OpenRouter real mode described below.
   reaches the ledger, the log or the response file; the exact key is also removed
   from a successful reply before it is returned or written).
   The watchdog `--timeout` defaults to, and
-  must be at least, 330 s (`chat()` waits up to 300 s for a reply). Redirects are
+  must be at least, 330 s (`chat()` waits up to 300 s for a reply; that is one
+  deadline for the whole call, not per socket read: at 300 s the call's sockets
+  are shut down, so a reply dripped slowly cannot outlast the watchdog, and the
+  call settles at its worst case). Redirects are
   never followed (the key stays on openrouter.ai). Every mock-mode check still applies. In
   addition, `max_tokens` is set so the worst case fits the decision's
   reservation, and the call is refused when that worst case plus the user's
@@ -192,8 +195,10 @@ opt-in OpenRouter real mode described below.
     resolved once and opened from `/` without following any symlink, so a
     symlinked ancestor swapped after the check cannot redirect a write.
     A header with no parsed block (unterminated, CRLF line ends), an END line
-    outside any block (content cut short) and a path given twice (no copy is
-    written) are listed as discarded, so the exit code is then 1.
+    outside any block (content cut short), a path given twice (no copy is
+    written) and a block that contains another FILE header (an unterminated
+    block that ran into the next file; neither file is written) are listed as
+    discarded, so the exit code is then 1.
 - **Real-run helpers (operator tools, not run by the regression gate):**
   - `openrouter_run_policy.py`: writes an untracked run policy outside the
     repo. It holds live prices (the dearest xAI endpoint as the bound, conditional

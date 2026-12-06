@@ -14,7 +14,8 @@ temporary file renamed over the name, so an existing inode (a hard link to a fil
 replaced, never truncated or written in place. The workspace path is resolved once and opened from "/" one
 component at a time with O_NOFOLLOW, so a symlinked ancestor swapped after the check cannot redirect a write.
 Everything else is listed as discarded: a header with no parsed block, an END line outside any block (content
-cut short), and a path given more than once (no copy is written). Exit 0 when at least one file was written and none was
+cut short), a path given more than once (no copy is written), and a block that contains another FILE header (an
+unterminated block that ran into the next file; neither is written). Exit 0 when at least one file was written and none was
 discarded, 1 otherwise.
 """
 from __future__ import annotations
@@ -94,6 +95,9 @@ def apply(brief: dict, reply: str) -> tuple[list[str], list[tuple[str, str]]]:
     for rel, body in blocks:
         if counts[rel] > 1:  # which copy is meant is ambiguous: none is written
             discarded.append((rel, "path given more than once in the reply"))
+            continue
+        if HEADER.search(body):  # an unterminated block ran into the next file: neither is written (GPT on 0ceffd8, P1)
+            discarded.append((rel, "block contains another FILE header (a block was not terminated)"))
             continue
         try:
             prob = path_problem(ws, rel, effects)
