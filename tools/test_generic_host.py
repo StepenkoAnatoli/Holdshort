@@ -645,6 +645,23 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertIn("No dispatch. \\u6a21\\u578b is not eligible.", out)
         self.assertIn("\\u2192", out)
 
+    def test_grok_supervise_demo_output_keeps_its_order_when_stdout_is_buffered(self):
+        # break-test of ccfa8ef: with a block-buffered stdout (a pipe, no PYTHONUNBUFFERED) the decision block and the
+        # demo header were still in the buffer when host_watchdog wrote, so its line came out before "Host policy:"
+        env = dict(os.environ)
+        env.pop("PYTHONUNBUFFERED", None)
+        proc = subprocess.run(
+            [sys.executable, str(GROK_ROUTE), "--supervise-demo"],
+            capture_output=True, text=True, timeout=60, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        out = proc.stdout
+        policy = out.index("Host policy:")
+        header = out.index("Supervise demo (local host_watchdog only; not a model dispatch)")
+        watchdog = out.index("host_watchdog: task grok-supervise-demo")
+        self.assertLess(policy, header, out)
+        self.assertLess(header, watchdog, out)
+        self.assertLess(watchdog, out.index("supervise rc=0"), out)
+
 
 
 if __name__ == "__main__":

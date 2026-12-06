@@ -52,6 +52,7 @@ def run_policy_check() -> int:
 
 def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30) -> int:
     """Run a bounded command under the local supervisor (no model call)."""
+    sys.stdout.flush()  # the supervisor writes to the same stdout: what was printed before it must come out first
     return subprocess.call(
         [
             sys.executable,
