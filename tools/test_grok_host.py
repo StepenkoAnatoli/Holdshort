@@ -937,6 +937,19 @@ class BreakTest993(Base):
         self.assertIn("REFUSED: PermissionError", out.getvalue())
         self.assertEqual(D.shown("a\\b\n\x1b"), BR.shown("a\\b\n\x1b"), "the same escaping as brief_route.shown()")
 
+    def test_k4_a_trailing_newline_in_task_id_is_refused_and_cannot_dodge_an_exclusion(self):
+        # H4b: TASK_ID.match with "$" accepted "general-task\n", which then slipped past excluded-tasks ["general-task"]
+        p = read("policy-FAKE-full.json")
+        p["authorization"]["scope"].update({"excluded-tasks": ["general-task"], "categories": ["general-coding"],
+                                            "allow-category-grants": True})
+        self.assertEqual(self.first_gate(read("brief-general.json"), p)[0], 1, "control: the plain id is excluded")
+        for tid in ("general-task\n", "general-task\r\n", "general-task "):
+            with self.subTest(task_id=tid):
+                b = read("brief-general.json")
+                b["taskId"] = tid
+                with self.assertRaises(BR.BriefError):
+                    BR.validate_brief(b)
+
 
 class GptRound2Routing(Base):
     """GPT review round 2 of 8173337 (routing side). Each test failed on 8173337."""

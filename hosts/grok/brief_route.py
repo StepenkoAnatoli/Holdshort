@@ -36,7 +36,8 @@ ISOLATION = ("none", "directory", "worktree+branch", "ephemeral-container")
 HUMAN_GATES = ("none", "review-before-dispatch", "review-before-merge", "approval-required")
 ALWAYS_FORBIDDEN = ("secrets", "vault-values", "local-only")
 DEFAULT_FINGERPRINT_MAX_AGE_DAYS = 30
-TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# fullmatch: "$" also matches before a trailing newline, and "task\n" then dodged excluded-tasks ["task"]
+TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 GATE_NAMES = {1: "permissions/privacy", 2: "capabilities", 3: "verification",
               4: "affordability", 5: "economics"}
 
@@ -183,7 +184,7 @@ def validate_brief(b) -> None:
     unknown = sorted(b.keys() - REQUIRED - OPTIONAL)
     if unknown:
         raise BriefError("brief has unknown fields (default deny): " + ", ".join(unknown))
-    if not isinstance(b["taskId"], str) or not TASK_ID.match(b["taskId"]):
+    if not isinstance(b["taskId"], str) or not TASK_ID.fullmatch(b["taskId"]):
         raise BriefError("taskId must match [A-Za-z0-9][A-Za-z0-9._-]*")
     for k in ("objective", "category", "workspace"):
         if not isinstance(b[k], str) or not b[k].strip():
