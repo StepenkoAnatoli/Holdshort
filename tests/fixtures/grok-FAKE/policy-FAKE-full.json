@@ -51,17 +51,47 @@
       "median-tokens": 2000
     }
   },
+  "verifiers": {
+    "unittest": {
+      "argv-prefix": [
+        "python3",
+        "-m",
+        "unittest"
+      ],
+      "expect": "exit 0",
+      "note": "FAKE: a check satisfies 'unittest' only when its argv starts with this prefix and it expects exit 0"
+    },
+    "summarize": {
+      "argv-prefix": [
+        "python3",
+        "scripts/summarize_csv.py"
+      ],
+      "expect": "exit 0",
+      "note": "FAKE: the read-only task's summary script"
+    }
+  },
   "profiles": [
     {
       "id": "mock-grok-FAKE",
       "provider": "xai",
       "model": "mock-grok-FAKE",
+      "harness": "FAKE-harness (loopback mock)",
+      "revision": "FAKE-rev-1",
+      "config-revision": "FAKE-tools-output-config-1",
       "qualified-for": [
         "general-coding",
         "read-only"
       ],
       "qualified-at": "2026-12-01",
       "expires": "2026-12-31",
+      "qualified-identity": {
+        "host-profile-id": "mock-grok-FAKE",
+        "harness": "FAKE-harness (loopback mock)",
+        "provider": "xai",
+        "model-id": "mock-grok-FAKE",
+        "revision": "FAKE-rev-1",
+        "config-revision": "FAKE-tools-output-config-1"
+      },
       "evidence": {
         "FAKE": "invented fingerprint for tests; no real qualification run"
       },
@@ -72,6 +102,12 @@
       "vision": false,
       "headroom-tested": 100000,
       "notes": "FAKE profile served only by the loopback mock"
+    },
+    {
+      "id": "lead-grok-FAKE",
+      "provider": "xai",
+      "model": "lead-grok-FAKE",
+      "notes": "FAKE lead-direct profile: priced so Gate 5 can compare delegates against direct; never dispatched"
     }
   ],
   "prices": {
@@ -79,6 +115,10 @@
     "mock-grok-FAKE": {
       "input-per-mtok": 1.0,
       "output-per-mtok": 2.0
+    },
+    "lead-grok-FAKE": {
+      "input-per-mtok": 5.0,
+      "output-per-mtok": 15.0
     }
   },
   "accounting": {
@@ -92,7 +132,9 @@
     "calls-used": 0
   },
   "economics": {
-    "delegate-overhead-usd": 0.001
+    "delegate-overhead-usd": 0.001,
+    "lead-direct-profile": "lead-grok-FAKE",
+    "direct-max-tokens": 4000
   },
   "fingerprint-max-age-days": 30,
   "human_gate": "none",
