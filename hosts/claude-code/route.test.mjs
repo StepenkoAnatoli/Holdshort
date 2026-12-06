@@ -4903,8 +4903,8 @@ test('README (G6): the head says the adapter is live in Holdshort hosts/claude-c
     'MoonAliza is the subject of the host packs, which read it from a clone; the adapter does not run there.'
   ]) assert.ok(head.includes(s), `the head paragraph lacks: ${s}`);
   assert.ok(!/MoonAliza build process/.test(readme.split('\n')[0]), 'the title no longer names MoonAliza as the host');
-  // the file table: the current revision (host-policy-8 since its ratification) and the revision-7 fixture row with its digest
-  assert.ok(readme.includes('Current revision: `host-policy-9`'));
+  // the file table: the current revision (host-policy-10 since its ratification) and the revision-6 fixture row with its digest
+  assert.ok(readme.includes('Current revision: `host-policy-10`'));
   const row = readme.split('\n').find((l) => l.startsWith('| `trace/policies/host-policy-6.json` |'));
   assert.ok(row, 'the fixture row');
   assert.ok(row.includes(`(sha256 \`${HP6_SHA256.slice(0, 8)}...\`)`) && row.includes('never edited'), row);
@@ -5691,7 +5691,7 @@ test('host-policy-9: rate on the committed trace prints the 5-2 cells under the 
 
 test('README: the host-policy-9 qualification table matches the live policy row for row (15 rows), qualified-for in policy order, headroom, the 5-2 grades', () => {
   const readme = readFileSync(join(HERE, 'README.md'), 'utf8');
-  const start = readme.indexOf('### The table (host-policy-9, the live policy)');
+  const start = readme.indexOf('### The table (host-policy-9, the live policy\'s profiles)');
   assert.ok(start >= 0 && start < readme.indexOf('### The table (host-policy-8'), 'the table, before revision 8\'s');
   const section = readme.slice(start, readme.indexOf('\n#', start + 1));
   const rows = section.split('\n').filter((l) => /^\| `cc-/.test(l)).map((l) => l.split('|').slice(1, -1).map((c) => c.trim()));
@@ -5748,7 +5748,7 @@ test('README: Fable re-bind on claude-fable-5-2 (host-policy-9) - the runs, 5-1 
   assert.ok(!/every (all-in )?bound (is|falls|is \$0\.20)|lowers every all-in bound/.test(`${flat} ${findings9}`), 'no claim that every bound falls by $0.20');
   const row = readme.split('\n').find((l) => l.startsWith('| `trace/policies/host-policy-8.json` |'));
   assert.ok(row && row.includes(`(sha256 \`${HP8_SHA256.slice(0, 8)}...\`)`) && row.includes('never edited'), row);
-  assert.ok(readme.split('\n').find((l) => l.startsWith('| `host-policy.json` |')).includes('Current revision: `host-policy-9`'));
+  assert.ok(readme.split('\n').find((l) => l.startsWith('| `host-policy.json` |')).includes('since `host-policy-9` the four fable profiles'));
   // GPT review of #158: the qualification table's intro states each profile's reviewer and qualified-at as a table checked
   // against the live policy, and says what earlier revisions gave only in the past tense
   const introStart = readme.indexOf('## Qualification table');
@@ -5885,4 +5885,47 @@ test('host-policy-10 contracts: what satisfies them - a plain argv starting with
     ['NODE_OPTIONS=x node --test', expect], ['npx node --test', expect], ['node --check', expect], ['node  --test-only', expect],
     ['node --test $(ls)', expect], ['red-first pin per finding', expect], ['node --test', 'exit 0'], ['node --test', `${expect} `]
   ]) assert.equal(pin({ command, expect: e }), 'blocked', `${command} / ${e}`);
+});
+
+test('README: Verification contracts (host-policy-10) - the old text match and why, the contract format, the contracts table matching the live policy, the uncontracted names and the four blocked categories, the frozen-copy rule, the routing consequence, J1-J5; the Gate 1 and Gate 3 rows; policy findings (host-policy-10); the fixture row; the current revision', () => {
+  const readme = readFileSync(join(HERE, 'README.md'), 'utf8');
+  const start = readme.indexOf('## Verification contracts (host-policy-10)');
+  assert.ok(start > readme.indexOf('### How the Fable re-bind was applied (host-policy-9)') && start < readme.indexOf('## Qualification table'), 'the section, after revision 9\'s');
+  const section = readme.slice(start, readme.indexOf('## Qualification table'));
+  const flat = section.replace(/\s+/g, ' ');
+  for (const s of [
+    '`{"command": "echo unittest", "expect": "done"}` satisfied `unittest`', 'character for character',
+    '`node --test || true`, `echo node --test`, `NODE_OPTIONS=x node --test`', '`<name> (no verification contract in the policy)`',
+    '`review`, `research-collect`, `docs-mechanical` and `pin-tests` block at Gate 3', '`host-policy-1` to `host-policy-9`',
+    'case-insensitive match of the name in a check\'s command or expect', 'decide exactly as under revision 9',
+    '(sha256 `82f58ce6...`)', 'becomes host-policy-11'
+  ]) assert.ok(flat.includes(s), `the section lacks: ${s}`);
+  // the contracts table: one row per contract (the two review names share one), each alternative and expect as the live policy has it
+  const rows = section.split('\n').filter((l) => /^\| (`|\|)/.test(l) && !l.startsWith('|---')).map((l) => l.split('|').slice(1, -1).map((c) => c.trim()));
+  const runners = HP10_TESTS.map((a) => a.join(' '));
+  const shown = [];
+  let name = null;
+  for (const [n, alts, expect] of rows) {
+    if (n) name = n;
+    if (alts === 'review contract') { for (const r of n.split(', ')) shown.push([r.replace(/`/g, ''), 'review']); continue; }
+    const argvs = alts === 'the three test runners' ? runners : alts.split(', ').map((a) => a.replace(/`/g, ''));
+    for (const a of argvs) shown.push([name.replace(/`/g, ''), a, expect.replace(/`/g, '')]);
+  }
+  const want = Object.entries(COMMITTED_POLICY['verification-contracts']).flatMap(([n, c]) => (c.kind === 'review' ? [[n, 'review']] : c['any-of'].map((x) => [n, x.argv.join(' '), x.expect])));
+  assert.deepEqual(shown.sort(), want.sort());
+  for (const n of HP10_UNCONTRACTED) assert.ok(flat.includes(`\`${n}\``), n);
+  const applied = section.slice(section.indexOf('### How host-policy-10 was applied'));
+  for (const j of ['J1', 'J2', 'J3', 'J4', 'J5']) assert.match(applied, new RegExp(`\\n- \\*\\*${j}\\.\\*\\*`), j);
+  // the enforcement rows
+  const rowOf = (head) => readme.split('\n').find((l) => l.startsWith(`| ${head} |`));
+  for (const s of ['denies every candidate at Gate 1 whatever data classes are declared', '`[redacted: <class>]`', '`inputs-sha256` is of that copy', 'A credential-shaped `taskId` or candidate id']) assert.ok(rowOf('Permissions, data classes, project stops').includes(s), s);
+  for (const s of ['**enforced** structurally (host-policy-10)', 'a name with no contract blocks Gate 3', '(`echo unittest` does not satisfy `unittest`)', 'keeps the archived text rule']) assert.ok(rowOf('Verification prerequisites').includes(s), s);
+  // the findings, before revision 9's; the fixture row; the current revision
+  const fStart = readme.indexOf('## Policy findings (host-policy-10)');
+  assert.ok(fStart >= 0 && fStart < readme.indexOf('## Policy findings (host-policy-9)'), 'the revision-10 findings come first');
+  const findings = readme.slice(fStart, readme.indexOf('## Policy findings (host-policy-9)')).replace(/\s+/g, ' ');
+  for (const s of ['`npm run typecheck --if-present`', 'An environment prefix satisfies nothing', 'The expect is matched exactly', 'has no alternative', 'Four categories block', 'The skill\'s text does not say it yet', '`policy source changed after freeze`']) assert.ok(findings.includes(s), s);
+  const row = readme.split('\n').find((l) => l.startsWith('| `trace/policies/host-policy-9.json` |'));
+  assert.ok(row && row.includes(`(sha256 \`${HP9_SHA256.slice(0, 8)}...\`)`) && row.includes('never edited') && row.includes('archived text rule'), row);
+  assert.ok(rowOf('`host-policy.json`').includes('Current revision: `host-policy-10`'));
 });
