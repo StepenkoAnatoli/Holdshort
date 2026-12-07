@@ -1690,6 +1690,36 @@ class GPTReviewBfd78ba(Dispatch):
         self.assertIn("brief unreadable", p.stdout)
         self.assertNotIn("brief missing", p.stdout)
 
+    def test_g4_the_decision_bytes_checked_are_the_bytes_written(self):
+        import contextlib
+        import io
+        from unittest import mock
+        R = _load(ROUTE, "grok_route_gpt_bfd_g4")
+        real = R._brief_module
+        policy, err = R.load_host_policy(self.policy)
+        self.assertIsNone(err)
+        brief = self.fix / "brief-general.json"
+        first = self.dir / "g4-first.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(R.run_brief(policy, brief, first), 0)
+        n = first.stat().st_size
+        self.assertTrue(first.read_bytes().endswith(b"}\n") and b"\r" not in first.read_bytes())
+        for bound, ok in ((n, True), (n - 1, False)):
+            with self.subTest(bound=bound):
+                def at(m_bound=bound):
+                    m = real()
+                    m.DECISION_MAX_BYTES = m_bound
+                    return m
+                target = self.dir / f"g4-{bound}.json"
+                with mock.patch.object(R, "_brief_module", at), contextlib.redirect_stdout(io.StringIO()):
+                    rc = R.run_brief(policy, brief, target)
+                self.assertEqual(rc, 0 if ok else 1)
+                if ok:
+                    self.assertEqual(target.read_bytes(), first.read_bytes())
+                else:
+                    self.assertFalse(target.exists())
+
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)

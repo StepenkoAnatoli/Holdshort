@@ -493,11 +493,12 @@ def run_brief(policy: dict, brief_path: Path, decision_out: Path | None) -> int:
     if dec["route"] == "blocked":
         print(ineligible_closing_line(list(dec["candidates"])))  # it escapes each id itself (shown once, not twice)
     elif decision_out is not None:
-        text = json.dumps(dec, indent=2, sort_keys=True) + "\n"
-        if len(text.encode("utf-8")) > br.DECISION_MAX_BYTES:  # dispatch.py would refuse to read it
+        # the bytes checked are the bytes written: write_text() would translate "\n" to "\r\n" on Windows
+        data = (json.dumps(dec, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        if len(data) > br.DECISION_MAX_BYTES:  # dispatch.py would refuse to read it
             print(f"  error: the decision exceeds {br.DECISION_MAX_BYTES} bytes; not written")
             return 1
-        decision_out.write_text(text, encoding="utf-8")
+        decision_out.write_bytes(data)
         print(f"Decision written: {decision_out}")
     return 0
 
