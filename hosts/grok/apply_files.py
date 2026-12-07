@@ -21,6 +21,8 @@ discarded, 1 otherwise.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -186,13 +188,41 @@ def write_nofollow(ws: Path, rel: str, data: bytes) -> None:
         os.close(fd)
 
 
+def manifest_problem(manifest_path: Path, decision: str, brief: dict, reply_bytes: bytes):
+    """Why the published reply is not the verified output of this decision and brief, or None (GPT review of 849d164,
+    F1). dispatch.py writes the manifest last, only for a verified dispatch, and removes it before every attempt."""
+    try:
+        man = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return f"manifest unreadable ({type(exc).__name__})"
+    if not isinstance(man, dict) or man.get("verified") is not True:
+        return "manifest does not mark a verified dispatch"
+    if man.get("decision-sha256") != decision:
+        return "manifest is for another decision"
+    spec = importlib.util.spec_from_file_location("grok_brief_route_af", Path(__file__).resolve().parent / "brief_route.py")
+    route = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(route)
+    if man.get("brief-sha256") != route.sha256_of(brief):
+        return "manifest is for another brief"
+    if man.get("content-sha256") != hashlib.sha256(reply_bytes).hexdigest():
+        return "the reply file is not the verified content (changed, or from another attempt)"
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--brief", type=Path, required=True)
-    ap.add_argument("--reply", type=Path, required=True)
+    ap.add_argument("--reply", type=Path, required=True, help="response-content.txt from dispatch.py --real-openrouter")
+    ap.add_argument("--manifest", type=Path, required=True, help="response-content.manifest.json from the same dispatch")
+    ap.add_argument("--decision", required=True, help="the decision-sha256 that dispatch sent")
     a = ap.parse_args()
     brief = json.loads(a.brief.read_text(encoding="utf-8"))
-    written, discarded = apply(brief, a.reply.read_text(encoding="utf-8"))
+    data = a.reply.read_bytes()
+    why = manifest_problem(a.manifest, a.decision, brief, data)
+    if why:
+        print(f"refused: {why}; nothing written")
+        return 2
+    written, discarded = apply(brief, data.decode("utf-8"))
     for w in written:
         print(f"written:   {w}")
     for rel, why in discarded:

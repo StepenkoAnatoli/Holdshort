@@ -15,8 +15,9 @@ It refuses, before any request leaves and before any process starts, unless:
     recorded before the send, so a failed send still consumes it). The mock takes the replay
     ledger from --ledger; real mode uses one per user (see REAL mode).
 The send runs as a child under hosts/grok/route.py supervise() (tools/host_watchdog.py
---cleanup-on-exit) and ignores proxy settings. Exit 0 sent, 3 refused, other non-zero
-the supervised send failed.
+--cleanup-on-exit) and ignores proxy settings. Exit 0 sent, 3 refused, 9 sent and settled but
+the content could not be published (the reply is kept in the private response.json), other non-zero
+the supervised send failed or the reply is not a verified completion.
 
 The child (--send-child) trusts nothing it is handed. The parent writes the payload, the price
 and a dispatch authorization into a fresh private directory (0700; files O_EXCL, 0600) and
@@ -69,6 +70,8 @@ SOURCE_MAX_BYTES = 64 * 1024
 MIN_COMPLETION_TOKENS = 2000
 MOCK_TIMEOUT_S = 30
 REFUSED = 3
+PUBLISH_FAILED = 9  # the call is settled and its reply kept in response.json, but the content could not be published
+OUTPUT_NAMES = ("response-content.txt", "response-content.UNVERIFIED.txt", "response-content.manifest.json")
 AUTH_SCHEMA = "holdshort-grok-dispatch-auth/1"
 AUTH_TTL_S = 600
 REPLAY_LEDGER_NAME = "decisions-used.txt"  # real mode: in openrouter.state_dir(), with .lock, .auth, .auth.lock
@@ -653,7 +656,7 @@ def main(argv=None) -> int:
         print("No request sent (the decision hash stays recorded as used).")
         return REFUSED
     if args.real_openrouter:
-        return report_real(args, rc, response)
+        return report_real(args, rc, response, dec)
     if rc != 0:
         print(f"Supervised send failed: rc={rc}")
         return rc
@@ -675,17 +678,56 @@ def completion_problem(reply) -> str | None:
     if reply.get("error") is not None:
         return "the reply carries an error"
     choices = reply.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        return "the reply has no completion choice"
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        return "the reply does not have exactly one completion choice"
     message = choices[0].get("message")
     if not isinstance(message, dict) or not isinstance(message.get("content"), str):
         return "the completion has no text content"
-    if choices[0].get("finish_reason") in ("length", "error", "content_filter"):
-        return f"the completion is incomplete (finish_reason {choices[0]['finish_reason']})"
+    reason = choices[0].get("finish_reason")
+    if reason != "stop":  # only a finished text answer: null, tool_calls, length or anything else is not (GPT on 849d164)
+        return f"the completion did not finish with stop (finish_reason {reason!r})"
     return None
 
 
-def report_real(args, rc: int, response: Path) -> int:
+def clear_outputs(state_dir: Path) -> None:
+    """Remove the previous attempt's published output, so a failed attempt never leaves an earlier verified one for
+    the applier (GPT review of 849d164, F1). Raises OSError if one cannot be removed."""
+    for name in OUTPUT_NAMES:
+        try:
+            os.unlink(state_dir / name)
+        except FileNotFoundError:
+            pass
+
+
+def _publish(state_dir: Path, items: list) -> None:
+    """Write each (name, bytes) as a new private file renamed over the name (never through a symlink or hard link:
+    break test of 4addb7d), in order, so the last item (the manifest) commits the set. On any failure every
+    temporary file and every name already published is removed, and the OSError is raised."""
+    tmps, done = [], []
+    try:
+        for name, data in items:
+            tmp = state_dir / f".{name}.{secrets.token_hex(8)}"
+            tmps.append(tmp)
+            _write_private(tmp, data)
+        for (name, _), tmp in zip(items, tmps):
+            os.replace(tmp, state_dir / name)
+            done.append(state_dir / name)
+    except OSError:
+        for p in tmps + done:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        raise
+
+
+def report_real(args, rc: int, response: Path, dec: dict | None = None) -> int:
+    try:
+        clear_outputs(args.state_dir)
+    except OSError as exc:
+        print(f"Earlier output could not be removed ({exc.strerror or exc}); nothing is published this time; the reply "
+              f"is kept in {response}")
+        return PUBLISH_FAILED
     try:
         r = json.loads(response.read_text(encoding="utf-8"))
         if not isinstance(r, dict):
@@ -702,14 +744,20 @@ def report_real(args, rc: int, response: Path) -> int:
     ok = (rc == 0 and r["status"] == 200 and r.get("identity-ok") is True and r.get("settled", True) is not False
           and incomplete is None)
     out = args.state_dir / ("response-content.txt" if ok else "response-content.UNVERIFIED.txt")
-    # a new private file renamed over the name: never written through a symlink or hard link (break test of 4addb7d)
-    tmp = out.with_name(f".{out.name}.{secrets.token_hex(8)}")
-    _write_private(tmp, content.encode("utf-8", "replace"))  # a lone surrogate never crashes the report (break test, H7)
+    data = content.encode("utf-8", "replace")  # a lone surrogate never crashes the report (break test, H7)
+    items = [(out.name, data)]
+    if ok:
+        # what the applier checks before writing anything: this decision, this brief, these exact bytes (F1)
+        manifest = {"verified": True, "decision-sha256": (dec or {}).get("decision-sha256"),
+                    "brief-sha256": (dec or {}).get("brief-sha256"), "attempt": response.parent.name,
+                    "content-sha256": hashlib.sha256(data).hexdigest()}
+        items.append(("response-content.manifest.json", json.dumps(manifest, sort_keys=True).encode("utf-8")))
+    published = True
     try:
-        os.replace(tmp, out)
-    except OSError as exc:
-        os.unlink(tmp)
-        print(f"Response content not written ({exc.strerror or exc}); it is in the response file")
+        _publish(args.state_dir, items)
+    except OSError as exc:  # after settlement: reported, never raised (GPT review of 849d164, F4)
+        published = False
+        print(f"Response content NOT published ({exc.strerror or exc}); the settled reply is kept in {response}")
         out = None
     print(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
           f"identity {'ok' if r.get('identity-ok') else 'NOT the requested model/provider'}, tokens {r['prompt-tokens']}+"
@@ -722,6 +770,8 @@ def report_real(args, rc: int, response: Path) -> int:
     if not ok:
         print("NOT an authorized successful dispatch (the call is settled as recorded in the spend ledger).")
         return rc or 5
+    if not published:
+        return PUBLISH_FAILED
     return 0
 
 

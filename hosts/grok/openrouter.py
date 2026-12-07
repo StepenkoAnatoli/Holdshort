@@ -976,6 +976,10 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
         with OPENER_FACTORY().open(req, timeout=timeout) as resp:
             status = resp.status
             data = resp.read(MAX_REPLY_BYTES + 1)
+            if time.monotonic() > call.at:
+                # complete only after the deadline (a late timer callback did not interrupt it): a timeout, not a
+                # reply (GPT review of 849d164, F3)
+                raise TimeoutError("overall deadline passed before the reply was complete")
             if len(data) > MAX_REPLY_BYTES:
                 raise ValueError(f"reply larger than {MAX_REPLY_BYTES} bytes")
             # read(n) returns a short prefix at an early EOF without raising: a body shorter than its Content-Length

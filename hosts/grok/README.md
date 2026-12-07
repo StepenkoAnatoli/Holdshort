@@ -17,8 +17,11 @@ opt-in OpenRouter real mode described below.
   fallbacks). Every request sends `plugins: [{"id": "web", "enabled": false}]`,
   so an account or organization default cannot add a web search the
   reservation does not cover; an admin's "Prevent overrides" setting on the
-  web plugin would defeat this, so check the OpenRouter plugin settings before
-  a live run (owner check). A model slug with a variant suffix (`:online`,
+  web plugin would defeat this. Other default plugins are not overridden: the
+  Alignment plugin (beta) can add instruction tokens and billed retries, and
+  OpenRouter does not document disabling it per request (an unknown field in
+  its entry is a 400). So before a live run, check that no plugin is enabled
+  by default at openrouter.ai/settings/plugins (owner check). A model slug with a variant suffix (`:online`,
   `:nitro`, any `:`) is refused. It needs a policy with `"FAKE": false` exactly (missing, null,
   true or a string is refused) whose authorization names destinations
   `openrouter` and `xai`, and `OPENROUTER_API_KEY` in the environment (read in
@@ -156,9 +159,18 @@ opt-in OpenRouter real mode described below.
       `reasoning.max_tokens` at or above `max_tokens` is refused.
     - A wrong-identity HTTP 200 is not a successful dispatch; its content goes
       to `response-content.UNVERIFIED.txt`. Neither is an HTTP 200 without a
-      usable completion: no choice, non-string content, an `error` in the
-      body, or `finish_reason` `length`, `error` or `content_filter`. The
-      settlement does not depend on this verdict.
+      usable completion: exactly one choice whose message content is a string
+      and whose `finish_reason` is `stop`, with no `error` in the body. The
+      settlement does not depend on this verdict. A reply that completes after
+      the overall deadline (a late timer) is a timeout, not a reply.
+    - Each report first removes the previous attempt's `response-content.txt`,
+      `response-content.UNVERIFIED.txt` and `response-content.manifest.json`,
+      so a failed attempt never leaves an earlier verified output behind. A
+      verified output is published with `response-content.manifest.json`
+      (decision, brief and content SHA-256, attempt), written last. If the
+      content cannot be published (a full disk, a failed rename), dispatch
+      exits 9 and names the private `response.json` that keeps the settled
+      reply.
   - **Exact task grants.** A policy grants specific tasks by default. A
     category-wide grant counts only with `"allow-category-grants": true` in
     the authorization scope.
@@ -202,7 +214,11 @@ opt-in OpenRouter real mode described below.
       Once the operator adds the lead's own evidence, a cheap lead with a high
       `--direct-max-tokens` blocks delegation at Gate 5, because the adapter
       never dispatches direct.
-  - `apply_files.py`: writes returned files only inside permitted effects.
+  - `apply_files.py --brief B --reply response-content.txt --manifest
+    response-content.manifest.json --decision <decision-sha256>`: writes
+    returned files only inside permitted effects, and only after the manifest
+    proves the reply is the verified output of that decision and brief, byte
+    for byte; otherwise it exits 2 and writes nothing.
 - **Mock is the default.** `--brief` routing walks Gates 1–5 against a task
   brief. Without `--real-openrouter`, `dispatch.py` sends one request, and only
   to `mock_xai.py` on 127.0.0.1. It refuses any base URL that is not
