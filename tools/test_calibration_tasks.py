@@ -1267,7 +1267,9 @@ class T18_ReplyContentThatIsNotText(unittest.TestCase):
     """Break test of d1e29df (#188 head), H8: a provider reply whose message content is not a string (a list of
     parts, an object, a number), or a 200 body that is not an object, crashed the paid run (AttributeError) instead
     of being recorded. It is an invalid-run attempt (a provider fault, never a model result), saved as its JSON.
-    GPT review of 324b5de: so is a malformed response with the right identity (it was read as an empty reply)."""
+    GPT review of 324b5de: so is a malformed response with the right identity (it was read as an empty reply).
+    GPT review of cb5576a: so is a 200 response that reports a provider error (OpenRouter's documented shapes: a
+    top-level error and no choices, or an error on the choice next to partial content, finish_reason "error")."""
 
     def _attempt(self, response, identity_ok=True):
         resp = {"status": 200, "error": None, "identity-ok": identity_ok, "model-reported": "m",
@@ -1327,6 +1329,102 @@ class T18_ReplyContentThatIsNotText(unittest.TestCase):
             with self.subTest(message=message):
                 empty = C._probe_record(r({"choices": [{"message": message}]}), "ANSWER=1")
                 self.assertEqual((empty["passed"], C.probe_problems(empty)), (False, []))
+
+    # GPT review of cb5576a, F1: OpenRouter reports an error during generation in a 200 response; the partial content
+    # beside it was graded (a pass or a model failure) and a probe with it could pass. The error shape is OpenRouter's
+    # documented ErrorResponse ({code, message, metadata}); the choice-level body is its documented example.
+    ERR = {"code": 502, "message": "Provider disconnected mid-stream",
+           "metadata": {"error_type": "provider_unavailable"}}
+    GOOD = "```python\ndef add(a, b):\n    return a + b\n```"
+    PROVIDER_ERRORS = {
+        "top-level error, no choices": {"id": "gen-1", "error": ERR},
+        "choice error, finish_reason error": {"choices": [{"message": {"role": "assistant", "content": GOOD},
+                                                           "finish_reason": "error", "error": ERR}]},
+        "finish_reason error alone": {"choices": [{"message": {"content": GOOD}, "finish_reason": "error"}]},
+        "choice error, finish_reason stop": {"choices": [{"message": {"content": GOOD}, "finish_reason": "stop",
+                                                          "error": ERR}]},
+        "top-level error beside choices": {"error": ERR, "choices": [{"message": {"content": GOOD},
+                                                                       "finish_reason": "stop"}]},
+        "an error that is not an object": {"error": "boom", "choices": [{"message": {"content": GOOD},
+                                                                         "finish_reason": "stop"}]},
+    }
+
+    def test_f1_a_provider_error_in_a_200_response_is_an_invalid_attempt(self):
+        for name, body in self.PROVIDER_ERRORS.items():
+            with self.subTest(body=name):
+                rec, saved = self._attempt(body)   # grade_files raises: nothing may be graded
+                self.assertEqual((rec["outcome"], rec["decided-by"]), ("invalid-run", None), rec)
+                self.assertIn("the provider reported an error in the response", rec["detail"])
+                self.assertIn("(a provider fault)", rec["detail"])
+                self.assertTrue(rec["response-error"], rec)
+                if "error" in body and isinstance(body["error"], dict) or "choice error" in name:
+                    self.assertIn("Provider disconnected mid-stream", rec["detail"])
+                self.assertEqual(saved, json.dumps(body, sort_keys=True).encode())   # error and partial content kept
+        # unchanged: a reply cut at max_tokens is the model's (an empty reply is never graded), and "error": null is
+        # no error
+        for body in ({"choices": [{"message": {"content": ""}, "finish_reason": "length"}]},
+                     {"error": None, "choices": [{"message": {"content": None}, "finish_reason": "stop",
+                                                  "error": None}]}):
+            with self.subTest(body=body):
+                rec, saved = self._attempt(body)
+                self.assertEqual((rec["outcome"], rec["decided-by"], rec["response-error"], saved),
+                                 ("model-failure", "none", None, b""), rec)
+
+    def test_f1_a_headroom_probe_with_a_provider_error_is_invalid_even_if_its_text_matches(self):
+        def r(body):
+            return {"status": 200, "error": None, "identity-ok": True, "model-reported": "m", "provider-reported": "p",
+                    "response": body, "prompt-tokens": 1, "completion-tokens": 1, "reasoning-tokens": 0,
+                    "cost-usd": 0.0, "cost-source": "stub"}
+        for name, body in self.PROVIDER_ERRORS.items():
+            body = json.loads(json.dumps(body).replace(json.dumps(self.GOOD)[1:-1], "ANSWER=1"))
+            with self.subTest(body=name):
+                probe = C._probe_record(r(body), "ANSWER=1")
+                problems = C.probe_problems(probe)
+                self.assertTrue(any(p.startswith("provider error in the response: ") for p in problems), problems)
+        ok = C._probe_record(r({"error": None, "choices": [{"message": {"content": "ANSWER=1"},
+                                                            "finish_reason": "stop"}]}), "ANSWER=1")
+        self.assertEqual((ok["passed"], C.probe_problems(ok)), (True, []))
+
+    def test_f1_through_the_real_transport_with_an_offline_provider_stub(self):
+        """The whole attempt path offline: openrouter.chat() parses the documented 200 body from a stub transport
+        (no network; a dummy key value; the spend ledger under a temporary state root), and the attempt is invalid."""
+        D = load("cal_provider_error_t18", GROK / "openrouter_calibrate.py")
+        body = {"id": "gen-1", "model": "x-ai/grok-test", "provider": "xAI",
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.0001},
+                "choices": [{"message": {"role": "assistant", "content": self.GOOD}, "finish_reason": "error",
+                             "error": self.ERR}]}
+        sent = []
+
+        class Response:
+            status = 200
+
+            def read(self, n=-1):
+                return json.dumps(body).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        class Transport:
+            def open(self, req, timeout=None):
+                sent.append(req.full_url)
+                return Response()
+        with tempfile.TemporaryDirectory() as td:
+            D.OR.TEST_STATE_ROOT = Path(td) / "state-root"
+            D.OR.OPENER_FACTORY = Transport
+            args = mock.Mock(max_tokens=100, ledger=D.OR.spend_ledger_path(), request_log=Path(td) / "requests.jsonl",
+                             stop_at=1.0)
+            t = {"id": "probe_one", "category": "basic", "v2": True, "tests": TESTS6, "prompt": "p"}
+            with mock.patch.dict(os.environ, {D.OR.KEY_ENV: "test-dummy-value-not-a-credential"}), \
+                    mock.patch.object(D, "grade_files", side_effect=AssertionError("graded")):
+                rec = D._attempt("x-ai/grok-test", t, args, {"x-ai/grok-test": {"input-per-mtok": 1.0,
+                                                                               "output-per-mtok": 1.0}},
+                                 "x-ai/grok-test:probe_one", Path(td) / "out")
+        self.assertEqual(sent, [D.OR.OPENROUTER_BASE + "/chat/completions"])
+        self.assertEqual((rec["outcome"], rec["identity-ok"], rec["finish-reason"]), ("invalid-run", True, "error"))
+        self.assertIn("Provider disconnected mid-stream", rec["detail"])
 
     def test_h8_a_headroom_probe_whose_content_is_not_text_is_invalid_not_failed(self):
         def r(content):

@@ -381,13 +381,48 @@ def _reply_content(r):
     return ("" if content is None else content), None
 
 
+def _first_choice(body) -> dict:
+    """The response's first choice when it is an object, else {}."""
+    choices = body.get("choices") if isinstance(body, dict) else None
+    return choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+
+
+def _error_text(e) -> str:
+    """A short description of a provider error object: its code, message, metadata error_type and provider_code,
+    each only when it is a number or text (never str() of a nested value)."""
+    if not isinstance(e, dict):
+        return f"({type(e).__name__})"
+    meta = e.get("metadata") if isinstance(e.get("metadata"), dict) else {}
+    parts = [f"{k}={v!r}"[:200] for k, v in (("code", e.get("code")), ("message", e.get("message")),
+                                             ("error_type", meta.get("error_type")),
+                                             ("provider_code", meta.get("provider_code")))
+             if isinstance(v, (int, float, str)) and not isinstance(v, bool)]
+    return "(" + ", ".join(parts) + ")" if parts else "(no code or message)"
+
+
+def _provider_error(r) -> str | None:
+    """The provider error an HTTP 200 response reports, as short text, or None. GPT review of cb5576a: OpenRouter
+    reports an error during generation in a 200 response, as a top-level error object (with no choices) or on the
+    choice, next to any partial content, with finish_reason "error". Such a reply is a provider fault: never graded
+    (partial content is not the model's answer) and never read as a model failure."""
+    body = r["response"]
+    if not isinstance(body, dict):
+        return None
+    first = _first_choice(body)
+    for where, e in (("response", body.get("error")), ("choice", first.get("error"))):
+        if e is not None:
+            return f"{where} error {_error_text(e)}"
+    if first.get("finish_reason") == "error":
+        return "finish_reason error"
+    return None
+
+
 def _rec(r, extra: dict) -> dict:
     # break test of d1e29df, H8: a 200 body that is not an object, or choices that are not a list of objects,
     # crashed the run here; the finish reason is then None
-    choices = r["response"].get("choices") if isinstance(r["response"], dict) else None
-    first = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    first = _first_choice(r["response"])
     return {**extra, "http-status": r["status"], "error": r["error"], "identity-ok": r.get("identity-ok"),
-            "finish-reason": first.get("finish_reason"),
+            "finish-reason": first.get("finish_reason"), "response-error": _provider_error(r),
             **{k: r[k] for k in ("model-reported", "provider-reported", "prompt-tokens", "completion-tokens",
                                  "reasoning-tokens", "cost-usd", "cost-source")}}
 
@@ -429,7 +464,8 @@ def check_grader(protocol: dict, sources: dict | None = None) -> dict:
 def _probe_record(r, want: str) -> dict:
     """The headroom probe's record: passed when the reply's last line is `want`. Break test of d1e29df, H8: a reply
     content that is not text is flagged (content-not-text), so probe_problems makes the probe invalid, not failed.
-    GPT review of 324b5de: so is a malformed response (response-malformed: why)."""
+    GPT review of 324b5de: so is a malformed response (response-malformed: why), and (GPT review of cb5576a) a
+    provider error reported in the response (response-error, set by _rec)."""
     content, malformed = _reply_content(r)
     text = content.strip() if isinstance(content, str) else ""
     got = text.splitlines()[-1].strip() if text else ""
@@ -440,7 +476,8 @@ def _probe_record(r, want: str) -> dict:
 def probe_problems(probe: dict | None) -> list[str]:
     """Why a headroom-probe record is not a valid model result (F-06): HTTP status other than 200, a provider
     error, a missing response, a wrong / unknown reported identity, (break test of d1e29df, H8) a reply content
-    that is not text or (GPT review of 324b5de) a malformed response. Empty when the probe is valid."""
+    that is not text, (GPT review of 324b5de) a malformed response or (GPT review of cb5576a) a provider error
+    reported in a 200 response. Empty when the probe is valid."""
     if probe is None:
         return []
     out = []
@@ -456,6 +493,8 @@ def probe_problems(probe: dict | None) -> list[str]:
         out.append("reply content that is not text")
     if probe.get("response-malformed"):
         out.append(f"malformed response ({str(probe['response-malformed'])[:80]})")
+    if probe.get("response-error"):
+        out.append(f"provider error in the response: {str(probe['response-error'])[:300]}")
     return out
 
 
@@ -569,20 +608,26 @@ def _attempt(model, t, args, prices, label, out_dir):
     r = call(model, [{"role": "system", "content": system_for(t)}, {"role": "user", "content": user_message(t)}],
              args.max_tokens, args, label, prices)
     content, malformed = _reply_content(r)
+    perr = _provider_error(r)
     text = content if isinstance(content, str) else ""
     reply_path = out_dir / "replies" / model.replace("/", "_") / (label.split(":", 1)[1].replace(":", "_") + ".txt")
     reply_path.parent.mkdir(parents=True, exist_ok=True)
     # break test of b4ac1f2, B3: a reply holding a lone surrogate (it came as a \ud800 escape in the response JSON)
     # is saved and hashed as it came instead of crashing the run before grading; grade_reply refuses it. Break test
     # of d1e29df, H8: a content that is not a string is saved as its JSON (ASCII) and graded invalid-run below;
-    # GPT review of 324b5de: so is the body of a malformed response.
-    if malformed or not isinstance(content, str):
-        raw = json.dumps(r["response"] if malformed else content, sort_keys=True).encode("utf-8", "surrogatepass")
+    # GPT review of 324b5de: so is the body of a malformed response, and (GPT review of cb5576a) the body of a
+    # response that reports a provider error (the error and any partial content kept for diagnosis).
+    if malformed or perr or not isinstance(content, str):
+        saved = r["response"] if malformed or perr else content
+        raw = json.dumps(saved, sort_keys=True).encode("utf-8", "surrogatepass")
     else:
         raw = text.encode("utf-8", "surrogatepass")
     reply_path.write_bytes(raw)
     if r["status"] != 200 or r["error"] or r["response"] is None:
         g = {"outcome": "invalid-run", "detail": f"provider/HTTP error: status {r['status']} {str(r['error'])[:200]}"}
+    elif perr:
+        g = {"outcome": "invalid-run",
+             "detail": f"the provider reported an error in the response: {perr} (a provider fault)"}
     elif not r.get("identity-ok"):
         g = {"outcome": "invalid-run", "detail": "response did not report the requested model / provider xAI"}
     elif malformed:
