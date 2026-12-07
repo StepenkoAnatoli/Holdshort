@@ -1360,6 +1360,19 @@ class BreakTest742(Dispatch):
         self.assertNotIn("Traceback", p.stderr)
         self.assertIn("brief unreadable", p.stdout)
 
+    def test_h6_a_directory_or_fifo_brief_is_not_reported_missing(self):
+        import os
+        d = self.dir / "a-dir"
+        d.mkdir()
+        fifo = self.dir / "a-fifo"
+        os.mkfifo(fifo)
+        for path in (d, fifo):
+            with self.subTest(path.name):
+                p = self.route(path)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn("not a regular file", p.stdout)
+                self.assertNotIn("missing", p.stdout)
+
     def test_k3b_the_sending_child_reports_a_refusal_when_brief_route_cannot_be_loaded(self):
         # GPT on 742a375 (P3): test_k3 covered only the parent; the child must refuse, escape and record it too
         import contextlib
