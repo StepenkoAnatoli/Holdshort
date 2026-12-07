@@ -190,7 +190,8 @@ opt-in OpenRouter real mode described below.
         It gets a per-run nonce on stdin before any test module loads.
       - It discovers the suite exactly as `python3 -m unittest <args>`
         would, but runs it itself with a result class that lives only
-        inside the runner.
+        inside the runner. The standard runner options still apply: `-f`,
+        `-b`, `--locals`, `-c` and the warnings setting.
       - Before discovery it snapshots the unittest machinery: every
         attribute and function code object of `unittest`'s case, suite,
         result, loader, runner and main modules and classes. Any change by
@@ -207,7 +208,13 @@ opt-in OpenRouter real mode described below.
     - **Verdicts.** A pass needs at least one test that actually passed:
       - zero tests, or only skips and expected failures: `no-tests`;
       - a timeout: `timed-out`, which is indeterminate, not failed;
-      - a sandbox that cannot start: `not-run`.
+      - a sandbox that cannot start: `not-run`;
+      - a passing log whose `host_watchdog` run did not exit 0 (an outer
+        timeout, an outcome it could not establish, an escalation):
+        `watchdog-failed`. The record keeps both `watchdog-exit` and
+        `log-status`;
+      - a runner record that reports tampering is `tampered` even if the
+        runner also hit an error.
 
       The child exits 0 once its log is written, so a verdict never
       counts as a failed `host_watchdog` attempt and never spends a repair.

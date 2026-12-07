@@ -11,14 +11,18 @@ spec-v2 §10.3 outcome record. Nothing a worker says counts; only the observed r
   V6. the record binds the decision (decision-sha256, brief-fingerprint, owner-profile)
   J*. the judging of one check's log, in process (runs without a sandbox too)
   N1. without a working sandbox no check runs: the outcome is unverified, never accepted
+  R*. the host's unittest runner: tampering, real passes only, no repair spent, standard options (-f, -b, --locals)
+  W*. a passing log counts only when host_watchdog itself exited 0 (offline, fake route; no sandbox needed)
 
 Checks run inside the grader's bubblewrap sandbox; V1-V6 are skipped where it cannot start.
 FAKE workspaces only; no network, no model call.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -219,6 +223,26 @@ class RunnerIntegrity(Base):
                 self.assertEqual(ws["history"][-1]["outcome"], "success", ws)
 
 
+    def test_r6_standard_runner_options_are_honoured(self):
+        # GPT on 0bccd46, F2: -f (failfast), -b (buffer) and --locals reach the runner as with python3 -m unittest
+        two_failing = ("import unittest\n\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.fail('a')\n"
+                       "    def test_b(self):\n        self.fail('b')\n")
+        for flag, ran in (("", 2), (" -f", 1), (" --failfast", 1)):
+            with self.subTest(flag=flag):
+                rec, check = self.verdict(two_failing, "python3 -m unittest discover -s tests" + flag)
+                self.assertEqual((check["status"], check["tests-ran"]), ("failed", ran), check)
+        noisy = ("import unittest\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n"
+                 "        print('LEAKED-' + 'OUTPUT')\n")
+        for flag, leaked in (("", True), (" -b", False), (" --buffer", False)):
+            with self.subTest(flag=flag):
+                rec, check = self.verdict(noisy, "python3 -m unittest discover -s tests" + flag)
+                self.assertEqual(check["status"], "passed", check)
+                self.assertEqual("LEAKED-OUTPUT" in Path(check["output-ref"]).read_text(), leaked)
+        with_local = ("import unittest\n\nclass T(unittest.TestCase):\n    def test_bad(self):\n"
+                      "        marker_local = 'LOCAL' + 'VALUE'\n        self.fail('no')\n")
+        rec, check = self.verdict(with_local, "python3 -m unittest discover -s tests --locals")
+        self.assertIn("marker_local = 'LOCALVALUE'", Path(check["output-ref"]).read_text())
+
 class Judge(Base):
     """One check's verdict, read only from the header the host writes; the run's own output never counts."""
 
@@ -246,6 +270,11 @@ class Judge(Base):
             "no runner record (output says OK)": (0, "none", "no", "no-log", None),
             "two runner records": (0, "ambiguous", "no", "no-log", None),
             "runner broke": (1, json.dumps({"error": "ImportError"}), "no", "no-log", None),
+            # GPT on 0bccd46, F3: a runner error next to detected tampering is the violation, not missing evidence
+            "error and tampered": (1, json.dumps({"error": "RuntimeError", "tampered": ["run"], "successful": False}),
+                                   "no", "tampered", None),
+            "error, tampered not a list of names": (1, json.dumps({"error": "X", "tampered": "run"}), "no", "no-log",
+                                                    None),
             "record says success, exit says not": (1, rec(), "no", "no-log", 2),
             "timed out": (124, "none", "yes", "timed-out", None),
         }
@@ -358,6 +387,54 @@ class NoSandbox(Base):
         self.assertIn("NOT RUN (no sandbox", p.stdout)
         self.assert_verdict(rec, "partial", "unverified")
         self.assertEqual(rec["evidence"]["checks"][0]["status"], "not-run")
+
+
+class WatchdogExit(Base):
+    """GPT on 0bccd46, F4: a passing log is accepted only when the outer watchdog also succeeded; both are kept."""
+
+    FAKE_ROUTE = ("import json, sys\nfrom pathlib import Path\nRC = {rc}\n"
+                  "def supervise(command, task_id, state, timeout=30):\n"
+                  "    log = Path(command[3])\n"
+                  "    rec = {{'tests-run': 1, 'passed': 1, 'failures': 0, 'errors': 0, 'skipped': 0, 'expected-failures': 0,\n"
+                  "           'unexpected-successes': 0, 'tampered': [], 'successful': True}}\n"
+                  "    log.write_text('$ python3 -m unittest discover -s tests  (sandboxed; /work is the workspace)\\n'\n"
+                  "                   'exit 0\\ntimed-out: no\\nunittest: ' + json.dumps(rec) + '\\n--- stdout\\n\\n--- stderr\\n')\n"
+                  "    return RC\n")
+
+    def run_main(self, watchdog_rc):
+        fake = self.dir / f"fakehost-{watchdog_rc}"  # one directory per run: a rewritten route.py could load a stale .pyc
+        fake.mkdir()
+        (fake / "route.py").write_text(self.FAKE_ROUTE.format(rc=watchdog_rc), encoding="utf-8")
+        (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n", encoding="utf-8")
+        brief, out = self.brief("python3 -m unittest discover -s tests"), self.dir / f"outcome-{watchdog_rc}.json"
+        argv, here, cwd = sys.argv, RC.HERE, os.getcwd()
+        sys.argv = ["run_checks.py", "--brief", str(brief), "--state-dir", str(self.state), "--outcome-out", str(out),
+                    "--actual-spend", "0"]
+        RC.HERE = fake
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = RC.main()
+        finally:
+            sys.argv, RC.HERE = argv, here
+            os.chdir(cwd)
+        return code, json.loads(out.read_text(encoding="utf-8"))
+
+    def test_w1_a_passing_log_after_a_failed_watchdog_is_not_accepted(self):
+        for rc in (2, 3, 1):
+            with self.subTest(watchdog_exit=rc):
+                code, rec = self.run_main(rc)
+                check = rec["evidence"]["checks"][0]
+                self.assertEqual(code, 1)
+                self.assert_verdict(rec, "partial", "unverified")
+                self.assertEqual((check["status"], check["watchdog-exit"], check["log-status"]),
+                                 ("watchdog-failed", rc, "passed"), check)
+
+    def test_w2_a_passing_log_with_a_successful_watchdog_is_accepted(self):
+        code, rec = self.run_main(0)
+        check = rec["evidence"]["checks"][0]
+        self.assertEqual(code, 0)
+        self.assert_verdict(rec, "accepted", "verified")
+        self.assertEqual((check["status"], check["watchdog-exit"]), ("passed", 0), check)
 
 
 if __name__ == "__main__":

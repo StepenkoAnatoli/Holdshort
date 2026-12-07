@@ -18,7 +18,7 @@ timed-out, and for unittest the runner's record); the run's own output is kept i
 judged. A python3 -m unittest check runs through a host-supplied runner (RUNNER, given to the
 sandboxed interpreter with -c): it receives a per-run nonce on stdin before any test module loads,
 discovers the suite exactly as python3 -m unittest <args> but runs it itself with a result class
-that lives only inside the runner, and counts a test as passed only when its body succeeded. It
+that lives only inside the runner (honouring -f, -b, --locals, -c and the warnings setting), and counts a test as passed only when its body succeeded. It
 snapshots the unittest machinery (every attribute and function code object of its case, suite,
 result, loader, runner and main modules and classes) before discovery; any change by the end is
 "tampered" (a violation). It reports on a private duplicate of stdout framed with the nonce and
@@ -27,8 +27,9 @@ deliberately reaches the runner's own frame or objects (for example through gc) 
 one; in-process evidence cannot be made proof against that. A pass needs at least one test that
 passed: zero tests, or only skips and expected failures, is no-tests; a timeout is timed-out
 (indeterminate, not failed). Per check: passed, failed, tampered, no-tests, timed-out, not-run
-(not python3, or no sandbox) or no-log. The child exits 0 once its log is written, so a verdict
-never spends a host_watchdog repair. Logs are created O_EXCL|O_NOFOLLOW (an older or planted log is
+(not python3, or no sandbox), no-log, or watchdog-failed (the log says passed but host_watchdog did not
+exit 0; the record keeps watchdog-exit and log-status). Tampering is classified before a runner error.
+The child exits 0 once its log is written, so a verdict never spends a host_watchdog repair. Logs are created O_EXCL|O_NOFOLLOW (an older or planted log is
 deleted first), and the state directory and outcome file must be outside the workspace (exit 2).
 --outcome-out writes a spec-v2 §10.3 outcome record: "accepted" when every check passed,
 "verification-failed" when any failed, otherwise "partial" (§10.3 has no "unverified"; the
@@ -71,7 +72,7 @@ def _sandbox():
 # the runner's frame (residual risk; see the README).
 RUNNER = """
 def _holdshort_run():
-    import json, os, sys, types, unittest
+    import json, os, sys, types, unittest, warnings
     import unittest.case, unittest.loader, unittest.result, unittest.runner, unittest.suite
     um = sys.modules["unittest.main"]  # the module (the attribute unittest.main is the TestProgram class)
     nonce = sys.stdin.readline().strip()
@@ -127,7 +128,16 @@ def _holdshort_run():
     try:
         prog = Collect(module=None, argv=["python3 -m unittest", *sys.argv[1:]], exit=False)
         result = Counted()
-        prog.test.run(result)
+        # the options TestProgram.runTests would hand to its runner (-f, -b, --locals, -c, warnings; GPT on 0bccd46)
+        result.failfast, result.buffer = bool(prog.failfast), bool(prog.buffer)
+        result.tb_locals = bool(getattr(prog, "tb_locals", False))
+        if prog.catchbreak:
+            unittest.signals.installHandler()
+            unittest.signals.registerResult(result)
+        with warnings.catch_warnings():
+            if prog.warnings:
+                warnings.simplefilter(prog.warnings)
+            prog.test.run(result)
         for kind, items in (("FAIL", result.failures), ("ERROR", result.errors)):
             for test, tb in items:
                 sys.stderr.write(kind + ": " + str(test) + "\\n" + tb + "\\n")
@@ -216,12 +226,19 @@ def judge(argv: list[str], log: Path) -> dict:
         rec = json.loads(unit)
     except ValueError:
         rec = None
-    if not isinstance(rec, dict) or "error" in rec or not all(
-            isinstance(rec.get(k), int) for k in ("tests-run", "passed", "failures", "errors", "unexpected-successes")):
-        return {**ev, "status": "no-log"}  # the runner reported nothing, twice, or broke: indeterminate
-    ev["tests-ran"], ev["tests-passed"] = rec["tests-run"], rec["passed"]
-    if rec.get("tampered"):
-        return {**ev, "status": "tampered", "tampered": rec["tampered"]}  # the harness was changed: a violation
+    if not isinstance(rec, dict):
+        return {**ev, "status": "no-log"}  # the runner reported nothing, or twice: indeterminate
+    counted = all(isinstance(rec.get(k), int) for k in ("tests-run", "passed", "failures", "errors",
+                                                         "unexpected-successes"))
+    if counted:
+        ev["tests-ran"], ev["tests-passed"] = rec["tests-run"], rec["passed"]
+    tampered = rec.get("tampered")
+    if isinstance(tampered, list) and tampered and all(isinstance(t, str) for t in tampered):
+        # the harness was changed: a violation, even when the run also broke (GPT on 0bccd46: classify it before
+        # a runner error, which alone is only missing evidence)
+        return {**ev, "status": "tampered", "tampered": tampered}
+    if "error" in rec or not counted or tampered not in (None, []):
+        return {**ev, "status": "no-log"}  # the runner broke, or its record is malformed: indeterminate
     if rec["failures"] or rec["errors"] or rec["unexpected-successes"]:
         return {**ev, "status": "failed"}
     if rec["passed"] == 0:
@@ -241,7 +258,7 @@ def outcome_of(statuses: list[str]) -> tuple[str, str]:
 
 def _not_run(c: dict) -> dict:
     return {"command": c["command"], "exit-code": None, "output-ref": None, "output-sha256": None,
-            "tests-ran": None, "status": "not-run"}
+            "tests-ran": None, "watchdog-exit": None, "status": "not-run"}
 
 
 def main() -> int:
@@ -302,13 +319,19 @@ def main() -> int:
         rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--child", str(log), str(check_timeout), "--",
                               sys.executable, *argv[1:]],
                              f"grok-check-{brief['taskId']}-{i}", a.state_dir / f"check-{i}-watchdog.json", a.timeout)
-        ev = judge(argv, log)
+        ev = {**judge(argv, log), "watchdog-exit": rc}
+        if ev["status"] == "passed" and rc != 0:
+            # the log says passed but the supervision of the run did not end in success (an outer timeout, an outcome
+            # the watchdog could not establish, an escalation): not a pass. Both pieces of evidence are kept (GPT on
+            # 0bccd46). An observed failure or tampering stays what it is.
+            ev = {**ev, "status": "watchdog-failed", "log-status": "passed"}
         if rc == NO_SANDBOX or ev["status"] == "not-run":
             print(f"check {i}: NOT RUN (no sandbox) {c['command']}  log: {log}")
             checks.append({"command": c["command"], "output-ref": str(log), **ev, "status": "not-run"})
             continue
         word = {"passed": "PASS", "failed": "FAIL", "no-tests": "NO TEST PASSED", "no-log": "NO EVIDENCE",
-                "timed-out": "TIMED OUT", "tampered": "TAMPERED"}[ev["status"]]
+                "timed-out": "TIMED OUT", "tampered": "TAMPERED",
+                "watchdog-failed": "WATCHDOG DID NOT SUCCEED"}[ev["status"]]
         ran = f", {ev['tests-ran']} tests" if ev["tests-ran"] is not None else ""
         print(f"check {i}: {word} (rc {rc}, exit {ev['exit-code']}{ran}) {c['command']}  [expect: {c['expect']}]  log: {log}")
         checks.append({"command": c["command"], "output-ref": str(log), **ev})
