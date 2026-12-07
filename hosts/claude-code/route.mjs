@@ -1150,10 +1150,13 @@ function appendWhole(path, text) {
   // the line is written: the path must still name the file it was written to (GPT review of #193, round 12: N1; a ledger
   // another process moved aside as the line was written kept the line out of the trace, and the command succeeded). It
   // is checked once, while the descriptor is held: a change after that comes after the record, as any later change to
-  // the trace does
+  // the trace does. What is compared is the file the path leads to (stat), which is what the next run reads, whether this
+  // run created the file or not: a link put at the path to the same file still leads to the line (GPT review of #193,
+  // round 13: R13-1; the entry itself was compared for a file this run created, and that was refused). The entry matters
+  // only to an undo, which removes it (undoAppend)
   let at = null;
   let unread = null;
-  try { at = names(path, fd, created); } catch (e) { unread = e; }
+  try { at = names(path, fd, false); } catch (e) { unread = e; }
   try {
     closeSync(fd);
   } catch (e) {
@@ -1182,8 +1185,10 @@ function bytesOf(fd) {
   }
   return bytes.subarray(0, got);
 }
-// whether the path names the file the descriptor holds: true, false (another file), or null (nothing stands there). A
-// file this run created is its own entry (lstat); one that stood may be reached through a link (stat)
+// whether the path names the file the descriptor holds: true, false (another file), or null (nothing stands there).
+// With entry, the path's own entry is compared (lstat): an undo removes a file this run created only while its entry is
+// that file. Otherwise the file the path leads to is compared (stat), through a link: a file that stood may be reached
+// through one, and the check after a successful append asks what the next run reads
 function names(path, fd, entry) {
   const held = fstatSync(fd, { bigint: true });
   let at;

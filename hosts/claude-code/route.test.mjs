@@ -1501,6 +1501,54 @@ test('GPT review of #193, round 12 (N1, N2): a line written to a file the path n
   assert.match(st.text, /^task: n2-1\n/, 'the command answers, with nothing said of route.lock');
 });
 
+// GPT review of #193, round 13 (R13-1): the check after a successful append asked whether the path's own entry was the
+// file written to when this run had created it, so a new ledger or usage.jsonl moved aside, with a link to that same
+// file put at the path, was refused, although the path still leads to the whole line. What the path leads to is what
+// the next run reads, so that is what the check compares; a link to another file is still refused
+test('GPT review of #193, round 13 (R13-1): a line written to the file the path still leads to stands, through a link put there meanwhile; a link to another file is refused', () => {
+  const moved = (name) => `the line was appended to ${name}, but ${name} is no longer the file this run appended to (another process removed or replaced it meanwhile), and was left as it is: check it before the next run`;
+  // after the write: the file moved aside, and a link at the path to target (the moved file, or a copy of what it held
+  // before the line)
+  const relink = (path, target) => (orig) => (fd, text) => {
+    const before = FS.readFileSync(path);
+    const out = orig(fd, text);
+    const dir = dirname(path);
+    FS.renameSync(path, join(dir, 'aside.jsonl'));
+    if (target === 'copy') FS.writeFileSync(join(dir, 'copy.jsonl'), before);
+    symlinkSync(target === 'copy' ? 'copy.jsonl' : 'aside.jsonl', path);
+    return out;
+  };
+  // a new ledger, linked to itself: decide records seq 1, and the next run reads it through the link
+  const t1 = tmp();
+  const l1 = join(t1, 'ledger.jsonl');
+  withFs({ appendFileSync: relink(l1, 'aside') }, () => run(req({ taskId: 'r13-1' }), { traceDir: t1 }));
+  assert.ok(FS.lstatSync(l1).isSymbolicLink());
+  assert.match(status('r13-1', { traceDir: t1, policyPath: POLICY_PATH }).text, /^task: r13-1\nlast seq: 1\n/);
+  assert.ok(existsSync(join(t1, 'decisions', 'r13-1-1.json')));
+  // a new usage.jsonl, the same (the counterexample), and one that stood (the control, which was not refused before)
+  const reading = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };
+  for (const stood of [false, true]) {
+    const ut = tmp();
+    const u = join(ut, 'usage.jsonl');
+    if (stood) writeFileSync(u, '');
+    withFs({ appendFileSync: relink(u, 'aside') }, () => route.recordUsage(reading, { traceDir: ut, policyPath: USAGE_POLICY_PATH, now: NOW }));
+    assert.equal(route.readUsage(ut).length, 1, 'the reading is read through the link');
+  }
+  // a link to another file (a copy of what the ledger held before the line) is not the file written to: refused
+  const t2 = tmp();
+  const l2 = join(t2, 'ledger.jsonl');
+  run(req({ taskId: 'r13-2' }), { traceDir: t2 });
+  for (const [task, fresh] of [['r13-3', false], ['r13-4', true]]) {
+    const dir = fresh ? tmp() : t2;
+    const path = fresh ? join(dir, 'ledger.jsonl') : l2;
+    const make = fresh
+      ? (orig) => (fd, text) => { const out = orig(fd, text); FS.renameSync(path, join(dir, 'aside.jsonl')); FS.writeFileSync(join(dir, 'copy.jsonl'), ''); symlinkSync('copy.jsonl', path); return out; }
+      : relink(path, 'copy');
+    assert.throws(() => withFs({ appendFileSync: make }, () => run(req({ taskId: task }), { traceDir: dir })), { code: 4, message: `${moved('ledger.jsonl')}; decision file ${task}-1.json is kept: remove it only if no whole line of ledger.jsonl records it` });
+    assert.ok(existsSync(join(dir, 'decisions', `${task}-1.json`)));
+  }
+});
+
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,
 // a wait of NaN or '50' never ended (Atomics.wait reads NaN as forever; Date.now() + '50' is a string), and a wall clock
 // stepped back an hour stretched a 100 ms wait by that hour. Each case runs in a child, so one that never ends is killed

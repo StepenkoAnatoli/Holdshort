@@ -116,9 +116,9 @@ decision or Outcome file written with that line removed again, so no file stands
 command can run again (if the removal fails too, the message names the file to remove). When the whole line was written
 and could not be cut off, the message says it stands, and the decision or Outcome file is kept with it. When the path no
 longer names the file appended to (another process removed or replaced it meanwhile), what stands there is left as it is,
-and the message says so. An append that succeeds is checked the same way once its line is written, before the file is
-closed: if the path no longer names that file, or that cannot be read, the command refuses (exit 4), and the line stands
-in the file it was written to, which is left as it is. The check is made once; a change after it comes after the record,
+and the message says so. An append that succeeds is checked once its line is written, before the file is closed: if the
+path no longer leads to that file (a link to it still does), or that cannot be read, the command refuses (exit 4), and
+the line stands in the file it was written to, which is left as it is. The check is made once; a change after it comes after the record,
 as any later change to the trace does. When the file could not be restored, read back or closed, the message says so. In
 each of these cases the decision or Outcome file is kept: the file may end with part of the line, which the next run refuses, or with
 all of it, and the lead removes the decision or Outcome file only if no whole ledger line records it. A file is
