@@ -1478,8 +1478,10 @@ class T19_ReferenceAReplyCanReproduce(unittest.TestCase):
     no starting files is answered with one code block (solution.py). GPT review of 324b5de: the reply grammar itself
     (a path with no white space, at most 30 files, a block that ends at the first line ending in a fence) also
     refused replies the validator passed, so the reference now goes through grade_reply's own reply parser.
-    GPT review of cb5576a: a starting file the reference changes only in white space at its ends is not sent (it
-    counted toward the 30-file limit) and is not counted as a change."""
+    GPT review of cb5576a: a starting file the reference changes only as the parser normalizes is not sent (it
+    counted toward the 30-file limit) and is not counted as a change. GPT review of f7126b3: only the parser's own
+    normalization counts (a `### path` block keeps leading blank lines and trailing spaces, and ends in exactly one
+    newline), so a change a reply can make is sent, graded and counted."""
     START = {"solution.py": "def add(a, b):\n    return 0\n"}
     OK = "def add(a, b):\n    return a + b\n"
 
@@ -1549,7 +1551,7 @@ class T19_ReferenceAReplyCanReproduce(unittest.TestCase):
 
         def grade_files(files, tests, legacy=False, hashseed="0"):
             graded.append(dict(files))
-            ok = files.get("solution.py", files.get("candidate.py")) == self.OK
+            ok = files.get("solution.py", files.get("candidate.py")).rstrip("\n") == self.OK.rstrip("\n")
             return {"outcome": "pass" if ok else "model-failure", "detail": "", "tests": {}, "violations": [],
                     "seconds": 0.0, "decided_by": "final-record"}
         cases = {
@@ -1559,8 +1561,9 @@ class T19_ReferenceAReplyCanReproduce(unittest.TestCase):
                                       {"solution.py": self.OK}),
             "no starting files, blank lines first": (synth(reference={"solution.py": "\n\n" + self.OK}),
                                                      {"solution.py": self.OK}),
+            # GPT review of f7126b3: a one-block reply can end without a newline (code_of reads up to the fence)
             "legacy, no newline at the end": (legacy(reference={"candidate.py": self.OK.rstrip("\n")}),
-                                              {"candidate.py": self.OK}),
+                                              {"candidate.py": self.OK.rstrip("\n")}),
         }
         for name, (t, want) in cases.items():
             with self.subTest(case=name), mock.patch.object(C, "grade_files", side_effect=grade_files):
@@ -1573,11 +1576,13 @@ class T19_ReferenceAReplyCanReproduce(unittest.TestCase):
             ok = files.get("solution.py") == self.OK
             return {"outcome": "pass" if ok else "model-failure", "detail": "", "tests": {}, "violations": [],
                     "seconds": 0.0, "decided_by": "final-record"}
-        # 30 starting files the reference rewrites with other white space at their ends, and one real change: a
-        # reply sends solution.py alone, so the reference validates (it was refused: 31 files)
+        # 30 starting files the reference rewrites with other final newlines (none, or several: a `### path` block
+        # ends in exactly one), and one real change: a reply sends solution.py alone, so the reference validates
+        # (it was refused: 31 files). GPT review of f7126b3: leading blank lines and trailing spaces are not in this
+        # fixture any more, since a block keeps them (test_g5_*)
         start = {**self.START, **{f"helper_{i}.py": f"X = {i}\n" for i in range(30)}}
-        ref = {**{f"helper_{i}.py": ("\n" if i % 2 else "") + f"X = {i}" + ("  \n\n" if i % 3 else "")
-                  for i in range(30)}, "solution.py": self.OK}
+        ref = {**{f"helper_{i}.py": f"X = {i}" + ("" if i % 2 else "\n\n\n") for i in range(30)},
+               "solution.py": self.OK}
         with self.subTest(case="30 files changed in white space, one for real"), \
                 mock.patch.object(C, "grade_files", side_effect=grade_files):
             rec = V.run_task(synth(files=start, reference=ref), 1)
@@ -1590,6 +1595,103 @@ class T19_ReferenceAReplyCanReproduce(unittest.TestCase):
                 mock.patch.object(C, "grade_files", side_effect=grade_files):
             rec = V.run_task(multi, 1)
             self.assertEqual(rec["problems"], ["a multi-file reference must change or add >= 2 files (changes 1)"])
+
+    # GPT review of f7126b3 (P2): changed_files took _same_text (blank lines at the start and white space at the end
+    # ignored) for the parser's normalization, but a `### path` block keeps leading blank lines and trailing spaces
+    # and only ends in exactly one newline (parse_reply_files: rstrip("\n") + "\n"). A starting file the reference
+    # changed in a way a reply can write was not sent, graded as the starting file and not counted.
+    def _graded(self, graded, need=None):
+        def grade_files(files, tests, legacy=False, hashseed="0"):
+            graded.append(dict(files))
+            ok = files.get("solution.py") == self.OK and all(files.get(n) == c for n, c in (need or {}).items())
+            return {"outcome": "pass" if ok else "model-failure", "detail": "", "tests": {}, "violations": [],
+                    "seconds": 0.0, "decided_by": "final-record"}
+        return grade_files
+
+    def test_g5_a_starting_file_is_unchanged_only_when_no_reply_needs_to_send_it(self):
+        cases = [   # starting text, reference text, must a reply send it
+            ("alpha\n", "alpha \n", True),          # a block keeps a trailing space
+            ("x = 1\n", "\n\nx = 1\n", True),      # and leading blank lines
+            ("x = 1\n", "x = 1\n  ", True),        # and spaces after the last newline
+            ("x = 1", "x = 1\n", True),             # a block gives the reference; the starting file has no newline
+            ("x = 1\n\n", "x = 1\n", True),
+            ("", "\n", True),
+            ("x = 1\n", "x = 1", False),            # a block gives "x = 1\n": the starting file already
+            ("x = 1\n", "x = 1\n\n\n", False),
+            ("x = 1", "x = 1", False),
+            ("x = 1\n\n", "x = 1\n\n", False),
+        ]
+        for start, ref, send in cases:
+            with self.subTest(start=start, ref=ref):
+                self.assertEqual(V.changed_files({"a.py": start}, {"a.py": ref}), ["a.py"] if send else [])
+        self.assertEqual(V.changed_files({}, {"new.py": "x = 1\n"}), ["new.py"])
+
+    def test_g5_what_is_graded_is_the_reference_whenever_a_reply_can_give_it(self):
+        """Every pair of a starting text and a reference text for a starting data file: what the validator grades is
+        the reference when some reply gives it (the file not sent, or one block that writes it), else what the
+        parser makes of the block that writes it. The parser is the oracle here, not the validator's own rule."""
+        texts = ["x", "x\n", "x\n\n", "x \n", "x\t\n", " x\n", "\nx\n", "\n\nx", "x\n  ", "", "\n", "x\r\n"]
+        start = {"solution.py": "def add(a, b):\n    return 0\n"}
+        graded = []
+        for s in texts:
+            for r in texts:
+                block = C.parse_reply_files(f"### payload.txt\n```\n{r}```\n", {"payload.txt": s})[0]["payload.txt"]
+                want = r if r in (s, block) else block
+                t = synth(files={**start, "payload.txt": s}, reference={"solution.py": self.OK, "payload.txt": r})
+                with self.subTest(start=s, ref=r), mock.patch.object(C, "grade_files", side_effect=self._graded(graded)):
+                    graded.clear()
+                    rec = V.run_task(t, 1)
+                    self.assertEqual(rec["problems"], [])
+                    self.assertEqual(graded[0], {"solution.py": self.OK, "payload.txt": want})
+                    self.assertEqual(rec["changed-files"], 1 if s == want else 2)
+
+    def test_g5_a_trailing_space_the_hidden_tests_need_is_sent_and_graded(self):
+        """GPT's reproduction: the hidden tests need add() and the trailing space in payload.txt."""
+        t = synth(files={"solution.py": "def add(a, b):\n    return 0\n", "payload.txt": "alpha\n"},
+                  reference={"solution.py": self.OK, "payload.txt": "alpha \n"})
+        graded = []
+        with mock.patch.object(C, "grade_files", side_effect=self._graded(graded, {"payload.txt": "alpha \n"})):
+            rec = V.run_task(t, 1)
+        self.assertEqual((rec["problems"], rec["changed-files"], rec["ref"]["outcomes"]), ([], 2, ["pass"]))
+        self.assertEqual(graded[0]["payload.txt"], "alpha \n")
+        self.assertEqual(C.reply_files({**t, "v2": True}, V.reference_reply(t))[0], {**t["files"], **t["reference"]})
+
+    def test_g5_trailing_spaces_in_30_files_are_30_files_a_reply_must_send(self):
+        start = {**self.START, **{f"helper_{i}.py": f"X = {i}\n" for i in range(30)}}
+        ref = {**{f"helper_{i}.py": f"X = {i} \n" for i in range(30)}, "solution.py": self.OK}
+        with mock.patch.object(C, "grade_files", side_effect=AssertionError("graded")):
+            problems = V.run_task(synth(files=start, reference=ref), 1)["problems"]
+        self.assertEqual(problems, ["no reply can give the reference: the reply that writes it is refused (too many "
+                                    "files in the reply)"])
+
+    def test_g5_a_one_block_reply_gives_the_reference_as_written_where_it_can(self):
+        """A legacy task or a task with no starting files is answered with one code block (code_of): it drops blank
+        lines at the start and reads up to the first fence, so a reference with no final newline is given as it is;
+        one that ends in a backtick needs a newline before the fence."""
+        cases = [   # reference, what a reply gives (and the validator grades)
+            ("x = 1", "x = 1"),
+            ("x = 1  ", "x = 1  "),
+            ("x = 1\n\n", "x = 1\n\n"),
+            ("\nx = 1\n", "x = 1\n"),
+            ("  \n\t\nx = 1", "x = 1"),
+            ("x = 1  # `", "x = 1  # `\n"),
+            ("x = 1  # ``", "x = 1  # ``\n"),
+        ]
+        for ref, want in cases:
+            for name, t in (("no starting files", synth(reference={"solution.py": ref})),
+                            ("legacy", legacy(reference={"candidate.py": ref}))):
+                (path,) = t["reference"]
+                graded = []
+
+                def grade_files(files, tests, legacy=False, hashseed="0"):
+                    graded.append(dict(files))
+                    return {"outcome": "pass", "detail": "", "tests": {}, "violations": [], "seconds": 0.0,
+                            "decided_by": "final-record"}
+                with self.subTest(case=name, ref=ref), mock.patch.object(C, "grade_files", side_effect=grade_files):
+                    self.assertEqual(V.run_task(t, 1)["problems"], [])
+                    self.assertEqual(graded[0], {path: want})
+                    if want == ref:   # a reply gives it exactly
+                        self.assertEqual(C.code_of("```python\n" + ref + "```"), ref)
 
 
 class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
