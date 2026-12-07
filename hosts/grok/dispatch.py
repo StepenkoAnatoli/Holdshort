@@ -59,12 +59,12 @@ O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 # most REFUSAL_REASON_MAX characters, so the parent reads both back within explicit limits.
 LEDGER_MAX_BYTES = 16 * 1024 * 1024
 LEDGER_LINE_MAX = 1024
-# Capacity (GPT on 8734a32): a new reservation is refused, before anything is recorded, once the ledger plus this
-# dispatch's hash line, or the auth ledger plus its "issued" and "consumed" lines, would pass
-# LEDGER_RESERVE_MAX_BYTES (half the hard bound). The other half is room for the issued/consumed lines of
-# dispatches already reserved (about 210 bytes each: some 40,000 in flight at once), so a dispatch that was
-# reserved does not then fail for room. No append ever takes a ledger past LEDGER_MAX_BYTES (_append_line refuses).
-LEDGER_RESERVE_MAX_BYTES = LEDGER_MAX_BYTES // 2
+# Capacity (GPT on 8734a32 and eb817e9): every reservation is a durable line in the ledger, and each later writes
+# at most one "issued" and one "consumed" line to the auth ledger. _reserve() counts, under both writer locks,
+# the bytes still owed to earlier reservations (reserved but not issued: issued + consumed; issued but not
+# consumed: consumed) and admits a new one only if the auth ledger plus all of that plus its own lines stays
+# within LEDGER_MAX_BYTES. So a dispatch once reserved never fails for room. A reservation that never completes
+# (refused or interrupted after the reservation) keeps its claim: capacity is lost, never overcommitted.
 ISSUED_LINE_BYTES = len("issued ") + 32 + 1 + 64 + 1 + 64 + 1  # nonce, decision hash, auth hash, newline
 CONSUMED_LINE_BYTES = len("consumed ") + 32 + 1
 RESPONSE_MAX_BYTES = 1024 * 1024
@@ -356,19 +356,32 @@ def _auth_ledger(ledger: Path) -> Path:
 
 def _reserve(path: Path, h: str) -> bool:
     """Atomically check and record the decision hash. False when it was already used. Under both writer locks (the
-    ledger's, then the auth ledger's: the only order either is taken in together) it first checks that this
-    dispatch's lines fit below LEDGER_RESERVE_MAX_BYTES in both, and refuses (OSError) before recording anything
-    when they do not: a full ledger refuses here, never after the hash is reserved or the child started."""
+    ledger's, then the auth ledger's: the only order either is taken in together) it counts what earlier
+    reservations still owe the auth ledger (see Capacity above) and refuses (OSError) before recording anything
+    when this dispatch would not fit: a full ledger refuses here, never after the hash is reserved or the child
+    started."""
     with _flocked(path), _flocked(_auth_ledger(path)):
-        found = []
-        size = _ledger_scan(path, lambda parts: found or (parts[:1] == [h] and found.append(True)), terminated=True)
+        found, n = [], {"reserved": 0, "issued": 0, "consumed": 0}
+
+        def ledger_entry(parts):
+            n["reserved"] += 1
+            if not found and parts[:1] == [h]:
+                found.append(True)
+
+        def auth_entry(parts):
+            if parts[0] in ("issued", "consumed"):
+                n[parts[0]] += 1
+        size = _ledger_scan(path, ledger_entry, terminated=True)
         if found:
             return False
-        auth_size = _ledger_scan(_auth_ledger(path), terminated=True)
-        if size + len(h) + 1 > LEDGER_RESERVE_MAX_BYTES or \
-                auth_size + ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES > LEDGER_RESERVE_MAX_BYTES:
-            raise OSError(f"ledger {path.name} is full for new dispatches ({size} bytes, its auth ledger {auth_size}; "
-                          f"new reservations stop at {LEDGER_RESERVE_MAX_BYTES}): start a new ledger file")
+        auth_size = _ledger_scan(_auth_ledger(path), auth_entry, terminated=True)
+        owed = (max(n["reserved"] - n["issued"], 0) * (ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES)
+                + max(n["issued"] - n["consumed"], 0) * CONSUMED_LINE_BYTES)
+        if size + len(h) + 1 > LEDGER_MAX_BYTES or \
+                auth_size + owed + ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES > LEDGER_MAX_BYTES:
+            raise OSError(f"ledger {path.name} is full for new dispatches (ledger {size} bytes; auth ledger {auth_size} "
+                          f"bytes plus {owed} owed to earlier reservations; the bound is {LEDGER_MAX_BYTES}): start "
+                          f"a new ledger file")
         _append_line(path, h)
     return True
 
