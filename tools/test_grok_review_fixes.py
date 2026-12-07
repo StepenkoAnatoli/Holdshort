@@ -3950,5 +3950,86 @@ class GPT18_ReviewOfBccc39a(Base):
         self.assertIn("stays charged", str(cm.exception))
 
 
+class GPT19_ReviewOfB3db760(Base):
+    """GPT round 19 on b3db760: the preparation guard formatting the failure before releasing (R19-1); a UTF-16 or
+    UTF-32 reply hiding a duplicate cost from the evidence scan (the R18-1 gap GPT noted)."""
+
+    BODY = GPT14_ReviewOfC2554df.BODY
+    PRICE5 = GPT14_ReviewOfC2554df.PRICE5
+    _chat = GPT18_ReviewOfBccc39a._chat
+    _respond = GPT18_ReviewOfBccc39a._respond
+
+    def _count_releases(self, OR):
+        calls, real = [], OR._release
+
+        def counted(*a, **k):
+            calls.append(1)
+            return real(*a, **k)
+        OR._release = counted
+        return calls
+
+    def test_r19_1_the_release_comes_before_any_formatting_of_the_failure(self):
+        import urllib.request as _ur
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        releases = self._count_releases(OR)
+        seen, spend = [], self.spend
+
+        class SlowToFormat(Exception):
+            def __str__(self):  # stands in for a formatter that blocks: what is charged while it runs
+                seen.append(OR.spent_micro(spend))
+                return "preparation failed"
+        real = _ur.Request
+        _ur.Request = lambda *a, **k: (_ for _ in ()).throw(SlowToFormat())
+        try:
+            with self.assertRaises(OR.RecheckRefused) as cm:
+                self._chat(OR)
+        finally:
+            _ur.Request = real
+        self.assertTrue(seen, "the failure was never formatted")
+        self.assertEqual(seen, [0] * len(seen), "the failure was formatted while the reservation was still charged")
+        self.assertEqual((rec.calls, OR.spent_micro(self.spend), len(releases)), ([], 0, 1))
+        self.assertIn("preparation failed", str(cm.exception))
+
+    def test_r19_1_an_interrupt_is_released_once_and_raised_unchanged(self):
+        import urllib.request as _ur
+        for exc_type in (KeyboardInterrupt, SystemExit):
+            with self.subTest(exc_type.__name__):
+                self.use_state_root(self.dir / f"root-{exc_type.__name__}")
+                OR = load("openrouter.py")
+                rec = Recorder(payload=reply())
+                OR.OPENER_FACTORY = rec.factory
+                releases = self._count_releases(OR)
+                real = _ur.Request
+                _ur.Request = lambda *a, exc_type=exc_type, **k: (_ for _ in ()).throw(exc_type())
+                try:
+                    with self.assertRaises(exc_type):
+                        self._chat(OR)
+                finally:
+                    _ur.Request = real
+                self.assertEqual((rec.calls, OR.spent_micro(self.spend), len(releases)), ([], 0, 1))
+
+    def test_r19_a_utf16_or_utf32_reply_cannot_hide_a_duplicate_cost(self):
+        for enc in ("utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-8-sig"):
+            with self.subTest(enc):
+                self.use_state_root(self.dir / f"root-{enc}")
+                OR = load("openrouter.py")
+                body = ('{"id":"g","model":"%s","provider":"xAI","usage":{"prompt_tokens":1,"completion_tokens":1,'
+                        '"cost":3.0,"cost":0},"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}'
+                        % MODEL).encode(enc)
+                self.assertEqual(json.loads(body)["usage"]["cost"], 0)  # the ordinary decoder keeps the last copy
+                sent = []
+
+                def read1(n, body=body, sent=sent):
+                    if sent:
+                        return b""
+                    sent.append(1)
+                    return body
+                self._respond(OR, read1)
+                r = self._chat(OR)
+                self.assertGreaterEqual(r["cost-micro"], 3_000_000, f"{enc}: the duplicate $3 charge was hidden")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

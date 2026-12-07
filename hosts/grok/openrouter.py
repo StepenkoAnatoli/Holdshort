@@ -1030,24 +1030,23 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
     call_id = reserve(ledger, worst, stop_at, {"kind": kind, "label": label, "model-requested": body["model"],
                                                "prompt-estimate": est, "max-tokens": mt}, deadline_at=deadline_at)
     # one guard over everything between the reservation and the send: any failure before the request can go out
-    # releases the reservation, or names it as still charged (GPT round 17, R17-2). The refusal paths inside
-    # _prepare_send() release on their own and raise BudgetError (RecheckRefused); anything else is caught here.
-    # this guard alone releases: _prepare_send() never settles, it only reports a refusal (_Refusal) or fails, so a
-    # failure of any type, a BudgetError included, is released exactly once here (GPT round 18, R18-3)
+    # releases the reservation, or names it as still charged (GPT round 17, R17-2). This guard alone releases:
+    # _prepare_send() never settles, it only reports a refusal (_Refusal) or fails, so a failure of any type, a
+    # BudgetError included, is released exactly once here (GPT round 18, R18-3). The release comes first: nothing of
+    # the failure is formatted before it, so a formatter that blocks cannot hold the reservation (GPT round 19, R19-1)
     try:
         req, timeout, call, timer = _prepare_send(body, ledger, log_fd, kind, label, timeout, worst, deadline_at,
                                                   recheck, call_id)
     except BaseException as exc:
         _CALL.deadline = None
-        if isinstance(exc, _Refusal):
-            why, cls, message = exc.why, exc.cls, exc.message
-        else:
-            why = f"preparing the request failed ({type(exc).__name__})"
-            cls, message = RecheckRefused, f"preparing the request failed ({_exc_text(exc)}); nothing sent"
-        left = _release(ledger, call_id, kind, label, why, deadline_at, worst)
+        refusal = exc if isinstance(exc, _Refusal) else None
+        left = _release(ledger, call_id, kind, label, refusal.why if refusal else "preparing the request failed",
+                        deadline_at, worst)
         if not isinstance(exc, Exception):
             raise
-        raise cls(message + left) from exc
+        if refusal:
+            raise refusal.cls(refusal.message + left) from exc
+        raise RecheckRefused(f"preparing the request failed ({_exc_text(exc)}); nothing sent" + left) from exc
     return _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, est, mt, worst, call_id,
                  req, call, timer)
 
@@ -1493,7 +1492,9 @@ def _usage_evidence(data: bytes):
     value at the top level only (text inside other fields, such as the content, is never mistaken for it), with
     absurd integers read as unknown. Stops at the first value that cannot be read; returns None when no top-level
     usage object was read in full."""
-    text = data.decode("utf-8-sig", errors="replace")  # a leading BOM, as json.loads(bytes) accepts (R17-7)
+    # the encoding json.loads(bytes) itself detects: UTF-8 with or without a BOM (R17-7), UTF-16 or UTF-32, so a reply
+    # the ordinary decoder reads is never one this scan cannot (GPT round 19)
+    text = data.decode(json.detect_encoding(data), errors="replace")
     # every pair kept (duplicates too) and merged by the billing schema; every top-level "usage" copy counts (R17-4,
     # R18-1). NaN and the infinities decode to None: they prove nothing
     dec = json.JSONDecoder(parse_int=_bounded_int, parse_constant=lambda _c: None, object_pairs_hook=_Pairs)

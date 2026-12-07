@@ -46,7 +46,8 @@ opt-in OpenRouter real mode described below.
   (exit 3), not a budget refusal (exit 6). Any other failure between the
   reservation and the send (building the log line or the request, a missing
   key, the timer), of any type, releases the reservation the same way: one
-  guard owns that release. The release waits for
+  guard owns that release, and it releases before formatting anything about
+  the failure. The release waits for
   the ledger until 15 s past the deadline at most, an absolute ceiling inside
   the watchdog's 30 s margin; if it cannot be recorded, the refusal names the
   reservation's call id and says it stays charged at its worst case (fail
@@ -124,7 +125,8 @@ opt-in OpenRouter real mode described below.
     evidence: of each field only valid values count (a finite cost within
     $1,000,000, whole-number counts within 10^12, the details field only as an
     object), and the highest valid one wins, so a malformed duplicate cannot
-    mask a valid one; only a short string `id`, `model` and
+    mask a valid one. The scan reads the same encodings the reply decoder
+    accepts (UTF-8 with or without a BOM, UTF-16, UTF-32); only a short string `id`, `model` and
     `provider` from the reply go into the ledger. The mock keeps a caller-chosen `--ledger` (required
     there); it spends nothing.
   - `openrouter_run_policy.py` reads the same spend ledger for the allowance
