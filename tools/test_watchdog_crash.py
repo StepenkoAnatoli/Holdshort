@@ -2337,9 +2337,10 @@ class GroupIdReuse(unittest.TestCase):
                # its skip blamed something before seccomp when the probe ended by SIGSYS, as expected, and only its
                # output had been cut (the break test of 71dbfc5, H3)
                or (not r.get("trap_works") and probe.get("marker") == "unclear"
-                   and "the trapping filter cannot be shown in force here: its probe child's output was longer than "
-                   "64 KiB, and its last 64 KiB hold no marker ('opened' with this run's token), so whether the call "
-                   f"after the marker was reached cannot be seen (the probe ended with {probe.get('returncode')}): {r}")
+                   and "the trapping filter cannot be shown in force here: its probe child's output was cut (longer "
+                   "than 64 KiB, or growing while it was read: the break test of 1cd1d18, H4), and what was read holds "
+                   "no marker ('opened' with this run's token), so whether the call after the marker was reached "
+                   f"cannot be seen (the probe ended with {probe.get('returncode')}): {r}")
                or (not r.get("trap_works") and "the trapping filter cannot be shown in force here: its probe child "
                    f"printed {probe.get('output')!r} and ended with {probe.get('returncode')} (the marker "
                    f"'opened' with this run's token, and SIGSYS, -{int(signal.SIGSYS)}, expected); something may "
