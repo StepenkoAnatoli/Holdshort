@@ -52,15 +52,26 @@ AUTH_TTL_S = 600
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
+# what dispatch.py uses from each sibling: a sibling of another version that lacks one is refused at load,
+# not met later as an AttributeError (H3 added br.DECISION_MAX_BYTES; GPT on bfd78ba)
+NEEDS = {"route.py": ("load_host_policy", "supervise"),
+         "brief_route.py": ("BriefError", "DECISION_MAX_BYTES", "binding_hash", "canonical", "decide", "load_brief",
+                            "load_json_bounded")}
+
+
 def _load(name: str, file: str):
-    """Load a sibling module. Any failure (ImportError, SyntaxError, a missing attribute, ...) is an OSError,
-    so the parent and the child refuse through their existing OSError paths instead of a traceback."""
+    """Load a sibling module. Any failure (ImportError, SyntaxError, an error or SystemExit raised while it runs,
+    a module without what NEEDS lists) is an OSError, so the parent and the child refuse through their existing
+    OSError paths instead of a traceback or a silent exit. KeyboardInterrupt is not caught: an interrupt stays one."""
     try:
         spec = importlib.util.spec_from_file_location(name, HERE / file)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-    except Exception as exc:  # noqa: BLE001 - re-raised as the one type both callers handle
+        missing = [attr for attr in NEEDS.get(file, ()) if not hasattr(module, attr)]
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 - re-raised as the one type both callers handle
         raise OSError(f"cannot load {file}: {type(exc).__name__}: {exc}") from exc
+    if missing:
+        raise OSError(f"cannot load {file}: it lacks {', '.join(missing)} (a version this dispatcher cannot use)")
     return module
 
 

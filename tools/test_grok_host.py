@@ -1544,6 +1544,112 @@ class BreakTest742(Dispatch):
             self.assertEqual(D.shown(text), BR.shown(text))
 
 
+class GPTReviewBfd78ba(Dispatch):
+    """GPT's review of bfd78ba (PR #185): helper loading, the FIFO swap, path classification, the decision write."""
+
+    def tree(self, label: str, file: str, edit) -> Path:
+        """A copy of hosts/grok with `file` rewritten by edit(text); returns the copy's hosts/grok."""
+        import shutil
+        root = self.dir / f"tree-{label}"
+        shutil.copytree(GROK, root / "hosts" / "grok")
+        (root / "tools").symlink_to(GROK.parents[1] / "tools")
+        target = root / "hosts" / "grok" / file
+        target.write_text(edit(target.read_text(encoding="utf-8")), encoding="utf-8")
+        return root / "hosts" / "grok"
+
+    FUT = "from __future__ import annotations\n"
+
+    def breakages(self):
+        fut = self.FUT
+        return {
+            "SystemExit": ("brief_route.py", lambda t: t.replace(fut, fut + "raise SystemExit(0)\n", 1), "SystemExit"),
+            "old-brief_route": ("brief_route.py",  # 742a375's brief_route.py had no DECISION_MAX_BYTES
+                                lambda t: t.replace("DECISION_MAX_BYTES = 8 * BRIEF_MAX_BYTES\n", "", 1),
+                                "it lacks DECISION_MAX_BYTES"),
+            "old-route": ("route.py", lambda t: t.replace("def supervise(", "def supervise_renamed(", 1),
+                          "it lacks supervise"),
+            "SyntaxError-in-route": ("route.py", lambda t: t + "\ndef (\n", "SyntaxError"),
+        }
+
+    def dispatch_args(self, brief=None):
+        brief = brief or (self.fix / "brief-general.json")
+        return ["--brief", str(brief), "--policy", str(self.policy), "--decision", str(self.decision_for(brief)),
+                "--base-url", self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / "st")]
+
+    def test_g1a_the_parent_refuses_a_helper_that_exits_or_is_an_incompatible_version(self):
+        import contextlib
+        import io
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_bfd_g1a")
+        for label, (file, edit, expect) in self.breakages().items():
+            with self.subTest(label):
+                here = self.tree(f"g1a-{label}", file, edit)
+                out = io.StringIO()
+                with mock.patch.object(D, "HERE", here), contextlib.redirect_stdout(out):
+                    rc = D.main(self.dispatch_args())
+                self.assertEqual(rc, 3, out.getvalue())
+                self.assertIn(f"REFUSED: OSError: cannot load {file}", out.getvalue())
+                self.assertIn(expect, out.getvalue())
+                self.assertIn("No request sent; no process started.", out.getvalue())
+
+    def test_g1b_the_sending_child_refuses_a_helper_that_exits_or_is_an_incompatible_version(self):
+        import contextlib
+        import io
+        from unittest import mock
+        for label, (file, edit, expect) in self.breakages().items():
+            with self.subTest(label):
+                D = _load(DISPATCH, f"grok_dispatch_gpt_bfd_g1b_{label.replace('-', '_')}")
+                real, captured = D._load, {}
+
+                def load_capturing(name, f):
+                    m = real(name, f)
+                    if f == "route.py":
+                        m.supervise = lambda cmd, *a, **k: captured.setdefault("cmd", cmd) and 0
+                    return m
+                b = json.loads((self.fix / "brief-general.json").read_text())
+                b["objective"] += f" ({label})"  # a decision of its own: each is used once
+                with mock.patch.object(D, "_load", load_capturing), contextlib.redirect_stdout(io.StringIO()):
+                    D.main(self.dispatch_args(self.write(f"g1b-{label}.json", b)))
+                auth = Path(captured["cmd"][-1])
+                here = self.tree(f"g1b-{label}", file, edit)
+                err = io.StringIO()
+                with mock.patch.object(D, "HERE", here), contextlib.redirect_stderr(err):
+                    rc = D.main(captured["cmd"][2:])
+                self.assertEqual(rc, 3, err.getvalue())
+                self.assertIn("REFUSED in child", err.getvalue())
+                self.assertIn(expect, err.getvalue())
+                record = json.loads((auth.parent / "child-refusal.json").read_text())
+                self.assertIn(expect, record["refused-in-child"])
+
+    def test_g1c_a_failed_second_load_of_route_after_the_reservation_is_a_refusal_and_keeps_the_hash_used(self):
+        import contextlib
+        import io
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_bfd_g1c")
+        real, calls = D._load, []
+
+        def second_route_load_fails(name, f):
+            if f == "route.py":
+                calls.append(f)
+                if len(calls) == 2:  # the first is verify()'s; the second is main()'s, after _reserve()
+                    raise OSError("cannot load route.py: SyntaxError: injected")
+            return real(name, f)
+        brief = self.write("g1c.json", json.loads((self.fix / "brief-general.json").read_text()))
+        args = self.dispatch_args(brief)
+        h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
+        out = io.StringIO()
+        with mock.patch.object(D, "_load", second_route_load_fails), contextlib.redirect_stdout(out):
+            rc = D.main(args)
+        self.assertEqual(rc, 3, out.getvalue())
+        self.assertIn("REFUSED: OSError: cannot load route.py", out.getvalue())
+        self.assertNotIn("Dispatching", out.getvalue())
+        self.assertEqual(list((self.dir / "st").glob("**/dispatch-*")), [])  # no authorization, no child
+        self.assertIn(h, self.ledger.read_text(encoding="utf-8"))  # reserved before the load: stays used
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(D.main(args), 3)
+        self.assertIn("already used (replay refused)", out.getvalue())
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
@@ -1551,6 +1657,7 @@ for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(ConsoleSafety, _name, None)
     setattr(OutputForgingDispatch, _name, None)
     setattr(BreakTest742, _name, None)
+    setattr(GPTReviewBfd78ba, _name, None)
 
 
 if __name__ == "__main__":
