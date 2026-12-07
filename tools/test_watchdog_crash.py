@@ -1421,7 +1421,15 @@ elif case.startswith("send-refused-"):  # B1: a sandbox refuses pidfd_send_signa
     out["exit"] = he._cleanup_after_exit(proc, 1.0)
     out["grand_alive"] = alive(grand)  # read only: whatever is left ends with this pid namespace, never by its pid
 elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSYS), and nothing left to signal
-    import resource
+    # Every module this case uses is imported here, and the codecs it may need looked up, before its first child: a
+    # child runs as this case's uid and can write where Python looks for a module (this script's directory, tools/,
+    # a standard library the uid owns). The control wrote platform.py next to this script, the case imported it only
+    # later (for the filter), and the child's code ran inside the case: it hid a process the probe left, and B3
+    # passed with it running (the break test of 1cd1d18, H1). Once the first child may run, no module is imported
+    # at all (see the guard before the control)
+    import codecs, ctypes, locale, platform, resource, struct, tempfile
+    for _encoding in {sys.getfilesystemencoding(), locale.getpreferredencoding(False), "ascii", "utf-8"}:
+        codecs.lookup(_encoding)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     # Every file this case and its children write is bounded at 1 MiB, the soft and the hard limit both, so no child
     # can raise it again (without CAP_SYS_RESOURCE): with only the soft limit lowered, a probe raised it to its hard
@@ -1451,7 +1459,6 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # of 71dbfc5, H8). A run that itself holds these capabilities (CAP_SETUID, CAP_SYS_PTRACE, CAP_SYS_ADMIN or
     # CAP_CHECKPOINT_RESTORE: a run as root normally does, though uid 0 alone does not give them) leaves them to its
     # children, so such a run trusts its children. What is in force is read back and recorded, and B3 checks it
-    import ctypes
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
         out["unusable"] = ("B3's children could gain privileges here: PR_SET_NO_NEW_PRIVS: "
@@ -1464,6 +1471,13 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         print(json.dumps(out))
         sys.exit(0)
     out["dumpable"] = libc.prctl(3, 0, 0, 0, 0)  # PR_GET_DUMPABLE: 0, so no child without CAP_SYS_PTRACE can trace it
+
+    class NoImports:  # first on sys.meta_path: any module not yet imported is refused, so no child's file is run here
+        @staticmethod
+        def find_spec(name, path=None, target=None):
+            raise ImportError(f"B3's case imports no module once its children may run: {name}")
+    sys.meta_path.insert(0, NoImports)
+    out["imports_closed"] = True
     CUT = "[run_bounded: the output's start was cut; its last 64 KiB follow]\n"  # what a cut output starts with
     def run_bounded(argv, seconds):
         """B3's children (the control and the probe): both outputs written to temporary files of this case's own, the
@@ -1529,8 +1543,6 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         for a child without CAP_SYS_RESOURCE: one with it (a test run as real root, or a setuid program the control
         starts) can raise the hard limit; not shown here, as the break test's root lacked the capability. A child whose
         kill was refused may run on, unreaped."""
-        import tempfile
-
         def ended(pid, deadline):
             """Waits until DEADLINE for the child's exit, seen without reaping it. Returns (exited, in_time). The exit
             is in time only if the clock, read after the waitid that saw it, is still before DEADLINE: an exit seen at
@@ -2315,6 +2327,8 @@ class GroupIdReuse(unittest.TestCase):
         # nor trace B3's case (PR_SET_DUMPABLE 0): a member that traced it skipped its kill and passed B3 (the break
         # test of 71dbfc5, H8)
         self.assertEqual(r.get("dumpable"), 0, f"B3's children could trace its case: {r}")
+        # nor have it import a module they wrote: it imports none once they may run (the break test of 1cd1d18, H1)
+        self.assertIs(r.get("imports_closed"), True, f"B3's case could import a module its children wrote: {r}")
         self.assertEqual(r["timeout"], ["verified", ""], r)
         self.assertEqual(r["exit"], ["none-left", ""], r)
 
