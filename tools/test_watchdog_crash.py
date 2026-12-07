@@ -444,6 +444,11 @@ After GPT's thirty-first review of #179 (test code only):
     while a process is not dumpable), read with statx into a buffer filled beforehand: an outer policy that answered
     both PR_SET_DUMPABLE and PR_GET_DUMPABLE with a made-up 0 left the runner, or the case, dumpable while the
     readback said otherwise, a child traced it, and B3 passed. A getter that fails has a reason of its own
+
+After GPT's thirty-second review of #179 (test code only):
+  - the runner's and the case's /proc owner is required to be root at any uid, never exempted by geteuid(): a policy
+    that answered geteuid() with a made-up 0, as well as both prctl calls, made a uid-1000 runner skip the owner
+    check, a child traced it, and B3 passed. As root the owner is root either way, so the check holds and says nothing
 """
 from __future__ import annotations
 
@@ -809,7 +814,10 @@ def proc_stat_owner():
     observation of dumpability that does not go through prctl, whose answer an outer policy can make up (0 without
     making the call: SECCOMP_RET_ERRNO with 0) for the getter as well as the setter (GPT's thirty-first review). It is
     read with statx into a buffer filled with 0xFF first, so a statx answered so leaves the buffer as it was and reads
-    as no answer, never as root. As root, the entries are root's either way: the observation says nothing there."""
+    as no answer, never as root. The owner is required to be root whatever the process's uid: as root (or the root of
+    a user namespace) the entries are root's either way, so the check then holds and says nothing, and such a run
+    trusts its children; nothing is taken from geteuid(), which a policy can answer with a made-up 0 as well, and
+    which then exempted a uid-1000 runner from the check (GPT's thirty-second review)."""
     import ctypes, platform, struct
     nr = {"x86_64": 332, "aarch64": 291}.get(platform.machine())  # statx
     if nr is None:
@@ -1534,7 +1542,7 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # and seen so outside prctl, which an outer policy can answer with a made-up 0 for both calls: the case then
     # reported itself non-dumpable, a child traced it, skipped its kill, and B3 passed (GPT's thirty-first review)
     out["proc_owner"], unknown = proc_stat_owner()
-    if out["dumpable"] == 0 and os.geteuid() != 0 and (unknown or out["proc_owner"] != 0):
+    if out["dumpable"] == 0 and (unknown or out["proc_owner"] != 0):  # required at any uid (see proc_stat_owner)
         out["unusable"] = ("B3's children could trace its case here: "
                            + (unknown or f"its /proc entries are owned by uid {out['proc_owner']}, not root, though "
                                          "PR_GET_DUMPABLE answered 0"))
@@ -2367,7 +2375,7 @@ class GroupIdReuse(unittest.TestCase):
         # runner dumpable while the case, after exec, made itself non-dumpable and reported so; a child traced the
         # runner and B3 passed (GPT's thirtieth review)
         # The getter's answer can be made up as well (GPT's thirty-first review), so the runner is also seen
-        # non-dumpable outside prctl, from its /proc entries' owner (proc_stat_owner), unless it runs as root
+        # non-dumpable outside prctl, from its /proc entries' owner (proc_stat_owner), at any uid
         import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
         why = None
@@ -2381,7 +2389,7 @@ class GroupIdReuse(unittest.TestCase):
                 why = f"B3's runner's dumpability could not be read back: {state_error}"
             elif state != 0:
                 why = "B3's runner is still dumpable after PR_SET_DUMPABLE 0 reported success"
-            elif os.geteuid() != 0 and (unknown or owner != 0):
+            elif unknown or owner != 0:  # required at any uid, never exempted by geteuid() (see proc_stat_owner)
                 why = ("B3's runner cannot be shown non-dumpable: "
                        + (unknown or f"its /proc entries are owned by uid {owner}, not root, though PR_GET_DUMPABLE "
                                      "answered 0"))
@@ -2450,8 +2458,9 @@ class GroupIdReuse(unittest.TestCase):
         # nor trace B3's case (PR_SET_DUMPABLE 0): a member that traced it skipped its kill and passed B3 (the break
         # test of 71dbfc5, H8)
         self.assertEqual(r.get("dumpable"), 0, f"B3's children could trace its case: {r}")
-        if os.geteuid() != 0:  # and seen so outside prctl: its /proc entries are root's (GPT's thirty-first review)
-            self.assertEqual(r.get("proc_owner"), 0, f"B3's case's /proc entries are not root's: {r}")
+        # and seen so outside prctl: its /proc entries are root's, at any uid (GPT's thirty-first and thirty-second
+        # reviews)
+        self.assertEqual(r.get("proc_owner"), 0, f"B3's case's /proc entries are not root's: {r}")
         # nor have it import a module they wrote: it imports none once they may run (the break test of 1cd1d18, H1)
         self.assertIs(r.get("imports_closed"), True, f"B3's case could import a module its children wrote: {r}")
         self.assertEqual(r["timeout"], ["verified", ""], r)
