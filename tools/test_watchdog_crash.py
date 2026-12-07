@@ -2268,6 +2268,20 @@ class GroupIdReuse(unittest.TestCase):
 
     @unittest.skipUnless(LINUX, "seccomp and the subreaper are Linux")
     def test_b3_linux_a_policy_that_traps_pidfd_send_signal_is_not_reached_when_nothing_is_left(self):
+        # This runner reads the case's result and decides B3, so it is made non-dumpable before the case starts, as the
+        # case makes itself: tracing it then takes CAP_SYS_PTRACE. A child of the case, left in its session, traced the
+        # runner (no Yama policy), rewrote the case's result on the runner's read, and B3 passed with it running (the
+        # break test of 1cd1d18, H2). The runner stays so after B3: a process the case's children left (the setsid
+        # limit) could otherwise trace it once B3 has run and change what it records. Processes above the runner (a
+        # gate that runs it) are protected by the host's ptrace policy only: Yama's ptrace_scope 1, as on GitHub's
+        # runners, lets a process trace its descendants alone
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE 0
+            why = f"B3's runner cannot be made non-dumpable: {os.strerror(ctypes.get_errno())}"
+            if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
+                self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
+            self.skipTest(why)
         r = self.case("send-trapped")
         # B3's prerequisites: a Python with pidfd_send_signal and a working pidfd_open before the filter (the call
         # itself is not made there), a filter, and the filter shown in force (its probe child ends by SIGSYS). Each
