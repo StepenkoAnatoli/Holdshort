@@ -920,6 +920,11 @@ def settlement(status, parsed, price: dict, worst_micro: int, max_tokens: int, i
     A reply from another model or provider, or one whose usage is only partly readable, is never booked below the
     worst case, nor below what its readable usage proves (break tests of e761da9 via #191 and of 4addb7d)."""
     if status != 200 or not isinstance(parsed, dict):
+        # urllib passes every 2xx: a 2xx other than 200 is never a success, but the usage it carries still proves
+        # cost, so it settles at max(worst case, that proof) (break test of 9a2da56, H2)
+        proven = _proven_cost(parsed, price)[0] if isinstance(parsed, dict) else None
+        if proven is not None and proven > worst_micro:
+            return proven, f"HTTP {status}: its readable usage proves more than the worst case"
         return worst_micro, f"HTTP {status} or unreadable reply: kept at worst case"
     proven, why, complete = _proven_cost(parsed, price)
     if identity_ok and complete:
@@ -1004,8 +1009,11 @@ def _release(ledger, call_id, kind, label, why, deadline_at: float, worst: int) 
                deadline_at=deadline_at + CLEANUP_MARGIN_S)
         return ""
     except Exception as exc:  # noqa: BLE001 - any failure leaves the reservation charged; say so, never hide it
+        # the release may have failed after its ledger line was written: then the ledger no longer reads back
+        # (fail closed) and says so on every later read; this refusal says it may (break test of 9a2da56, H3)
         return (f"; the reservation {call_id} stays charged at its worst case ${micro_to_usd(worst):.6f} "
-                f"(release failed: {_exc_text(exc)})")
+                f"(release failed: {_exc_text(exc)}); if the release was partly written, the spend ledger may be "
+                "inconsistent, and real mode refuses until it is repaired")
 
 
 class _Refusal(Exception):
@@ -1030,8 +1038,13 @@ def _exc_text(exc) -> str:
 
 def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, expected_provider, est, mt, worst,
                  deadline_at, recheck) -> dict:
-    call_id = reserve(ledger, worst, stop_at, {"kind": kind, "label": label, "model-requested": body["model"],
-                                               "prompt-estimate": est, "max-tokens": mt}, deadline_at=deadline_at)
+    try:
+        call_id = reserve(ledger, worst, stop_at, {"kind": kind, "label": label, "model-requested": body["model"],
+                                                   "prompt-estimate": est, "max-tokens": mt}, deadline_at=deadline_at)
+    except OSError as exc:  # a reservation that cannot be written is a ledger refusal, not a crash (break test of
+        # 9a2da56, H4); if part of it was written the ledger no longer reads back, and every later call refuses
+        raise LedgerError(f"the reservation could not be written ({_exc_text(exc)}); nothing sent; the spend ledger "
+                          "may be inconsistent") from exc
     # one guard over everything between the reservation and the send: any failure before the request can go out
     # releases the reservation, or names it as still charged (GPT round 17, R17-2). This guard alone releases:
     # _prepare_send() never settles, it only reports a refusal (_Refusal) or fails, so a failure of any type, a
@@ -1104,6 +1117,10 @@ def _prepare_send(body, ledger, log_fd, kind, label, timeout, worst, deadline_at
             why = "the recheck before sending did not finish before the call's deadline"
         elif "why" not in result:
             why = "the recheck before sending ended without a result"
+        elif result["why"] is not None and (type(result["why"]) is not str or not result["why"]):
+            # only None passes, and only a plain non-empty str is a reason: a falsy result was taken as a pass, and a
+            # str subclass could run its own formatting before the release (break test of 9a2da56, H7)
+            why = "the recheck before sending returned something other than None or a reason"
         else:
             why = result["why"]
     req = None
@@ -1174,8 +1191,10 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
             error = _error_text(exc)
         except Exception:
             error = f"HTTP {exc.code}"
-    except (OSError, ValueError, RecursionError, http.client.HTTPException) as exc:  # none of these are OSError
-        error = f"{type(exc).__name__}: {exc}"
+    except Exception as exc:  # noqa: BLE001 - a transport failure of any type (a thread that cannot start, memory)
+        # settles below like any other error: the reservation is never left unsettled and unreported (break test of
+        # 9a2da56, H1)
+        error = _exc_text(exc)
     finally:
         timer.cancel()
         _CALL.deadline = None
@@ -1328,9 +1347,17 @@ def _open_log(path: Path, protected: list | None = None) -> int:
     """An O_APPEND descriptor for the request log, never through a symlink, checked on the open file itself (so a
     link made after any earlier check is caught too). Raises LedgerError or OSError."""
     ensure_parent(path)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    # O_NONBLOCK: a FIFO opened for writing would otherwise block until a reader appears, past any deadline; with it
+    # the open fails at once (ENXIO) or succeeds, and anything but a regular file is refused (break test of 9a2da56, H5)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | nonblock, 0o600)
     try:
-        prob = _same_inode_problem(os.fstat(fd), path, protected) if protected else None
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise LedgerError(f"request log {path} is not a regular file")
+        if nonblock:
+            os.set_blocking(fd, True)
+        prob = _same_inode_problem(st, path, protected) if protected else None
         if prob:
             raise LedgerError(prob)
     except BaseException:  # the descriptor is closed on every failure before chat() owns it (GPT on aa4e45d, F7)

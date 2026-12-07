@@ -43,7 +43,8 @@ opt-in OpenRouter real mode described below.
   an explicit result passes (a worker that ends without one, fails or cannot
   start refuses). A failure, a recheck that does not finish or an exhausted
   deadline releases the reservation, sends nothing and is a child refusal
-  (exit 3), not a budget refusal (exit 6). Any other failure between the
+  (exit 3), not a budget refusal (exit 6). Only a recheck that returns `None`
+  passes; any other result refuses. Any other failure between the
   reservation and the send (building the log line or the request, a missing
   key, the timer), of any type, releases the reservation the same way: one
   guard owns that release, and it releases before formatting anything about
@@ -51,7 +52,12 @@ opt-in OpenRouter real mode described below.
   the ledger until 15 s past the deadline at most, an absolute ceiling inside
   the watchdog's 30 s margin; if it cannot be recorded, the refusal names the
   reservation's call id and says it stays charged at its worst case (fail
-  closed). An abandoned log worker writes through its own duplicate of the
+  closed), and that the spend ledger may be inconsistent if the release was
+  partly written (every later read then refuses until it is repaired). A
+  reservation that cannot be written refuses with a ledger error, nothing
+  sent. A request log that is not a regular file (a FIFO, say) refuses at once
+  instead of blocking. A transport failure of any type settles the call at
+  its worst case. An abandoned log worker writes through its own duplicate of the
   log's descriptor, so a late line can only land in the request log. A single local ledger write or fsync
   that the kernel blocks cannot be interrupted from Python; the watchdog is the
   backstop there, and the reservation then stays charged; connection set-up is included, not per socket read:
@@ -126,7 +132,8 @@ opt-in OpenRouter real mode described below.
     $1,000,000, whole-number counts within 10^12, the details field only as an
     object), and the highest valid one wins, so a malformed duplicate cannot
     mask a valid one. The scan reads the same encodings the reply decoder
-    accepts (UTF-8 with or without a BOM, UTF-16, UTF-32); only a short string `id`, `model` and
+    accepts (UTF-8 with or without a BOM, UTF-16, UTF-32). A 2xx reply other
+    than 200 is never a success, but its readable usage still counts; only a short string `id`, `model` and
     `provider` from the reply go into the ledger. The mock keeps a caller-chosen `--ledger` (required
     there); it spends nothing.
   - `openrouter_run_policy.py` reads the same spend ledger for the allowance

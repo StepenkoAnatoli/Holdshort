@@ -36,6 +36,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -461,8 +462,8 @@ class F05_Money(Base):
     def test_f05_a_killed_child_keeps_its_reservation(self):
         OR = load("openrouter.py")
 
-        class Kill(Exception):
-            pass
+        class Kill(BaseException):  # a kill raises nothing in Python: the nearest model is a BaseException, which
+            pass                    # nothing catches; an ordinary Exception now settles (break test of 9a2da56, H1)
 
         class Dies(Recorder):
             def open(self, req, timeout=None):
@@ -4047,22 +4048,25 @@ class GPT20_ReviewOf5ae13ae(Base):
 
     def test_f1_an_exception_that_fails_inspection_is_still_released_once(self):
         import urllib.request as _ur
-        OR = load("openrouter.py")
 
         class BadClass(Exception):  # isinstance() falls back to __class__, which raises
             @property
             def __class__(self):
                 raise RuntimeError("inspection failed")
 
-        class BadTruth(OR._Refusal):  # a _Refusal look-alike whose truth test raises
-            def __bool__(self):
-                raise RuntimeError("truth test failed")
-
         class BadAttr(Exception):  # any attribute read raises
             def __getattribute__(self, name):
                 raise RuntimeError("attribute read failed")
-        for name, make in (("__class__", BadClass), ("__bool__", lambda: BadTruth("w", OR.BudgetError, "m")),
-                           ("__getattribute__", BadAttr)):
+
+        def bad_truth(OR):
+            # built from the module under test, so a return to subclass matching (isinstance) before the release
+            # would reach this __bool__ (GPT round 21, P3)
+            class BadTruth(OR._Refusal):  # a _Refusal subclass whose truth test raises
+                def __bool__(self):
+                    raise RuntimeError("truth test failed")
+            return BadTruth("w", OR.BudgetError, "m")
+        for name, make in (("__class__", lambda OR: BadClass()), ("__bool__", bad_truth),
+                           ("__getattribute__", lambda OR: BadAttr())):
             with self.subTest(name):
                 self.use_state_root(self.dir / f"root-{name}")
                 OR = load("openrouter.py")
@@ -4070,7 +4074,7 @@ class GPT20_ReviewOf5ae13ae(Base):
                 OR.OPENER_FACTORY = rec.factory
                 releases = self._count_releases(OR)
                 real = _ur.Request
-                _ur.Request = lambda *a, make=make, **k: (_ for _ in ()).throw(make())
+                _ur.Request = lambda *a, make=make, OR=OR, **k: (_ for _ in ()).throw(make(OR))
                 try:
                     with self.assertRaises(BaseException):
                         self._chat(OR)
@@ -4102,6 +4106,122 @@ class GPT20_ReviewOf5ae13ae(Base):
                     self.assertIn("error", out)
                     st = self.dir / f"st-{letter}"
                     self.assertFalse((st / "response-content.txt").exists(), out)
+
+
+class BT21_BreakTestOf9a2da56(Base):
+    """Break test of 9a2da56 (contract probes from a fresh reader): a transport failure outside the caught types left
+    the reservation unsettled and unreported (H1); a 2xx reply other than 200 settled below what its usage proves
+    (H2); a release that failed after writing its ledger line said only "stays charged" of a ledger left unreadable
+    (H3); a failed reservation escaped as a raw OSError (H4); a FIFO request log blocked past the deadline (H5); a
+    falsy recheck result that is not None passed as a pass (H7)."""
+
+    BODY = GPT14_ReviewOfC2554df.BODY
+    PRICE5 = GPT14_ReviewOfC2554df.PRICE5
+    _chat = GPT18_ReviewOfBccc39a._chat
+
+    def test_h1_a_transport_failure_of_any_type_settles_the_reservation(self):
+        for err in (RuntimeError("can't start new thread"), MemoryError(), LookupError("x")):
+            with self.subTest(type(err).__name__):
+                self.use_state_root(self.dir / f"root-{type(err).__name__}")
+                OR = load("openrouter.py")
+                OR.OPENER_FACTORY = Recorder(error=err).factory
+                r = self._chat(OR)
+                ents = OR.read_ledger(self.spend)
+                reserved = {e["call-id"] for e in ents if e["entry"] == "reserve"}
+                settled = {e["call-id"] for e in ents if e["entry"] == "settle"}
+                self.assertEqual(reserved, settled)
+                self.assertIsNone(r["response"])
+                self.assertIn(type(err).__name__, r["error"])
+                self.assertEqual(r["cost-micro"], OR.spent_micro(self.spend))
+
+    def test_h2_a_2xx_reply_other_than_200_settles_at_what_its_usage_proves(self):
+        usage = {"prompt_tokens": 700, "completion_tokens": 10**7, "cost": 0.01}
+        got = {}
+        for status in (200, 203):
+            self.use_state_root(self.dir / f"root-{status}")
+            OR = load("openrouter.py")
+            OR.OPENER_FACTORY = Recorder(status=status, payload=reply(usage=usage)).factory
+            got[status] = self._chat(OR)["cost-micro"]
+        self.assertGreater(got[200], 10**7)
+        self.assertGreaterEqual(got[203], got[200], f"HTTP 203 settled below its usage: {got}")
+
+    def test_h3_a_release_that_fails_after_its_ledger_line_says_the_ledger_may_be_inconsistent(self):
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Recorder(payload=reply()).factory
+        real, n = OR.os.replace, [0]
+
+        def replace(*a, **k):
+            n[0] += 1
+            if n[0] == 2:  # the reservation's head is the first replace; the release's head is the second
+                raise OSError(28, "No space left on device")
+            return real(*a, **k)
+        OR.os.replace = replace
+        try:
+            with self.assertRaises(OR.RecheckRefused) as cm:
+                self._chat(OR, deadline_at=time.monotonic() + 60, recheck=lambda: "refuse")
+        finally:
+            OR.os.replace = real
+        with self.assertRaises(OR.LedgerError):
+            OR.spent_micro(self.spend)  # the ledger line was written, its head was not: unreadable, fail closed
+        self.assertIn("stays charged", str(cm.exception))
+        self.assertIn("may be inconsistent", str(cm.exception))
+
+    def test_h4_a_reservation_that_cannot_be_written_is_a_ledger_refusal(self):
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        real = OR.os.fsync
+        OR.os.fsync = lambda fd: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+        try:
+            with self.assertRaises(OR.LedgerError) as cm:
+                self._chat(OR)
+        finally:
+            OR.os.fsync = real
+        self.assertEqual(rec.calls, [])
+        self.assertIn("nothing sent", str(cm.exception))
+
+    def test_h5_a_request_log_that_is_not_a_regular_file_refuses_at_once(self):
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        self.log.unlink(missing_ok=True)
+        os.mkfifo(self.log)
+        out = {}
+
+        def run():
+            try:
+                self._chat(OR, deadline_at=time.monotonic() + 1)
+                out["r"] = "returned"
+            except BaseException as exc:  # noqa: BLE001
+                out["r"] = exc
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        th.join(5)
+        if th.is_alive():  # unblock the writer before failing
+            fd = os.open(self.log, os.O_RDONLY | os.O_NONBLOCK)
+            th.join(5)
+            os.close(fd)
+            self.fail("chat() blocked opening a FIFO request log past its deadline")
+        self.assertIsInstance(out["r"], OR.BudgetError)
+        self.assertEqual(rec.calls, [])
+
+    def test_h7_only_none_passes_the_recheck(self):
+        for val in (False, 0, "", [], b"x"):
+            with self.subTest(repr(val)):
+                self.use_state_root(self.dir / f"root-{type(val).__name__}-{len(repr(val))}")
+                OR = load("openrouter.py")
+                rec = Recorder(payload=reply())
+                OR.OPENER_FACTORY = rec.factory
+                with self.assertRaises(OR.RecheckRefused):
+                    self._chat(OR, deadline_at=time.monotonic() + 60, recheck=lambda v=val: v)
+                self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
+        OR = load("openrouter.py")  # control: None passes
+        self.use_state_root(self.dir / "root-none")
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        self._chat(OR, deadline_at=time.monotonic() + 60, recheck=lambda: None)
+        self.assertEqual(len(rec.calls), 1)
 
 
 if __name__ == "__main__":
