@@ -2386,9 +2386,13 @@ class GroupIdReuse(unittest.TestCase):
         # case makes itself: tracing it then takes CAP_SYS_PTRACE. A child of the case, left in its session, traced the
         # runner (no Yama policy), rewrote the case's result on the runner's read, and B3 passed with it running (the
         # break test of 1cd1d18, H2). The runner stays so after B3: a process the case's children left (the setsid
-        # limit) could otherwise trace it once B3 has run and change what it records. Processes above the runner (a
-        # gate that runs it) are protected by the host's ptrace policy only: Yama's ptrace_scope 1, as on GitHub's
-        # runners, lets a process trace its descendants alone
+        # limit) could otherwise trace it once B3 has run and change what it records. Until B3 the runner is
+        # dumpable, so before then the host's ptrace policy alone keeps any process of its uid from tracing it, and a
+        # tracer attached then stays attached and can make every check below answer as it likes: a process started
+        # before the run, not the runner's ancestor, traced it from its start, skipped both prctl calls, wrote root
+        # into its statx result and the case's result into its read, and B3 passed with a process left (the break
+        # test of 4c109ee, H6). Yama's ptrace_scope 1, as on GitHub's runners, lets a process trace its descendants
+        # alone, which leaves the processes above the runner (a gate that runs it)
         # What is in force is read back, not taken from the setter's return: an outer policy can answer the call with
         # 0 and not make it (SECCOMP_RET_ERRNO with 0), and matched to the runner's call site alone it left the
         # runner dumpable while the case, after exec, made itself non-dumpable and reported so; a child traced the
