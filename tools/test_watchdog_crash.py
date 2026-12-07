@@ -470,6 +470,14 @@ After the break test of #179 at 3537c73 (its contract probes on that delta; test
   - comments state two more trusts: every process of the run's uid that runs while B3 starts (it can open the case's
     pipes through /proc, which Yama's ptrace_scope 1 does not limit; H1, with GPT's round-34 note on PR_SET_PTRACER),
     and any route to root outside no_new_privs that a child can drive (a command server of its uid with sudo; H4)
+
+After GPT's review of eac3c3f and its thirty-fifth review of #179 (test code only):
+  - B3's case requires each readback before its first child: no_new_privs read back as 1, dumpable read back as 0,
+    and its /proc owner root. With the dumpable setter answered 0 and the getter answering 1, the case started its
+    children, one traced it and rewrote its result, and B3 passed
+  - only a failed open takes a record as gone: a close that failed with ENOENT after the read reached the same
+    handler, and B3 passed with a process left in the control's session
+  - the comment on the runner and the case states the kernel's own access check and Yama's PR_SET_PTRACER exception
 """
 from __future__ import annotations
 
