@@ -2301,10 +2301,18 @@ class GroupIdReuse(unittest.TestCase):
         # limit) could otherwise trace it once B3 has run and change what it records. Processes above the runner (a
         # gate that runs it) are protected by the host's ptrace policy only: Yama's ptrace_scope 1, as on GitHub's
         # runners, lets a process trace its descendants alone
+        # What is in force is read back, not taken from the setter's return: an outer policy can answer the call with
+        # 0 and not make it (SECCOMP_RET_ERRNO with 0), and matched to the runner's call site alone it left the
+        # runner dumpable while the case, after exec, made itself non-dumpable and reported so; a child traced the
+        # runner and B3 passed (GPT's thirtieth review)
         import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
+        why = None
         if libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE 0
             why = f"B3's runner cannot be made non-dumpable: {os.strerror(ctypes.get_errno())}"
+        elif libc.prctl(3, 0, 0, 0, 0) != 0:  # PR_GET_DUMPABLE: what is in force
+            why = "B3's runner is still dumpable after PR_SET_DUMPABLE 0 reported success"
+        if why:
             if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
                 self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
             self.skipTest(why)
