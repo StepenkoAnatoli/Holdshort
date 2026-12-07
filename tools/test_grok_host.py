@@ -1353,6 +1353,13 @@ class OutputForgingDispatch(Dispatch):
 class BreakTest742(Dispatch):
     """Break test of 742a375 (fresh-reader contract probes), and GPT's two P3 test gaps on it (k3, k5)."""
 
+    def test_h1_an_unusable_brief_path_is_a_blocked_decision_not_a_traceback(self):
+        # is_file() was outside load_json_bounded's try; it re-raises ENAMETOOLONG (Python 3.13)
+        p = self.route(Path("/tmp/" + "a" * 300))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertIn("brief unreadable", p.stdout)
+
     def test_k3b_the_sending_child_reports_a_refusal_when_brief_route_cannot_be_loaded(self):
         # GPT on 742a375 (P3): test_k3 covered only the parent; the child must refuse, escape and record it too
         import contextlib
