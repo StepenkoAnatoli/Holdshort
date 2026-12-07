@@ -1570,19 +1570,32 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                            f"{os.strerror(ctypes.get_errno())}")
         print(json.dumps(out))
         sys.exit(0)
+    # Each readback is required here, before the first child, not only recorded for the runner to assert once the
+    # children have run: while they run, a case that is dumpable or without no_new_privs is theirs to change. With
+    # PR_SET_DUMPABLE answered 0 and not made, and the getter answering truly (1), the case started its children; one
+    # traced it, skipped its kill, left the session and rewrote the case's result to say dumpable 0 and owner root,
+    # and B3 passed with it running (GPT's review of eac3c3f)
     out["no_new_privs"] = libc.prctl(39, 0, 0, 0, 0) == 1  # PR_GET_NO_NEW_PRIVS: what every child inherits
+    if not out["no_new_privs"]:
+        out["unusable"] = ("B3's children could gain privileges here: PR_GET_NO_NEW_PRIVS does not answer 1 after "
+                           "PR_SET_NO_NEW_PRIVS reported success")
+        print(json.dumps(out))
+        sys.exit(0)
     if libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE 0
         out["unusable"] = f"B3's children could trace its case here: PR_SET_DUMPABLE: {os.strerror(ctypes.get_errno())}"
         print(json.dumps(out))
         sys.exit(0)
     out["dumpable"] = libc.prctl(3, 0, 0, 0, 0)  # PR_GET_DUMPABLE: 0, so no child without CAP_SYS_PTRACE can trace it
+    dumpable_error = os.strerror(ctypes.get_errno())
     # and seen so outside prctl, which an outer policy can answer with a made-up 0 for both calls: the case then
     # reported itself non-dumpable, a child traced it, skipped its kill, and B3 passed (GPT's thirty-first review)
     out["proc_owner"], unknown = proc_stat_owner()
-    if out["dumpable"] == 0 and (unknown or out["proc_owner"] != 0):  # required at any uid (see proc_stat_owner)
-        out["unusable"] = ("B3's children could trace its case here: "
-                           + (unknown or f"its /proc entries are owned by uid {out['proc_owner']}, not root, though "
-                                         "PR_GET_DUMPABLE answered 0"))
+    if out["dumpable"] != 0 or unknown or out["proc_owner"] != 0:  # owner required at any uid (see proc_stat_owner)
+        out["unusable"] = "B3's children could trace its case here: " + (
+            f"its dumpability could not be read back: {dumpable_error}" if out["dumpable"] < 0
+            else "it is still dumpable after PR_SET_DUMPABLE 0 reported success" if out["dumpable"] != 0
+            else unknown or f"its /proc entries are owned by uid {out['proc_owner']}, not root, though PR_GET_DUMPABLE "
+                            "answered 0")
         print(json.dumps(out))
         sys.exit(0)
 
