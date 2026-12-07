@@ -1748,6 +1748,12 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         # GPT on 7e9564d (Convos #15, P2): dispatch also calls decide(brief, policy) without now
         "decide-now-required": ("brief_route.py", lambda t: t + "\ndef decide(brief, policy, *, now):\n    return {}\n",
                                 "decide is not a synchronous function of (brief, policy) and of (brief, policy, now=)"),
+        # GPT on 8734a32 (P2): async behind a partial of a functools.wraps wrapper
+        "supervise-partial-of-wrapped-async": ("route.py", lambda t: t + (
+            "\nimport functools\n\n\nasync def _async_supervise2(command, task_id, state, timeout=30):\n    return 0\n\n\n"
+            "@functools.wraps(_async_supervise2)\ndef _wrapped_supervise2(*args, **kwargs):\n"
+            "    return _async_supervise2(*args, **kwargs)\n\n\nsupervise = functools.partial(_wrapped_supervise2)\n"),
+            "supervise is not a synchronous function of"),
         "decide-generator": ("brief_route.py", lambda t: t + "\ndef decide(brief, policy, now=None):\n    yield {}\n",
                              "decide is not a synchronous function of"),
         "load_brief-async-generator": ("brief_route.py", lambda t: t + "\nasync def load_brief(path):\n    yield {}\n",
@@ -2076,6 +2082,77 @@ class GPTReview7e9564d(GPTReview9d89e01):
         self.assertTrue(why.startswith("z" * D.REFUSAL_REASON_MAX) and why.endswith(" [truncated]"), why[-40:])
 
 
+class GPTReview8734a32(GPTReview7e9564d):
+    """GPT's review of 8734a32 (Convos #22): nested call layers, ledger memory, ledger capacity."""
+
+    def test_s1_async_or_generator_at_any_nested_call_layer_is_not_synchronous(self):
+        import functools
+        D = _load(DISPATCH, "grok_dispatch_gpt_873_s1")
+
+        async def a(x):
+            return x
+
+        def g(x):
+            yield x
+
+        def sync(x):
+            return x
+
+        @functools.wraps(a)
+        def wa(*args, **kw):
+            return a(*args, **kw)
+
+        @functools.wraps(g)
+        def wg(*args, **kw):
+            return g(*args, **kw)
+
+        @functools.wraps(sync)
+        def ws(*args, **kw):
+            return sync(*args, **kw)
+
+        class AsyncCall:
+            async def __call__(self, x):
+                return x
+
+        class SyncCall:
+            def __call__(self, x):
+                return x
+
+        class WrapsCall:
+            __call__ = wa
+
+        class PartialWrapsCall:
+            __call__ = functools.partial(wa)
+
+        class Methods:
+            m = wa
+            n = sync
+
+        deep = sync
+        for _ in range(100):
+            deep = functools.wraps(deep)(lambda *x, **k: None)
+        looped = functools.wraps(sync)(lambda *x: None)
+        looped.__wrapped__ = looped
+        not_synchronous = {
+            "partial(wraps(async))": functools.partial(wa),
+            "object.__call__ = wraps(async)": WrapsCall(),
+            "object.__call__ = partial(wraps(async))": PartialWrapsCall(),
+            "partial(object with async __call__)": functools.partial(AsyncCall()),
+            "partial(partial(wraps(generator)))": functools.partial(functools.partial(wg)),
+            "bound method of wraps(async)": Methods().m,
+            "a __wrapped__ cycle": looped,
+            "more than CALL_LAYERS_MAX layers": deep,
+        }
+        synchronous = {"function": sync, "partial(function)": functools.partial(sync), "wraps(function)": ws,
+                       "partial(wraps(function))": functools.partial(ws), "object with __call__": SyncCall(),
+                       "bound method": Methods().n, "class": SyncCall, "builtin": len, "partial(builtin)": functools.partial(len)}
+        for label, value in not_synchronous.items():
+            with self.subTest(label):
+                self.assertFalse(D._synchronous(value))
+        for label, value in synchronous.items():
+            with self.subTest(label):
+                self.assertTrue(D._synchronous(value))
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
@@ -2090,6 +2167,9 @@ for _name in [n for n in vars(GPTReviewBfd78ba) if n.startswith("test_")]:
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
         setattr(GPTReview7e9564d, _name, None)
+for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d):
+    for _name in [n for n in vars(_cls) if n.startswith("test_")]:
+        setattr(GPTReview8734a32, _name, None)
 
 
 if __name__ == "__main__":

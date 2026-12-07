@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import hashlib
 import importlib.util
 import inspect
@@ -71,19 +72,46 @@ def _exception_type(value) -> bool:
     return isinstance(value, type) and issubclass(value, Exception)
 
 
+CALL_LAYERS_MAX = 64
+
+
+def _call_layers(value):
+    """Every object calling value goes through: value, then (in any order and nesting) a functools.partial's func,
+    a __wrapped__ (functools.wraps), a bound method's __func__, and the __call__ of a callable object that is
+    neither a routine nor a class. None for a cycle or more than CALL_LAYERS_MAX layers (GPT on 8734a32)."""
+    layers, stack, seen = [], [value], set()
+    while stack:
+        v = stack.pop()
+        if id(v) in seen or len(layers) >= CALL_LAYERS_MAX:
+            return None
+        seen.add(id(v))
+        layers.append(v)
+        inner = []
+        if isinstance(v, functools.partial):
+            inner.append(v.func)
+        if inspect.ismethod(v):
+            inner.append(v.__func__)
+        wrapped = inspect.getattr_static(v, "__wrapped__", None)
+        if wrapped is not None:
+            inner.append(getattr(v, "__wrapped__"))
+        if not inspect.isroutine(v) and not isinstance(v, (type, functools.partial)):
+            call = inspect.getattr_static(type(v), "__call__", None)
+            if call is not None and not isinstance(call, type(object.__call__)):  # not the builtin slot
+                inner.append(getattr(type(v), "__call__"))
+        stack.extend(x for x in inner if x is not None)
+    return layers
+
+
 def _synchronous(value) -> bool:
-    """False when calling value would return a coroutine or a generator instead of running it (GPT on 7e9564d):
-    an async def or generator function, also behind functools.wraps (its __wrapped__ chain) or functools.partial,
-    or an object whose __call__ is one. A wrapper that hides an async function without __wrapped__ cannot be seen
-    here; the siblings are trusted code of this checkout, and this check is for versions, not for disguise."""
-    try:
-        targets = [value, inspect.unwrap(value)]
-    except ValueError:  # a __wrapped__ cycle
+    """False when calling value would return a coroutine or a generator instead of running it (GPT on 7e9564d and
+    8734a32): an async def, generator or async generator function at any layer _call_layers() finds, or layers
+    that cycle or nest past CALL_LAYERS_MAX. A wrapper that hides an async function without __wrapped__ cannot be
+    seen here; the siblings are trusted code of this checkout, and this check is for versions, not for disguise."""
+    layers = _call_layers(value)
+    if layers is None:
         return False
-    if not inspect.isroutine(value) and not isinstance(value, type):
-        targets.append(getattr(type(value), "__call__", None))
     return not any(inspect.iscoroutinefunction(t) or inspect.isgeneratorfunction(t) or inspect.isasyncgenfunction(t)
-                   for t in targets if t is not None)
+                   for t in layers)
 
 
 def _accepts(*args, **kwargs):
