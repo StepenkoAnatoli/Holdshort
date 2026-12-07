@@ -1563,11 +1563,16 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             # are read, and an output that grew while it was read (a process that left the session can still write to
             # it) counts as cut: what was read may not be its end (GPT's twenty-seventh review: a file that grew
             # between the size and the read gave more than LIMIT bytes, marked not cut)
-            size = f.seek(0, os.SEEK_END)
+            # Read by position (fstat, pread), never through the file offset: the child's stdout shares this file's
+            # open description, so a seek here moved the offset a process still holding it writes at, and its write
+            # overwrote the marker without growing the file; B3 then failed with the real filter as one that "traps
+            # another call" (the break test of 1cd1d18, H3). What a process holding the description does on purpose
+            # (seek, truncate) is the setsid limit's
+            fd = f.fileno()
+            size = os.fstat(fd).st_size
             start = max(0, size - limit)
-            f.seek(start)
-            data = f.read(size - start)
-            cut = start > 0 or f.seek(0, os.SEEK_END) != size
+            data = os.pread(fd, size - start, start)
+            cut = start > 0 or len(data) != size - start or os.fstat(fd).st_size != size
             return (CUT if cut else "") + data.decode(errors="replace"), cut
 
         # Both fail closed: a /proc that cannot be read or parsed is one that cannot show the group empty, never an
