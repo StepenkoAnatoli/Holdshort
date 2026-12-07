@@ -1732,12 +1732,26 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         "BriefError-not-a-class": ("brief_route.py", lambda t: t + "\nBriefError = 'BriefError'\n",
                                    "BriefError is not an Exception subclass"),
         "decide-one-argument": ("brief_route.py", lambda t: t + "\ndef decide(brief):\n    return {}\n",
-                                "decide is not a function of (brief, policy, now=)"),
+                                "decide is not a synchronous function of (brief, policy, now=)"),
         "load_brief-not-callable": ("brief_route.py", lambda t: t + "\nload_brief = None\n",
-                                    "load_brief is not a function of (path)"),
+                                    "load_brief is not a synchronous function of (path)"),
         "supervise-one-argument": ("route.py", lambda t: t + "\ndef supervise(command):\n    return 0\n",
-                                   "supervise is not a function of (command, task_id, state, timeout)"),
+                                   "supervise is not a synchronous function of (command, task_id, state, timeout)"),
         "POLICY_MAX_BYTES-missing": ("route.py", lambda t: t + "\ndel POLICY_MAX_BYTES\n", "it lacks POLICY_MAX_BYTES"),
+        # GPT on 7e9564d (P2): the right parameters, but calling them runs nothing
+        "supervise-async": ("route.py", lambda t: t + "\nasync def supervise(command, task_id, state, timeout=30):\n"
+                            "    return 0\n", "supervise is not a synchronous function of"),
+        "supervise-async-behind-wraps": ("route.py", lambda t: t + (
+            "\nimport functools\n\n\nasync def _async_supervise(command, task_id, state, timeout=30):\n    return 0\n\n\n"
+            "@functools.wraps(_async_supervise)\ndef supervise(*args, **kwargs):\n    return _async_supervise(*args, **kwargs)\n"),
+            "supervise is not a synchronous function of"),
+        "decide-generator": ("brief_route.py", lambda t: t + "\ndef decide(brief, policy, now=None):\n    yield {}\n",
+                             "decide is not a synchronous function of"),
+        "load_brief-async-generator": ("brief_route.py", lambda t: t + "\nasync def load_brief(path):\n    yield {}\n",
+                                       "load_brief is not a synchronous function of"),
+        "load_host_policy-async-callable-object": ("route.py", lambda t: t + (
+            "\nclass _AsyncPolicyLoader:\n    async def __call__(self, path):\n        return None, 'x'\n\n\n"
+            "load_host_policy = _AsyncPolicyLoader()\n"), "load_host_policy is not a synchronous function of"),
     }
 
     def test_f1a_the_parent_refuses_helper_exports_of_the_wrong_shape(self):
@@ -1797,7 +1811,8 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         return t, box.get("rc"), err.getvalue()
 
     def test_f1b_the_sending_child_refuses_helper_exports_of_the_wrong_shape(self):
-        for label in ("DECISION_MAX_BYTES-a-string", "decide-one-argument", "supervise-one-argument"):
+        for label in ("DECISION_MAX_BYTES-a-string", "decide-one-argument", "supervise-one-argument", "supervise-async",
+                      "decide-generator"):
             file, edit, expect = self.MALFORMED[label]
             with self.subTest(label):
                 D, argv, auth, _ = self.captured_child(f"f1b-{label}")

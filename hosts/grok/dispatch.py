@@ -61,10 +61,25 @@ def _exception_type(value) -> bool:
     return isinstance(value, type) and issubclass(value, Exception)
 
 
+def _synchronous(value) -> bool:
+    """False when calling value would return a coroutine or a generator instead of running it (GPT on 7e9564d):
+    an async def or generator function, also behind functools.wraps (its __wrapped__ chain) or functools.partial,
+    or an object whose __call__ is one. A wrapper that hides an async function without __wrapped__ cannot be seen
+    here; the siblings are trusted code of this checkout, and this check is for versions, not for disguise."""
+    try:
+        targets = [value, inspect.unwrap(value)]
+    except ValueError:  # a __wrapped__ cycle
+        return False
+    if not inspect.isroutine(value) and not isinstance(value, type):
+        targets.append(getattr(type(value), "__call__", None))
+    return not any(inspect.iscoroutinefunction(t) or inspect.isgeneratorfunction(t) or inspect.isasyncgenfunction(t)
+                   for t in targets if t is not None)
+
+
 def _accepts(*args, **kwargs):
-    """A check that a value is callable the way dispatch.py calls it (the same positional and keyword arguments)."""
+    """A check that a value is a synchronous callable that takes the arguments dispatch.py passes it."""
     def check(value) -> bool:
-        if not callable(value):
+        if not callable(value) or not _synchronous(value):
             return False
         try:
             inspect.signature(value).bind(*args, **kwargs)
@@ -78,17 +93,17 @@ def _accepts(*args, **kwargs):
 # refusal path, not met later as an AttributeError or a TypeError (H3 added br.DECISION_MAX_BYTES; GPT on bfd78ba
 # and 9d89e01). This checks the interface, not the behaviour: a sibling is still trusted code of this checkout.
 NEEDS = {
-    "route.py": {"load_host_policy": ("a function of (path)", _accepts(None)),
-                 "supervise": ("a function of (command, task_id, state, timeout)", _accepts(None, None, None, None)),
+    "route.py": {"load_host_policy": ("a synchronous function of (path)", _accepts(None)),
+                 "supervise": ("a synchronous function of (command, task_id, state, timeout)", _accepts(None, None, None, None)),
                  "POLICY_MAX_BYTES": ("a positive int", _positive_int)},
     "brief_route.py": {"BriefError": ("an Exception subclass", _exception_type),
                        "BRIEF_MAX_BYTES": ("a positive int", _positive_int),
                        "DECISION_MAX_BYTES": ("a positive int", _positive_int),
-                       "binding_hash": ("a function of (brief, policy, decision)", _accepts(None, None, None)),
-                       "canonical": ("a function of (value)", _accepts(None)),
-                       "decide": ("a function of (brief, policy, now=)", _accepts(None, None, now=None)),
-                       "load_brief": ("a function of (path)", _accepts(None)),
-                       "load_json_bounded": ("a function of (path, what, max_bytes)", _accepts(None, None, None))},
+                       "binding_hash": ("a synchronous function of (brief, policy, decision)", _accepts(None, None, None)),
+                       "canonical": ("a synchronous function of (value)", _accepts(None)),
+                       "decide": ("a synchronous function of (brief, policy, now=)", _accepts(None, None, now=None)),
+                       "load_brief": ("a synchronous function of (path)", _accepts(None)),
+                       "load_json_bounded": ("a synchronous function of (path, what, max_bytes)", _accepts(None, None, None))},
 }
 
 
