@@ -809,7 +809,7 @@ class Crash(unittest.TestCase):
 
 PROC_STAT_OWNER = r'''
 def proc_stat_owner():
-    """The uid that owns this process's /proc/<pid>/stat, and why it is not known (or None). Linux makes the entries
+    """The uid that owns this process's /proc/self/stat, and why it is not known (or None). Linux makes the entries
     under /proc/<pid> root's while the process is not dumpable (the directory itself keeps the process's uid): an
     observation of dumpability that does not go through prctl, whose answer an outer policy can make up (0 without
     making the call: SECCOMP_RET_ERRNO with 0) for the getter as well as the setter (GPT's thirty-first review). It is
@@ -817,14 +817,17 @@ def proc_stat_owner():
     as no answer, never as root. The owner is required to be root whatever the process's uid: as root (or the root of
     a user namespace) the entries are root's either way, so the check then holds and says nothing, and such a run
     trusts its children; nothing is taken from geteuid(), which a policy can answer with a made-up 0 as well, and
-    which then exempted a uid-1000 runner from the check (GPT's thirty-second review)."""
+    which then exempted a uid-1000 runner from the check (GPT's thirty-second review). The entry is named through
+    /proc/self, which the kernel resolves to the caller, not by getpid(), whose answer a policy can make up too:
+    answered with 1, the runner read pid 1's entries (root's) while it stayed dumpable, a child traced it, and B3
+    passed (the break test of 4c109ee, H3)."""
     import ctypes, platform, struct
     nr = {"x86_64": 332, "aarch64": 291}.get(platform.machine())  # statx
     if nr is None:
         return None, f"no statx number known for {platform.machine()}"
     libc = ctypes.CDLL(None, use_errno=True)
     buf = ctypes.create_string_buffer(b"\xff" * 256, 256)  # struct statx: stx_mask at 0, stx_uid at 20
-    path = f"/proc/{os.getpid()}/stat".encode()
+    path = b"/proc/self/stat"
     if libc.syscall(ctypes.c_long(nr), ctypes.c_int(-100), ctypes.c_char_p(path), ctypes.c_int(0),
                     ctypes.c_uint(0x8), buf) != 0:  # AT_FDCWD, no flags, STATX_UID
         return None, f"statx of {path.decode()} failed: {os.strerror(ctypes.get_errno())}"
