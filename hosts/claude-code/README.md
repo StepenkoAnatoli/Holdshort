@@ -102,7 +102,7 @@ Exit codes: 0 done; 2 invalid input, including a `now` earlier than the task's l
 is monotonic), a `difficultyTier` below the floor under an enforced policy, and a usage reading `usage` refuses; 3 refused; 4 ledger integrity (an unparseable or non-§10.5 line,
 a seq gap, or a last line with no trailing newline; the same for an unparseable or unterminated `usage.jsonl`; either file
 standing and unreadable, such as a folder of that name or a link that leads nowhere, which is never read as no file, or
-neither a file nor a folder, such as a FIFO, which is not read), a write or append that failed, and a trace lock that
+neither a file nor a folder, such as a FIFO or a socket, which is not read), a write or append that failed, and a trace lock that
 could not be taken, or released after a command that otherwise succeeded (below; a command that failed keeps its own
 exit code, and its message names the lock or folder left).
 The adapter refuses to append to a ledger it cannot read; it never skips a line. An append that fails (a full disk,
@@ -113,10 +113,14 @@ and everything after is that line's own beginning (so a line another run appende
 process appends between that read-back and the cut is cut with it, as `node:fs` has no truncate-only-if-unchanged). A
 file is created, by an exclusive create, only when the run read none, and is then this run's new one, removed again even
 when nothing reached it; one the run read is opened without creating one, so a link that leads nowhere fails the append
-rather than begin a file where it points. What the file holds, read through the descriptor, must be byte for byte what
-the run read before it built the line: a ledger or `usage.jsonl` another process changed, replaced, removed or created
-between that read and the append (a git checkout of the committed trace) is not appended to and is left as it is (exit
-4, nothing recorded); a change between that comparison and the write is not seen.
+rather than begin a file where it points. The descriptor must hold a regular file, the one the run read (a link put at
+the path to that same file still is), and what it holds, read through the descriptor to its end, must be byte for byte
+what the run read before it built the line: a ledger or `usage.jsonl` another process changed, replaced (by another
+file, even one with the same bytes, or by a FIFO or a device), removed or created between that read and the append (a git
+checkout of the committed trace) is not appended to and is left as it is (exit 4, nothing recorded); a change between
+that comparison and the write is not seen. The ledger, `usage.jsonl` and the lock are themselves read through a
+descriptor opened without blocking, and only when it holds a regular file, so a FIFO, a socket or a device put at the
+path, before the read or as it is made, is never read.
 The file is then read back through the descriptor, and is called restored only when it is byte for byte what
 it held and the path still names it, or, for a file this run created, when nothing stands at the path; only then is the
 decision or Outcome file written with that line removed again, so no file stands without its ledger line and the same
@@ -164,14 +168,14 @@ this run made, then another process removed and made again meanwhile, is taken f
 `ledger.jsonl` or `usage.jsonl` this run created, and removes again after a failed append, is known by path the same way:
 it is removed only while the path names that file, and a file put at the path between that check and the removal is
 removed too. `status` and the usage summary take no lock on a trace that does not exist, read nothing in it and create
-nothing; if a writer creates the trace meanwhile, they read it once more under the lock, within the same wait. A trace
-path that stands and leads to no folder (a link that leads nowhere, a link loop) is not a trace that does not exist:
+nothing; if a writer creates the trace meanwhile, they read it once more under the lock, within the same wait, and if
+that pass too finds no trace and the path stands again after it, they refuse (exit 4) rather than read it a third time. A
+trace path that stands and leads to no folder (a link that leads nowhere, a link loop) is not a trace that does not exist:
 they refuse it (exit 4), as the writers do. Limits:
 the lock relies on the filesystem's exclusive create, which some network filesystems do not make atomic; `status` and
 the usage summary need write access to an existing trace (on a read-only one they refuse, exit 4, rather than read
 without the lock); on Windows a lock being removed while another process reads it can fail the next create with EPERM,
-which refuses (exit 4) rather than proceed; a FIFO put at `route.lock`, `ledger.jsonl` or `usage.jsonl` between the look
-that finds a file there and the read is read, and blocks the run; a policy's typed references read the outcome store
+which refuses (exit 4) rather than proceed; a policy's typed references read the outcome store
 beside the policy file
 without that store's lock when the command runs on another trace (`--trace`), so a run recording into that store at the
 same moment can make it unreadable for that instant, refused as an invalid policy (exit 2): run the command again; and a

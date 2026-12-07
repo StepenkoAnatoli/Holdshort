@@ -831,11 +831,11 @@ const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
 // null when the lock is gone (its holder released it as this run's wait ended), or cannot stand (the trace's path now
 // leads through a file: ENOTDIR; GPT review of #193, round 12: N2, it was named as standing, for the lead to remove). A
 // lock whose own entry stands and cannot be read (a link that leads nowhere) is 'unreadable', named as standing: the
-// exclusive create meets it every time (third break test: H4: it was read as gone, and every run was told to run again)
+// exclusive create meets it every time (third break test: H4: it was read as gone, and every run was told to run again).
+// So is one that is not a regular file (readRegular: fourth break test: H7, a FIFO lock made the run hang)
 function lockHolder(path) {
   try {
-    if (special(path)) return 'unreadable';
-    const h = JSON.parse(readFileSync(path, 'utf8'));
+    const h = JSON.parse(readRegular(path).bytes.toString('utf8'));
     if (isInt(h?.pid) && isStr(h.command) && isStr(h.since)) return `pid ${h.pid}, ${h.command}, since ${h.since}`;
   } catch (e) {
     if (['ENOENT', 'ENOTDIR'].includes(e?.code) && !stands(path)) return null;
@@ -847,13 +847,15 @@ function lockHolder(path) {
 // of #193, round 7): node:fs has no atomic compare-and-remove, so a lock removed and retaken between this read and the
 // unlink is removed too. Removing a lock a run still holds is therefore unsupported, and the refusal says so. Returns
 // null when the lock is gone, or cannot stand (as lockHolder: GPT review of #193, round 12, N2), else why it stands. A
-// lock replaced by a link that leads nowhere stands, and is named
+// lock replaced by a link that leads nowhere stands, and is named. One that is not a regular file is not this run's, and
+// is left (readRegular)
 function unlock(path, owner) {
   try {
-    if (special(path) || JSON.parse(readFileSync(path, 'utf8'))?.owner !== owner) return null;
+    if (JSON.parse(readRegular(path).bytes.toString('utf8'))?.owner !== owner) return null;
     unlinkSync(path);
     return null;
   } catch (e) {
+    if (e?.code === NOT_A_FILE) return null;
     return ['ENOENT', 'ENOTDIR'].includes(e?.code) && !stands(path) ? null : `could not be removed (${e?.code ?? 'error'})`;
   }
 }
@@ -931,7 +933,17 @@ function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false
     let result;
     let failure = null;
     try { result = fn(true); } catch (e) { failure = e; }
-    if (again === null && stands(traceDir)) return withTraceLock(traceDir, command, fn, { waitMs, reader, again: waited });
+    if (stands(traceDir)) {
+      if (again === null) return withTraceLock(traceDir, command, fn, { waitMs, reader, again: waited });
+      // the second pass found it absent too, and it stands again: the reader refuses rather than answer from that pass,
+      // and reads it no third time (GPT review of #193, round 15: R15-3; the look was skipped on the second pass, so a
+      // link that leads nowhere put at the path then was answered as no trace)
+      let code = null;
+      try { statSync(traceDir); } catch (e) { code = e?.code ?? 'error'; }
+      throw notTaken(code !== null
+        ? `cannot lock the trace: its folder cannot be read (${code}); nothing is read or written`
+        : 'cannot lock the trace: its path stood again after this run read it as absent a second time; nothing is read or written: run the command again');
+    }
     if (failure !== null) throw failure;
     return result;
   };
@@ -1055,18 +1067,35 @@ function stands(path) {
     return !['ENOENT', 'ENOTDIR'].includes(e?.code);
   }
 }
-// what the path leads to is neither a file nor a folder (a FIFO, a socket, a device): a read of it can block with no
-// deadline, so the lock and the stores are not read (fourth break test: H7: a FIFO at route.lock or ledger.jsonl
-// made the run hang, past its wait). A folder is read and fails (EISDIR) as before. Throws as statSync does. A FIFO
-// put at the path between this look and the read is still read: node:fs has no open-only-if-a-file (README, Limits)
-function special(path) {
-  const st = statSync(path);
-  return !st.isFile() && !st.isDirectory();
+// the lock and the stores are read through a descriptor opened without blocking, and only when what it holds is a
+// regular file: a read of a FIFO, a socket or a device can block with no deadline (fourth break test: H7: a FIFO at
+// route.lock or ledger.jsonl made the run hang, past its wait), and a look at the path before the read leaves a gap for
+// one put there meanwhile, which the descriptor does not (GPT review of #193, round 15). Opened without blocking, a
+// FIFO's open does not wait for a writer, and a regular file reads the same; Windows has no FIFO at a file path, and no
+// O_NONBLOCK. Returns the bytes and the file they were read from (dev, ino), for the append that follows to open that
+// file (round 15: R15-4; another file with the same bytes was appended to). Throws as openSync does; what is not a
+// regular file with the code EISDIR (a folder) or NOT_A_FILE (a socket's open fails with ENXIO, which is read as that)
+const READ_ONLY = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+const NOT_A_FILE = 'not a regular file';
+function readRegular(path) {
+  const notFile = (code) => Object.assign(new Error(NOT_A_FILE), { code });
+  let fd = null;
+  try {
+    try {
+      fd = openSync(path, READ_ONLY);
+    } catch (e) {
+      throw e?.code === 'ENXIO' ? notFile(NOT_A_FILE) : e;
+    }
+    const st = fstatSync(fd, { bigint: true });
+    if (!st.isFile()) throw notFile(st.isDirectory() ? 'EISDIR' : NOT_A_FILE);
+    return { bytes: bytesOf(fd), dev: st.dev, ino: st.ino };
+  } finally {
+    if (fd !== null) shut(fd);
+  }
 }
 function readStore(path, name) {
   try {
-    if (special(path)) throw Object.assign(new Error('not a regular file'), { code: 'not a regular file' });
-    return readFileSync(path);
+    return readRegular(path);
   } catch (e) {
     throw new RouterError(4, `cannot read ${name} (${e?.code ?? 'error'}); refusing to read or append (${path})`);
   }
@@ -1074,13 +1103,13 @@ function readStore(path, name) {
 export function readLedger(traceDir = DEFAULT_TRACE) {
   return ledgerAt(traceDir).records;
 }
-// the ledger's records and the bytes they were read from (read: null when no ledger stood), for the append that follows
-// to compare with the file it opens (fourth break test: H1)
+// the ledger's records and what they were read from (read: its bytes and its file, readRegular; null when no ledger
+// stood), for the append that follows to compare with the file it opens (fourth break test: H1)
 function ledgerAt(traceDir) {
   const path = ledgerPath(traceDir);
   if (!stands(path)) return { records: [], read: null };
   const read = readStore(path, 'ledger.jsonl');
-  const text = read.toString('utf8');
+  const text = read.bytes.toString('utf8');
   // an append onto an unterminated last line would itself write an unparseable line, repairable only by a rewrite
   // a line written by hand without its newline is a whole record; a line an append failed to finish and could not cut
   // off is not, and a newline added to it makes it unparseable (second break test: H7)
@@ -1143,14 +1172,15 @@ function ledgerLine(policy, rec) {
 // and what stands there is left as it is; 'unknown', the file could not be read back, or closed after the line was
 // written; or 'uncertain', anything else: it may end with part of the line, which readLedger and readUsage refuse
 // rather than append to (H7). What comes before the append (its folder, the file's open and read) fails the same way,
-// exit 4 (GPT review of #193, round 6), and leaves the file as it was. read is what the run read of the file before it
-// built the line (its bytes, or null when none stood): the file opened must still be that, or nothing is appended
-// (fourth break test: H1)
+// exit 4 (GPT review of #193, round 6), and leaves the file as it was. read is what the run read before it built the
+// line (its bytes and the file they were read from, or null when none stood): the file opened must still be that, or
+// nothing is appended (fourth break test: H1)
 function appendWhole(path, text, read) {
   const name = basename(path);
   let fd = null;
   let created = false;
   let original = null;
+  let held = null;
   try {
     mkdirSync(dirname(path), { recursive: true });
     if (read === null) {
@@ -1162,6 +1192,11 @@ function appendWhole(path, text, read) {
       }
     } else {
       fd = openSync(path, constants.O_RDWR | constants.O_APPEND);
+      // only a regular file is appended to: a FIFO or a device opened in its place reads as empty and keeps no line
+      // (GPT review of #193, round 15: R15-1; an empty ledger replaced by a FIFO took the line, and the command
+      // succeeded with no record)
+      held = fstatSync(fd, { bigint: true });
+      if (!held.isFile()) throw Object.assign(new Error(NOT_A_FILE), { code: NOT_A_FILE });
       original = bytesOf(fd);
     }
   } catch (e) {
@@ -1171,10 +1206,12 @@ function appendWhole(path, text, read) {
   // the line's seq and checks come from what the run read (fourth break test: H1: a ledger another process
   // replaced, removed or wrote to between the read and the append, a git checkout of the committed trace, was appended
   // to, the command succeeded, and the ledger no longer read). A file is created only when the run read none, and one
-  // the run read is opened without creating one (removed meanwhile, the open fails); what the descriptor holds must be
-  // what was read. Otherwise nothing is appended, and the file is left as it is. A change between this comparison and
-  // the write is not seen: node:fs has no append-only-if-unchanged
-  if (!created && (read === null || !original.equals(read))) {
+  // the run read is opened without creating one (removed meanwhile, the open fails); the descriptor must hold the file
+  // the run read (GPT review of #193, round 15: R15-4: another file with the same bytes was taken for it), and all it
+  // holds, read to its end, must be what was read (R15-2: a line appended after the size was taken was not read).
+  // Otherwise nothing is appended, and the file is left as it is. A change between this comparison and the write is not
+  // seen: node:fs has no append-only-if-unchanged
+  if (!created && (read === null || held.dev !== read.dev || held.ino !== read.ino || !original.equals(read.bytes))) {
     if (fd !== null) shut(fd);
     throw Object.assign(new RouterError(4, `cannot append to ${name}: it is not what this run read (another process created, changed or replaced it meanwhile), so nothing was appended, and it was left as it is: check it, then run the command again`), { left: 'restored' });
   }
@@ -1218,13 +1255,15 @@ function shut(fd) {
   try { closeSync(fd); } catch { /* the descriptor is released either way */ }
 }
 // the bytes a file holds, read through its descriptor from the start (the descriptor's own position is past them once
-// it has appended)
+// it has appended) to its end: until a read returns nothing, not only as far as the size fstat gave, so bytes another
+// process appends after that size was taken are read too (GPT review of #193, round 15: R15-2; a line appended then was
+// not read, and the append's comparison passed)
 function bytesOf(fd) {
-  const size = Number(fstatSync(fd).size);
-  const bytes = Buffer.alloc(size);
+  let bytes = Buffer.alloc(Number(fstatSync(fd).size) + 1);
   let got = 0;
-  while (got < size) {
-    const n = readSync(fd, bytes, got, size - got, got);
+  for (;;) {
+    if (got === bytes.length) bytes = Buffer.concat([bytes, Buffer.alloc(bytes.length)]);
+    const n = readSync(fd, bytes, got, bytes.length - got, got);
     if (n === 0) break;
     got += n;
   }
@@ -1381,7 +1420,7 @@ function usageAt(traceDir) {
   const path = usagePath(traceDir);
   if (!stands(path)) return { readings: [], read: null };
   const read = readStore(path, 'usage.jsonl');
-  const text = read.toString('utf8');
+  const text = read.bytes.toString('utf8');
   if (text.length && !text.endsWith('\n')) throw new RouterError(4, `usage.jsonl does not end with a newline (last line unterminated); refusing to read or append (${path})`);
   const lines = text.split('\n');
   lines.pop();
