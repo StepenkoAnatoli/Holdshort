@@ -108,8 +108,8 @@ class _Deadline:
     """One chat() call's overall deadline. Registration and expiry take the same lock, so a socket is either shut down
     by expire() or registered after it and shut down at once; it is never left open past the deadline."""
 
-    def __init__(self, seconds: float):
-        self.at = time.monotonic() + seconds
+    def __init__(self, seconds: float, at: float | None = None):
+        self.at = time.monotonic() + seconds if at is None else at  # an absolute deadline (GPT round 16, R16-2)
         self.lock = threading.Lock()
         self.sockets = []  # duplicates of each connection's descriptor (see register)
         self.expired = False
@@ -667,6 +667,9 @@ def locked(ledger: Path, deadline_at: float | None = None):
         if deadline_at is None:
             fcntl.flock(fd, fcntl.LOCK_EX)
         else:
+            if time.monotonic() >= deadline_at:  # a free lock past the deadline is not taken either (GPT round 16)
+                raise RecheckRefused("the call's deadline had passed before the spend ledger was locked; nothing "
+                                     "reserved or sent")
             while True:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -822,11 +825,11 @@ def reserve(ledger: Path, worst_micro: int, stop_at_usd: float, meta: dict, dead
         return call_id
 
 
-def settle(ledger: Path, call_id: str, cost_micro: int, meta: dict) -> dict:
+def settle(ledger: Path, call_id: str, cost_micro: int, meta: dict, deadline_at: float | None = None) -> dict:
     if not _micro(cost_micro):
         # a negative or non-integer settlement would lower the recorded spend and let later calls reserve more
         raise LedgerError("settlement cost must be a non-negative integer of microdollars (never a bool or float)")
-    with locked(ledger):
+    with locked(ledger, deadline_at):
         entries = _verify(ledger)
         return _append(ledger, entries, {**meta, "entry": "settle", "call-id": call_id, "ts": now_iso(),
                                          "cost-micro": cost_micro})
@@ -961,6 +964,8 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     except ValueError as exc:
         raise BudgetError(f"unsupported request: {exc}") from exc
     worst = worst_case_micro(est, mt, price)
+    if time.monotonic() >= deadline_at:  # a deadline refusal, before the log or the budget is looked at (R16-2)
+        raise RecheckRefused("the call's deadline had passed before preparing; nothing reserved or sent")
     protected = ledger_files(ledger)
     # the log is opened and checked before anything is reserved, and both log lines go to this one checked
     # descriptor: a log that cannot be opened refuses with nothing held, and a path swapped or a directory loosened
@@ -982,26 +987,40 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
             pass
 
 
-def _release(ledger, call_id, kind, label, why) -> None:
-    """Nothing was sent: settle the reservation at 0. If even that fails it stays at its worst case (fail closed)."""
+CLEANUP_MARGIN_S = 15.0  # how long past the call's deadline a release may wait for the ledger: inside the 30 s margin
+                         # between CHAT_TIMEOUT_S and the dispatch watchdog (GPT round 16, R16-1)
+
+
+def _release(ledger, call_id, kind, label, why, deadline_at: float, worst: int) -> str:
+    """Nothing was sent: settle the reservation at 0, waiting for the ledger at most CLEANUP_MARGIN_S past the call's
+    deadline. Returns "" when released; otherwise what stays charged, for the refusal to report (fail closed: the
+    reservation keeps counting at its worst case, and the refusal names it)."""
     try:
-        settle(ledger, call_id, 0, {"kind": kind, "label": label, "cost-source": f"not sent ({why})"})
-    except (LedgerError, OSError):
-        pass
+        settle(ledger, call_id, 0, {"kind": kind, "label": label, "cost-source": f"not sent ({why})"},
+               deadline_at=max(deadline_at, time.monotonic()) + CLEANUP_MARGIN_S)
+        return ""
+    except Exception as exc:  # noqa: BLE001 - any failure leaves the reservation charged; say so, never hide it
+        return (f"; the reservation {call_id} stays charged at its worst case ${micro_to_usd(worst):.6f} "
+                f"(release failed: {type(exc).__name__}: {exc})")
 
 
 def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, expected_provider, est, mt, worst,
                  deadline_at, recheck) -> dict:
     call_id = reserve(ledger, worst, stop_at, {"kind": kind, "label": label, "model-requested": body["model"],
                                                "prompt-estimate": est, "max-tokens": mt}, deadline_at=deadline_at)
-    try:
-        _write_log(log_fd, {"ts": now_iso(), "call-id": call_id, "method": "POST",
-                            "url": OPENROUTER_BASE + "/chat/completions",
-                            "headers": {"Authorization": "Bearer [REDACTED]", "Content-Type": "application/json"},
-                            "body": _redact_key(body)})  # a key the caller put in the prompt is not logged (F6)
-    except Exception as exc:  # nothing has been sent: release the reservation and refuse
-        _release(ledger, call_id, kind, label, "request log failed")
-        raise BudgetError(f"request log write failed ({type(exc).__name__}); nothing sent") from exc
+    entry = {"ts": now_iso(), "call-id": call_id, "method": "POST", "url": OPENROUTER_BASE + "/chat/completions",
+             "headers": {"Authorization": "Bearer [REDACTED]", "Content-Type": "application/json"},
+             "body": _redact_key(body)}  # a key the caller put in the prompt is not logged (F6)
+    # the pre-send log line is written by a worker joined only until the deadline: a blocked write can never hold
+    # the reservation past it (GPT round 16, R16-2). Nothing is sent until the line is written.
+    done, failed = _bounded(lambda: _write_log(log_fd, entry), deadline_at)
+    if failed or not done:
+        why = ("request log write failed" if failed else "the request log write did not finish before the call's "
+               "deadline")
+        left = _release(ledger, call_id, kind, label, why, deadline_at, worst)
+        if failed:
+            raise BudgetError(f"{why} ({failed}); nothing sent{left}")
+        raise RecheckRefused(f"{why}; nothing sent{left}")
     # after the blocking steps (lock wait, log write): the time-sensitive checks again, then the time left. A wait
     # that carried the call past a gate, the authorization's lifetime or the deadline sends nothing (GPT round 14, F2)
     # the deadline is checked before the recheck, and the recheck itself runs in a worker joined only for the time
@@ -1010,50 +1029,61 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
     if deadline_at - time.monotonic() <= 0:
         why = "the call's deadline passed before sending (time spent preparing or waiting for the spend ledger)"
     elif recheck is not None:
-        box = {}
+        # only an explicit result passes: a worker that ends without one (SystemExit), fails, or cannot even start
+        # refuses (GPT round 16, R16-4)
+        result = {}
 
         def run():
-            try:
-                box["why"] = recheck()
-            except Exception as exc:
-                box["why"] = f"recheck before sending failed ({type(exc).__name__})"
-        worker = threading.Thread(target=run, daemon=True)
-        worker.start()
-        worker.join(max(0.0, deadline_at - time.monotonic()))
-        if worker.is_alive():
+            result["why"] = recheck()
+        done, failed = _bounded(run, deadline_at)
+        if failed:
+            why = f"recheck before sending failed ({failed})"
+        elif not done:
             why = "the recheck before sending did not finish before the call's deadline"
+        elif "why" not in result:
+            why = "the recheck before sending ended without a result"
         else:
-            why = box.get("why")
+            why = result["why"]
+    req = None
+    if not why:
+        req = urllib.request.Request(OPENROUTER_BASE + "/chat/completions", data=json.dumps(body).encode("utf-8"),
+                                     headers={"Content-Type": "application/json",
+                                              "Authorization": "Bearer " + os.environ[KEY_ENV].strip()}, method="POST")
+    # the last check, after the request is built: the network gets the absolute deadline, never a fresh relative one
     remaining = deadline_at - time.monotonic()
-    if why is None and remaining <= 0:
+    if not why and remaining <= 0:
         why = "the call's deadline passed before sending (time spent preparing or waiting for the spend ledger)"
     if why:
-        _release(ledger, call_id, kind, label, why)
-        raise RecheckRefused(f"{why}; nothing sent")
+        raise RecheckRefused(f"{why}; nothing sent{_release(ledger, call_id, kind, label, why, deadline_at, worst)}")
     timeout = min(timeout, remaining)
-    req = urllib.request.Request(OPENROUTER_BASE + "/chat/completions", data=json.dumps(body).encode("utf-8"),
-                                 headers={"Content-Type": "application/json",
-                                          "Authorization": "Bearer " + os.environ[KEY_ENV].strip()}, method="POST")
     status, parsed, error, evidence = None, None, None, None
     # one deadline for the whole call: at `timeout` seconds the call's sockets are shut down, so a reply dripped slowly
     # enough to reset every per-read timeout still ends here, settled at the worst case (coordinator's measured H10)
     # (connection set-up included: GPT review of 5184083)
-    call = _Deadline(timeout)
-    timer = threading.Timer(timeout, call.expire)
+    call = _Deadline(timeout, at=deadline_at)
+    timer = threading.Timer(max(0.0, deadline_at - time.monotonic()), call.expire)
     timer.daemon = True
     _CALL.deadline = call
     timer.start()
     try:
         with OPENER_FACTORY().open(req, timeout=timeout) as resp:
             status = resp.status
-            data = resp.read(MAX_REPLY_BYTES + 1)
+            read_error = None
+            try:
+                data = resp.read(MAX_REPLY_BYTES + 1)
+            except http.client.IncompleteRead as exc:  # a chunked body cut short: keep what arrived (GPT round 16)
+                data, read_error = bytes(exc.partial or b"")[:MAX_REPLY_BYTES + 1], exc
             # the usage numbers first, from whatever JSON arrived: a reply refused below (late, oversized, shorter
-            # than its Content-Length) is not kept, but its readable billing evidence still counts (GPT round 15, N1)
+            # than its Content-Length, cut short) is not kept, but its readable billing evidence still counts (GPT
+            # round 15, N1). When the whole document cannot be decoded (an absurd integer, a body cut inside a later
+            # field), the top-level "usage" object alone is read structurally (GPT round 16, R16-3)
             try:
                 candidate, decode_error = json.loads(data), None
             except (ValueError, RecursionError) as exc:
                 candidate, decode_error = None, exc
-            evidence = _billing_evidence(candidate)
+            evidence = _billing_evidence(candidate) if candidate is not None else _usage_evidence(data)
+            if read_error is not None:
+                raise ValueError(f"incomplete reply: the body was cut short ({read_error!r})")
             if time.monotonic() > call.at:
                 # complete only after the deadline (a late timer callback did not interrupt it): a timeout, not a
                 # reply (GPT review of 849d164, F3)
@@ -1265,6 +1295,76 @@ def _depth_over(obj, limit: int) -> bool:
                 return True
             stack.extend((v, d + 1) for v in (o.values() if isinstance(o, dict) else o))
     return False
+
+
+def _bounded(fn, deadline_at: float):
+    """Run fn in a daemon worker joined only until deadline_at. (finished, failure): finished is False when the worker
+    did not end in time; failure names an exception fn raised, or a worker that could not start. A worker left
+    running is abandoned (its result is never used)."""
+    box = {}
+
+    def run():
+        try:
+            fn()
+        except BaseException as exc:  # noqa: BLE001 - SystemExit included: reported, never taken as success
+            box["failed"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            box["ended"] = True
+    try:
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+    except Exception as exc:  # noqa: BLE001 - no worker: nothing ran
+        return False, f"could not start a worker ({type(exc).__name__}: {exc})"
+    worker.join(max(0.0, deadline_at - time.monotonic()))
+    if worker.is_alive() or not box.get("ended"):
+        return False, None
+    return True, box.get("failed")
+
+
+def _bounded_int(text: str):
+    """JSON integers for evidence only: a literal too long to be a measurement is unknown (None), never an error."""
+    return int(text) if len(text) <= 30 else None
+
+
+def _usage_evidence(data: bytes):
+    """The billing evidence in a reply that cannot be decoded as a whole: the top-level "usage" object, read value by
+    value at the top level only (text inside other fields, such as the content, is never mistaken for it), with
+    absurd integers read as unknown. Stops at the first value that cannot be read; returns None when no top-level
+    usage object was read in full."""
+    text = data.decode("utf-8", errors="replace")
+    dec = json.JSONDecoder(parse_int=_bounded_int)
+    usage, i, n = None, 0, len(text)
+
+    def ws(j):
+        while j < n and text[j] in " \t\r\n":
+            j += 1
+        return j
+    try:
+        i = ws(i)
+        if i >= n or text[i] != "{":
+            return None
+        i += 1
+        while True:
+            i = ws(i)
+            if i >= n or text[i] == "}":
+                break
+            key, i = dec.raw_decode(text, i)
+            if not isinstance(key, str):
+                break
+            i = ws(i)
+            if i >= n or text[i] != ":":
+                break
+            value, i = dec.raw_decode(text, ws(i + 1))
+            if key == "usage":
+                usage = value  # the last one, as json.loads would keep it
+            i = ws(i)
+            if i < n and text[i] == ",":
+                i += 1
+                continue
+            break
+    except (ValueError, RecursionError):
+        pass
+    return _billing_evidence({"usage": usage}) if isinstance(usage, dict) else None
 
 
 def _billing_evidence(parsed):

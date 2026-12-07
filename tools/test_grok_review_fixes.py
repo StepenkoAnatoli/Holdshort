@@ -3489,5 +3489,210 @@ class GPT15_ReviewOf30c998f(Base):
         self.assertNotIn("(budget)", self.out)
 
 
+
+class GPT16_ReviewOf7587d98(Base):
+    """GPT round 16 on 7587d98 (applying unchanged at 123c01b): an unbounded, silent release (R16-1); the deadline
+    not enforced end to end (R16-2); billing evidence lost when the whole JSON cannot be decoded (R16-3); a recheck
+    worker that dies without a result lets the call go out (R16-4)."""
+
+    BODY = GPT14_ReviewOfC2554df.BODY
+    PRICE5 = GPT14_ReviewOfC2554df.PRICE5
+    PAID = ('{"id":"g","model":"%s","provider":"xAI","usage":{"prompt_tokens":%s,"completion_tokens":10,"cost":3.0},'
+            '"choices":[{"message":{"content":"%s"},"finish_reason":"stop"}]}')
+
+    def _raw(self, OR, read):
+        class Raw(FakeResp):
+            def __init__(self):
+                self.status = 200
+
+            def read(self, n=-1):
+                return read()
+        calls = []
+
+        class Opener:
+            def open(self, req, timeout=None):
+                calls.append(req)
+                return Raw()
+        OR.OPENER_FACTORY = Opener
+        return calls
+
+    def _chat(self, OR, **kw):
+        return OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t", **kw)
+
+    # R16-1: the release of an unsent reservation is bounded, and a failed release says what stays charged
+    def test_r16_1_a_contended_release_is_bounded_and_names_the_charged_reservation(self):
+        import fcntl
+        import threading as _th
+        OR = load("openrouter.py")
+        OR.CLEANUP_MARGIN_S = 0.3
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        holder = []
+
+        def recheck():  # another process takes the ledger lock, then the gates fail
+            fd = os.open(str(self.spend) + ".lock", os.O_RDWR)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            holder.append(fd)
+            _th.Timer(3.0, lambda: (fcntl.flock(fd, fcntl.LOCK_UN), os.close(fd))).start()
+            return "brief deadline passed"
+        t0 = time.monotonic()
+        with self.assertRaises(OR.BudgetError) as cm:
+            self._chat(OR, deadline_at=time.monotonic() + 0.5, recheck=recheck)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 2.0, f"the release waited {elapsed:.1f} s on the ledger lock")
+        self.assertEqual(rec.calls, [])
+        self.assertIn("stays charged", str(cm.exception))
+        time.sleep(3.0)
+        self.assertGreater(OR.spent_micro(self.spend), 0, "fail closed: the unreleased reservation still counts")
+
+    def test_r16_1_a_failed_release_is_reported_with_its_call_id(self):
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        real_settle = OR.settle
+        OR.settle = lambda *a, **k: (_ for _ in ()).throw(OSError(5, "Input/output error"))
+        try:
+            with self.assertRaises(OR.BudgetError) as cm:
+                self._chat(OR, recheck=lambda: "authorization expired")
+        finally:
+            OR.settle = real_settle
+        call_ids = [e["call-id"] for e in OR.read_ledger(self.spend) if e["entry"] == "reserve"]
+        self.assertEqual(len(call_ids), 1)
+        self.assertIn(call_ids[0], str(cm.exception), "the refusal hides which reservation stays charged")
+        self.assertIn("stays charged", str(cm.exception))
+
+    # R16-2: the deadline is enforced at every step, not only after the waits
+    def test_r16_2_an_expired_deadline_refuses_even_with_a_free_lock(self):
+        OR = load("openrouter.py")
+        with self.assertRaises(OR.RecheckRefused):
+            with OR.locked(self.spend, time.monotonic() - 1):
+                pass
+
+    def test_r16_2_an_expired_deadline_at_entry_is_a_deadline_refusal_not_a_budget_one(self):
+        OR = load("openrouter.py")
+        x = OR.reserve(self.spend, 4_499_000, 4.5, {})
+        OR.settle(self.spend, x, 4_499_000, {})
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        with self.assertRaises(OR.RecheckRefused):
+            self._chat(OR, deadline_at=time.monotonic() - 1)
+        self.assertEqual(rec.calls, [])
+
+    def test_r16_2_a_slow_pre_send_log_write_is_bounded(self):
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        real = OR._write_log
+        n = []
+
+        def slow(fd, entry):
+            n.append(1)
+            if len(n) == 1:
+                time.sleep(2.0)
+            return real(fd, entry)
+        OR._write_log = slow
+        t0 = time.monotonic()
+        try:
+            with self.assertRaises(OR.BudgetError):
+                self._chat(OR, deadline_at=time.monotonic() + 0.3)
+        finally:
+            OR._write_log = real
+        self.assertLess(time.monotonic() - t0, 1.5, "the pre-send log write held the call past its deadline")
+        self.assertEqual(rec.calls, [])
+        time.sleep(2.0)  # let the abandoned write finish before cleanup
+        self.assertEqual(OR.spent_micro(self.spend), 0)
+
+    def test_r16_2_time_spent_building_the_request_counts(self):
+        import urllib.request as _ur
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        real = _ur.Request
+
+        def slow_request(*a, **k):
+            time.sleep(0.3)
+            return real(*a, **k)
+        _ur.Request = slow_request
+        try:
+            with self.assertRaises(OR.RecheckRefused):
+                self._chat(OR, deadline_at=time.monotonic() + 0.15)
+        finally:
+            _ur.Request = real
+        self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
+
+    # R16-3: readable billing evidence survives a reply that cannot be decoded as a whole
+    def test_r16_3_an_absurd_integer_does_not_hide_a_readable_charge(self):
+        OR = load("openrouter.py")
+        body = (self.PAID % (MODEL, "9" * 5000, "ok")).encode()
+        self._raw(OR, lambda: body)
+        r = self._chat(OR)
+        self.assertGreaterEqual(r["cost-micro"], 3_000_000, "a 5000-digit count hid the readable $3 charge")
+
+    def test_r16_3_an_oversized_body_keeps_its_complete_usage_object(self):
+        OR = load("openrouter.py")
+        OR.MAX_REPLY_BYTES = 2000
+        body = (self.PAID % (MODEL, "10", "x" * 5000)).encode()
+        self._raw(OR, lambda: body[:OR.MAX_REPLY_BYTES + 1])
+        r = self._chat(OR)
+        self.assertIsNone(r["response"])
+        self.assertGreaterEqual(r["cost-micro"], 3_000_000, "the oversized body lost its complete usage object")
+
+    def test_r16_3_content_that_looks_like_usage_is_never_evidence(self):
+        OR = load("openrouter.py")
+        OR.MAX_REPLY_BYTES = 400
+        fake = '\\"usage\\":{\\"cost\\":9999}'
+        body = ('{"id":"g","choices":[{"message":{"content":"%s %s"}}],"usage":{"cost":3.0}}'
+                % (fake, "y" * 2000)).encode()
+        self._raw(OR, lambda: body[:OR.MAX_REPLY_BYTES + 1])
+        r = self._chat(OR)
+        self.assertLess(r["cost-micro"], 9_000_000_000, "text inside the content was taken as usage")
+
+    def test_r16_3_an_incomplete_chunked_read_keeps_its_partial_evidence(self):
+        import http.client as _hc
+        OR = load("openrouter.py")
+        body = (self.PAID % (MODEL, "10", "ok")).encode()
+
+        def cut():
+            raise _hc.IncompleteRead(body, 10)
+        self._raw(OR, cut)
+        r = self._chat(OR)
+        self.assertIsNone(r["response"])
+        self.assertGreaterEqual(r["cost-micro"], 3_000_000, "IncompleteRead.partial held the $3 charge")
+
+    # R16-4: a recheck that ends without a result, or cannot start, refuses
+    def test_r16_4_a_recheck_that_ends_without_a_result_refuses(self):
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+
+        def dies():
+            raise SystemExit(1)
+        with self.assertRaises(OR.RecheckRefused):
+            self._chat(OR, recheck=dies)
+        self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
+
+    def test_r16_4_a_recheck_worker_that_cannot_start_refuses_and_releases(self):
+        import threading as _th
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+
+        starts = []
+
+        class NoThread(_th.Thread):  # the pre-send log worker starts; the recheck worker (the second) cannot
+            def start(self):
+                starts.append(1)
+                if len(starts) >= 2:
+                    raise RuntimeError("can't start new thread")
+                return super().start()
+        OR.threading = SimpleNamespace(Timer=_th.Timer, Lock=_th.Lock, Thread=NoThread, local=_th.local)
+        try:
+            with self.assertRaises(OR.RecheckRefused):
+                self._chat(OR, recheck=lambda: None)
+        finally:
+            OR.threading = _th
+        self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

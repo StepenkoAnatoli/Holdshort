@@ -34,12 +34,21 @@ opt-in OpenRouter real mode described below.
   must be at least, 330 s (`chat()` waits up to 300 s for a reply; that is one
   deadline for the whole call, counted from the sending child's start, so its
   verification, the spend-ledger lock wait and the request-log write use it up
-  too, and the lock wait itself ends at the deadline; after those waits, if
-  time is left, the child re-runs Gates 1-5, the decision and the
-  authorization's lifetime, in a worker given only the time left, and a
-  failure, a recheck that does not finish or an exhausted deadline releases the
-  reservation, sends nothing and is a child refusal (exit 3), not a budget
-  refusal (exit 6); connection set-up is included, not per socket read:
+  too. The deadline is checked before the log is opened, before the ledger is
+  locked (a free lock past the deadline is not taken), after the pre-send log
+  line (written by a worker given only the time left) and after the request is
+  built; the network then gets the absolute deadline, not a fresh timeout.
+  After the waits, if time is left, the child re-runs Gates 1-5, the decision
+  and the authorization's lifetime, in a worker given only the time left; only
+  an explicit result passes (a worker that ends without one, fails or cannot
+  start refuses). A failure, a recheck that does not finish or an exhausted
+  deadline releases the reservation, sends nothing and is a child refusal
+  (exit 3), not a budget refusal (exit 6). The release waits for the ledger at
+  most 15 s past the deadline, inside the watchdog's 30 s margin; if it cannot
+  be recorded, the refusal names the reservation's call id and says it stays
+  charged at its worst case (fail closed). A single local ledger write or fsync
+  that the kernel blocks cannot be interrupted from Python; the watchdog is the
+  backstop there, and the reservation then stays charged; connection set-up is included, not per socket read:
   a DNS lookup or TCP connect still running at the deadline is abandoned and
   its socket closed unused, and at 300 s the call's connections are shut down
   (through a duplicate of each descriptor, so this reaches the TLS socket too),
@@ -97,9 +106,13 @@ opt-in OpenRouter real mode described below.
     ledger line was written (while updating `.head`), the ledger no longer
     matches its head and every later reader fails closed until it is repaired
     by hand; the error says so. A reply nested deeper than 64 levels, one
-    that cannot be re-serialised, one shorter than its `Content-Length`, or one
-    completing after the deadline is not kept and settles at the larger of the
-    worst case and its readable usage numbers, which are kept apart first; only a short string `id`, `model` and
+    that cannot be re-serialised, one shorter than its `Content-Length`, one
+    whose chunked body was cut short, one over 16 MiB, or one completing after
+    the deadline is not kept and settles at the larger of the worst case and
+    its readable usage numbers, which are kept apart first. When the reply
+    cannot be decoded as a whole (an absurd integer, a body cut inside a later
+    field), its top-level `usage` object alone is read value by value, at the
+    top level only, so text inside the content is never taken for usage; only a short string `id`, `model` and
     `provider` from the reply go into the ledger. The mock keeps a caller-chosen `--ledger` (required
     there); it spends nothing.
   - `openrouter_run_policy.py` reads the same spend ledger for the allowance
