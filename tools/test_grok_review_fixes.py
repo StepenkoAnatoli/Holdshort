@@ -2777,13 +2777,17 @@ class GPT15_ReviewOf9d61661(GPT11_ReviewOf7d7e519):
         pid = os.fork()
         if pid == 0:  # the publisher: the directory sync fails, and it dies when it tries to withdraw the binding
             try:
+                reached = {"sync": False}
+
                 def failing_sync(d):
+                    reached["sync"] = True  # the directory sync's failure, the precondition of the crash point
                     raise OSError(5, "Input/output error")
                 orig_unlink = Path.unlink
 
                 def die_at_binding(path, *a, **k):
                     if path.name == "reply.txt.binding.json":
-                        os._exit(77)  # the intended crash point, and only there (GPT on a8fffac, P3)
+                        # the intended crash point, only after the failed sync (GPT on a8fffac and 4f4a10d, P3)
+                        os._exit(77 if reached["sync"] else 1)
                     return orig_unlink(path, *a, **k)
                 D._fsync_dir, Path.unlink = failing_sync, die_at_binding
                 with contextlib.redirect_stdout(io.StringIO()):
@@ -2915,11 +2919,94 @@ class GPT16_ReviewOfA8fffac(GPT11_ReviewOf7d7e519):
         self.assertFalse((resp.parent / "reply.txt.binding.json").exists())
 
 
+class GPT17_ReviewOf4f4a10d(GPT16_ReviewOfA8fffac):
+    """GPT review of 4f4a10d: the close-error note, written to a failing stderr, replaced the outcome (P2)."""
+
+    @contextlib.contextmanager
+    def failing_stderr(self):
+        """fd 2 and sys.stderr both fail on write (/dev/full), as a full disk or a closed pipe would."""
+        class Broken(io.TextIOBase):
+            def write(self, s):
+                raise OSError(28, "No space left on device")
+        saved, full = os.dup(2), os.open("/dev/full", os.O_WRONLY)
+        os.dup2(full, 2)
+        try:
+            with contextlib.redirect_stderr(Broken()):
+                yield
+        finally:
+            os.dup2(saved, 2)
+            os.close(saved)
+            os.close(full)
+
+    @unittest.skipUnless(os.path.exists("/dev/full") and os.path.isdir("/proc/self/fd"), "needs /dev/full and /proc")
+    def test_p2_a_failing_stderr_never_replaces_the_outcome(self):
+        import fcntl
+        for name, letter in (("committed", "c"), ("lock failure", "d")):
+            with self.subTest(name):
+                D = load("dispatch.py")
+                st = self.dir / f"stderr-{letter}"
+                resp = self.attempt(st, letter, self.record("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ==="))
+                dec, decp = self.dec(letter)
+                self.closing_fails(D)
+                real_flock = fcntl.flock
+                if name == "lock failure":
+                    fcntl.flock = lambda fd, op: (_ for _ in ()).throw(OSError(37, "No locks available"))
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()) as buf, self.failing_stderr():
+                        try:
+                            rc = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+                        except OSError as exc:
+                            self.fail(f"{name}: a stderr error replaced the outcome: {exc!r}")
+                finally:
+                    D.os, fcntl.flock = os, real_flock
+                if name == "committed":
+                    self.assertEqual(rc, 0, buf.getvalue())
+                    self.assertEqual(self.apply(resp.parent / "reply.txt", decp).returncode, 0)
+                else:
+                    self.assertEqual(rc, D.PUBLISH_FAILED, buf.getvalue())
+                    self.assertIn("response.json", buf.getvalue())
+
+    @unittest.skipUnless(os.path.exists("/dev/full") and os.path.isdir("/proc/self/fd"), "needs /dev/full and /proc")
+    def test_p2_the_process_exit_status_survives_a_failing_stderr(self):
+        # a failed buffered write left pending would fail again at interpreter shutdown (exit 120)
+        st = self.dir / "stderr-proc"
+        resp = self.attempt(st, "e", self.record("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ==="))
+        dec, _ = self.dec("e")
+        script = self.dir / "run_report.py"
+        script.write_text(f"""
+import importlib.util, json, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+spec = importlib.util.spec_from_file_location("d", {str(GROK / "dispatch.py")!r})
+D = importlib.util.module_from_spec(spec); spec.loader.exec_module(D)
+real_close = os.close
+fake = SimpleNamespace(**{{k: getattr(os, k) for k in dir(os) if not k.startswith("__")}})
+def close(fd):
+    name = os.readlink(f"/proc/self/fd/{{fd}}")
+    real_close(fd)
+    if name.endswith("publish.lock"):
+        raise OSError(5, "Input/output error")
+fake.close = close
+D.os = fake
+rc = D.report_real(SimpleNamespace(state_dir=Path({str(st)!r})), 0, Path({str(resp)!r}), json.loads({json.dumps(json.dumps(dec))}))
+print("RC", rc)
+raise SystemExit(rc)
+""")
+        with open("/dev/full", "w") as full:
+            p = subprocess.run([sys.executable, str(script)], stdout=subprocess.PIPE, stderr=full, text=True, timeout=60,
+                               env={k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"})
+        self.assertIn("RC 0", p.stdout)
+        self.assertEqual(p.returncode, 0, p.stdout)
+
+
 for _name in [n for n in vars(GPT11_ReviewOf7d7e519) if n.startswith("test_")]:
     setattr(GPT12_ReviewOf11f931c, _name, None)  # GPT11's own tests run once, in GPT11
     setattr(GPT14_ReviewOf10e5671, _name, None)
     setattr(GPT15_ReviewOf9d61661, _name, None)
     setattr(GPT16_ReviewOfA8fffac, _name, None)
+    setattr(GPT17_ReviewOf4f4a10d, _name, None)
+for _name in [n for n in vars(GPT16_ReviewOfA8fffac) if n.startswith("test_")]:
+    setattr(GPT17_ReviewOf4f4a10d, _name, None)  # GPT16's own tests run once, in GPT16
 
 
 class GPT12_ReviewOf78a99a4(Base):

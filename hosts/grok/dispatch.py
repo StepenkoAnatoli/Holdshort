@@ -924,7 +924,16 @@ def _publish_bundle(priv: Path, dec: dict, data: bytes):
             os.close(lock_fd)
         except OSError as exc:  # the outcome stands: a committed bundle stays committed, a failure keeps its exit-9
             # report naming the retained response (GPT review of a8fffac, P2); the close error is only a note
-            print(shown(f"note: closing {priv / PUBLISH_LOCK} failed ({exc.strerror or exc})"), file=sys.stderr)
+            _note(f"note: closing {priv / PUBLISH_LOCK} failed ({exc.strerror or exc})")
+
+
+def _note(text: str) -> None:
+    """A diagnostic that can never replace an outcome: one unbuffered write to fd 2, its failure ignored. Nothing is
+    left buffered to fail again at interpreter shutdown, which would change the exit status (GPT review of 4f4a10d)."""
+    try:
+        os.write(2, (shown(text) + "\n").encode("utf-8", "backslashreplace"))
+    except Exception:  # noqa: BLE001 - stderr closed, full, or anything else: the note is best effort
+        pass
 
 
 def _publish_locked(priv: Path, reply: Path, binding: Path, doc: dict, data: bytes):

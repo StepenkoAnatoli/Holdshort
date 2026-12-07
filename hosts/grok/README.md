@@ -193,8 +193,8 @@ opt-in OpenRouter real mode described below.
       already published for the attempt is kept), the binding first; the
       call is reported as not published (exit 9), and the reply stays in the
       response record. A lock that cannot be opened or taken is reported the
-      same way; an error closing it never changes the outcome (it is noted on
-      stderr). If the binding itself cannot be removed, everything else is
+      same way; an error closing it never changes the outcome (a best-effort
+      note on stderr, which a failing stderr cannot turn into an error). If the binding itself cannot be removed, everything else is
       left as it is: the reply keeps its staged second name, so
       `apply_files.py` refuses it, and the message says exactly what is left.
       The parent prints the
