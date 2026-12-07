@@ -723,10 +723,16 @@ def openrouter_key_info(key: str, *, opener=None, timeout_s: float = 30) -> dict
     return data
 
 
+KEY_CHECKS_UNVERIFIED = ("the OpenRouter run key's credit limit and workspace are unverified: they are read (GET "
+                         "/api/v1/key) only in live mode, before the first OpenRouter cell")
+
+
 def openrouter_key_problems(info: dict, record: dict, *, private_task_set: bool) -> list:
-    """Why the run key may not carry this run: its own credit limit is the hard cap, so it must be set, never reset,
-    and be no higher than the authorization's spend allowance; and the key must be in the workspace the owner's plugin
-    statement names. The documented key record does not describe `workspace_id` (it appears in the docs' sample
+    """Why the run key may not carry this run. Its own credit limit is a backstop, not a hard cap: OpenRouter's own
+    measured example overshot a key limit before refusing a request. The admission bound is the runner's reservation
+    of each call's worst case against the authorization's allowance before sending. The limit must still be set,
+    never reset, and be no higher than the allowance, so an overshoot is limited; and the key must be in the workspace
+    the owner's plugin statement names. The documented key record does not describe `workspace_id` (it appears in the docs' sample
     output only): when the read carries none, a public set runs on the statement alone and a private set refuses."""
     problems = []
     limit, allowance = info.get("limit"), record.get("spend_allowance_usd")
@@ -734,10 +740,11 @@ def openrouter_key_problems(info: dict, record: dict, *, private_task_set: bool)
             or type(allowance) not in (int, float) or limit > allowance):
         problems.append(f"the OpenRouter run key must have its own credit limit, above 0 and no higher than the "
                         f"authorization's spend_allowance_usd ({allowance!r}); its limit is {_provider_token(limit)} "
-                        "(null is unlimited): set one in OpenRouter's key settings, the hard cap for the run")
+                        "(null is unlimited): set one in OpenRouter's key settings, the backstop behind the runner's "
+                        "reservation")
     if info.get("limit_reset") is not None:
         problems.append(f"the OpenRouter run key's credit limit resets ({_provider_token(info.get('limit_reset'))}); a "
-                        "resetting limit is no hard cap for the run: set it to never reset")
+                        "resetting limit is no backstop for the run: set it to never reset")
     workspace = info.get("workspace_id")
     stated = (record.get(PLUGIN_FREE_FIELD) or {}).get("workspace_id")
     if workspace is None:

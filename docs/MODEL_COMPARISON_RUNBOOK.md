@@ -236,11 +236,15 @@ disable, and no API reads plugin settings, so:
   24 hours before now and not after it, so it is written for each run (the run's
   `max_wall_seconds` is 8 hours). Without it no OpenRouter cell is sent; another
   provider's record may not carry it;
-- before the first OpenRouter cell the runner reads the run key's own record
-  (`GET https://openrouter.ai/api/v1/key`, no model call), once per run. The
-  key's credit limit is the hard cap: `limit` must be set (null is unlimited),
-  above 0 and no higher than the authorization's `spend_allowance_usd`, and
-  `limit_reset` must be null (a resetting limit is no cap). When the read
+- in a live run, before the first OpenRouter cell, the runner reads the run
+  key's own record (`GET https://openrouter.ai/api/v1/key`, no model call), once
+  per run; `preflight` without `--live` makes no network call and lists these
+  key checks as `unverified`. The key's credit limit is a backstop, not a hard
+  cap (OpenRouter's own measured example overshot a key limit before refusing a
+  request): `limit` must be set (null is unlimited), above 0 and no higher than
+  the authorization's `spend_allowance_usd`, and `limit_reset` must be null (a
+  resetting limit is no backstop). It is checked against the record charged at
+  the reservation as well as the cell's checks. When the read
   carries a `workspace_id` it must equal the statement's; OpenRouter documents
   that field only in a sample response, so when it is absent a public task set
   runs on the statement alone and a private set refuses. A failed read refuses;
@@ -248,13 +252,26 @@ disable, and no API reads plugin settings, so:
   more than rounding ($0.000001 plus one part in a million) settles at the
   reported figure (spend basis `provider-reported-over-list`, cost check
   `over-list`), is kept unscored, and stops the profile;
-- a sent cell with no reported cost (an answer without `usage.cost`, a
-  connection cut after sending, or a call interrupted and found on resume) is
-  unreconciled (cost check `unknown`, reason `provider-cost-unknown`): its spend
-  is the list-rate figure or the kept reservation, which may understate an
-  unbounded charge, so the profile stops pending reconciliation against
-  OpenRouter's activity log. An HTTP error answer is not treated as billed.
-  The key's credit limit, not the ledger, is the hard cap.
+- a sent cell with no reported cost (an answer without `usage.cost`, an HTTP
+  error answer, a connection cut after sending, or a call interrupted and found
+  on resume) is unreconciled (cost check `unknown`, reason
+  `provider-cost-unknown`): its spend is the list-rate figure or the kept
+  reservation, which may understate a charge, so the profile stops pending
+  reconciliation against OpenRouter's activity log. An HTTP status means the
+  request was sent, and OpenRouter's pricing FAQ says an erroring attempt "is
+  not charged for its model tokens" but "auxiliary services that already ran,
+  such as web search or file parsing, may still be billed". Only a cell refused
+  before its request left is exempt.
+
+How spend is bounded, honestly: the admission bound is the runner's own. Before
+each call it reserves the call's worst case at the row's list rates against the
+authorization's allowance, and the plugin disables and the owner's statement
+are there so nothing outside the row's pricing is billed. After the call the
+reported cost is reconciled, and the profile stops on any excess or unknown
+cost. The residual risk is an auxiliary charge the reservation does not model
+(a plugin that ran despite the statement, say): it is caught after the call
+that incurred it, and bounded beforehand only by the key's credit limit, a
+backstop that can itself be overshot.
 
 A reply that shows a tool or search anyway (an output item other than a message or
 reasoning, or a nonzero web-search or server-tool counter in `usage`, such as

@@ -625,7 +625,7 @@ class OpenRouterRun(Temp):
         self.assertTrue(all(c["status"] == "completed" for c in fx.cells()))
 
     def test_the_run_key_must_carry_a_credit_limit_within_the_allowance_in_the_stated_workspace(self):
-        """The provider-side credit limit is the hard cap (GPT round 5 of #195): the run key's own limit must be set,
+        """The provider-side credit limit is a backstop (GPT rounds 5-6 of #195): the run key's own limit must be set,
         never reset, be no higher than the authorization's spend allowance ($10 here), and the key must belong to the
         workspace the plugin statement names when the key read reports one."""
         def with_(**change):
@@ -751,12 +751,52 @@ class OpenRouterRun(Temp):
         self.assertEqual((sent[0]["reason_code"], sent[0]["provider_cost_check"]), ("connection", "unknown"))
         self.assertTrue(all(c["reason_code"] == "profile-stopped" for c in cells if not c["sent"]))
 
-    def test_an_http_error_answer_is_not_an_unknown_cost(self):
-        fx = build(self, profiles=[or_profile()], respond=lambda body: http_error(500))
+    def test_an_http_error_answer_without_a_cost_is_unreconciled_and_stops_the_profile(self):
+        """An HTTP status means the request was sent. OpenRouter's pricing FAQ: an erroring attempt "is not charged for
+        its model tokens", but "auxiliary services that already ran, such as web search or file parsing, may still be
+        billed". So a sent call with no verified cost is unreconciled and stops the profile (GPT round 6 of #195)."""
+        for status in (500, 503, 429):
+            with self.subTest(status=status):
+                fx = build(self, profiles=[or_profile()], respond=lambda body, status=status: http_error(status))
+                fx.runner().run()
+                cells = fx.cells()
+                sent = [c for c in cells if c["sent"]]
+                self.assertEqual(len(sent), 1)
+                self.assertEqual((sent[0]["reason_code"], sent[0]["provider_cost_check"]), ("http-error", "unknown"))
+                self.assertTrue(all(c["reason_code"] == "profile-stopped" and "provider-cost-unknown" in c["reason"]
+                                    for c in cells if not c["sent"]))
+
+    def test_a_call_refused_before_sending_is_not_an_unknown_cost(self):
+        fx = build(self, profiles=[or_profile()], key_info={"data": {**KEY_INFO["data"], "limit": None}})
         fx.runner().run()
-        sent = [c for c in fx.cells() if c["sent"]]
-        self.assertEqual(len(sent), 10)  # an HTTP error answer is not billed as a call; a 500 stops nothing
-        self.assertEqual({c["provider_cost_check"] for c in sent}, {None})
+        cells = fx.cells()
+        self.assertFalse(any(c["sent"] for c in cells))
+        self.assertEqual({c["provider_cost_check"] for c in cells}, {None})
+        self.assertEqual({c["reason_code"] for c in cells}, {"live-preconditions"})
+
+    def test_a_non_live_preflight_reads_no_key_and_says_the_key_checks_are_unverified(self):
+        """Preflight without --live opens no connection: the run key's limit and workspace are reported unverified,
+        and are read only in live mode (GPT round 6 of #195)."""
+        fx = build(self, profiles=[or_profile()])
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("network")), \
+                mock.patch("socket.create_connection", side_effect=AssertionError("network")):
+            rows = fx.runner(live=False).preflight()
+        self.assertEqual(fx.http["openrouter"].key_reads, [])
+        self.assertEqual(rows[0]["unverified"], [ct.KEY_CHECKS_UNVERIFIED])
+        self.assertFalse(any("credit limit" in b for b in rows[0]["live_blockers"]))
+        rows = fx.runner(live=True).preflight()
+        self.assertEqual(len(fx.http["openrouter"].key_reads), 1)
+        self.assertEqual(rows[0]["unverified"], [])
+
+    def test_the_key_limit_is_called_a_backstop_not_a_hard_cap(self):
+        """OpenRouter's own measured example overshot a key limit before refusing; the runner's reservation is the
+        admission bound and the key limit a backstop (GPT round 6 of #195)."""
+        problems = ct.openrouter_key_problems({**KEY_INFO["data"], "limit": None, "limit_reset": "daily"},
+                                              {"spend_allowance_usd": 10.0,
+                                               ct.PLUGIN_FREE_FIELD: {"workspace_id": "ws-test"}},
+                                              private_task_set=False)
+        self.assertEqual(len(problems), 2)
+        self.assertTrue(all("backstop" in p and "hard cap" not in p for p in problems), problems)
 
     def test_the_report_and_the_runner_price_long_context_writes_alike(self):
         sheet = copy.deepcopy(SHEET)

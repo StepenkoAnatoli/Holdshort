@@ -847,7 +847,7 @@ class Runner:
         except ct.TransportFailure as error:
             reasons.append(str(error))
         else:
-            if provider == "openrouter" and not problem:
+            if provider == "openrouter" and not problem and self.live:  # the key is read in live mode only
                 reasons.extend(self._openrouter_key_problems(record))
         # independently of the record's first failure (guard_authorization stops there), so an unqualified record
         # and the missing private-set approval are both listed, once each
@@ -918,7 +918,9 @@ class Runner:
         return [{"profile_id": p["profile_id"], "provider": p["provider"],
                  "key_variable": ct.KEY_ENV[p["provider"]],
                  "key_present": ct.key_value(self.env, ct.KEY_ENV[p["provider"]]) is not None,
-                 "live_blockers": self.live_blockers(p, now) + self.adapter_blockers(p)}
+                 "live_blockers": self.live_blockers(p, now) + self.adapter_blockers(p),
+                 # without --live no network call is made: the run key's limit and workspace are not read
+                 "unverified": [ct.KEY_CHECKS_UNVERIFIED] if p["provider"] == "openrouter" and not self.live else []}
                 for p in self.manifest["profiles"]]
 
     def _transport_for(self, profile: dict):
@@ -1089,9 +1091,12 @@ class Runner:
                      if reported is not None else {**reservation, "basis": "reservation-kept-usage-unknown"})
         if self.live and sent and self._reconciled(profile):
             reported = extra["provider_reported_cost_usd"]
-            if reported is None and (failure is None or failure.http_status is None):
-                # sent and answered (or cut off) with no reported cost: what it was billed is unknown, so the call is
-                # unreconciled and the profile stops pending reconciliation (an HTTP error answer is not billed)
+            if reported is None:
+                # sent with no verified cost (an answer without usage.cost, an HTTP error, a cut connection): what it
+                # was billed is unknown. OpenRouter's pricing FAQ: an erroring attempt "is not charged for its model
+                # tokens", but "auxiliary services that already ran, such as web search or file parsing, may still be
+                # billed". So the call is unreconciled and the profile stops pending reconciliation; only a call
+                # proven unsent (sent False: refused before the request left) is exempt.
                 cost_check = "unknown"
             elif over_list(reported, spend.get("usd")):
                 # billed above what the row bounds (a plugin, say): settled at the reported figure; the profile stops
