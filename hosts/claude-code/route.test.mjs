@@ -968,7 +968,8 @@ test('second break test of #193 (H2, H3): the lock holds no credential-shaped li
   // H3: the lock stands in the committed trace while a command runs, and a run killed leaves it there: git ignores it, so
   // git add -A, git stash -u and git clean -fd neither commit it nor take it from under a run
   const repo = join(HERE, '..', '..');
-  assert.ok(readFileSync(join(repo, '.gitignore'), 'utf8').split('\n').includes('route.lock'), '.gitignore names route.lock');
+  // (a checkout may end its lines with CRLF, as Git for Windows does by default: fourth break test, the CRLF clone)
+  assert.ok(readFileSync(join(repo, '.gitignore'), 'utf8').split(/\r?\n/).includes('route.lock'), '.gitignore names route.lock');
   const ignored = spawnSync('git', ['-C', repo, 'check-ignore', '-q', join('hosts', 'claude-code', 'trace', 'route.lock')]);
   if (!ignored.error && ignored.status !== 128) assert.equal(ignored.status, 0, 'git ignores trace/route.lock');
 });
