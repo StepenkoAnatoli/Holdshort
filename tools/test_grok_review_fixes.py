@@ -2783,14 +2783,19 @@ class GPT15_ReviewOf9d61661(GPT11_ReviewOf7d7e519):
 
                 def die_at_binding(path, *a, **k):
                     if path.name == "reply.txt.binding.json":
-                        os._exit(0)
+                        os._exit(77)  # the intended crash point, and only there (GPT on a8fffac, P3)
                     return orig_unlink(path, *a, **k)
                 D._fsync_dir, Path.unlink = failing_sync, die_at_binding
                 with contextlib.redirect_stdout(io.StringIO()):
                     D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
             finally:
-                os._exit(0)
-        os.waitpid(pid, 0)
+                os._exit(1)  # returned or raised before the crash point: the probe did not reach it
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else status >> 8,
+                         77, "the publisher did not die at the binding's withdrawal")
+        reply = resp.parent / "reply.txt"
+        self.assertTrue((resp.parent / "reply.txt.binding.json").exists() and reply.exists(), "not the crash state")
+        self.assertEqual(os.stat(reply).st_nlink, 2, "the reply should still have its staged second name")
         p = self.apply(resp.parent / "reply.txt", decp)
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
         self.assertFalse((self.ws / "txncli" / "a.py").exists())
@@ -2850,10 +2855,71 @@ class GPT15_ReviewOf9d61661(GPT11_ReviewOf7d7e519):
         self.lock_failure("e", setup=setup)
 
 
+class GPT16_ReviewOfA8fffac(GPT11_ReviewOf7d7e519):
+    """GPT review of a8fffac: an error closing publish.lock overrode the publication's outcome (P2)."""
+
+    def closing_fails(self, D):
+        """os.close in dispatch.py closes the descriptor, then raises EIO when it was publish.lock's."""
+        real_close = os.close
+        fake = SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")})
+
+        def close(fd):
+            name = os.readlink(f"/proc/self/fd/{fd}") if os.path.isdir("/proc/self/fd") else ""
+            real_close(fd)
+            if name.endswith("publish.lock"):
+                raise OSError(5, "Input/output error")
+        fake.close = close
+        D.os = fake
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "needs /proc/self/fd to name the descriptor")
+    def test_p2_a_committed_publication_stays_a_success_when_the_lock_cannot_be_closed(self):
+        D = load("dispatch.py")
+        st = self.dir / "close-ok"
+        resp = self.attempt(st, "a", self.record("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ==="))
+        dec, decp = self.dec("a")
+        self.closing_fails(D)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as buf, contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    rc = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+                except OSError as exc:
+                    self.fail(f"a lock close error escaped after the commit: {exc!r}")
+        finally:
+            D.os = os
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertEqual(self.apply(resp.parent / "reply.txt", decp).returncode, 0)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "needs /proc/self/fd to name the descriptor")
+    def test_p2_a_lock_failure_keeps_its_report_when_the_lock_cannot_be_closed(self):
+        import fcntl
+        D = load("dispatch.py")
+        st = self.dir / "close-fail"
+        resp = self.attempt(st, "b", self.record("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ==="))
+        dec, _ = self.dec("b")
+        self.closing_fails(D)
+        real_flock = fcntl.flock
+
+        def flock(fd, op):
+            raise OSError(37, "No locks available")
+        fcntl.flock = flock
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as buf, contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    rc = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+                except OSError as exc:
+                    self.fail(f"a lock close error replaced the controlled failure: {exc!r}")
+        finally:
+            D.os, fcntl.flock = os, real_flock
+        self.assertEqual(rc, D.PUBLISH_FAILED, buf.getvalue())
+        self.assertIn("response.json", buf.getvalue())
+        self.assertFalse((resp.parent / "reply.txt.binding.json").exists())
+
+
 for _name in [n for n in vars(GPT11_ReviewOf7d7e519) if n.startswith("test_")]:
     setattr(GPT12_ReviewOf11f931c, _name, None)  # GPT11's own tests run once, in GPT11
     setattr(GPT14_ReviewOf10e5671, _name, None)
     setattr(GPT15_ReviewOf9d61661, _name, None)
+    setattr(GPT16_ReviewOfA8fffac, _name, None)
 
 
 class GPT12_ReviewOf78a99a4(Base):

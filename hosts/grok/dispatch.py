@@ -920,7 +920,11 @@ def _publish_bundle(priv: Path, dec: dict, data: bytes):
             return None, f"{PUBLISH_LOCK} cannot be taken ({exc.strerror or exc})"
         return _publish_locked(priv, reply, binding, doc, data)
     finally:
-        os.close(lock_fd)
+        try:
+            os.close(lock_fd)
+        except OSError as exc:  # the outcome stands: a committed bundle stays committed, a failure keeps its exit-9
+            # report naming the retained response (GPT review of a8fffac, P2); the close error is only a note
+            print(shown(f"note: closing {priv / PUBLISH_LOCK} failed ({exc.strerror or exc})"), file=sys.stderr)
 
 
 def _publish_locked(priv: Path, reply: Path, binding: Path, doc: dict, data: bytes):
