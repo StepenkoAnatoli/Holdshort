@@ -1676,6 +1676,63 @@ test('fourth break test of #193 (H2, H3): status and the usage summary refuse a 
   assert.ok(existsSync(join(t3, 'route.lock')));
 });
 
+// fourth break test of #193 (H5): a reader whose trace went away during its wait read it as absent, and when a writer
+// made it again, locked, during that pass, read it once more under the lock with a new wait: it waited about twice its
+// wait and tried after its wait was over. The clock here is the pauses' own (performance.now advances only by them), so
+// the tries are exact
+test('fourth break test of #193 (H5): a reader that reads the trace again under the lock keeps its first wait: no try after it is over', () => {
+  const trace = tmp();
+  run(req({ taskId: 'f5-1' }), { traceDir: trace });
+  const stale = `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`;
+  writeFileSync(join(trace, 'route.lock'), stale);
+  const wait = Atomics.wait;
+  const own = Object.getOwnPropertyDescriptor(performance, 'now');
+  let t = 0;
+  let pauses = 0;
+  let removed = false;
+  let remade = false;
+  const tries = [];
+  Atomics.wait = (arr, i, v, ms) => {
+    t += ms;
+    pauses += 1;
+    if (pauses === 2) { removed = true; FS.rmSync(trace, { recursive: true, force: true }); }
+    return 'timed-out';
+  };
+  performance.now = () => t;
+  const policyRead = (orig) => (p, ...rest) => {
+    if (removed && !remade && String(p) === POLICY_PATH) { remade = true; FS.mkdirSync(trace); FS.writeFileSync(join(trace, 'route.lock'), stale); }
+    return orig(p, ...rest);
+  };
+  const tryLog = (orig) => (p, flags, ...rest) => { if (basename(String(p)) === 'route.lock' && flags === 'wx') tries.push(t); return orig(p, flags, ...rest); };
+  try {
+    assert.throws(() => withFs({ readFileSync: policyRead, openSync: tryLog }, () => status('f5-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 100 }), { lockToo: true }), { code: 4, message: /^the trace is locked by another run \(route\.lock: pid 999999, decide/ });
+  } finally {
+    Atomics.wait = wait;
+    if (own) Object.defineProperty(performance, 'now', own); else delete performance.now;
+  }
+  assert.ok(removed && remade);
+  assert.deepEqual(tries, [0, 25, 50, 50, 75], 'the second pass tries only before the first pass\'s deadline (100)');
+  assert.equal(t, 100);
+  // the absent pass ends after the deadline (a slow policy read): the second pass makes no try at all
+  writeFileSync(join(trace, 'route.lock'), stale);
+  t = 0;
+  pauses = 0;
+  removed = false;
+  remade = false;
+  tries.length = 0;
+  const slowRead = (orig) => (p, ...rest) => { if (removed && !remade && String(p) === POLICY_PATH) t = 120; return policyRead(orig)(p, ...rest); };
+  Atomics.wait = (arr, i, v, ms) => { t += ms; pauses += 1; if (pauses === 2) { removed = true; FS.rmSync(trace, { recursive: true, force: true }); } return 'timed-out'; };
+  performance.now = () => t;
+  try {
+    assert.throws(() => withFs({ readFileSync: slowRead, openSync: tryLog }, () => status('f5-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 100 }), { lockToo: true }), { code: 4, message: /^the trace is locked by another run \(route\.lock: pid 999999, decide/ });
+  } finally {
+    Atomics.wait = wait;
+    if (own) Object.defineProperty(performance, 'now', own); else delete performance.now;
+  }
+  assert.ok(removed && remade);
+  assert.deepEqual(tries, [0, 25, 50]);
+});
+
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,
 // a wait of NaN or '50' never ended (Atomics.wait reads NaN as forever; Date.now() + '50' is a string), and a wall clock
 // stepped back an hour stretched a 100 ms wait by that hour. Each case runs in a child, so one that never ends is killed

@@ -912,7 +912,7 @@ function makeTraceDir(dir) {
     }
   }
 }
-function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false, again = false } = {}) {
+function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false, again = null } = {}) {
   // the folder as the commands' own paths name it (join reads '..' from the path's text, not from the disk), so the
   // folders made for the lock are the ones removeMade removes (second break test: H16: a path holding '..' made one
   // chain of folders and removed another, which stood before the run)
@@ -922,13 +922,15 @@ function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false
   // trace and reads nothing in it (third break test: H3: a writer that created the trace and removed it again during
   // the reader's pass left the reader answering from what it had read). A writer can create the trace meanwhile and be
   // half-way through its record, so a reader that then finds the trace reads it once more under the lock (GPT review of
-  // #193, round 7). Whatever stands at the trace's path counts, as for the stores (stands): one that leads to no folder
-  // is refused, below (fourth break test: H2)
-  const readAbsent = () => {
+  // #193, round 7). That second pass keeps the first pass's wait: its deadline, and the tries already made (waited), so
+  // the reader waits no longer than its wait, and makes no try once it is over (fourth break test: H5: a trace gone
+  // during the wait and back, locked, during the absent pass began the wait again). Whatever stands at the trace's path
+  // counts, as for the stores (stands): one that leads to no folder is refused, below (fourth break test: H2)
+  const readAbsent = (waited) => {
     let result;
     let failure = null;
     try { result = fn(true); } catch (e) { failure = e; }
-    if (!again && stands(traceDir)) return withTraceLock(traceDir, command, fn, { waitMs, reader, again: true });
+    if (again === null && stands(traceDir)) return withTraceLock(traceDir, command, fn, { waitMs, reader, again: waited });
     if (failure !== null) throw failure;
     return result;
   };
@@ -954,7 +956,7 @@ function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false
   // summary no reading; the third break test's H1 for the trace itself)
   if (!existsSync(traceDir)) {
     if (reader) {
-      if (!stands(traceDir)) return readAbsent();
+      if (!stands(traceDir)) return readAbsent({ tried: false });
       let code = 'error';
       try { statSync(traceDir); } catch (e) { code = e?.code ?? 'error'; }
       throw notTaken(`cannot lock the trace: its folder cannot be read (${code}); nothing is read or written`);
@@ -964,7 +966,7 @@ function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false
   const path = join(traceDir, LOCK_NAME);
   const owner = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const clock = () => performance.now();
-  const deadline = clock() + waitMs;
+  const deadline = again?.deadline ?? clock() + waitMs;
   const late = `this run's wait for ${LOCK_NAME} was over before it could take it; nothing is read or written: run the command again`;
   const held = () => {
     const holder = lockHolder(path);
@@ -972,7 +974,7 @@ function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false
     return notTaken(`the trace is locked by another run (${LOCK_NAME}: ${holder}); nothing is read or written. Remove ${LOCK_NAME} only if no run is in progress (a run was killed): removing a lock a run still holds lets two runs write the trace. Then run the command again`);
   };
   let fd;
-  for (let tries = 0; ; tries += 1) {
+  for (let tries = again?.tried ? 1 : 0; ; tries += 1) {
     // the first try is made whatever the wait, so a wait of 0 takes a free lock; every later one only before the
     // deadline (GPT review of #193, round 9: a 5 ms wait whose pause took 30 ms took the lock at its next try)
     if (tries > 0 && clock() >= deadline) throw held();
@@ -987,7 +989,7 @@ function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false
           makeFolder();
           continue;
         }
-        if (!stands(traceDir)) return readAbsent();
+        if (!stands(traceDir)) return readAbsent({ deadline, tried: true });
       }
       if (e?.code !== 'EEXIST') throw notTaken(`cannot lock the trace: ${LOCK_NAME} (${e?.code ?? 'error'}); nothing is read or written`);
       if (clock() >= deadline) throw held();

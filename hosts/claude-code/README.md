@@ -161,9 +161,9 @@ this run made, then another process removed and made again meanwhile, is taken f
 `ledger.jsonl` or `usage.jsonl` this run created, and removes again after a failed append, is known by path the same way:
 it is removed only while the path names that file, and a file put at the path between that check and the removal is
 removed too. `status` and the usage summary take no lock on a trace that does not exist, read nothing in it and create
-nothing; if a writer creates the trace meanwhile, they read it once more under the lock. A trace path that stands and
-leads to no folder (a link that leads nowhere, a link loop) is not a trace that does not exist: they refuse it (exit 4),
-as the writers do. Limits:
+nothing; if a writer creates the trace meanwhile, they read it once more under the lock, within the same wait. A trace
+path that stands and leads to no folder (a link that leads nowhere, a link loop) is not a trace that does not exist:
+they refuse it (exit 4), as the writers do. Limits:
 the lock relies on the filesystem's exclusive create, which some network filesystems do not make atomic; `status` and
 the usage summary need write access to an existing trace (on a read-only one they refuse, exit 4, rather than read
 without the lock); on Windows a lock being removed while another process reads it can fail the next create with EPERM,
