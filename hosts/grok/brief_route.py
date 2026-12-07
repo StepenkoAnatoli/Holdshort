@@ -40,7 +40,7 @@ HUMAN_GATES = ("none", "review-before-dispatch", "review-before-merge", "approva
 ALWAYS_FORBIDDEN = ("secrets", "vault-values", "local-only")
 DEFAULT_FINGERPRINT_MAX_AGE_DAYS = 30
 # fullmatch: "$" also matches before a trailing newline, and "task\n" then dodged excluded-tasks ["task"]
-TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")  # as route.mjs: at most 128 characters
 GATE_NAMES = {1: "permissions/privacy", 2: "capabilities", 3: "verification",
               4: "affordability", 5: "economics"}
 

@@ -1427,6 +1427,14 @@ class BreakTest742(Dispatch):
             self.assertEqual(R.run_brief(policy, self.fix / "brief-general.json", out_file), 0)
         self.assertTrue(out_file.exists())
 
+    def test_h4_a_task_id_is_capped_at_128_characters_as_in_route_mjs(self):
+        b = read("brief-general.json")
+        b["taskId"] = "t" + "a" * 127  # 128: accepted
+        BR.validate_brief(b)
+        b["taskId"] = "t" + "a" * 128  # 129: route.mjs ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ refuses it
+        with self.assertRaises(BR.BriefError):
+            BR.validate_brief(b)
+
     def test_h6_a_directory_or_fifo_brief_is_not_reported_missing(self):
         import os
         d = self.dir / "a-dir"
