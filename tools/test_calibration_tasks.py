@@ -1592,5 +1592,166 @@ class T19_ReferenceAReplyCanReproduce(unittest.TestCase):
             self.assertEqual(rec["problems"], ["a multi-file reference must change or add >= 2 files (changes 1)"])
 
 
+class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
+    """GPT review of f7126b3 (F1, relayed by the coordinator): values a provider sends reached the spend ledger and the
+    run's totals unchecked. A usage counter that is not a non-negative integer stopped main() before results.json
+    (TypeError in the token total) or skewed the totals (negative, float, bool); a lone surrogate in a reported name
+    or counter stopped it in the UTF-8 spend ledger; a usage.cost too large for a float (OverflowError) and a body
+    nested too deep to parse (RecursionError) stopped it inside openrouter.chat(). Each run is offline: main() in
+    process with a verified-launch stub, the checks before the first request stubbed, a stub transport (no network),
+    a dummy key value and a temporary state root; two tasks, one repeat, so four requests."""
+    M = "x-ai/grok-test"
+    ERR = {"code": 502, "message": "Provider disconnected mid-stream"}
+
+    def body(self, usage=None, **top):
+        b = {"id": "gen-1", "model": self.M, "provider": "xAI",
+             "choices": [{"message": {"content": "ANSWER=1"}, "finish_reason": "error", "error": self.ERR}]}
+        if usage is not None:
+            b["usage"] = usage
+        b.update(top)
+        return b
+
+    def publish(self, payload):
+        """Run main() offline on one response (a body, or raw bytes) for every request. Returns (exit code, the
+        model's published results or None, the request log's response entries, the ledger's settle entries)."""
+        C = load("cal_publish_t20", GROK / "openrouter_calibrate.py")
+        C._VERIFIED = {"ok": True}
+        proto = json.loads((TASKS / "PROTOCOL-66.json").read_text())
+        proto["task-order"] = proto["task-order"][:2]
+        proto["repeat-panel"] = {**proto["repeat-panel"], "tasks": [proto["task-order"][0]["id"]]}
+        tasks = [{"id": t["id"], "category": t["category"], "prompt": "p", "v2": True, "tests": TESTS6, "files": {}}
+                 for t in proto["task-order"]]
+        raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+
+        class Response:
+            status = 200
+
+            def read(self, n=-1):
+                return raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        class Transport:
+            def open(self, req, timeout=None):
+                return Response()
+        with tempfile.TemporaryDirectory() as td:
+            C.OR.TEST_STATE_ROOT = Path(td) / "state-root"
+            C.OR.OPENER_FACTORY = Transport
+            out, log = Path(td) / "o", Path(td) / "requests.jsonl"
+            argv = ["--models", self.M, "--out", str(out), "--request-log", str(log)]
+            with mock.patch.object(C, "load_protocol", return_value=(proto, "0" * 64)), \
+                    mock.patch.object(C, "check_grader", return_value={}), \
+                    mock.patch.object(C, "load_tasks", return_value=tasks), \
+                    mock.patch.object(C.SG, "sandbox_status", return_value=(True, "")), \
+                    mock.patch.object(C, "provider_limit_problem", return_value=None), \
+                    mock.patch.object(C.OR, "live_prices", return_value={
+                        self.M: {"input-per-mtok": 1.0, "output-per-mtok": 1.0}}), \
+                    mock.patch.object(C, "grade_files", side_effect=AssertionError("graded")), \
+                    mock.patch.dict(os.environ, {C.OR.KEY_ENV: "test-dummy-value-not-a-credential"}), \
+                    mock.patch("builtins.print"):
+                rc = C.main(argv, launch={"protocol-sha256": "0" * 64, "sources": {}})
+            res = out / "results.json"
+            published = json.loads(res.read_text())["models"][self.M] if res.exists() else None
+            responses = [e for e in map(json.loads, log.read_text().splitlines()) if "response-status" in e]
+            ledger = C.OR.spend_ledger_path()
+            C.OR.spent_usd(ledger)   # the ledger still verifies
+            settled = [e for e in map(json.loads, ledger.read_text().splitlines()) if e["entry"] == "settle"]
+        return rc, published, responses, settled
+
+    def records(self, published):
+        return [published["headroom"], *published["attempts"], *published["repeats"]]
+
+    def test_g5_malformed_usage_counters_are_published_as_unknown(self):
+        cases = {   # name: (usage as sent, the prompt / completion / reasoning counts recorded)
+            "valid": ({"prompt_tokens": 10, "completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": 2}},
+                      (10, 5, 2)),
+            "a string": ({"prompt_tokens": "10", "completion_tokens": 5}, (None, 5, None)),
+            "negative": ({"prompt_tokens": -10, "completion_tokens": -5}, (None, None, None)),
+            "a float": ({"prompt_tokens": 10.0, "completion_tokens": 5.5}, (None, None, None)),
+            "a bool": ({"prompt_tokens": True, "completion_tokens": False}, (None, None, None)),
+            "a list and an object": ({"prompt_tokens": [10], "completion_tokens": {"n": 5},
+                                      "completion_tokens_details": {"reasoning_tokens": "2"}}, (None, None, None)),
+            "huge": ({"prompt_tokens": 2 ** 53, "completion_tokens": 10 ** 30}, (None, None, None)),
+            "the largest kept": ({"prompt_tokens": 2 ** 53 - 1, "completion_tokens": 0}, (2 ** 53 - 1, 0, None)),
+            "missing": (None, (None, None, None)),
+            "not an object": ("lots", (None, None, None)),
+            "a lone surrogate": ({"prompt_tokens": "\ud800", "completion_tokens": 5}, (None, 5, None)),
+        }
+        for name, (usage, want) in cases.items():
+            with self.subTest(usage=name):
+                rc, published, responses, settled = self.publish(self.body(usage))
+                self.assertIsNotNone(published, "results.json was not written")
+                recs = self.records(published)
+                if name in ("huge", "the largest kept"):
+                    # unchanged: settlement charges the reported tokens (never below them), so the budget stops the
+                    # run after the probe; the stopped run is still published
+                    self.assertEqual((rc, published["label"], len(recs)), (2, "not-qualified", 1))
+                else:
+                    self.assertEqual((rc, published["label"], len(recs)), (0, "invalid-run", 4))
+                for rec in recs:
+                    self.assertEqual((rec["prompt-tokens"], rec["completion-tokens"], rec["reasoning-tokens"]), want)
+                self.assertEqual(published["tokens"], len(recs) * ((want[0] or 0) + (want[1] or 0)))
+                for e in settled:   # the ledger keeps the checked counts
+                    self.assertEqual((e["prompt-tokens"], e["completion-tokens"], e["reasoning-tokens"]), want)
+                for e in responses:   # the private request log keeps them as sent
+                    self.assertEqual(e["response-meta"].get("usage"), usage)
+        # any reply, not only a provider error: a text reply with a string counter is graded and published
+        good = self.body({"prompt_tokens": "10", "completion_tokens": 5})
+        good["choices"] = [{"message": {"content": "no code here"}, "finish_reason": "stop"}]
+        with self.subTest(usage="a string, beside a text reply"):
+            rc, published, _r, _s = self.publish(good)
+            self.assertEqual((rc, published["label"], published["tokens"]), (0, "not-qualified", 20))
+            self.assertEqual({r["outcome"] for r in published["attempts"]}, {"model-failure"})
+
+    def test_g5_reported_names_are_published_as_text(self):
+        cases = {   # name: (top-level fields as sent, model-reported and provider-reported recorded)
+            "a lone surrogate": ({"model": self.M + "\ud800", "provider": "xAI\udfff"},
+                                 (self.M + "\\ud800", "xAI\\udfff")),
+            "not text": ({"model": 7, "provider": ["xAI"]}, (None, None)),
+            "too long": ({"model": "m" * 1000}, ("m" * 200, "xAI")),
+        }
+        for name, (top, want) in cases.items():
+            with self.subTest(case=name):
+                rc, published, responses, settled = self.publish(self.body({"prompt_tokens": 1,
+                                                                            "completion_tokens": 1}, **top))
+                self.assertEqual((rc, published["label"], published["identity-ok"]), (0, "invalid-run", False))
+                for rec in self.records(published):
+                    self.assertEqual((rec["model-reported"], rec["provider-reported"]), want)
+                for e in settled:
+                    self.assertEqual((e["model-reported"], e["provider-reported"]), want)
+                for e in responses:
+                    for k, v in top.items():
+                        self.assertEqual(e["response-meta"][k], v)
+
+    def test_g5_a_cost_too_large_for_a_float_settles_at_the_worst_case(self):
+        rc, published, _r, settled = self.publish(self.body({"prompt_tokens": 10, "completion_tokens": 5,
+                                                             "cost": 10 ** 400}))
+        self.assertEqual((rc, published["label"]), (0, "invalid-run"))
+        self.assertEqual({e["cost-source"] for e in settled}, {"usage.cost invalid: kept at worst case"})
+        self.assertEqual([e["cost-micro"] for e in settled], [e["worst-case-micro"] for e in settled])
+
+    def test_g5_a_key_limit_too_large_for_a_float_is_refused_cleanly(self):
+        """Before any request: GET /key's limit as an int too large for a float raised OverflowError (a traceback, not
+        the refusal); it is no usable limit."""
+        for limit in (10 ** 400, 10 ** 30, 5):
+            with self.subTest(limit=str(limit)[:8]):
+                why = C.provider_limit_problem(lambda: {"limit": limit, "limit_remaining": 5})
+                self.assertEqual(why, None if limit != 10 ** 400 else
+                                 "GET /key does not report a usable spending limit on the OpenRouter key")
+
+    def test_g5_a_body_too_deep_to_parse_is_an_invalid_attempt(self):
+        rc, published, responses, settled = self.publish(b"[" * 200000 + b"]" * 200000)
+        self.assertEqual((rc, published["label"]), (0, "invalid-run"))
+        for rec in published["attempts"] + published["repeats"]:
+            self.assertEqual(rec["outcome"], "invalid-run")
+            self.assertIn("RecursionError", rec["detail"])
+        self.assertIn("provider error", C.probe_problems(published["headroom"]))
+        self.assertTrue(all(e["cost-source"].startswith("HTTP 200 or unreadable reply") for e in settled))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

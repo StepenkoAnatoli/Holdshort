@@ -533,6 +533,31 @@ def _count(v):
     return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
 
 
+def _counter(v):
+    """A reported token count fit for the ledger, the run records and their totals: an int (not a bool) from 0 to
+    2**53 - 1 (exact in any JSON reader), else None (unknown). GPT review of f7126b3: a string, list, negative, float
+    or bool count reached the token totals unchecked (a TypeError stopped the run before its results were written)."""
+    return v if _count(v) is not None and v < 2 ** 53 else None
+
+
+def _reported(v):
+    """A reported name (model, provider, generation id) fit for the ledger and the run records: text, its lone
+    surrogates escaped (the ledger is UTF-8; one stopped the run there), at most 200 characters (the ledger is read on
+    every call); None when it is not text. The identity check reads the response's own value."""
+    return v.encode("utf-8", "backslashreplace").decode("utf-8")[:200] if isinstance(v, str) else None
+
+
+def _usd(v):
+    """v as a finite non-negative float when it is a number (not a bool) within float range, else None."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float(v)
+    except OverflowError:   # an int too large for a float: math.isfinite raised here (GPT review of f7126b3)
+        return None
+    return f if math.isfinite(f) and f >= 0 else None
+
+
 def settlement(status, parsed, price: dict, worst_micro: int, max_tokens: int, identity_ok: bool):
     """(cost_micro, source): never below what the reply proves was used; unknown => worst case."""
     if status != 200 or not isinstance(parsed, dict):
@@ -550,7 +575,7 @@ def settlement(status, parsed, price: dict, worst_micro: int, max_tokens: int, i
     out_tokens = ct + rt if rt is not None and rt > ct else ct
     computed = _ceil(Decimal(pt) * _rate(price, "input-per-mtok") + Decimal(out_tokens) * _rate(price, "output-per-mtok"))
     rep = usage.get("cost")
-    if rep is not None and (isinstance(rep, bool) or not isinstance(rep, (int, float)) or not math.isfinite(rep) or rep < 0):
+    if rep is not None and _usd(rep) is None:
         return worst_micro, "usage.cost invalid: kept at worst case"
     reported = usd_to_micro(rep) if rep is not None else None
     if reported is None:
@@ -598,22 +623,28 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
             error = exc.read(4096).decode("utf-8", "replace")
         except Exception:
             error = f"HTTP {exc.code}"
-    except (OSError, ValueError, http.client.HTTPException) as exc:  # IncompleteRead, BadStatusLine are not OSError
+    except (OSError, ValueError, RecursionError, http.client.HTTPException) as exc:
+        # IncompleteRead, BadStatusLine are not OSError; a body nested too deep to parse raises RecursionError (GPT
+        # review of f7126b3: it stopped the run)
         error = f"{type(exc).__name__}: {exc}"
     p = parsed if isinstance(parsed, dict) else {}
     identity_ok = status == 200 and p.get("model") == body["model"] and p.get("provider") == expected_provider
     cost, source = settlement(status, parsed, price, worst, mt, identity_ok)
     usage = p.get("usage") if isinstance(p.get("usage"), dict) else {}
     details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
-    meta = {"kind": kind, "label": label, "model-requested": body["model"], "model-reported": p.get("model"),
-            "provider-reported": p.get("provider"), "generation-id": p.get("id"), "http-status": status,
-            "identity-ok": identity_ok, "prompt-tokens": usage.get("prompt_tokens"),
-            "completion-tokens": usage.get("completion_tokens"), "reasoning-tokens": details.get("reasoning_tokens"),
+    # GPT review of f7126b3: what the provider reports is checked before the ledger and the run records hold it
+    # (_counter, _reported); the private request log keeps the response's metadata as sent (response-meta)
+    meta = {"kind": kind, "label": label, "model-requested": body["model"], "model-reported": _reported(p.get("model")),
+            "provider-reported": _reported(p.get("provider")), "generation-id": _reported(p.get("id")),
+            "http-status": status, "identity-ok": identity_ok, "prompt-tokens": _counter(usage.get("prompt_tokens")),
+            "completion-tokens": _counter(usage.get("completion_tokens")),
+            "reasoning-tokens": _counter(details.get("reasoning_tokens")),
             "cost-source": source, "worst-case-micro": worst, "error": (error or "")[:500] or None}
     settle(ledger, call_id, cost, meta)
     _log(request_log, {"ts": now_iso(), "call-id": call_id, "response-status": status, "identity-ok": identity_ok,
                        "model-reported": meta["model-reported"], "provider-reported": meta["provider-reported"],
-                       "usage": usage or None, "error": meta["error"]})
+                       "usage": usage or None, "error": meta["error"],
+                       "response-meta": {k: p[k] for k in ("id", "model", "provider", "usage") if k in p}})
     return {"status": status, "response": parsed, "error": error, "identity-ok": identity_ok, "cost-micro": cost,
             "cost-usd": micro_to_usd(cost), "worst-case-micro": worst, "worst-case-usd": micro_to_usd(worst),
             "cost-source": source, "max-tokens": mt, "prompt-estimate": est,

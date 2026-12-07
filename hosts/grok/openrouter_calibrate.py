@@ -651,7 +651,9 @@ def _attempt(model, t, args, prices, label, out_dir):
 
 
 def _usable_usd(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0
+    """A positive finite amount (GPT review of f7126b3: an int too large for a float raised OverflowError here)."""
+    f = OR._usd(v)
+    return f is not None and f > 0
 
 
 def provider_limit_problem(key_status) -> str | None:
