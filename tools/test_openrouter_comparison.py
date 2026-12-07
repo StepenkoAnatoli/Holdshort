@@ -56,6 +56,7 @@ import openrouter_prices as op  # noqa: E402
 V3_PATH = TOOLS / "comparison" / "manifest-v3.json"
 V4_PATH = TOOLS / "comparison" / "manifest-v4.json"
 V5_PATH = TOOLS / "comparison" / "manifest-v5.json"
+V6_PATH = TOOLS / "comparison" / "manifest-v6.json"
 SHEET_PATH = TOOLS / "comparison" / "prices-openrouter.json"
 OR_ENV = {**ENV, "OPENROUTER_API_KEY": "test-openrouter"}
 
@@ -669,6 +670,28 @@ class ManifestV5(Temp):
             "deepseek-v4.1-flash-1017"], cell_input, 16000) for cell_input in [cp_len(v5)] * 10)
         self.assertLess(worst, v5["run_limits"]["max_usd"])
         self.assertEqual(cm.main(["check", "--manifest", str(V5_PATH)]), 0)
+
+
+class ManifestV6(Temp):
+    def test_v6_is_v5_with_deepseek_at_medium_effort(self):
+        v6, checked = cm.load_manifest(V6_PATH)
+        self.assertEqual((v6["manifest_id"], v6["status"]), ("holdshort-model-comparison-v6", "frozen"))
+        self.assertEqual(len(checked["schedule"]), 10)
+        self.assertEqual([p["profile_id"] for p in v6["profiles"]], ["deepseek-v4.1-flash-1017-medium"])
+        profile = v6["profiles"][0]
+        self.assertEqual(profile["settings"], {"max_output_tokens": 16000, "reasoning_effort": "medium"})
+        self.assertEqual(profile["route"], {**DEEPSEEK_ROUTE, "data_collection": "allow"})
+        v5 = json.loads(V5_PATH.read_text(encoding="utf-8"))
+        for field in ("task_set", "answer_key", "policy_sources", "order_conditions", "repeats", "schedule_seed",
+                      "protocol", "price_sheets", "run_limits"):
+            self.assertEqual(v6[field], v5[field], field)
+        for field in ("model", "identity_status", "route", "price"):
+            self.assertEqual(profile[field], v5["profiles"][0][field], field)
+        self.assertNotIn("reasoning_effort", v5["profiles"][0]["settings"])  # v5 is unchanged: model default
+        worst = sum(rn._reservation_usd(json.loads(SHEET_PATH.read_text(encoding="utf-8"))["profiles"][
+            "deepseek-v4.1-flash-1017"], cell_input, 16000) for cell_input in [cp_len(v6)] * 10)
+        self.assertLess(worst, v6["run_limits"]["max_usd"])
+        self.assertEqual(cm.main(["check", "--manifest", str(V6_PATH)]), 0)
 
 
 def cp_len(manifest) -> int:
