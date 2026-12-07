@@ -1757,15 +1757,28 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                         # of 1cd1d18, H6). So such a record is read again: the pid then names the process's live thread,
                         # or nothing (gone). One that still reads so after 100 reads is unreadable, as is a thread count
                         # below 1 otherwise, never a sign the process is gone (GPT's twenty-seventh review)
+                        # A record is gone only when its entry is: the open fails (ENOENT). A read that fails once
+                        # the entry is open is read again, from a fresh open, and one that keeps failing is
+                        # unreadable: an outer filter answered the second read CPython makes of a /proc file N bytes
+                        # long (its count 8192 - N) with ESRCH, a process the control left, whose status was N bytes,
+                        # read as gone, and B3 passed with it running (the break test of 3537c73, H3). A process that
+                        # ends between the open and the read is not found by the next open
+                        last = None
                         for _ in range(100):
                             with open(f"/proc/{name}/status", "rb") as f:
-                                fields = dict(line.split(b":", 1) for line in f.read().splitlines() if b":" in line)
+                                try:
+                                    data = f.read()
+                                except OSError as e:
+                                    last = f"could not be read once open ({e!r})"
+                                    continue
+                            fields = dict(line.split(b":", 1) for line in data.splitlines() if b":" in line)
                             state = fields[b"State"].split()[0]
                             threads = int(fields[b"Threads"].split()[0])
                             if state != b"X" and threads >= 1:
                                 break
+                            last = f"read {state!r} with Threads {threads}"
                         else:
-                            raise ValueError(f"/proc/{name}/status read {state!r} with Threads {threads} 100 times")
+                            raise ValueError(f"/proc/{name}/status {last} 100 times")
                         session = int(fields[b"NSsid"].split()[0])
                         live = (session == sid or int(name) in seen) and (state != b"Z" or threads > 1)
                     except (FileNotFoundError, ProcessLookupError):  # gone meanwhile
