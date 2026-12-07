@@ -352,15 +352,28 @@ def call(model, messages, max_tokens, args, label, prices):
 
 
 def _reply_content(r):
-    """The reply's message content as the provider sent it ("" when there is none or it is null). Break test of
-    d1e29df, H8: a content that is not a string (a list of parts, an object, a number, false) crashed the run; the
-    callers record it as invalid-run (a provider fault, never a model result). Not OR.content_of, which turns an
-    empty list or 0 into ""."""
-    try:
-        content = r["response"]["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError):
-        return ""
-    return "" if content is None else content
+    """(content, malformed): the reply's message content as the provider sent it ("" when the message has none or
+    it is null), and why the response's containers are malformed, or None. Break test of d1e29df, H8: a content
+    that is not a string (a list of parts, an object, a number, false) crashed the run; the callers record it as
+    invalid-run (a provider fault, never a model result). Not OR.content_of, which turns an empty list or 0 into "".
+    GPT review of 324b5de: a body that is not an object, no list of choices, a choice or a message that is not an
+    object is a malformed response, also a provider fault, never read as an empty reply (OpenRouter checks the
+    reported identity apart from the choices). A missing response (None) is reported by the callers on its own."""
+    body = r["response"]
+    if body is None:
+        return "", None
+    if not isinstance(body, dict):
+        return "", "the response body is not an object"
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return "", "the response has no list of choices"
+    if not isinstance(choices[0], dict):
+        return "", "the response's first choice is not an object"
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        return "", "the response's first choice has no message object"
+    content = message.get("content")
+    return ("" if content is None else content), None
 
 
 def _rec(r, extra: dict) -> dict:
@@ -410,18 +423,19 @@ def check_grader(protocol: dict, sources: dict | None = None) -> dict:
 
 def _probe_record(r, want: str) -> dict:
     """The headroom probe's record: passed when the reply's last line is `want`. Break test of d1e29df, H8: a reply
-    content that is not text is flagged (content-not-text), so probe_problems makes the probe invalid, not failed."""
-    content = _reply_content(r)
+    content that is not text is flagged (content-not-text), so probe_problems makes the probe invalid, not failed.
+    GPT review of 324b5de: so is a malformed response (response-malformed: why)."""
+    content, malformed = _reply_content(r)
     text = content.strip() if isinstance(content, str) else ""
     got = text.splitlines()[-1].strip() if text else ""
     return _rec(r, {"passed": got == want, "want": want, "got": got[:200], "response-missing": r["response"] is None,
-                    "content-not-text": not isinstance(content, str)})
+                    "content-not-text": not isinstance(content, str), "response-malformed": malformed})
 
 
 def probe_problems(probe: dict | None) -> list[str]:
     """Why a headroom-probe record is not a valid model result (F-06): HTTP status other than 200, a provider
-    error, a missing response, a wrong / unknown reported identity or (break test of d1e29df, H8) a reply content
-    that is not text. Empty when the probe is valid."""
+    error, a missing response, a wrong / unknown reported identity, (break test of d1e29df, H8) a reply content
+    that is not text or (GPT review of 324b5de) a malformed response. Empty when the probe is valid."""
     if probe is None:
         return []
     out = []
@@ -435,6 +449,8 @@ def probe_problems(probe: dict | None) -> list[str]:
         out.append("wrong or unknown reported identity")
     if probe.get("content-not-text"):
         out.append("reply content that is not text")
+    if probe.get("response-malformed"):
+        out.append(f"malformed response ({str(probe['response-malformed'])[:80]})")
     return out
 
 
@@ -547,19 +563,25 @@ def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, pr
 def _attempt(model, t, args, prices, label, out_dir):
     r = call(model, [{"role": "system", "content": system_for(t)}, {"role": "user", "content": user_message(t)}],
              args.max_tokens, args, label, prices)
-    content = _reply_content(r)
+    content, malformed = _reply_content(r)
     text = content if isinstance(content, str) else ""
     reply_path = out_dir / "replies" / model.replace("/", "_") / (label.split(":", 1)[1].replace(":", "_") + ".txt")
     reply_path.parent.mkdir(parents=True, exist_ok=True)
     # break test of b4ac1f2, B3: a reply holding a lone surrogate (it came as a \ud800 escape in the response JSON)
     # is saved and hashed as it came instead of crashing the run before grading; grade_reply refuses it. Break test
-    # of d1e29df, H8: a content that is not a string is saved as its JSON (ASCII) and graded invalid-run below.
-    raw = (text if isinstance(content, str) else json.dumps(content, sort_keys=True)).encode("utf-8", "surrogatepass")
+    # of d1e29df, H8: a content that is not a string is saved as its JSON (ASCII) and graded invalid-run below;
+    # GPT review of 324b5de: so is the body of a malformed response.
+    if malformed or not isinstance(content, str):
+        raw = json.dumps(r["response"] if malformed else content, sort_keys=True).encode("utf-8", "surrogatepass")
+    else:
+        raw = text.encode("utf-8", "surrogatepass")
     reply_path.write_bytes(raw)
     if r["status"] != 200 or r["error"] or r["response"] is None:
         g = {"outcome": "invalid-run", "detail": f"provider/HTTP error: status {r['status']} {str(r['error'])[:200]}"}
     elif not r.get("identity-ok"):
         g = {"outcome": "invalid-run", "detail": "response did not report the requested model / provider xAI"}
+    elif malformed:
+        g = {"outcome": "invalid-run", "detail": f"{malformed} (a provider fault)"}
     elif not isinstance(content, str):
         g = {"outcome": "invalid-run",
              "detail": f"the provider's reply content is {type(content).__name__}, not text (a provider fault)"}

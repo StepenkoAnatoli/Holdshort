@@ -1266,7 +1266,8 @@ class T17_BreakTestOfB4ac1f2(unittest.TestCase):
 class T18_ReplyContentThatIsNotText(unittest.TestCase):
     """Break test of d1e29df (#188 head), H8: a provider reply whose message content is not a string (a list of
     parts, an object, a number), or a 200 body that is not an object, crashed the paid run (AttributeError) instead
-    of being recorded. It is an invalid-run attempt (a provider fault, never a model result), saved as its JSON."""
+    of being recorded. It is an invalid-run attempt (a provider fault, never a model result), saved as its JSON.
+    GPT review of 324b5de: so is a malformed response with the right identity (it was read as an empty reply)."""
 
     def _attempt(self, response, identity_ok=True):
         resp = {"status": 200, "error": None, "identity-ok": identity_ok, "model-reported": "m",
@@ -1290,7 +1291,42 @@ class T18_ReplyContentThatIsNotText(unittest.TestCase):
         for body in ([1, 2], {"choices": "x"}, {"choices": [7]}):
             with self.subTest(body=body):
                 rec, saved = self._attempt(body, identity_ok=False)
-                self.assertEqual((rec["outcome"], rec["finish-reason"], saved), ("invalid-run", None, b""), rec)
+                self.assertEqual((rec["outcome"], rec["finish-reason"], saved),
+                                 ("invalid-run", None, json.dumps(body, sort_keys=True).encode()), rec)
+
+    # GPT review of 324b5de, P2: with the requested model and provider reported (OpenRouter checks the identity apart
+    # from the choices), a malformed container was read as an empty reply: model-failure, and a failed headroom probe
+    MALFORMED = ([1, 2], "x", {}, {"choices": "x"}, {"choices": []}, {"choices": [7]}, {"choices": [{}]},
+                 {"choices": [{"message": 7}]}, {"choices": [{"message": "x"}]}, {"choices": [{"message": None}]})
+
+    def test_p2_a_malformed_response_with_the_right_identity_is_an_invalid_attempt(self):
+        for body in self.MALFORMED:
+            with self.subTest(body=body):
+                rec, saved = self._attempt(body)
+                self.assertEqual((rec["outcome"], rec["decided-by"]), ("invalid-run", None), rec)
+                self.assertIn("(a provider fault)", rec["detail"])
+                self.assertEqual(saved, json.dumps(body, sort_keys=True).encode())
+        # unchanged: a well-formed message whose content is null, empty or absent is graded as an empty reply
+        for message in ({"content": None}, {"content": ""}, {}):
+            with self.subTest(message=message):
+                rec, saved = self._attempt({"choices": [{"message": message, "finish_reason": "stop"}]})
+                self.assertEqual((rec["outcome"], rec["decided-by"], saved), ("model-failure", "none", b""), rec)
+
+    def test_p2_a_malformed_headroom_probe_with_the_right_identity_is_invalid_not_failed(self):
+        def r(body):
+            return {"status": 200, "error": None, "identity-ok": True, "model-reported": "m", "provider-reported": "p",
+                    "response": body, "prompt-tokens": 1, "completion-tokens": 1, "reasoning-tokens": 0,
+                    "cost-usd": 0.0, "cost-source": "stub"}
+        for body in self.MALFORMED:
+            with self.subTest(body=body):
+                bad = C._probe_record(r(body), "ANSWER=1")
+                problems = C.probe_problems(bad)
+                self.assertEqual((bad["passed"], len(problems)), (False, 1), problems)
+                self.assertTrue(problems[0].startswith("malformed response ("), problems)
+        for message in ({"content": None}, {"content": ""}, {}):
+            with self.subTest(message=message):
+                empty = C._probe_record(r({"choices": [{"message": message}]}), "ANSWER=1")
+                self.assertEqual((empty["passed"], C.probe_problems(empty)), (False, []))
 
     def test_h8_a_headroom_probe_whose_content_is_not_text_is_invalid_not_failed(self):
         def r(content):
