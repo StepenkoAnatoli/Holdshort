@@ -3836,5 +3836,119 @@ class GPT17_ReviewOf722752b(Base):
                     ledger=self.spend, request_log=self.log, kind="t", label="t", deadline_at=time.monotonic() - 1)
 
 
+
+class GPT18_ReviewOfBccc39a(Base):
+    """GPT round 18 on bccc39a: malformed duplicates masking valid billing values (R18-1); billing bytes lost to a
+    later read error (R18-2); the preparation guard trusting an exception's type, and failing on an unprintable one
+    (R18-3)."""
+
+    BODY = GPT14_ReviewOfC2554df.BODY
+    PRICE5 = GPT14_ReviewOfC2554df.PRICE5
+
+    def _chat(self, OR, **kw):
+        return OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t", **kw)
+
+    def _respond(self, OR, read1):
+        class Resp(FakeResp):
+            def __init__(self):
+                self.status, self.length = 200, None
+
+            def read(self, n=-1):
+                raise AssertionError("read1 should be used")
+
+        resp = Resp()
+        resp.read1 = read1
+
+        class Opener:
+            def open(self, req, timeout=None):
+                return resp
+        OR.OPENER_FACTORY = Opener
+
+    def test_r18_1_malformed_duplicates_never_mask_a_valid_higher_value(self):
+        OR = load("openrouter.py")
+        for body, field, want in (
+                (b'{"usage":{"cost":{},"cost":3,"cost":0},"tail":', "cost", 3),
+                (b'{"usage":{"cost":NaN,"cost":3,"cost":0},"tail":', "cost", 3),
+                (b'{"usage":{"cost":3,"cost":Infinity},"tail":', "cost", 3),
+                (b'{"usage":{"cost":3,"cost":"9"},"tail":', "cost", 3)):
+            with self.subTest(body=body):
+                ev = OR._usage_evidence(body) or {}
+                self.assertEqual(ev.get(field), want, f"merged evidence: {ev}")
+        ev = OR._usage_evidence(b'{"usage":{"completion_tokens_details":0,"completion_tokens_details":'
+                                b'{"reasoning_tokens":1000},"completion_tokens_details":{"reasoning_tokens":0}},"t":')
+        self.assertEqual((ev or {}).get("completion_tokens_details", {}).get("reasoning_tokens"), 1000, ev)
+        self.assertTrue(OR._evidence_exceeds({"cost": 3}, {"cost": float("nan")}))
+        self.assertTrue(OR._evidence_exceeds({"cost": 3}, {"cost": {}}))
+
+    def test_r18_1_a_decodable_reply_with_a_malformed_duplicate_settles_at_the_valid_higher(self):
+        OR = load("openrouter.py")
+        body = ('{"id":"g","model":"%s","provider":"xAI","usage":{"prompt_tokens":1,"completion_tokens":1,'
+                '"cost":{},"cost":3.0,"cost":0},"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}'
+                % MODEL).encode()
+        sent = []
+
+        def read1(n):
+            if sent:
+                return b""
+            sent.append(1)
+            return body
+        self._respond(OR, read1)
+        r = self._chat(OR)
+        self.assertGreaterEqual(r["cost-micro"], 3_000_000, "a malformed duplicate masked the valid $3 charge")
+
+    def test_r18_2_a_later_read_error_keeps_the_bytes_already_received(self):
+        OR = load("openrouter.py")
+        prefix = b'{"usage":{"prompt_tokens":1,"completion_tokens":1,"cost":3.0},"choices":['
+        for name, err in (("timeout", TimeoutError("timed out")), ("reset", ConnectionResetError(104, "reset"))):
+            with self.subTest(name):
+                self.use_state_root(self.dir / f"root-{name}")
+                OR = load("openrouter.py")
+                got = []
+
+                def read1(n, err=err, got=got):
+                    if not got:
+                        got.append(1)
+                        return prefix
+                    raise err
+                self._respond(OR, read1)
+                r = self._chat(OR)
+                self.assertIsNone(r["response"])
+                self.assertGreaterEqual(r["cost-micro"], 3_000_000, f"{name}: the received $3 charge was lost")
+
+    def test_r18_3_any_preparation_failure_releases_whatever_its_type(self):
+        import urllib.request as _ur
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        real = _ur.Request
+        _ur.Request = lambda *a, **k: (_ for _ in ()).throw(OR.BudgetError("an unexpected budget error"))
+        try:
+            with self.assertRaises(OR.BudgetError):
+                self._chat(OR)
+        finally:
+            _ur.Request = real
+        self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0), "a BudgetError skipped the release")
+
+    def test_r18_3_an_unprintable_failure_still_reports_the_charged_reservation(self):
+        import urllib.request as _ur
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Recorder(payload=reply()).factory
+
+        class Unprintable(Exception):
+            def __str__(self):
+                raise RuntimeError("formatting failed")
+        real, real_settle = _ur.Request, OR.settle
+        _ur.Request = lambda *a, **k: (_ for _ in ()).throw(Unprintable())
+        OR.settle = lambda *a, **k: (_ for _ in ()).throw(OSError(5, "Input/output error"))
+        try:
+            with self.assertRaises(OR.RecheckRefused) as cm:
+                self._chat(OR)
+        finally:
+            _ur.Request, OR.settle = real, real_settle
+        cid = [e["call-id"] for e in OR.read_ledger(self.spend) if e["entry"] == "reserve"][0]
+        self.assertIn(cid, str(cm.exception))
+        self.assertIn("stays charged", str(cm.exception))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

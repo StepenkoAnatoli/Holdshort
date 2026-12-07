@@ -1005,7 +1005,24 @@ def _release(ledger, call_id, kind, label, why, deadline_at: float, worst: int) 
         return ""
     except Exception as exc:  # noqa: BLE001 - any failure leaves the reservation charged; say so, never hide it
         return (f"; the reservation {call_id} stays charged at its worst case ${micro_to_usd(worst):.6f} "
-                f"(release failed: {type(exc).__name__}: {exc})")
+                f"(release failed: {_exc_text(exc)})")
+
+
+class _Refusal(Exception):
+    """A refusal inside _prepare_send(): why (for the ledger), the class to raise, and its message. The caller
+    releases the reservation and raises cls(message + what the release left)."""
+
+    def __init__(self, why: str, cls, message: str):
+        super().__init__(message)
+        self.why, self.cls, self.message = why, cls, message
+
+
+def _exc_text(exc) -> str:
+    """type: message, or the type alone when the message itself cannot be formatted (GPT round 18, R18-3)."""
+    try:
+        return f"{type(exc).__name__}: {exc}"
+    except BaseException:  # noqa: BLE001
+        return type(exc).__name__
 
 
 def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, expected_provider, est, mt, worst,
@@ -1015,25 +1032,30 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
     # one guard over everything between the reservation and the send: any failure before the request can go out
     # releases the reservation, or names it as still charged (GPT round 17, R17-2). The refusal paths inside
     # _prepare_send() release on their own and raise BudgetError (RecheckRefused); anything else is caught here.
+    # this guard alone releases: _prepare_send() never settles, it only reports a refusal (_Refusal) or fails, so a
+    # failure of any type, a BudgetError included, is released exactly once here (GPT round 18, R18-3)
     try:
         req, timeout, call, timer = _prepare_send(body, ledger, log_fd, kind, label, timeout, worst, deadline_at,
                                                   recheck, call_id)
-    except BudgetError:
-        raise
     except BaseException as exc:
         _CALL.deadline = None
-        left = _release(ledger, call_id, kind, label, f"preparing the request failed ({type(exc).__name__})",
-                        deadline_at, worst)
+        if isinstance(exc, _Refusal):
+            why, cls, message = exc.why, exc.cls, exc.message
+        else:
+            why = f"preparing the request failed ({type(exc).__name__})"
+            cls, message = RecheckRefused, f"preparing the request failed ({_exc_text(exc)}); nothing sent"
+        left = _release(ledger, call_id, kind, label, why, deadline_at, worst)
         if not isinstance(exc, Exception):
             raise
-        raise RecheckRefused(f"preparing the request failed ({type(exc).__name__}: {exc}); nothing sent{left}") from exc
+        raise cls(message + left) from exc
     return _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, est, mt, worst, call_id,
                  req, call, timer)
 
 
 def _prepare_send(body, ledger, log_fd, kind, label, timeout, worst, deadline_at, recheck, call_id):
     """Everything after the reservation and before the POST: the pre-send log line, the recheck, the request and the
-    call's deadline timer. Returns (request, timeout, deadline, timer); a refusal releases and raises."""
+    call's deadline timer. Returns (request, timeout, deadline, timer). It never releases the reservation: a refusal
+    raises _Refusal, and the caller's one guard releases (GPT round 18, R18-3)."""
     entry = {"ts": now_iso(), "call-id": call_id, "method": "POST", "url": OPENROUTER_BASE + "/chat/completions",
              "headers": {"Authorization": "Bearer [REDACTED]", "Content-Type": "application/json"},
              "body": _redact_key(body)}  # a key the caller put in the prompt is not logged (F6)
@@ -1052,10 +1074,9 @@ def _prepare_send(body, ledger, log_fd, kind, label, timeout, worst, deadline_at
     if failed or not done:
         why = ("request log write failed" if failed else "the request log write did not finish before the call's "
                "deadline")
-        left = _release(ledger, call_id, kind, label, why, deadline_at, worst)
         if failed:
-            raise BudgetError(f"{why} ({failed}); nothing sent{left}")
-        raise RecheckRefused(f"{why}; nothing sent{left}")
+            raise _Refusal(why, BudgetError, f"{why} ({failed}); nothing sent")
+        raise _Refusal(why, RecheckRefused, f"{why}; nothing sent")
     # after the blocking steps (lock wait, log write): the time-sensitive checks again, then the time left. A wait
     # that carried the call past a gate, the authorization's lifetime or the deadline sends nothing (GPT round 14, F2)
     # the deadline is checked before the recheck, and the recheck itself runs in a worker joined only for the time
@@ -1089,7 +1110,7 @@ def _prepare_send(body, ledger, log_fd, kind, label, timeout, worst, deadline_at
     if not why and remaining <= 0:
         why = "the call's deadline passed before sending (time spent preparing or waiting for the spend ledger)"
     if why:
-        raise RecheckRefused(f"{why}; nothing sent{_release(ledger, call_id, kind, label, why, deadline_at, worst)}")
+        raise _Refusal(why, RecheckRefused, f"{why}; nothing sent")
     # one deadline for the whole call: at the deadline the call's sockets are shut down, so a reply dripped slowly
     # enough to reset every per-read timeout still ends there, settled at the worst case (coordinator's measured H10)
     # (connection set-up included: GPT review of 5184083)
@@ -1122,8 +1143,10 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
             merged = _usage_evidence(data) if candidate is not None else None
             if merged and _evidence_exceeds(merged, evidence):
                 dup_evidence = merged
-            if read_error is not None:
+            if isinstance(read_error, http.client.IncompleteRead):
                 raise ValueError(f"incomplete reply: the body was cut short ({read_error!r})")
+            if read_error is not None:  # the evidence above is kept; the error itself is reported as before (R18-2)
+                raise read_error
             if time.monotonic() > call.at:
                 # complete only after the deadline (a late timer callback did not interrupt it): a timeout, not a
                 # reply (GPT review of 849d164, F3)
@@ -1382,6 +1405,8 @@ def _read_body(resp, limit: int):
             return resp.read(limit), None
         except http.client.IncompleteRead as exc:
             return bytes(exc.partial or b"")[:limit], exc
+        except (OSError, http.client.HTTPException) as exc:
+            return b"", exc
     pieces, total = [], 0
     try:
         while total < limit:
@@ -1393,47 +1418,69 @@ def _read_body(resp, limit: int):
     except http.client.IncompleteRead as exc:
         pieces.append(bytes(exc.partial or b""))
         return b"".join(pieces)[:limit], exc
+    except (OSError, http.client.HTTPException) as exc:  # a timeout or reset after bytes arrived: keep them (R18-2)
+        return b"".join(pieces)[:limit], exc
     return b"".join(pieces), None
 
 
-def _merge_values(old, new):
-    """Duplicate billing fields: the larger readable number wins, objects merge field by field, and an unreadable or
-    null value never replaces a readable one (GPT round 17, R17-4)."""
-    def num(v):
-        return isinstance(v, (int, float)) and not isinstance(v, bool)
-    if isinstance(old, dict) and isinstance(new, dict):
-        out = dict(old)
-        for k, v in new.items():
-            out[k] = _merge_values(out[k], v) if k in out else v
-        return out
-    if num(old) and num(new):
-        return max(old, new)
-    if num(old) or isinstance(old, dict):
-        return old
-    return new
+_COST_AND_COUNTS = ("cost", "prompt_tokens", "completion_tokens", "total_tokens")
 
 
-def _merge_pairs(pairs):
-    out = {}
-    for k, v in pairs:
-        out[k] = _merge_values(out[k], v) if k in out else v
+class _Pairs(list):
+    """A JSON object as all its (key, value) pairs in order, duplicates kept, for the evidence parser."""
+
+
+def _valid_billing(field: str, v) -> bool:
+    """A value that can prove a charge: a finite cost within MAX_COST_USD, or a whole-number count within
+    MAX_TOKEN_COUNT. An object, a string, NaN, an infinity or an absurd number proves nothing (GPT round 18, R18-1)."""
+    if field == "cost":
+        return _reported_micro(v) is not None
+    return _count(v) is not None
+
+
+def _schema_usage(pairs) -> dict:
+    """The billing fields of one usage object, duplicates merged by the schema: for each field the largest valid value;
+    an invalid duplicate (wrong type, NaN, infinite, absurd) is ignored and never masks a valid one; the details field
+    counts only as an object (GPT round 18, R18-1)."""
+    out, details = {}, {}
+    for k, v in pairs if isinstance(pairs, _Pairs) else ():
+        if k in _COST_AND_COUNTS and _valid_billing(k, v):
+            out[k] = max(out[k], v) if k in out else v
+        elif k == "completion_tokens_details" and isinstance(v, _Pairs):
+            for k2, v2 in v:
+                if k2 == "reasoning_tokens" and _valid_billing(k2, v2):
+                    details[k2] = max(details[k2], v2) if k2 in details else v2
+    if details:
+        out["completion_tokens_details"] = details
+    return out
+
+
+def _merge_usage(a: dict, b: dict) -> dict:
+    """Two clean usage evidences merged: the larger valid value of each field."""
+    out = dict(a)
+    for k in _COST_AND_COUNTS:
+        if k in b:
+            out[k] = max(out[k], b[k]) if k in out else b[k]
+    ra = a.get("completion_tokens_details", {}).get("reasoning_tokens")
+    rb = b.get("completion_tokens_details", {}).get("reasoning_tokens")
+    if ra is not None or rb is not None:
+        out["completion_tokens_details"] = {"reasoning_tokens": max(x for x in (ra, rb) if x is not None)}
     return out
 
 
 def _evidence_exceeds(a, b) -> bool:
-    """True when evidence a holds a number larger than evidence b's for the same field (or b lacks it)."""
+    """True when the clean evidence a holds a valid value larger than b's valid value for the same field, or b has no
+    valid value there (b may hold anything: a last-wins reading of the reply)."""
     if not isinstance(a, dict):
         return False
     b = b if isinstance(b, dict) else {}
-    for k, v in a.items():
-        if isinstance(v, dict):
-            if _evidence_exceeds(v, b.get(k)):
-                return True
-        elif isinstance(v, (int, float)) and not isinstance(v, bool):
-            w = b.get(k)
-            if not (isinstance(w, (int, float)) and not isinstance(w, bool)) or v > w:
-                return True
-    return False
+    for k in _COST_AND_COUNTS:
+        if k in a and (not _valid_billing(k, b.get(k)) or a[k] > b[k]):
+            return True
+    ra = a.get("completion_tokens_details", {}).get("reasoning_tokens")
+    bd = b.get("completion_tokens_details")
+    rb = bd.get("reasoning_tokens") if isinstance(bd, dict) else None
+    return ra is not None and (not _valid_billing("reasoning_tokens", rb) or ra > rb)
 
 
 def _bounded_int(text: str):
@@ -1447,8 +1494,9 @@ def _usage_evidence(data: bytes):
     absurd integers read as unknown. Stops at the first value that cannot be read; returns None when no top-level
     usage object was read in full."""
     text = data.decode("utf-8-sig", errors="replace")  # a leading BOM, as json.loads(bytes) accepts (R17-7)
-    # duplicates merged conservatively at every level, and every top-level "usage" copy counts (R17-4)
-    dec = json.JSONDecoder(parse_int=_bounded_int, object_pairs_hook=_merge_pairs)
+    # every pair kept (duplicates too) and merged by the billing schema; every top-level "usage" copy counts (R17-4,
+    # R18-1). NaN and the infinities decode to None: they prove nothing
+    dec = json.JSONDecoder(parse_int=_bounded_int, parse_constant=lambda _c: None, object_pairs_hook=_Pairs)
     usage, i, n = None, 0, len(text)
 
     def ws(j):
@@ -1471,8 +1519,9 @@ def _usage_evidence(data: bytes):
             if i >= n or text[i] != ":":
                 break
             value, i = dec.raw_decode(text, ws(i + 1))
-            if key == "usage" and isinstance(value, dict):
-                usage = value if usage is None else _merge_values(usage, value)
+            if key == "usage" and isinstance(value, _Pairs):
+                one = _schema_usage(value)
+                usage = one if usage is None else _merge_usage(usage, one)
             i = ws(i)
             if i < n and text[i] == ",":
                 i += 1
@@ -1480,7 +1529,7 @@ def _usage_evidence(data: bytes):
             break
     except (ValueError, RecursionError):
         pass
-    return _billing_evidence({"usage": usage}) if isinstance(usage, dict) else None
+    return usage or None
 
 
 def _billing_evidence(parsed):
