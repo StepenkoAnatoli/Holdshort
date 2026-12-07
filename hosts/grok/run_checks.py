@@ -42,10 +42,12 @@ refused (exit 2) before any check runs. Each check's host_watchdog and its keepe
 (--hold-fd) until the check's tree has ended, so the lock outlives this process if it dies mid-check; the check never
 gets it. The checks run in the locked directory (fchdir); the child checks its working directory is that directory
 (st_dev, st_ino) and binds /proc/self/cwd (BIND_SOURCE), never a path. Quarantine: a check counts only once
-host_watchdog's per-run state shows a kernel-confirmed cleanup (none-left, verified); a marker beside the workspace
-(.<name>.holdshort-quarantine.json in its parent) exists from before each check until then, and one left behind (a
-cleanup not confirmed: cleanup-unverified, never a pass; or a front end that died mid-check) refuses every later
-invocation (exit 2) until a human clears it with --clear-quarantine, after checking nothing from that run still runs. Logs are created O_EXCL|O_NOFOLLOW, and the state directory and outcome file
+host_watchdog's per-run state shows a kernel-confirmed cleanup (none-left, verified; a missing state is not one); a
+marker keyed to the locked directory's identity (<st_dev>-<st_ino>.json in this user's quarantine directory, or
+--quarantine-dir) exists from before each check until then, and one left behind (a cleanup not confirmed:
+cleanup-unverified, never a pass; or a front end that died mid-check) refuses every later invocation on that
+directory, renamed or not (exit 2), until a human clears it with --clear-quarantine, after checking nothing from that
+run still runs. The state directory and outcome file may not overlap the quarantine directory. Logs are created O_EXCL|O_NOFOLLOW, and the state directory and outcome file
 must be outside the workspace (exit 2).
 --outcome-out writes a spec-v2 §10.3 outcome record. It is never "accepted": "partial" with the additive
 "verification" field "advisory" when every check passed, "verification-failed" ("failed") when any failed or was
@@ -65,6 +67,7 @@ import os
 import re
 import secrets
 import shlex
+import stat
 import sys
 import time
 from pathlib import Path
@@ -327,12 +330,38 @@ def _lock_workspace(ws: Path) -> int | None:
     return fd
 
 
-def _quarantine_marker(ws: Path) -> Path:
-    """The workspace's quarantine marker: beside the workspace, outside it (the checks cannot reach it), stable whatever
-    the state directory. It exists from before each check until host_watchdog's record shows a cleanup the kernel
-    confirmed; a marker left behind (a cleanup not verified, or a front end that died mid-check) makes every later
-    invocation refuse until a human clears it with --clear-quarantine (GPT on 2211eb2)."""
-    return ws.parent / f".{ws.name}.holdshort-quarantine.json"
+def _default_quarantine_dir() -> Path:
+    """This user's quarantine directory: <home>/.local/state/holdshort/grok/quarantine, with <home> from the password
+    database (as openrouter.state_dir), never inside a workspace."""
+    try:
+        import pwd
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError):
+        home = Path.home()
+    return home / ".local" / "state" / "holdshort" / "grok" / "quarantine"
+
+
+def _private_dir(d: Path) -> str | None:
+    """Create d (0700) if needed; a problem with it, or None when it is a private directory of this user."""
+    try:
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+        st = os.lstat(d)
+    except OSError as exc:
+        return f"{d} cannot be created ({exc.strerror})"
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        return f"{d} is not a directory owned by this user"
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        return f"{d} is not private (mode {stat.S_IMODE(st.st_mode):o}; chmod 700 it)"
+    return None
+
+
+def _quarantine_marker(qdir: Path, identity: str) -> Path:
+    """The workspace's quarantine marker, keyed to the locked directory's identity (st_dev-st_ino) in host storage, like
+    the lock and the sandbox bind, so a renamed or aliased workspace is still the same workspace (GPT on e03f83a). It
+    exists from before each check until host_watchdog's record shows a cleanup the kernel confirmed; a marker left
+    behind (a cleanup not confirmed, or a front end that died mid-check) makes every later invocation refuse until a
+    human clears it with --clear-quarantine (GPT on 2211eb2)."""
+    return qdir / (identity.replace(":", "-") + ".json")
 
 
 def _write_marker(marker: Path, content: dict, new: bool) -> None:
@@ -347,13 +376,14 @@ def _write_marker(marker: Path, content: dict, new: bool) -> None:
 
 
 def _cleanup_of(state: Path) -> tuple[bool, str]:
-    """(confirmed, status) of one check's process tree, from host_watchdog's per-run state. No state file: nothing was
-    launched. Otherwise the attempt's recorded cleanup must be one the kernel confirmed; anything else (not verified,
-    failed, missing, an outcome the watchdog could not establish) is not confirmed."""
+    """(confirmed, status) of one check's process tree, from host_watchdog's per-run state: the attempt's recorded
+    cleanup must be one the kernel confirmed. Anything else is not confirmed: not verified, failed, a missing field, no
+    attempt recorded (an outcome the watchdog could not establish), an unreadable state, or no state at all (which
+    does not show that nothing launched, so a launch failure quarantines too)."""
     try:
         raw = state.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return True, "nothing-launched"
+    except FileNotFoundError:  # not evidence that nothing launched: the state can be gone after a launch (GPT on e03f83a)
+        return False, "no-watchdog-state"
     except OSError:
         return False, "unreadable"
     try:
@@ -374,6 +404,9 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=120)
     ap.add_argument("--outcome-out", type=Path, help="write the spec-v2 §10.3 outcome record (JSON) here")
     ap.add_argument("--decision", type=Path, help="the dispatched decision JSON, to bind the outcome record to it")
+    ap.add_argument("--quarantine-dir", type=Path,
+                    help="where quarantine markers live (default: this user's "
+                         "~/.local/state/holdshort/grok/quarantine); one marker per workspace identity")
     ap.add_argument("--clear-quarantine", action="store_true",
                     help="remove the workspace's quarantine marker after checking that nothing from the check it names "
                          "still runs, then exit (no check runs); refused while another invocation holds the workspace")
@@ -399,17 +432,28 @@ def main() -> int:
     # the checks run workspace code with /work writable: evidence the host writes (logs, watchdog state, the outcome)
     # must live outside it, or that code could plant a symlink the host then writes through (GPT P1)
     ws = Path(brief["workspace"]).resolve()
-    for what, path in (("--state-dir", a.state_dir), ("--outcome-out", out)):
+    qdir = (a.quarantine_dir if a.quarantine_dir is not None else _default_quarantine_dir()).resolve()
+    for what, path in (("--state-dir", a.state_dir), ("--outcome-out", out), ("--quarantine-dir", qdir)):
         if path is not None and (path == ws or path.is_relative_to(ws)):
             print(f"refusing: {what} {path} is inside the workspace {ws}; keep evidence outside it", file=sys.stderr)
             return 2
+    for what, path in (("--state-dir", a.state_dir), ("--outcome-out", out)):
+        # nothing the host writes may be, or replace, a quarantine marker or its temp file (GPT on e03f83a)
+        if path is not None and (path == qdir or path.is_relative_to(qdir) or qdir.is_relative_to(path)):
+            print(f"refusing: {what} {path} overlaps the quarantine directory {qdir}", file=sys.stderr)
+            return 2
+    problem = _private_dir(qdir)
+    if problem is not None:
+        print(f"refusing: --quarantine-dir: {problem}", file=sys.stderr)
+        return 2
     lock = _lock_workspace(ws)
     if lock is None:
         print(f"refusing: another run_checks.py invocation is running checks in the workspace {ws}; run them one at a "
               f"time", file=sys.stderr)
         return 2
     try:
-        marker = _quarantine_marker(ws)
+        st = os.fstat(lock) if lock >= 0 else os.stat(ws)
+        marker = _quarantine_marker(qdir, f"{st.st_dev}:{st.st_ino}")
         if a.clear_quarantine:
             try:
                 print(f"clearing the quarantine of {ws}: {marker.read_text(encoding='utf-8').strip()}")

@@ -264,21 +264,31 @@ opt-in OpenRouter real mode described below.
       workspace could take over between lookup and bind.
     - **Quarantine.** A check counts only once `host_watchdog`'s per-run
       state shows that the kernel confirmed its process tree gone
-      (`none-left` or `verified`). A marker beside the workspace,
-      `.<workspace name>.holdshort-quarantine.json` in its parent directory
-      (outside the sandbox), exists from before each check until that
-      confirmation. If the cleanup is not confirmed (`not-verified`,
-      `failed`, missing), the check is `cleanup-unverified` (never a pass),
-      no further check runs, and the marker stays with the reason. A front
-      end that dies mid-check also leaves it. While the marker exists,
-      every invocation on the workspace is refused (exit 2). To clear it, a
-      human checks that nothing from the run it names still runs (for
-      example `pgrep -af <run id>`), then runs `run_checks.py --brief B
-      --state-dir S --clear-quarantine`. That command takes the workspace
-      lock (so it is refused while any front end, watchdog or keeper of a
-      run still holds it), prints the marker, removes it and runs nothing. Logs are
-      created `O_EXCL|O_NOFOLLOW`, and the outcome file is written without
-      following a symlink.
+      (`none-left` or `verified`). A missing state is not confirmation:
+      it does not show that nothing was launched. A quarantine marker,
+      keyed to the locked directory's identity (`<st_dev>-<st_ino>.json`),
+      lives in this user's quarantine directory
+      (`~/.local/state/holdshort/grok/quarantine`, private, home from the
+      password database; `--quarantine-dir` overrides it, for tests). So a
+      renamed or aliased workspace keeps its quarantine. The marker exists
+      from before each check until that confirmation. If the cleanup is not
+      confirmed (`not-verified`, `failed`, missing, no state), the check is
+      `cleanup-unverified` (never a pass), no further check runs, and the
+      marker stays with the reason. A front end that dies mid-check also
+      leaves it. While it exists, every invocation on that directory is
+      refused (exit 2), and the refusal names the marker. To clear it, a
+      human reads the marker (it records the workspace path, run id, check,
+      command and watchdog state), checks that nothing from that run still
+      runs (for example `pgrep -af <run id>`), then runs
+      `run_checks.py --brief B --state-dir S --clear-quarantine`. That
+      command takes the workspace lock (so it is refused while any front
+      end, watchdog or keeper of a run still holds it), prints the marker,
+      removes it and runs nothing. If the workspace itself is gone, the
+      marker can simply be deleted. The state directory and the outcome
+      file may not overlap the quarantine directory, and the quarantine
+      directory may not be inside the workspace (exit 2).
+    - Logs are created `O_EXCL|O_NOFOLLOW`, and the outcome file is written
+      without following a symlink.
     - **The outcome record.** `--outcome-out` writes a spec-v2 §10.3
       record. It is never `accepted`:
       - `partial` with `verification: advisory` when every check passed;

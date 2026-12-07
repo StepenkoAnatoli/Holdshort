@@ -58,6 +58,7 @@ class Base(unittest.TestCase):
         self.ws = self.dir / "ws"
         (self.ws / "tests").mkdir(parents=True)
         self.state = self.dir / "state"
+        self.qdir = self.dir / "quarantine"  # never the user's real quarantine directory (hermetic tests)
 
     def tearDown(self):
         self._td.cleanup()
@@ -74,7 +75,8 @@ class Base(unittest.TestCase):
     def run_checks(self, brief: Path, decision: Path | None = None, env=None, timeout=60):
         out = self.dir / "outcome.json"
         cmd = [sys.executable, str(RUN_CHECKS), "--brief", str(brief), "--state-dir", str(self.state),
-               "--outcome-out", str(out), "--timeout", str(timeout), "--actual-spend", "0.0123"]
+               "--outcome-out", str(out), "--timeout", str(timeout), "--actual-spend", "0.0123",
+               "--quarantine-dir", str(self.qdir)]
         if decision is not None:
             cmd += ["--decision", str(decision)]
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env)
@@ -330,7 +332,8 @@ class EvidenceBoundary(Base):
         for args in (["--state-dir", str(self.ws / ".state")],
                      ["--state-dir", str(self.state), "--outcome-out", str(self.ws / "outcome.json")]):
             with self.subTest(args=args):
-                cmd = [sys.executable, str(RUN_CHECKS), "--brief", str(brief), "--actual-spend", "0", *args]
+                cmd = [sys.executable, str(RUN_CHECKS), "--brief", str(brief), "--actual-spend", "0",
+                       "--quarantine-dir", str(self.qdir), *args]
                 if "--outcome-out" not in args:
                     cmd += ["--outcome-out", str(self.dir / "o.json")]
                 p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
@@ -357,7 +360,8 @@ class EvidenceBoundary(Base):
         for spend in (None, "-1", "nan"):
             with self.subTest(spend=spend):
                 cmd = [sys.executable, str(RUN_CHECKS), "--brief", str(brief), "--state-dir", str(self.state),
-                       "--outcome-out", str(out)] + (["--actual-spend", spend] if spend else [])
+                       "--outcome-out", str(out), "--quarantine-dir", str(self.qdir)] + (
+                           ["--actual-spend", spend] if spend else [])
                 p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
                 self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
                 self.assertFalse(out.exists())
@@ -440,7 +444,7 @@ class WatchdogExit(Base):
         brief, out = self.brief("python3 -m unittest discover -s tests"), fake / "outcome.json"
         argv, here, cwd = sys.argv, RC.HERE, os.getcwd()
         sys.argv = ["run_checks.py", "--brief", str(brief), "--state-dir", str(self.state), "--outcome-out", str(out),
-                    "--actual-spend", "0", *extra]
+                    "--actual-spend", "0", "--quarantine-dir", str(self.qdir), *extra]
         RC.HERE = fake
         try:
             with contextlib.redirect_stdout(io.StringIO()):
@@ -487,7 +491,8 @@ class WatchdogExit(Base):
         self.assertTrue(Path(a).exists() and Path(b).exists(), "a later run does not delete an earlier run's log")
 
     def marker(self) -> Path:
-        return self.ws.parent / f".{self.ws.name}.holdshort-quarantine.json"
+        st = os.stat(self.ws)  # keyed by the directory's identity, in host storage (GPT on e03f83a)
+        return self.qdir / f"{st.st_dev}-{st.st_ino}.json"
 
     def test_q1_a_check_whose_cleanup_is_not_verified_is_no_pass_and_quarantines_the_workspace(self):
         # GPT on 2211eb2, F1: the watchdog can return the command's success after a cleanup that is not verified
@@ -515,11 +520,47 @@ class WatchdogExit(Base):
         self.assertEqual((code, rec["evidence"]["checks"][0]["status"]), (0, "advisory-pass"))
         self.assertFalse(self.marker().exists(), "a verified cleanup leaves no marker")
 
-    def test_q3_a_verified_cleanup_or_nothing_run_leaves_no_quarantine(self):
-        for cleanup in ("none-left", "verified", "no-state"):
+    def test_q3_a_confirmed_cleanup_leaves_no_quarantine(self):
+        for cleanup in ("none-left", "verified"):
             with self.subTest(cleanup=cleanup):
                 self.run_main(0, cleanup=cleanup)
                 self.assertFalse(self.marker().exists())
+
+    def test_q4_missing_watchdog_state_is_not_evidence_that_nothing_launched(self):
+        # GPT on e03f83a, F2: the state can be gone after a launch (a moved or removed state directory)
+        code, rec = self.run_main(0, cleanup="no-state")
+        check = rec["evidence"]["checks"][0]
+        self.assertEqual((code, check["status"], check["cleanup"]), (1, "cleanup-unverified", "no-watchdog-state"), check)
+        self.assertTrue(self.marker().exists())
+
+    def test_q5_a_renamed_workspace_stays_quarantined(self):
+        # GPT on e03f83a, F1: the marker was keyed to the workspace's name; the lock and the bind follow its identity
+        self.run_main(0, cleanup="not-verified")
+        moved = self.dir / "ws-moved"
+        os.rename(self.ws, moved)
+        self.ws = moved
+        code, rec = self.run_main(0)
+        self.assertEqual((code, rec), (2, None))
+
+    def test_q6_no_evidence_path_may_be_or_hold_a_quarantine_marker(self):
+        # GPT on e03f83a, F3: an outcome written at the marker's path made the next run refuse
+        st = os.stat(self.ws)
+        name = f"{st.st_dev}-{st.st_ino}.json"
+        brief = self.brief("python3 -m unittest discover -s tests")
+        cases = {"outcome is the marker": ["--outcome-out", str(self.qdir / name), "--state-dir", str(self.state)],
+                 "outcome is the marker's temp": ["--outcome-out", str(self.qdir / (name + ".tmp")),
+                                                   "--state-dir", str(self.state)],
+                 "state inside the quarantine directory": ["--state-dir", str(self.qdir / "s")],
+                 "quarantine directory inside the workspace": ["--state-dir", str(self.state)]}
+        for case, args in cases.items():
+            with self.subTest(case=case):
+                qdir = self.ws / ".q" if "inside the workspace" in case else self.qdir
+                p = subprocess.run([sys.executable, str(RUN_CHECKS), "--brief", str(brief), "--actual-spend", "0",
+                                    "--quarantine-dir", str(qdir), *args], capture_output=True, text=True, timeout=60)
+                self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+                self.assertIn("refusing: --", p.stderr)
+                self.assertNotIn("check 1:", p.stdout)
+                self.assertFalse((self.qdir / name).exists())
 
     # Two invocations on the same workspace, each in its own process and with its own state directory. A readiness
     # barrier starts both main() calls together, and the fake supervise() of whichever check starts first waits until the
@@ -567,7 +608,8 @@ class WatchdogExit(Base):
         (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n", encoding="utf-8")
         brief = self.brief("python3 -m unittest discover -s tests")
         procs = [subprocess.Popen([sys.executable, "-c", self.DRIVER, str(RUN_CHECKS), str(fake), str(barrier), str(n),
-                                   "--brief", str(brief), "--state-dir", str(self.dir / f"state-{n}")],
+                                   "--brief", str(brief), "--state-dir", str(self.dir / f"state-{n}"),
+                                   "--quarantine-dir", str(self.qdir)],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for n in (1, 2)]
         results = [(p.wait(timeout=120), *p.communicate()) for p in procs]
         events = [line.split() for line in spans.read_text().splitlines()]
@@ -613,7 +655,8 @@ class WatchdogExit(Base):
             alias.symlink_to(other)  # a deployment switches the alias after the lock is taken
             return fd
         argv, here, cwd = sys.argv, RC.HERE, os.getcwd()
-        sys.argv = ["run_checks.py", "--brief", str(brief), "--state-dir", str(self.state)]
+        sys.argv = ["run_checks.py", "--brief", str(brief), "--state-dir", str(self.state), "--quarantine-dir",
+                    str(self.qdir)]
         RC.HERE, RC._lock_workspace = fake, lock_then_switch
         try:
             with contextlib.redirect_stdout(io.StringIO()):
@@ -811,7 +854,8 @@ class FrontEndDeath(Base):
         body = ("import os, time, unittest\n\nclass T(unittest.TestCase):\n    def test_slow(self):\n"
                 "        open('/work/started', 'w').close()\n        time.sleep(5)\n")
         brief = self.brief("python3 -m unittest discover -s tests", test_body=body)
-        cmd = [sys.executable, str(RUN_CHECKS), "--brief", str(brief), "--timeout", "60"]
+        cmd = [sys.executable, str(RUN_CHECKS), "--brief", str(brief), "--timeout", "60", "--quarantine-dir",
+               str(self.qdir)]
         first = subprocess.Popen(cmd + ["--state-dir", str(self.dir / "s1")], stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE)
         end = time.monotonic() + 60

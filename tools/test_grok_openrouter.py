@@ -786,7 +786,8 @@ class Helpers(Base):
             {"command": "bash -c true", "expect": "not run"}])
         bp = self.write("b.json", b)
         env = dict(os.environ, OPENROUTER_API_KEY=DUMMY)
-        p = subprocess.run([sys.executable, str(GROK / "run_checks.py"), "--brief", str(bp), "--state-dir", str(self.dir / "st")],
+        p = subprocess.run([sys.executable, str(GROK / "run_checks.py"), "--brief", str(bp), "--state-dir", str(self.dir / "st"),
+                            "--quarantine-dir", str(self.dir / "quarantine")],
                            capture_output=True, text=True, timeout=120, env=env)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("check 2: NOT RUN", p.stdout)
@@ -808,7 +809,8 @@ class Helpers(Base):
             "except OSError:\n    pass\n"
             "open('probe-result.txt', 'w').write(','.join(bad))\nsys.exit(1 if bad else 0)\n", encoding="utf-8")
         bp = self.write("b.json", self.brief(acceptanceChecks=[{"command": "python3 probe.py", "expect": "exit 0"}]))
-        p = subprocess.run([sys.executable, str(GROK / "run_checks.py"), "--brief", str(bp), "--state-dir", str(self.dir / "st")],
+        p = subprocess.run([sys.executable, str(GROK / "run_checks.py"), "--brief", str(bp), "--state-dir", str(self.dir / "st"),
+                            "--quarantine-dir", str(self.dir / "quarantine")],
                            capture_output=True, text=True, timeout=180)
         self.assertFalse(escaped.exists(), "a check wrote outside the workspace")
         if sandbox_ok():
