@@ -1529,7 +1529,11 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # group (returning 0), left the session while the case was stopped, and B3 passed with it running (the break test
     # of 71dbfc5, H8). A run that itself holds these capabilities (CAP_SETUID, CAP_SYS_PTRACE, CAP_SYS_ADMIN or
     # CAP_CHECKPOINT_RESTORE: a run as root normally does, though uid 0 alone does not give them) leaves them to its
-    # children, so such a run trusts its children. What is in force is read back and recorded, and B3 checks it
+    # children, so such a run trusts its children. So does a run whose uid can have a root service start processes
+    # (the docker daemon, for a member of the docker group): what the service starts is not this case's descendant,
+    # is in none of its children's sessions nor in its PID namespace, and holds what the service gives it. Under
+    # no_new_privs, a uid-1000 control had a stand-in root service start a process, and B3 passed with it running
+    # (the break test of 4c109ee, H5). What is in force is read back and recorded, and B3 checks it
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
         out["unusable"] = ("B3's children could gain privileges here: PR_SET_NO_NEW_PRIVS: "
