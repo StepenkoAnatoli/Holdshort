@@ -42,6 +42,7 @@ import os
 import secrets
 import stat
 import sys
+import types
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -85,8 +86,9 @@ CALL_LAYERS_MAX = 64
 
 def _call_layers(value):
     """Every object calling value goes through: value, then (in any order and nesting) a functools.partial's func,
-    a __wrapped__ (functools.wraps), a bound method's __func__, and the __call__ of a callable object that is
-    neither a routine nor a class. None for a cycle or more than CALL_LAYERS_MAX layers (GPT on 8734a32)."""
+    a __wrapped__ (functools.wraps), a bound method's __func__, and the __call__ its type defines in Python for any
+    object that is not a class (a functools.partial subclass included: GPT on bde1039). A class is a layer but is
+    not walked into. None for a cycle or more than CALL_LAYERS_MAX layers (GPT on 8734a32)."""
     # Depth-first with "active" (on the current path) and "done" (fully walked) sets (GPT on eb817e9): a layer
     # reached twice, such as a partial whose .func and .__wrapped__ are the same function, is walked once; only a
     # layer that reaches itself again while still active is a cycle. Every layer is kept alive in `layers`, so
@@ -101,9 +103,11 @@ def _call_layers(value):
             found.append(v.__func__)
         if inspect.getattr_static(v, "__wrapped__", None) is not None:
             found.append(getattr(v, "__wrapped__"))
-        if not inspect.isroutine(v) and not isinstance(v, (type, functools.partial)):
+        if not isinstance(v, type):
             call = inspect.getattr_static(type(v), "__call__", None)
-            if call is not None and not isinstance(call, type(object.__call__)):  # not the builtin slot
+            # a __call__ written in Python (or a class assigned as __call__); not a builtin slot such as
+            # function.__call__ or functools.partial.__call__ (read statically, these are wrapper descriptors)
+            if call is not None and not isinstance(call, (types.WrapperDescriptorType, types.MethodWrapperType)):
                 found.append(getattr(type(v), "__call__"))
         return [x for x in found if x is not None]
 
@@ -123,15 +127,17 @@ def _call_layers(value):
 
 
 def _synchronous(value) -> bool:
-    """False when calling value would return a coroutine or a generator instead of running it (GPT on 7e9564d and
-    8734a32): an async def, generator or async generator function at any layer _call_layers() finds, or layers
-    that cycle or nest past CALL_LAYERS_MAX. A wrapper that hides an async function without __wrapped__ cannot be
-    seen here; the siblings are trusted code of this checkout, and this check is for versions, not for disguise."""
+    """False unless calling value runs a synchronous function at every layer (GPT on 7e9564d, 8734a32 and bde1039):
+    False for an async def, generator or async generator function at any layer _call_layers() finds, for a class at
+    any layer (calling it constructs an instance: partial(cls), a wraps chain or a __call__ that reaches a class),
+    and for layers that cycle or nest past CALL_LAYERS_MAX. A wrapper that hides an async function without
+    __wrapped__ cannot be seen here; the siblings are trusted code of this checkout, and this check is for
+    versions, not for disguise."""
     layers = _call_layers(value)
     if layers is None:
         return False
-    return not any(inspect.iscoroutinefunction(t) or inspect.isgeneratorfunction(t) or inspect.isasyncgenfunction(t)
-                   for t in layers)
+    return not any(isinstance(t, type) or inspect.iscoroutinefunction(t) or inspect.isgeneratorfunction(t)
+                   or inspect.isasyncgenfunction(t) for t in layers)
 
 
 def _accepts(*args, **kwargs):

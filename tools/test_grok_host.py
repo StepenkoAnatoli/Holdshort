@@ -1758,6 +1758,15 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         "supervise-a-class": ("route.py", lambda t: t + (
             "\nclass supervise:\n    def __init__(self, command, task_id, state, timeout=30):\n        pass\n"),
             "supervise is not a synchronous function of"),
+        # GPT on bde1039 (P2): a class or an async __call__ one layer in
+        "supervise-partial-of-a-class": ("route.py", lambda t: t + (
+            "\nimport functools\n\n\nclass _SupervisorClass:\n    def __init__(self, command, task_id, state, timeout=30):\n"
+            "        pass\n\n\nsupervise = functools.partial(_SupervisorClass)\n"),
+            "supervise is not a synchronous function of"),
+        "load_host_policy-async-partial-subclass": ("route.py", lambda t: t + (
+            "\nimport functools\n\n\nclass _AsyncPartial(functools.partial):\n    async def __call__(self, *args, **kwargs):\n"
+            "        return None, 'x'\n\n\nload_host_policy = _AsyncPartial(lambda path: (None, 'x'))\n"),
+            "load_host_policy is not a synchronous function of"),
         "decide-generator": ("brief_route.py", lambda t: t + "\ndef decide(brief, policy, now=None):\n    yield {}\n",
                              "decide is not a synchronous function of"),
         "load_brief-async-generator": ("brief_route.py", lambda t: t + "\nasync def load_brief(path):\n    yield {}\n",
@@ -2148,10 +2157,11 @@ class GPTReview8734a32(GPTReview7e9564d):
             "bound method of wraps(async)": Methods().m,
             "a __wrapped__ cycle": looped,
             "more than CALL_LAYERS_MAX layers": deep,
+            "a class": SyncCall,  # bde1039: a class at any layer is not a helper function
         }
         synchronous = {"function": sync, "partial(function)": functools.partial(sync), "wraps(function)": ws,
                        "partial(wraps(function))": functools.partial(ws), "object with __call__": SyncCall(),
-                       "bound method": Methods().n, "class": SyncCall, "builtin": len, "partial(builtin)": functools.partial(len)}
+                       "bound method": Methods().n, "builtin": len, "partial(builtin)": functools.partial(len)}
         for label, value in not_synchronous.items():
             with self.subTest(label):
                 self.assertFalse(D._synchronous(value))
@@ -2310,6 +2320,59 @@ class GPTReviewEb817e9(GPTReview8734a32):
     # end of GPTReviewEb817e9
 
 
+class GPTReviewBde1039(GPTReviewEb817e9):
+    """GPT's review of bde1039 (Convos #36): the function-only contract holds at every invocation layer."""
+
+    def test_v1_a_class_or_an_async_call_at_any_layer_is_not_a_helper_function(self):
+        import functools
+        D = _load(DISPATCH, "grok_dispatch_gpt_bde_v1")
+
+        class Helper:
+            def __init__(self, path):
+                self.path = path
+
+        def sync(path):
+            return path
+
+        class CallIsAClass:
+            __call__ = Helper
+
+        class AsyncPartial(functools.partial):
+            async def __call__(self, *args, **kwargs):
+                return None
+
+        class GeneratorPartial(functools.partial):
+            def __call__(self, *args, **kwargs):
+                yield None
+
+        class SyncPartial(functools.partial):
+            def __call__(self, *args, **kwargs):
+                return super().__call__(*args, **kwargs)
+
+        refused = {
+            "partial(class)": functools.partial(Helper),
+            "a wraps chain reaching a class": functools.wraps(Helper)(lambda *a: Helper(*a)),
+            "partial(wraps(class))": functools.partial(functools.wraps(Helper)(lambda *a: Helper(*a))),
+            "an object whose __call__ is a class": CallIsAClass(),
+            "a partial subclass with an async __call__": AsyncPartial(sync),
+            "a partial subclass with a generator __call__": GeneratorPartial(sync),
+        }
+        accepted = {"function": sync, "partial(function)": functools.partial(sync),
+                    "a partial subclass with a sync __call__": SyncPartial(sync),
+                    "a partial subclass without its own __call__": type("Plain", (functools.partial,), {})(sync)}
+        # partial(partial subclass): Python 3.13 flattens it to partial(sync), so the async __call__ is never called and
+        # it is synchronous; 3.10 and 3.11 keep the subclass, and calling it returns a coroutine. Expect what it does.
+        nested = functools.partial(AsyncPartial(sync))
+        (accepted if nested.func is sync else refused)["partial(partial subclass with an async __call__)"] = nested
+        for label, value in refused.items():
+            with self.subTest(label):
+                self.assertFalse(D._accepts(None)(value))
+        for label, value in accepted.items():
+            with self.subTest(label):
+                self.assertTrue(D._accepts(None)(value))
+        self.assertNotIn(type(sync).__call__, D._call_layers(sync))  # builtin slots are not walked as layers
+
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
@@ -2330,6 +2393,9 @@ for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d):
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
         setattr(GPTReviewEb817e9, _name, None)
+for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32, GPTReviewEb817e9):
+    for _name in [n for n in vars(_cls) if n.startswith("test_")]:
+        setattr(GPTReviewBde1039, _name, None)
 
 
 if __name__ == "__main__":
