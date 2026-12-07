@@ -38,7 +38,9 @@ host_watchdog repair. Each invocation draws a run id: its logs (check-N-<run id>
 (check-N-<run id>-watchdog.json) are its own, and judge() reads a log only when its header names that run id, so
 runs sharing a state directory never read each other's evidence. For the whole invocation it holds an exclusive
 flock on the workspace directory itself, whatever the state directory: a second invocation on the same workspace is
-refused (exit 2) before any check runs. Logs are created O_EXCL|O_NOFOLLOW, and the state directory and outcome file
+refused (exit 2) before any check runs. Each check's host_watchdog and its keeper hold the same locked descriptor
+(--hold-fd) until the check's tree has ended, so the lock outlives this process if it dies mid-check; the check never
+gets it. The checks run in the locked directory (fchdir), not in whatever the workspace path names later. Logs are created O_EXCL|O_NOFOLLOW, and the state directory and outcome file
 must be outside the workspace (exit 2).
 --outcome-out writes a spec-v2 §10.3 outcome record. It is never "accepted": "partial" with the additive
 "verification" field "advisory" when every check passed, "verification-failed" ("failed") when any failed or was
@@ -294,7 +296,10 @@ def _lock_workspace(ws: Path) -> int | None:
     """Hold an exclusive flock on the workspace directory itself for the whole invocation; None when another invocation
     holds it. The lock does not depend on the state directory, the run id or host_watchdog's run-specific state, so two
     invocations on one workspace never run checks in it at the same time (GPT on 7eea0ea). Non-blocking: the second is
-    refused (exit 2) rather than queued, so nothing waits without a bound. -1: no flock on this platform."""
+    refused (exit 2) rather than queued, so nothing waits without a bound. -1: no flock on this platform.
+    The same open descriptor goes to each check's host_watchdog (--hold-fd) and on to its keeper, which keeps it until
+    the check's tree has ended: if this process dies mid-check, the lock lasts until the check is gone (GPT on 81c10aa).
+    The check itself never gets it (the keeper starts it with close_fds), so workspace code cannot unlock it."""
     if fcntl is None:
         return -1
     fd = os.open(ws, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))  # not inheritable: the checks never hold it
@@ -347,16 +352,21 @@ def main() -> int:
               f"time", file=sys.stderr)
         return 2
     try:
-        return _run(a, brief, dec, out, route)
+        return _run(a, brief, dec, out, route, ws, lock)
     finally:
         if lock >= 0:
             os.close(lock)
 
 
-def _run(a, brief: dict, dec: dict, out: Path | None, route) -> int:
+def _run(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock: int) -> int:
     """Run every check of the brief, with the workspace lock held (main)."""
     a.state_dir.mkdir(parents=True, exist_ok=True)
-    os.chdir(brief["workspace"])
+    # the checks run in the directory that was locked, by its descriptor, never by reopening a path that may since
+    # name another directory (GPT on 81c10aa)
+    if lock >= 0:
+        os.fchdir(lock)
+    else:
+        os.chdir(ws)
     ready, why = _sandbox().sandbox_status()
     checks = []
     # this invocation's own evidence paths: another run sharing the state directory never writes or reads them, and
@@ -380,7 +390,8 @@ def _run(a, brief: dict, dec: dict, out: Path | None, route) -> int:
         check_timeout = min(CHECK_TIMEOUT_S, max(1, a.timeout - 10))  # inside the watchdog's own bound
         rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--child", str(log), str(check_timeout), run_id, "--",
                               sys.executable, *argv[1:]],
-                             f"grok-check-{brief['taskId']}-{i}", a.state_dir / f"check-{i}-{run_id}-watchdog.json", a.timeout)
+                             f"grok-check-{brief['taskId']}-{i}", a.state_dir / f"check-{i}-{run_id}-watchdog.json", a.timeout,
+                             **({"hold_fd": lock} if lock >= 0 else {}))
         ev = {**judge(argv, run_id, log), "watchdog-exit": rc}
         if ev["status"] == "advisory-pass" and rc != 0:
             # the log says passed but the supervision of the run did not end in success (an outer timeout, an outcome

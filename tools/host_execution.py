@@ -1184,7 +1184,8 @@ class _KeeperRun:
             self.keeper_kill = _kill_keeper_group(self.keeper, self.watch, self.keeper_fd)
 
 
-def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float, cleanup_on_exit: bool = False) -> Result:
+def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float, cleanup_on_exit: bool = False,
+               hold_fds: tuple[int, ...] = ()) -> Result:
     if not os.access(KEEPER, os.R_OK):
         raise LaunchError(f"the keeper {KEEPER} is missing or unreadable (an incomplete copy of tools/?); the command "
                           "was not run")
@@ -1207,7 +1208,7 @@ def _run_posix(cmd: list[str], timeout_s: float, tail_bytes: int, grace_s: float
         keeper = _Child([sys.executable, "-E", "-s", KEEPER, str(report_keeper.fileno()), str(control_r),
                          lc_ctype, "--", *cmd],
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-                        pass_fds=(report_keeper.fileno(), control_r))
+                        pass_fds=(report_keeper.fileno(), control_r, *hold_fds))
     except OSError as e:
         report_sock.close()
         os.close(control_w)
@@ -1495,7 +1496,7 @@ def _terminate_windows(proc: subprocess.Popen, job, grace_s: float) -> tuple[str
 # ------------------------------------------------------------------------------------------------- run
 
 def run(cmd: list[str], timeout_s: float, *, tail_bytes: int = TAIL_BYTES, grace_s: float = GRACE_S,
-        cleanup_on_exit: bool = False) -> Result:
+        cleanup_on_exit: bool = False, hold_fds: tuple[int, ...] = ()) -> Result:
     """Run `cmd` (an argument list, never a shell string) until it exits or `timeout_s` passes (equality expires).
     With cleanup_on_exit (ADR-0006), whatever the command leaves running after a normal exit is ended too, and
     Result.exit_cleanup says what was found and verified; without it, as before, such processes are left alone.
@@ -1513,9 +1514,14 @@ def run(cmd: list[str], timeout_s: float, *, tail_bytes: int = TAIL_BYTES, grace
     something else, from then on. A reaped keeper stays unlisted to waitid, so a breach that reaped it is caught at any
     later check; not seen are a reap between the last check and the signal and, without a pidfd (macOS), a later child
     of the calling process that took the reaped keeper's pid (GPT's fifth review of #175).
+
+    hold_fds (POSIX): descriptors the keeper inherits and keeps open until it exits, which is after it has ended or
+    reaped the command's tree; the command never inherits them (the keeper starts it with close_fds). A caller passes a
+    descriptor holding a flock, so the lock lasts as long as the command's tree even if the caller dies (hosts/grok/
+    run_checks.py, GPT on 81c10aa). Windows: ignored; the descriptor stays with the calling process.
     """
     if not WINDOWS:
-        return _run_posix(cmd, timeout_s, tail_bytes, grace_s, cleanup_on_exit)
+        return _run_posix(cmd, timeout_s, tail_bytes, grace_s, cleanup_on_exit, hold_fds)
     started = time.monotonic()
     deadline = started + timeout_s
     proc, job = _spawn_windows(cmd)  # LaunchError before the command's first instruction: nothing ran

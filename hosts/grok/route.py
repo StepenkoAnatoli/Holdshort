@@ -51,8 +51,10 @@ def run_policy_check() -> int:
     return subprocess.call([sys.executable, str(TOOLS / "validate_skills.py"), "--strict"])
 
 
-def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30) -> int:
-    """Run a bounded command under the local supervisor (no model call)."""
+def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30, hold_fd: int | None = None) -> int:
+    """Run a bounded command under the local supervisor (no model call). hold_fd: a descriptor the watchdog and its
+    keeper keep open until the command's tree has ended (host_watchdog --hold-fd); the command never gets it."""
+    hold = [] if hold_fd is None else ["--hold-fd", str(hold_fd)]
     return subprocess.call(
         [
             sys.executable,
@@ -64,9 +66,11 @@ def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30) 
             "--timeout",
             str(timeout),
             "--cleanup-on-exit",
+            *hold,
             "--",
             *command,
-        ]
+        ],
+        pass_fds=() if hold_fd is None else (hold_fd,),
     )
 
 

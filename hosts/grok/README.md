@@ -252,7 +252,13 @@ opt-in OpenRouter real mode described below.
       whole invocation it holds an exclusive `flock` on the workspace
       directory itself, whatever the state directory, so two invocations
       never run checks in one workspace at once: the second is refused
-      (exit 2) before any check runs, rather than queued. Logs are
+      (exit 2) before any check runs, rather than queued. The same locked
+      descriptor goes to each check's `host_watchdog` (`--hold-fd`) and on
+      to its keeper, which keeps it until the check's tree has ended. So if
+      `run_checks.py` dies mid-check, the workspace stays locked until the
+      check is gone. The check never gets the descriptor. The checks run in
+      the locked directory itself (`fchdir` on that descriptor), never in
+      whatever the workspace path names later. Logs are
       created `O_EXCL|O_NOFOLLOW`, and the outcome file is written without
       following a symlink.
     - **The outcome record.** `--outcome-out` writes a spec-v2 §10.3

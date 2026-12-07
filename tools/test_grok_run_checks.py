@@ -413,7 +413,7 @@ class WatchdogExit(Base):
     and sandbox_grade.py: offline, no sandbox needed."""
 
     FAKE_ROUTE = ("import json, sys\nfrom pathlib import Path\nRC, MODE = {rc}, {mode!r}\n"
-                  "def supervise(command, task_id, state, timeout=30):\n"
+                  "def supervise(command, task_id, state, timeout=30, hold_fd=None):\n"
                   "    log, run = Path(command[3]), command[5]\n"
                   "    if MODE == 'foreign':  # another invocation wrote the fixed name check-1.log; this run wrote nothing\n"
                   "        log, run = log.parent / 'check-1.log', None\n"
@@ -481,35 +481,56 @@ class WatchdogExit(Base):
         self.assertNotEqual(a, b)
         self.assertTrue(Path(a).exists() and Path(b).exists(), "a later run does not delete an earlier run's log")
 
-    # Two invocations started at the same moment on the same workspace, each in its own process and with its own state
-    # directory. The fake supervise() records when its check starts and ends in a shared file outside the workspace.
+    # Two invocations on the same workspace, each in its own process and with its own state directory. A readiness
+    # barrier starts both main() calls together, and the fake supervise() of whichever check starts first waits until the
+    # other invocation has either started its own check or finished (been refused), so the two lock attempts always
+    # overlap whatever the machine's speed (GPT on 81c10aa, F3). Each check's start and end go to a shared file.
     CONCURRENT_ROUTE = ("import os, time\nfrom pathlib import Path\n"
-                        "def supervise(command, task_id, state, timeout=30):\n"
-                        "    with open({spans!r}, 'a') as fh:\n"
+                        "SPANS, BARRIER = Path({spans!r}), Path({barrier!r})\n"
+                        "def supervise(command, task_id, state, timeout=30, hold_fd=None):\n"
+                        "    with open(SPANS, 'a') as fh:\n"
                         "        fh.write('start %d %r\\n' % (os.getpid(), time.monotonic()))\n"
-                        "    time.sleep(1.5)\n"
-                        "    with open({spans!r}, 'a') as fh:\n"
+                        "    end = time.monotonic() + 30\n"
+                        "    while time.monotonic() < end:\n"
+                        "        starts = SPANS.read_text().count('start')\n"
+                        "        if starts + len(list(BARRIER.glob('done-*'))) >= 2:\n"
+                        "            break\n"
+                        "        time.sleep(0.05)\n"
+                        "    time.sleep(0.2)\n"
+                        "    with open(SPANS, 'a') as fh:\n"
                         "        fh.write('end %d %r\\n' % (os.getpid(), time.monotonic()))\n"
                         "    return 0\n")
-    DRIVER = ("import importlib.util, sys\nfrom pathlib import Path\n"
+    DRIVER = ("import importlib.util, os, sys, time\nfrom pathlib import Path\n"
               "spec = importlib.util.spec_from_file_location('rc_driver', sys.argv[1])\n"
               "rc = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(rc)\n"
-              "rc.HERE = Path(sys.argv[2])\nsys.argv = ['run_checks.py', *sys.argv[3:]]\nsys.exit(rc.main())\n")
+              "rc.HERE, barrier, me = Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]\n"
+              "(barrier / ('ready-' + me)).write_text('')\n"
+              "end = time.monotonic() + 30\n"
+              "while len(list(barrier.glob('ready-*'))) < 2 and time.monotonic() < end:\n"
+              "    time.sleep(0.01)\n"
+              "sys.argv = ['run_checks.py', *sys.argv[5:]]\n"
+              "code = rc.main()\n"
+              "(barrier / ('done-' + me)).write_text(str(code))\n"
+              "sys.exit(code)\n")
 
+    @unittest.skipIf(RC.fcntl is None, "no flock on this platform (and no bubblewrap: no check runs there)")
     def test_w5_two_concurrent_invocations_never_run_checks_in_one_workspace_at_once(self):
         # GPT on 7eea0ea: run-specific watchdog state also made the watchdog's lock run-specific, so two invocations
         # could run the same check at the same time against one writable workspace
-        spans = self.dir / "spans.txt"
+        spans, barrier = self.dir / "spans.txt", self.dir / "barrier"
+        barrier.mkdir()
+        spans.write_text("")
         fake = self.dir / "fakehost-concurrent"
         fake.mkdir()
-        (fake / "route.py").write_text(self.CONCURRENT_ROUTE.format(spans=str(spans)), encoding="utf-8")
+        (fake / "route.py").write_text(self.CONCURRENT_ROUTE.format(spans=str(spans), barrier=str(barrier)),
+                                       encoding="utf-8")
         (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n", encoding="utf-8")
         brief = self.brief("python3 -m unittest discover -s tests")
-        procs = [subprocess.Popen([sys.executable, "-c", self.DRIVER, str(RUN_CHECKS), str(fake), "--brief", str(brief),
-                                   "--state-dir", str(self.dir / f"state-{n}")], stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, text=True) for n in (1, 2)]
-        results = [(p.wait(timeout=60), *p.communicate()) for p in procs]
-        events = [line.split() for line in spans.read_text().splitlines()] if spans.exists() else []
+        procs = [subprocess.Popen([sys.executable, "-c", self.DRIVER, str(RUN_CHECKS), str(fake), str(barrier), str(n),
+                                   "--brief", str(brief), "--state-dir", str(self.dir / f"state-{n}")],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for n in (1, 2)]
+        results = [(p.wait(timeout=120), *p.communicate()) for p in procs]
+        events = [line.split() for line in spans.read_text().splitlines()]
         live, overlapped = set(), False
         for kind, pid, _ in sorted(events, key=lambda e: float(e[2])):
             if kind == "start":
@@ -526,6 +547,165 @@ class WatchdogExit(Base):
             if code == 2:
                 self.assertIn("workspace", err)
                 self.assertNotIn("check 1:", out)
+
+    def test_w7_checks_run_in_the_locked_directory_even_if_the_workspace_path_moves(self):
+        # GPT on 81c10aa, F2: the lock was taken on the resolved workspace, then chdir reopened the brief's path; a
+        # workspace alias switched in between made the checks run in a directory that was not locked
+        other = self.dir / "ws-other"
+        (other / "tests").mkdir(parents=True)
+        alias = self.dir / "current"
+        alias.symlink_to(self.ws)
+        seen = self.dir / "cwd.txt"
+        fake = self.dir / "fakehost-alias"
+        fake.mkdir()
+        (fake / "route.py").write_text("import os\ndef supervise(command, task_id, state, timeout=30, hold_fd=None):\n"
+                                       f"    open({str(seen)!r}, 'w').write(os.getcwd())\n    return 0\n",
+                                       encoding="utf-8")
+        (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n", encoding="utf-8")
+        brief = self.dir / "brief-alias.json"
+        brief.write_text(json.dumps({"taskId": "general-task", "workspace": str(alias), "acceptanceChecks": [
+            {"command": "python3 -m unittest discover -s tests", "expect": "exit 0"}]}), encoding="utf-8")
+        real_lock = RC._lock_workspace
+
+        def lock_then_switch(ws):
+            fd = real_lock(ws)
+            alias.unlink()
+            alias.symlink_to(other)  # a deployment switches the alias after the lock is taken
+            return fd
+        argv, here, cwd = sys.argv, RC.HERE, os.getcwd()
+        sys.argv = ["run_checks.py", "--brief", str(brief), "--state-dir", str(self.state)]
+        RC.HERE, RC._lock_workspace = fake, lock_then_switch
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                RC.main()
+        finally:
+            sys.argv, RC.HERE, RC._lock_workspace = argv, here, real_lock
+            os.chdir(cwd)
+        self.assertEqual(Path(seen.read_text()).resolve(), self.ws.resolve())
+
+
+@unittest.skipIf(RC.fcntl is None or os.name != "posix", "flock and the POSIX keeper only")
+class LockOutlivesTheFrontEnd(Base):
+    """GPT on 81c10aa, F1: the workspace lock must outlive every workspace writer, not only the front end. The front end
+    passes its locked descriptor to host_watchdog (--hold-fd), which passes it to its keeper; the command never gets it.
+    The lock is free only once the front end, the watchdog and the keeper have all exited, and the keeper exits only
+    after the command's tree has ended."""
+
+    WATCHDOG = ROOT / "tools" / "host_watchdog.py"
+    FRONT = ("import fcntl, os, subprocess, sys\n"
+             "ws, watchdog, state, cmd = sys.argv[1:5]\n"
+             "fd = os.open(ws, os.O_RDONLY | os.O_DIRECTORY)\n"
+             "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+             "p = subprocess.Popen([sys.executable, watchdog, '--task-id', 't', '--state', state, '--timeout', '60',\n"
+             "                      '--cleanup-on-exit', '--hold-fd', str(fd), '--', sys.executable, '-c', cmd],\n"
+             "                     pass_fds=(fd,))\n"
+             "print(p.pid, flush=True)\n"
+             "p.wait()\n")
+    COMMAND = ("import os, sys, time\nopen({pidfile!r}, 'w').write(str(os.getpid()))\n"
+               "os.set_inheritable(0, True)\n"
+               "held = [int(f) for f in os.listdir('/proc/self/fd')]\n"
+               "open({fdfile!r}, 'w').write(' '.join(map(str, held)))\n"
+               "time.sleep({sleep})\n")
+
+    def lock_is_free(self) -> bool:
+        import fcntl
+        fd = os.open(self.ws, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def alive(pid: int) -> bool:
+        try:
+            with open(f"/proc/{pid}/stat") as fh:
+                return fh.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    def start(self, sleep: float):
+        import time
+        pidfile, fdfile = self.dir / "cmd.pid", self.dir / "cmd.fds"
+        cmd = self.COMMAND.format(pidfile=str(pidfile), fdfile=str(fdfile), sleep=sleep)
+        front = subprocess.Popen([sys.executable, "-c", self.FRONT, str(self.ws), str(self.WATCHDOG),
+                                  str(self.dir / "wd.json"), cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True)
+        watchdog_pid = int(front.stdout.readline())
+        end = time.monotonic() + 30
+        while not (pidfile.exists() and fdfile.exists()) and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertTrue(pidfile.exists(), front.stderr.read() if front.poll() is not None else "command did not start")
+        time.sleep(0.2)
+        return front, watchdog_pid, int(pidfile.read_text())
+
+    def wait_free(self, command_pid: int, limit: float = 30.0) -> None:
+        import time
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            if self.lock_is_free():
+                self.assertFalse(self.alive(command_pid), "the lock was free while the command still ran")
+                return
+            time.sleep(0.05)
+        self.fail("the lock was never released")
+
+    def test_h1_the_front_end_dying_mid_check_does_not_free_the_workspace(self):
+        import signal
+        front, watchdog_pid, command_pid = self.start(sleep=3)
+        front.kill()
+        front.wait()
+        self.assertTrue(self.alive(command_pid))
+        self.assertFalse(self.lock_is_free(), "the front end died and the lock went with it while the check still ran")
+        self.wait_free(command_pid)
+
+    def test_h2_the_watchdog_dying_too_keeps_the_lock_until_the_keeper_has_ended_the_tree(self):
+        import signal
+        front, watchdog_pid, command_pid = self.start(sleep=30)
+        front.kill()
+        front.wait()
+        os.kill(watchdog_pid, signal.SIGKILL)
+        self.assertFalse(self.lock_is_free())
+        self.wait_free(command_pid, limit=20)  # the keeper sees its control pipe close, ends the tree, then exits
+
+    def test_h3_the_command_never_holds_the_lock_descriptor(self):
+        front, watchdog_pid, command_pid = self.start(sleep=0.5)
+        held = (self.dir / "cmd.fds").read_text().split()
+        front.wait(timeout=30)
+        self.assertTrue(set(held) <= {"0", "1", "2", "3"}, held)  # 3: the listdir handle itself
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available (run_checks.py runs no check without it)")
+class FrontEndDeath(Base):
+    def test_w6_a_second_invocation_is_refused_while_a_dead_front_ends_check_still_runs(self):
+        # GPT on 81c10aa, F1, end to end: run_checks.py is killed mid-check; its check runs on under the watchdog
+        import signal
+        import time
+        body = ("import os, time, unittest\n\nclass T(unittest.TestCase):\n    def test_slow(self):\n"
+                "        open('/work/started', 'w').close()\n        time.sleep(5)\n")
+        brief = self.brief("python3 -m unittest discover -s tests", test_body=body)
+        cmd = [sys.executable, str(RUN_CHECKS), "--brief", str(brief), "--timeout", "60"]
+        first = subprocess.Popen(cmd + ["--state-dir", str(self.dir / "s1")], stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE)
+        end = time.monotonic() + 60
+        while not (self.ws / "started").exists() and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertTrue((self.ws / "started").exists())
+        first.send_signal(signal.SIGKILL)
+        first.wait()
+        second = subprocess.run(cmd + ["--state-dir", str(self.dir / "s2")], capture_output=True, text=True,
+                                timeout=120)
+        self.assertEqual(second.returncode, 2, second.stdout + second.stderr)
+        self.assertIn("workspace", second.stderr)
+        end = time.monotonic() + 60
+        while time.monotonic() < end:
+            third = subprocess.run(cmd + ["--state-dir", str(self.dir / "s3")], capture_output=True, text=True,
+                                   timeout=120)
+            if third.returncode != 2:
+                break
+            time.sleep(0.5)
+        self.assertEqual(third.returncode, 0, third.stdout + third.stderr)  # free once the first check's tree ended
 
 
 @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available (run_checks.py runs no check without it)")
