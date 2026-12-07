@@ -1350,12 +1350,61 @@ class OutputForgingDispatch(Dispatch):
                 self.assertEqual(len(__import__("re").split(LINE_BREAKS, D.shown("MOCK" + forged))), 1)
 
 
+class BreakTest742(Dispatch):
+    """Break test of 742a375 (fresh-reader contract probes), and GPT's two P3 test gaps on it (k3, k5)."""
+
+    def test_k3b_the_sending_child_reports_a_refusal_when_brief_route_cannot_be_loaded(self):
+        # GPT on 742a375 (P3): test_k3 covered only the parent; the child must refuse, escape and record it too
+        import contextlib
+        import io
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_bt742_k3b")
+        real = D._load
+        captured = {}
+
+        def load_capturing(name, file):
+            m = real(name, file)
+            if file == "route.py":
+                m.supervise = lambda cmd, *a, **k: captured.setdefault("cmd", cmd) and 0
+            return m
+        brief = self.fix / "brief-general.json"
+        args = ["--brief", str(brief), "--policy", str(self.policy), "--decision", str(self.decision_for(brief)),
+                "--base-url", self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / "st")]
+        with mock.patch.object(D, "_load", load_capturing), contextlib.redirect_stdout(io.StringIO()):
+            D.main(args)
+        auth = Path(captured["cmd"][-1])
+
+        def broken(name, file):
+            if file == "brief_route.py":
+                raise PermissionError(13, "Permission denied\n\x1b[2J", file)
+            return real(name, file)
+        err = io.StringIO()
+        with mock.patch.object(D, "_load", broken), contextlib.redirect_stderr(err):
+            rc = D.main(captured["cmd"][2:])
+        self.assertEqual(rc, 3, err.getvalue())
+        self.assertIn("REFUSED in child", err.getvalue())
+        self.assertNotIn("\x1b", err.getvalue())
+        self.assertEqual(len(err.getvalue().strip().splitlines()), 1, err.getvalue())
+        record = json.loads((auth.parent / "child-refusal.json").read_text())
+        self.assertIn("PermissionError", record["refused-in-child"])
+
+    def test_k3c_dispatch_shown_equals_brief_route_shown_for_every_code_point(self):
+        D = _load(DISPATCH, "grok_dispatch_bt742_k3c")
+        for cp in range(0x110000):
+            ch = chr(cp)
+            if D.shown(ch) != BR.shown(ch):
+                self.fail(f"U+{cp:04X}: {D.shown(ch)!r} != {BR.shown(ch)!r}")
+        for text in ("a\\b\n\x1b", "\x85 ‮", "\ud800x", "\U0001F600"):
+            self.assertEqual(D.shown(text), BR.shown(text))
+
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
     setattr(GptRound2, _name, None)
     setattr(ConsoleSafety, _name, None)
     setattr(OutputForgingDispatch, _name, None)
+    setattr(BreakTest742, _name, None)
 
 
 if __name__ == "__main__":
