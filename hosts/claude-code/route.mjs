@@ -126,11 +126,19 @@ function jsonError(e) {
   return `${kept || 'a syntax error'} (the text near it is not shown)`;
 }
 // a file named on the command line or in the policy: a message names it redacted, with the error's code, never Node's
-// message, which repeats the path (GPT review of #193, round 3)
+// message, which repeats the path (GPT review of #193, round 3). A request, Outcome or usage reading is read before the
+// command takes the trace's lock, as given (a pipe, as from <(...), is read whole)
 function readJsonFile(path, what) {
-  let text;
-  try { text = readFileSync(path, 'utf8'); } catch (e) { throw invalid(`cannot read ${what} ${redactText(String(path))} (${e.code ?? 'unreadable'})`); }
-  try { return JSON.parse(text); } catch (e) { throw invalid(`${what} ${redactText(String(path))} is not JSON: ${jsonError(e)}`); }
+  return readJsonBytes(path, what).json;
+}
+// as readJsonFile, with the bytes the JSON was read from. regular: the file is read while the lock is held (the policy),
+// so as the stores are (readRegular): only a regular file, without blocking, as far as the size it had when opened; a
+// FIFO put at its path is refused rather than wait for a writer while the trace stays locked (GPT review of #193, round
+// 17, the class of R17-1)
+function readJsonBytes(path, what, regular = false) {
+  let bytes;
+  try { bytes = regular ? readRegular(path).bytes : readFileSync(path); } catch (e) { throw invalid(`cannot read ${what} ${redactText(String(path))} (${e.code ?? 'unreadable'})`); }
+  try { return { json: JSON.parse(bytes.toString('utf8')), bytes }; } catch (e) { throw invalid(`${what} ${redactText(String(path))} is not JSON: ${jsonError(e)}`); }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -327,8 +335,11 @@ const archivedContent = (p) => ARCHIVED_REVISION.test(p['policy-revision'] ?? ''
 // test of #193: H12)
 export const archivedTextRule = (policy) => ARCHIVED_TEXT_RULE.has(policy) && archivedContent(policy);
 
+// a loaded policy's sha256, of the bytes it was parsed from: a decision binds the policy it was made under, not the
+// file as a second read finds it (GPT review of #193, round 17, the class of R17-1: the digest was of a second read)
+const POLICY_SHA256 = new WeakMap();
 export function loadPolicy(path = DEFAULT_POLICY) {
-  const p = readJsonFile(path, 'policy');
+  const { json: p, bytes } = readJsonBytes(path, 'policy', true);
   // the policy's values are printed and written as given (a binding, a profile tuple, a reason): a credential-shaped one
   // is refused before anything uses it (GPT review of #193, round 4)
   const found = secretFindings(p);
@@ -338,6 +349,7 @@ export function loadPolicy(path = DEFAULT_POLICY) {
   const frozen = root !== dirname(resolve(path));
   validatePolicy(p, root, frozen);
   if (frozen && archivedContent(p)) ARCHIVED_TEXT_RULE.add(p);
+  POLICY_SHA256.set(p, sha256(bytes));
   return p;
 }
 
@@ -386,8 +398,10 @@ function resolveReference(ref, pr, baseDir, stores) {
   const file = resolve(baseDir, ref.path);
   if (!inside(baseDir, file)) return `${ref.path} leaves the policy file's directory ${baseDir}: a reference names an outcome file under it`;
   if (!existsSync(file)) return `${ref.path} does not exist (resolved against the policy file's directory ${baseDir})`;
+  let bytes;
+  try { bytes = readRegular(file).bytes; } catch (e) { return `${ref.path} cannot be read (${e?.code ?? 'error'})`; }
   let o;
-  try { o = JSON.parse(readFileSync(file, 'utf8')); } catch { return `${ref.path} is not JSON`; }
+  try { o = JSON.parse(bytes.toString('utf8')); } catch { return `${ref.path} is not JSON`; }
   try { validateOutcome(o); } catch (e) { return `${ref.path} is not an Outcome (${e.message})`; }
   if (o['task-id'] !== ref.task) return `${ref.path} is the outcome of ${o['task-id']}, not ${ref.task}`;
   if (o.outcome !== 'accepted') return `${ref.path} records outcome ${o.outcome}, not accepted`;
@@ -1076,8 +1090,8 @@ function stands(path) {
 // file (round 15: R15-4; another file with the same bytes was appended to). The bytes are those the file held when it
 // was opened, read as far as the size fstat gave then: a file another process keeps writing to is not read without end
 // (GPT review of #193, round 16: R16-2). Throws as openSync does; what is not a regular file with the code EISDIR (a
-// folder) or NOT_A_FILE (a socket's open fails with ENXIO, which is read as that). With keep, the descriptor is kept
-// open while the command runs (keepingReads)
+// folder) or NOT_A_FILE (a socket's open fails with ENXIO, which is read as that). Every file read while the lock is held
+// is read here (round 17). With keep, the descriptor is kept open while the command runs (keepingReads)
 const READ_ONLY = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
 const NOT_A_FILE = 'not a regular file';
 function readRegular(path, keep = false) {
@@ -1102,12 +1116,12 @@ function readRegular(path, keep = false) {
     if (fd !== null && !kept) shut(fd);
   }
 }
-// the descriptors of the stores a command read, kept open until the command ends: while one is open, the file it read
-// is not freed, so no other file can take its inode number, and the append's comparison of the file it opens with the
-// file read (dev, ino) compares the same file (GPT review of #193, round 16: R16-1; the read's descriptor was closed, a
-// ledger removed after the read freed its inode, and a file made at the path then could take that number and be
-// appended to). One list per command (withTraceLock), so a command run inside another keeps and closes its own; a read
-// outside a command closes its descriptor at once
+// the descriptors of the stores a command read to append to (ledgerAt and usageAt with keep), kept open until the
+// command ends: while one is open, the file it read is not freed, so no other file can take its inode number, and the
+// append's comparison of the file it opens with the file read (dev, ino) compares the same file (GPT review of #193,
+// round 16: R16-1; the read's descriptor was closed, a ledger removed after the read freed its inode, and a file made at
+// the path then could take that number and be appended to). One list per command (withTraceLock), so a command run
+// inside another keeps and closes its own; a read outside a command closes its descriptor at once
 const keptReads = [];
 function keepingReads(fn) {
   const kept = [];
@@ -1119,9 +1133,9 @@ function keepingReads(fn) {
     for (const fd of kept) shut(fd);
   }
 }
-function readStore(path, name) {
+function readStore(path, name, keep) {
   try {
-    return readRegular(path, true);
+    return readRegular(path, keep);
   } catch (e) {
     throw new RouterError(4, `cannot read ${name} (${e?.code ?? 'error'}); refusing to read or append (${path})`);
   }
@@ -1130,11 +1144,14 @@ export function readLedger(traceDir = DEFAULT_TRACE) {
   return ledgerAt(traceDir).records;
 }
 // the ledger's records and what they were read from (read: its bytes and its file, readRegular; null when no ledger
-// stood), for the append that follows to compare with the file it opens (fourth break test: H1)
-function ledgerAt(traceDir) {
+// stood), for the append that follows to compare with the file it opens (fourth break test: H1). keep: the command
+// appends to it, so its descriptor stays open until the command ends (R16-1); a read for anything else (status, a policy's
+// evidence store, rate) closes it at once, so a command reading many stores holds none of them (GPT review of #193,
+// round 17: R17-2; a policy citing 100 stores held 100 descriptors)
+function ledgerAt(traceDir, keep = false) {
   const path = ledgerPath(traceDir);
   if (!stands(path)) return { records: [], read: null };
-  const read = readStore(path, 'ledger.jsonl');
+  const read = readStore(path, 'ledger.jsonl', keep);
   const text = read.bytes.toString('utf8');
   // an append onto an unterminated last line would itself write an unparseable line, repairable only by a rewrite
   // a line written by hand without its newline is a whole record; a line an append failed to finish and could not cut
@@ -1448,10 +1465,10 @@ export function readUsage(traceDir = DEFAULT_TRACE) {
   return usageAt(traceDir).readings;
 }
 // as ledgerAt, for usage.jsonl
-function usageAt(traceDir) {
+function usageAt(traceDir, keep = false) {
   const path = usagePath(traceDir);
   if (!stands(path)) return { readings: [], read: null };
-  const read = readStore(path, 'usage.jsonl');
+  const read = readStore(path, 'usage.jsonl', keep);
   const text = read.bytes.toString('utf8');
   if (text.length && !text.endsWith('\n')) throw new RouterError(4, `usage.jsonl does not end with a newline (last line unterminated); refusing to read or append (${path})`);
   const lines = text.split('\n');
@@ -1507,7 +1524,7 @@ function recordUsageLocked(raw, { policyPath = DEFAULT_POLICY, traceDir = DEFAUL
   if (found.length) throw invalid(`credential-shaped value in the usage reading (${findingsText(found)}): its fields are written to the trace and printed as given, so nothing is written (value not shown)`);
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
   const cfg = usageConfig(loadPolicy(policyPath));
-  const { readings, read } = usageAt(traceDir);
+  const { readings, read } = usageAt(traceDir, true);
   const prev = readings[readings.length - 1];
   // readings are monotonic, like the ledger clock
   if (prev && !(isoMs(now) > isoMs(prev.ts))) throw invalid(`invalid usage reading: ts ${now} does not follow the previous reading's ts ${prev.ts} (readings are monotonic)`);
@@ -1670,8 +1687,10 @@ function categoryMap(traceDir) {
   const map = {};
   if (!existsSync(dir)) return map;
   for (const f of readdirSync(dir).filter((x) => x.endsWith('.json')).sort()) {
+    let bytes;
+    try { bytes = readRegular(join(dir, f)).bytes; } catch (e) { throw new RouterError(4, `decision file ${f} cannot be read (${e?.code ?? 'error'})`); }
     let j;
-    try { j = JSON.parse(readFileSync(join(dir, f), 'utf8')); } catch { throw new RouterError(4, `decision file ${f} is unparseable`); }
+    try { j = JSON.parse(bytes.toString('utf8')); } catch { throw new RouterError(4, `decision file ${f} is unparseable`); }
     if (!(isStr(j?.request?.taskId) && isStr(j.request.category))) continue;
     const t = j.decision?.['difficulty-tier'];
     if (t !== undefined && !TIERS.includes(t)) throw new RouterError(4, `decision file ${f}: difficulty-tier ${JSON.stringify(t)} is not T1, T2 or T3`);
@@ -2200,9 +2219,9 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
   };
 }
 
-function policyBindings(policy, policyPath) {
+function policyBindings(policy) {
   return {
-    'policy-revision': policy['policy-revision'] ?? null, 'policy-sha256': sha256(readFileSync(policyPath)),
+    'policy-revision': policy['policy-revision'] ?? null, 'policy-sha256': POLICY_SHA256.get(policy),
     holdshort: policy.holdshort ?? null, harness: `${policy.harness.id}@${policy.harness.version ?? 'unknown'}`
   };
 }
@@ -2212,7 +2231,7 @@ export function decide(req, opts = {}) {
 }
 function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE } = {}) {
   const policy = loadPolicy(policyPath);
-  const { records, read } = ledgerAt(traceDir);
+  const { records, read } = ledgerAt(traceDir, true);
   const readings = policy['usage-windows'] ? readUsage(traceDir) : [];
   const d = computeDecision(req, policy, records, categoryMap(traceDir), { readings });
   const st = taskState(records, req.taskId, policy);
@@ -2224,7 +2243,7 @@ function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRA
   const file = {
     request: stored,
     'inputs-sha256': sha256(canonicalJson(stored)),
-    bindings: policyBindings(policy, policyPath),
+    bindings: policyBindings(policy),
     'ledger-before': { 'last-seq': st.lastSeq, ...ctr },
     decision,
     estimates: { basis: 'estimate-only', 'cost-bound-rule': policy.accounting['cost-bound-rule'] ?? null, 'all-in-bound-usd': d['all-in-bound-usd'] },
@@ -2258,8 +2277,10 @@ function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRA
 function storedDecision(traceDir, taskId, dec) {
   const path = join(traceDir, 'decisions', `${taskId}-${dec.seq}.json`);
   if (!existsSync(path)) throw refused(`decision file ${taskId}-${dec.seq}.json is missing: the route cannot be rechecked before dispatch, and unknown evidence invalidates it (gates.md 'Qualification, freshness and pre-dispatch binding' item 3); decide again`);
+  let bytes;
+  try { bytes = readRegular(path).bytes; } catch (e) { throw new RouterError(4, `decision file ${taskId}-${dec.seq}.json cannot be read (${e?.code ?? 'error'})`); }
   let j;
-  try { j = JSON.parse(readFileSync(path, 'utf8')); } catch { throw new RouterError(4, `decision file ${taskId}-${dec.seq}.json is unparseable`); }
+  try { j = JSON.parse(bytes.toString('utf8')); } catch { throw new RouterError(4, `decision file ${taskId}-${dec.seq}.json is unparseable`); }
   if (j?.['ledger-seq'] !== dec.seq || j.request?.taskId !== taskId || (j['brief-fingerprint'] ?? null) !== dec['brief-fingerprint']) {
     throw new RouterError(4, `decision file ${taskId}-${dec.seq}.json does not match ledger decision seq ${dec.seq}`);
   }
@@ -2321,7 +2342,7 @@ function dispatchLocked(taskId, profileId, { policyPath = DEFAULT_POLICY, traceD
   const policy = loadPolicy(policyPath);
   const pr = policy.profiles.find((p) => p.id === profileId);
   if (!pr) throw invalid(`unknown profile ${redactText(String(profileId))}`);
-  const { records, read } = ledgerAt(traceDir);
+  const { records, read } = ledgerAt(traceDir, true);
   const st = taskState(records, taskId, policy);
   assertClock(st, now, taskId);
   const dec = st.lastDecision;
@@ -2411,7 +2432,7 @@ function recordOutcomeLocked(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAUL
   const ownerId = tupleId(o['owner-profile']);
   const pr = policy.profiles.find((p) => p.id === ownerId);
   if (!pr) throw invalid(`owner-profile ${redactText(String(o['owner-profile']))} is not a policy profile`);
-  const { records, read } = ledgerAt(traceDir);
+  const { records, read } = ledgerAt(traceDir, true);
   const st = taskState(records, o['task-id'], policy);
   if (!st.records.length) throw refused(`unknown task ${o['task-id']}: no ledger records`);
   assertClock(st, now, o['task-id']);
@@ -2579,7 +2600,7 @@ function calibrationEvidence(policy, traceDir) {
     const path = join(traceDir, run, 'observations.json');
     // a read error (a directory, no permission) refuses the run like an unparseable file: exit 4, never a stack trace (P2-1)
     let bytes;
-    try { bytes = readFileSync(path); } catch (e) { throw new RouterError(4, `${run}/observations.json is unreadable (${e.code ?? e.message}); refusing to rate (${path})`); }
+    try { bytes = readRegular(path).bytes; } catch (e) { throw new RouterError(4, `${run}/observations.json is unreadable (${e.code ?? e.message}); refusing to rate (${path})`); }
     let obs;
     try { obs = JSON.parse(bytes); } catch { throw new RouterError(4, `${run}/observations.json is unparseable; refusing to rate (${path})`); }
     if (!obs || typeof obs !== 'object' || Array.isArray(obs)) throw new RouterError(4, `${run}/observations.json is not an object of observations (${path})`);
@@ -2632,7 +2653,11 @@ export function rate(opts = {}) {
 function rateLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
   const policy = loadPolicy(policyPath);
-  const records = readLedger(traceDir);
+  // the digests below are of the bytes these reads took, the ones the statistics are made from (GPT review of #193,
+  // round 17: R17-1; a second read for the digest blocked on a FIFO put at the path meanwhile, holding the lock, and
+  // could digest a ledger another run had appended to since)
+  const { records, read } = ledgerAt(traceDir);
+  const usage = policy['usage-windows'] ? usageAt(traceDir) : null;
   // E7: a typed reference to an outcome record, its path relative to the directory E1 resolves it against: the policy
   // file's own, or <root> for a copy under <root>/trace/policies/ (policyRoot)
   const policyDir = policyRoot(policyPath);
@@ -2644,21 +2669,20 @@ function rateLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now
     return `outcome: ${o.task} ${category}${o.declared ? `@${o.declared}` : ''} accepted ${isoOf(o.ms).slice(0, 10)} (${path})`;
   };
   const { stats, proposals } = learn(policy, records, categoryMap(traceDir), reference);
-  const learned = policy['usage-windows'] ? usageLearning(policy['usage-windows'], readUsage(traceDir), records) : null;
+  const learned = usage ? usageLearning(policy['usage-windows'], usage.readings, records) : null;
   const usageProposals = learned ? learned.proposals : [];
   const calibration = calibrationEvidence(policy, traceDir);
   const headroom = headroomProposals(policy, records);
-  const path = ledgerPath(traceDir);
   const doc = {
     _comment: 'derived by route.mjs rate from ledger.jsonl and the decision files; regenerated on every run, never hand-edited',
     'policy-revision': policy['policy-revision'] ?? null,
-    'ledger-sha256': existsSync(path) ? sha256(readFileSync(path)) : null,
+    'ledger-sha256': read ? sha256(read.bytes) : null,
     'outcomes-counted': latestOutcomes(records).length,
     'outcome-records': records.filter((r) => r.kind === 'outcome').length,
     stats,
     proposals,
     'headroom-proposals': headroom,
-    ...(learned ? { usage: learned.usage, 'usage-proposals': usageProposals, 'usage-sha256': existsSync(usagePath(traceDir)) ? sha256(readFileSync(usagePath(traceDir))) : null } : {}),
+    ...(learned ? { usage: learned.usage, 'usage-proposals': usageProposals, 'usage-sha256': usage.read ? sha256(usage.read.bytes) : null } : {}),
     ...(calibration ? { calibration: calibration.doc } : {})
   };
   const statsPath = join(traceDir, 'qualification-stats.json');

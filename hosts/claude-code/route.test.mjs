@@ -611,7 +611,9 @@ function onFds(want, own, hooks) {
   }
   return r;
 }
-// the lock and the stores are read through a descriptor (GPT review of #193, round 15), not readFileSync: onRead(path,
+// the lock and the stores are read through a descriptor (GPT review of #193, round 15), not readFileSync, and so are
+// the policy, the decision files and the other files read while the lock is held (round 17): a test that acts as the
+// policy is read hooks its open (openSync on its path), which comes before its bytes are read. onRead(path,
 // hooks) is onAppend for that read. Its open is read-only and numeric; node:fs's own reads (readFileSync on older Node
 // opens through FS.openSync, with a string flag) are left alone
 const READ_ONLY = FS.constants.O_RDONLY | (FS.constants.O_NONBLOCK ?? 0);
@@ -927,7 +929,7 @@ test('one run at a time per trace: a run that meets another run\'s lock waits, t
     if (!created && String(path) === POLICY_PATH) { created = true; decide(req({ taskId: 'pl-7' }), { traceDir: late, policyPath: POLICY_PATH }); }
     return orig(path, ...rest);
   };
-  const answer = withFs({ readFileSync: meanwhile }, () => status('pl-7', { traceDir: late, policyPath: POLICY_PATH }));
+  const answer = withFs({ openSync: meanwhile }, () => status('pl-7', { traceDir: late, policyPath: POLICY_PATH }));
   assert.ok(created);
   assert.match(answer.text, /pl-7/, 'answered from the trace the writer created');
   assert.ok(!existsSync(join(late, 'route.lock')));
@@ -1428,7 +1430,7 @@ test('third break test of #193 (H2, H3, H5): a trace folder another run removes 
     return orig(p, ...rest);
   };
   // (the reader's look after its pass is stands(), lstat, since the fourth break test's H2; existsSync before)
-  const answer = withFs({ readFileSync: writer, existsSync: undo, lstatSync: undo }, () => route.usageSummary({ traceDir: t3, policyPath: USAGE_POLICY_PATH, now: NOW }));
+  const answer = withFs({ openSync: writer, existsSync: undo, lstatSync: undo }, () => route.usageSummary({ traceDir: t3, policyPath: USAGE_POLICY_PATH, now: NOW }));
   assert.ok(wrote && undone);
   assert.equal(answer.reading, null, 'no reading: none was recorded');
   assert.ok(!existsSync(t3));
@@ -1645,7 +1647,7 @@ test('fourth break test of #193 (H2, H3): status and the usage summary refuse a 
     // pass would refuse it too, only after two passes (GPT review of #193, round 15: R15-3)
     let reads = 0;
     const counting = (orig) => (p, ...rest) => { if (String(p) === POLICY_PATH) reads += 1; return orig(p, ...rest); };
-    assert.throws(() => withFs({ readFileSync: counting }, () => status('f2-1', { traceDir: dir, policyPath: POLICY_PATH })), refused);
+    assert.throws(() => withFs({ openSync: counting }, () => status('f2-1', { traceDir: dir, policyPath: POLICY_PATH })), refused);
     assert.equal(reads, 0, `${code}: refused before any pass`);
     assert.throws(() => route.usageSummary({ traceDir: dir, policyPath: USAGE_POLICY_PATH, now: NOW }), refused);
     assert.throws(() => run(req({ taskId: 'f2-2' }), { traceDir: dir }), { code: 4, message: `cannot lock the trace: its folder cannot be made (${code}); nothing is read or written` });
@@ -1675,7 +1677,7 @@ test('fourth break test of #193 (H2, H3): status and the usage summary refuse a 
     if (!linked && basename(String(p)) === basename(POLICY_PATH)) { linked = true; symlinkSync(join(base, 'nowhere'), gone); }
     return orig(p, ...rest);
   };
-  assert.throws(() => withFs({ readFileSync: linking }, () => status('f2-1', { traceDir: gone, policyPath: POLICY_PATH })), { code: 4, message: 'cannot lock the trace: its folder cannot be read (ENOENT); nothing is read or written' });
+  assert.throws(() => withFs({ openSync: linking }, () => status('f2-1', { traceDir: gone, policyPath: POLICY_PATH })), { code: 4, message: 'cannot lock the trace: its folder cannot be read (ENOENT); nothing is read or written' });
   assert.ok(linked);
   // H3: a refused or invalid command whose lock cannot be removed keeps its exit code; the message names the lock
   const t3 = tmp();
@@ -1715,7 +1717,7 @@ test('fourth break test of #193 (H5): a reader that reads the trace again under 
   };
   const tryLog = (orig) => (p, flags, ...rest) => { if (basename(String(p)) === 'route.lock' && flags === 'wx') tries.push(t); return orig(p, flags, ...rest); };
   try {
-    assert.throws(() => withFs({ readFileSync: policyRead, openSync: tryLog }, () => status('f5-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 100 }), { lockToo: true }), { code: 4, message: /^the trace is locked by another run \(route\.lock: pid 999999, decide/ });
+    assert.throws(() => withFs({ openSync: (orig) => policyRead(tryLog(orig)) }, () => status('f5-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 100 }), { lockToo: true }), { code: 4, message: /^the trace is locked by another run \(route\.lock: pid 999999, decide/ });
   } finally {
     Atomics.wait = wait;
     if (own) Object.defineProperty(performance, 'now', own); else delete performance.now;
@@ -1734,7 +1736,7 @@ test('fourth break test of #193 (H5): a reader that reads the trace again under 
   Atomics.wait = (arr, i, v, ms) => { t += ms; pauses += 1; if (pauses === 2) { removed = true; FS.rmSync(trace, { recursive: true, force: true }); } return 'timed-out'; };
   Object.defineProperty(performance, 'now', { value: () => t, configurable: true, writable: true });
   try {
-    assert.throws(() => withFs({ readFileSync: slowRead, openSync: tryLog }, () => status('f5-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 100 }), { lockToo: true }), { code: 4, message: /^the trace is locked by another run \(route\.lock: pid 999999, decide/ });
+    assert.throws(() => withFs({ openSync: (orig) => slowRead(tryLog(orig)) }, () => status('f5-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 100 }), { lockToo: true }), { code: 4, message: /^the trace is locked by another run \(route\.lock: pid 999999, decide/ });
   } finally {
     Atomics.wait = wait;
     if (own) Object.defineProperty(performance, 'now', own); else delete performance.now;
@@ -1771,9 +1773,9 @@ test('fourth break test of #193 (H7): a route.lock or ledger.jsonl that is neith
     import { createRequire, syncBuiltinESMExports } from 'node:module';
     import { execFileSync } from 'node:child_process';
     const FS = createRequire(import.meta.url)('node:fs');
-    const read = FS.readFileSync;
+    const open = FS.openSync;
     let done = false;
-    FS.readFileSync = (p, ...rest) => { if (!done && String(p) === ${JSON.stringify(POLICY_PATH)}) { done = true; FS.rmSync(${JSON.stringify(lock)}); execFileSync('mkfifo', [${JSON.stringify(lock)}]); } return read(p, ...rest); };
+    FS.openSync = (p, ...rest) => { if (!done && String(p) === ${JSON.stringify(POLICY_PATH)}) { done = true; FS.rmSync(${JSON.stringify(lock)}); execFileSync('mkfifo', [${JSON.stringify(lock)}]); } return open(p, ...rest); };
     syncBuiltinESMExports();
     const r = await import(${JSON.stringify(ROUTE)});
     try { r.status('f7-2', { traceDir: ${JSON.stringify(trace)}, policyPath: ${JSON.stringify(POLICY_PATH)} }); console.log('answered', done); }
@@ -1875,7 +1877,7 @@ test('GPT review of #193, round 15 (H7): another run\'s route.lock replaced by a
   const own = join(t8, 'route.lock');
   let put = false;
   const meanwhile = (orig) => (p, ...rest) => { if (!put && String(p) === POLICY_PATH) { put = true; FS.rmSync(own); socket(own); } return orig(p, ...rest); };
-  assert.match(withFs({ readFileSync: meanwhile }, () => status('r15-8', { traceDir: t8, policyPath: POLICY_PATH })).text, /^task: r15-8\n/);
+  assert.match(withFs({ openSync: meanwhile }, () => status('r15-8', { traceDir: t8, policyPath: POLICY_PATH })).text, /^task: r15-8\n/);
   assert.ok(put && FS.lstatSync(own).isSocket(), 'left as it is');
 });
 
@@ -1920,7 +1922,7 @@ test('GPT review of #193, round 15 (R15-3): a reader whose second absent pass en
       return orig(p, ...rest);
     };
     const gone = (orig) => (p, flags, ...rest) => { if (!removed && basename(String(p)) === 'route.lock' && flags === 'wx') { removed = true; FS.rmdirSync(trace); } return orig(p, flags, ...rest); };
-    assert.throws(() => withFs({ readFileSync: policyRead, openSync: gone }, () => status('r15-3', { traceDir: trace, policyPath: POLICY_PATH }), { lockToo: true }), { code: 4, message }, what);
+    assert.throws(() => withFs({ openSync: (orig) => policyRead(gone(orig)) }, () => status('r15-3', { traceDir: trace, policyPath: POLICY_PATH }), { lockToo: true }), { code: 4, message }, what);
     assert.ok(removed, what);
     assert.equal(reads, 2, `${what}: read no third time`);
   }
@@ -1931,6 +1933,7 @@ test('GPT review of #193, round 15 (R15-3): a reader whose second absent pass en
 // file made at once after an unlink the number just freed): an empty ledger removed after the read and made again, empty,
 // was taken for the file read and appended to. A store a command read now stays open until the command ends
 test('GPT review of #193, round 16 (R16-1): a store a command read stays open until it ends, so a file made at its path after the read cannot take its inode number, and is not appended to', { skip: process.platform !== 'linux' }, () => {
+  let kept = null;
   for (const [name, record] of [
     ['ledger.jsonl', (t) => run(req({ taskId: 'r16-1' }), { traceDir: t })],
     ['usage.jsonl', (t) => route.recordUsage(READING, { traceDir: t, policyPath: USAGE_POLICY_PATH, now: NOW })]
@@ -1952,6 +1955,29 @@ test('GPT review of #193, round 16 (R16-1): a store a command read stays open un
     assert.equal(open, true, `${name}: the file read is open as the append opens the path`);
     assert.equal(readFileSync(path, 'utf8'), '', `${name}: the file made at the path is left as it is`);
     assert.ok(!existsSync(join(t, 'decisions', 'r16-1-1.json')));
+    assert.ok(!existsSync(join(t, 'route.lock')));
+  }
+  // dispatch and outcome append to a ledger that holds lines: the same, with the bytes it held put in a file made again at
+  // the path (GPT review of #193, round 17: each command that appends keeps the store it read, R17-2)
+  for (const [what, record, tail] of [
+    ['dispatch', (t) => dispatch('r16-3', 'cc-opus-high', API(t)), ''],
+    ['outcome', (t) => recordOutcome(outcome({ 'task-id': 'r16-3', 'original-brief-fingerprint': kept.briefFingerprint }), { traceDir: t, policyPath: POLICY_PATH, now: NOW }), '; outcome r16-3-3.json was removed again, so nothing is recorded']
+  ]) {
+    const t = tmp();
+    kept = run(req({ taskId: 'r16-3' }), { traceDir: t });
+    if (what === 'outcome') dispatch('r16-3', 'cc-opus-high', API(t));
+    const path = join(t, 'ledger.jsonl');
+    const held = readFileSync(path);
+    const ino = FS.statSync(path).ino;
+    let open = null;
+    const remake = () => {
+      FS.unlinkSync(path);
+      open = FS.readdirSync('/proc/self/fd').some((n) => { try { const st = FS.fstatSync(Number(n)); return st.ino === ino && st.nlink === 0; } catch { return false; } });
+      writeFileSync(path, held);
+    };
+    assert.throws(() => withFs(atAppend(t, remake), () => record(t)), { code: 4, message: `${STALE('ledger.jsonl')}${tail}` }, what);
+    assert.equal(open, true, `${what}: the ledger read is open as the append opens the path`);
+    assert.ok(readFileSync(path).equals(held), `${what}: the file made at the path is left as it is`);
     assert.ok(!existsSync(join(t, 'route.lock')));
   }
   // the descriptors kept are closed when the command ends, a refused one included
@@ -2002,6 +2028,158 @@ test('GPT review of #193, round 16 (R16-2): no read of the ledger goes on while 
   const st = withFs(onRead(l3, { readSync: grow(l3, first) }), () => status('r16-5', { traceDir: t3, policyPath: POLICY_PATH }));
   assert.match(st.text, /^task: r16-5\n/, 'answered from the ledger as it was when opened');
   assert.deepEqual(first, [size], 'one read, of the size the ledger had when opened');
+});
+
+// GPT review of #193, round 17 (R17-1): rate read the ledger and usage.jsonl, then read each again for its digest, with
+// existsSync and readFileSync: a FIFO put at the path between the two reads blocked rate, which held the lock, and a line
+// appended between them was in the digest but not in the statistics. The digests are now of the bytes the statistics were
+// made from. The same class: decide's policy-sha256 was of a second read of the policy, and the policy, the decision
+// files, a calibration run's observations and an outcome a reference names were read with readFileSync while the lock
+// was held. Each case that could wait on a FIFO runs in a child, so one that never ends is killed and fails rather than
+// hanging the suite
+const digestOf = (bytes) => createHash('sha256').update(bytes).digest('hex');
+function inChild(body) {
+  return spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { createRequire, syncBuiltinESMExports } from 'node:module';
+    import { execFileSync } from 'node:child_process';
+    const FS = createRequire(import.meta.url)('node:fs');
+    ${body}`], { encoding: 'utf8', timeout: 15000 });
+}
+test('GPT review of #193, round 17 (R17-1): rate\'s digests are of the bytes its statistics were made from: a FIFO put at the ledger after its read is not read, and a line appended after it is not in the digest', { skip: process.platform === 'win32' }, () => {
+  // a FIFO put at the ledger as rate reads the decision files, after its read of the ledger and before the digest
+  const trace = tmp();
+  run(req({ taskId: 'r17-1' }), { traceDir: trace });
+  const ledger = join(trace, 'ledger.jsonl');
+  const held = readFileSync(ledger);
+  const c = inChild(`
+    const readdir = FS.readdirSync;
+    let done = false;
+    FS.readdirSync = (p, ...rest) => {
+      if (!done && String(p) === ${JSON.stringify(join(trace, 'decisions'))}) { done = true; FS.renameSync(${JSON.stringify(ledger)}, ${JSON.stringify(`${ledger}.off`)}); execFileSync('mkfifo', [${JSON.stringify(ledger)}]); }
+      return readdir(p, ...rest);
+    };
+    syncBuiltinESMExports();
+    const r = await import(${JSON.stringify(ROUTE)});
+    try { r.rate({ traceDir: ${JSON.stringify(trace)}, policyPath: ${JSON.stringify(POLICY_PATH)}, now: ${JSON.stringify(NOW)} }); console.log('rated', done); }
+    catch (e) { console.log('refused', e.code, e.message); }`);
+  assert.equal(c.signal, null, 'rate ends on its own');
+  assert.equal(c.stdout, 'rated true\n', c.stderr);
+  assert.equal(JSON.parse(readFileSync(join(trace, 'qualification-stats.json'), 'utf8'))['ledger-sha256'], digestOf(held), 'the digest of the ledger read');
+  assert.ok(FS.lstatSync(ledger).isFIFO(), 'the FIFO is left as it is');
+  assert.ok(!existsSync(join(trace, 'route.lock')), 'the lock is released');
+  // a line another run appended after rate's read (a decision for another task, as decide writes it): the digest is of
+  // the ledger the statistics were made from, without it
+  const t2 = tmp();
+  run(req({ taskId: 'r17-2' }), { traceDir: t2 });
+  const other = tmp();
+  cpSync(t2, other, { recursive: true });
+  run(req({ taskId: 'r17-3' }), { traceDir: other });
+  const before = readFileSync(join(t2, 'ledger.jsonl'));
+  const extra = readFileSync(join(other, 'ledger.jsonl')).subarray(before.length);
+  assert.ok(extra.length > 0);
+  let appended = false;
+  const meanwhile = (orig) => (p, ...rest) => {
+    if (!appended && String(p) === join(t2, 'decisions')) { appended = true; appendFileSync(join(t2, 'ledger.jsonl'), extra); }
+    return orig(p, ...rest);
+  };
+  withFs({ readdirSync: meanwhile }, () => rate({ traceDir: t2, policyPath: POLICY_PATH, now: NOW }));
+  assert.ok(appended);
+  assert.equal(JSON.parse(readFileSync(join(t2, 'qualification-stats.json'), 'utf8'))['ledger-sha256'], digestOf(before), 'the digest of the ledger read');
+  assert.equal(readLedger(t2).length, 2, 'the other line stands, for the next rate');
+  // usage.jsonl: a reading appended after rate's read, as rate lists the trace for calibration runs
+  const t3 = tmp();
+  route.recordUsage(READING, { traceDir: t3, policyPath: USAGE_POLICY_PATH, now: NOW });
+  const usage = readFileSync(join(t3, 'usage.jsonl'));
+  const later = `${JSON.stringify({ ts: '2026-10-17T19:30:00Z', windows: { five_hour: { utilization: 0.3, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.06, 'resets-at': '2026-10-23T19:00:00Z' } } })}\n`;
+  let added = false;
+  const reading = (orig) => (p, ...rest) => {
+    if (!added && String(p) === t3) { added = true; appendFileSync(join(t3, 'usage.jsonl'), later); }
+    return orig(p, ...rest);
+  };
+  withFs({ readdirSync: reading }, () => rate({ traceDir: t3, policyPath: USAGE_POLICY_PATH, now: NOW }));
+  assert.ok(added);
+  assert.equal(JSON.parse(readFileSync(join(t3, 'qualification-stats.json'), 'utf8'))['usage-sha256'], digestOf(usage), 'the digest of usage.jsonl read');
+  // decide: the policy's digest is of the bytes it was loaded from, not of the file as a second read finds it
+  const t4 = tmp();
+  const policy = policyWith(() => {});
+  const loaded = readFileSync(policy);
+  run(req({ taskId: 'r17-4' }), { traceDir: t4, policyPath: policy });
+  let changed = false;
+  const edit = (orig) => (p, ...rest) => {
+    if (!changed && String(p) === join(t4, 'ledger.jsonl')) { changed = true; appendFileSync(policy, '\n'); }
+    return orig(p, ...rest);
+  };
+  withFs({ openSync: edit }, () => run(req({ taskId: 'r17-5' }), { traceDir: t4, policyPath: policy }));
+  assert.ok(changed);
+  const bound = (id) => JSON.parse(readFileSync(join(t4, 'decisions', `${id}-1.json`), 'utf8')).bindings['policy-sha256'];
+  assert.equal(bound('r17-4'), digestOf(loaded));
+  assert.equal(bound('r17-5'), digestOf(loaded), 'the digest of the policy the decision was made under');
+});
+
+test('GPT review of #193, round 17 (the class of R17-1): no file read while the lock is held waits on a FIFO put at its path: a decision file, a dispatch\'s stored decision, a calibration run\'s observations, the policy and an outcome a reference names are refused as not regular files', { skip: process.platform === 'win32' }, () => {
+  const fifo = (p) => { rmSync(p, { force: true }); assert.equal(spawnSync('mkfifo', [p]).status, 0); };
+  const call = (expr) => inChild(`
+    const r = await import(${JSON.stringify(ROUTE)});
+    try { ${expr}; console.log('answered'); }
+    catch (e) { console.log('refused', e.code, e.message); }`);
+  const ends = (c, what) => { assert.equal(c.signal, null, `${what}: ends on its own`); return c.stdout.trim(); };
+  const opts = (trace, extra = '') => `{ traceDir: ${JSON.stringify(trace)}, policyPath: ${JSON.stringify(POLICY_PATH)}, now: ${JSON.stringify(NOW)}${extra} }`;
+  // a decision file: rate (and decide and status, through the same read of the decision files)
+  const t1 = tmp();
+  run(req({ taskId: 'r17-6' }), { traceDir: t1 });
+  fifo(join(t1, 'decisions', 'r17-6-1.json'));
+  assert.equal(ends(call(`r.rate(${opts(t1)})`), 'rate'), 'refused 4 decision file r17-6-1.json cannot be read (not a regular file)');
+  assert.ok(!existsSync(join(t1, 'route.lock')), 'the lock is released');
+  // a dispatch's stored decision, which dispatch reads alone
+  assert.equal(ends(call(`r.dispatch('r17-6', 'cc-opus-high', ${opts(t1, `, projectStop: ${CLEAR_JSON}`)})`), 'dispatch'), 'refused 4 decision file r17-6-1.json cannot be read (not a regular file)');
+  assert.ok(!existsSync(join(t1, 'route.lock')), 'the lock is released');
+  // a calibration run's observations
+  const t2 = tmp();
+  mkdirSync(join(t2, 'calibration-1'));
+  fifo(join(t2, 'calibration-1', 'observations.json'));
+  const obs = join(t2, 'calibration-1', 'observations.json');
+  assert.equal(ends(call(`r.rate({ traceDir: ${JSON.stringify(t2)}, policyPath: ${JSON.stringify(HP2_OFF_PATH)}, now: ${JSON.stringify(NOW)} })`), 'rate'), `refused 4 calibration-1/observations.json is unreadable (not a regular file); refusing to rate (${obs})`);
+  // the policy
+  const dir = archivedPath(tmp(), 'fifo.json');
+  fifo(dir);
+  assert.match(ends(call(`r.status('r17-6', { traceDir: ${JSON.stringify(t1)}, policyPath: ${JSON.stringify(dir)} })`), 'status'), /^refused 2 cannot read policy .*fifo\.json \(not a regular file\)$/);
+  assert.ok(!existsSync(join(t1, 'route.lock')), 'the lock is released');
+  // an outcome a typed reference names (E1), resolved while the policy is loaded
+  refStore();
+  const named = join(REF_TRACE, 'outcomes', 'ref-q-3.json');
+  fifo(named);
+  try {
+    const path = withLine('cc-opus-high', 'outcome: ref-q fix@T2 accepted 2026-10-18 (trace/outcomes/ref-q-3.json)');
+    assert.match(ends(call(`r.loadPolicy(${JSON.stringify(path)})`), 'loadPolicy'), /trace\/outcomes\/ref-q-3\.json cannot be read \(not a regular file\)/);
+  } finally {
+    rmSync(named, { force: true });
+  }
+});
+
+// GPT review of #193, round 17 (R17-2): every store a command read stayed open until it ended (R16-1), the stores a
+// policy's typed references name too, so a policy citing many stores held a descriptor for each, and under a low limit
+// of open files a valid policy was refused (EMFILE). Only a store the command appends to is kept open now
+test('GPT review of #193, round 17 (R17-2): a store read for anything but an append is closed at once: a policy citing six stores holds no more descriptors than one citing one', { skip: process.platform !== 'linux' }, () => {
+  refStore();
+  const lines = [];
+  for (let i = 1; i <= 6; i += 1) {
+    cpSync(REF_TRACE, join(REF_STORE, `r17-${i}`), { recursive: true });
+    lines.push(`outcome: ref-t2 fix@T2 accepted 2026-10-18 (r17-${i}/outcomes/ref-t2-3.json)`);
+  }
+  const open = (policyPath) => {
+    // the descriptors open as status reads the trace's own ledger, after the policy and its stores were read
+    let count = null;
+    const look = (orig) => (p, ...rest) => {
+      if (count === null && String(p) === join(REF_TRACE, 'ledger.jsonl')) count = readdirSync('/proc/self/fd').length;
+      return orig(p, ...rest);
+    };
+    assert.match(withFs({ openSync: look }, () => status('ref-t2', { traceDir: REF_TRACE, policyPath })).text, /^task: ref-t2\n/);
+    assert.notEqual(count, null);
+    return count;
+  };
+  const one = open(refPolicy((p) => { profileOf(p, 'cc-opus-high').evidence.push(lines[0]); }));
+  const six = open(refPolicy((p) => { profileOf(p, 'cc-opus-high').evidence.push(...lines); }));
+  assert.equal(six, one, 'no descriptor held for a store read for the policy');
 });
 
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,

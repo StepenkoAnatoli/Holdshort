@@ -114,16 +114,21 @@ process appends between that read-back and the cut is cut with it, as `node:fs` 
 file is created, by an exclusive create, only when the run read none, and is then this run's new one, removed again even
 when nothing reached it; one the run read is opened without creating one, so a link that leads nowhere fails the append
 rather than begin a file where it points. The descriptor must hold a regular file, the one the run read (a link put at
-the path to that same file still is; the file the run read stays open until the command ends, so a file made at the path
-after it was removed cannot take its inode number), and what it holds, read through the descriptor as far as one byte
+the path to that same file still is; a store the command appends to stays open from its read until the command ends, so a
+file made at the path after it was removed cannot take its inode number, and one read for anything else is closed at
+once), and what it holds, read through the descriptor as far as one byte
 past what the run read, must be byte for byte what the run read before it built the line: a ledger or `usage.jsonl`
 another process changed, replaced (by another file, even one with the same bytes, or by a FIFO or a device), removed or
 created between that read and the append (a git checkout of the committed trace) is not appended to and is left as it
-is (exit 4, nothing recorded); a change between that comparison and the write is not seen. The ledger, `usage.jsonl` and
-the lock are themselves read through a descriptor opened without blocking, and only when it holds a regular file, so a
-FIFO, a socket or a device put at the path, before the read or as it is made, is never read; each is read as far as the
-size it had when it was opened, and an undo's read-back as far as one byte past the file with the whole line, so no read
-goes on while another process keeps writing to the file.
+is (exit 4, nothing recorded); a change between that comparison and the write is not seen. The ledger, `usage.jsonl`, the
+lock and every other file read while the lock is held (the policy, the decision files, a calibration run's
+observations, an Outcome a typed reference names) are read through a descriptor opened without blocking, and only when
+it holds a regular file, so a FIFO, a socket or a device put at the path, before the read or as it is made, is never
+read and never holds the lock; each is read as far as the size it had when it was opened, and an undo's read-back as far
+as one byte past the file with the whole line, so no read goes on while another process keeps writing to the file. A
+digest of one of them (`rate`'s `ledger-sha256` and `usage-sha256`, a decision's `policy-sha256`) is of the bytes that
+read took, never of a second read. A request, an Outcome or a usage reading named on the command line is read before
+the lock is taken, as given (a pipe, as from `<(...)`, is read whole).
 The file is then read back through the descriptor, and is called restored only when it is byte for byte what
 it held and the path still names it, or, for a file this run created, when nothing stands at the path; only then is the
 decision or Outcome file written with that line removed again, so no file stands without its ledger line and the same
