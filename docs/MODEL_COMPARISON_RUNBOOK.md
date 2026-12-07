@@ -212,12 +212,24 @@ the transport):
 
 - the model is a namespaced id with no `:` variant (`:floor`, `:nitro` and
   `:free` change which endpoints may serve), and not an `openrouter/...` router;
-- `route.only` is a **base** provider slug equal to the model's namespace: the
-  maker serves it, never a cloud reseller or quantized host. A base slug never
-  matches the maker's tier endpoints (`openai/flex`, `openai/fast`,
-  `.../ultrafast`), and a slug with a `/` segment refuses;
+- `route.only` is a **base** provider slug equal to the maker's own slug: the
+  maker serves it, never a cloud reseller or quantized host. The maker's slug is
+  the model's namespace, except for xAI, whose models are `x-ai/...` and whose
+  endpoints are tagged `xai` (`comparison_manifest.OPENROUTER_MAKER_SLUGS`);
+  `x-ai/grok-4.20` therefore pins `xai`, and `xai` is accepted for no other
+  namespace; `xai` is reserved as that alias, so a model id in an `xai/...`
+  namespace refuses (route, transport and price sheet). A base slug never matches the maker's tier endpoints
+  (`openai/flex`, `openai/fast`, `xai/priority`, `.../ultrafast`), and a slug
+  with a `/` segment refuses. A base slug does reach the maker's non-tier
+  variants (`xai/zdr`): the price sheet accepts one only when it is the same
+  provider and model, unquantized, at a `pricing` object equal to the standard
+  endpoint's, and lists it in the row's `sibling_endpoints`. The request pins
+  the provider and its standard tier, not one endpoint: OpenRouter may serve it
+  from the standard endpoint or such a sibling, and the response's router
+  metadata names the provider, not which of its endpoints served;
 - `route.observed_models` is the requested id and the endpoint's dated id
-  (`openai/gpt-6-luna-20260922`), which must be the price row's
+  (`openai/gpt-6-luna-20260922`), both in the model's namespace (`x-ai/...`
+  for Grok, not the `xai` slug); the dated id must be the price row's
   `endpoint_model`; the row must name the same slug and provider name at the
   standard tier.
 
@@ -484,7 +496,16 @@ authorization in the private directory
 (`<private-dir>/authorization-ledgers/<provider>-<digest>.jsonl`, keyed by
 provider, manifest digest and `approved_at`). Before each call it reserves one
 call and the call's worst-case dollars under a file lock, with a fresh nonce;
-afterwards it settles the observed cost under that nonce. Every reservation
+afterwards it settles the observed cost under that nonce. The record it charges
+is read again just before the reservation and checked against the time then,
+and that same record is checked against the clock once more inside the ledger
+lock, before the reservation is written: a replacement that still qualifies is
+the one charged, and a record that no longer passes at that read (changed,
+unqualified or expired), or that expires while the ledger is awaited, refuses
+the cell with nothing sent. The file is not read again inside the lock: a
+record revoked after that read, while the ledger is awaited or once the
+reservation is written, still lets this cell be sent and refuses the next one.
+Every reservation
 counts: one settled by its own nonce counts the settlement, and any other (a
 crash, a kill) stays charged in full, so a cell re-sent after its run directory
 was deleted is charged again. A new allowance is a new record with a new
