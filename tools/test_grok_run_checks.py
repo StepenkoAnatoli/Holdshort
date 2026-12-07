@@ -481,6 +481,52 @@ class WatchdogExit(Base):
         self.assertNotEqual(a, b)
         self.assertTrue(Path(a).exists() and Path(b).exists(), "a later run does not delete an earlier run's log")
 
+    # Two invocations started at the same moment on the same workspace, each in its own process and with its own state
+    # directory. The fake supervise() records when its check starts and ends in a shared file outside the workspace.
+    CONCURRENT_ROUTE = ("import os, time\nfrom pathlib import Path\n"
+                        "def supervise(command, task_id, state, timeout=30):\n"
+                        "    with open({spans!r}, 'a') as fh:\n"
+                        "        fh.write('start %d %r\\n' % (os.getpid(), time.monotonic()))\n"
+                        "    time.sleep(1.5)\n"
+                        "    with open({spans!r}, 'a') as fh:\n"
+                        "        fh.write('end %d %r\\n' % (os.getpid(), time.monotonic()))\n"
+                        "    return 0\n")
+    DRIVER = ("import importlib.util, sys\nfrom pathlib import Path\n"
+              "spec = importlib.util.spec_from_file_location('rc_driver', sys.argv[1])\n"
+              "rc = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(rc)\n"
+              "rc.HERE = Path(sys.argv[2])\nsys.argv = ['run_checks.py', *sys.argv[3:]]\nsys.exit(rc.main())\n")
+
+    def test_w5_two_concurrent_invocations_never_run_checks_in_one_workspace_at_once(self):
+        # GPT on 7eea0ea: run-specific watchdog state also made the watchdog's lock run-specific, so two invocations
+        # could run the same check at the same time against one writable workspace
+        spans = self.dir / "spans.txt"
+        fake = self.dir / "fakehost-concurrent"
+        fake.mkdir()
+        (fake / "route.py").write_text(self.CONCURRENT_ROUTE.format(spans=str(spans)), encoding="utf-8")
+        (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n", encoding="utf-8")
+        brief = self.brief("python3 -m unittest discover -s tests")
+        procs = [subprocess.Popen([sys.executable, "-c", self.DRIVER, str(RUN_CHECKS), str(fake), "--brief", str(brief),
+                                   "--state-dir", str(self.dir / f"state-{n}")], stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) for n in (1, 2)]
+        results = [(p.wait(timeout=60), *p.communicate()) for p in procs]
+        events = [line.split() for line in spans.read_text().splitlines()] if spans.exists() else []
+        live, overlapped = set(), False
+        for kind, pid, _ in sorted(events, key=lambda e: float(e[2])):
+            if kind == "start":
+                overlapped |= bool(live)
+                live.add(pid)
+            else:
+                live.discard(pid)
+        self.assertFalse(overlapped, f"two invocations ran a check in one workspace at once: {events}")
+        # one ran its check (exit 1 here: the fake route writes no log, so it is no-log); the other was refused before
+        # running anything
+        self.assertEqual(sorted(r[0] == 2 for r in results), [False, True], results)
+        self.assertEqual(sum(e[0] == "start" for e in events), 1, events)
+        for code, out, err in results:
+            if code == 2:
+                self.assertIn("workspace", err)
+                self.assertNotIn("check 1:", out)
+
 
 @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available (run_checks.py runs no check without it)")
 class AdvisoryLimit(Base):

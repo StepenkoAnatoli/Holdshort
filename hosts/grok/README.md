@@ -248,7 +248,11 @@ opt-in OpenRouter real mode described below.
       id: its logs are `check-N-<run id>.log` and its watchdog state
       `check-N-<run id>-watchdog.json`, and each log's header names the run
       id, which the judge requires. So runs sharing a state directory never
-      read each other's evidence. The record carries `run-id`. Logs are
+      read each other's evidence. The record carries `run-id`. For the
+      whole invocation it holds an exclusive `flock` on the workspace
+      directory itself, whatever the state directory, so two invocations
+      never run checks in one workspace at once: the second is refused
+      (exit 2) before any check runs, rather than queued. Logs are
       created `O_EXCL|O_NOFOLLOW`, and the outcome file is written without
       following a symlink.
     - **The outcome record.** `--outcome-out` writes a spec-v2 §10.3

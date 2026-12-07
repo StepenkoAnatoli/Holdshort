@@ -36,8 +36,10 @@ advisory-pass but host_watchdog did not exit 0; the record keeps watchdog-exit a
 classified before a runner error. The child exits 0 once its log is written, so a verdict never spends a
 host_watchdog repair. Each invocation draws a run id: its logs (check-N-<run id>.log) and watchdog state
 (check-N-<run id>-watchdog.json) are its own, and judge() reads a log only when its header names that run id, so
-runs sharing a state directory never read each other's evidence. Logs are created O_EXCL|O_NOFOLLOW, and the state
-directory and outcome file must be outside the workspace (exit 2).
+runs sharing a state directory never read each other's evidence. For the whole invocation it holds an exclusive
+flock on the workspace directory itself, whatever the state directory: a second invocation on the same workspace is
+refused (exit 2) before any check runs. Logs are created O_EXCL|O_NOFOLLOW, and the state directory and outcome file
+must be outside the workspace (exit 2).
 --outcome-out writes a spec-v2 §10.3 outcome record. It is never "accepted": "partial" with the additive
 "verification" field "advisory" when every check passed, "verification-failed" ("failed") when any failed or was
 tampered with, otherwise "partial" ("unverified"). It needs --actual-spend, the dispatch's settled cost (§10.3
@@ -58,6 +60,11 @@ import secrets
 import shlex
 import sys
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # no flock (Windows): no bubblewrap there either, so no check ever runs
+    fcntl = None
 
 HERE = Path(__file__).resolve().parent
 CHECK_TIMEOUT_S = 110      # wall clock per check inside the sandbox (the watchdog's own timeout is the outer bound)
@@ -283,6 +290,22 @@ def _not_run(c: dict) -> dict:
             "tests-ran": None, "watchdog-exit": None, "status": "not-run"}
 
 
+def _lock_workspace(ws: Path) -> int | None:
+    """Hold an exclusive flock on the workspace directory itself for the whole invocation; None when another invocation
+    holds it. The lock does not depend on the state directory, the run id or host_watchdog's run-specific state, so two
+    invocations on one workspace never run checks in it at the same time (GPT on 7eea0ea). Non-blocking: the second is
+    refused (exit 2) rather than queued, so nothing waits without a bound. -1: no flock on this platform."""
+    if fcntl is None:
+        return -1
+    fd = os.open(ws, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))  # not inheritable: the checks never hold it
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
 def main() -> int:
     if sys.argv[1:2] == ["--child"]:
         return child(sys.argv[2:])
@@ -318,6 +341,20 @@ def main() -> int:
         if path is not None and (path == ws or path.is_relative_to(ws)):
             print(f"refusing: {what} {path} is inside the workspace {ws}; keep evidence outside it", file=sys.stderr)
             return 2
+    lock = _lock_workspace(ws)
+    if lock is None:
+        print(f"refusing: another run_checks.py invocation is running checks in the workspace {ws}; run them one at a "
+              f"time", file=sys.stderr)
+        return 2
+    try:
+        return _run(a, brief, dec, out, route)
+    finally:
+        if lock >= 0:
+            os.close(lock)
+
+
+def _run(a, brief: dict, dec: dict, out: Path | None, route) -> int:
+    """Run every check of the brief, with the workspace lock held (main)."""
     a.state_dir.mkdir(parents=True, exist_ok=True)
     os.chdir(brief["workspace"])
     ready, why = _sandbox().sandbox_status()
