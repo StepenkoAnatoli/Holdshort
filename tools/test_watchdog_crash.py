@@ -449,6 +449,19 @@ After GPT's thirty-second review of #179 (test code only):
   - the runner's and the case's /proc owner is required to be root at any uid, never exempted by geteuid(): a policy
     that answered geteuid() with a made-up 0, as well as both prctl calls, made a uid-1000 runner skip the owner
     check, a child traced it, and B3 passed. As root the owner is root either way, so the check holds and says nothing
+
+After the break test of #179 at 4c109ee (its contract probes on that delta; test code only):
+  - B3's scan requires its child's own record in the /proc listing (the child is not reaped until the scans are done):
+    an outer policy that answered getdents64 with 0 emptied the listing without an error, and B3 passed with a process
+    left in the control's session (H2)
+  - the /proc owner is read through /proc/self, not getpid(): with getpid answered 1, as well as both prctl calls, the
+    runner read pid 1's entries, a child traced it, and B3 passed (H3)
+  - the cleanup's `true` commands get none of case()'s pipes: a `true` planted first on PATH handed case()'s stdout to
+    a process outside the session, which wrote a passing result line, and B3 passed with its filter made not to trap
+    (H4)
+  - comments state three more limits: a tracer attached before B3 makes the runner non-dumpable is the host's ptrace
+    policy's (H6); a run whose uid can have a root service start processes trusts its children (H5); in a user
+    namespace that does not map root, B3 skips, or fails with HOLDSHORT_REQUIRE_SECCOMP=1 (H1)
 """
 from __future__ import annotations
 
