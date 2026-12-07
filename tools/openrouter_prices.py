@@ -40,8 +40,9 @@ keeps exactly that provider's **standard** endpoint:
     recognized additive fee (`request`, `image`, `image_output`, `audio`,
     `input_audio_cache`, `internal_reasoning`, `web_search`) at zero: the row
     prices no such fee, and an unknown key refuses whatever its value. A
-    nonzero `web_search` price refuses too: OpenRouter documents no per-request
-    way to turn web search off against an account or workspace default;
+    nonzero `web_search` price refuses too: the request disables the web plugin
+    per request, but an administrator-enforced plugin default ("Prevent
+    overrides") blocks that, so the row cannot rely on it (fail closed);
   * refused when a listed cache-read rate exceeds the lowest input rate the row
     charges at any prompt length (cache reads are charged at the input rate);
   * refused when the listing names another model, the endpoint carries a
@@ -201,9 +202,11 @@ MODELED_RATES = {"prompt", "completion", "input_cache_write", "input_cache_read"
 # Additive per-unit fees OpenRouter lists beside the token rates (per request, image, generated image, audio, cached
 # audio input, reasoning token, web search). The row prices none of them, so each is accepted only at zero. Any other
 # key, and any condition other than an override's own (utc_days, utc_start, utc_end; min_prompt_tokens), refuses
-# whatever its value: zero can be a meaningful condition. A nonzero web_search price refuses too: the request sends no
-# plugins, tools or web_search_options, but OpenRouter documents no per-request way to turn web search off against an
-# account or workspace default, so a search the request did not ask for could still be billed.
+# whatever its value: zero can be a meaningful condition. A nonzero web_search price refuses too: every request
+# disables the web plugin (`{"id": "web", "enabled": false}`, OpenRouter's documented per-request disable of a default
+# plugin), but an administrator-enforced default ("Prevent overrides") cannot be overridden by a request, so a search
+# the request did not ask for could still be billed. The row fails closed; the authorization's plugin statement and
+# the runner's over-list settlement cover the zero-fee case.
 ADDITIVE_FEES = {"request", "image", "image_output", "audio", "input_audio_cache", "internal_reasoning", "web_search"}
 
 

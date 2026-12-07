@@ -217,18 +217,32 @@ not restate a listed cache-write price, a recognized additive fee (`request`,
 `web_search`) that is not zero, any other pricing field or condition besides the input,
 output, cache-write and cache-read rates and the window or long-context
 conditions whatever its value, and a cache-read rate above the row's lowest input
-rate. A nonzero `web_search` price refuses although the request is a fixed key
-set with no plugins, tools or web search and a search variant such as `:online`
-is no model id: OpenRouter documents no per-request way to turn web search off
-against an account or workspace default, so a search the request did not ask
-for could still be billed. xAI's listing (read 2026-12-06) lists one, so Grok
-cannot be priced until the owner decides otherwise. A reply that shows a tool or
-search anyway (an output item other than a message or
+rate. Every OpenRouter request disables the web plugin with
+`plugins: [{"id": "web", "enabled": false}]`, OpenRouter's documented
+per-request disable of a default plugin; it carries no tools or
+`web_search_options`, and a search variant such as `:online` is no model id. An
+administrator-enforced plugin default ("Prevent overrides" in OpenRouter's
+Plugins settings) blocks that disable, and no API reads those settings, so:
+
+- a nonzero `web_search` price still refuses (fail closed). xAI's listing (read
+  2026-12-06) lists one, so Grok cannot be priced until the owner decides
+  otherwise;
+- the OpenRouter authorization record must carry
+  `no_enforced_plugin_defaults_at`: the instant the owner checked the account's
+  and organization's Plugins settings and found no plugin with "Prevent
+  overrides" on. It must fall between `approved_at` and now; without it no
+  OpenRouter cell is sent. Another provider's record may not carry it;
+- a cell whose provider-reported `usage.cost` is above its list-rate charge by
+  more than rounding ($0.000001 plus one part in a million) settles at the
+  reported figure (spend basis `provider-reported-over-list`, cost check
+  `over-list`), is kept unscored, and stops the profile, so the ledger never
+  understates.
+
+A reply that shows a tool or search anyway (an output item other than a message or
 reasoning, or a nonzero web-search or server-tool counter in `usage`, such as
 the documented `usage.server_tool_use_details.web_search_requests`) is an
-identity mismatch: kept, unscored, and the profile stops. The runner prices
-OpenRouter spend at list rates, so the search fee of that one call would not be
-in the ledger's figure; `provider_reported_cost_usd` records it. With no cache-write price listed, each window's and the long-context
+identity mismatch: kept, unscored, and the profile stops; a reported cost above
+the list charge settles at the reported figure, as above. With no cache-write price listed, each window's and the long-context
 override's write rate is the one it restates, else its own input rate, and the
 row takes the dearest. Worst case
 (`comparison_runner._reservation_usd` at the longest run id): luna $0.16,

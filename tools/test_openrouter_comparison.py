@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -108,7 +109,7 @@ def or_doc(text=PERFECT, *, model="openai/gpt-6-luna", provider="OpenAI", select
     doc = openai_doc(text, model=model, status=status, usage=usage)
     doc["id"] = "gen-1794950717-synthetic"
     if usage == "default":
-        doc["usage"].update(cost=0.0042, is_byok=False)
+        doc["usage"].update(cost=0.001, is_byok=False)
     if provider is not None:
         doc["provider"] = provider
     if tier is not None:
@@ -260,7 +261,8 @@ class OpenRouterRequest(Temp):
             "model": "openai/gpt-6-luna", "input": "prompt text", "max_output_tokens": 2000, "store": False,
             "reasoning": {"effort": "low"}, "service_tier": "default",
             "provider": {"only": ["openai"], "allow_fallbacks": False, "require_parameters": True,
-                         "data_collection": "deny"}})
+                         "data_collection": "deny"},
+            "plugins": [{"id": "web", "enabled": False}]})
         headers = request["headers"]
         self.assertEqual(headers["authorization"], "Bearer test-openrouter")
         self.assertEqual(headers.get("x-openrouter-metadata"), "enabled")
@@ -313,7 +315,10 @@ class OpenRouterRequest(Temp):
         self.assertIn("web_search", op.ADDITIVE_FEES)
         transport, http = self.call()
         transport("prompt text")
-        self.assertFalse({"plugins", "tools", "web_search_options", "tool_choice"} & set(http.requests[0]["body"]))
+        body = http.requests[0]["body"]
+        self.assertFalse({"tools", "web_search_options", "tool_choice"} & set(body))
+        # the documented per-request disable of a default web plugin, on every request
+        self.assertEqual(body["plugins"], [{"id": "web", "enabled": False}])
         for extra in ({"plugins": [{"id": "web"}]}, {"tools": [{"type": "web_search"}]},
                       {"web_search_options": {}}):
             with self.assertRaises(ct.TransportFailure, msg=str(extra)) as caught:
@@ -336,7 +341,7 @@ class OpenRouterRequest(Temp):
         doc["usage"]["input_tokens_details"]["cache_write_tokens"] = 8000
         transport, _ = self.call(lambda body: doc)
         result = transport("p")
-        self.assertEqual(result.usage_extra, {"cache_write_input_tokens": 8000, "provider_reported_cost_usd": 0.0042})
+        self.assertEqual(result.usage_extra, {"cache_write_input_tokens": 8000, "provider_reported_cost_usd": 0.001})
         self.assertEqual(result.fingerprint["response_id"], "gen-1794950717-synthetic")
         self.assertEqual(result.fingerprint["service_tier"], "default")
 
@@ -486,9 +491,76 @@ class OpenRouterRun(Temp):
         self.assertTrue(all(c["status"] == "completed" and c["reason_code"] is None for c in cells), cells[0])
         self.assertEqual({c["identity_source"] for c in cells}, {"gateway"})
         self.assertEqual({c["identity_check"] for c in cells}, {"exact"})
-        self.assertEqual({c["provider_reported_cost_usd"] for c in cells}, {0.0042})
+        self.assertEqual({c["provider_reported_cost_usd"] for c in cells}, {0.001})
         self.assertEqual(len(fx.http["openrouter"].requests), 20)
         self.assertTrue(all(r["url"] == ct.OPENROUTER_ENDPOINT for r in fx.http["openrouter"].requests))
+
+    def test_a_reported_cost_above_the_list_charge_settles_at_it_and_stops_the_profile(self):
+        """A charge the row does not bound (a plugin an administrator enforces, say) shows as usage.cost above the
+        list-rate charge: the ledger settles at the reported figure and the profile stops (GPT round 4 of #195)."""
+        def respond(body):
+            doc = or_doc(model=body["model"])
+            doc["usage"]["cost"] = 0.00825  # list: 9000 x 0.1 + 700 x 0.5 per Mtok = $0.00125; plus $0.007 of search
+            return doc
+        fx = build(self, profiles=[or_profile()], respond=respond)
+        fx.runner().run()
+        cells = fx.cells()
+        sent = [c for c in cells if c["sent"]]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["spend"]["usd"], 0.00825)
+        self.assertEqual(sent[0]["spend"]["basis"], "provider-reported-over-list")
+        self.assertEqual(sent[0]["provider_cost_check"], "over-list")
+        self.assertEqual(sent[0]["reason_code"], "provider-cost-over-list")
+        self.assertIsNone(sent[0]["score"])
+        refused = [c for c in cells if not c["sent"]]
+        self.assertTrue(refused and all(c["reason_code"] == "profile-stopped" for c in refused))
+        self.assertIn("above its list-rate charge", refused[0]["reason"])
+
+    def test_a_reported_cost_within_rounding_of_the_list_charge_is_ordinary(self):
+        def respond(body):
+            doc = or_doc(model=body["model"])
+            doc["usage"]["cost"] = 0.00125 + 5e-7  # within the tolerance of the $0.00125 list charge
+            return doc
+        fx = build(self, profiles=[or_profile()], respond=respond)
+        fx.runner().run()
+        cells = fx.cells()
+        self.assertTrue(all(c["status"] == "completed" and c["reason_code"] is None for c in cells), cells[0])
+        self.assertEqual({c["spend"]["basis"] for c in cells}, {"observed"})
+        self.assertEqual({c["provider_cost_check"] for c in cells}, {None})
+
+    def test_a_live_openrouter_cell_needs_the_plugin_attestation(self):
+        """The owner states in the authorization record that no administrator-enforced plugin default applies, since
+        that would override the request's disable and the code cannot read account settings (GPT round 4 of #195)."""
+        fx = build(self, profiles=[or_profile()])
+        fx.write_record("openrouter", **{ct.ENFORCED_PLUGINS_FIELD: None})
+        record = json.loads((fx.auth_dir / "openrouter.json").read_text(encoding="utf-8"))
+        del record[ct.ENFORCED_PLUGINS_FIELD]
+        (fx.auth_dir / "openrouter.json").write_text(json.dumps(record), encoding="utf-8")
+        fx.runner().run()
+        cells = fx.cells()
+        self.assertFalse(any(c["sent"] for c in cells))
+        self.assertIn(ct.ENFORCED_PLUGINS_FIELD, cells[0]["reason"])
+
+    def test_the_plugin_attestation_is_an_instant_within_the_authorization(self):
+        fx = build(self, profiles=[or_profile()])
+        record = json.loads((fx.auth_dir / "openrouter.json").read_text(encoding="utf-8"))
+        now = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
+        kwargs = dict(manifest_sha256=fx.manifest["manifest_sha256"], profile_id="or-luna", endpoint=None, now=now)
+        field = ct.ENFORCED_PLUGINS_FIELD
+        ct.guard_authorization("openrouter", {**record, field: "2026-06-01T00:00:00Z"}, **kwargs)
+        ct.guard_authorization("openrouter", {**record, field: "2026-01-01T00:00:00Z"}, **kwargs)  # = approved_at
+        missing = {k: v for k, v in record.items() if k != field}
+        for bad in (missing, {**record, field: None}, {**record, field: True}, {**record, field: "yes"},
+                    {**record, field: "2026-12-08T00:00:00Z"},      # after now
+                    {**record, field: "2025-12-31T23:59:59Z"}):     # before the authorization's approved_at
+            with self.assertRaises(ct.TransportFailure, msg=str(bad.get(field, "missing"))) as caught:
+                ct.guard_authorization("openrouter", bad, **kwargs)
+            self.assertEqual(caught.exception.reason, "authorization")
+            self.assertIn(field, str(caught.exception))
+        # the statement is OpenRouter's alone: another provider's record may not carry it
+        other = json.loads(json.dumps({**record, "provider": "openai", "endpoint": ct.ENDPOINTS["openai"]}))
+        with self.assertRaisesRegex(ct.TransportFailure, field):
+            ct.guard_authorization("openai", other, **kwargs)
 
     def test_the_report_and_the_runner_price_long_context_writes_alike(self):
         sheet = copy.deepcopy(SHEET)
@@ -661,9 +733,9 @@ class PriceSheet(unittest.TestCase):
                 op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")
 
     def test_xai_is_priced_from_its_own_endpoint_with_its_identical_zdr_sibling(self):
-        """The listing as read lists a nonzero web_search price. OpenRouter documents no per-request way to turn web search
-        off against an account or workspace default, so the row cannot bound it and the listing refuses (GPT round 3 of
-        #195); Grok stays unpriceable until the owner decides otherwise. The rest of the shape is checked on a copy whose
+        """The listing as read lists a nonzero web_search price. The request disables the web plugin, but an
+        administrator-enforced default blocks that per-request disable, so the row cannot bound it and the listing
+        refuses (GPT rounds 3-4 of #195); Grok stays unpriceable until the owner decides otherwise. The rest of the shape is checked on a copy whose
         web_search price is zero (synthetic: it does not claim xAI lists that)."""
         with self.assertRaisesRegex(op.PriceSheetError, "'web_search' fee of '0.005'"):
             op.row_from_endpoints(xai_endpoints_doc(), "x-ai/grok-4.20", "xai")

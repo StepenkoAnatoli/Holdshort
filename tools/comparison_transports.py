@@ -121,7 +121,13 @@ AUTH_FIELDS = {"schema_version", "provider", "status", "endpoint", "manifest_sha
 # (held-out) task set because it does not train on API inputs. Its only value is "approved".
 PRIVATE_SETS_FIELD = "private_task_sets"
 PRIVATE_SETS_APPROVED = "approved"
-OPTIONAL_AUTH_FIELDS = {PRIVATE_SETS_FIELD}
+# Required on an OpenRouter record, refused on any other: the instant at which the owner checked OpenRouter's Plugins
+# settings (account and organization) and found no plugin default with "Prevent overrides" on. Every request disables
+# the web plugin (`plugins: [{"id": "web", "enabled": false}]`, the documented per-request disable), but an enforced
+# default cannot be overridden by a request, and no API reads those settings, so only the owner can state it. It must
+# fall inside the authorization (approved_at <= it <= now).
+ENFORCED_PLUGINS_FIELD = "no_enforced_plugin_defaults_at"
+OPTIONAL_AUTH_FIELDS = {PRIVATE_SETS_FIELD, ENFORCED_PLUGINS_FIELD}
 COUNTERS = ua.COUNTER_FIELDS
 
 
@@ -297,6 +303,16 @@ def guard_authorization(provider: str, record, *, manifest_sha256: str, profile_
     expires = _instant(record["expires_at"], "expires_at")
     if not approved <= now < expires:
         refuse(f"comparison authorization for {provider} is not current (approved_at <= now < expires_at)")
+    if provider == "openrouter":
+        if ENFORCED_PLUGINS_FIELD not in record:
+            refuse(f"OpenRouter comparison authorization must carry {ENFORCED_PLUGINS_FIELD}: the instant the owner "
+                   "found no plugin default with \"Prevent overrides\" on (an enforced default cannot be disabled by "
+                   "the request)")
+        checked = _instant(record[ENFORCED_PLUGINS_FIELD], ENFORCED_PLUGINS_FIELD)
+        if not approved <= checked <= now:
+            refuse(f"comparison authorization {ENFORCED_PLUGINS_FIELD} must fall between approved_at and now")
+    elif ENFORCED_PLUGINS_FIELD in record:
+        refuse(f"{ENFORCED_PLUGINS_FIELD} is an OpenRouter statement; a {provider} record may not carry it")
     if private_task_set and not private_sets_approved(record):
         raise TransportFailure(private_egress_message(provider), reason="private-egress", sent=False,
                                status="refused")
@@ -634,6 +650,9 @@ def openrouter_payload(model: str, prompt: str, settings: dict, route: dict, *, 
                            "data_collection": "deny"}
     if private_task_set:
         payload["provider"]["zdr"] = True
+    # the documented per-request disable of a default web plugin (docs/guides/features/plugins, "Disabling a default
+    # plugin"); an administrator-enforced default overrides it, which the authorization's ENFORCED_PLUGINS_FIELD rules out
+    payload["plugins"] = [{"id": "web", "enabled": False}]
     return payload
 
 

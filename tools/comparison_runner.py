@@ -135,7 +135,12 @@ PROVIDER_FIELDS = {"observed_model": "whole", "reason": "per-word", "response_fi
                    "settings_echo": "whole"}
 _TOKEN_RUN = re.compile(r"[A-Za-z0-9_.:/+@-]+")
 # a router cell's provider-cost check: `ok`, or one of these, which stop the profile (Fable review S2-1, S3-1)
-ROUTER_COST_STOPS = {"unknown": "provider-cost-unknown", "over-ceiling": "provider-cost-over-ceiling"}
+ROUTER_COST_STOPS = {"unknown": "provider-cost-unknown", "over-ceiling": "provider-cost-over-ceiling",
+                     "over-list": "provider-cost-over-list"}
+# A priced OpenRouter cell whose reported usage.cost exceeds its list-rate charge by more than this (absolute USD plus a
+# relative share, for rounding) was billed for something the row does not bound: it settles at the reported figure.
+OVER_LIST_TOLERANCE_USD = 1e-6
+OVER_LIST_TOLERANCE_RELATIVE = 1e-6
 # who asserts the observed model id: Arena's `model` is the gateway's report, not the serving provider's
 IDENTITY_SOURCE = {"arena": "gateway", "openai": "provider", "anthropic": "provider", "gemini": "provider",
                    "local": "provider", "openrouter": "gateway"}
@@ -634,6 +639,12 @@ def _reservation_usd(row, input_bound, output_bound):
     return _usd(row, input_bound, output_bound, written)
 
 
+def over_list(reported, charged) -> bool:
+    """Whether a provider-reported cost exceeds the list-rate charge by more than rounding."""
+    return (reported is not None and charged is not None
+            and reported > charged * (1 + OVER_LIST_TOLERANCE_RELATIVE) + OVER_LIST_TOLERANCE_USD)
+
+
 def router_cost(reported, ceiling, in_t, out_t) -> tuple:
     """(usable cost or None, check) for a sent router cell: `unknown` when the report is absent or malformed, or is
     0 while the tokens are nonzero or unknown; `over-ceiling` when it exceeds the declared per-call ceiling; else
@@ -1034,6 +1045,12 @@ class Runner:
                       "output_tokens": reservation["output_tokens"] if out_t is None else out_t,
                       "usd": reported, "basis": "provider-reported"}
                      if reported is not None else {**reservation, "basis": "reservation-kept-usage-unknown"})
+        if (self.live and sent and profile["provider"] == "openrouter" and not cm.is_router(profile)
+                and over_list(extra["provider_reported_cost_usd"], spend.get("usd"))):
+            # billed above what the row bounds (a plugin the account enforces, say): the ledger never understates,
+            # and the profile stops
+            spend = {**spend, "usd": extra["provider_reported_cost_usd"], "basis": "provider-reported-over-list"}
+            cost_check = "over-list"
         if not sent:
             spend = {"input_tokens": 0, "output_tokens": 0, "usd": 0.0, "basis": "not-sent"}
         common = dict(sent=sent, attribution=record, prompt_sha256=prompt_sha, raw_sha256=raw_sha, spend=spend,
@@ -1046,6 +1063,11 @@ class Runner:
                       provider_reported_cost_usd=extra["provider_reported_cost_usd"],
                       response_fingerprint=getattr(outcome, "fingerprint", None) if sent else None,
                       provider_cost_check=cost_check)
+        if result and cost_check == "over-list":
+            return self._end(base, "completed", ROUTER_COST_STOPS[cost_check],
+                             f"the provider-reported cost ${spend['usd']:.6f} is above the list-rate charge, so it is "
+                             "settled at the reported figure; the answer is kept privately, not scored, and the "
+                             "profile stops", score=None, **common)
         if result and cost_check in ROUTER_COST_STOPS:
             return self._end(base, "completed", ROUTER_COST_STOPS[cost_check],
                              "the router's provider-reported cost is "
@@ -1158,6 +1180,10 @@ class Runner:
     def _profile_stop_reason(profile_id: str, stopped: dict) -> str:
         if stopped.get("identity_check") == "mismatch":
             why = "answered as a model, or from an endpoint, other than the requested one (identity-mismatch)"
+        elif stopped.get("provider_cost_check") == "over-list" or stopped.get("reason_code") == \
+                "provider-cost-over-list":
+            why = ("reported a cost above its list-rate charge, settled at the reported figure "
+                   "(provider-cost-over-list)")
         elif stopped.get("provider_cost_check") == "over-ceiling" or stopped.get("reason_code") == \
                 "provider-cost-over-ceiling":
             why = "reported a cost over its per-call ceiling (provider-cost-over-ceiling)"

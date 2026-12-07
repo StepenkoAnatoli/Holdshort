@@ -271,6 +271,8 @@ class Fixture:
                   "spend_allowance_usd": None if provider == "local" else 10.0, "max_calls": 100,
                   "approved_by": "synthetic-test", "approved_at": "2026-01-01T00:00:00Z",
                   "expires_at": "2099-01-01T00:00:00Z", "notes": ["synthetic test record"]}
+        if provider == "openrouter":  # the owner's statement that no administrator-enforced plugin default applies
+            record[ct.ENFORCED_PLUGINS_FIELD] = "2026-01-01T00:00:00Z"
         record.update(overrides)
         (self.auth_dir / f"{provider}.json").write_text(json.dumps(record), encoding="utf-8")
 
