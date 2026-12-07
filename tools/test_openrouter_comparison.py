@@ -6,11 +6,11 @@ in-memory fake opener, keys are short dummy strings, and the authorization
 records a live test qualifies are written to a temporary folder. What this pins:
 
   * the manifest: an `openrouter` profile names a namespaced model (no `:` routing
-    variant) and a `route` block whose provider slug is the model's own namespace
-    (first party: `openai` for GPT, `deepseek` for DeepSeek), a base slug with no
-    variant, region or tier; its price row names the same slug, provider and
-    dated endpoint model;
-  * the request: the pinned endpoint, the OpenAI Responses key set plus
+    variant) and a `route` block whose provider slug is the maker's own (first
+    party: `openai` for GPT, `deepseek` for DeepSeek, `xai` for `x-ai/...`), a
+    base slug with no variant, region or tier; its price row names the same slug,
+    provider and dated endpoint model;
+  * the request: the pinned provider, the OpenAI Responses key set plus
     `provider: {only: [slug], allow_fallbacks: false, require_parameters: true,
     data_collection: "deny"}` (and `zdr: true` for a private task set), the
     router-metadata header on and OpenRouter's response cache off;
@@ -36,6 +36,7 @@ import math
 import sys
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -67,6 +68,10 @@ DEEPSEEK_ROUTE = {"only": "deepseek", "provider_name": "DeepSeek",
                   "observed_models": ["deepseek/deepseek-v4.1-flash-1017", "deepseek/deepseek-v4.1-flash-20261017"]}
 
 
+GROK_ROUTE = {"only": "xai", "provider_name": "xAI",
+              "observed_models": ["x-ai/grok-4.20", "x-ai/grok-4.20-20260309"]}
+
+
 def or_profile(profile_id="or-luna", model="openai/gpt-6-luna", route=None, settings=None, row=None):
     return {"profile_id": profile_id, "provider": "openrouter", "model": model, "identity_status": "requested-alias",
             "adapter_profile": None, "route": copy.deepcopy(route or LUNA_ROUTE),
@@ -80,7 +85,16 @@ def deepseek_profile():
                       settings={"max_output_tokens": 2000})
 
 
+def grok_profile(route=None):
+    return or_profile("or-grok", "x-ai/grok-4.20", route or GROK_ROUTE, settings={"max_output_tokens": 2000})
+
+
 SHEET = {"revision": "openrouter-test-1", "currency": "USD", "profiles": {
+    "or-grok": {"model": "x-ai/grok-4.20", "provider_slug": "xai", "provider_name": "xAI",
+                "endpoint_model": "x-ai/grok-4.20-20260309", "service_tier": None, "quantization": "unknown",
+                "input_rate_per_mtok": 1.25, "output_rate_per_mtok": 2.5, "cache_write_rate_per_mtok": 1.25,
+                "long_context": {"threshold_input_tokens": 199999, "input_rate_per_mtok": 2.5,
+                                 "output_rate_per_mtok": 5.0}},
     "or-luna": {"model": "openai/gpt-6-luna", "provider_slug": "openai", "provider_name": "OpenAI",
                 "endpoint_model": "openai/gpt-6-luna-20260922", "service_tier": None,
                 "input_rate_per_mtok": 0.1, "output_rate_per_mtok": 0.5, "cache_write_rate_per_mtok": 0.125},
@@ -156,6 +170,33 @@ class OpenRouterManifest(Temp):
         self.refuses(or_profile(route={**LUNA_ROUTE, "only": "azure"}), "namespace")
         self.refuses(or_profile(route={**DEEPSEEK_ROUTE}, model="deepseek/deepseek-v4.1-flash-1017",
                                 settings={"max_output_tokens": 2000}, row="or-luna"), "price row")
+
+    def test_xai_models_pin_the_xai_slug(self):
+        """xAI's models are `x-ai/...` and its own endpoints are tagged `xai`: that pair, and only that pair."""
+        fx = build(self, profiles=[grok_profile(), or_profile()])
+        self.assertEqual([p["route"]["only"] for p in fx.manifest["profiles"]], ["xai", "openai"])
+        self.refuses(grok_profile({**GROK_ROUTE, "only": "x-ai"}), "provider slug of the maker of namespace 'x-ai'")
+        self.refuses(grok_profile({**GROK_ROUTE, "only": "azure"}), "'xai', the provider slug of the maker")
+        self.refuses(or_profile(route={**LUNA_ROUTE, "only": "xai"}), "the model's namespace 'openai'")
+        for observed in (["x-ai/grok-4.20", "xai/grok-4.20-20260309"], ["x-ai/grok-4.20", "openai/grok-4.20"]):
+            self.refuses(grok_profile({**GROK_ROUTE, "observed_models": observed}), "observed_models")
+        for field, value in (("provider_slug", "x-ai"), ("provider_name", "xAI Corp"),
+                             ("endpoint_model", "xai/grok-4.20-20260309")):
+            sheet = copy.deepcopy(SHEET)
+            sheet["profiles"]["or-grok"][field] = value
+            with self.assertRaisesRegex(cm.ManifestError, "price row"):
+                build(self, profiles=[grok_profile()], sheet=sheet)
+        self.assertEqual(cm.openrouter_maker_slug("x-ai"), "xai")
+        self.assertEqual([cm.openrouter_maker_slug(n) for n in ("openai", "deepseek")], ["openai", "deepseek"])
+        self.assertIsNone(cm.openrouter_maker_slug("xai"))
+
+    def test_a_reserved_slug_alias_is_no_model_namespace(self):
+        """`xai` is the slug of `x-ai/...` only: a model id in the `xai` namespace refuses, at its own slug or any
+        other, so the alias cannot pin a model the maker map does not name (GPT review of #194, F1)."""
+        for slug in ("xai", "x-ai"):
+            route = {"only": slug, "provider_name": "xAI", "observed_models": ["xai/grok-4.20"]}
+            self.refuses(or_profile("or-grok", "xai/grok-4.20", route, settings={"max_output_tokens": 2000}),
+                         "reserved")
 
     def test_a_variant_region_or_tier_slug_refuses(self):
         for slug in ("openai/flex", "openai/fast", "deepseek/fp8", "google-vertex/global", "OpenAI", ""):
@@ -261,6 +302,25 @@ class OpenRouterRequest(Temp):
         body = http.requests[0]["body"]
         self.assertEqual(body["provider"]["only"], ["deepseek"])
         self.assertNotIn("reasoning", body)
+
+    def test_grok_is_pinned_to_xai(self):
+        transport, http = self.call(model="x-ai/grok-4.20", route=GROK_ROUTE, settings={"max_output_tokens": 2000},
+                                    respond=lambda body: or_doc(model="x-ai/grok-4.20-20260309", provider="xAI",
+                                                                selected="xAI"))
+        self.assertEqual(transport("p").identity, "dated")
+        self.assertEqual(http.requests[0]["body"]["provider"]["only"], ["xai"])
+        for route in ({**GROK_ROUTE, "only": "x-ai"}, {**GROK_ROUTE, "only": "xai/zdr"}):
+            with self.assertRaises(ct.TransportFailure) as caught:
+                ct.openrouter_transport("x-ai/grok-4.20", {"max_output_tokens": 10}, route, key="k", timeout_s=5,
+                                        opener=base.NoNetwork())
+            self.assertEqual(caught.exception.reason, "route")
+        # the reserved alias as a model namespace (GPT review of #194, F1): refused before anything is sent
+        route = {"only": "xai", "provider_name": "xAI", "observed_models": ["xai/grok-4.20"]}
+        with self.assertRaises(ct.TransportFailure) as caught:
+            ct.openrouter_transport("xai/grok-4.20", {"max_output_tokens": 10}, route, key="k", timeout_s=5,
+                                    opener=base.NoNetwork())
+        self.assertEqual(caught.exception.reason, "route")
+        self.assertIn("reserved", str(caught.exception))
 
     def test_an_undeclared_setting_or_bad_route_refuses_before_sending(self):
         with self.assertRaises(ct.TransportFailure) as caught:
@@ -479,6 +539,97 @@ class OpenRouterRun(Temp):
             self.assertTrue(all(c["status"] == "refused" for c in fx.cells()), bad)
             self.assertEqual(fx.http["openrouter"].requests, [], bad)
 
+    def test_the_record_charged_is_the_record_checked(self):
+        """GPT on 64632e9, F1: the reservation re-read the authorization without checking it again, so a record
+        changed after the cell's checks was charged and the cell sent. The record the reservation charges is now
+        checked first; a changed record refuses the cell and nothing is sent."""
+        allow = {**DEEPSEEK_ROUTE, "data_collection": "allow"}
+        profile = or_profile("or-deepseek", "deepseek/deepseek-v4.1-flash-1017", allow,
+                             settings={"max_output_tokens": 2000})
+        respond = lambda body: or_doc(model=body["model"], provider="DeepSeek", selected="DeepSeek")  # noqa: E731
+        for change in ({}, {"status": "unqualified"}, {"data_collection_allowed": ["another-profile"]}):
+            fx = build(self, profiles=[profile], respond=respond)
+            fx.write_record("openrouter", data_collection_allowed=["or-deepseek"])
+            runner = fx.runner()
+            transport_for = runner._transport_for
+
+            def checked_then_changed(p, change=change, fx=fx, transport_for=transport_for):
+                fx.write_record("openrouter", **change)  # after the cell's checks, before its reservation
+                return transport_for(p)
+
+            runner._transport_for = checked_then_changed
+            runner.run()
+            self.assertEqual(fx.http["openrouter"].requests, [], change)
+            self.assertTrue(all(c["status"] == "refused" and not c["sent"] for c in fx.cells()), change)
+            self.assertIn("authorization", " ".join(c["reason"] or "" for c in fx.cells()), change)
+
+    def test_a_record_that_expires_before_the_reservation_is_not_charged(self):
+        """GPT on 90c911a, F1: the reservation's check reused the time taken at the cell's start, so a record that
+        expired while the cell was prepared was still charged and the cell sent. The reservation now checks the
+        record against the clock read at that moment: one unsent refusal, no reservation, no request."""
+        allow = {**DEEPSEEK_ROUTE, "data_collection": "allow"}
+        profile = or_profile("or-deepseek", "deepseek/deepseek-v4.1-flash-1017", allow,
+                             settings={"max_output_tokens": 2000})
+        respond = lambda body: or_doc(model=body["model"], provider="DeepSeek", selected="DeepSeek")  # noqa: E731
+        fx = build(self, profiles=[profile], respond=respond)
+        clock = base.Clock()
+        expires = clock.now + timedelta(minutes=30)
+        fx.write_record("openrouter", data_collection_allowed=["or-deepseek"],
+                        expires_at=expires.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        runner = fx.runner(clock=clock)
+        transport_for = runner._transport_for
+
+        def checked_then_late(p):
+            clock.now = expires + timedelta(minutes=1)  # the cell's checks passed; preparing it outlived the record
+            return transport_for(p)
+
+        runner._transport_for = checked_then_late
+        runner.run()
+        self.assertEqual(fx.http["openrouter"].requests, [])
+        cells = fx.cells()
+        self.assertTrue(all(c["status"] == "refused" and not c["sent"] for c in cells), cells)
+        self.assertIn("not current", " ".join(c["reason"] or "" for c in cells))
+        # the file did not change, only the clock moved: the reason says the check failed, not that it changed
+        self.assertTrue(cells[0]["reason"].startswith("the authorization no longer passed at the reservation: "),
+                        cells[0]["reason"])
+        ledgers = list((fx.private / "authorization-ledgers").glob("*.jsonl"))
+        reserved = [line for path in ledgers for line in path.read_text(encoding="utf-8").splitlines()
+                    if '"reserve"' in line]
+        self.assertEqual(reserved, [])
+
+    def test_a_record_that_expires_while_the_ledger_is_awaited_is_not_charged(self):
+        """GPT on 747c557, F1: the record was checked before reserve() opened and locked the spend ledger, so a record
+        that expired while the ledger was awaited was still charged and the cell sent. The record is now checked
+        against the clock again inside the ledger lock, after the scan and before the reservation is written. The
+        clock moves while the lock is awaited, so a check moved back between opening and locking fails this test
+        (GPT on 1d5fa9b, P3)."""
+        allow = {**DEEPSEEK_ROUTE, "data_collection": "allow"}
+        profile = or_profile("or-deepseek", "deepseek/deepseek-v4.1-flash-1017", allow,
+                             settings={"max_output_tokens": 2000})
+        respond = lambda body: or_doc(model=body["model"], provider="DeepSeek", selected="DeepSeek")  # noqa: E731
+        fx = build(self, profiles=[profile], respond=respond)
+        clock = base.Clock()
+        expires = clock.now + timedelta(minutes=30)
+        fx.write_record("openrouter", data_collection_allowed=["or-deepseek"],
+                        expires_at=expires.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        runner = fx.runner(clock=clock)
+        real_lock = rn._lock
+
+        def slow_lock(handle):  # every check before the lock passed; the lock is awaited past the expiry
+            clock.now = expires + timedelta(minutes=1)  # the clock moves only once the ledger is opened and
+            return real_lock(handle)  # its lock requested, so a check made before the lock still passes (GPT, P3)
+
+        with mock.patch.object(rn, "_lock", slow_lock):
+            runner.run()
+        self.assertEqual(fx.http["openrouter"].requests, [])
+        cells = fx.cells()
+        self.assertTrue(all(c["status"] == "refused" and not c["sent"] for c in cells), cells)
+        self.assertIn("not current", " ".join(c["reason"] or "" for c in cells))
+        ledgers = list((fx.private / "authorization-ledgers").glob("*.jsonl"))
+        reserved = [line for path in ledgers for line in path.read_text(encoding="utf-8").splitlines()
+                    if '"reserve"' in line]
+        self.assertEqual(reserved, [])
+
     def test_a_private_set_is_never_sent_to_a_route_that_allows_collection(self):
         allow = {**DEEPSEEK_ROUTE, "data_collection": "allow"}
         with self.assertRaises(ct.TransportFailure) as caught:
@@ -534,6 +685,23 @@ def endpoints_doc(model="openai/gpt-6-luna", dated="openai/gpt-6-luna-20260922",
     return {"data": {"id": model, "name": "OpenAI: GPT-6 Luna", "endpoints": rows}}
 
 
+def xai_endpoints_doc():
+    """The shape of `GET /api/v1/models/x-ai/grok-4.20/endpoints` as read on 2026-12-06: the standard `xai` endpoint, its
+    `xai/zdr` sibling at the same pricing, and two priority tiers; no cache-write price is listed."""
+    def xai(tag, tier, prompt, completion, long_prompt, long_completion):
+        return {"name": "xAI | x-ai/grok-4.20-20260309", "tag": tag, "provider_name": "xAI", "service_tier": tier,
+                "quantization": "unknown",
+                "pricing": {"prompt": prompt, "completion": completion, "web_search": "0.005",
+                            "input_cache_read": "0.0000002", "discount": 0,
+                            "overrides": [{"min_prompt_tokens": 200000, "prompt": long_prompt,
+                                           "completion": long_completion}]}}
+    standard = ("0.00000125", "0.0000025", "0.0000025", "0.000005")
+    priority = ("0.0000025", "0.000005", "0.000005", "0.00001")
+    rows = [xai("xai/zdr", None, *standard), xai("xai", None, *standard),
+            xai("xai/zdr/priority", "priority", *priority), xai("xai/priority", "priority", *priority)]
+    return {"data": {"id": "x-ai/grok-4.20", "name": "xAI: Grok 4.20", "endpoints": rows}}
+
+
 class PriceSheet(unittest.TestCase):
     def test_the_standard_first_party_endpoint_is_priced(self):
         row = op.row_from_endpoints(endpoints_doc(), "openai/gpt-6-luna", "openai")
@@ -553,8 +721,10 @@ class PriceSheet(unittest.TestCase):
     def test_refusals(self):
         cases = [
             (endpoints_doc(model="openai/gpt-6.1-sol"), "openai/gpt-6-luna", "openai", "names model"),
-            (endpoints_doc(), "openai/gpt-6-luna", "deepseek", "no standard"),
-            (endpoints_doc(extra=[endpoint("openai/eu", "OpenAI", "openai/gpt-6-luna-20260922")]),
+            (endpoints_doc(), "openai/gpt-6-luna", "deepseek", "provider slug of the model's maker"),
+            (endpoints_doc(model="deepseek/x"), "deepseek/x", "deepseek", "no standard"),
+            (endpoints_doc(extra=[endpoint("openai/eu", "OpenAI", "openai/gpt-6-luna-20260922",
+                                           prompt="0.00000011")]),
              "openai/gpt-6-luna", "openai", "more than one"),
             (endpoints_doc(extra=[endpoint("openai", "OpenAI", "openai/gpt-6-luna-20260922")]),
              "openai/gpt-6-luna", "openai", "more than one"),
@@ -575,6 +745,47 @@ class PriceSheet(unittest.TestCase):
                 target[key][sub] = value
             with self.assertRaisesRegex(op.PriceSheetError, words):
                 op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")
+
+    def test_xai_is_priced_from_its_own_endpoint_with_its_identical_zdr_sibling(self):
+        doc = xai_endpoints_doc()
+        row = op.row_from_endpoints(doc, "x-ai/grok-4.20", "xai")
+        self.assertEqual((row["provider_slug"], row["provider_name"], row["endpoint_model"], row["service_tier"]),
+                         ("xai", "xAI", "x-ai/grok-4.20-20260309", None))
+        self.assertEqual((row["input_rate_per_mtok"], row["output_rate_per_mtok"], row["cache_write_rate_per_mtok"]),
+                         (1.25, 2.5, 1.25))
+        self.assertEqual(row["long_context"], {"threshold_input_tokens": 199999, "input_rate_per_mtok": 2.5,
+                                               "output_rate_per_mtok": 5.0})
+        self.assertEqual(row["sibling_endpoints"], ["xai/zdr"])
+        with self.assertRaisesRegex(op.PriceSheetError, "provider slug of the model's maker"):
+            op.row_from_endpoints(doc, "x-ai/grok-4.20", "x-ai")
+
+    def test_a_reserved_slug_alias_prices_no_model_namespace(self):
+        """A listing for `xai/grok-4.20` priced at `xai` refuses: `xai` is reserved for `x-ai/...` (GPT review of #194,
+        F1). The fixture is synthetic; it does not claim OpenRouter serves such an id."""
+        doc = xai_endpoints_doc()
+        doc["data"]["id"] = "xai/grok-4.20"
+        for endpoint in doc["data"]["endpoints"]:
+            endpoint["name"] = "xAI | xai/grok-4.20-20260309"
+        with self.assertRaisesRegex(op.PriceSheetError, "reserved"):
+            op.row_from_endpoints(doc, "xai/grok-4.20", "xai")
+
+    def test_a_sibling_is_accepted_only_when_one_row_prices_it(self):
+        row = op.row_from_endpoints(endpoints_doc(extra=[endpoint("openai/eu", "OpenAI", "openai/gpt-6-luna-20260922")]),
+                                    "openai/gpt-6-luna", "openai")
+        self.assertEqual(row["sibling_endpoints"], ["openai/eu"])
+        self.assertNotIn("sibling_endpoints", op.row_from_endpoints(endpoints_doc(), "openai/gpt-6-luna", "openai"))
+        changes = (("provider_name", "xAI EU"), ("name", "xAI | x-ai/grok-4.20-20991231"), ("quantization", "fp8"),
+                   ("pricing", "prompt", "0.0000013"), ("pricing", "discount", 0.1),
+                   ("pricing", "overrides", []), ("pricing", None))
+        for change in changes:
+            doc = xai_endpoints_doc()
+            sibling = next(e for e in doc["data"]["endpoints"] if e["tag"] == "xai/zdr")
+            if len(change) == 3:
+                sibling[change[0]][change[1]] = change[2]
+            else:
+                sibling[change[0]] = change[1]
+            with self.assertRaisesRegex(op.PriceSheetError, "more than one non-tier endpoint", msg=str(change)):
+                op.row_from_endpoints(doc, "x-ai/grok-4.20", "xai")
 
     def test_long_context_and_time_of_day_overrides(self):
         doc = endpoints_doc()
