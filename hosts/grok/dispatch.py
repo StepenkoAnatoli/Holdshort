@@ -51,6 +51,16 @@ REFUSED = 3
 AUTH_SCHEMA = "holdshort-grok-dispatch-auth/1"
 AUTH_TTL_S = 600
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+# Bounds on what dispatch reads back (GPT on 7e9564d): a ledger line is a 64-hex hash, or an "issued"/"consumed"
+# record of under 200 bytes; 16 MiB holds about a quarter of a million dispatches. Past either bound the ledger is
+# refused, never read on. The child records at most RESPONSE_MAX_BYTES of reply (send_child) and a refusal of at
+# most REFUSAL_REASON_MAX characters, so the parent reads both back within explicit limits.
+LEDGER_MAX_BYTES = 16 * 1024 * 1024
+LEDGER_LINE_MAX = 1024
+RESPONSE_MAX_BYTES = 1024 * 1024
+REFUSAL_REASON_MAX = 4096
+REFUSAL_MAX_BYTES = 64 * 1024
 
 
 def _positive_int(value) -> bool:
@@ -207,14 +217,42 @@ def _flocked(path: Path):
         os.close(fd)
 
 
-def _ledger_lines(path: Path) -> list[list[str]]:
+def _ledger_entry(raw: bytes, path: Path) -> list[str]:
+    if len(raw) > LEDGER_LINE_MAX:
+        raise OSError(f"ledger {path.name} has a line longer than {LEDGER_LINE_MAX} bytes; refusing")
     try:
-        fd = os.open(path, os.O_RDONLY | O_NOFOLLOW)  # never through a symlink (OSError)
+        return raw.decode("utf-8").split()
+    except UnicodeDecodeError:
+        raise OSError(f"ledger {path.name} is not valid UTF-8; refusing") from None
+
+
+def _ledger_lines(path: Path) -> list[list[str]]:
+    """The ledger's entries, read in chunks: a regular file only (never through a symlink, O_NONBLOCK so a FIFO does
+    not block the open), never past LEDGER_MAX_BYTES, no line over LEDGER_LINE_MAX. Anything else is an OSError,
+    which every caller turns into a refusal."""
+    try:
+        fd = os.open(path, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)  # never through a symlink (OSError)
     except FileNotFoundError:
         return []
-    with os.fdopen(fd, "rb") as fh:
-        text = fh.read().decode("utf-8")
-    return [line.split() for line in text.splitlines() if line.strip()]
+    entries, pending, total = [], b"", 0
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"ledger {path.name} is not a regular file; refusing")
+        while True:
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > LEDGER_MAX_BYTES:
+                raise OSError(f"ledger {path.name} exceeds {LEDGER_MAX_BYTES} bytes; refusing")
+            *complete, pending = (pending + chunk).split(b"\n")
+            entries.extend(_ledger_entry(raw, path) for raw in complete)
+            if len(pending) > LEDGER_LINE_MAX:  # a line still growing past the bound: stop reading
+                raise OSError(f"ledger {path.name} has a line longer than {LEDGER_LINE_MAX} bytes; refusing")
+        entries.append(_ledger_entry(pending, path))
+    finally:
+        os.close(fd)
+    return [e for e in entries if e]
 
 
 def _ledger_has(path: Path, h: str) -> bool:
@@ -314,14 +352,21 @@ def _write_private(path: Path, data: bytes) -> None:
 
 
 def _read_private(path: Path, limit: int = 4 * 1024 * 1024) -> bytes:
-    fd = os.open(path, os.O_RDONLY | O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600:
             raise OSError(f"{path.name} is not a private regular file (0600, owned by this user)")
-        data = os.read(fd, limit + 1)
+        chunks, left = [], limit + 1  # a read loop: one os.read() may return less than asked
+        while left:
+            chunk = os.read(fd, left)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        data = b"".join(chunks)
         if len(data) > limit:
-            raise OSError(f"{path.name} is too large")
+            raise OSError(f"{path.name} exceeds {limit} bytes")
         return data
     finally:
         os.close(fd)
@@ -425,6 +470,8 @@ def _report_refusal(priv: Path, why: str) -> None:
     if _private_dir_problem(priv):
         return
     try:
+        if len(why) > REFUSAL_REASON_MAX:  # the parent reads the record back within REFUSAL_MAX_BYTES
+            why = why[:REFUSAL_REASON_MAX] + " [truncated]"
         _write_private(priv / REFUSAL_FILE, json.dumps({"refused-in-child": why}).encode("utf-8"))
     except OSError:
         pass
@@ -434,10 +481,12 @@ def _child_refusal(priv: Path):
     """The child's refusal, only when no child sent (there is no response.json)."""
     if (priv / "response.json").exists():
         return None
-    try:
-        r = json.loads((priv / REFUSAL_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    if not os.path.lexists(priv / REFUSAL_FILE):
         return None
+    try:
+        r = json.loads(_read_private(priv / REFUSAL_FILE, REFUSAL_MAX_BYTES).decode("utf-8"))
+    except (OSError, ValueError) as exc:  # a refusal record that cannot be read is still a refusal
+        return f"its refusal record is unreadable: {exc}"
     why = r.get("refused-in-child") if isinstance(r, dict) else None
     return why if isinstance(why, str) else None
 
@@ -464,7 +513,7 @@ def send_child(argv) -> int:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy
     try:
         with opener.open(req, timeout=10) as resp:
-            data = resp.read(1024 * 1024)
+            data = resp.read(RESPONSE_MAX_BYTES)
             status = resp.status
     except OSError as exc:
         _write_private(response, json.dumps({"error": str(exc)}).encode())
@@ -524,7 +573,7 @@ def main(argv=None) -> int:
         print(f"Supervised send failed: rc={rc}")
         return rc
     try:
-        reply = json.loads(response.read_text(encoding="utf-8"))
+        reply = json.loads(_read_private(response, RESPONSE_MAX_BYTES).decode("utf-8"))
         content = reply["choices"][0]["message"]["content"]
     except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
         print(shown(f"Response unreadable: {exc}"))

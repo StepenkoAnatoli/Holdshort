@@ -1955,6 +1955,127 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         self.assertLessEqual(target.stat().st_size, n)
 
 
+class GPTReview7e9564d(GPTReview9d89e01):
+    """GPT's review of 7e9564d (Convos #15): the ledger and the parent's reads of the child's records are bounded."""
+
+    def run_parent(self, D, args, patches=()):
+        """D.main(args) in a thread (a blocking read fails the test instead of hanging it): (rc, stdout)."""
+        import contextlib
+        import io
+        import threading
+        out, box = io.StringIO(), {}
+
+        def go():
+            with contextlib.ExitStack() as stack:
+                for patch in patches:
+                    stack.enter_context(patch)
+                stack.enter_context(contextlib.redirect_stdout(out))
+                box["rc"] = D.main(args)
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        t.join(20)
+        return t, box.get("rc"), out.getvalue()
+
+    def own_brief(self, label: str) -> Path:
+        b = json.loads((self.fix / "brief-general.json").read_text())
+        b["objective"] += f" ({label})"  # a decision of its own
+        return self.write(f"{label}.json", b)
+
+    def with_ledger(self, args: list, ledger: Path) -> list:
+        args = list(args)
+        args[args.index("--ledger") + 1] = str(ledger)
+        return args
+
+    def test_l1_a_ledger_that_is_not_a_regular_file_is_refused_without_blocking(self):
+        import os
+        D = _load(DISPATCH, "grok_dispatch_gpt_7e9_l1")
+        fifo = self.dir / "ledger-fifo"
+        os.mkfifo(fifo)
+        t, rc, out = self.run_parent(D, self.with_ledger(self.dispatch_args(self.own_brief("l1")), fifo))
+        if t.is_alive():
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            self.fail("dispatch blocked reading a FIFO ledger")
+        self.assertEqual(rc, 3, out)
+        self.assertIn(f"REFUSED: ledger unusable: {fifo}: ledger ledger-fifo is not a regular file", out)
+
+    def test_l2_a_ledger_past_its_bounds_or_not_utf8_is_refused(self):
+        from unittest import mock
+        h = "ab" * 32
+        cases = {
+            "long-line": (b"x" * 2000, {}, "has a line longer than 1024 bytes"),
+            "long-last-line": ((h + "\n").encode() * 3 + b"y" * 70000, {}, "has a line longer than 1024 bytes"),
+            "too-large": ((h + "\n").encode() * 80, {"LEDGER_MAX_BYTES": 4096}, "exceeds 4096 bytes"),
+            "not-utf8": (b"\xff\xfe\n", {}, "is not valid UTF-8"),
+        }
+        for label, (content, bounds, expect) in cases.items():
+            with self.subTest(label):
+                D = _load(DISPATCH, f"grok_dispatch_gpt_7e9_l2_{label.replace('-', '_')}")
+                ledger = self.dir / f"ledger-{label}.txt"
+                ledger.write_bytes(content)
+                patches = [mock.patch.object(D, k, v, create=True) for k, v in bounds.items()]
+                t, rc, out = self.run_parent(D, self.with_ledger(self.dispatch_args(self.own_brief(f"l2-{label}")), ledger),
+                                             patches)
+                self.assertFalse(t.is_alive())
+                self.assertEqual(rc, 3, out)
+                self.assertIn(f"REFUSED: ledger unusable: {ledger}: ledger {ledger.name} {expect}", out)
+                self.assertNotIn("Dispatching", out)
+
+    def test_l3_a_ledger_at_its_bound_is_read(self):
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_7e9_l3")
+        ledger = self.dir / "ledger-at-bound.txt"
+        line = ("cd" * 32 + "\n").encode()
+        ledger.write_bytes(line * 64)  # 4160 bytes
+        with mock.patch.object(D, "LEDGER_MAX_BYTES", len(line) * 64, create=True):
+            self.assertEqual(len(D._ledger_lines(ledger)), 64)
+        self.assertEqual(D._ledger_lines(self.dir / "no-such-ledger"), [])
+
+    def parent_with_child_record(self, label: str, name: str, data: bytes, rc: int):
+        """Run the parent; its supervise() writes `name` (0600) into the private directory and returns rc."""
+        from unittest import mock
+        D = _load(DISPATCH, f"grok_dispatch_gpt_7e9_{label}")
+        real = D._load
+
+        def load(name_, f):
+            m = real(name_, f)
+            if f == "route.py":
+                def supervise(cmd, *a, **k):
+                    D._write_private(Path(cmd[-1]).parent / name, data)
+                    return rc
+                m.supervise = supervise
+            return m
+        return self.run_parent(D, self.dispatch_args(self.own_brief(label)), [mock.patch.object(D, "_load", load)])
+
+    def test_r1_an_oversized_response_is_unreadable_not_read(self):
+        content = "x" * (1024 * 1024)
+        data = json.dumps({"mock": True, "choices": [{"message": {"content": content}}]}).encode()
+        t, rc, out = self.parent_with_child_record("r1", "response.json", data, 0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(rc, 4, out[-500:])
+        self.assertIn("Response unreadable: response.json exceeds 1048576 bytes", out)
+        self.assertLess(len(out), 4000)
+
+    def test_r2_an_oversized_child_refusal_is_still_a_refusal_and_not_printed_whole(self):
+        data = json.dumps({"refused-in-child": "y" * (128 * 1024)}).encode()
+        t, rc, out = self.parent_with_child_record("r2", "child-refusal.json", data, 3)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(rc, 3, out[-500:])
+        self.assertIn("REFUSED in the sending child", out)
+        self.assertIn("its refusal record is unreadable: child-refusal.json exceeds 65536 bytes", out)
+        self.assertLess(len(out), 4000)
+
+    def test_r3_the_child_writes_a_refusal_the_parent_can_read_back(self):
+        import os
+        D = _load(DISPATCH, "grok_dispatch_gpt_7e9_r3")
+        priv = self.dir / "dispatch-r3"
+        os.mkdir(priv, 0o700)
+        os.chmod(priv, 0o700)
+        D._report_refusal(priv, "z" * 100000)
+        self.assertLessEqual((priv / D.REFUSAL_FILE).stat().st_size, D.REFUSAL_MAX_BYTES)
+        why = D._child_refusal(priv)
+        self.assertTrue(why.startswith("z" * D.REFUSAL_REASON_MAX) and why.endswith(" [truncated]"), why[-40:])
+
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
@@ -1966,6 +2087,9 @@ for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(GPTReview9d89e01, _name, None)
 for _name in [n for n in vars(GPTReviewBfd78ba) if n.startswith("test_")]:
     setattr(GPTReview9d89e01, _name, None)
+for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01):
+    for _name in [n for n in vars(_cls) if n.startswith("test_")]:
+        setattr(GPTReview7e9564d, _name, None)
 
 
 if __name__ == "__main__":
