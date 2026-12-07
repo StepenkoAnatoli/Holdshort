@@ -19,6 +19,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -1744,9 +1745,11 @@ class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
         b.update(top)
         return b
 
-    def publish(self, payload):
+    def publish(self, payload, state_root=None):
         """Run main() offline on one response (a body, or raw bytes) for every request. Returns (exit code, the
-        model's published results or None, the request log's response entries, the ledger's settle entries)."""
+        model's published results or None, the request log's response entries, the ledger's settle entries); the
+        whole results.json is kept in self.results. state_root: a state root to share between runs (one spend
+        ledger), else a fresh one."""
         C = load("cal_publish_t20", GROK / "openrouter_calibrate.py")
         C._VERIFIED = {"ok": True}
         proto = json.loads((TASKS / "PROTOCOL-66.json").read_text())
@@ -1772,7 +1775,7 @@ class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
             def open(self, req, timeout=None):
                 return Response()
         with tempfile.TemporaryDirectory() as td:
-            C.OR.TEST_STATE_ROOT = Path(td) / "state-root"
+            C.OR.TEST_STATE_ROOT = Path(state_root or Path(td) / "state-root")
             C.OR.OPENER_FACTORY = Transport
             out, log = Path(td) / "o", Path(td) / "requests.jsonl"
             argv = ["--models", self.M, "--out", str(out), "--request-log", str(log)]
@@ -1788,8 +1791,10 @@ class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
                     mock.patch("builtins.print"):
                 rc = C.main(argv, launch={"protocol-sha256": "0" * 64, "sources": {}})
             res = out / "results.json"
-            published = json.loads(res.read_text())["models"][self.M] if res.exists() else None
-            responses = [e for e in map(json.loads, log.read_text().splitlines()) if "response-status" in e]
+            self.results = json.loads(res.read_text()) if res.exists() else None
+            published = self.results["models"].get(self.M) if self.results else None
+            lines = log.read_text().splitlines() if log.exists() else []   # no request: no log
+            responses = [e for e in map(json.loads, lines) if "response-status" in e]
             ledger = C.OR.spend_ledger_path()
             C.OR.spent_usd(ledger)   # the ledger still verifies
             settled = [e for e in map(json.loads, ledger.read_text().splitlines()) if e["entry"] == "settle"]
@@ -1886,6 +1891,98 @@ class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
             self.assertIn("RecursionError", rec["detail"])
         self.assertIn("provider error", C.probe_problems(published["headroom"]))
         self.assertTrue(all(e["cost-source"].startswith("HTTP 200 or unreadable reply") for e in settled))
+
+    HUGE = {   # GPT review of 974a6b3 (P2): settlements whose dollar value is out of a float's range, or whose
+        # microdollar amount has more digits than json writes (4300 on Python 3.11 and later)
+        "prompt tokens 10**400": {"prompt_tokens": 10 ** 400, "completion_tokens": 1},
+        "4300-digit counts": {"prompt_tokens": 9 * 10 ** 4299, "completion_tokens": 9 * 10 ** 4299},
+        "usage.cost near the float limit": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 1.7e308},
+    }
+
+    def test_g6_a_settlement_too_large_for_a_dollar_float_is_published(self):
+        """GPT review of 974a6b3 (P2): settlement charged the reported tokens however large; a settlement whose
+        dollar value is beyond a float (or, on Python 3.11 and later, whose microdollar amount json cannot write) was
+        written to the ledger (or failed to be) and then stopped the run before results.json. It is settled at the
+        ceiling, still far above any stop, so the budget stops the run after the probe, which is published."""
+        OR = load("or_ceiling", GROK / "openrouter.py")
+        for name, usage in self.HUGE.items():
+            with self.subTest(usage=name):
+                rc, published, _r, settled = self.publish(self.body(usage))
+                self.assertIsNotNone(published, "results.json was not written")
+                self.assertEqual((rc, published["label"], len(self.records(published))), (2, "invalid-run", 1))
+                self.assertIn("stopped", self.results)
+                self.assertEqual([e["cost-micro"] for e in settled], [OR.SETTLE_CEILING_MICRO])
+                self.assertIn("ceiling", settled[0]["cost-source"])
+                self.assertEqual(published["headroom"]["cost-usd"], OR.SETTLE_CEILING_MICRO / OR.MICRO)
+                self.assertTrue(math.isfinite(self.results["spent-total-usd"]))
+                self.assertGreater(self.results["spent-total-usd"], OR.HARD_CAP_USD)
+
+    def test_g6_settlement_is_unchanged_below_the_ceiling_and_capped_above(self):
+        OR = load("or_ceiling", GROK / "openrouter.py")
+        price = {"input-per-mtok": 2.0, "output-per-mtok": 3.0}
+        def settle(usage):
+            return OR.settlement(200, {"usage": usage}, price, 77, 10, True)
+        self.assertGreater(OR.SETTLE_CEILING_MICRO, 10 ** 6 * OR.HARD_CAP_MICRO)   # far above any stop
+        self.assertEqual(settle({"prompt_tokens": 10, "completion_tokens": 5}), (35, "tokens x bound price (no usage.cost)"))
+        self.assertEqual(settle({"prompt_tokens": 10, "completion_tokens": 5, "cost": 1.0}), (10 ** 6, "usage.cost"))
+        top = OR.SETTLE_CEILING_MICRO   # 2 * (top - 3) // 2 + 3 == top: at the ceiling, unchanged
+        self.assertEqual(settle({"prompt_tokens": (top - 3) // 2, "completion_tokens": 1}),
+                         (top, "tokens x bound price (no usage.cost)"))
+        for usage in [*self.HUGE.values(), {"prompt_tokens": (top - 3) // 2 + 1, "completion_tokens": 1},
+                      {"prompt_tokens": top, "completion_tokens": 0},
+                      {"prompt_tokens": 0, "completion_tokens": 0, "cost": (top + 1) / OR.MICRO}]:
+            with self.subTest(usage=str(usage)[:60]):
+                cost, source = settle(usage)
+                self.assertEqual(cost, top)
+                self.assertIn("ceiling", source)
+        self.assertEqual(settle({"prompt_tokens": 1, "completion_tokens": 1, "cost": 10 ** 400}),
+                         (77, "usage.cost invalid: kept at worst case"))
+        # a count of about a million digits (only with Python's int digit limit off): the Decimal product overflowed
+        for usage in ({"prompt_tokens": 10 ** 1000000, "completion_tokens": 1},
+                      {"prompt_tokens": 1, "completion_tokens": 1, "completion_tokens_details": {"reasoning_tokens": 10 ** 1000000}}):
+            with self.subTest(usage="a million digits"):
+                self.assertEqual(settle(usage)[0], top)
+        # below the ceiling the exact integer form gives what the Decimal form gave
+        from decimal import Decimal
+        for pin, pout in ((2.0, 3.0), (0.2, 1.5), (3.0, 15.0), (1.25, 10.0), (0.05, 0.4), (7e-05, 123.456)):
+            for pt, ct, rt in ((0, 0, None), (1, 1, None), (700, 900, 5100), (123457, 98765, 1), (2 ** 40, 3 ** 20, None)):
+                with self.subTest(price=(pin, pout), tokens=(pt, ct, rt)):
+                    usage = {"prompt_tokens": pt, "completion_tokens": ct, "completion_tokens_details": {"reasoning_tokens": rt}}
+                    out = ct + rt if rt is not None and rt > ct else ct
+                    want = OR._ceil(Decimal(pt) * Decimal(str(pin)) + Decimal(out) * Decimal(str(pout)))
+                    got = OR.settlement(200, {"usage": usage}, {"input-per-mtok": pin, "output-per-mtok": pout}, 77, 10, True)
+                    self.assertEqual(got, (want, "tokens x bound price (no usage.cost)"))
+
+    def test_g6_a_worst_case_beyond_a_float_is_refused_as_over_budget(self):
+        """The refusal's text renders the worst case in dollars: one beyond a float (an absurd --max-tokens) raised
+        OverflowError instead of BudgetError, before anything was reserved."""
+        OR = load("or_ceiling", GROK / "openrouter.py")
+        self.assertEqual((OR.micro_to_usd(10 ** 400), OR.micro_to_usd(OR.SETTLE_CEILING_MICRO)),
+                         (math.inf, OR.SETTLE_CEILING_MICRO / OR.MICRO))
+        with tempfile.TemporaryDirectory() as td:
+            OR.TEST_STATE_ROOT = Path(td) / "state-root"
+            led = OR.spend_ledger_path()
+            self.assertIn("worst case $inf", OR.budget_problem(led, 10 ** 400))
+            with self.assertRaisesRegex(OR.BudgetError, r"worst case \$inf"):
+                OR.reserve(led, 10 ** 400, OR.STOP_AT_USD, {"kind": "t"})
+            self.assertEqual(OR.read_ledger(led), [])
+
+    def test_g6_a_ledger_holding_a_huge_settlement_still_publishes_later_runs(self):
+        """Before the fix the first run wrote the settlement and stopped; every later run on that ledger stopped at
+        start (OverflowError in spent_usd) before writing results.json. Now a later run is refused at its first
+        reservation (the budget is spent) and published as an incomplete run with no records."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "shared-state-root"
+            self.publish(self.body(self.HUGE["prompt tokens 10**400"]), state_root=root)
+            good = self.body({"prompt_tokens": 1, "completion_tokens": 1})
+            good["choices"] = [{"message": {"content": "work\nANSWER=1"}, "finish_reason": "stop"}]
+            rc, published, _r, settled = self.publish(good, state_root=root)
+            self.assertIsNotNone(published, "results.json was not written")
+            self.assertEqual((rc, published["label"], published["headroom"]), (2, "not-qualified", None))
+            self.assertEqual(published["attempts"] + published["repeats"], [])
+            self.assertEqual(published["reasons"][0], "incomplete run (budget exhausted)")
+            self.assertNotIn("a response did not report the requested model / provider xAI", published["reasons"])
+            self.assertEqual(len(settled), 1)
 
 
 if __name__ == "__main__":

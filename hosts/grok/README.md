@@ -108,6 +108,10 @@ opt-in OpenRouter real mode described below.
       settles at the worst case.
     - Otherwise the cost is the larger of `usage.cost` and tokens × price,
       with reasoning tokens beyond `completion_tokens` added.
+    - A settlement above 2**53 - 1 microdollars (about $9.0e9, far above the
+      hard cap) is recorded at that ceiling, so every amount the ledger holds
+      fits a float and a JSON number; once one is recorded, no later
+      reservation passes.
     - A wrong-identity HTTP 200 is not a successful dispatch; its content goes
       to `response-content.UNVERIFIED.txt`.
   - **Exact task grants.** A policy grants specific tasks by default. A

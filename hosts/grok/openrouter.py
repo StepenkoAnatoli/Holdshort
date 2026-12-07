@@ -56,6 +56,10 @@ HARD_CAP_USD = 5.00
 STOP_AT_USD = 4.50
 HARD_CAP_MICRO = 5_000_000
 STOP_AT_MICRO = 4_500_000
+# GPT review of 974a6b3: the largest settlement the ledger records (about $9.0e9, exact in any JSON reader and as a
+# float). A reply that proves more was used settles here: far above any stop, so no later reservation passes, while
+# every ledger amount and sum stays within a float's dollar range and json's integer digit limit
+SETTLE_CEILING_MICRO = 2 ** 53 - 1
 PRICE_MARGIN = Decimal("1.25")       # worst cases assume prices up to 25% above the bound
 PRICE_MAX_AGE_S = 24 * 3600          # a price snapshot older than this cannot bound a call
 CHAT_TIMEOUT_S = 300                 # how long chat() waits for a reply (dispatch.py's watchdog must allow more)
@@ -216,7 +220,13 @@ def usd_to_micro(usd) -> int:
 
 
 def micro_to_usd(m: int) -> float:
-    return m / MICRO
+    """Dollars for display; never raises (GPT review of 974a6b3: an amount beyond a float raised OverflowError). Every
+    amount the ledger holds is finite here: a reservation is at most the stop and a settlement at most
+    SETTLE_CEILING_MICRO. Only a worst case refused before it is reserved can be inf, in the refusal's text."""
+    try:
+        return m / MICRO
+    except OverflowError:
+        return math.inf
 
 
 # ---- prompt upper bound -----------------------------------------------------------------------
@@ -559,7 +569,17 @@ def _usd(v):
 
 
 def settlement(status, parsed, price: dict, worst_micro: int, max_tokens: int, identity_ok: bool):
-    """(cost_micro, source): never below what the reply proves was used; unknown => worst case."""
+    """(cost_micro, source): never below what the reply proves was used, up to SETTLE_CEILING_MICRO; unknown =>
+    worst case. GPT review of 974a6b3: a settlement beyond a float's dollar range (or, on Python 3.11 and later, with
+    more digits than json writes) was recorded or failed to be, and stopped the run before results.json; one above
+    the ceiling is settled at the ceiling, which already stops every later reservation."""
+    cost, source = _settlement(status, parsed, price, worst_micro, identity_ok)
+    if cost > SETTLE_CEILING_MICRO:
+        return SETTLE_CEILING_MICRO, source + "; above the ceiling, settled at the ceiling"
+    return cost, source
+
+
+def _settlement(status, parsed, price: dict, worst_micro: int, identity_ok: bool):
     if status != 200 or not isinstance(parsed, dict):
         return worst_micro, f"HTTP {status} or unreadable reply: kept at worst case"
     if not identity_ok:
@@ -573,7 +593,10 @@ def settlement(status, parsed, price: dict, worst_micro: int, max_tokens: int, i
     if pt is None or ct is None:
         return worst_micro, "usage token counts missing or invalid: kept at worst case"
     out_tokens = ct + rt if rt is not None and rt > ct else ct
-    computed = _ceil(Decimal(pt) * _rate(price, "input-per-mtok") + Decimal(out_tokens) * _rate(price, "output-per-mtok"))
+    # exact integer arithmetic (the Decimal product of a count with about a million digits, possible when Python's
+    # int digit limit is off, overflowed: GPT review of 974a6b3); the same ceiling of the exact sum as before
+    (a, b), (c, d) = _rate(price, "input-per-mtok").as_integer_ratio(), _rate(price, "output-per-mtok").as_integer_ratio()
+    computed = -(-(pt * a * d + out_tokens * c * b) // (b * d))
     rep = usage.get("cost")
     if rep is not None and _usd(rep) is None:
         return worst_micro, "usage.cost invalid: kept at worst case"
