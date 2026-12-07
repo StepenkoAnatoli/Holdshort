@@ -1672,17 +1672,17 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                         # one; a listing of /proc/<pid>/task read thread by thread was not one snapshot (GPT's
                         # twenty-third review). NSsid's first entry is the session in /proc's PID namespace, as
                         # stat's session field is
-                        # A record that reads X (dead), or counts no thread, is of a task being released while it
-                        # was read: when a thread other than the main one execs, the kernel moves it onto the
-                        # process's pid and releases the old main thread, and a read that had taken the old one
-                        # printed "X" or "Z" with "Threads: 0" (or "X" with "Threads: 2") while the process ran on.
-                        # A "Z" with "Threads: 1" cannot come from that race: the count is read under the task's
-                        # signal-handler lock, and releasing the old main thread drops it from the count and clears
-                        # its handlers under that lock, so a read of the old one counts it with the live thread (2 or
-                        # more) or gets the fallback 0 (GPT's thirtieth review); in 4 million reads of a process
-                        # exec'ing that way none read "Z" with 1, while 809 read X, and B3 passed 5 times in 20 with
-                        # such a process running (the break test of 1cd1d18, H6). So such a record is read again: the
-                        # pid then names the process's live thread, or nothing (gone). One that still reads so after 100 reads is unreadable, as is a thread count
+                        # A record that reads X (dead), or counts no thread, is of a task being released while it was
+                        # read: when a thread other than the main one execs, the kernel moves it onto the process's pid
+                        # and releases the old main thread, and a read that had taken the old one printed "X" or "Z"
+                        # with "Threads: 0" (or "X" with "Threads: 2") while the process ran on. A "Z" with "Threads: 1"
+                        # cannot come from that race: the count is read under the task's signal-handler lock, and
+                        # releasing the old main thread drops it from the count and clears its handlers under that lock,
+                        # so a read of the old one counts it with the live thread (2 or more) or gets the fallback 0
+                        # (GPT's thirtieth review); in 4 million reads of a process exec'ing that way none read "Z" with
+                        # 1, while 809 read X, and B3 passed 5 times in 20 with such a process running (the break test
+                        # of 1cd1d18, H6). So such a record is read again: the pid then names the process's live thread,
+                        # or nothing (gone). One that still reads so after 100 reads is unreadable, as is a thread count
                         # below 1 otherwise, never a sign the process is gone (GPT's twenty-seventh review)
                         for _ in range(100):
                             with open(f"/proc/{name}/status", "rb") as f:
