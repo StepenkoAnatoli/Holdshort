@@ -57,6 +57,7 @@ V3_PATH = TOOLS / "comparison" / "manifest-v3.json"
 V4_PATH = TOOLS / "comparison" / "manifest-v4.json"
 V5_PATH = TOOLS / "comparison" / "manifest-v5.json"
 V6_PATH = TOOLS / "comparison" / "manifest-v6.json"
+V7_PATH = TOOLS / "comparison" / "manifest-v7.json"
 SHEET_PATH = TOOLS / "comparison" / "prices-openrouter.json"
 OR_ENV = {**ENV, "OPENROUTER_API_KEY": "test-openrouter"}
 
@@ -733,6 +734,68 @@ class ManifestV6(Temp):
         self.assertIn(f"deepseek-v4.1-flash-1017-medium ${math.ceil(usd * 100) / 100:.2f}", notes)
         self.assertIn(f"at most {input_bytes:,} UTF-8 bytes", notes)
         self.assertNotIn("$18.87", notes)  # v4's four-profile budget is not v6's
+
+
+class ManifestV7(Temp):
+    # The only fields v7 may change from v6; everything else must be equal.
+    V7_TOP_CHANGES = ("manifest_id", "frozen_at", "schedule_sha256", "manifest_sha256", "notes")
+    V7_PROFILE_CHANGES = ("profile_id", "settings", "notes")
+
+    def test_v7_is_frozen_and_valid(self):
+        v7, checked = cm.load_manifest(V7_PATH)
+        self.assertEqual((v7["manifest_id"], v7["status"]), ("holdshort-model-comparison-v7", "frozen"))
+        self.assertEqual(len(checked["schedule"]), 10)
+        self.assertEqual(cm.main(["check", "--manifest", str(V7_PATH)]), 0)
+
+    def test_v7_is_v6_with_a_32000_token_cap(self):
+        v6 = json.loads(V6_PATH.read_text(encoding="utf-8"))
+        v7 = json.loads(V7_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(len(v7["profiles"]), 1)
+        profile = v7["profiles"][0]
+        self.assertEqual(profile["profile_id"], "deepseek-v4.1-flash-1017-medium-32k")
+        self.assertEqual(profile["settings"], {"max_output_tokens": 32000, "reasoning_effort": "medium"})
+        self.assertEqual(profile["route"], {**DEEPSEEK_ROUTE, "data_collection": "allow"})
+        self.assertEqual(profile["price"]["row"], "deepseek-v4.1-flash-1017")
+        self.assertEqual(v6["profiles"][0]["settings"]["max_output_tokens"], 16000)  # v6 is unchanged
+        self.assertEqual(v7["run_limits"]["max_output_tokens"], 320000)
+
+        def normalized(doc):
+            doc = copy.deepcopy(doc)
+            for name in self.V7_TOP_CHANGES:
+                doc.pop(name)
+            doc["run_limits"].pop("max_output_tokens")
+            for p in doc["profiles"]:
+                for name in self.V7_PROFILE_CHANGES:
+                    p.pop(name)
+            return doc
+        # every other field (issues, harness, route, price, protocol, the other run limits, pins ...) is v6's
+        self.assertEqual(normalized(v7), normalized(v6))
+
+    def worst_case(self):
+        runner = rn.Runner(manifest_path=V7_PATH, live=False, env={}, private_dir=self.tmp / "p",
+                           evidence_dir=self.tmp / "e", run_id="r" * 80)  # the longest run id
+        usd, input_bytes, output_tokens = 0.0, 0, 0
+        for cell in runner.schedule:
+            profile = runner.profiles[cell["profile_id"]]
+            prompt_bytes = len(cp.render_prompt(runner.bodies[cell["order_condition"]],
+                                                runner._cell_id(cell)).encode("utf-8"))
+            _, row = rn.price_row(runner.manifest, profile, REPO)
+            usd += rn._reservation_usd(row, prompt_bytes, profile["settings"]["max_output_tokens"])
+            input_bytes += prompt_bytes
+            output_tokens += profile["settings"]["max_output_tokens"]
+        return runner.manifest, len(runner.schedule), usd, input_bytes, output_tokens
+
+    def test_v7_worst_case_fits_every_limit_and_the_notes_state_it(self):
+        manifest, cells, usd, input_bytes, output_tokens = self.worst_case()
+        limits = manifest["run_limits"]
+        self.assertEqual(cells, limits["max_calls"])
+        self.assertLessEqual(usd, limits["max_usd"])
+        self.assertLessEqual(input_bytes, limits["max_input_tokens"])  # a UTF-8 byte bounds a token
+        self.assertLessEqual(output_tokens, limits["max_output_tokens"])
+        notes = " ".join(manifest["notes"])
+        self.assertIn(f"deepseek-v4.1-flash-1017-medium-32k ${math.ceil(usd * 100) / 100:.2f}", notes)
+        self.assertIn(f"at most {input_bytes:,} UTF-8 bytes", notes)
+        self.assertIn(f"{cells} x 32,000 output tokens equal max_output_tokens {limits['max_output_tokens']:,}", notes)
 
 
 def cp_len(manifest) -> int:
