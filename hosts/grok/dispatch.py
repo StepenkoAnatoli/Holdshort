@@ -254,15 +254,22 @@ def _ledger_entry(raw: bytes, path: Path) -> list[str]:
         raise OSError(f"ledger {path.name} is not valid UTF-8; refusing") from None
 
 
-def _ledger_lines(path: Path) -> list[list[str]]:
-    """The ledger's entries, read in chunks: a regular file only (never through a symlink, O_NONBLOCK so a FIFO does
-    not block the open), never past LEDGER_MAX_BYTES, no line over LEDGER_LINE_MAX. Anything else is an OSError,
-    which every caller turns into a refusal."""
+def _ledger_scan(path: Path, visit=None) -> int:
+    """Read the whole ledger in chunks and call visit(parts) for each non-blank entry; return its size in bytes
+    (0 if it does not exist). Nothing is kept per line, so memory is bounded by the chunk and LEDGER_LINE_MAX, not
+    by the ledger (GPT on 8734a32: blank lines were kept as empty entries). A regular file only (never through a
+    symlink, O_NONBLOCK so a FIFO does not block the open), never past LEDGER_MAX_BYTES, no line over
+    LEDGER_LINE_MAX, valid UTF-8 throughout. Anything else is an OSError, which every caller turns into a refusal."""
     try:
         fd = os.open(path, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)  # never through a symlink (OSError)
     except FileNotFoundError:
-        return []
-    entries, pending, total = [], b"", 0
+        return 0
+    pending, total = b"", 0
+
+    def entry(raw: bytes) -> None:
+        parts = _ledger_entry(raw, path)
+        if parts and visit is not None:
+            visit(parts)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(f"ledger {path.name} is not a regular file; refusing")
@@ -273,18 +280,26 @@ def _ledger_lines(path: Path) -> list[list[str]]:
             total += len(chunk)
             if total > LEDGER_MAX_BYTES:
                 raise OSError(f"ledger {path.name} exceeds {LEDGER_MAX_BYTES} bytes; refusing")
-            *complete, pending = (pending + chunk).split(b"\n")
-            entries.extend(_ledger_entry(raw, path) for raw in complete)
+            start, data = 0, pending + chunk
+            while True:
+                end = data.find(b"\n", start)
+                if end < 0:
+                    break
+                entry(data[start:end])
+                start = end + 1
+            pending = data[start:]
             if len(pending) > LEDGER_LINE_MAX:  # a line still growing past the bound: stop reading
                 raise OSError(f"ledger {path.name} has a line longer than {LEDGER_LINE_MAX} bytes; refusing")
-        entries.append(_ledger_entry(pending, path))
+        entry(pending)
     finally:
         os.close(fd)
-    return [e for e in entries if e]
+    return total
 
 
 def _ledger_has(path: Path, h: str) -> bool:
-    return any(parts[:1] == [h] for parts in _ledger_lines(path))
+    found = []
+    _ledger_scan(path, lambda parts: found or (parts[:1] == [h] and found.append(True)))
+    return bool(found)
 
 
 def _append_line(path: Path, line: str) -> None:
@@ -437,10 +452,12 @@ def issue(args, dec: dict, body: dict, price=None) -> Path:
 
 def _consume(auth_ledger: Path, nonce: str, decision: str, auth_sha: str):
     with _flocked(auth_ledger):
-        lines = _ledger_lines(auth_ledger)
-        if ["issued", nonce, decision, auth_sha] not in lines:
+        issued, consumed = ["issued", nonce, decision, auth_sha], ["consumed", nonce]
+        seen = set()
+        _ledger_scan(auth_ledger, lambda parts: seen.add(tuple(parts)) if parts in (issued, consumed) else None)
+        if tuple(issued) not in seen:
             return "authorization was not issued by a dispatching parent"
-        if ["consumed", nonce] in lines:
+        if tuple(consumed) in seen:
             return "authorization already used (single use)"
         _append_line(auth_ledger, f"consumed {nonce}")
     return None

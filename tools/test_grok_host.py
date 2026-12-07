@@ -2033,8 +2033,10 @@ class GPTReview7e9564d(GPTReview9d89e01):
         line = ("cd" * 32 + "\n").encode()
         ledger.write_bytes(line * 64)  # 4160 bytes
         with mock.patch.object(D, "LEDGER_MAX_BYTES", len(line) * 64, create=True):
-            self.assertEqual(len(D._ledger_lines(ledger)), 64)
-        self.assertEqual(D._ledger_lines(self.dir / "no-such-ledger"), [])
+            entries = []
+            self.assertEqual(D._ledger_scan(ledger, entries.append), len(line) * 64)
+            self.assertEqual(len(entries), 64)
+        self.assertEqual(D._ledger_scan(self.dir / "no-such-ledger", entries.append), 0)
 
     def parent_with_child_record(self, label: str, name: str, data: bytes, rc: int):
         """Run the parent; its supervise() writes `name` (0600) into the private directory and returns rc."""
@@ -2152,6 +2154,25 @@ class GPTReview8734a32(GPTReview7e9564d):
         for label, value in synchronous.items():
             with self.subTest(label):
                 self.assertTrue(D._synchronous(value))
+
+    def test_m1_scanning_a_ledger_of_blank_lines_keeps_no_entries_and_still_reads_to_eof(self):
+        import tracemalloc
+        D = _load(DISPATCH, "grok_dispatch_gpt_873_m1")
+        h = "ef" * 32
+        ledger = self.dir / "blank-ledger.txt"
+        ledger.write_bytes(b"\n" * (3 * 1024 * 1024) + (h + "\n").encode())
+        tracemalloc.start()
+        try:
+            found = D._ledger_has(ledger, h)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertTrue(found)  # the hash after three million blank lines is read
+        self.assertLess(peak, 2 * 1024 * 1024, f"peak {peak} bytes for a 3 MiB ledger of blank lines")
+        bad = self.dir / "blank-then-bad.txt"
+        bad.write_bytes(b"\n" * (1024 * 1024) + b"\xff\n")
+        with self.assertRaisesRegex(OSError, "is not valid UTF-8"):  # still validated to the end
+            D._ledger_has(bad, h)
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
