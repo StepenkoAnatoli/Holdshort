@@ -648,6 +648,12 @@ def send_child(argv) -> int:
             r = OR.chat(body, price, ledger=args.spend_ledger, request_log=args.request_log, kind="dispatch",
                         label=dec["task-id"], stop_at=args.policy_doc["allowances"]["stop-at-usd"],
                         deadline_at=started + OR.CHAT_TIMEOUT_S, recheck=recheck)
+        except OR.RecheckRefused as exc:
+            # a gate, the decision, the authorization's lifetime or the deadline failed after chat()'s waits: the same
+            # child refusal as at child_verify (exit 3), not a budget refusal (GPT round 15, N6). Nothing was sent.
+            print(shown(f"REFUSED in child: {exc}"), file=sys.stderr)
+            _report_refusal(auth_path.parent, str(exc))
+            return REFUSED
         except OR.BudgetError as exc:
             _write_private(response, json.dumps({"refused": str(exc)}).encode())
             return 0  # recorded: the parent reports the budget refusal
@@ -787,6 +793,14 @@ def main(argv=None) -> int:
         return UNVERIFIED_RC
     f = finish_reason(reply)
     if f == "length":
+        # INCOMPLETE only for a cut-off reply that is a well-formed MOCK reply: a message with string content and the
+        # MOCK marker, as real mode requires the message too (GPT round 15 on 30c998f, N5)
+        if choice_content(reply) is None:
+            print("NOT a successful dispatch: the MOCK reply's cut-off choice has no message object with string content")
+            return UNVERIFIED_RC
+        if reply.get("mock") is not True:
+            print("Response NOT marked MOCK (finish_reason length): not a successful dispatch")
+            return 4
         print("INCOMPLETE: the MOCK reply was cut off at max_tokens (finish_reason length); not a successful dispatch")
         return INCOMPLETE_RC
     if f != SUCCESS_FINISH:

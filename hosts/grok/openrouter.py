@@ -83,6 +83,12 @@ class BudgetError(Exception):
     pass
 
 
+class RecheckRefused(BudgetError):
+    """Refused before sending because a time-sensitive check failed after chat()'s waits (a gate, the decision, the
+    authorization's lifetime) or the call's deadline ran out: nothing sent, the reservation released. Not a budget
+    refusal: dispatch reports it as a child refusal (exit 3), as child_verify does (GPT round 15, N6)."""
+
+
 class LedgerError(BudgetError):
     pass
 
@@ -648,7 +654,9 @@ def _head_path(ledger: Path) -> Path:
 
 
 @contextlib.contextmanager
-def locked(ledger: Path):
+def locked(ledger: Path, deadline_at: float | None = None):
+    """The ledger's exclusive lock. With deadline_at (time.monotonic()), the wait for it ends there: a call never waits
+    for the lock past its deadline (GPT round 15, N2); it raises RecheckRefused (nothing reserved or sent)."""
     try:
         import fcntl
     except ImportError as exc:
@@ -656,7 +664,18 @@ def locked(ledger: Path):
     ensure_parent(ledger)
     fd = os.open(ledger.with_name(ledger.name + ".lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if deadline_at is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline_at:
+                        raise RecheckRefused("the spend ledger stayed locked past the call's deadline; nothing "
+                                             "reserved or sent") from None
+                    time.sleep(0.02)
         yield
     finally:
         try:
@@ -786,11 +805,12 @@ def budget_problem(ledger: Path, worst_micro: int, stop_at_usd: float = STOP_AT_
     return None
 
 
-def reserve(ledger: Path, worst_micro: int, stop_at_usd: float, meta: dict) -> str:
-    """Atomically check the budget and append a reservation. Raises BudgetError / LedgerError."""
+def reserve(ledger: Path, worst_micro: int, stop_at_usd: float, meta: dict, deadline_at: float | None = None) -> str:
+    """Atomically check the budget and append a reservation. Raises BudgetError / LedgerError (RecheckRefused when
+    the lock is not free before deadline_at)."""
     if not _micro(worst_micro, positive=True):
         raise BudgetError("worst case must be a positive integer of microdollars")
-    with locked(ledger):
+    with locked(ledger, deadline_at):
         entries = _verify(ledger)
         stop, spent = _stop_micro(stop_at_usd), _spent(entries)
         if spent + worst_micro > stop:
@@ -973,7 +993,7 @@ def _release(ledger, call_id, kind, label, why) -> None:
 def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, expected_provider, est, mt, worst,
                  deadline_at, recheck) -> dict:
     call_id = reserve(ledger, worst, stop_at, {"kind": kind, "label": label, "model-requested": body["model"],
-                                               "prompt-estimate": est, "max-tokens": mt})
+                                               "prompt-estimate": est, "max-tokens": mt}, deadline_at=deadline_at)
     try:
         _write_log(log_fd, {"ts": now_iso(), "call-id": call_id, "method": "POST",
                             "url": OPENROUTER_BASE + "/chat/completions",
@@ -984,18 +1004,32 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
         raise BudgetError(f"request log write failed ({type(exc).__name__}); nothing sent") from exc
     # after the blocking steps (lock wait, log write): the time-sensitive checks again, then the time left. A wait
     # that carried the call past a gate, the authorization's lifetime or the deadline sends nothing (GPT round 14, F2)
+    # the deadline is checked before the recheck, and the recheck itself runs in a worker joined only for the time
+    # left: a slow or blocked recheck can never hold the call past its deadline (GPT round 15, N2)
     why = None
-    if recheck is not None:
-        try:
-            why = recheck()
-        except Exception as exc:
-            why = f"recheck before sending failed ({type(exc).__name__})"
+    if deadline_at - time.monotonic() <= 0:
+        why = "the call's deadline passed before sending (time spent preparing or waiting for the spend ledger)"
+    elif recheck is not None:
+        box = {}
+
+        def run():
+            try:
+                box["why"] = recheck()
+            except Exception as exc:
+                box["why"] = f"recheck before sending failed ({type(exc).__name__})"
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(max(0.0, deadline_at - time.monotonic()))
+        if worker.is_alive():
+            why = "the recheck before sending did not finish before the call's deadline"
+        else:
+            why = box.get("why")
     remaining = deadline_at - time.monotonic()
     if why is None and remaining <= 0:
         why = "the call's deadline passed before sending (time spent preparing or waiting for the spend ledger)"
     if why:
         _release(ledger, call_id, kind, label, why)
-        raise BudgetError(f"{why}; nothing sent")
+        raise RecheckRefused(f"{why}; nothing sent")
     timeout = min(timeout, remaining)
     req = urllib.request.Request(OPENROUTER_BASE + "/chat/completions", data=json.dumps(body).encode("utf-8"),
                                  headers={"Content-Type": "application/json",
@@ -1013,6 +1047,13 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
         with OPENER_FACTORY().open(req, timeout=timeout) as resp:
             status = resp.status
             data = resp.read(MAX_REPLY_BYTES + 1)
+            # the usage numbers first, from whatever JSON arrived: a reply refused below (late, oversized, shorter
+            # than its Content-Length) is not kept, but its readable billing evidence still counts (GPT round 15, N1)
+            try:
+                candidate, decode_error = json.loads(data), None
+            except (ValueError, RecursionError) as exc:
+                candidate, decode_error = None, exc
+            evidence = _billing_evidence(candidate)
             if time.monotonic() > call.at:
                 # complete only after the deadline (a late timer callback did not interrupt it): a timeout, not a
                 # reply (GPT review of 849d164, F3)
@@ -1024,8 +1065,9 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
             left = getattr(resp, "length", None)
             if isinstance(left, int) and not isinstance(left, bool) and left > 0:
                 raise ValueError(f"incomplete reply: {left} bytes of the declared Content-Length never arrived")
-            parsed = json.loads(data)
-            evidence = _billing_evidence(parsed)
+            if decode_error is not None:
+                raise decode_error
+            parsed = candidate
     except urllib.error.HTTPError as exc:
         status = exc.code
         try:

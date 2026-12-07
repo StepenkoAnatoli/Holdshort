@@ -34,9 +34,12 @@ opt-in OpenRouter real mode described below.
   must be at least, 330 s (`chat()` waits up to 300 s for a reply; that is one
   deadline for the whole call, counted from the sending child's start, so its
   verification, the spend-ledger lock wait and the request-log write use it up
-  too; after those waits the child re-runs Gates 1-5, the decision and the
-  authorization's lifetime, and a failure or an exhausted deadline releases the
-  reservation and sends nothing; connection set-up is included, not per socket read:
+  too, and the lock wait itself ends at the deadline; after those waits, if
+  time is left, the child re-runs Gates 1-5, the decision and the
+  authorization's lifetime, in a worker given only the time left, and a
+  failure, a recheck that does not finish or an exhausted deadline releases the
+  reservation, sends nothing and is a child refusal (exit 3), not a budget
+  refusal (exit 6); connection set-up is included, not per socket read:
   a DNS lookup or TCP connect still running at the deadline is abandoned and
   its socket closed unused, and at 300 s the call's connections are shut down
   (through a duplicate of each descriptor, so this reaches the TLS socket too),
@@ -93,8 +96,9 @@ opt-in OpenRouter real mode described below.
     the dispatch is reported as not settled (exit 5). When the failure comes after the
     ledger line was written (while updating `.head`), the ledger no longer
     matches its head and every later reader fails closed until it is repaired
-    by hand; the error says so. A reply nested deeper than 64 levels, or one
-    that cannot be re-serialised, is not kept and settles at the larger of the
+    by hand; the error says so. A reply nested deeper than 64 levels, one
+    that cannot be re-serialised, one shorter than its `Content-Length`, or one
+    completing after the deadline is not kept and settles at the larger of the
     worst case and its readable usage numbers, which are kept apart first; only a short string `id`, `model` and
     `provider` from the reply go into the ledger. The mock keeps a caller-chosen `--ledger` (required
     there); it spends nothing.
@@ -210,7 +214,8 @@ opt-in OpenRouter real mode described below.
       cost is settled as reported. The child records it and exits 0; its
       content goes to `response-content.INCOMPLETE.txt` (never bound, never
       applied), and the parent prints `INCOMPLETE: …` and exits 7. A mock
-      reply cut off the same way is INCOMPLETE too.
+      reply cut off the same way is INCOMPLETE too, if it holds a message with
+      string content and is marked MOCK (otherwise 5, or 4 when not MOCK).
     - A success needs exactly one choice that finishes with `"stop"` and
       holds a `message` object whose `content` is a string (an empty string
       counts). A missing, null, non-string or unknown `finish_reason`, more

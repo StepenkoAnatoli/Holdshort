@@ -1869,9 +1869,9 @@ class BT187_BreakTestOf5f57d23(Base):
         def race(D, OR):  # another process reserves between the child's preview and its own reservation
             orig = OR.reserve
 
-            def reserve(ledger, worst, stop, meta):
+            def reserve(ledger, worst, stop, meta, **kw):  # **kw: reserve() also takes deadline_at (GPT round 15)
                 orig(ledger, 4_500_000 - OR.spent_micro(ledger) - 1, 4.5, {"kind": "racing"})
-                return orig(ledger, worst, stop, meta)
+                return orig(ledger, worst, stop, meta, **kw)
             OR.reserve = reserve
         rc, rec, D, _ = self.dispatch(bp, pp, dp, prepare=race)
         self.assertEqual(rec.calls, [])
@@ -2378,7 +2378,9 @@ class GPT11_ReviewOfAa4e45d(Base):
         port = self._serve(short)
         r = self._chat_to(OR, f"http://127.0.0.1:{port}/api/v1", 5.0)
         self.assertIsNone(r["response"], "a truncated reply was accepted as complete")
-        self.assertEqual(r["cost-micro"], r["worst-case-micro"])
+        # the worst case, or the readable usage.cost ($0.0123) when higher: a refused body still
+        # proves its readable charge (GPT round 15, N1)
+        self.assertEqual(r["cost-micro"], max(r["worst-case-micro"], 12300))
         self.assertIn("incomplete", r["error"] or "")
 
     def test_f3_a_total_showing_separate_reasoning_is_not_undercut_by_a_low_cost(self):
@@ -3077,7 +3079,9 @@ class GPT13_ReviewOf849d164(Base):
         finally:
             OR.threading = _th
         self.assertIsNone(r["response"], "a reply that completed after the deadline was kept")
-        self.assertEqual(r["cost-micro"], r["worst-case-micro"])
+        # the worst case, or the readable usage.cost ($0.0123) when higher: a refused body still
+        # proves its readable charge (GPT round 15, N1)
+        self.assertEqual(r["cost-micro"], max(r["worst-case-micro"], 12300))
         self.assertIn("deadline", r["error"] or "")
 
     def test_f4_a_publication_failure_after_settlement_is_reported_not_raised(self):
@@ -3187,11 +3191,13 @@ class GPT14_ReviewOfC2554df(Base):
         OR = load("openrouter.py")
         rec = Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
-        with self.assertRaises(OR.BudgetError):
+        with self.assertRaises(OR.BudgetError) as cm:
             OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
                     recheck=lambda: "brief deadline passed while waiting")
         self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
-        self.assertIn("deadline", (self.log.read_text(encoding="utf-8") if self.log.exists() else "") + "deadline")
+        # the recheck's own reason is what the refusal reports (GPT round 15: the old assertion could not fail)
+        self.assertIn("brief deadline passed while waiting", str(cm.exception))
+        self.assertIsInstance(cm.exception, OR.RecheckRefused)
 
     def test_f2_the_child_rechecks_its_gates_after_blocking_preparation(self):
         bp, pp, dp, _ = self.decided()
@@ -3209,6 +3215,125 @@ class GPT14_ReviewOfC2554df(Base):
         rc, rec, D, _ = self.dispatch(bp, pp, dp, prepare=late_gate)
         self.assertEqual(rec.calls, [], "sent although the gates no longer pass")
         self.assertNotEqual(rc, 0, self.out)
+
+
+
+class GPT15_ReviewOf30c998f(Base):
+    """GPT round 15 on 30c998f: billing evidence lost on a short or late body (N1); an unbounded recheck and lock wait
+    (N2); a refusal after the waits reported as a budget refusal (N6)."""
+
+    BODY = GPT14_ReviewOfC2554df.BODY
+    PRICE5 = GPT14_ReviewOfC2554df.PRICE5
+
+    def test_n1_a_short_body_keeps_its_readable_billing_evidence(self):
+        body = json.dumps(reply(usage={"prompt_tokens": 10, "completion_tokens": 10, "cost": 3.0})).encode()
+
+        def short(conn, stop):  # complete JSON, one declared byte never sent
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                         + str(len(body) + 1).encode() + b"\r\n\r\n" + body)
+        OR = load("openrouter.py")
+        port = GPT11_ReviewOfAa4e45d._serve(self, short)
+        OR.OPENROUTER_BASE = f"http://127.0.0.1:{port}/api/v1"
+        OR.OPENER_FACTORY = OR._opener
+        r = OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
+                    timeout=5.0)
+        self.assertIsNone(r["response"], "control: the short reply itself is still refused")
+        self.assertIn("incomplete", r["error"] or "")
+        self.assertGreaterEqual(r["cost-micro"], 3_000_000, "the readable $3 charge was lost with the short body")
+        self.assertGreaterEqual(OR.spent_micro(self.spend), 3_000_000)
+
+    def test_n1_a_late_body_keeps_its_readable_billing_evidence(self):
+        import threading as _th
+        OR = load("openrouter.py")
+
+        class LateTimer:
+            def __init__(self, *a, **k):
+                self.daemon = True
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                pass
+        OR.threading = SimpleNamespace(Timer=LateTimer, Lock=_th.Lock, Thread=_th.Thread, local=_th.local)
+        OR.OPENER_FACTORY = Recorder(payload=reply(usage={"prompt_tokens": 10, "completion_tokens": 10, "cost": 3.0}),
+                                     delay=0.3).factory
+        try:
+            r = OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
+                        timeout=0.05)
+        finally:
+            OR.threading = _th
+        self.assertIsNone(r["response"])
+        self.assertGreaterEqual(r["cost-micro"], 3_000_000, "the readable $3 charge was lost with the late body")
+
+    def test_n2_a_blocking_recheck_is_bounded_and_the_reservation_released(self):
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        called = []
+        t0 = time.monotonic()
+        with self.assertRaises(OR.BudgetError):
+            OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
+                    deadline_at=time.monotonic() + 0.3, recheck=lambda: called.append(1) or time.sleep(3))
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.5, f"the recheck held the call {elapsed:.1f} s past its 0.3 s deadline")
+        self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
+
+    def test_n2_no_recheck_runs_once_the_deadline_has_passed(self):
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        called = []
+        real_reserve = OR.reserve
+
+        def slow_reserve(*a, **k):  # the deadline passes while reserving
+            out = real_reserve(*a, **k)
+            time.sleep(0.4)
+            return out
+        OR.reserve = slow_reserve
+        with self.assertRaises(OR.BudgetError):
+            OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
+                    deadline_at=time.monotonic() + 0.2, recheck=lambda: called.append(1))
+        self.assertEqual(called, [], "the recheck ran after the deadline had already passed")
+        self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
+
+    def test_n2_the_spend_ledger_lock_wait_is_bounded_by_the_deadline(self):
+        import fcntl
+        import threading as _th
+        OR = load("openrouter.py")
+        OR.ensure_parent(self.spend)
+        lock = os.open(str(self.spend) + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _th.Timer(3.0, lambda: (fcntl.flock(lock, fcntl.LOCK_UN), os.close(lock))).start()
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        t0 = time.monotonic()
+        with self.assertRaises(OR.BudgetError):
+            OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
+                    timeout=0.3)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.5, f"waited {elapsed:.1f} s for the ledger lock past a 0.3 s deadline")
+        self.assertEqual(rec.calls, [])
+        time.sleep(3.0)  # let the holder release before cleanup
+
+    def test_n6_a_refusal_after_the_waits_is_a_child_refusal_exit_3(self):
+        bp, pp, dp, _ = self.decided()
+
+        def late_gate(D, OR):
+            calls, real_verify = [], D.verify
+
+            def verify(args, child=False):
+                if child:
+                    calls.append(1)
+                    if len(calls) >= 2:
+                        return None, None, "brief deadline passed while waiting for the spend ledger"
+                return real_verify(args, child=child)
+            D.verify = verify
+        rc, rec, D, _ = self.dispatch(bp, pp, dp, prepare=late_gate)
+        self.assertEqual(rec.calls, [])
+        self.assertEqual(rc, D.REFUSED, f"a gate refusal after the waits must exit 3, as at child_verify\n{self.out}")
+        self.assertIn("REFUSED in the sending child", self.out)
+        self.assertNotIn("(budget)", self.out)
 
 
 if __name__ == "__main__":

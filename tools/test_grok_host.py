@@ -1605,6 +1605,18 @@ class BreakTest3d215f8(IncompleteMock):
         p, _ = self.dispatch(bp, dp, state="st7-new")  # the third decision was never used
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
+    def test_gpt15_n5_a_length_cut_mock_reply_needs_a_message_and_the_mock_marker(self):
+        # GPT round 15 on 30c998f, N5: "length" returned 7 before the message and MOCK-marker checks
+        brief = self.fix / "brief-general.json"
+        for name, kw, want in (("no message", {"choice": {"finish_reason": "length"}}, 5),
+                               ("not marked MOCK", {"extra": {"mock": False}}, 4)):
+            with self.subTest(name):
+                self.ledger.unlink(missing_ok=True)
+                p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve("length", **kw),
+                                     state=f"n5-{name.replace(' ', '-')}")
+                self.assertEqual(p.returncode, want, p.stdout + p.stderr)
+                self.assertNotIn("INCOMPLETE", p.stdout)
+
     def test_gpt15_an_empty_error_object_in_a_mock_reply_is_an_error(self):
         # GPT on 9d61661: the mock side of 9d61661's P2 fix had no regression test
         brief = self.fix / "brief-general.json"
