@@ -213,9 +213,11 @@ time-of-day window, a window above the base beside long-context pricing (how the
 two combine is not listed), a window above the base or a long-context override
 that does not restate a listed cache-write price, any pricing field other than
 the input, output, cache-write and cache-read rates and the window or
-long-context conditions unless it is a zero rate (a per-request fee, web search,
-image, audio or reasoning price), and a cache-read rate above the row's lowest
-input rate. With no cache-write price listed, each window's and the long-context
+long-context conditions unless it is a zero rate (a per-request fee, image,
+audio or reasoning price), and a cache-read rate above the row's lowest input
+rate. A nonzero `web_search` price (xAI lists one) is accepted and noted in the
+row's `unrequested_prices_note`: the request is a fixed key set with no plugins,
+tools or web search, so it is never charged. With no cache-write price listed, each window's and the long-context
 override's write rate is the one it restates, else its own input rate, and the
 row takes the dearest. Worst case
 (`comparison_runner._reservation_usd` at the longest run id): luna $0.16,
@@ -227,12 +229,24 @@ the transport):
 
 - the model is a namespaced id with no `:` variant (`:floor`, `:nitro` and
   `:free` change which endpoints may serve), and not an `openrouter/...` router;
-- `route.only` is a **base** provider slug equal to the model's namespace: the
-  maker serves it, never a cloud reseller or quantized host. A base slug never
-  matches the maker's tier endpoints (`openai/flex`, `openai/fast`,
-  `.../ultrafast`), and a slug with a `/` segment refuses;
+- `route.only` is a **base** provider slug equal to the maker's own slug: the
+  maker serves it, never a cloud reseller or quantized host. The maker's slug is
+  the model's namespace, except for xAI, whose models are `x-ai/...` and whose
+  endpoints are tagged `xai` (`comparison_manifest.OPENROUTER_MAKER_SLUGS`);
+  `x-ai/grok-4.20` therefore pins `xai`, and `xai` is accepted for no other
+  namespace; `xai` is reserved as that alias, so a model id in an `xai/...`
+  namespace refuses (route, transport and price sheet). A base slug never matches the maker's tier endpoints
+  (`openai/flex`, `openai/fast`, `xai/priority`, `.../ultrafast`), and a slug
+  with a `/` segment refuses. A base slug does reach the maker's non-tier
+  variants (`xai/zdr`): the price sheet accepts one only when it is the same
+  provider and model, unquantized, at a `pricing` object equal to the standard
+  endpoint's, and lists it in the row's `sibling_endpoints`. The request pins
+  the provider and its standard tier, not one endpoint: OpenRouter may serve it
+  from the standard endpoint or such a sibling, and the response's router
+  metadata names the provider, not which of its endpoints served;
 - `route.observed_models` is the requested id and the endpoint's dated id
-  (`openai/gpt-6-luna-20260922`), which must be the price row's
+  (`openai/gpt-6-luna-20260922`), both in the model's namespace (`x-ai/...`
+  for Grok, not the `xai` slug); the dated id must be the price row's
   `endpoint_model`; the row must name the same slug and provider name at the
   standard tier.
 
