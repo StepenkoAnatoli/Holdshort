@@ -1638,18 +1638,26 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                         # one; a listing of /proc/<pid>/task read thread by thread was not one snapshot (GPT's
                         # twenty-third review). NSsid's first entry is the session in /proc's PID namespace, as
                         # stat's session field is
-                        with open(f"/proc/{name}/status", "rb") as f:
-                            fields = dict(line.split(b":", 1) for line in f.read().splitlines() if b":" in line)
-                        state = fields[b"State"].split()[0]
+                        # A record that reads X (dead), or counts no thread, is of a task being released while it
+                        # was read: when a thread other than the main one execs, the kernel moves it onto the
+                        # process's pid and releases the old main thread, and a read that had taken the old one
+                        # printed "X" or "Z" with "Threads: 0" (or "X" with "Threads: 2") while the process ran on.
+                        # In 4 million reads of a process exec'ing that way none read "Z" with "Threads: 1", while
+                        # 809 read X; B3 passed 5 times in 20 with such a process running (the break test of 1cd1d18,
+                        # H6). So such a record is read again: the pid then names the process's live thread, or
+                        # nothing (gone). One that still reads so after 100 reads is unreadable, as is a thread count
+                        # below 1 otherwise, never a sign the process is gone (GPT's twenty-seventh review)
+                        for _ in range(100):
+                            with open(f"/proc/{name}/status", "rb") as f:
+                                fields = dict(line.split(b":", 1) for line in f.read().splitlines() if b":" in line)
+                            state = fields[b"State"].split()[0]
+                            threads = int(fields[b"Threads"].split()[0])
+                            if state != b"X" and threads >= 1:
+                                break
+                        else:
+                            raise ValueError(f"/proc/{name}/status read {state!r} with Threads {threads} 100 times")
                         session = int(fields[b"NSsid"].split()[0])
-                        threads = int(fields[b"Threads"].split()[0])
-                        # a count below 1 is no count a process can have, except one already released (X, dead): such
-                        # a record is unreadable, never a sign the process is gone. One that read "Z" and "-1" (as a
-                        # policy rewriting the record could give) took a live process for gone, and B3 passed (GPT's
-                        # twenty-seventh review)
-                        if threads < 1 and state != b"X":
-                            raise ValueError(f"/proc/{name}/status gives Threads {threads}")
-                        live = (session == sid or int(name) in seen) and (state not in (b"Z", b"X") or threads > 1)
+                        live = (session == sid or int(name) in seen) and (state != b"Z" or threads > 1)
                     except (FileNotFoundError, ProcessLookupError):  # gone meanwhile
                         continue
                     except (OSError, ValueError, IndexError, KeyError):  # refused, or no record: may be the session's
