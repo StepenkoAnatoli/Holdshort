@@ -943,6 +943,8 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     # deadline, so preparation time counts too and the paid call can never outlast the watchdog (GPT round 14, F2)
     if deadline_at is None:
         deadline_at = time.monotonic() + timeout
+    if time.monotonic() >= deadline_at:  # a deadline refusal before anything else is looked at (GPT round 17, R17-8)
+        raise RecheckRefused("the call's deadline had passed before preparing; nothing reserved or sent")
     if not has_key():
         raise BudgetError(f"{KEY_ENV} is not set")
     body = dict(body)
@@ -964,7 +966,7 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     except ValueError as exc:
         raise BudgetError(f"unsupported request: {exc}") from exc
     worst = worst_case_micro(est, mt, price)
-    if time.monotonic() >= deadline_at:  # a deadline refusal, before the log or the budget is looked at (R16-2)
+    if time.monotonic() >= deadline_at:  # and again before the log or the budget is looked at (R16-2)
         raise RecheckRefused("the call's deadline had passed before preparing; nothing reserved or sent")
     protected = ledger_files(ledger)
     # the log is opened and checked before anything is reserved, and both log lines go to this one checked
@@ -996,8 +998,10 @@ def _release(ledger, call_id, kind, label, why, deadline_at: float, worst: int) 
     deadline. Returns "" when released; otherwise what stays charged, for the refusal to report (fail closed: the
     reservation keeps counting at its worst case, and the refusal names it)."""
     try:
+        # an absolute ceiling: a release that starts late gets no fresh margin; past it, the refusal says what stays
+        # charged at once (GPT round 17, R17-5)
         settle(ledger, call_id, 0, {"kind": kind, "label": label, "cost-source": f"not sent ({why})"},
-               deadline_at=max(deadline_at, time.monotonic()) + CLEANUP_MARGIN_S)
+               deadline_at=deadline_at + CLEANUP_MARGIN_S)
         return ""
     except Exception as exc:  # noqa: BLE001 - any failure leaves the reservation charged; say so, never hide it
         return (f"; the reservation {call_id} stays charged at its worst case ${micro_to_usd(worst):.6f} "
@@ -1008,12 +1012,43 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
                  deadline_at, recheck) -> dict:
     call_id = reserve(ledger, worst, stop_at, {"kind": kind, "label": label, "model-requested": body["model"],
                                                "prompt-estimate": est, "max-tokens": mt}, deadline_at=deadline_at)
+    # one guard over everything between the reservation and the send: any failure before the request can go out
+    # releases the reservation, or names it as still charged (GPT round 17, R17-2). The refusal paths inside
+    # _prepare_send() release on their own and raise BudgetError (RecheckRefused); anything else is caught here.
+    try:
+        req, timeout, call, timer = _prepare_send(body, ledger, log_fd, kind, label, timeout, worst, deadline_at,
+                                                  recheck, call_id)
+    except BudgetError:
+        raise
+    except BaseException as exc:
+        _CALL.deadline = None
+        left = _release(ledger, call_id, kind, label, f"preparing the request failed ({type(exc).__name__})",
+                        deadline_at, worst)
+        if not isinstance(exc, Exception):
+            raise
+        raise RecheckRefused(f"preparing the request failed ({type(exc).__name__}: {exc}); nothing sent{left}") from exc
+    return _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, est, mt, worst, call_id,
+                 req, call, timer)
+
+
+def _prepare_send(body, ledger, log_fd, kind, label, timeout, worst, deadline_at, recheck, call_id):
+    """Everything after the reservation and before the POST: the pre-send log line, the recheck, the request and the
+    call's deadline timer. Returns (request, timeout, deadline, timer); a refusal releases and raises."""
     entry = {"ts": now_iso(), "call-id": call_id, "method": "POST", "url": OPENROUTER_BASE + "/chat/completions",
              "headers": {"Authorization": "Bearer [REDACTED]", "Content-Type": "application/json"},
              "body": _redact_key(body)}  # a key the caller put in the prompt is not logged (F6)
     # the pre-send log line is written by a worker joined only until the deadline: a blocked write can never hold
-    # the reservation past it (GPT round 16, R16-2). Nothing is sent until the line is written.
-    done, failed = _bounded(lambda: _write_log(log_fd, entry), deadline_at)
+    # the reservation past it (GPT round 16, R16-2). Nothing is sent until the line is written. The worker writes
+    # through its own duplicate of the descriptor and closes it: when it is abandoned and the call's descriptor is
+    # closed, a late line still goes to the request log, never to a file that reused the number (GPT round 17, R17-1)
+    wfd = os.dup(log_fd)
+
+    def write():
+        try:
+            _write_log(wfd, entry)
+        finally:
+            os.close(wfd)
+    done, failed = _bounded(write, deadline_at, not_started=lambda: os.close(wfd))
     if failed or not done:
         why = ("request log write failed" if failed else "the request log write did not finish before the call's "
                "deadline")
@@ -1055,24 +1090,24 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
         why = "the call's deadline passed before sending (time spent preparing or waiting for the spend ledger)"
     if why:
         raise RecheckRefused(f"{why}; nothing sent{_release(ledger, call_id, kind, label, why, deadline_at, worst)}")
-    timeout = min(timeout, remaining)
-    status, parsed, error, evidence = None, None, None, None
-    # one deadline for the whole call: at `timeout` seconds the call's sockets are shut down, so a reply dripped slowly
-    # enough to reset every per-read timeout still ends here, settled at the worst case (coordinator's measured H10)
+    # one deadline for the whole call: at the deadline the call's sockets are shut down, so a reply dripped slowly
+    # enough to reset every per-read timeout still ends there, settled at the worst case (coordinator's measured H10)
     # (connection set-up included: GPT review of 5184083)
-    call = _Deadline(timeout, at=deadline_at)
+    call = _Deadline(remaining, at=deadline_at)
     timer = threading.Timer(max(0.0, deadline_at - time.monotonic()), call.expire)
     timer.daemon = True
     _CALL.deadline = call
     timer.start()
+    return req, min(timeout, remaining), call, timer
+
+
+def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, est, mt, worst, call_id, req, call,
+          timer) -> dict:
+    status, parsed, error, evidence, dup_evidence = None, None, None, None, None
     try:
         with OPENER_FACTORY().open(req, timeout=timeout) as resp:
             status = resp.status
-            read_error = None
-            try:
-                data = resp.read(MAX_REPLY_BYTES + 1)
-            except http.client.IncompleteRead as exc:  # a chunked body cut short: keep what arrived (GPT round 16)
-                data, read_error = bytes(exc.partial or b"")[:MAX_REPLY_BYTES + 1], exc
+            data, read_error = _read_body(resp, MAX_REPLY_BYTES + 1)
             # the usage numbers first, from whatever JSON arrived: a reply refused below (late, oversized, shorter
             # than its Content-Length, cut short) is not kept, but its readable billing evidence still counts (GPT
             # round 15, N1). When the whole document cannot be decoded (an absurd integer, a body cut inside a later
@@ -1082,6 +1117,11 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
             except (ValueError, RecursionError) as exc:
                 candidate, decode_error = None, exc
             evidence = _billing_evidence(candidate) if candidate is not None else _usage_evidence(data)
+            # a decodable reply with duplicate usage keys keeps only the last; every readable copy is evidence, so
+            # the conservative merge of all of them counts too (GPT round 17, R17-4)
+            merged = _usage_evidence(data) if candidate is not None else None
+            if merged and _evidence_exceeds(merged, evidence):
+                dup_evidence = merged
             if read_error is not None:
                 raise ValueError(f"incomplete reply: the body was cut short ({read_error!r})")
             if time.monotonic() > call.at:
@@ -1135,6 +1175,10 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
     # (GPT review round 14, F1)
     billed = parsed if parsed is not None else ({"usage": evidence} if evidence else None)
     cost, source = settlement(status, billed, price, worst, mt, identity_ok)
+    if dup_evidence:  # duplicate usage keys: never below what any readable copy proves (GPT round 17, R17-4)
+        dup_cost, _ = settlement(status, {"usage": dup_evidence}, price, worst, mt, False)
+        if dup_cost > cost:
+            cost, source = dup_cost, "duplicate usage keys: the highest readable copy, at least the worst case"
     usage = p.get("usage") if isinstance(p.get("usage"), dict) else {}
     details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
     meta = {"kind": kind, "label": label, "model-requested": body["model"], "model-reported": _short(p.get("model")),
@@ -1297,28 +1341,99 @@ def _depth_over(obj, limit: int) -> bool:
     return False
 
 
-def _bounded(fn, deadline_at: float):
+def _bounded(fn, deadline_at: float, not_started=None):
     """Run fn in a daemon worker joined only until deadline_at. (finished, failure): finished is False when the worker
-    did not end in time; failure names an exception fn raised, or a worker that could not start. A worker left
-    running is abandoned (its result is never used)."""
-    box = {}
+    did not end in time; failure names an exception fn raised, or a worker that could not start (then not_started()
+    runs, for cleanup). A worker left running is abandoned (its result is never used). Success is recorded only
+    after fn returns: a failure whose message cannot even be formatted is still a failure (GPT round 17, R17-6)."""
+    box = {"failed": "the worker ended without finishing"}
 
     def run():
         try:
             fn()
+            box["failed"] = None
         except BaseException as exc:  # noqa: BLE001 - SystemExit included: reported, never taken as success
-            box["failed"] = f"{type(exc).__name__}: {exc}"
+            try:
+                box["failed"] = f"{type(exc).__name__}: {exc}"
+            except BaseException:  # noqa: BLE001
+                box["failed"] = type(exc).__name__
         finally:
             box["ended"] = True
     try:
         worker = threading.Thread(target=run, daemon=True)
         worker.start()
     except Exception as exc:  # noqa: BLE001 - no worker: nothing ran
+        if not_started is not None:
+            not_started()
         return False, f"could not start a worker ({type(exc).__name__}: {exc})"
     worker.join(max(0.0, deadline_at - time.monotonic()))
     if worker.is_alive() or not box.get("ended"):
         return False, None
-    return True, box.get("failed")
+    return True, box["failed"]
+
+
+def _read_body(resp, limit: int):
+    """(bytes, error): up to `limit` bytes of the reply, read piece by piece, so a chunked body cut inside a chunk keeps
+    what arrived (one large read() can drop the bytes of the chunk it was in: GPT round 17, R17-3). error is the
+    IncompleteRead when the body was cut short, else None."""
+    read1 = getattr(resp, "read1", None)
+    if read1 is None:
+        try:
+            return resp.read(limit), None
+        except http.client.IncompleteRead as exc:
+            return bytes(exc.partial or b"")[:limit], exc
+    pieces, total = [], 0
+    try:
+        while total < limit:
+            piece = read1(min(65536, limit - total))
+            if not piece:
+                break
+            pieces.append(piece)
+            total += len(piece)
+    except http.client.IncompleteRead as exc:
+        pieces.append(bytes(exc.partial or b""))
+        return b"".join(pieces)[:limit], exc
+    return b"".join(pieces), None
+
+
+def _merge_values(old, new):
+    """Duplicate billing fields: the larger readable number wins, objects merge field by field, and an unreadable or
+    null value never replaces a readable one (GPT round 17, R17-4)."""
+    def num(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+    if isinstance(old, dict) and isinstance(new, dict):
+        out = dict(old)
+        for k, v in new.items():
+            out[k] = _merge_values(out[k], v) if k in out else v
+        return out
+    if num(old) and num(new):
+        return max(old, new)
+    if num(old) or isinstance(old, dict):
+        return old
+    return new
+
+
+def _merge_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        out[k] = _merge_values(out[k], v) if k in out else v
+    return out
+
+
+def _evidence_exceeds(a, b) -> bool:
+    """True when evidence a holds a number larger than evidence b's for the same field (or b lacks it)."""
+    if not isinstance(a, dict):
+        return False
+    b = b if isinstance(b, dict) else {}
+    for k, v in a.items():
+        if isinstance(v, dict):
+            if _evidence_exceeds(v, b.get(k)):
+                return True
+        elif isinstance(v, (int, float)) and not isinstance(v, bool):
+            w = b.get(k)
+            if not (isinstance(w, (int, float)) and not isinstance(w, bool)) or v > w:
+                return True
+    return False
 
 
 def _bounded_int(text: str):
@@ -1331,8 +1446,9 @@ def _usage_evidence(data: bytes):
     value at the top level only (text inside other fields, such as the content, is never mistaken for it), with
     absurd integers read as unknown. Stops at the first value that cannot be read; returns None when no top-level
     usage object was read in full."""
-    text = data.decode("utf-8", errors="replace")
-    dec = json.JSONDecoder(parse_int=_bounded_int)
+    text = data.decode("utf-8-sig", errors="replace")  # a leading BOM, as json.loads(bytes) accepts (R17-7)
+    # duplicates merged conservatively at every level, and every top-level "usage" copy counts (R17-4)
+    dec = json.JSONDecoder(parse_int=_bounded_int, object_pairs_hook=_merge_pairs)
     usage, i, n = None, 0, len(text)
 
     def ws(j):
@@ -1355,8 +1471,8 @@ def _usage_evidence(data: bytes):
             if i >= n or text[i] != ":":
                 break
             value, i = dec.raw_decode(text, ws(i + 1))
-            if key == "usage":
-                usage = value  # the last one, as json.loads would keep it
+            if key == "usage" and isinstance(value, dict):
+                usage = value if usage is None else _merge_values(usage, value)
             i = ws(i)
             if i < n and text[i] == ",":
                 i += 1

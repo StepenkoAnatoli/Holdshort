@@ -43,10 +43,14 @@ opt-in OpenRouter real mode described below.
   an explicit result passes (a worker that ends without one, fails or cannot
   start refuses). A failure, a recheck that does not finish or an exhausted
   deadline releases the reservation, sends nothing and is a child refusal
-  (exit 3), not a budget refusal (exit 6). The release waits for the ledger at
-  most 15 s past the deadline, inside the watchdog's 30 s margin; if it cannot
-  be recorded, the refusal names the reservation's call id and says it stays
-  charged at its worst case (fail closed). A single local ledger write or fsync
+  (exit 3), not a budget refusal (exit 6). Any other failure between the
+  reservation and the send (building the log line or the request, a missing
+  key, the timer) releases the reservation the same way. The release waits for
+  the ledger until 15 s past the deadline at most, an absolute ceiling inside
+  the watchdog's 30 s margin; if it cannot be recorded, the refusal names the
+  reservation's call id and says it stays charged at its worst case (fail
+  closed). An abandoned log worker writes through its own duplicate of the
+  log's descriptor, so a late line can only land in the request log. A single local ledger write or fsync
   that the kernel blocks cannot be interrupted from Python; the watchdog is the
   backstop there, and the reservation then stays charged; connection set-up is included, not per socket read:
   a DNS lookup or TCP connect still running at the deadline is abandoned and
@@ -112,7 +116,10 @@ opt-in OpenRouter real mode described below.
     its readable usage numbers, which are kept apart first. When the reply
     cannot be decoded as a whole (an absurd integer, a body cut inside a later
     field), its top-level `usage` object alone is read value by value, at the
-    top level only, so text inside the content is never taken for usage; only a short string `id`, `model` and
+    top level only, so text inside the content is never taken for usage. The
+    body is read piece by piece, so a chunk cut short keeps the bytes that
+    arrived. Duplicate `usage` keys, or duplicate fields inside one, never
+    lower the evidence: the highest readable value of each counts; only a short string `id`, `model` and
     `provider` from the reply go into the ledger. The mock keeps a caller-chosen `--ledger` (required
     there); it spends nothing.
   - `openrouter_run_policy.py` reads the same spend ledger for the allowance

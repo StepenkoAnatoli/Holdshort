@@ -3694,5 +3694,147 @@ class GPT16_ReviewOf7587d98(Base):
         self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
 
 
+
+class GPT17_ReviewOf722752b(Base):
+    """GPT round 17 on 722752b: an abandoned log worker on a recycled descriptor (R17-1); preparation errors after the
+    reservation (R17-2); a real chunk cut short (R17-3); duplicate billing keys (R17-4); a cleanup deadline that was
+    not absolute (R17-5); a failing worker reported as done (R17-6); a UTF-8 BOM (R17-7); the entry check (R17-8)."""
+
+    BODY = GPT14_ReviewOfC2554df.BODY
+    PRICE5 = GPT14_ReviewOfC2554df.PRICE5
+
+    def _chat(self, OR, **kw):
+        return OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t", **kw)
+
+    def test_r17_1_an_abandoned_log_write_never_lands_in_a_recycled_descriptor(self):
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Recorder(payload=reply()).factory
+        real = OR._write_log
+        n = []
+
+        def slow(fd, entry):
+            n.append(1)
+            if len(n) == 1:
+                time.sleep(1.0)
+            return real(fd, entry)
+        OR._write_log = slow
+        try:
+            with self.assertRaises(OR.BudgetError):
+                self._chat(OR, deadline_at=time.monotonic() + 0.3)
+            other = self.dir / "unrelated.txt"
+            fds = [os.open(other, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600) for _ in range(4)]  # reuse fd numbers
+            time.sleep(1.5)
+            for fd in fds:
+                os.close(fd)
+        finally:
+            OR._write_log = real
+        self.assertEqual(other.read_text(encoding="utf-8"), "", "the late log line went into an unrelated file")
+
+    def test_r17_2_a_failure_while_building_the_request_releases_and_names_the_reservation(self):
+        import urllib.request as _ur
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        real = _ur.Request
+        _ur.Request = lambda *a, **k: (_ for _ in ()).throw(OSError(22, "bad request object"))
+        try:
+            with self.assertRaises(OR.BudgetError):
+                self._chat(OR)
+        finally:
+            _ur.Request = real
+        self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0), "the unsent reservation stayed charged")
+
+    def test_r17_2_a_key_removed_before_the_send_releases(self):
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        try:
+            with self.assertRaises(OR.BudgetError):
+                self._chat(OR, recheck=lambda: os.environ.pop("OPENROUTER_API_KEY", None) and None)
+        finally:
+            os.environ["OPENROUTER_API_KEY"] = DUMMY
+        self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
+
+    def test_r17_3_a_real_chunk_cut_short_keeps_its_readable_charge(self):
+        OR = load("openrouter.py")
+        prefix = b'{"usage":{"prompt_tokens":1,"completion_tokens":1,"cost":3.0},"choices":['
+
+        def cut(conn, stop):
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+                         b"400\r\n" + prefix)
+        port = GPT11_ReviewOfAa4e45d._serve(self, cut)
+        OR.OPENROUTER_BASE = f"http://127.0.0.1:{port}/api/v1"
+        OR.OPENER_FACTORY = OR._opener
+        r = self._chat(OR, timeout=5.0)
+        self.assertIsNone(r["response"])
+        self.assertGreaterEqual(r["cost-micro"], 3_000_000, "the bytes of the cut chunk were lost")
+
+    def test_r17_4_a_later_duplicate_never_erases_higher_billing_evidence(self):
+        OR = load("openrouter.py")
+        for body in (b'{"usage":{"cost":3},"usage":{"cost":0},"tail":',
+                     b'{"usage":{"cost":3,"cost":0},"tail":',
+                     b'{"usage":{"cost":3},"usage":null,"tail":'):
+            with self.subTest(body=body):
+                ev = OR._usage_evidence(body) or {}
+                self.assertEqual(ev.get("cost"), 3, f"higher evidence erased: {ev}")
+
+    def test_r17_4_a_decodable_reply_with_duplicate_usage_settles_at_the_higher(self):
+        OR = load("openrouter.py")
+        body = ('{"id":"g","model":"%s","provider":"xAI","usage":{"prompt_tokens":1,"completion_tokens":1,'
+                '"cost":3.0},"usage":{"prompt_tokens":1,"completion_tokens":1,"cost":0.0},'
+                '"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}' % MODEL).encode()
+
+        class Raw(FakeResp):
+            def __init__(self):
+                self.status = 200
+
+            def read(self, n=-1):
+                return body
+
+        class Opener:
+            def open(self, req, timeout=None):
+                return Raw()
+        OR.OPENER_FACTORY = Opener
+        r = self._chat(OR)
+        self.assertGreaterEqual(r["cost-micro"], 3_000_000, "the duplicate's lower cost replaced the higher one")
+
+    def test_r17_5_the_cleanup_deadline_is_absolute(self):
+        import fcntl
+        import threading as _th
+        OR = load("openrouter.py")
+        cid = OR.reserve(self.spend, 5000, 4.5, {})
+        fd = os.open(str(self.spend) + ".lock", os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _th.Timer(3.0, lambda: (fcntl.flock(fd, fcntl.LOCK_UN), os.close(fd))).start()
+        t0 = time.monotonic()
+        left = OR._release(self.spend, cid, "t", "t", "late", time.monotonic() - 100, 5000)
+        self.assertLess(time.monotonic() - t0, 1.0, "a late release got a fresh cleanup margin")
+        self.assertIn("stays charged", left)
+        time.sleep(3.0)
+
+    def test_r17_6_a_worker_whose_exception_cannot_be_formatted_is_still_a_failure(self):
+        OR = load("openrouter.py")
+
+        class Unprintable(Exception):
+            def __str__(self):
+                raise RuntimeError("formatting failed")
+
+        def fail():
+            raise Unprintable()
+        done, failed = OR._bounded(fail, time.monotonic() + 2)
+        self.assertTrue(failed, f"a failed worker was reported as successful: {(done, failed)}")
+
+    def test_r17_7_a_bom_does_not_hide_billing_evidence(self):
+        OR = load("openrouter.py")
+        ev = OR._usage_evidence(b'\xef\xbb\xbf{"usage":{"cost":3},"tail":') or {}
+        self.assertEqual(ev.get("cost"), 3)
+
+    def test_r17_8_an_expired_deadline_is_refused_before_request_validation(self):
+        OR = load("openrouter.py")
+        with self.assertRaises(OR.RecheckRefused):
+            OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 0}, self.PRICE5,
+                    ledger=self.spend, request_log=self.log, kind="t", label="t", deadline_at=time.monotonic() - 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
