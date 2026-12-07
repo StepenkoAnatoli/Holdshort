@@ -1424,6 +1424,83 @@ test('third break test of #193 (H2, H3, H5): a trace folder another run removes 
   assert.ok(!existsSync(t3));
 });
 
+// GPT review of #193, round 12. N1: an append that succeeded checked nothing, so a ledger another process moved aside
+// while the line was written (a copy of its old bytes, or nothing, put at the path) kept the line out of the trace:
+// decide returned seq 1, its decision file stood, and status found no ledger record. N2: a lock under a trace path that
+// had become a file (ENOTDIR) was named as standing, for the lead to remove; so was the run's own at its release
+test('GPT review of #193, round 12 (N1, N2): a line written to a file the path no longer names is refused, and its decision file kept; a lock under a path through a file is not named as standing', () => {
+  const kept = (task) => `; decision file ${task}-1.json is kept: remove it only if no whole line of ledger.jsonl records it`;
+  const moved = 'the line was appended to ledger.jsonl, but ledger.jsonl is no longer the file this run appended to (another process removed or replaced it meanwhile), and was left as it is: check it before the next run';
+  // the descriptors the append opens on a path (an exclusive create, or numeric flags), and which of them are still open
+  const counting = (path) => {
+    const open = new Set();
+    const hooks = {
+      openSync: (orig) => (p, flags, ...rest) => { const fd = orig(p, flags, ...rest); if (String(p) === path && (flags === 'ax+' || typeof flags === 'number')) open.add(fd); return fd; },
+      closeSync: (orig) => (fd, ...rest) => { open.delete(fd); return orig(fd, ...rest); }
+    };
+    return { open, hooks };
+  };
+  // a ledger that stood: moved aside, and a copy of its old bytes put at the path, as the line is written
+  const trace = tmp();
+  run(req({ taskId: 'n1-seed' }), { traceDir: trace });
+  const ledger = join(trace, 'ledger.jsonl');
+  const old = readFileSync(ledger);
+  const c1 = counting(ledger);
+  const swap = (orig) => (fd, text) => { FS.renameSync(ledger, join(trace, 'aside.jsonl')); FS.writeFileSync(ledger, old); return orig(fd, text); };
+  assert.throws(() => withFs({ appendFileSync: swap, ...c1.hooks }, () => run(req({ taskId: 'n1-1' }), { traceDir: trace })), { code: 4, message: `${moved}${kept('n1-1')}` });
+  assert.deepEqual(readFileSync(ledger), old, 'the file at the path is left as it is');
+  const aside = readFileSync(join(trace, 'aside.jsonl'), 'utf8');
+  assert.ok(aside.startsWith(old.toString()) && aside.slice(old.length).includes('"n1-1"'), 'the line stands in the file it was written to');
+  assert.ok(existsSync(join(trace, 'decisions', 'n1-1-1.json')), 'the decision file is kept for the lead');
+  assert.equal(c1.open.size, 0, 'the descriptor is closed');
+  // a new ledger: moved aside as the line is written, with nothing or an empty file put at the path
+  for (const [task, put] of [['n1-2', null], ['n1-3', '']]) {
+    const fresh = join(tmp(), 'fresh');
+    const path = join(fresh, 'ledger.jsonl');
+    const c2 = counting(path);
+    const away = (orig) => (fd, text) => { FS.renameSync(path, join(fresh, 'aside.jsonl')); if (put !== null) FS.writeFileSync(path, put); return orig(fd, text); };
+    assert.throws(() => withFs({ appendFileSync: away, ...c2.hooks }, () => run(req({ taskId: task }), { traceDir: fresh })), { code: 4, message: `${moved}${kept(task)}` });
+    assert.equal(existsSync(path) ? readFileSync(path, 'utf8') : null, put, 'what stands at the path is left as it is');
+    assert.match(readFileSync(join(fresh, 'aside.jsonl'), 'utf8'), new RegExp(`"${task}"`));
+    assert.ok(existsSync(join(fresh, 'decisions', `${task}-1.json`)));
+    assert.equal(c2.open.size, 0, 'the descriptor is closed');
+  }
+  // the check itself fails once the line is written: what the path names is not known, and the decision file is kept
+  let written = false;
+  const unread = onAppend(ledger, {
+    appendFileSync: (orig) => (fd, text) => { const out = orig(fd, text); written = true; return out; },
+    fstatSync: (orig) => (fd, ...rest) => { if (written) throw fsError('EIO'); return orig(fd, ...rest); }
+  });
+  assert.throws(() => withFs(unread, () => run(req({ taskId: 'n1-4' }), { traceDir: trace })), { code: 4, message: `the line was appended to ledger.jsonl, but whether ledger.jsonl is still the file this run appended to could not be read (EIO): check it before the next run${kept('n1-4')}` });
+  assert.ok(written);
+  assert.ok(readFileSync(ledger, 'utf8').includes('"n1-4"'), 'the line stands');
+  assert.ok(existsSync(join(trace, 'decisions', 'n1-4-1.json')));
+  // N2: a stale lock, and the trace replaced by a file during the wait, which ends after the deadline. No lock can stand
+  // under a file: the wait is over, not a lock held by another run
+  const t2 = tmp();
+  writeFileSync(join(t2, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`);
+  const wait = Atomics.wait;
+  Atomics.wait = () => { rmSync(t2, { recursive: true, force: true }); writeFileSync(t2, ''); for (const end = performance.now() + 10; performance.now() < end;); return 'timed-out'; };
+  try {
+    assert.throws(() => status('t-1', { traceDir: t2, policyPath: POLICY_PATH, lockWaitMs: 5 }), { code: 4, message: LOCK_LATE });
+  } finally {
+    Atomics.wait = wait;
+  }
+  // N2, at the release: the trace is replaced by a file while a command runs; its lock cannot stand there, so the
+  // command is not told that route.lock could not be removed
+  const t3 = tmp();
+  run(req({ taskId: 'n2-1' }), { traceDir: t3 });
+  let swapped = false;
+  const thenFile = (orig) => (p, ...rest) => {
+    const out = orig(p, ...rest);
+    if (!swapped && String(p) === join(t3, 'ledger.jsonl')) { swapped = true; FS.renameSync(t3, `${t3}-aside`); FS.writeFileSync(t3, ''); }
+    return out;
+  };
+  const st = withFs({ readFileSync: thenFile }, () => status('n2-1', { traceDir: t3, policyPath: POLICY_PATH }));
+  assert.ok(swapped);
+  assert.match(st.text, /^task: n2-1\n/, 'the command answers, with nothing said of route.lock');
+});
+
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,
 // a wait of NaN or '50' never ended (Atomics.wait reads NaN as forever; Date.now() + '50' is a string), and a wall clock
 // stepped back an hour stretched a 100 ms wait by that hour. Each case runs in a child, so one that never ends is killed

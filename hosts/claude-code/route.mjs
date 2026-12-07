@@ -828,15 +828,16 @@ const ledgerPath = (traceDir) => join(traceDir, 'ledger.jsonl');
 export const LOCK_NAME = 'route.lock';
 export const LOCK_WAIT_MS = 10000;
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-// null when the lock is gone (its holder released it as this run's wait ended). A lock whose own entry stands and cannot
-// be read (a link that leads nowhere) is 'unreadable', named as standing: the exclusive create meets it every time
-// (third break test: H4: it was read as gone, and every run was told to run again)
+// null when the lock is gone (its holder released it as this run's wait ended), or cannot stand (the trace's path now
+// leads through a file: ENOTDIR; GPT review of #193, round 12: N2, it was named as standing, for the lead to remove). A
+// lock whose own entry stands and cannot be read (a link that leads nowhere) is 'unreadable', named as standing: the
+// exclusive create meets it every time (third break test: H4: it was read as gone, and every run was told to run again)
 function lockHolder(path) {
   try {
     const h = JSON.parse(readFileSync(path, 'utf8'));
     if (isInt(h?.pid) && isStr(h.command) && isStr(h.since)) return `pid ${h.pid}, ${h.command}, since ${h.since}`;
   } catch (e) {
-    if (e?.code === 'ENOENT' && !stands(path)) return null;
+    if (['ENOENT', 'ENOTDIR'].includes(e?.code) && !stands(path)) return null;
   }
   return 'unreadable';
 }
@@ -844,14 +845,15 @@ function lockHolder(path) {
 // and another run then took, is left. That narrows the harm of removing a held lock and does not close it (GPT review
 // of #193, round 7): node:fs has no atomic compare-and-remove, so a lock removed and retaken between this read and the
 // unlink is removed too. Removing a lock a run still holds is therefore unsupported, and the refusal says so. Returns
-// null when the lock is gone, else why it stands
+// null when the lock is gone, or cannot stand (as lockHolder: GPT review of #193, round 12, N2), else why it stands. A
+// lock replaced by a link that leads nowhere stands, and is named
 function unlock(path, owner) {
   try {
     if (JSON.parse(readFileSync(path, 'utf8'))?.owner !== owner) return null;
     unlinkSync(path);
     return null;
   } catch (e) {
-    return e?.code === 'ENOENT' ? null : `could not be removed (${e?.code ?? 'error'})`;
+    return ['ENOENT', 'ENOTDIR'].includes(e?.code) && !stands(path) ? null : `could not be removed (${e?.code ?? 'error'})`;
   }
 }
 // the folders this run made for the lock (made), removed again while empty, deepest first. Only those are removed:
@@ -1145,6 +1147,13 @@ function appendWhole(path, text) {
     }[left];
     throw Object.assign(new RouterError(4, `cannot append to ${name} (${e?.code ?? 'error'})${why}`), { left });
   }
+  // the line is written: the path must still name the file it was written to (GPT review of #193, round 12: N1; a ledger
+  // another process moved aside as the line was written kept the line out of the trace, and the command succeeded). It
+  // is checked once, while the descriptor is held: a change after that comes after the record, as any later change to
+  // the trace does
+  let at = null;
+  let unread = null;
+  try { at = names(path, fd, created); } catch (e) { unread = e; }
   try {
     closeSync(fd);
   } catch (e) {
@@ -1152,6 +1161,10 @@ function appendWhole(path, text) {
     // file, and a close that reports a deferred write error leaves what it holds unknown
     throw Object.assign(new RouterError(4, `cannot append to ${name} (${e?.code ?? 'error'}); the line was written, but ${name} could not be closed, so what it holds is not known: check it before the next run`), { left: 'unknown' });
   }
+  // the line stands in the file it was written to, which is left as it is, and so is what stands at the path; the
+  // decision or Outcome file is kept for the lead (writeRecorded)
+  if (unread !== null) throw Object.assign(new RouterError(4, `the line was appended to ${name}, but whether ${name} is still the file this run appended to could not be read (${unread?.code ?? 'error'}): check it before the next run`), { left: 'unknown' });
+  if (at !== true) throw Object.assign(new RouterError(4, `the line was appended to ${name}, but ${name} is no longer the file this run appended to (another process removed or replaced it meanwhile), and was left as it is: check it before the next run`), { left: 'replaced' });
 }
 function shut(fd) {
   try { closeSync(fd); } catch { /* the descriptor is released either way */ }
