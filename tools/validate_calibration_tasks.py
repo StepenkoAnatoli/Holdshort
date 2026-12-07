@@ -254,6 +254,26 @@ def _files_for(t: dict, overlay: dict | None) -> dict:
     return {**(t.get("files") or {}), **(overlay or {})}
 
 
+def reference_reply(t: dict) -> str:
+    """The reply a model would send to give the task's reference: one code block for a legacy task or a task with no
+    starting files, else a `### path` block for each file the reference changes or adds (one of its files when it
+    changes none). GPT review of 324b5de: run_task sends it through grade_reply's own reply parser."""
+    files, ref = t.get("files") or {}, t["reference"]
+    if t.get("schema") == "legacy" or not files:
+        (code,) = ref.values()
+        return "```python\n" + code + ("" if code.endswith("\n") else "\n") + "```\n"
+    sent = {n: c for n, c in ref.items() if files.get(n) != c} or dict(list(ref.items())[:1])
+    return "\n".join(f"### {n}\n```python\n{c.rstrip(chr(10))}\n```\n" for n, c in sent.items())
+
+
+_LEADING_BLANK_LINES = re.compile(r"\A(?:[ \t]*\n)+")
+
+
+def _same_text(a: str, b: str) -> bool:
+    """Equal but for what the reply parsers drop or add: blank lines at the start and white space at the end."""
+    return _LEADING_BLANK_LINES.sub("", a).rstrip() == _LEADING_BLANK_LINES.sub("", b).rstrip()
+
+
 def _tests_for(t: dict, visible: bool = False) -> dict:
     name = "test_candidate.py" if t.get("schema") == "legacy" else "test_hidden.py"
     return {"test_visible.py": t["visible_tests"]} if visible else {name: t["tests"]}
@@ -321,6 +341,23 @@ def run_task(t: dict, repeat: int = 3) -> dict:
         if why:
             rec["problems"].extend(why)
             return rec
+    # GPT review of 324b5de: a reference the reply grammar cannot express (a path with a space, more than 30 changed
+    # files, a line that ends in a code fence) passed, because it was graded as written. It is sent through
+    # grade_reply's own reply parser as the reply a model would write, and refused unless that gives its files back;
+    # what is graded is what the parser gives
+    final, why = C.reply_files({**t, "v2": True}, reference_reply(t))
+    if final is None:
+        bad(f"no reply can give the reference: the reply that writes it is refused ({why})")
+        return rec
+    want = _files_for(t, ref)
+    lost = sorted(n for n in {*final, *want} if n not in final or n not in want or not _same_text(final[n], want[n]))
+    if lost:
+        bad(f"no reply can give the reference: the reply that writes it gives other files ({', '.join(lost)[:200]})")
+        return rec
+    unusable = C.unwritable(final)
+    if unusable:
+        bad(f"the reference's files cannot be written: {unusable}")
+        return rec
     try:
         n_assert = count_assertions(t["tests"])
     except SyntaxError as exc:
@@ -344,7 +381,6 @@ def run_task(t: dict, repeat: int = 3) -> dict:
     if t["tests"].strip() and t["tests"].strip() in "".join(files.values()):
         bad("hidden tests appear in the starting files")
     tests = _tests_for(t)
-    final = _files_for(t, ref)
     outcomes, worst, stalled = [], 0.0, []
     for i in range(max(1, repeat)):
         g = _grade(t, final, tests, seed=str(i))

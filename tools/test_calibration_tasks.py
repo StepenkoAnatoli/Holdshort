@@ -1348,8 +1348,11 @@ class T18_ReplyContentThatIsNotText(unittest.TestCase):
 class T19_ReferenceAReplyCanReproduce(unittest.TestCase):
     """Break test of d1e29df (#188 head), H9: the validator passed a reference that no reply could reproduce.
     grade_reply refuses a reply that adds a test module, a non-.py file or a standard-library name, and a task with
-    no starting files is answered with one code block (solution.py)."""
+    no starting files is answered with one code block (solution.py). GPT review of 324b5de: the reply grammar itself
+    (a path with no white space, at most 30 files, a block that ends at the first line ending in a fence) also
+    refused replies the validator passed, so the reference now goes through grade_reply's own reply parser."""
     START = {"solution.py": "def add(a, b):\n    return 0\n"}
+    OK = "def add(a, b):\n    return a + b\n"
 
     def test_h9_the_validator_refuses_a_reference_no_reply_can_reproduce(self):
         ok = "def add(a, b):\n    return a + b\n"
@@ -1375,6 +1378,66 @@ class T19_ReferenceAReplyCanReproduce(unittest.TestCase):
         ref = {"solution.py": "from helpers import add\n", "helpers.py": "def add(a, b):\n    return a + b\n"}
         self.assertEqual(V.run_task(synth(files=self.START, reference=ref), 1)["problems"], [])
         self.assertEqual(V.run_task(synth(files={}), 1)["problems"], [])
+
+    def test_p2_the_validator_refuses_a_reference_the_reply_grammar_cannot_express(self):
+        fenced = "def add(a, b):\n    # as in ```\n    return a + b\n"
+        many = {"solution.py": "from helper_0 import add\n", **{f"helper_{i}.py": self.OK for i in range(30)}}
+        cases = {   # name: (starting files, reference, refused because, a reply equal to the reference)
+            "a path with a space": ({**self.START, "input data.py": "N = 1\n"}, {"input data.py": "N = 2\n"},
+                                    "no `### path` file blocks in the reply", "model-failure"),
+            "a path with a space beside another file": ({**self.START, "input data.py": "N = 1\n"},
+                                                        {"input data.py": "N = 2\n", "solution.py": self.OK},
+                                                        "gives other files (input data.py)", "input data.py"),
+            "31 changed or new files": (self.START, many, "too many files in the reply", "model-failure"),
+            "a line that ends in a fence": (self.START, {"solution.py": fenced},
+                                            "gives other files (solution.py)", "solution.py"),
+            "a fence in a task with no starting files": ({}, {"solution.py": fenced.replace("```", "```x")},
+                                                         "gives other files (solution.py)", "solution.py"),
+            "a fence in a legacy task": (None, {"candidate.py": fenced.replace("```", "```x")},
+                                         "gives other files (candidate.py)", "candidate.py"),
+        }
+        for name, (start, ref, why, reply_gives) in cases.items():
+            with self.subTest(case=name), mock.patch.object(C, "grade_files", side_effect=AssertionError("graded")):
+                t = legacy(reference=ref) if start is None else synth(files=start, reference=ref)
+                self.assertIn(why, " | ".join(V.run_task(t, 1)["problems"]))
+                # what a paid run does with a reply that writes that reference
+                if start is None or not start:
+                    (code,) = ref.values()
+                    self.assertNotEqual(C.code_of("```python\n" + code + "```\n"), code)
+                    continue
+                reply = "".join(f"### {n}\n```python\n{v.rstrip(chr(10))}\n```\n" for n, v in ref.items()
+                                if start.get(n) != v)
+                if reply_gives == "model-failure":
+                    self.assertEqual(C.grade_reply({**t, "v2": True}, reply)["outcome"], "model-failure")
+                else:
+                    self.assertNotEqual(C.parse_reply_files(reply, start)[0].get(reply_gives), ref[reply_gives])
+
+    def test_p2_what_is_graded_is_what_the_reply_parser_gives(self):
+        """Unchanged starting files are not sent (31 starting files, one changed), and the parser's white-space
+        normalization is no refusal: the reference graded is the one the parser gives back."""
+        start = {**self.START, **{f"helper_{i}.py": f"X = {i}\n" for i in range(30)}}
+        graded = []
+
+        def grade_files(files, tests, legacy=False, hashseed="0"):
+            graded.append(dict(files))
+            ok = files.get("solution.py", files.get("candidate.py")) == self.OK
+            return {"outcome": "pass" if ok else "model-failure", "detail": "", "tests": {}, "violations": [],
+                    "seconds": 0.0, "decided_by": "final-record"}
+        cases = {
+            "31 starting files, one changed": (synth(files=start, reference={**start, "solution.py": self.OK}),
+                                               {**start, "solution.py": self.OK}),
+            "no newline at the end": (synth(files=self.START, reference={"solution.py": self.OK.rstrip("\n")}),
+                                      {"solution.py": self.OK}),
+            "no starting files, blank lines first": (synth(reference={"solution.py": "\n\n" + self.OK}),
+                                                     {"solution.py": self.OK}),
+            "legacy, no newline at the end": (legacy(reference={"candidate.py": self.OK.rstrip("\n")}),
+                                              {"candidate.py": self.OK}),
+        }
+        for name, (t, want) in cases.items():
+            with self.subTest(case=name), mock.patch.object(C, "grade_files", side_effect=grade_files):
+                graded.clear()
+                self.assertEqual(V.run_task(t, 1)["problems"], [])
+                self.assertEqual(graded[0], want)
 
 
 if __name__ == "__main__":

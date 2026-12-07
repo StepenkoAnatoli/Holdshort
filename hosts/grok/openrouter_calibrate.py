@@ -287,22 +287,12 @@ def grade_reply(t: dict, text: str) -> dict:
         return {"outcome": "model-failure", "detail": why, "tests": {}, "violations": [], "seconds": 0.0,
                 "decided_by": "none"}
     legacy = not t.get("v2") or t.get("schema") == "legacy"
+    files, why = reply_files(t, text)
+    if files is None:
+        return fail(why)
     if legacy:
-        code = code_of(text or "")
-        if code is None:
-            return fail("no python code block in the reply")
-        files, tests = {"candidate.py": code}, {"test_candidate.py": t["tests"]}
+        tests = {"test_candidate.py": t["tests"]}
     else:
-        if not t.get("files"):
-            code = code_of(text or "")
-            if code is None:
-                return fail("no python code block in the reply")
-            files = {"solution.py": code}
-        else:
-            reply, why = parse_reply_files(text, t["files"])
-            if reply is None:
-                return fail(why)
-            files = {**t["files"], **reply}
         tests = {"test_hidden.py": t["tests"]}
         if t.get("visible_tests"):
             tests["test_visible.py"] = t["visible_tests"]
@@ -310,6 +300,21 @@ def grade_reply(t: dict, text: str) -> dict:
     if why:
         return fail(f"unusable reply files: {why}")
     return grade_files(files, tests, legacy=legacy)
+
+
+def reply_files(t: dict, text: str) -> tuple[dict | None, str]:
+    """(files, why): the files grade_reply grades for a reply, or None and why it gives none. A legacy task's reply is
+    candidate.py from its one code block, a task with no starting files solution.py from it, any other task its
+    starting files with the reply's `### path` blocks over them. GPT review of 324b5de: shared with the calibration
+    validator, which sends each reference through it as a reply that writes the reference's files."""
+    legacy = not t.get("v2") or t.get("schema") == "legacy"
+    if legacy or not t.get("files"):
+        code = code_of(text or "")
+        if code is None:
+            return None, "no python code block in the reply"
+        return {"candidate.py" if legacy else "solution.py": code}, ""
+    reply, why = parse_reply_files(text, t["files"])
+    return (None, why) if reply is None else ({**t["files"], **reply}, "")
 
 
 def run_prepended_tests(code: str, tests: str) -> tuple[bool, str]:
