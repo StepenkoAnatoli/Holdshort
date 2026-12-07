@@ -1,0 +1,105 @@
+{
+ "answer_key_sha256": "8f1d9eaec56427f022738a743ed5aae26b6e5c5adb588092487f78138701ed9d",
+ "boundary": "transport",
+ "clock": "utc+monotonic",
+ "complete": true,
+ "exhibit": null,
+ "exported_at": "2026-12-07T13:14:34.822841+00:00",
+ "harness": {
+  "cohort_difference": "the published pilot ran Codex subagents reading a packet file; this harness sends the packet inline over each provider API with no tool access",
+  "openrouter": "OpenAI Responses API at https://openrouter.ai/api/v1/responses: one input string, store false, reasoning.effort as declared; no tools, no system or developer message, no caching fields; provider {only: [the model's maker], allow_fallbacks: false, require_parameters: true, data_collection: \"allow\" (this profile only; the authorization must list it in data_collection_allowed)}; headers X-OpenRouter-Metadata: enabled (the router metadata names the serving endpoint) and X-OpenRouter-Cache: false (no response-cache replay)",
+  "reasoning_controls": "reasoning settings are provider-specific and not equivalent: medium effort for the GPT profiles and for DeepSeek (v6; v5 used the model default, which is high)"
+ },
+ "key_dimension_cases": {
+  "accounting": 5,
+  "code_trace": 3,
+  "gate_order": 16,
+  "human_gate": 16,
+  "objects": 2,
+  "route": 16
+ },
+ "key_dimension_totals": {
+  "accounting": 19,
+  "code_trace": 3,
+  "gate_order": 16,
+  "human_gate": 16,
+  "objects": 2,
+  "route": 16
+ },
+ "manifest_id": "holdshort-model-comparison-v6",
+ "manifest_sha256": "1513086dd7ede9132644c8b2d7be005ccf8a494a7447fa99e762e7d0ecd61b1c",
+ "mode": "live",
+ "order_conditions": [
+  "canonical",
+  "shuffled"
+ ],
+ "planned_cells": 10,
+ "prices": {
+  "deepseek-v4.1-flash-1017-medium": {
+   "price_revision": "openrouter-endpoints-2026-11-30",
+   "row": {
+    "bounds_source": "GET https://openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash-1017/endpoints at 2026-11-30T01:47:51Z: the 'deepseek' endpoint at the standard tier; cache-read price omitted (no cache-read credit claimed)",
+    "cache_write_note": "The endpoint lists no cache-write price, so cache-write tokens are priced at the input rate; a listed write price would be a new revision.",
+    "cache_write_rate_per_mtok": 0.3,
+    "endpoint_model": "deepseek/deepseek-v4.1-flash-20261017",
+    "input_rate_per_mtok": 0.3,
+    "model": "deepseek/deepseek-v4.1-flash-1017",
+    "output_rate_per_mtok": 1.2,
+    "price_overrides_note": "The endpoint lists 6 time-of-day price override(s), each at or below the base rates; the base rates are the worst case and are what is reserved and priced (no credit is claimed for a cheaper window).",
+    "provider_name": "DeepSeek",
+    "provider_slug": "deepseek",
+    "quantization": "unknown",
+    "service_tier": null,
+    "source_sha256": "c9c7c831d4a952813bfb4680c5668fd714c6b787815f2e93c0dae48eddd77f8b"
+   },
+   "sheet": "tools/comparison/prices-openrouter.json"
+  }
+ },
+ "private_raw_responses": "kept outside the repository; only their sha256 is exported",
+ "private_task_set": false,
+ "profiles": [
+  {
+   "identity_status": "requested-alias",
+   "local": null,
+   "model": "deepseek/deepseek-v4.1-flash-1017",
+   "profile_id": "deepseek-v4.1-flash-1017-medium",
+   "provider": "openrouter",
+   "settings": {
+    "max_output_tokens": 16000,
+    "reasoning_effort": "medium"
+   }
+  }
+ ],
+ "protocol": {
+  "answer_key": "sealed: pinned by sha256 and never read while a prompt is built; a prompt carrying key material refuses",
+  "cold_cache": "each prompt begins with a one-line cell header, so no two prompts share a cacheable prefix; cached-input counters are recorded and no warm-prefix credit is claimed",
+  "feedback": "none",
+  "fresh_context": true,
+  "ordering": "every repeat block holds each profile once per order condition, interleaved in an order derived from schedule_seed",
+  "recording": "every scheduled cell is recorded: completed, truncated, failed, refused, interrupted or not-run",
+  "retries": "none"
+ },
+ "recorded_cells": 10,
+ "repeats": 5,
+ "run_id": "mc-20261207T130457Z-3b4b58",
+ "run_limits": {
+  "max_calls": 10,
+  "max_input_tokens": 625000,
+  "max_output_tokens": 160000,
+  "max_usd": 1,
+  "max_wall_seconds": 28800,
+  "per_call_timeout_s": 300
+ },
+ "schema_version": 1,
+ "smoke": false,
+ "started_at": "2026-12-07T13:04:57.322895+00:00",
+ "status_counts": {
+  "completed": 8,
+  "failed": 0,
+  "interrupted": 0,
+  "not-run": 0,
+  "refused": 0,
+  "truncated": 2
+ },
+ "task_set_sha256": "b9fd82bd7f349f6a6ca93b74fd14b8c5009e4c3905aac88343b4487039bbcb0a"
+}
