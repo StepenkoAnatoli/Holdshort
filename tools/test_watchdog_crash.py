@@ -438,6 +438,12 @@ After GPT's thirtieth review of #179 (test code only):
   - the comment on the import guard states its boundary: it covers imports only, and the files the loaded code is
     mapped from stay trusted (a run whose Python install its children can write trusts them with it); the comment on
     re-reading a record of a task being released says why "Z" with one thread cannot come from that race
+
+After GPT's thirty-first review of #179 (test code only):
+  - B3's runner and case are seen non-dumpable outside prctl too, from the owner of their /proc/<pid>/stat (root's
+    while a process is not dumpable), read with statx into a buffer filled beforehand: an outer policy that answered
+    both PR_SET_DUMPABLE and PR_GET_DUMPABLE with a made-up 0 left the runner, or the case, dumpable while the
+    readback said otherwise, a child traced it, and B3 passed. A getter that fails has a reason of its own
 """
 from __future__ import annotations
 
