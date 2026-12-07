@@ -1754,6 +1754,10 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
             "@functools.wraps(_async_supervise2)\ndef _wrapped_supervise2(*args, **kwargs):\n"
             "    return _async_supervise2(*args, **kwargs)\n\n\nsupervise = functools.partial(_wrapped_supervise2)\n"),
             "supervise is not a synchronous function of"),
+        # GPT on eb817e9 (P2): a class binds the arguments but calling it constructs an object
+        "supervise-a-class": ("route.py", lambda t: t + (
+            "\nclass supervise:\n    def __init__(self, command, task_id, state, timeout=30):\n        pass\n"),
+            "supervise is not a synchronous function of"),
         "decide-generator": ("brief_route.py", lambda t: t + "\ndef decide(brief, policy, now=None):\n    yield {}\n",
                              "decide is not a synchronous function of"),
         "load_brief-async-generator": ("brief_route.py", lambda t: t + "\nasync def load_brief(path):\n    yield {}\n",
@@ -2221,6 +2225,43 @@ class GPTReview8734a32(GPTReview7e9564d):
         self.assertEqual(ledger.stat().st_size, 130)
 
 
+class GPTReviewEb817e9(GPTReview8734a32):
+    """GPT's review of eb817e9 (Convos #28): shared call layers, classes, unterminated ledgers, capacity claims."""
+
+    def test_w1_a_layer_reached_twice_is_not_a_cycle_and_a_class_is_not_a_helper(self):
+        import functools
+        D = _load(DISPATCH, "grok_dispatch_gpt_eb8_w1")
+
+        def sync(x):
+            return x
+
+        async def a(x):
+            return x
+
+        shared = functools.update_wrapper(functools.partial(sync), sync)  # .func and .__wrapped__ are both sync
+        wrapper = functools.wraps(sync)(lambda *args: sync(*args))
+        diamond = functools.partial(wrapper)
+        diamond.__wrapped__ = wrapper  # .func and .__wrapped__ are the same wrapper, which wraps sync
+        shared_async = functools.update_wrapper(functools.partial(a), a)
+        looped = functools.wraps(sync)(lambda *x: None)
+        looped.__wrapped__ = looped
+
+        class Helper:
+            def __init__(self, path):
+                self.path = path
+        for label, value in {"partial whose __wrapped__ is its func": shared, "diamond": diamond}.items():
+            with self.subTest(label):
+                self.assertTrue(D._synchronous(value))
+                self.assertTrue(D._accepts(None)(value))
+        for label, value in {"shared async": shared_async, "true cycle": looped, "a class": Helper}.items():
+            with self.subTest(label):
+                self.assertFalse(D._accepts(None)(value))
+        self.assertFalse(D._synchronous(shared_async))
+        self.assertIsNone(D._call_layers(looped))
+
+    # end of GPTReviewEb817e9
+
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
@@ -2238,6 +2279,9 @@ for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01):
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
         setattr(GPTReview8734a32, _name, None)
+for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32):
+    for _name in [n for n in vars(_cls) if n.startswith("test_")]:
+        setattr(GPTReviewEb817e9, _name, None)
 
 
 if __name__ == "__main__":

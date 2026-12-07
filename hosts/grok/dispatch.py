@@ -87,27 +87,39 @@ def _call_layers(value):
     """Every object calling value goes through: value, then (in any order and nesting) a functools.partial's func,
     a __wrapped__ (functools.wraps), a bound method's __func__, and the __call__ of a callable object that is
     neither a routine nor a class. None for a cycle or more than CALL_LAYERS_MAX layers (GPT on 8734a32)."""
-    layers, stack, seen = [], [value], set()
-    while stack:
-        v = stack.pop()
-        if id(v) in seen or len(layers) >= CALL_LAYERS_MAX:
-            return None
-        seen.add(id(v))
-        layers.append(v)
-        inner = []
+    # Depth-first with "active" (on the current path) and "done" (fully walked) sets (GPT on eb817e9): a layer
+    # reached twice, such as a partial whose .func and .__wrapped__ are the same function, is walked once; only a
+    # layer that reaches itself again while still active is a cycle. Every layer is kept alive in `layers`, so
+    # its id() stays unique during the walk.
+    layers, active, done = [], set(), set()
+
+    def inner(v) -> list:
+        found = []
         if isinstance(v, functools.partial):
-            inner.append(v.func)
+            found.append(v.func)
         if inspect.ismethod(v):
-            inner.append(v.__func__)
-        wrapped = inspect.getattr_static(v, "__wrapped__", None)
-        if wrapped is not None:
-            inner.append(getattr(v, "__wrapped__"))
+            found.append(v.__func__)
+        if inspect.getattr_static(v, "__wrapped__", None) is not None:
+            found.append(getattr(v, "__wrapped__"))
         if not inspect.isroutine(v) and not isinstance(v, (type, functools.partial)):
             call = inspect.getattr_static(type(v), "__call__", None)
             if call is not None and not isinstance(call, type(object.__call__)):  # not the builtin slot
-                inner.append(getattr(type(v), "__call__"))
-        stack.extend(x for x in inner if x is not None)
-    return layers
+                found.append(getattr(type(v), "__call__"))
+        return [x for x in found if x is not None]
+
+    def walk(v) -> bool:
+        if id(v) in done:
+            return True
+        if id(v) in active or len(layers) >= CALL_LAYERS_MAX:  # a cycle, or too many layers
+            return False
+        active.add(id(v))
+        layers.append(v)
+        if not all(walk(x) for x in inner(v)):
+            return False
+        active.discard(id(v))
+        done.add(id(v))
+        return True
+    return layers if walk(value) else None
 
 
 def _synchronous(value) -> bool:
@@ -123,9 +135,11 @@ def _synchronous(value) -> bool:
 
 
 def _accepts(*args, **kwargs):
-    """A check that a value is a synchronous callable that takes the arguments dispatch.py passes it."""
+    """A check that a value is a synchronous callable that takes the arguments dispatch.py passes it. A class is
+    not accepted (GPT on eb817e9): calling it constructs an instance, and the helper contracts are functions whose
+    results dispatch uses (a supervise class would make its "exit code" an object)."""
     def check(value) -> bool:
-        if not callable(value) or not _synchronous(value):
+        if isinstance(value, type) or not callable(value) or not _synchronous(value):
             return False
         try:
             inspect.signature(value).bind(*args, **kwargs)
