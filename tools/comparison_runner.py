@@ -827,13 +827,7 @@ class Runner:
             if problem:
                 reasons.append(problem)
         try:
-            record = ct.load_authorization_record(provider, self.authorization_dir)
-            ct.guard_authorization(provider, record, manifest_sha256=self.manifest["manifest_sha256"],
-                                   profile_id=profile["profile_id"],
-                                   endpoint=self.env.get(ct.KEY_ENV["local"]) if provider == "local" else None,
-                                   now=now, private_task_set=self.private_set,
-                                   data_collection=(cm.route_data_collection(profile.get("route"))
-                                                    if provider == "openrouter" else "deny"))
+            self.authorized_record(profile, now)
         except ct.TransportFailure as error:
             reasons.append(str(error))
         # independently of the record's first failure (guard_authorization stops there), so an unqualified record
@@ -842,6 +836,19 @@ class Runner:
         if egress and egress not in reasons:
             reasons.append(egress)
         return reasons
+
+    def authorized_record(self, profile: dict, now: datetime) -> dict:
+        """The provider's comparison authorization record, read once and checked for this profile, or
+        TransportFailure. A cell is charged against the same record this checked, never a later re-read."""
+        provider = profile["provider"]
+        record = ct.load_authorization_record(provider, self.authorization_dir)
+        ct.guard_authorization(provider, record, manifest_sha256=self.manifest["manifest_sha256"],
+                               profile_id=profile["profile_id"],
+                               endpoint=self.env.get(ct.KEY_ENV["local"]) if provider == "local" else None,
+                               now=now, private_task_set=self.private_set,
+                               data_collection=(cm.route_data_collection(profile.get("route"))
+                                                if provider == "openrouter" else "deny"))
+        return record
 
     def private_egress_problem(self, profile: dict) -> Optional[str]:
         """Why a private task set may not go to this profile's provider, or None: the provider's comparison
@@ -1235,8 +1242,15 @@ class Runner:
                 continue
             ledger = nonce = None
             if self.live:
-                # the allowance spans every run id charged to this authorization, not this run alone
-                record = ct.load_authorization_record(profile["provider"], self.authorization_dir)
+                # the allowance spans every run id charged to this authorization, not this run alone. The record
+                # charged is read and checked here again, so a record changed after the cell's checks is refused
+                # rather than charged and sent (GPT on 64632e9, F1).
+                try:
+                    record = self.authorized_record(profile, now)
+                except ct.TransportFailure as error:
+                    self._end(base, "refused", "live-preconditions",
+                              f"the authorization changed after this cell's checks: {error}")
+                    continue
                 ledger = self.ledger(profile["provider"], record)
                 nonce, spent = ledger.reserve(record, self.run_id, cell_id, reservation["usd"])
                 if spent is not None:

@@ -477,6 +477,30 @@ class OpenRouterRun(Temp):
             self.assertTrue(all(c["status"] == "refused" for c in fx.cells()), bad)
             self.assertEqual(fx.http["openrouter"].requests, [], bad)
 
+    def test_the_record_charged_is_the_record_checked(self):
+        """GPT on 64632e9, F1: the reservation re-read the authorization without checking it again, so a record
+        changed after the cell's checks was charged and the cell sent. The record the reservation charges is now
+        checked first; a changed record refuses the cell and nothing is sent."""
+        allow = {**DEEPSEEK_ROUTE, "data_collection": "allow"}
+        profile = or_profile("or-deepseek", "deepseek/deepseek-v4.1-flash-1017", allow,
+                             settings={"max_output_tokens": 2000})
+        respond = lambda body: or_doc(model=body["model"], provider="DeepSeek", selected="DeepSeek")  # noqa: E731
+        for change in ({}, {"status": "unqualified"}, {"data_collection_allowed": ["another-profile"]}):
+            fx = build(self, profiles=[profile], respond=respond)
+            fx.write_record("openrouter", data_collection_allowed=["or-deepseek"])
+            runner = fx.runner()
+            transport_for = runner._transport_for
+
+            def checked_then_changed(p, change=change, fx=fx, transport_for=transport_for):
+                fx.write_record("openrouter", **change)  # after the cell's checks, before its reservation
+                return transport_for(p)
+
+            runner._transport_for = checked_then_changed
+            runner.run()
+            self.assertEqual(fx.http["openrouter"].requests, [], change)
+            self.assertTrue(all(c["status"] == "refused" and not c["sent"] for c in fx.cells()), change)
+            self.assertIn("authorization", " ".join(c["reason"] or "" for c in fx.cells()), change)
+
     def test_a_private_set_is_never_sent_to_a_route_that_allows_collection(self):
         allow = {**DEEPSEEK_ROUTE, "data_collection": "allow"}
         with self.assertRaises(ct.TransportFailure) as caught:
