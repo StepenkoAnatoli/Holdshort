@@ -1043,15 +1043,21 @@ function stands(path) {
 }
 function readStore(path, name) {
   try {
-    return readFileSync(path, 'utf8');
+    return readFileSync(path);
   } catch (e) {
     throw new RouterError(4, `cannot read ${name} (${e?.code ?? 'error'}); refusing to read or append (${path})`);
   }
 }
 export function readLedger(traceDir = DEFAULT_TRACE) {
+  return ledgerAt(traceDir).records;
+}
+// the ledger's records and the bytes they were read from (read: null when no ledger stood), for the append that follows
+// to compare with the file it opens (fourth break test: H1)
+function ledgerAt(traceDir) {
   const path = ledgerPath(traceDir);
-  if (!stands(path)) return [];
-  const text = readStore(path, 'ledger.jsonl');
+  if (!stands(path)) return { records: [], read: null };
+  const read = readStore(path, 'ledger.jsonl');
+  const text = read.toString('utf8');
   // an append onto an unterminated last line would itself write an unparseable line, repairable only by a rewrite
   // a line written by hand without its newline is a whole record; a line an append failed to finish and could not cut
   // off is not, and a newline added to it makes it unparseable (second break test: H7)
@@ -1059,7 +1065,7 @@ export function readLedger(traceDir = DEFAULT_TRACE) {
   const lines = text.split('\n');
   lines.pop();
   const lastSeq = new Map();
-  return lines.map((line, i) => {
+  const records = lines.map((line, i) => {
     let rec;
     try { rec = JSON.parse(line); } catch { throw new RouterError(4, `ledger line ${i + 1} is unparseable; refusing to read or append (${path})`); }
     const why = validateLedgerRecord(rec);
@@ -1069,6 +1075,7 @@ export function readLedger(traceDir = DEFAULT_TRACE) {
     lastSeq.set(rec['task-id'], rec.seq);
     return rec;
   });
+  return { records, read };
 }
 
 // Holdshort Item 4 (docs/proposals/usage-windows-gate4.md, accepted upstream 2026-10-18): §10.5's null cash counters
@@ -1105,33 +1112,48 @@ function ledgerLine(policy, rec) {
 // called restored). The append opens the file and keeps it: the bytes it held, the append, the read-back and the cut all
 // go through that descriptor, so a failure is undone on the file this run appended to, and the path is removed or called
 // restored only while it still names that file (GPT review of #193, a second review of round 10: F1-R10; matching bytes
-// were taken for the same file, and a file another process put at the path was removed or cut). A file is this run's
-// new one only when its exclusive create made it ('ax+'); one that stands is opened without creating one, so a link
-// that leads nowhere fails the append rather than start a ledger where it points (third break test: H1). The error's
-// left says what the append left: 'restored'; 'whole', the file as it was with the whole line after it, a line that
-// stands (second break test: H8); 'replaced', the path no longer names the file appended to, and what stands there is
-// left as it is; 'unknown', the file could not be read back, or closed after the line was written; or 'uncertain',
-// anything else: it may end with part of the line, which readLedger and readUsage refuse rather than append to (H7).
-// What comes before the append (its folder, the file's open and read) fails the same way, exit 4 (GPT review of #193,
-// round 6), and leaves the file as it was
-function appendWhole(path, text) {
+// were taken for the same file, and a file another process put at the path was removed or cut). A file is created, by
+// an exclusive create ('ax+'), only when the run read none, and is then this run's new one; one the run read is opened
+// without creating one, so a link that leads nowhere fails the append rather than start a ledger where it points (third
+// break test: H1). The error's left says what the append left: 'restored'; 'whole', the file as it was with the whole
+// line after it, a line that stands (second break test: H8); 'replaced', the path no longer names the file appended to,
+// and what stands there is left as it is; 'unknown', the file could not be read back, or closed after the line was
+// written; or 'uncertain', anything else: it may end with part of the line, which readLedger and readUsage refuse
+// rather than append to (H7). What comes before the append (its folder, the file's open and read) fails the same way,
+// exit 4 (GPT review of #193, round 6), and leaves the file as it was. read is what the run read of the file before it
+// built the line (its bytes, or null when none stood): the file opened must still be that, or nothing is appended
+// (fourth break test: H1)
+function appendWhole(path, text, read) {
   const name = basename(path);
   let fd = null;
   let created = false;
   let original = null;
   try {
     mkdirSync(dirname(path), { recursive: true });
-    try {
-      fd = openSync(path, 'ax+');
-      created = true;
-    } catch (e) {
-      if (e?.code !== 'EEXIST') throw e;
+    if (read === null) {
+      try {
+        fd = openSync(path, 'ax+');
+        created = true;
+      } catch (e) {
+        if (e?.code !== 'EEXIST') throw e;
+      }
+    } else {
       fd = openSync(path, constants.O_RDWR | constants.O_APPEND);
       original = bytesOf(fd);
     }
   } catch (e) {
     if (fd !== null) shut(fd);
     throw Object.assign(new RouterError(4, `cannot append to ${name} (${e?.code ?? 'error'})`), { left: 'restored' });
+  }
+  // the line's seq and checks come from what the run read (fourth break test: H1: a ledger another process
+  // replaced, removed or wrote to between the read and the append, a git checkout of the committed trace, was appended
+  // to, the command succeeded, and the ledger no longer read). A file is created only when the run read none, and one
+  // the run read is opened without creating one (removed meanwhile, the open fails); what the descriptor holds must be
+  // what was read. Otherwise nothing is appended, and the file is left as it is. A change between this comparison and
+  // the write is not seen: node:fs has no append-only-if-unchanged
+  if (!created && (read === null || !original.equals(read))) {
+    if (fd !== null) shut(fd);
+    throw Object.assign(new RouterError(4, `cannot append to ${name}: it is not what this run read (another process created, changed or replaced it meanwhile), so nothing was appended, and it was left as it is: check it, then run the command again`), { left: 'restored' });
   }
   try {
     appendFileSync(fd, text);
@@ -1232,8 +1254,8 @@ function undoAppend(fd, path, created, original, line) {
     return 'unknown';
   }
 }
-function appendLine(traceDir, line) {
-  appendWhole(ledgerPath(traceDir), line.text);
+function appendLine(traceDir, line, read) {
+  appendWhole(ledgerPath(traceDir), line.text, read);
 }
 // a new file is written whole or not at all (GPT review of #193, round 5: the same class as a failed append, met on a
 // file's own write, such as a full disk or a file size limit). It is created with 'wx', so it is this run's own, and a
@@ -1284,7 +1306,7 @@ function replaceWhole(path, text) {
 // record whose file was removed, or which the lead was told to remove). When the ledger holds the whole line, the file
 // is kept with it: the record stands. When the ledger could not be restored or read back, the file is kept for the lead,
 // who removes it only if no whole line of the ledger records it
-function writeRecorded(name, path, text, traceDir, line) {
+function writeRecorded(name, path, text, traceDir, line, read) {
   try {
     mkdirSync(dirname(path), { recursive: true });
   } catch (e) {
@@ -1292,7 +1314,7 @@ function writeRecorded(name, path, text, traceDir, line) {
   }
   writeNew(name, path, text, 'nothing is recorded');
   try {
-    appendLine(traceDir, line);
+    appendLine(traceDir, line, read);
   } catch (e) {
     const failed = e instanceof RouterError ? e.message : `cannot append to ledger.jsonl (${e?.code ?? 'error'})`;
     if (e?.left === 'whole') throw new RouterError(4, `${failed}; ${name} is kept with it`);
@@ -1305,10 +1327,10 @@ function writeRecorded(name, path, text, traceDir, line) {
     throw new RouterError(4, `${failed}; ${name} was removed again, so nothing is recorded`);
   }
 }
-function appendRecord(traceDir, policy, rec) {
+function appendRecord(traceDir, policy, rec, read) {
   const { marked, line } = ledgerLine(policy, rec);
   checkWrites([line]);
-  appendLine(traceDir, line);
+  appendLine(traceDir, line, read);
   return marked;
 }
 
@@ -1329,13 +1351,18 @@ function usageConfig(policy) {
 }
 
 export function readUsage(traceDir = DEFAULT_TRACE) {
+  return usageAt(traceDir).readings;
+}
+// as ledgerAt, for usage.jsonl
+function usageAt(traceDir) {
   const path = usagePath(traceDir);
-  if (!stands(path)) return [];
-  const text = readStore(path, 'usage.jsonl');
+  if (!stands(path)) return { readings: [], read: null };
+  const read = readStore(path, 'usage.jsonl');
+  const text = read.toString('utf8');
   if (text.length && !text.endsWith('\n')) throw new RouterError(4, `usage.jsonl does not end with a newline (last line unterminated); refusing to read or append (${path})`);
   const lines = text.split('\n');
   lines.pop();
-  return lines.map((line, i) => {
+  const readings = lines.map((line, i) => {
     let rec;
     try { rec = JSON.parse(line); } catch { throw new RouterError(4, `usage.jsonl line ${i + 1} is unparseable; refusing to read or append (${path})`); }
     const ok = rec && isoMs(rec.ts) !== null && rec.windows && typeof rec.windows === 'object'
@@ -1343,6 +1370,7 @@ export function readUsage(traceDir = DEFAULT_TRACE) {
     if (!ok) throw new RouterError(4, `usage.jsonl line ${i + 1} is not a usage reading; refusing to read or append (${path})`);
     return rec;
   });
+  return { readings, read };
 }
 
 // the three accepted forms: rate_limit_info, its bare unifiedWindows, or { windows: { <w>: { utilization, resets-at } }, note }
@@ -1385,7 +1413,7 @@ function recordUsageLocked(raw, { policyPath = DEFAULT_POLICY, traceDir = DEFAUL
   if (found.length) throw invalid(`credential-shaped value in the usage reading (${findingsText(found)}): its fields are written to the trace and printed as given, so nothing is written (value not shown)`);
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
   const cfg = usageConfig(loadPolicy(policyPath));
-  const readings = readUsage(traceDir);
+  const { readings, read } = usageAt(traceDir);
   const prev = readings[readings.length - 1];
   // readings are monotonic, like the ledger clock
   if (prev && !(isoMs(now) > isoMs(prev.ts))) throw invalid(`invalid usage reading: ts ${now} does not follow the previous reading's ts ${prev.ts} (readings are monotonic)`);
@@ -1393,7 +1421,7 @@ function recordUsageLocked(raw, { policyPath = DEFAULT_POLICY, traceDir = DEFAUL
   const rec = { ts: now, windows, source: 'rate_limit_event', note };
   const text = `${JSON.stringify(rec)}\n`;
   checkWrites([{ name: 'usage.jsonl', text }]);
-  appendWhole(usagePath(traceDir), text);
+  appendWhole(usagePath(traceDir), text, read);
   return rec;
 }
 
@@ -2090,7 +2118,7 @@ export function decide(req, opts = {}) {
 }
 function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE } = {}) {
   const policy = loadPolicy(policyPath);
-  const records = readLedger(traceDir);
+  const { records, read } = ledgerAt(traceDir);
   const readings = policy['usage-windows'] ? readUsage(traceDir) : [];
   const d = computeDecision(req, policy, records, categoryMap(traceDir), { readings });
   const st = taskState(records, req.taskId, policy);
@@ -2125,7 +2153,7 @@ function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRA
     ...(d['speculative-set'] ? { 'speculative-profiles': d['speculative-set'].candidates.map((c) => c.profile), 'speculative-calls': d['speculative-set']['shared-budget'].calls } : {})
   });
   checkWrites([{ name: `decision file ${req.taskId}-${seq}.json`, text: decisionText }, line]);
-  writeRecorded(`decision file ${req.taskId}-${seq}.json`, decisionPath, decisionText, traceDir, line);
+  writeRecorded(`decision file ${req.taskId}-${seq}.json`, decisionPath, decisionText, traceDir, line, read);
   return { route: d.route, text, decision: d, brief, briefFingerprint: fp, decisionPath, record };
 }
 
@@ -2199,7 +2227,7 @@ function dispatchLocked(taskId, profileId, { policyPath = DEFAULT_POLICY, traceD
   const policy = loadPolicy(policyPath);
   const pr = policy.profiles.find((p) => p.id === profileId);
   if (!pr) throw invalid(`unknown profile ${redactText(String(profileId))}`);
-  const records = readLedger(traceDir);
+  const { records, read } = ledgerAt(traceDir);
   const st = taskState(records, taskId, policy);
   assertClock(st, now, taskId);
   const dec = st.lastDecision;
@@ -2272,7 +2300,7 @@ function dispatchLocked(taskId, profileId, { policyPath = DEFAULT_POLICY, traceD
     counters: counters(st, st.callsUsed + 1, st.repairsUsed + (repair ? 1 : 0)), deadline: dec.deadline,
     'brief-fingerprint': dec['brief-fingerprint'], detail, 'outcome-ref': null,
     'decision-seq': dec.seq, repair, deviation: !asDecided, ...usageFields
-  });
+  }, read);
 }
 
 export function recordOutcome(o, opts = {}) {
@@ -2289,7 +2317,7 @@ function recordOutcomeLocked(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAUL
   const ownerId = tupleId(o['owner-profile']);
   const pr = policy.profiles.find((p) => p.id === ownerId);
   if (!pr) throw invalid(`owner-profile ${redactText(String(o['owner-profile']))} is not a policy profile`);
-  const records = readLedger(traceDir);
+  const { records, read } = ledgerAt(traceDir);
   const st = taskState(records, o['task-id'], policy);
   if (!st.records.length) throw refused(`unknown task ${o['task-id']}: no ledger records`);
   assertClock(st, now, o['task-id']);
@@ -2315,7 +2343,7 @@ function recordOutcomeLocked(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAUL
     ...(basis !== undefined ? { 'actual-spend-basis': basis } : {})
   });
   checkWrites([{ name: `outcome ${o['task-id']}-${seq}.json`, text: outcomeText }, line]);
-  writeRecorded(`outcome ${o['task-id']}-${seq}.json`, join(dir, `${o['task-id']}-${seq}.json`), outcomeText, traceDir, line);
+  writeRecorded(`outcome ${o['task-id']}-${seq}.json`, join(dir, `${o['task-id']}-${seq}.json`), outcomeText, traceDir, line, read);
   return marked;
 }
 

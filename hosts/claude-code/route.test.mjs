@@ -1549,6 +1549,78 @@ test('GPT review of #193, round 13 (R13-1): a line written to the file the path 
   }
 });
 
+// fourth break test of #193 (H1, H4): a record's seq and checks come from the ledger the run read, and its line went to
+// whatever file the path named at the append: a ledger another process replaced, removed or wrote to between the read
+// and the append (a git checkout of the committed trace) was appended to, the command succeeded, and the ledger no
+// longer read (seq 2 does not follow 0, or an unparseable line). H4: two trace folders whose ledger is one file through
+// a link, each with its own lock, both recorded seq 2
+test('fourth break test of #193 (H1, H4): a ledger or usage.jsonl another process changed, replaced, removed or created between the read and the append is not appended to, and nothing is recorded', () => {
+  const stale = (name) => `cannot append to ${name}: it is not what this run read (another process created, changed or replaced it meanwhile), so nothing was appended, and it was left as it is: check it, then run the command again`;
+  const afterRead = (path, act) => (orig) => { let done = false; return (p, ...rest) => { const out = orig(p, ...rest); if (!done && String(p) === path) { done = true; act(); } return out; }; };
+  const api = (trace, more = {}) => ({ projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW, ...more });
+  // replaced by another file (here empty) after the read: dispatch refuses, and the file at the path is left as it is
+  const t1 = tmp();
+  const l1 = join(t1, 'ledger.jsonl');
+  run(req({ taskId: 'f1-1' }), { traceDir: t1 });
+  const replace = () => { FS.writeFileSync(`${l1}.other`, ''); FS.renameSync(`${l1}.other`, l1); };
+  assert.throws(() => withFs({ readFileSync: afterRead(l1, replace) }, () => dispatch('f1-1', 'cc-opus-high', api(t1))), { code: 4, message: stale('ledger.jsonl') });
+  assert.equal(readFileSync(l1, 'utf8'), '');
+  // removed after the read: the ledger the run read is opened without creating one, so the open fails and no ledger is
+  // begun; the decision file is removed again
+  const t2 = tmp();
+  const l2 = join(t2, 'ledger.jsonl');
+  run(req({ taskId: 'f1-2' }), { traceDir: t2 });
+  assert.throws(() => withFs({ readFileSync: afterRead(l2, () => FS.unlinkSync(l2)) }, () => run(req({ taskId: 'f1-3' }), { traceDir: t2 })), { code: 4, message: 'cannot append to ledger.jsonl (ENOENT); decision file f1-3-1.json was removed again, so nothing is recorded' });
+  assert.ok(!existsSync(l2));
+  assert.ok(!existsSync(join(t2, 'decisions', 'f1-3-1.json')));
+  // written to after the read (part of a line): the outcome is not recorded, and what the other process wrote stands
+  const t3 = tmp();
+  const l3 = join(t3, 'ledger.jsonl');
+  const d3 = run(req({ taskId: 'f1-4' }), { traceDir: t3 });
+  dispatch('f1-4', 'cc-opus-high', api(t3));
+  const o = outcome({ 'task-id': 'f1-4', 'original-brief-fingerprint': d3.briefFingerprint });
+  const before = readFileSync(l3, 'utf8');
+  assert.throws(() => withFs({ readFileSync: afterRead(l3, () => FS.appendFileSync(l3, '{"partial')) }, () => recordOutcome(o, api(t3))), { code: 4, message: `${stale('ledger.jsonl')}; outcome f1-4-3.json was removed again, so nothing is recorded` });
+  assert.equal(readFileSync(l3, 'utf8'), `${before}{"partial`);
+  assert.ok(!existsSync(join(t3, 'outcomes', 'f1-4-3.json')));
+  // created after the run found none (here as its decision file is created): it is not this run's new file
+  const t4 = tmp();
+  const l4 = join(t4, 'ledger.jsonl');
+  const theirs = `${JSON.stringify({ x: 1 })}\n`;
+  const create = (orig) => (p, flags, ...rest) => { const fd = orig(p, flags, ...rest); if (basename(String(p)) === 'f1-5-1.json') FS.writeFileSync(l4, theirs); return fd; };
+  assert.throws(() => withFs({ openSync: create }, () => run(req({ taskId: 'f1-5' }), { traceDir: t4 })), { code: 4, message: `${stale('ledger.jsonl')}; decision file f1-5-1.json was removed again, so nothing is recorded` });
+  assert.equal(readFileSync(l4, 'utf8'), theirs);
+  // usage.jsonl, the same
+  const ut = tmp();
+  const u = join(ut, 'usage.jsonl');
+  const reading = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };
+  writeFileSync(u, '');
+  assert.throws(() => withFs({ readFileSync: afterRead(u, () => FS.unlinkSync(u)) }, () => route.recordUsage(reading, { traceDir: ut, policyPath: USAGE_POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to usage.jsonl (ENOENT)' });
+  assert.ok(!existsSync(u));
+  writeFileSync(u, '');
+  assert.throws(() => withFs({ readFileSync: afterRead(u, () => FS.appendFileSync(u, '\n')) }, () => route.recordUsage(reading, { traceDir: ut, policyPath: USAGE_POLICY_PATH, now: NOW })), { code: 4, message: stale('usage.jsonl') });
+  assert.equal(readFileSync(u, 'utf8'), '\n');
+  // H4: trace b's ledger and decisions are links to trace a's. A dispatch on b, made while a dispatch on a has read the
+  // ledger, records seq 2 under b's own lock; the one on a then meets a ledger that is not what it read and refuses, so
+  // the ledger reads, with one seq 2
+  const base = tmp();
+  const a = join(base, 'a');
+  const b = join(base, 'b');
+  run(req({ taskId: 'f1-6' }), { traceDir: a });
+  mkdirSync(b);
+  symlinkSync(join(a, 'ledger.jsonl'), join(b, 'ledger.jsonl'));
+  symlinkSync(join(a, 'decisions'), join(b, 'decisions'));
+  let inner = null;
+  const nested = afterRead(join(a, 'ledger.jsonl'), () => { inner = dispatch('f1-6', 'cc-opus-high', api(b, { lockWaitMs: 0 })); });
+  assert.throws(() => withFs({ readFileSync: nested }, () => dispatch('f1-6', 'cc-opus-high', api(a))), { code: 4, message: stale('ledger.jsonl') });
+  assert.equal(inner?.seq, 2);
+  assert.deepEqual(readLedger(a).map((x) => x.seq), [1, 2]);
+  // the same hook acting on nothing (the control): the dispatch is recorded
+  const t5 = tmp();
+  run(req({ taskId: 'f1-7' }), { traceDir: t5 });
+  assert.equal(withFs({ readFileSync: afterRead(join(t5, 'ledger.jsonl'), () => {}) }, () => dispatch('f1-7', 'cc-opus-high', api(t5))).seq, 2);
+});
+
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,
 // a wait of NaN or '50' never ended (Atomics.wait reads NaN as forever; Date.now() + '50' is a string), and a wall clock
 // stepped back an hour stretched a 100 ms wait by that hour. Each case runs in a child, so one that never ends is killed

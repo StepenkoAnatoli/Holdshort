@@ -108,9 +108,13 @@ a ledger it cannot write) is exit 4 and leaves `ledger.jsonl` or `usage.jsonl` a
 and keeps it open: what the file held, the append, its read-back and its undo all go through that descriptor, so an undo
 acts only on the file this run appended to. A part-written line is cut off when the file still begins with all it held
 and everything after is that line's own beginning (so a line another run appended meanwhile is never cut). A file is
-this run's new one only when its exclusive create made it, and it is removed again even when nothing reached it; one
-that stands is opened without creating one, so a link that leads nowhere fails the append rather than begin a file where
-it points. The file is then read back through the descriptor, and is called restored only when it is byte for byte what
+created, by an exclusive create, only when the run read none, and is then this run's new one, removed again even when
+nothing reached it; one the run read is opened without creating one, so a link that leads nowhere fails the append
+rather than begin a file where it points. What the file holds, read through the descriptor, must be byte for byte what
+the run read before it built the line: a ledger or `usage.jsonl` another process changed, replaced, removed or created
+between that read and the append (a git checkout of the committed trace) is not appended to and is left as it is (exit
+4, nothing recorded); a change between that comparison and the write is not seen.
+The file is then read back through the descriptor, and is called restored only when it is byte for byte what
 it held and the path still names it, or, for a file this run created, when nothing stands at the path; only then is the
 decision or Outcome file written with that line removed again, so no file stands without its ledger line and the same
 command can run again (if the removal fails too, the message names the file to remove). When the whole line was written
