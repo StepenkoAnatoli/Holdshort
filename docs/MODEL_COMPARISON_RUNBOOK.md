@@ -217,7 +217,12 @@ long-context conditions unless it is a zero rate (a per-request fee, image,
 audio or reasoning price), and a cache-read rate above the row's lowest input
 rate. A nonzero `web_search` price (xAI lists one) is accepted and noted in the
 row's `unrequested_prices_note`: the request is a fixed key set with no plugins,
-tools or web search, so it is never charged. With no cache-write price listed, each window's and the long-context
+tools or web search, and a search variant such as `:online` is no model id. A
+reply that shows a tool or search anyway (an output item other than a message or
+reasoning, or a nonzero web-search or server-tool counter in `usage`) is an
+identity mismatch: kept, unscored, and the profile stops. The runner prices
+OpenRouter spend at list rates, so the search fee of that one call would not be
+in the ledger's figure; `provider_reported_cost_usd` records it. With no cache-write price listed, each window's and the long-context
 override's write rate is the one it restates, else its own input rate, and the
 row takes the dearest. Worst case
 (`comparison_runner._reservation_usd` at the longest run id): luna $0.16,

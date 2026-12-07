@@ -200,7 +200,8 @@ class OpenRouterManifest(Temp):
             self.refuses(or_profile(route={**LUNA_ROUTE, "only": slug}), "base provider slug")
 
     def test_a_routing_variant_or_bare_model_id_refuses(self):
-        for model in ("openai/gpt-6-luna:floor", "openai/gpt-6-luna:nitro", "gpt-6-luna", "~openai/gpt-latest",
+        for model in ("openai/gpt-6-luna:floor", "openai/gpt-6-luna:nitro", "openai/gpt-6-luna:online",
+                      "x-ai/grok-4.20:online", "gpt-6-luna", "~openai/gpt-latest",
                       "openai/", "openai/gpt-6-luna/extra"):
             route = {**LUNA_ROUTE, "observed_models": [model]}
             self.refuses(or_profile(model=model, route=route), "namespaced model")
@@ -434,6 +435,33 @@ class OpenRouterIdentity(Temp):
         for status in ("HIT", "hit", "HIT ", " Hit"):
             self.assert_mismatch(or_doc(), headers={"x-openrouter-cache-status": status}, words="cache")
         self.assertEqual(self.identity(or_doc(), headers={"x-openrouter-cache-status": "MISS"})[0], "exact")
+
+    def test_a_search_or_tool_use_in_the_reply_is_a_mismatch(self):
+        """The price sheet leaves a listed web_search price out of the bound because the request never asks for search
+        (openrouter_prices.NEVER_REQUESTED). A reply that shows a tool or search anyway is not a normal result: an output
+        item other than a message or reasoning (the live replies show only those two), or a nonzero web-search or
+        server-tool counter in usage, stops the profile unscored. The usage field names are not verified against a
+        live search reply, so any usage key naming web_search or server_tool counts."""
+        def with_item(kind):
+            doc = or_doc()
+            doc["output"].insert(0, {"type": kind, "id": "ws_1", "status": "completed"})
+            return doc
+        for kind in ("web_search_call", "function_call", "file_search_call", "mcp_call", None):
+            self.assert_mismatch(with_item(kind), words="output item")
+        for usage in ({"server_tool_use": {"web_search_requests": 1}}, {"web_search_requests": 2},
+                      {"tool_usage": {"web_search": 1}}, {"server_tool_use": {"web_search_requests": True}},
+                      {"server_tool_use": "x"}):
+            doc = or_doc()
+            doc["usage"].update(usage)
+            self.assert_mismatch(doc, words="usage")
+        for usage in ({"server_tool_use": {"web_search_requests": 0}}, {"web_search_requests": 0}, {"server_tool_use": {}},
+                      {"server_tool_use": None}):
+            doc = or_doc()
+            doc["usage"].update(usage)
+            self.assertEqual(self.identity(doc)[0], "exact", msg=str(usage))
+        doc = or_doc()
+        doc["output"].insert(0, {"type": "reasoning", "id": "rs_1", "summary": []})
+        self.assertEqual(self.identity(doc)[0], "exact")
 
     def test_a_failed_answer_still_carries_the_identity(self):
         identity, failure = self.identity(or_doc(provider="Azure", selected=None, status="incomplete"))
@@ -893,6 +921,10 @@ class PriceSheet(unittest.TestCase):
         with self.assertRaisesRegex(op.PriceSheetError, "model id"):
             op.build_sheet([("x", "openai/gpt-6-luna:floor", "openai")], opener=Opener(), revision="r",
                            fetched_at="2026-11-30T01:13:11Z")
+        for model in ("openai/gpt-6-luna:online", "x-ai/grok-4.20:online"):  # a variant that turns search on
+            with self.assertRaisesRegex(op.PriceSheetError, "model id"):
+                op.build_sheet([("x", model, "xai" if model.startswith("x-ai") else "openai")], opener=Opener(),
+                               revision="r", fetched_at="2026-11-30T01:13:11Z")
 
     def test_the_committed_sheet(self):
         sheet = json.loads(SHEET_PATH.read_text(encoding="utf-8"))

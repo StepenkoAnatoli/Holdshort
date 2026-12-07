@@ -179,7 +179,9 @@ def row_from_endpoints(doc, model: str, slug: str) -> dict:
     if unrequested:
         row["unrequested_prices_note"] = (f"The endpoint lists a nonzero {', '.join(unrequested)} price. The comparison "
                                           "request never asks for that feature (no plugins, tools or "
-                                          "web_search_options), so it is not in the row's bound.")
+                                          "web_search_options; a search variant such as :online is no model id here), so it is "
+                                          "not in the row's bound. A reply that shows a tool or search call stops the "
+                                          "profile unscored (comparison_transports.tool_use_problem).")
     if siblings:
         row["sibling_endpoints"] = sorted(e["tag"] for e in siblings)
         row["sibling_endpoints_note"] = ("The base slug also routes to these endpoints of the same provider; each lists "

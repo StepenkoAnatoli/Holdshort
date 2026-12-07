@@ -677,6 +677,45 @@ def serving_provider_check(doc: dict, name: str) -> Optional[str]:
     return None
 
 
+# The output items of a plain Responses answer (the live replies show only these). Anything else is a tool or search
+# call the request never asked for: the price sheet leaves a listed web_search price out of the row's bound on that
+# basis (openrouter_prices.NEVER_REQUESTED), so such a reply is not a normal result.
+PLAIN_OUTPUT_ITEMS = ("message", "reasoning")
+# usage keys that name a tool or search counter: the exact field OpenRouter reports for a search is not verified
+# against a live search reply, so any key containing one of these, at any depth, counts when it is nonzero
+TOOL_USAGE_MARKERS = ("web_search", "server_tool")
+
+
+def _nonzero(value) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, dict):
+        return any(_nonzero(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_nonzero(v) for v in value)
+    if type(value) in (int, float):
+        return value != 0
+    return True  # a bool, a string or anything else unreadable counts as use
+
+
+def tool_use_problem(doc: dict) -> Optional[str]:
+    """Why the reply shows a tool or search call, or None."""
+    for item in doc.get("output") or []:
+        kind = item.get("type") if isinstance(item, dict) else None
+        if kind not in PLAIN_OUTPUT_ITEMS:
+            return f"the reply has a {_provider_token(kind)} output item (a tool or search the request never asked for)"
+    stack = [doc.get("usage")]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        for key, value in node.items():
+            if type(key) is str and any(m in key for m in TOOL_USAGE_MARKERS) and _nonzero(value):
+                return f"the reply's usage reports {_provider_token(key)} (a tool or search the request never asked for)"
+            stack.append(value)
+    return None
+
+
 def openrouter_identity(route: dict, *, cache_status=None) -> Callable:
     """The identity check parse_openai applies to an OpenRouter document: (identity, why) with why set on a
     mismatch."""
@@ -691,6 +730,9 @@ def openrouter_identity(route: dict, *, cache_status=None) -> Callable:
         problem = serving_provider_check(doc, route["provider_name"])
         if problem:
             return "mismatch", f"the serving provider is not {route['provider_name']}: {problem}"
+        problem = tool_use_problem(doc)
+        if problem:
+            return "mismatch", problem
         tier = doc.get("service_tier")
         if tier not in STANDARD_TIERS or type(tier) not in (str, type(None)):
             return "mismatch", f"service tier {_provider_token(tier)} is not the standard tier"
