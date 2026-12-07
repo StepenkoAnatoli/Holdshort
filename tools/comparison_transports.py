@@ -30,6 +30,8 @@ reuse the repository's adapters instead of re-implementing them:
     (`POST https://openrouter.ai/api/v1/responses`): the OpenAI Responses
     payload plus `provider: {only: [<slug>], allow_fallbacks: false,
     require_parameters: true, data_collection: "deny"}` (and `zdr: true` for a
+    private task set; `data_collection: "allow"` only for a route that declares
+    it, listed in the authorization's `data_collection_allowed`, never with a
     private task set), with the `X-OpenRouter-Metadata: enabled` header (the
     router metadata names the serving endpoint) and `X-OpenRouter-Cache: false`
     (OpenRouter's response cache would replay one answer for identical prompts).
@@ -130,7 +132,10 @@ PRIVATE_SETS_APPROVED = "approved"
 PLUGIN_FREE_FIELD = "plugin_free_workspace"
 PLUGIN_STATEMENT_MAX_AGE = timedelta(hours=24)
 WORKSPACE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
-OPTIONAL_AUTH_FIELDS = {PRIVATE_SETS_FIELD, PLUGIN_FREE_FIELD}
+# Optional, also written at run time and never committed: the profiles whose openrouter route declares
+# data_collection "allow" that the owner lets run (a list of distinct profile ids)
+DATA_COLLECTION_FIELD = "data_collection_allowed"
+OPTIONAL_AUTH_FIELDS = {PRIVATE_SETS_FIELD, DATA_COLLECTION_FIELD, PLUGIN_FREE_FIELD}
 COUNTERS = ua.COUNTER_FIELDS
 
 
@@ -268,16 +273,23 @@ def private_sets_approved(record) -> bool:
 
 
 def guard_authorization(provider: str, record, *, manifest_sha256: str, profile_id: str,
-                        endpoint: Optional[str], now: datetime, private_task_set: bool = False) -> dict:
+                        endpoint: Optional[str], now: datetime, private_task_set: bool = False,
+                        data_collection: str = "deny") -> dict:
     """Refuse unless the record is qualified for this provider, manifest digest and profile; for a private task set,
-    unless it also carries `private_task_sets: "approved"` (reason `private-egress`)."""
+    unless it also carries `private_task_sets: "approved"` (reason `private-egress`); for a profile whose route
+    declares data_collection "allow", unless the record lists it in `data_collection_allowed`."""
     def refuse(message):
         raise TransportFailure(message, reason="authorization", sent=False, status="refused")
     if not isinstance(record, dict) or not AUTH_FIELDS <= set(record) <= AUTH_FIELDS | OPTIONAL_AUTH_FIELDS:
         refuse(f"comparison authorization must hold exactly {sorted(AUTH_FIELDS)}, plus an optional "
-               f"{PRIVATE_SETS_FIELD}")
+               f"{PRIVATE_SETS_FIELD} and {DATA_COLLECTION_FIELD} (and, for OpenRouter, {PLUGIN_FREE_FIELD})")
     if PRIVATE_SETS_FIELD in record and record[PRIVATE_SETS_FIELD] != PRIVATE_SETS_APPROVED:
         refuse(f"comparison authorization {PRIVATE_SETS_FIELD} must be {PRIVATE_SETS_APPROVED!r} when present")
+    allowed = record.get(DATA_COLLECTION_FIELD, [])
+    if (not isinstance(allowed, list) or len(set(map(str, allowed))) != len(allowed)
+            or any(type(p) is not str or not p.strip() for p in allowed)):
+        refuse(f"comparison authorization {DATA_COLLECTION_FIELD} must be a list of distinct profile ids when "
+               "present")
     if record["schema_version"] != 1 or record["provider"] != provider:
         refuse(f"comparison authorization is not a version 1 record for {provider}")
     if record["status"] != "qualified":
@@ -323,6 +335,16 @@ def guard_authorization(provider: str, record, *, manifest_sha256: str, profile_
     if private_task_set and not private_sets_approved(record):
         raise TransportFailure(private_egress_message(provider), reason="private-egress", sent=False,
                                status="refused")
+    if data_collection == "allow":
+        if private_task_set:
+            raise TransportFailure(f"profile {profile_id}: a private task set is never sent to a route that allows "
+                                   "data collection", reason="private-egress", sent=False, status="refused")
+        if profile_id not in allowed:
+            refuse(f"profile {profile_id}: its route lets the provider collect the prompt (data_collection: allow); "
+                   f"the {provider} comparison authorization must list it in {DATA_COLLECTION_FIELD} (the owner's "
+                   "run-time approval)")
+    elif data_collection != "deny":
+        refuse(f"profile {profile_id}: unknown data_collection {data_collection!r}")
     return record
 
 
@@ -653,15 +675,20 @@ OPENROUTER_KEY_ENDPOINT = "https://openrouter.ai/api/v1/key"
 
 def openrouter_payload(model: str, prompt: str, settings: dict, route: dict, *, private_task_set: bool = False) -> dict:
     """The OpenAI Responses payload plus OpenRouter's provider block: one first-party provider (its base slug), no
-    fallback, every parameter honoured, no provider that collects data; ZDR endpoints only for a private task set.
+    fallback, every parameter honoured, and the route's data-collection filter ("deny" unless the route declares
+    "allow"); ZDR endpoints only for a private task set, which is never sent to a route that allows data collection.
     `service_tier: "default"` pins the standard tier: without it a workspace default tier fills it in, and a
     provider's priority endpoints of open-weight models match its base slug. The provider and tier are pinned, not
     the exact endpoint: the base slug also reaches the provider's non-tier siblings (`xai/zdr`), which the price
     sheet accepts only when they match the standard endpoint (`openrouter_prices`, `sibling_endpoints`)."""
+    data_collection = cm.route_data_collection(route)
+    if private_task_set and data_collection != "deny":
+        raise TransportFailure("openrouter transport: a private task set is never sent to a route that allows data "
+                               "collection", reason="private-egress", sent=False, status="refused")
     payload = openai_payload(model, prompt, settings, provider="openrouter")
     payload["service_tier"] = "default"
     payload["provider"] = {"only": [route["only"]], "allow_fallbacks": False, "require_parameters": True,
-                           "data_collection": "deny"}
+                           "data_collection": data_collection}
     if private_task_set:
         payload["provider"]["zdr"] = True
     # the documented per-request disable of a default plugin (docs/guides/features/plugins, "Disabling a default plugin"),
