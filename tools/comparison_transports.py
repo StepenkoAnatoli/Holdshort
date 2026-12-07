@@ -678,11 +678,12 @@ def serving_provider_check(doc: dict, name: str) -> Optional[str]:
 
 
 # The output items of a plain Responses answer (the live replies show only these). Anything else is a tool or search
-# call the request never asked for: the price sheet leaves a listed web_search price out of the row's bound on that
-# basis (openrouter_prices.NEVER_REQUESTED), so such a reply is not a normal result.
+# call the request never asked for (an account or workspace default can turn web search on), whose charge the price
+# row does not bound, so such a reply is not a normal result.
 PLAIN_OUTPUT_ITEMS = ("message", "reasoning")
-# usage keys that name a tool or search counter: the exact field OpenRouter reports for a search is not verified
-# against a live search reply, so any key containing one of these, at any depth, counts when it is nonzero
+# usage keys that name a tool or search counter. OpenRouter documents `usage.server_tool_use_details.web_search_requests`
+# (docs/guides/features/server-tools/web-search); it is not verified against a live search reply, and provider-native
+# search may report differently, so any key containing one of these, at any depth, counts when it is nonzero
 TOOL_USAGE_MARKERS = ("web_search", "server_tool")
 
 

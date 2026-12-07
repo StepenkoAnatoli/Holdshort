@@ -306,10 +306,11 @@ class OpenRouterRequest(Temp):
         self.assertEqual(caught.exception.reason, "route")
         self.assertIn("reserved", str(caught.exception))
 
-    def test_no_setting_can_request_a_feature_whose_price_the_sheet_leaves_out(self):
-        """The price reader accepts a nonzero `web_search` price because the request never asks for search
-        (openrouter_prices.NEVER_REQUESTED): the body is a fixed key set, and plugins, tools or web search refuse."""
-        self.assertEqual(op.NEVER_REQUESTED, {"web_search"})
+    def test_no_setting_can_request_web_search(self):
+        """The body is a fixed key set: plugins, tools or web search as a setting refuse before sending. This does not
+        rule out an account or workspace default, so the price reader still refuses a nonzero web_search price."""
+        self.assertFalse(hasattr(op, "NEVER_REQUESTED"))
+        self.assertIn("web_search", op.ADDITIVE_FEES)
         transport, http = self.call()
         transport("prompt text")
         self.assertFalse({"plugins", "tools", "web_search_options", "tool_choice"} & set(http.requests[0]["body"]))
@@ -437,18 +438,21 @@ class OpenRouterIdentity(Temp):
         self.assertEqual(self.identity(or_doc(), headers={"x-openrouter-cache-status": "MISS"})[0], "exact")
 
     def test_a_search_or_tool_use_in_the_reply_is_a_mismatch(self):
-        """The price sheet leaves a listed web_search price out of the bound because the request never asks for search
-        (openrouter_prices.NEVER_REQUESTED). A reply that shows a tool or search anyway is not a normal result: an output
-        item other than a message or reasoning (the live replies show only those two), or a nonzero web-search or
-        server-tool counter in usage, stops the profile unscored. The usage field names are not verified against a
-        live search reply, so any usage key naming web_search or server_tool counts."""
+        """The request never asks for search, but an account or workspace default can turn it on, and the price row
+        does not bound its charge. A reply that shows a tool or search is not a normal result: an output item other
+        than a message or reasoning (the live replies show only those two), or a nonzero web-search or server-tool
+        counter in usage (OpenRouter documents usage.server_tool_use_details.web_search_requests; not verified against
+        a live search reply, so any usage key naming web_search or server_tool counts), stops the profile unscored."""
         def with_item(kind):
             doc = or_doc()
             doc["output"].insert(0, {"type": kind, "id": "ws_1", "status": "completed"})
             return doc
         for kind in ("web_search_call", "function_call", "file_search_call", "mcp_call", None):
             self.assert_mismatch(with_item(kind), words="output item")
-        for usage in ({"server_tool_use": {"web_search_requests": 1}}, {"web_search_requests": 2},
+        for usage in ({"server_tool_use_details": {"web_search_requests": 2, "tool_calls_requested": 2,
+                                                   "tool_calls_executed": 2}},  # the documented shape
+                      {"server_tool_use_details": {"tool_calls_executed": 1}},
+                      {"server_tool_use": {"web_search_requests": 1}}, {"web_search_requests": 2},
                       {"tool_usage": {"web_search": 1}}, {"server_tool_use": {"web_search_requests": True}},
                       {"server_tool_use": "x"}):
             doc = or_doc()
@@ -657,7 +661,15 @@ class PriceSheet(unittest.TestCase):
                 op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")
 
     def test_xai_is_priced_from_its_own_endpoint_with_its_identical_zdr_sibling(self):
+        """The listing as read lists a nonzero web_search price. OpenRouter documents no per-request way to turn web search
+        off against an account or workspace default, so the row cannot bound it and the listing refuses (GPT round 3 of
+        #195); Grok stays unpriceable until the owner decides otherwise. The rest of the shape is checked on a copy whose
+        web_search price is zero (synthetic: it does not claim xAI lists that)."""
+        with self.assertRaisesRegex(op.PriceSheetError, "'web_search' fee of '0.005'"):
+            op.row_from_endpoints(xai_endpoints_doc(), "x-ai/grok-4.20", "xai")
         doc = xai_endpoints_doc()
+        for e in doc["data"]["endpoints"]:
+            e["pricing"]["web_search"] = "0"
         row = op.row_from_endpoints(doc, "x-ai/grok-4.20", "xai")
         self.assertEqual((row["provider_slug"], row["provider_name"], row["endpoint_model"], row["service_tier"]),
                          ("xai", "xAI", "x-ai/grok-4.20-20260309", None))
@@ -667,7 +679,7 @@ class PriceSheet(unittest.TestCase):
         self.assertEqual(row["long_context"], {"threshold_input_tokens": 199999, "input_rate_per_mtok": 2.5,
                                                "output_rate_per_mtok": 5.0, "cache_write_rate_per_mtok": 2.5})
         self.assertEqual(row["sibling_endpoints"], ["xai/zdr"])
-        self.assertIn("nonzero web_search price", row["unrequested_prices_note"])
+        self.assertNotIn("unrequested_prices_note", row)
         with self.assertRaisesRegex(op.PriceSheetError, "provider slug of the model's maker"):
             op.row_from_endpoints(doc, "x-ai/grok-4.20", "x-ai")
 
@@ -698,6 +710,32 @@ class PriceSheet(unittest.TestCase):
                 sibling[change[0]] = change[1]
             with self.assertRaisesRegex(op.PriceSheetError, "more than one non-tier endpoint", msg=str(change)):
                 op.row_from_endpoints(doc, "x-ai/grok-4.20", "xai")
+
+    def test_a_sibling_matches_only_with_the_same_json_types(self):
+        """Sibling pricing is compared type-strictly and recursively: JSON false is not 0, true is not 1, and 0 is not
+        0.0, so a sibling cannot carry a value the standard endpoint's checks never saw (GPT round 3 of #195)."""
+        window = {"utc_start": 0, "utc_end": 100, "utc_days": ["monday"], "prompt": "0.0000001"}
+        cases = [  # (standard pricing change, sibling pricing change)
+            (lambda p: None, lambda p: p.update(discount=False)),
+            (lambda p: None, lambda p: p.update(discount=0.0)),
+            (lambda p: p.update(overrides=[dict(window)]), lambda p: p.update(overrides=[{**window, "utc_start": False}])),
+            (lambda p: p.update(overrides=[{**window, "utc_end": 1}]),
+             lambda p: p.update(overrides=[{**window, "utc_end": True}])),
+            (lambda p: p.update(overrides=[dict(window)]), lambda p: p.update(overrides=[{**window, "utc_end": 100.0}])),
+        ]
+        for standard_change, sibling_change in cases:
+            doc = endpoints_doc(extra=[endpoint("openai/eu", "OpenAI", "openai/gpt-6-luna-20260922")])
+            standard_change(doc["data"]["endpoints"][2]["pricing"])
+            sibling = doc["data"]["endpoints"][-1]
+            sibling["pricing"] = copy.deepcopy(doc["data"]["endpoints"][2]["pricing"])
+            sibling_change(sibling["pricing"])
+            self.assertEqual(sibling["pricing"], doc["data"]["endpoints"][2]["pricing"])  # equal to Python's ==
+            with self.assertRaisesRegex(op.PriceSheetError, "more than one non-tier endpoint"):
+                op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")
+        doc = endpoints_doc(extra=[endpoint("openai/eu", "OpenAI", "openai/gpt-6-luna-20260922")])
+        doc["data"]["endpoints"][2]["pricing"]["overrides"] = [dict(window)]
+        doc["data"]["endpoints"][-1]["pricing"]["overrides"] = [dict(window)]
+        self.assertEqual(op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")["sibling_endpoints"], ["openai/eu"])
 
     def test_long_context_and_time_of_day_overrides(self):
         doc = endpoints_doc()
@@ -838,7 +876,7 @@ class PriceSheet(unittest.TestCase):
 
         refused = [
             (luna(lambda p: p.update(request="0.001")), "openai", "'request'"),
-            (luna(lambda p: p.update(web_search="abc")), "openai", "web_search rate"),
+            (luna(lambda p: p.update(web_search="0.01")), "openai", "'web_search'"),
             (luna(lambda p: p.update(internal_reasoning="0.000001")), "openai", "'internal_reasoning'"),
             (luna(lambda p: p.update(image="0.0001")), "openai", "'image'"),
             (luna(lambda p: p.update(tiers=[])), "openai", "'tiers'"),
@@ -895,7 +933,7 @@ class PriceSheet(unittest.TestCase):
             with self.assertRaisesRegex(op.PriceSheetError, words, msg=words):
                 op.row_from_endpoints(doc, model, slug)
         fees = {k: "0" for k in ("request", "image", "image_output", "audio", "input_audio_cache",
-                                 "internal_reasoning")}
+                                 "internal_reasoning", "web_search")}
         self.assertEqual(set(fees), op.ADDITIVE_FEES)
         row = op.row_from_endpoints(luna(lambda p: p.update(fees, overrides=[{**lc, **fees}])), "openai/gpt-6-luna",
                                     "openai")

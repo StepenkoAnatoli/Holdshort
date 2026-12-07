@@ -13,7 +13,8 @@ keeps exactly that provider's **standard** endpoint:
     shares the slug (`openai/eu`, `deepseek/fp8`, `xai/zdr`): a base slug would
     route to it too. Such a sibling is accepted only when one row prices it as
     well: the same provider and endpoint name, unquantized, and a `pricing`
-    object equal to the standard endpoint's (overrides included). Accepted
+    object equal to the standard endpoint's (overrides included; compared
+    type-strictly, so false is not 0 and 0 is not 0.0). Accepted
     siblings are listed in the row's `sibling_endpoints`;
   * the slug is the maker's (`comparison_manifest.openrouter_maker_slug`): the
     model's namespace, except `x-ai`, whose endpoints are tagged `xai`; `xai` is
@@ -37,10 +38,10 @@ keeps exactly that provider's **standard** endpoint:
     field other than the modeled rates (`prompt`, `completion`,
     `input_cache_write`, `input_cache_read`), its own conditions and a
     recognized additive fee (`request`, `image`, `image_output`, `audio`,
-    `input_audio_cache`, `internal_reasoning`) at zero: the row prices no such
-    fee, and an unknown key refuses whatever its value. A `web_search` price
-    may be nonzero (a readable rate): the request never asks for search, and
-    the row's `unrequested_prices_note` records it;
+    `input_audio_cache`, `internal_reasoning`, `web_search`) at zero: the row
+    prices no such fee, and an unknown key refuses whatever its value. A
+    nonzero `web_search` price refuses too: OpenRouter documents no per-request
+    way to turn web search off against an account or workspace default;
   * refused when a listed cache-read rate exceeds the lowest input rate the row
     charges at any prompt length (cache reads are charged at the input rate);
   * refused when the listing names another model, the endpoint carries a
@@ -103,6 +104,18 @@ class PriceSheetError(ValueError):
     """The endpoints listing cannot price the requested row."""
 
 
+def _same_json(a, b) -> bool:
+    """JSON equality that keeps types apart, recursively: false is not 0, true is not 1, and 0 is not 0.0 (Python's
+    == equates each pair), so a sibling equal to the standard endpoint carries only values its checks have seen."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same_json(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_same_json(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def _per_mtok(value, what: str) -> float:
     if type(value) is not str or not RATE.fullmatch(value):
         raise PriceSheetError(f"{what} rate {value!r} is not a non-negative decimal string")
@@ -140,7 +153,7 @@ def row_from_endpoints(doc, model: str, slug: str) -> dict:
     for sibling in siblings:
         if (sibling.get("provider_name") != endpoint.get("provider_name") or sibling.get("name") != endpoint.get("name")
                 or sibling.get("quantization") not in UNQUANTIZED or not isinstance(sibling.get("pricing"), dict)
-                or sibling["pricing"] != endpoint.get("pricing")):
+                or not _same_json(sibling["pricing"], endpoint.get("pricing"))):
             raise PriceSheetError(f"{model} has more than one non-tier endpoint under {slug!r} ({sibling['tag']!r} "
                                   "differs in provider, model, quantization or pricing); the base slug would route to "
                                   "each of them, so one row cannot price them")
@@ -176,14 +189,6 @@ def row_from_endpoints(doc, model: str, slug: str) -> dict:
         row["cache_write_rate_per_mtok"] = _per_mtok(write, "cache-write")
     _apply_overrides(row, pricing.get("overrides"), model)
     _check_cache_reads(row, pricing, model)
-    unrequested = sorted({k for source in (pricing, *(pricing.get("overrides") or [])) for k in NEVER_REQUESTED
-                          if k in source and not _is_zero_rate(source[k])})
-    if unrequested:
-        row["unrequested_prices_note"] = (f"The endpoint lists a nonzero {', '.join(unrequested)} price. The comparison "
-                                          "request never asks for that feature (no plugins, tools or "
-                                          "web_search_options; a search variant such as :online is no model id here), so it is "
-                                          "not in the row's bound. A reply that shows a tool or search call stops the "
-                                          "profile unscored (comparison_transports.tool_use_problem).")
     if siblings:
         row["sibling_endpoints"] = sorted(e["tag"] for e in siblings)
         row["sibling_endpoints_note"] = ("The base slug also routes to these endpoints of the same provider; each lists "
@@ -194,16 +199,12 @@ def row_from_endpoints(doc, model: str, slug: str) -> dict:
 # The rates this reader models.
 MODELED_RATES = {"prompt", "completion", "input_cache_write", "input_cache_read"}
 # Additive per-unit fees OpenRouter lists beside the token rates (per request, image, generated image, audio, cached
-# audio input, reasoning token). The row prices none of them, so each is accepted only at zero. Any other key, and any
-# condition other than an override's own (utc_days, utc_start, utc_end; min_prompt_tokens), refuses whatever its value:
-# zero can be a meaningful condition.
-ADDITIVE_FEES = {"request", "image", "image_output", "audio", "input_audio_cache", "internal_reasoning"}
-# Charges for a feature the comparison request never asks for: openrouter_transport's payload is a fixed key set with
-# no `plugins`, `tools` or `web_search_options`, a setting outside it refuses before sending, a search variant
-# (`:online`) is no model id, and a reply showing a tool or search call is a mismatch
-# (comparison_transports.tool_use_problem). Such a price may be nonzero; it must still be a readable rate, and the row
-# notes that it is not in the bound.
-NEVER_REQUESTED = {"web_search"}
+# audio input, reasoning token, web search). The row prices none of them, so each is accepted only at zero. Any other
+# key, and any condition other than an override's own (utc_days, utc_start, utc_end; min_prompt_tokens), refuses
+# whatever its value: zero can be a meaningful condition. A nonzero web_search price refuses too: the request sends no
+# plugins, tools or web_search_options, but OpenRouter documents no per-request way to turn web search off against an
+# account or workspace default, so a search the request did not ask for could still be billed.
+ADDITIVE_FEES = {"request", "image", "image_output", "audio", "input_audio_cache", "internal_reasoning", "web_search"}
 
 
 def _is_zero_rate(value) -> bool:
@@ -213,9 +214,6 @@ def _is_zero_rate(value) -> bool:
 def _only_modeled(prices: dict, structural: set, model: str, what: str) -> None:
     for key, value in prices.items():
         if key in MODELED_RATES or key in structural:
-            continue
-        if key in NEVER_REQUESTED:
-            _per_mtok(value, f"{what} {key}")
             continue
         if key in ADDITIVE_FEES:
             if not _is_zero_rate(value):
@@ -266,9 +264,10 @@ def _apply_overrides(row: dict, overrides, model: str) -> None:
     """Price overrides (`pricing.overrides`). One with `min_prompt_tokens` is long-context pricing: it becomes the
     row's `long_context` (pricing.select_rates applies it above the threshold), its write rate included. Any other is
     a time-of-day window: the row's rates become the dearest of the base and every window, rate by rate, so the row is
-    the worst case at any hour, which is what the runner reserves and prices. An override that cannot be read refuses,
-    and so does a window that raises a rate when the endpoint also lists long-context pricing (how a window and a long
-    prompt combine is not listed) or lists a cache-write price the window does not restate."""
+    the worst case at any hour, which is what the runner reserves and prices. An override that cannot be read refuses;
+    so does any window, a lowering one too, when the endpoint also lists long-context pricing (how a window and a long
+    prompt combine is not listed), and a window that raises a rate when the endpoint lists a cache-write price the
+    window does not restate."""
     if overrides is None or overrides == []:
         return
     if not isinstance(overrides, list) or not all(isinstance(o, dict) for o in overrides):

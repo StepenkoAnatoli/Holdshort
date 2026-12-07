@@ -213,15 +213,19 @@ time-of-day window, any time-of-day window beside long-context pricing (how
 the two combine is not listed, and a window below the base can still exceed the
 long-context rate), a window above the base or a long-context override that does
 not restate a listed cache-write price, a recognized additive fee (`request`,
-`image`, `image_output`, `audio`, `input_audio_cache`, `internal_reasoning`)
-that is not zero, any other pricing field or condition besides the input,
+`image`, `image_output`, `audio`, `input_audio_cache`, `internal_reasoning`,
+`web_search`) that is not zero, any other pricing field or condition besides the input,
 output, cache-write and cache-read rates and the window or long-context
 conditions whatever its value, and a cache-read rate above the row's lowest input
-rate. A nonzero `web_search` price (xAI lists one) is accepted and noted in the
-row's `unrequested_prices_note`: the request is a fixed key set with no plugins,
-tools or web search, and a search variant such as `:online` is no model id. A
-reply that shows a tool or search anyway (an output item other than a message or
-reasoning, or a nonzero web-search or server-tool counter in `usage`) is an
+rate. A nonzero `web_search` price refuses although the request is a fixed key
+set with no plugins, tools or web search and a search variant such as `:online`
+is no model id: OpenRouter documents no per-request way to turn web search off
+against an account or workspace default, so a search the request did not ask
+for could still be billed. xAI's listing (read 2026-12-06) lists one, so Grok
+cannot be priced until the owner decides otherwise. A reply that shows a tool or
+search anyway (an output item other than a message or
+reasoning, or a nonzero web-search or server-tool counter in `usage`, such as
+the documented `usage.server_tool_use_details.web_search_requests`) is an
 identity mismatch: kept, unscored, and the profile stops. The runner prices
 OpenRouter spend at list rates, so the search fee of that one call would not be
 in the ledger's figure; `provider_reported_cost_usd` records it. With no cache-write price listed, each window's and the long-context
