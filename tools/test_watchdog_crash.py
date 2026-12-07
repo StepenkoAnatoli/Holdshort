@@ -462,6 +462,14 @@ After the break test of #179 at 4c109ee (its contract probes on that delta; test
   - comments state three more limits: a tracer attached before B3 makes the runner non-dumpable is the host's ptrace
     policy's (H6); a run whose uid can have a root service start processes trusts its children (H5); in a user
     namespace that does not map root, B3 skips, or fails with HOLDSHORT_REQUIRE_SECCOMP=1 (H1)
+
+After the break test of #179 at 3537c73 (its contract probes on that delta; test code only):
+  - B3's scan takes a record as gone only when its entry is (the open fails); a read that fails once the entry is
+    open is read again and, if it keeps failing, is unreadable: a stateless filter that answered the second read of a
+    status N bytes long with ESRCH hid a process left in the control's session, and B3 passed (H3)
+  - comments state two more trusts: every process of the run's uid that runs while B3 starts (it can open the case's
+    pipes through /proc, which Yama's ptrace_scope 1 does not limit; H1, with GPT's round-34 note on PR_SET_PTRACER),
+    and any route to root outside no_new_privs that a child can drive (a command server of its uid with sudo; H4)
 """
 from __future__ import annotations
 
