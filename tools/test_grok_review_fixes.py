@@ -38,6 +38,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import urllib.request
 import urllib.response
 from pathlib import Path
@@ -1560,6 +1561,8 @@ class BT187_BreakTestOfBfc09fa(Base):
         with contextlib.redirect_stdout(io.StringIO()):
             rc = D.report_real(SimpleNamespace(state_dir=state), 0, resp)
         self.assertEqual(rc, 0)
+        # no temporary file left. Adapted on merging c2554df: this branch publishes a verified reply as a bundle in the
+        # attempt's directory (only with its decision), never a shared-name manifest; here only the readable copy
         self.assertEqual(sorted(p.name for p in state.iterdir()), ["response-content.txt"])
 
     # H8: a block apply_files cannot encode is discarded; permittedEffects must be a list of strings
@@ -2531,7 +2534,7 @@ class GPT11_ReviewOf7d7e519(Base):
                         rc = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
                 finally:
                     os.fsync = orig
-                self.assertEqual(rc, D.NO_RECORD_RC, buf.getvalue())
+                self.assertEqual(rc, D.PUBLISH_FAILED, buf.getvalue())
                 self.assertIn("could not be published", buf.getvalue())
                 self.assertEqual(sorted(f.name for f in resp.parent.iterdir()), ["auth.json", "response.json"])
 
@@ -2591,7 +2594,7 @@ class GPT12_ReviewOf11f931c(GPT11_ReviewOf7d7e519):
         finally:
             os.fsync = orig
         self.assertEqual(seen.get("reader"), 3, "a reader accepted the bundle before it was durable")
-        self.assertEqual(rc, D.NO_RECORD_RC, buf.getvalue())
+        self.assertEqual(rc, D.PUBLISH_FAILED, buf.getvalue())
         self.assertEqual(sorted(f.name for f in resp.parent.iterdir()), ["auth.json", "response.json"])
 
     def test_p2_a_repeated_publication_keeps_the_first_bundle(self):
@@ -2600,7 +2603,7 @@ class GPT12_ReviewOf11f931c(GPT11_ReviewOf7d7e519):
         dec, _ = self.dec("c")
         with contextlib.redirect_stdout(io.StringIO()) as buf:
             rc2 = D.report_real(SimpleNamespace(state_dir=reply.parent.parent), 0, reply.parent / "response.json", dec)
-        self.assertEqual(rc2, D.NO_RECORD_RC, buf.getvalue())
+        self.assertEqual(rc2, D.PUBLISH_FAILED, buf.getvalue())
         self.assertTrue(reply.exists())
         self.assertEqual(self.apply(reply, decp).returncode, 0)
 
@@ -2758,6 +2761,150 @@ class GPT12_ReviewOf78a99a4(Base):
         self.assertEqual(written, [])
         self.assertEqual(target.read_text(encoding="utf-8"), "orig\n", "an ambiguous reply overwrote the file")
 
+
+class GPT13_ReviewOf849d164(Base):
+    """GPT review of 849d164: a stale verified output left for the applier, a completion without finish_reason stop
+    published, a reply completing after the deadline kept, and publication errors after settlement."""
+
+    def _resp_file(self, doc):
+        resp = self.dir / "response.json"
+        resp.write_text(json.dumps({"status": 200, "identity-ok": True, "settled": True, "response": doc,
+                                    "model-reported": MODEL, "provider-reported": "xAI", "prompt-tokens": 1,
+                                    "completion-tokens": 1, "reasoning-tokens": None, "cost-usd": 0.0,
+                                    "cost-source": "t"}), encoding="utf-8")
+        return resp
+
+    def test_f1_a_failed_dispatch_never_leaves_an_earlier_verified_output(self):
+        bp, pp, dp, _ = self.decided()
+        rc, rec, D, _ = self.dispatch(bp, pp, dp)
+        state = self.dir / "state"
+        self.assertEqual(rc, 0, self.out)
+        self.assertTrue((state / "response-content.txt").exists())
+        bad = reply()
+        bad["choices"][0]["finish_reason"] = "length"
+        self.use_state_root(self.dir / "root-2")
+        bp, pp, dp, _ = self.decided()
+        rc, rec, D, _ = self.dispatch(bp, pp, dp, rec=Recorder(payload=bad))
+        self.assertNotEqual(rc, 0)
+        self.assertFalse((state / "response-content.txt").exists(),
+                         "the first run's verified output is still there after a failed second run")
+
+    def test_f1_the_applier_requires_a_binding_matching_decision_brief_and_content(self):
+        # adapted on merging c2554df: the same checks through this branch's bundle (--state-dir, --attempt, --decision)
+        # instead of --reply/--manifest: no bundle, another decision, other content are refused; the bundle applies
+        bp, pp, dp, dec = self.decided()
+        rc, rec, D, _ = self.dispatch(bp, pp, dp)
+        self.assertEqual(rc, 0, self.out)
+        state = self.dir / "state"
+        bundle = next(state.glob("dispatch-*/reply.txt"))
+        attempt = bundle.parent.name.removeprefix("dispatch-")
+        self.assertFalse((state / "response-content.manifest.json").exists(), "no shared-name manifest")
+        A = load("apply_files.py")
+
+        def run(*argv):
+            with mock.patch.object(sys, "argv", ["apply_files.py", *argv]), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    return A.main()
+                except SystemExit as exc:
+                    return exc.code
+        target = self.ws / "txncli" / "a.py"
+        self.assertNotEqual(run("--brief", str(bp), "--reply", str(state / "response-content.txt")), 0,
+                            "applied without a bundle")
+        self.assertFalse(target.exists())
+        other = self.write("other-decision.json", dict(dec, **{"decision-sha256": "0" * 64}))
+        for name, argv in (("other decision", ["--decision", str(other), "--state-dir", str(state), "--attempt", attempt]),
+                           ("no such attempt", ["--decision", str(dp), "--state-dir", str(state), "--attempt", "f" * 32])):
+            with self.subTest(name):
+                self.assertNotEqual(run("--brief", str(bp), *argv), 0)
+                self.assertFalse(target.exists())
+        os.chmod(bundle, 0o600)
+        original = bundle.read_bytes()
+        bundle.write_bytes(original + b"\n# changed\n")
+        with self.subTest("other content"):
+            self.assertNotEqual(run("--brief", str(bp), "--decision", str(dp), "--state-dir", str(state),
+                                    "--attempt", attempt), 0)
+            self.assertFalse(target.exists())
+        bundle.write_bytes(original)
+        self.assertEqual(run("--brief", str(bp), "--decision", str(dp), "--state-dir", str(state), "--attempt", attempt), 0)
+        self.assertTrue(target.exists())
+
+    def test_f2_only_one_text_choice_finished_with_stop_is_a_usable_completion(self):
+        D = load("dispatch.py")
+        for name, mutate in (("finish_reason null", lambda d: d["choices"][0].update(finish_reason=None)),
+                             ("tool_calls", lambda d: d["choices"][0].update(finish_reason="tool_calls")),
+                             ("unknown", lambda d: d["choices"][0].update(finish_reason="weird")),
+                             ("object", lambda d: d["choices"][0].update(finish_reason={"x": 1})),
+                             ("two choices", lambda d: d["choices"].append(dict(d["choices"][0])))):
+            with self.subTest(name):
+                doc = reply()
+                mutate(doc)
+                state = self.dir / f"st-{name.replace(' ', '-')}"
+                state.mkdir()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = D.report_real(SimpleNamespace(state_dir=state), 0, self._resp_file(doc))
+                self.assertNotEqual(rc, 0, f"{name}: published as a usable completion")
+                self.assertFalse((state / "response-content.txt").exists())
+
+    def test_f3_a_reply_completing_after_the_deadline_is_a_timeout(self):
+        import threading as _th
+        OR = load("openrouter.py")
+
+        class LateTimer:
+            def __init__(self, *a, **k):
+                self.daemon = True
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                pass
+        OR.threading = SimpleNamespace(Timer=LateTimer, Lock=_th.Lock, Thread=_th.Thread, local=_th.local)
+        OR.OPENER_FACTORY = Recorder(payload=reply(), delay=0.3).factory
+        try:
+            r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
+                        ledger=self.spend, request_log=self.log, kind="t", label="t", timeout=0.05)
+        finally:
+            OR.threading = _th
+        self.assertIsNone(r["response"], "a reply that completed after the deadline was kept")
+        self.assertEqual(r["cost-micro"], r["worst-case-micro"])
+        self.assertIn("deadline", r["error"] or "")
+
+    def test_f4_a_publication_failure_after_settlement_is_reported_not_raised(self):
+        # adapted on merging c2554df: the failures are injected where this branch publishes (the bundle's private
+        # create/write, and the link that names it), with the decision, and the code is PUBLISH_FAILED (9)
+        D = load("dispatch.py")
+        dec = {"decision-sha256": "a" * 64, "brief-sha256": "b" * 64, "profile-model": MODEL}
+        real_open = os.open
+
+        def full_disk_open(path, flags, *a, **k):
+            if os.path.basename(str(path)).startswith(".reply.txt"):
+                raise OSError(28, "No space left on device")
+            return real_open(path, flags, *a, **k)
+        fake_os = SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")})
+        fake_os.path = os.path
+        for name, attr, value in (("create or write", "open", full_disk_open),
+                                  ("link", "link", lambda a, b: (_ for _ in ()).throw(OSError(5, "Input/output error")))):
+            with self.subTest(name):
+                priv = self.dir / f"st-{name.split()[0]}" / ("dispatch-" + "a" * 32)
+                priv.mkdir(mode=0o700, parents=True)
+                (priv / "auth.json").write_text("{}")
+                resp = priv / "response.json"
+                resp.write_text(self._resp_file(reply()).read_text())
+                setattr(fake_os, attr, value)
+                D.os = fake_os
+                buf = io.StringIO()
+                try:
+                    with contextlib.redirect_stdout(buf):
+                        rc = D.report_real(SimpleNamespace(state_dir=priv.parent), 0, resp, dec)
+                except OSError as exc:
+                    self.fail(f"{name}: a publication error escaped after settlement ({exc})")
+                finally:
+                    D.os = os
+                    setattr(fake_os, attr, getattr(os, attr))
+                self.assertEqual(rc, D.PUBLISH_FAILED, buf.getvalue())
+                self.assertIn("response.json", buf.getvalue(), "the retained private response record is not named")
+                self.assertEqual(sorted(p.name for p in priv.iterdir()), ["auth.json", "response.json"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -17,8 +17,11 @@ opt-in OpenRouter real mode described below.
   fallbacks). Every request sends `plugins: [{"id": "web", "enabled": false}]`,
   so an account or organization default cannot add a web search the
   reservation does not cover; an admin's "Prevent overrides" setting on the
-  web plugin would defeat this, so check the OpenRouter plugin settings before
-  a live run (owner check). A model slug with a variant suffix (`:online`,
+  web plugin would defeat this. Other default plugins are not overridden: the
+  Alignment plugin (beta) can add instruction tokens and billed retries, and
+  OpenRouter does not document disabling it per request (an unknown field in
+  its entry is a 400). So before a live run, check that no plugin is enabled
+  by default at openrouter.ai/settings/plugins (owner check). A model slug with a variant suffix (`:online`,
   `:nitro`, any `:`) is refused. It needs a policy with `"FAKE": false` exactly (missing, null,
   true or a string is refused) whose authorization names destinations
   `openrouter` and `xai`, and `OPENROUTER_API_KEY` in the environment (read in
@@ -164,7 +167,7 @@ opt-in OpenRouter real mode described below.
       final names (never replacing one), the binding last: a reader that
       finds the binding finds both durable. If anything fails, only the
       names this report created are removed (a bundle already published for
-      the attempt is kept), the call is reported as not published (exit 8)
+      the attempt is kept), the call is reported as not published (exit 9)
       and the reply stays in the response record. The parent prints the
       `apply_files.py` command for the bundle. Concurrent reports cannot
       cross: nothing is bound under a shared name.
@@ -206,8 +209,10 @@ opt-in OpenRouter real mode described below.
       - 7: INCOMPLETE;
       - 8: the child left no record, or a real record that is malformed (a
         field missing or of the wrong type, `settled` absent, a number that is
-        negative, not finite or too large, or nesting too deep to decode), or
-        a verified reply that could not be published as its bundle.
+        negative, not finite or too large, or nesting too deep to decode);
+      - 9: a verified, settled reply whose bundle could not be published
+        (nothing is left of it; the reply stays in the attempt's private
+        `response.json`, which the message names).
     - **One `--state-dir` per task.** Before the decision is used, the parent
       checks the watchdog state there with the watchdog's own validation, that
       the directory is writable, and that the watchdog's lock can be taken. A

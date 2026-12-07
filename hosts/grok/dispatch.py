@@ -17,7 +17,8 @@ It refuses, before any request leaves and before any process starts, unless:
 The send runs as a child under hosts/grok/route.py supervise() (tools/host_watchdog.py
 --cleanup-on-exit) and ignores proxy settings. Exit 0 sent and verified, 3 refused (nothing sent), 4 reply unreadable or
 not MOCK, 5 not verified, 6 refused by the budget (nothing sent; recorded by the child, not a child refusal), 7
-INCOMPLETE, 8 no usable record (see the comment above NO_RECORD_RC and the README's exit-code list).
+INCOMPLETE, 8 no usable record, 9 a verified reply that could not be published (it stays in the private response.json;
+see the comment above NO_RECORD_RC and the README's exit-code list).
 
 The child (--send-child) trusts nothing it is handed. The parent writes the payload, the price
 and a dispatch authorization into a fresh private directory (0700; files O_EXCL, 0600) and
@@ -72,6 +73,7 @@ SOURCE_MAX_BYTES = 64 * 1024
 MIN_COMPLETION_TOKENS = 2000
 MOCK_TIMEOUT_S = 30
 REFUSED = 3
+PUBLISH_FAILED = 9  # a verified, settled reply whose bundle could not be published; the reply stays in response.json
 AUTH_SCHEMA = "holdshort-grok-dispatch-auth/1"
 AUTH_TTL_S = 600
 REPLAY_LEDGER_NAME = "decisions-used.txt"  # real mode: in openrouter.state_dir(), with .lock, .auth, .auth.lock
@@ -538,7 +540,7 @@ REFUSAL_FILE = "child-refusal.json"
 INCOMPLETE_RC = 7
 # The parent's exit codes, decided from the child's record, never taken from the watchdog: 0 sent and verified,
 # 3 refused, 4 reply unreadable or not marked MOCK, 5 not verified (wrong identity, unknown finish, HTTP or transport
-# error), 6 refused by the budget, 7 incomplete, 8 the supervised child left no record. The child itself exits 0
+# error), 6 refused by the budget, 7 incomplete, 8 no usable record, 9 not published. The child itself exits 0
 # whenever it has recorded an outcome, so a reply's verdict never spends a watchdog repair (GPT on 14e2e7f).
 UNVERIFIED_RC = 5
 BUDGET_RC = 6
@@ -1032,10 +1034,10 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None) -> int:
     bundle = None
     if ok and dec is not None:
         bundle, why = _publish_bundle(response.parent, dec, content.encode("utf-8", "replace"))
-        if why:  # never a success without a usable binding (GPT review of 7d7e519)
+        if why:  # never a success without a usable binding (GPT reviews of 7d7e519 and 849d164): its own code, 9
             print(shown(f"Supervised real send failed: the verified reply could not be published ({why}); the call is "
                         f"settled at ${r['cost-usd']:.6f} and the reply stays in {response}"))
-            return NO_RECORD_RC
+            return PUBLISH_FAILED
     # a readable copy under the shared name; never bound, never applied (apply_files.py takes only the bundle)
     out = _content_file(args.state_dir / CONTENT_FILES[0 if ok else 2], content)
     print(shown(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
