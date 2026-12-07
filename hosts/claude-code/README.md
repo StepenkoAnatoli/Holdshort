@@ -109,9 +109,10 @@ The adapter refuses to append to a ledger it cannot read; it never skips a line.
 a ledger it cannot write) is exit 4 and leaves `ledger.jsonl` or `usage.jsonl` as it was. The append opens the file once
 and keeps it open: what the file held, the append, its read-back and its undo all go through that descriptor, so an undo
 acts only on the file this run appended to. A part-written line is cut off when the file still begins with all it held
-and everything after is that line's own beginning (so a line another run appended meanwhile is never cut). A file is
-created, by an exclusive create, only when the run read none, and is then this run's new one, removed again even when
-nothing reached it; one the run read is opened without creating one, so a link that leads nowhere fails the append
+and everything after is that line's own beginning (so a line another run appended meanwhile is never cut; a line another
+process appends between that read-back and the cut is cut with it, as `node:fs` has no truncate-only-if-unchanged). A
+file is created, by an exclusive create, only when the run read none, and is then this run's new one, removed again even
+when nothing reached it; one the run read is opened without creating one, so a link that leads nowhere fails the append
 rather than begin a file where it points. What the file holds, read through the descriptor, must be byte for byte what
 the run read before it built the line: a ledger or `usage.jsonl` another process changed, replaced, removed or created
 between that read and the append (a git checkout of the committed trace) is not appended to and is left as it is (exit
