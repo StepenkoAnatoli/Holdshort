@@ -34,6 +34,7 @@ import argparse
 import contextlib
 import hashlib
 import importlib.util
+import inspect
 import ipaddress
 import json
 import os
@@ -52,26 +53,60 @@ AUTH_TTL_S = 600
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
-# what dispatch.py uses from each sibling: a sibling of another version that lacks one is refused at load,
-# not met later as an AttributeError (H3 added br.DECISION_MAX_BYTES; GPT on bfd78ba)
-NEEDS = {"route.py": ("load_host_policy", "supervise"),
-         "brief_route.py": ("BriefError", "DECISION_MAX_BYTES", "binding_hash", "canonical", "decide", "load_brief",
-                            "load_json_bounded")}
+def _positive_int(value) -> bool:
+    return type(value) is int and value > 0
+
+
+def _exception_type(value) -> bool:
+    return isinstance(value, type) and issubclass(value, Exception)
+
+
+def _accepts(*args, **kwargs):
+    """A check that a value is callable the way dispatch.py calls it (the same positional and keyword arguments)."""
+    def check(value) -> bool:
+        if not callable(value):
+            return False
+        try:
+            inspect.signature(value).bind(*args, **kwargs)
+        except (TypeError, ValueError):  # ValueError: no signature to check
+            return False
+        return True
+    return check
+
+
+# What dispatch.py uses from each sibling, and how: a sibling of another version is refused at load, inside the
+# refusal path, not met later as an AttributeError or a TypeError (H3 added br.DECISION_MAX_BYTES; GPT on bfd78ba
+# and 9d89e01). This checks the interface, not the behaviour: a sibling is still trusted code of this checkout.
+NEEDS = {
+    "route.py": {"load_host_policy": ("a function of (path)", _accepts(None)),
+                 "supervise": ("a function of (command, task_id, state, timeout)", _accepts(None, None, None, None)),
+                 "POLICY_MAX_BYTES": ("a positive int", _positive_int)},
+    "brief_route.py": {"BriefError": ("an Exception subclass", _exception_type),
+                       "BRIEF_MAX_BYTES": ("a positive int", _positive_int),
+                       "DECISION_MAX_BYTES": ("a positive int", _positive_int),
+                       "binding_hash": ("a function of (brief, policy, decision)", _accepts(None, None, None)),
+                       "canonical": ("a function of (value)", _accepts(None)),
+                       "decide": ("a function of (brief, policy, now=)", _accepts(None, None, now=None)),
+                       "load_brief": ("a function of (path)", _accepts(None)),
+                       "load_json_bounded": ("a function of (path, what, max_bytes)", _accepts(None, None, None))},
+}
 
 
 def _load(name: str, file: str):
     """Load a sibling module. Any failure (ImportError, SyntaxError, an error or SystemExit raised while it runs,
-    a module without what NEEDS lists) is an OSError, so the parent and the child refuse through their existing
+    a module without what NEEDS lists, or with it in another shape) is an OSError, so the parent and the child refuse through their existing
     OSError paths instead of a traceback or a silent exit. KeyboardInterrupt is not caught: an interrupt stays one."""
     try:
         spec = importlib.util.spec_from_file_location(name, HERE / file)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        missing = [attr for attr in NEEDS.get(file, ()) if not hasattr(module, attr)]
+        unusable = [f"it lacks {attr}" if not hasattr(module, attr) else f"{attr} is not {want}"
+                    for attr, (want, ok) in NEEDS.get(file, {}).items()
+                    if not hasattr(module, attr) or not ok(getattr(module, attr))]
     except (Exception, SystemExit) as exc:  # noqa: BLE001 - re-raised as the one type both callers handle
         raise OSError(f"cannot load {file}: {type(exc).__name__}: {exc}") from exc
-    if missing:
-        raise OSError(f"cannot load {file}: it lacks {', '.join(missing)} (a version this dispatcher cannot use)")
+    if unusable:
+        raise OSError(f"cannot load {file}: {'; '.join(unusable)} (a version this dispatcher cannot use)")
     return module
 
 

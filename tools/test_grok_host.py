@@ -1720,6 +1720,93 @@ class GPTReviewBfd78ba(Dispatch):
                     self.assertFalse(target.exists())
 
 
+class GPTReview9d89e01(GPTReviewBfd78ba):
+    """GPT's review of 9d89e01 (PR #185): helper exports of the wrong shape, unbounded hashing reads, Windows writes."""
+
+    MALFORMED = {  # label: (file, edit of its text, expected words in the refusal)
+        "DECISION_MAX_BYTES-a-string": ("brief_route.py", lambda t: t.replace(
+            "DECISION_MAX_BYTES = 8 * BRIEF_MAX_BYTES\n", 'DECISION_MAX_BYTES = "2097152"\n', 1),
+            "DECISION_MAX_BYTES is not a positive int"),
+        "BRIEF_MAX_BYTES-zero": ("brief_route.py", lambda t: t + "\nBRIEF_MAX_BYTES = 0\n",
+                                 "BRIEF_MAX_BYTES is not a positive int"),
+        "BriefError-not-a-class": ("brief_route.py", lambda t: t + "\nBriefError = 'BriefError'\n",
+                                   "BriefError is not an Exception subclass"),
+        "decide-one-argument": ("brief_route.py", lambda t: t + "\ndef decide(brief):\n    return {}\n",
+                                "decide is not a function of (brief, policy, now=)"),
+        "load_brief-not-callable": ("brief_route.py", lambda t: t + "\nload_brief = None\n",
+                                    "load_brief is not a function of (path)"),
+        "supervise-one-argument": ("route.py", lambda t: t + "\ndef supervise(command):\n    return 0\n",
+                                   "supervise is not a function of (command, task_id, state, timeout)"),
+        "POLICY_MAX_BYTES-missing": ("route.py", lambda t: t + "\ndel POLICY_MAX_BYTES\n", "it lacks POLICY_MAX_BYTES"),
+    }
+
+    def test_f1a_the_parent_refuses_helper_exports_of_the_wrong_shape(self):
+        import contextlib
+        import io
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_9d8_f1a")
+        for label, (file, edit, expect) in self.MALFORMED.items():
+            with self.subTest(label):
+                here = self.tree(f"f1a-{label}", file, edit)
+                b = json.loads((self.fix / "brief-general.json").read_text())
+                b["objective"] += f" (f1a-{label})"  # a decision of its own: each is used at most once
+                out = io.StringIO()
+                with mock.patch.object(D, "HERE", here), contextlib.redirect_stdout(out):
+                    rc = D.main(self.dispatch_args(self.write(f"f1a-{label}.json", b)))
+                self.assertEqual(rc, 3, out.getvalue())
+                self.assertIn(f"REFUSED: OSError: cannot load {file}: ", out.getvalue())
+                self.assertIn(expect, out.getvalue())
+                self.assertIn("(a version this dispatcher cannot use)", out.getvalue())
+
+    def captured_child(self, label: str):
+        """(D, child argv, auth path): a real parent run whose supervise() only records the child's command."""
+        import contextlib
+        import io
+        from unittest import mock
+        D = _load(DISPATCH, f"grok_dispatch_gpt_9d8_{label.replace('-', '_')}")
+        real, captured = D._load, {}
+
+        def load_capturing(name, f):
+            m = real(name, f)
+            if f == "route.py":
+                m.supervise = lambda cmd, *a, **k: captured.setdefault("cmd", cmd) and 0
+            return m
+        b = json.loads((self.fix / "brief-general.json").read_text())
+        b["objective"] += f" ({label})"  # a decision of its own: each is used once
+        brief = self.write(f"{label}.json", b)
+        with mock.patch.object(D, "_load", load_capturing), contextlib.redirect_stdout(io.StringIO()):
+            D.main(self.dispatch_args(brief))
+        return D, captured["cmd"][2:], Path(captured["cmd"][-1]), brief
+
+    def run_child(self, D, argv, here=None):
+        import contextlib
+        import io
+        import threading
+        from unittest import mock
+        err, box = io.StringIO(), {}
+
+        def go():
+            with contextlib.ExitStack() as stack:
+                if here is not None:
+                    stack.enter_context(mock.patch.object(D, "HERE", here))
+                stack.enter_context(contextlib.redirect_stderr(err))
+                box["rc"] = D.main(argv)
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        t.join(20)
+        return t, box.get("rc"), err.getvalue()
+
+    def test_f1b_the_sending_child_refuses_helper_exports_of_the_wrong_shape(self):
+        for label in ("DECISION_MAX_BYTES-a-string", "decide-one-argument", "supervise-one-argument"):
+            file, edit, expect = self.MALFORMED[label]
+            with self.subTest(label):
+                D, argv, auth, _ = self.captured_child(f"f1b-{label}")
+                t, rc, err = self.run_child(D, argv, self.tree(f"f1b-{label}", file, edit))
+                self.assertFalse(t.is_alive())
+                self.assertEqual(rc, 3, err)
+                self.assertIn(expect, err)
+                self.assertIn(expect, json.loads((auth.parent / "child-refusal.json").read_text())["refused-in-child"])
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
@@ -1728,6 +1815,9 @@ for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(OutputForgingDispatch, _name, None)
     setattr(BreakTest742, _name, None)
     setattr(GPTReviewBfd78ba, _name, None)
+    setattr(GPTReview9d89e01, _name, None)
+for _name in [n for n in vars(GPTReviewBfd78ba) if n.startswith("test_")]:
+    setattr(GPTReview9d89e01, _name, None)
 
 
 if __name__ == "__main__":
