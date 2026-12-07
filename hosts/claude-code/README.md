@@ -101,32 +101,43 @@ also take `--now <iso>`. `dispatch` requires `--project-stop <json>` and takes `
 Exit codes: 0 done; 2 invalid input, including a `now` earlier than the task's latest ledger event (the task clock
 is monotonic), a `difficultyTier` below the floor under an enforced policy, and a usage reading `usage` refuses; 3 refused; 4 ledger integrity (an unparseable or non-§10.5 line,
 a seq gap, or a last line with no trailing newline; the same for an unparseable or unterminated `usage.jsonl`; either file
-standing and unreadable, such as a folder of that name), a write or append that failed, and a trace lock that could not
-be taken or released (below).
+standing and unreadable, such as a folder of that name or a link that leads nowhere, which is never read as no file), a
+write or append that failed, and a trace lock that could not be taken or released (below).
 The adapter refuses to append to a ledger it cannot read; it never skips a line. An append that fails (a full disk,
-a ledger it cannot write) is exit 4 and leaves `ledger.jsonl` or `usage.jsonl` as it was: a part-written line is cut
-off when the file still begins with all it held and everything after is that line's own beginning, and a file the append
-created is removed even when nothing reached it (so a line another run appended meanwhile is never cut). The file is then
-read back, and is called restored only when it is byte for byte what it held, or absent as it was; only then is the
+a ledger it cannot write) is exit 4 and leaves `ledger.jsonl` or `usage.jsonl` as it was. The append opens the file once
+and keeps it open: what the file held, the append, its read-back and its undo all go through that descriptor, so an undo
+acts only on the file this run appended to. A part-written line is cut off when the file still begins with all it held
+and everything after is that line's own beginning (so a line another run appended meanwhile is never cut). A file is
+this run's new one only when its exclusive create made it, and it is removed again even when nothing reached it; one
+that stands is opened without creating one, so a link that leads nowhere fails the append rather than begin a file where
+it points. The file is then read back through the descriptor, and is called restored only when it is byte for byte what
+it held and the path still names it, or, for a file this run created, when nothing stands at the path; only then is the
 decision or Outcome file written with that line removed again, so no file stands without its ledger line and the same
 command can run again (if the removal fails too, the message names the file to remove). When the whole line was written
-and could not be cut off, the message says it stands, and the decision or Outcome file is kept with it. When the file
-could not be restored or read back, the message says so and the decision or Outcome file is kept: the file may end with
-part of the line, which the next run refuses, or with all of it, and the lead removes the decision or Outcome file only
-if no whole ledger line records it. A file is
+and could not be cut off, the message says it stands, and the decision or Outcome file is kept with it. When the path no
+longer names the file appended to (another process removed or replaced it meanwhile), what stands there is left as it is,
+and the message says so. When the file could not be restored, read back or closed, the message says so. In each of these
+cases the decision or Outcome file is kept: the file may end with part of the line, which the next run refuses, or with
+all of it, and the lead removes the decision or Outcome file only if no whole ledger line records it. A file is
 written whole or not at all: a decision or Outcome file whose own write or close fails (a full disk, a file size limit)
 is removed again, exit 4, and `qualification-stats.json` is written beside itself and renamed over, so a failed write
 leaves it as it was. Any failure before the append (a folder that cannot be made, a decision or Outcome file that cannot
-be created, the ledger's read) is exit 4 the same way, and so is a trace folder the lock cannot make. The lock makes a missing trace folder
-one folder at a time, so it knows which it made (one another run made meanwhile is not its own); when the lock is not
-taken, or the command wrote nothing, it removes again only those, and only while empty. One that stands empty and
+be created, the ledger's read) is exit 4 the same way, and so is a trace folder the lock cannot make. One exception: a
+`decisions` in the trace that is a file, not a folder, is an unexpected error (exit 1, its path redacted) for `decide`
+and `rate`, which list it before anything is written. The lock makes a missing trace folder
+one folder at a time, so it knows which it made (one another run made meanwhile is not its own); a folder another run
+removes meanwhile is looked for and made again, up to three looks. When the lock is not taken, or the command wrote
+nothing, it removes again only the folders it made, and only while empty. One that stands empty and
 cannot be removed is named; one that holds anything stays. One run
 at a time holds a trace: every command creates `route.lock` in the trace folder (exclusively) before it reads the trace
 and removes it after its last write, so two runs never read the same ledger and append the same seq. A run that meets
 the lock waits up to 10 s, then refuses (exit 4) and writes nothing. Its first try is made whatever the wait, so a wait of
 0 takes a free lock; it makes no later try once its wait is over, and a lock taken by a later try that ended after the
-wait was over is removed again, unwritten, before the run refuses. A run killed while holding it leaves it, and every
-later run refuses, naming the lock's pid, command and start time, until the lead removes it once no run is in progress.
+wait was over is removed again, unwritten, before the run refuses. A writer whose trace folder is removed as it tries
+(another run's refusal removing the folder it made) makes the folder again, and its next try follows the same rule: with
+a wait of 0, it refuses and says to run the command again. A run killed while holding it leaves it, and every
+later run refuses, naming the lock's pid, command and start time (or `unreadable`, for a lock that stands and cannot
+be read, such as a link that leads nowhere), until the lead removes it once no run is in progress.
 A run killed after creating a decision or Outcome file and before appending its line leaves that file too: the next run
 that records the same seq of that task refuses to overwrite it (exit 4), and the lead removes it (no ledger line names
 it). `rate` killed between writing its copy of `qualification-stats.json` and renaming it leaves
@@ -138,8 +149,11 @@ command, start time and an owner id, no credential-shaped line, and git ignores 
 its own owner id is in it, so a lock removed by hand and taken by another run is usually left, but `node:fs` has no atomic
 compare-and-remove, and a lock retaken between that check and the removal is removed too. A lock that could not be
 written or removed is named, for the lead to remove. Folders are known as this run's by path, for the same reason: one
-this run made, then another process removed and made again meanwhile, is taken for this run's and removed if empty. `status` and the usage summary take no lock on a trace that does
-not exist, and create nothing; if a writer creates the trace meanwhile, they read it once more under the lock. Limits:
+this run made, then another process removed and made again meanwhile, is taken for this run's and removed if empty. A
+`ledger.jsonl` or `usage.jsonl` this run created, and removes again after a failed append, is known by path the same way:
+it is removed only while the path names that file, and a file put at the path between that check and the removal is
+removed too. `status` and the usage summary take no lock on a trace that does not exist, read nothing in it and create
+nothing; if a writer creates the trace meanwhile, they read it once more under the lock. Limits:
 the lock relies on the filesystem's exclusive create, which some network filesystems do not make atomic; `status` and
 the usage summary need write access to an existing trace (on a read-only one they refuse, exit 4, rather than read
 without the lock); on Windows a lock being removed while another process reads it can fail the next create with EPERM,
