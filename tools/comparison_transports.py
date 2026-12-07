@@ -33,8 +33,14 @@ reuse the repository's adapters instead of re-implementing them:
     private task set), with the `X-OpenRouter-Metadata: enabled` header (the
     router metadata names the serving endpoint) and `X-OpenRouter-Cache: false`
     (OpenRouter's response cache would replay one answer for identical prompts).
-    The slug is the model's maker (`comparison_manifest.guard_openrouter_route`),
-    and `service_tier: "default"` pins the standard tier. Identity
+    The slug is the model's maker (`comparison_manifest.guard_openrouter_route`:
+    the namespace, or `xai` for `x-ai/...`),
+    and `service_tier: "default"` pins the standard tier. What is pinned is the
+    provider and its standard tier, not one endpoint: the base slug also reaches
+    the maker's non-tier siblings (`xai/zdr`), which the price sheet accepts only
+    at the standard endpoint's model, quantization and pricing (its
+    `sibling_endpoints`), and the router metadata names the serving provider,
+    not which of its endpoints served. Identity
     (`openrouter_identity`) needs all of: the observed model is the requested id
     (`exact`) or the endpoint's dated id from the route (`dated`); the router
     metadata is present and names the route's `provider_name` as its one
@@ -616,10 +622,12 @@ def _route_problem(model, route) -> Optional[str]:
 
 
 def openrouter_payload(model: str, prompt: str, settings: dict, route: dict, *, private_task_set: bool = False) -> dict:
-    """The OpenAI Responses payload plus OpenRouter's provider block: one first-party endpoint, no fallback, every
-    parameter honoured, no provider that collects data; ZDR endpoints only for a private task set. `service_tier:
-    "default"` pins the standard tier: without it a workspace default tier fills it in, and a provider's priority
-    endpoints of open-weight models match its base slug."""
+    """The OpenAI Responses payload plus OpenRouter's provider block: one first-party provider (its base slug), no
+    fallback, every parameter honoured, no provider that collects data; ZDR endpoints only for a private task set.
+    `service_tier: "default"` pins the standard tier: without it a workspace default tier fills it in, and a
+    provider's priority endpoints of open-weight models match its base slug. The provider and tier are pinned, not
+    the exact endpoint: the base slug also reaches the provider's non-tier siblings (`xai/zdr`), which the price
+    sheet accepts only when they match the standard endpoint (`openrouter_prices`, `sibling_endpoints`)."""
     payload = openai_payload(model, prompt, settings, provider="openrouter")
     payload["service_tier"] = "default"
     payload["provider"] = {"only": [route["only"]], "allow_fallbacks": False, "require_parameters": True,
@@ -640,7 +648,9 @@ def serving_provider_check(doc: dict, name: str) -> Optional[str]:
     """Why the response does not show `name` as the provider that served it, or None. The router metadata
     (`openrouter_metadata`, opted in by header) is required: exactly one endpoint with `selected` true naming `name`,
     every attempt naming `name`, attempt 1, not BYOK, and no pipeline stage (a plugin that altered the request or
-    response). The top-level `provider` field, where present, must name `name` too."""
+    response). The top-level `provider` field, where present, must name `name` too. This checks the provider's
+    display name, so it does not tell which of the provider's endpoints under the pinned slug (the standard one or a
+    non-tier sibling such as `xai/zdr`) served the request."""
     if "provider" in doc and doc["provider"] != name:
         return f"the response's provider field is {_provider_token(doc['provider'])}"
     meta = doc.get("openrouter_metadata")
@@ -677,7 +687,7 @@ def openrouter_identity(route: dict, *, cache_status=None) -> Callable:
                                 f"{accepted[0]} nor its endpoint's dated id")
         identity = "exact" if observed == accepted[0] else "dated"
         if type(cache_status) is str and cache_status.strip().upper() == CACHE_REPLAY:
-            return "mismatch", "the answer is a response-cache replay, not a call to the pinned endpoint"
+            return "mismatch", "the answer is a response-cache replay, not a call to the pinned provider"
         problem = serving_provider_check(doc, route["provider_name"])
         if problem:
             return "mismatch", f"the serving provider is not {route['provider_name']}: {problem}"
@@ -690,7 +700,8 @@ def openrouter_identity(route: dict, *, cache_status=None) -> Callable:
 
 def openrouter_transport(model: str, settings: dict, route: dict, *, key: str, timeout_s: float, opener=None,
                          private_task_set: bool = False) -> Callable:
-    """OpenRouter's Responses endpoint, pinned to the route's first-party provider. See the module docstring."""
+    """OpenRouter's Responses endpoint, pinned to the route's first-party provider at the standard tier (not to one of
+    its endpoints). See the module docstring."""
     problem = _route_problem(model, route)
     if problem:
         raise TransportFailure(f"openrouter transport: {problem}", reason="route", sent=False, status="refused")
