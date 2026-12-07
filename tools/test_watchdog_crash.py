@@ -1548,14 +1548,15 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         SECONDS, and timed_out is then its TimeoutExpired (else None); refused says why the session is not shown empty
         (the kill refused, a live process left in it, or a /proc that cannot show every process), or is None. Either
         way the callers treat it as an unmet prerequisite of their own, never as a clean end (GPT's seventeenth review).
-        Each output is its last 64 KiB at most, and cut says whether stdout was longer or grew while it was read, from
-        its size, never from its text (the break test of 71dbfc5, H5; GPT's twenty-seventh review). Each output file is
-        bounded too: the child and what it starts write at most 1 MiB to any one file (this case's RLIMIT_FSIZE, soft
-        and hard, inherited: a write beyond it fails with EFBIG, or SIGXFSZ ends a writer that does not ignore it), so a
-        flood fills neither this case's memory nor a file of its (GPT's seventeenth and eighteenth reviews). That holds
-        for a child without CAP_SYS_RESOURCE: one with it (a test run as real root, or a setuid program the control
-        starts) can raise the hard limit; not shown here, as the break test's root lacked the capability. A child whose
-        kill was refused may run on, unreaped."""
+        Each output is its last 64 KiB at most, and cut says whether stdout was longer, changed size while it was read
+        or was read short, from its size, never from its text (the break test of 71dbfc5, H5; GPT's twenty-seventh
+        review). Each output file is bounded too: the child and what it starts write at most 1 MiB to any one file (this
+        case's RLIMIT_FSIZE, soft and hard, inherited: a write beyond it fails with EFBIG, or SIGXFSZ ends a writer that
+        does not ignore it), so a flood fills neither this case's memory nor a file of its (GPT's seventeenth and
+        eighteenth reviews). That holds for a child without CAP_SYS_RESOURCE: one with it (a test run as real root, or a
+        setuid program the control starts) can raise the hard limit; not shown here, as the break test's root lacked the
+        capability. A child whose kill was refused may run on, unreaped."""
+
         def ended(pid, deadline):
             """Waits until DEADLINE for the child's exit, seen without reaping it. Returns (exited, in_time). The exit
             is in time only if the clock, read after the waitid that saw it, is still before DEADLINE: an exit seen at
@@ -2358,10 +2359,11 @@ class GroupIdReuse(unittest.TestCase):
                # its skip blamed something before seccomp when the probe ended by SIGSYS, as expected, and only its
                # output had been cut (the break test of 71dbfc5, H3)
                or (not r.get("trap_works") and probe.get("marker") == "unclear"
-                   and "the trapping filter cannot be shown in force here: its probe child's output was cut (longer "
-                   "than 64 KiB, or growing while it was read: the break test of 1cd1d18, H4), and what was read holds "
-                   "no marker ('opened' with this run's token), so whether the call after the marker was reached "
-                   f"cannot be seen (the probe ended with {probe.get('returncode')}): {r}")
+                   and "the trapping filter cannot be shown in force here: its probe child's output was cut (it "
+                   "exceeded 64 KiB, changed while it was read, or could not be read completely: the break test of "
+                   "1cd1d18, H4; GPT's thirtieth review), and what was read holds no marker ('opened' with this run's "
+                   "token), so whether the call after the marker was reached cannot be seen (the probe ended with "
+                   f"{probe.get('returncode')}): {r}")
                or (not r.get("trap_works") and "the trapping filter cannot be shown in force here: its probe child "
                    f"printed {probe.get('output')!r} and ended with {probe.get('returncode')} (the marker "
                    f"'opened' with this run's token, and SIGSYS, -{int(signal.SIGSYS)}, expected); something may "
