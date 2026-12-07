@@ -1258,7 +1258,7 @@ class Runner:
                     record = self.authorized_record(profile, self.wall_fn())
                 except ct.TransportFailure as error:
                     self._end(base, "refused", "live-preconditions",
-                              f"the authorization changed after this cell's checks: {error}")
+                              f"the authorization no longer passed at the reservation: {error}")
                     continue
                 ledger = self.ledger(profile["provider"], record)
                 try:  # the same record, checked again inside the ledger lock: waiting for it can outlive the record

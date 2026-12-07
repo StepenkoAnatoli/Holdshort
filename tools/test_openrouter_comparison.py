@@ -587,6 +587,9 @@ class OpenRouterRun(Temp):
         cells = fx.cells()
         self.assertTrue(all(c["status"] == "refused" and not c["sent"] for c in cells), cells)
         self.assertIn("not current", " ".join(c["reason"] or "" for c in cells))
+        # the file did not change, only the clock moved: the reason says the check failed, not that it changed
+        self.assertTrue(cells[0]["reason"].startswith("the authorization no longer passed at the reservation: "),
+                        cells[0]["reason"])
         ledgers = list((fx.private / "authorization-ledgers").glob("*.jsonl"))
         reserved = [line for path in ledgers for line in path.read_text(encoding="utf-8").splitlines()
                     if '"reserve"' in line]
