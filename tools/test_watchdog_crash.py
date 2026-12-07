@@ -1922,10 +1922,15 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         print(json.dumps(out))
         sys.exit(0)
     he._become_subreaper()
-    proc = subprocess.Popen(["true"], start_new_session=True)
+    # The cleanup's commands get none of case()'s pipes: a `true` found first on PATH, in a directory a child could
+    # write (setup-python's bin, ~/.local/bin), ran here and handed its stdout, case()'s pipe, to a process that had
+    # left the session (setsid), which wrote a passing result line after the case's own; with the filter made not to
+    # trap, B3 passed (the break test of 4c109ee, H4). What else such a command does is a child's, as the probe's is
+    quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    proc = subprocess.Popen(["true"], start_new_session=True, **quiet)
     proc.wait()  # the tree is empty when the cleanup runs
     out["timeout"] = he._terminate_posix(proc, 0.5)
-    proc = subprocess.Popen(["true"], start_new_session=True)
+    proc = subprocess.Popen(["true"], start_new_session=True, **quiet)
     proc.wait()
     out["exit"] = he._cleanup_after_exit(proc, 0.5)
 elif case.startswith("pid-reused-"):  # B2, as PID 1 of a pid namespace of its own: a child takes the reaped command's pid
