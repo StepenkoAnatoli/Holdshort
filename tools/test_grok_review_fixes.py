@@ -4224,5 +4224,101 @@ class BT21_BreakTestOf9a2da56(Base):
         self.assertEqual(len(rec.calls), 1)
 
 
+class Coord22_PricedMicroOf61861f1(Base):
+    """The coordinator on 61861f1 (from #188's line, c74df80): tokens x price as a Decimal sum in the default 28-digit
+    context rounded below a whole microdollar; settlement must never go below what the reply proves."""
+
+    def test_tokens_times_price_is_exact_and_rounds_up(self):
+        OR = load("openrouter.py")
+        price = {"input-per-mtok": 1.0, "output-per-mtok": 1e-16}
+        doc = {"usage": {"prompt_tokens": 10**12, "completion_tokens": 1}}
+        proven, _, _ = OR._proven_cost(doc, price)
+        self.assertEqual(proven, 10**12 + 1)  # 10**12 microdollars plus a fraction of one, rounded up
+        self.assertEqual(OR.settlement(200, doc, price, 0, 1, True)[0], 10**12 + 1)
+
+
+class GPT22_ReviewOf61861f1(Base):
+    """GPT round 22 on 61861f1: a diagnostic with an invalid code point broke the ledger write (F1); an ordinary
+    exception during the body read lost the bytes already read (F2); an HTTP error body's billing evidence was never
+    counted (F3)."""
+
+    BODY = GPT14_ReviewOfC2554df.BODY
+    PRICE5 = GPT14_ReviewOfC2554df.PRICE5
+    _chat = GPT18_ReviewOfBccc39a._chat
+    _respond = GPT18_ReviewOfBccc39a._respond
+
+    def _settled_once(self, OR):
+        ents = OR.read_ledger(self.spend)  # readable: the ledger was not broken
+        reserved = {e["call-id"] for e in ents if e["entry"] == "reserve"}
+        settled = {e["call-id"] for e in ents if e["entry"] == "settle"}
+        self.assertEqual(reserved, settled)
+        return ents
+
+    def test_f1_a_diagnostic_with_a_lone_surrogate_is_recorded_and_settled(self):
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Recorder(error=RuntimeError("bad \ud800 text")).factory
+        r = self._chat(OR)
+        self._settled_once(OR)
+        self.assertIn("bad", r["error"])
+        r["error"].encode("utf-8")  # strict: what was recorded is valid UTF-8
+
+    def test_f1_a_refusal_reason_with_a_lone_surrogate_is_still_released(self):
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        with self.assertRaises(OR.RecheckRefused) as cm:
+            self._chat(OR, deadline_at=time.monotonic() + 60, recheck=lambda: "changed \udfff")
+        self._settled_once(OR)
+        self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
+        self.assertNotIn("stays charged", str(cm.exception))
+
+    def test_f2_an_ordinary_read_failure_keeps_the_bytes_already_read(self):
+        prefix = b'{"usage":{"prompt_tokens":1,"completion_tokens":1,"cost":3.0},"choices":['
+        for err in (ValueError("boom"), RuntimeError("boom"), LookupError("boom")):
+            with self.subTest(type(err).__name__):
+                self.use_state_root(self.dir / f"root-{type(err).__name__}")
+                OR = load("openrouter.py")
+                got = []
+
+                def read1(n, err=err, got=got):
+                    if not got:
+                        got.append(1)
+                        return prefix
+                    raise err
+                self._respond(OR, read1)
+                r = self._chat(OR)
+                self.assertIsNone(r["response"])
+                self.assertGreaterEqual(r["cost-micro"], 3_000_000, "the received $3 charge was lost")
+
+    def test_f3_an_http_error_body_with_a_higher_cost_settles_at_that_cost(self):
+        import http.server
+        body = json.dumps({"error": {"code": 502, "message": "upstream"}, "model": MODEL, "provider": "xAI",
+                           "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 7.0}}).encode()
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.send_response(502)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        OR = load("openrouter.py")
+        OR.OPENROUTER_BASE = f"http://127.0.0.1:{srv.server_address[1]}/api/v1"
+        OR.OPENER_FACTORY = lambda: urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        r = self._chat(OR)
+        self.assertEqual(r["status"], 502)  # the real urllib HTTPError path
+        self.assertIsNone(r["response"])
+        self.assertFalse(r["identity-ok"])
+        self.assertGreaterEqual(r["cost-micro"], 7_000_000, "the error body's $7 charge was not counted")
+        self._settled_once(OR)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -856,6 +856,16 @@ def _reported_micro(rep):
     return usd_to_micro(rep)
 
 
+def _priced_micro(prompt_tokens: int, output_tokens: int, price: dict) -> int:
+    """prompt_tokens x input price + output_tokens x output price + the per-request charge, in microdollars, rounded
+    up: computed exactly in integers from each Decimal's integer ratio. GPT review of 974a6b3: the Decimal product
+    overflowed for an absurd count; and in the default 28-digit context a Decimal sum can round down past a whole
+    microdollar (10**12 tokens at $1/MTok plus 1 token at $1e-16/MTok gave 10**12, not 10**12 + 1)."""
+    (a, b), (c, d), (e, f) = (_rate(price, "input-per-mtok").as_integer_ratio(),
+                              _rate(price, "output-per-mtok").as_integer_ratio(), _request_micro(price).as_integer_ratio())
+    return -(-(prompt_tokens * a * d * f + output_tokens * c * b * f + e * b * d) // (b * d * f))
+
+
 def _proven_cost(parsed: dict, price: dict):
     """(cost_micro or None, source, complete): what the reply's usage proves.
 
@@ -885,8 +895,7 @@ def _proven_cost(parsed: dict, price: dict):
             out_tokens = ct + rt
         else:
             out_tokens = ct
-        computed = _ceil(Decimal(pt) * _rate(price, "input-per-mtok") + Decimal(out_tokens) * _rate(price, "output-per-mtok")
-                         + _request_micro(price))
+        computed = _priced_micro(pt, out_tokens, price)
         # a total_tokens that matches neither convention contradicts the counts: usage incomplete (H6)
         raw_total = usage.get("total_tokens")
         if raw_total is not None and _count(raw_total) not in (pt + ct, pt + ct + (rt or 0)):
@@ -896,8 +905,7 @@ def _proven_cost(parsed: dict, price: dict):
         # completion plus reasoning, or reasoning alone). The usage stays incomplete, so settlement is the larger of
         # this and the worst case (GPT review round 14, F1)
         out_tokens = (ct or 0) + (rt or 0)
-        computed = _ceil(Decimal(pt or 0) * _rate(price, "input-per-mtok")
-                         + Decimal(out_tokens) * _rate(price, "output-per-mtok") + _request_micro(price))
+        computed = _priced_micro(pt or 0, out_tokens, price)
     if computed is None and reported is None:
         why = "usage.cost invalid" if cost_bad else "usage token counts missing or invalid"
         return None, why, False
@@ -1005,7 +1013,7 @@ def _release(ledger, call_id, kind, label, why, deadline_at: float, worst: int) 
     try:
         # an absolute ceiling: a release that starts late gets no fresh margin; past it, the refusal says what stays
         # charged at once (GPT round 17, R17-5)
-        settle(ledger, call_id, 0, {"kind": kind, "label": label, "cost-source": f"not sent ({why})"},
+        settle(ledger, call_id, 0, {"kind": kind, "label": label, "cost-source": f"not sent ({_diag(why)})"},
                deadline_at=deadline_at + CLEANUP_MARGIN_S)
         return ""
     except Exception as exc:  # noqa: BLE001 - any failure leaves the reservation charged; say so, never hide it
@@ -1025,13 +1033,28 @@ class _Refusal(Exception):
         self.why, self.cls, self.message = why, cls, message
 
 
+DIAG_KEEP_CHARS = 4096
+
+
+def _diag(text) -> str:
+    """A diagnostic as valid UTF-8 text, at most DIAG_KEEP_CHARS characters: a lone surrogate or other code point that
+    cannot be encoded becomes its backslash escape, so the ledger (UTF-8, ensure_ascii=False) can always store it
+    (GPT round 22, F1). Never raises."""
+    try:
+        if type(text) is not str:
+            text = str(text)
+        return text.encode("utf-8", "backslashreplace").decode("utf-8")[:DIAG_KEEP_CHARS]
+    except BaseException:  # noqa: BLE001
+        return "(a diagnostic that cannot be shown)"
+
+
 def _exc_text(exc) -> str:
     """type: message, or the type alone when the message itself cannot be formatted (GPT round 18, R18-3)."""
     try:
-        return f"{type(exc).__name__}: {exc}"
+        return _diag(f"{type(exc).__name__}: {exc}")
     except BaseException:  # noqa: BLE001
         try:
-            return str(type(exc).__name__)
+            return _diag(str(type(exc).__name__))
         except BaseException:  # noqa: BLE001 - even the type's name can be a property that fails (GPT round 20, F1)
             return "an exception that cannot be described"
 
@@ -1187,10 +1210,20 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
     except urllib.error.HTTPError as exc:
         status = exc.code
         try:
+            raw = exc.read(ERROR_READ_BYTES)
+        except Exception:  # noqa: BLE001
+            raw = b""
+        try:
             # read past the cut, redact, then cut: a key straddling the cut never leaks a prefix (break test of 4addb7d)
-            error = _error_text(exc)
-        except Exception:
+            error = _error_text(exc, raw) if raw else f"HTTP {exc.code}"
+        except Exception:  # noqa: BLE001
             error = f"HTTP {exc.code}"
+        # an error reply is never a success, but the usage it carries still proves cost: its top-level usage, read
+        # structurally from the bounded body, settles the call at max(worst case, that proof) (GPT round 22, F3)
+        try:
+            evidence = _usage_evidence(raw) if raw else None
+        except Exception:  # noqa: BLE001
+            evidence = None
     except Exception as exc:  # noqa: BLE001 - a transport failure of any type (a thread that cannot start, memory)
         # settles below like any other error: the reservation is never left unsettled and unreported (break test of
         # 9a2da56, H1)
@@ -1203,7 +1236,7 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
     if call_expired and (parsed is None or error):
         parsed = None
         error = f"overall deadline of {timeout:g} s passed before the reply was complete" + (f" ({error})" if error else "")
-    error = _redact(error)
+    error = _diag(_redact(error)) if error is not None else None  # valid UTF-8, bounded (GPT round 22, F1)
     if parsed is not None:
         try:
             # serialised exactly as the ledger serialises it: a 4300+ digit integer (3.11+) or a lone surrogate (it
@@ -1264,11 +1297,12 @@ ERROR_KEEP_CHARS = 4096
 ERROR_READ_BYTES = 4096 + 8192
 
 
-def _error_text(exc) -> str:
+def _error_text(exc, raw: bytes | None = None) -> str:
     """The HTTP error body, redacted, at most ERROR_KEEP_CHARS characters. It is read past the cut and redacted before
     cutting; when the read itself hit its byte limit (multibyte text can make that limit fall inside the kept
     characters), a partial key at the end of what was read is removed too (break tests of 4addb7d H9, bfc09fa H3)."""
-    raw = exc.read(ERROR_READ_BYTES)
+    if raw is None:
+        raw = exc.read(ERROR_READ_BYTES)
     text = _redact(raw.decode("utf-8", "replace"))
     key = os.environ.get(KEY_ENV, "").strip()
     if key and len(raw) >= ERROR_READ_BYTES:
@@ -1410,7 +1444,7 @@ def _bounded(fn, deadline_at: float, not_started=None):
             box["failed"] = None
         except BaseException as exc:  # noqa: BLE001 - SystemExit included: reported, never taken as success
             try:
-                box["failed"] = f"{type(exc).__name__}: {exc}"
+                box["failed"] = _diag(f"{type(exc).__name__}: {exc}")
             except BaseException:  # noqa: BLE001
                 box["failed"] = type(exc).__name__
         finally:
@@ -1438,7 +1472,7 @@ def _read_body(resp, limit: int):
             return resp.read(limit), None
         except http.client.IncompleteRead as exc:
             return bytes(exc.partial or b"")[:limit], exc
-        except (OSError, http.client.HTTPException) as exc:
+        except Exception as exc:  # noqa: BLE001 - any failure: reported by the caller (GPT round 22, F2)
             return b"", exc
     pieces, total = [], 0
     try:
@@ -1451,7 +1485,8 @@ def _read_body(resp, limit: int):
     except http.client.IncompleteRead as exc:
         pieces.append(bytes(exc.partial or b""))
         return b"".join(pieces)[:limit], exc
-    except (OSError, http.client.HTTPException) as exc:  # a timeout or reset after bytes arrived: keep them (R18-2)
+    except Exception as exc:  # noqa: BLE001 - a timeout, a reset or any other failure after bytes arrived: keep them
+        # (R18-2; GPT round 22, F2: the caller's catch is broad, so this one is too)
         return b"".join(pieces)[:limit], exc
     return b"".join(pieces), None
 

@@ -133,7 +133,11 @@ opt-in OpenRouter real mode described below.
     object), and the highest valid one wins, so a malformed duplicate cannot
     mask a valid one. The scan reads the same encodings the reply decoder
     accepts (UTF-8 with or without a BOM, UTF-16, UTF-32). A 2xx reply other
-    than 200 is never a success, but its readable usage still counts; only a short string `id`, `model` and
+    than 200 is never a success, but its readable usage still counts, and so
+    does the usage in an HTTP error body (its first 12 KiB). Bytes already read
+    are kept for this whatever error ends the read. Every diagnostic is stored
+    as valid UTF-8, at most 4096 characters. Token costs are computed exactly in
+    integers and rounded up; only a short string `id`, `model` and
     `provider` from the reply go into the ledger. The mock keeps a caller-chosen `--ledger` (required
     there); it spends nothing.
   - `openrouter_run_policy.py` reads the same spend ledger for the allowance
