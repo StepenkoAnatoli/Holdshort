@@ -1360,6 +1360,37 @@ class BreakTest742(Dispatch):
         self.assertNotIn("Traceback", p.stderr)
         self.assertIn("brief unreadable", p.stdout)
 
+    def test_h2_a_module_that_cannot_be_loaded_is_a_refusal_whatever_the_error(self):
+        # main() caught only OSError: an ImportError, SyntaxError or other error loading a helper was a traceback.
+        # A copy of hosts/grok with a broken brief_route.py; dispatch's HERE points at it.
+        import contextlib
+        import io
+        import shutil
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_bt742_h2")
+        good = (D.HERE / "brief_route.py").read_text(encoding="utf-8")
+        fut = "from __future__ import annotations\n"
+        self.assertEqual(good.count(fut), 1)
+        breakages = {"ModuleNotFoundError": good.replace(fut, fut + "import holdshort_bt742_no_such_module\n"),
+                     "SyntaxError": good[: len(good) // 2] + "\ndef (\n",
+                     "AttributeError": good.replace(fut, fut + "import os\nos.holdshort_bt742_no_such_attribute\n")}
+        for kind, text in breakages.items():
+            with self.subTest(kind):
+                root = self.dir / f"copy-{kind}"
+                shutil.copytree(D.HERE, root / "hosts" / "grok")
+                (root / "tools").symlink_to(D.HERE.parents[1] / "tools")
+                (root / "hosts" / "grok" / "brief_route.py").write_text(text, encoding="utf-8")
+                args = ["--brief", str(FIX / "brief-general.json"), "--policy", str(POLICY), "--decision",
+                        str(self.dir / "d.json"), "--base-url", "http://127.0.0.1:9", "--ledger", str(self.dir / "l.txt"),
+                        "--state-dir", str(self.dir / "st")]
+                out = io.StringIO()
+                with mock.patch.object(D, "HERE", root / "hosts" / "grok"), contextlib.redirect_stdout(out):
+                    rc = D.main(args)
+                self.assertEqual(rc, 3, out.getvalue())
+                self.assertIn(f"REFUSED: OSError: cannot load ", out.getvalue())
+                self.assertIn(kind, out.getvalue())
+                self.assertIn("No request sent; no process started.", out.getvalue())
+
     def test_h6_a_directory_or_fifo_brief_is_not_reported_missing(self):
         import os
         d = self.dir / "a-dir"

@@ -54,9 +54,14 @@ O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
 def _load(name: str, file: str):
-    spec = importlib.util.spec_from_file_location(name, HERE / file)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    """Load a sibling module. Any failure (ImportError, SyntaxError, a missing attribute, ...) is an OSError,
+    so the parent and the child refuse through their existing OSError paths instead of a traceback."""
+    try:
+        spec = importlib.util.spec_from_file_location(name, HERE / file)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception as exc:  # noqa: BLE001 - re-raised as the one type both callers handle
+        raise OSError(f"cannot load {file}: {type(exc).__name__}: {exc}") from exc
     return module
 
 
@@ -404,6 +409,7 @@ def main(argv=None) -> int:
         brief, dec, why = verify(args)
         if why is None and not _reserve(args.ledger, dec["decision-sha256"]):
             why = f"decision {dec['decision-sha256']} was already used (replay refused)"
+        route = _load("grok_route", "route.py") if why is None else None
     except OSError as exc:
         why = f"{type(exc).__name__}: {exc}"
     if why is not None:
@@ -411,7 +417,6 @@ def main(argv=None) -> int:
         print("No request sent; no process started.")
         return REFUSED
 
-    route = _load("grok_route", "route.py")
     auth = issue(args, dec, payload_for(brief, dec))
     print(shown(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} (MOCK only)"),
           flush=True)
