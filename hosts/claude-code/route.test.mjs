@@ -596,9 +596,12 @@ const failingHalfway = (code) => (orig) => (path, text) => { orig(path, String(t
 // it, not the path). onAppend(path, hooks) replaces the given functions for calls on the descriptor an append opened on
 // path, and leaves every other call (node:fs's own reads of the same file on older Node included) to the original
 function onAppend(want, hooks) {
-  const fds = new Set();
   // an append's open: 'ax+', or O_RDWR|O_APPEND; not the read-only open of the read before it (readRegular)
-  const own = (flags) => flags === 'ax+' || (typeof flags === 'number' && (flags & 3) === FS.constants.O_RDWR);
+  return onFds(want, (flags) => flags === 'ax+' || (typeof flags === 'number' && (flags & 3) === FS.constants.O_RDWR), hooks);
+}
+// the given functions replaced for calls on the descriptors opened on path with flags own accepts
+function onFds(want, own, hooks) {
+  const fds = new Set();
   const r = {
     openSync: (orig) => (p, flags, ...rest) => { const fd = orig(p, flags, ...rest); if (String(p) === want && own(flags)) fds.add(fd); return fd; },
     closeSync: (orig) => { const replaced = hooks.closeSync ? hooks.closeSync(orig) : orig; return (fd, ...rest) => (fds.delete(fd) ? replaced(fd, ...rest) : orig(fd, ...rest)); }
@@ -608,17 +611,23 @@ function onAppend(want, hooks) {
   }
   return r;
 }
-// the lock and the stores are read through a descriptor (GPT review of #193, round 15), not readFileSync: afterRead(path,
-// act) calls act once, after the first such read of path has closed its descriptor. The read's open is read-only and
-// numeric; node:fs's own reads (readFileSync on older Node opens through FS.openSync, with a string flag) are left alone
+// the lock and the stores are read through a descriptor (GPT review of #193, round 15), not readFileSync: onRead(path,
+// hooks) is onAppend for that read. Its open is read-only and numeric; node:fs's own reads (readFileSync on older Node
+// opens through FS.openSync, with a string flag) are left alone
 const READ_ONLY = FS.constants.O_RDONLY | (FS.constants.O_NONBLOCK ?? 0);
+const onRead = (want, hooks) => onFds(want, (flags) => flags === READ_ONLY, hooks);
+// afterRead(path, act) calls act once, when the first such read of path has taken the bytes the file held when it was
+// opened (the size fstat gave). A store's descriptor stays open until the command ends (round 16: R16-1), so its close
+// is not the end of the read
 function afterRead(want, act) {
-  const fds = new Set();
+  let size = null;
+  let got = 0;
   let done = false;
-  return {
-    openSync: (orig) => (p, flags, ...rest) => { const fd = orig(p, flags, ...rest); if (!done && String(p) === want && flags === READ_ONLY) fds.add(fd); return fd; },
-    closeSync: (orig) => (fd, ...rest) => { const out = orig(fd, ...rest); if (fds.delete(fd) && !done) { done = true; act(); } return out; }
-  };
+  const fire = () => { if (!done) { done = true; act(); } };
+  return onRead(want, {
+    fstatSync: (orig) => (fd, ...rest) => { const st = orig(fd, ...rest); if (size === null && st.isFile()) { size = Number(st.size); if (size === 0) fire(); } return st; },
+    readSync: (orig) => (fd, ...rest) => { const n = orig(fd, ...rest); got += n; if (size !== null && (got >= size || n === 0)) fire(); return n; }
+  });
 }
 
 test('a decision or Outcome file never stands without its ledger line: a failed append removes the new file and cuts a part-written line, so the same command succeeds once the cause is gone (GPT review of #193, round 5)', () => {
@@ -1873,9 +1882,9 @@ test('GPT review of #193, round 15 (H7): another run\'s route.lock replaced by a
 // GPT review of #193, round 15 (R15-2): the append compared what it read of the file it opened only as far as the size
 // fstat gave, so a line another run appended after that size was taken was not read, the comparison passed, and the line
 // was appended after it. Trace b's ledger and decisions are links to trace a's (the fourth break test's H4): a dispatch on
-// b runs as the dispatch on a takes the size of the ledger it opened to append to, and records seq 2. Before, a then
-// appended seq 2 again
-test('GPT review of #193, round 15 (R15-2): the append reads the file it opened to its end: a line appended after the size was taken is seen, and nothing is appended after it', () => {
+// b runs as the dispatch on a begins to read the ledger it opened to append to, and records seq 2. Before, a then
+// appended seq 2 again. The append now reads one byte past what the run read (round 16: R16-2), and takes no size
+test('GPT review of #193, round 15 (R15-2): the append reads the file it opened past what the run read: a line appended after the run read it is seen, and nothing is appended after it', () => {
   const base = tmp();
   const a = join(base, 'a');
   const b = join(base, 'b');
@@ -1884,8 +1893,7 @@ test('GPT review of #193, round 15 (R15-2): the append reads the file it opened 
   symlinkSync(join(a, 'ledger.jsonl'), join(b, 'ledger.jsonl'));
   symlinkSync(join(a, 'decisions'), join(b, 'decisions'));
   let inner = null;
-  // the size's fstat is the one given no options (the check of the file's kind and identity asks for bigint)
-  const sized = onAppend(join(a, 'ledger.jsonl'), { fstatSync: (orig) => (fd, ...rest) => { const st = orig(fd, ...rest); if (inner === null && rest.length === 0) { inner = 'running'; inner = dispatch('r15-2', 'cc-opus-high', API(b, { lockWaitMs: 0 })); } return st; } });
+  const sized = onAppend(join(a, 'ledger.jsonl'), { readSync: (orig) => (fd, ...rest) => { if (inner === null) { inner = 'running'; inner = dispatch('r15-2', 'cc-opus-high', API(b, { lockWaitMs: 0 })); } return orig(fd, ...rest); } });
   assert.throws(() => withFs(sized, () => dispatch('r15-2', 'cc-opus-high', API(a))), { code: 4, message: STALE('ledger.jsonl') });
   assert.equal(inner?.seq, 2);
   assert.deepEqual(readLedger(a).map((x) => x.seq), [1, 2], 'one seq 2, and the ledger reads');
@@ -1916,6 +1924,84 @@ test('GPT review of #193, round 15 (R15-3): a reader whose second absent pass en
     assert.ok(removed, what);
     assert.equal(reads, 2, `${what}: read no third time`);
   }
+});
+
+// GPT review of #193, round 16 (R16-1): the read closed its descriptor before the append opened the file, so the file
+// read could be freed between them, and a file made at the path then could take its inode number (an ext4 folder gives a
+// file made at once after an unlink the number just freed): an empty ledger removed after the read and made again, empty,
+// was taken for the file read and appended to. A store a command read now stays open until the command ends
+test('GPT review of #193, round 16 (R16-1): a store a command read stays open until it ends, so a file made at its path after the read cannot take its inode number, and is not appended to', { skip: process.platform !== 'linux' }, () => {
+  for (const [name, record] of [
+    ['ledger.jsonl', (t) => run(req({ taskId: 'r16-1' }), { traceDir: t })],
+    ['usage.jsonl', (t) => route.recordUsage(READING, { traceDir: t, policyPath: USAGE_POLICY_PATH, now: NOW })]
+  ]) {
+    const t = tmp();
+    const path = join(t, name);
+    writeFileSync(path, '');
+    const ino = FS.statSync(path).ino;
+    let open = null;
+    // as the append makes its folder (after the read, before the open): the file read is removed; it is still open
+    // (a descriptor on a file with no links), and an empty file is made at the path
+    const remake = () => {
+      FS.unlinkSync(path);
+      open = FS.readdirSync('/proc/self/fd').some((n) => { try { const st = FS.fstatSync(Number(n)); return st.ino === ino && st.nlink === 0; } catch { return false; } });
+      writeFileSync(path, '');
+    };
+    const tail = name === 'ledger.jsonl' ? '; decision file r16-1-1.json was removed again, so nothing is recorded' : '';
+    assert.throws(() => withFs(atAppend(t, remake), () => record(t)), { code: 4, message: `${STALE(name)}${tail}` }, name);
+    assert.equal(open, true, `${name}: the file read is open as the append opens the path`);
+    assert.equal(readFileSync(path, 'utf8'), '', `${name}: the file made at the path is left as it is`);
+    assert.ok(!existsSync(join(t, 'decisions', 'r16-1-1.json')));
+    assert.ok(!existsSync(join(t, 'route.lock')));
+  }
+  // the descriptors kept are closed when the command ends, a refused one included
+  const fds = () => FS.readdirSync('/proc/self/fd').length;
+  const t = tmp();
+  run(req({ taskId: 'r16-2' }), { traceDir: t });
+  const before = fds();
+  dispatch('r16-2', 'cc-opus-high', API(t));
+  assert.throws(() => dispatch('r16-2', 'cc-opus-high', API(t)), { code: 3 });
+  status('r16-2', { traceDir: t, policyPath: POLICY_PATH });
+  assert.equal(fds(), before, 'no descriptor left open');
+});
+
+// GPT review of #193, round 16 (R16-2): the append's read went on to the file's end, so a file another process kept
+// writing to was read without end (its buffer doubling), and the command never reached its comparison. Every read now
+// has a limit: the append's, one byte past what the run read; an undo's read-back, one byte past what the file held with
+// the whole line; the read before the line is built, the size the file had when it was opened. Here the ledger is written
+// to before each read (the read's own length, so no read would meet the end), for up to 20 reads
+test('GPT review of #193, round 16 (R16-2): no read of the ledger goes on while another process keeps writing to it: the append refuses at once, an undo reads back no more than the file can hold, and a read takes the size the file had when opened', () => {
+  const grow = (path, reads) => (orig) => (fd, buf, off, len, pos) => { reads.push(pos + len); if (reads.length <= 20) FS.appendFileSync(path, Buffer.alloc(len, 0x78)); return orig(fd, buf, off, len, pos); };
+  // the append: an empty ledger, through decide
+  const t = tmp();
+  const ledger = join(t, 'ledger.jsonl');
+  writeFileSync(ledger, '');
+  const reads = [];
+  assert.throws(() => withFs(onAppend(ledger, { readSync: grow(ledger, reads) }), () => run(req({ taskId: 'r16-3' }), { traceDir: t })), { code: 4, message: `${STALE('ledger.jsonl')}; decision file r16-3-1.json was removed again, so nothing is recorded` });
+  assert.deepEqual(reads, [1], 'one read, to one byte past what the run read (nothing)');
+  assert.ok(!existsSync(join(t, 'decisions', 'r16-3-1.json')));
+  assert.ok(!existsSync(join(t, 'route.lock')));
+  // an undo's read-back: dispatch's append writes half its line and fails, and the ledger is written to before each read
+  const t2 = tmp();
+  const l2 = join(t2, 'ledger.jsonl');
+  run(req({ taskId: 'r16-4' }), { traceDir: t2 });
+  const held = readFileSync(l2).length;
+  let failed = false;
+  const back = [];
+  const halfway = (orig) => (fd, text) => { const line = String(text); orig(fd, line.slice(0, Math.floor(line.length / 2))); failed = true; throw fsError('ENOSPC'); };
+  const growAfter = (orig) => { const g = grow(l2, back)(orig); return (...a) => (failed ? g(...a) : orig(...a)); };
+  assert.throws(() => withFs(onAppend(l2, { appendFileSync: halfway, readSync: growAfter }), () => dispatch('r16-4', 'cc-opus-high', API(t2))), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); ledger.jsonl could not be restored to what it held and may end with part or all of the line: check it before the next run' });
+  assert.equal(back.length, 1, 'one read back');
+  assert.ok(back[0] > held && back[0] < held + 1000, `to one byte past the ledger with the whole line (${back[0]})`);
+  // the read before the line is built: status, with the ledger written to before each read
+  const t3 = tmp();
+  const l3 = join(t3, 'ledger.jsonl');
+  run(req({ taskId: 'r16-5' }), { traceDir: t3 });
+  const size = readFileSync(l3).length;
+  const first = [];
+  const st = withFs(onRead(l3, { readSync: grow(l3, first) }), () => status('r16-5', { traceDir: t3, policyPath: POLICY_PATH }));
+  assert.match(st.text, /^task: r16-5\n/, 'answered from the ledger as it was when opened');
+  assert.deepEqual(first, [size], 'one read, of the size the ledger had when opened');
 });
 
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,

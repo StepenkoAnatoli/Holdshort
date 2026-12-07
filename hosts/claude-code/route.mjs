@@ -1038,7 +1038,7 @@ function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false
   };
   let result;
   try {
-    result = fn();
+    result = keepingReads(fn);
   } catch (e) {
     const notes = release();
     if (notes.length) {
@@ -1073,13 +1073,17 @@ function stands(path) {
 // one put there meanwhile, which the descriptor does not (GPT review of #193, round 15). Opened without blocking, a
 // FIFO's open does not wait for a writer, and a regular file reads the same; Windows has no FIFO at a file path, and no
 // O_NONBLOCK. Returns the bytes and the file they were read from (dev, ino), for the append that follows to open that
-// file (round 15: R15-4; another file with the same bytes was appended to). Throws as openSync does; what is not a
-// regular file with the code EISDIR (a folder) or NOT_A_FILE (a socket's open fails with ENXIO, which is read as that)
+// file (round 15: R15-4; another file with the same bytes was appended to). The bytes are those the file held when it
+// was opened, read as far as the size fstat gave then: a file another process keeps writing to is not read without end
+// (GPT review of #193, round 16: R16-2). Throws as openSync does; what is not a regular file with the code EISDIR (a
+// folder) or NOT_A_FILE (a socket's open fails with ENXIO, which is read as that). With keep, the descriptor is kept
+// open while the command runs (keepingReads)
 const READ_ONLY = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
 const NOT_A_FILE = 'not a regular file';
-function readRegular(path) {
+function readRegular(path, keep = false) {
   const notFile = (code) => Object.assign(new Error(NOT_A_FILE), { code });
   let fd = null;
+  let kept = false;
   try {
     try {
       fd = openSync(path, READ_ONLY);
@@ -1088,14 +1092,36 @@ function readRegular(path) {
     }
     const st = fstatSync(fd, { bigint: true });
     if (!st.isFile()) throw notFile(st.isDirectory() ? 'EISDIR' : NOT_A_FILE);
-    return { bytes: bytesOf(fd), dev: st.dev, ino: st.ino };
+    const read = { bytes: bytesOf(fd, Number(st.size)), dev: st.dev, ino: st.ino };
+    if (keep && keptReads.length) {
+      keptReads[keptReads.length - 1].push(fd);
+      kept = true;
+    }
+    return read;
   } finally {
-    if (fd !== null) shut(fd);
+    if (fd !== null && !kept) shut(fd);
+  }
+}
+// the descriptors of the stores a command read, kept open until the command ends: while one is open, the file it read
+// is not freed, so no other file can take its inode number, and the append's comparison of the file it opens with the
+// file read (dev, ino) compares the same file (GPT review of #193, round 16: R16-1; the read's descriptor was closed, a
+// ledger removed after the read freed its inode, and a file made at the path then could take that number and be
+// appended to). One list per command (withTraceLock), so a command run inside another keeps and closes its own; a read
+// outside a command closes its descriptor at once
+const keptReads = [];
+function keepingReads(fn) {
+  const kept = [];
+  keptReads.push(kept);
+  try {
+    return fn();
+  } finally {
+    keptReads.splice(keptReads.lastIndexOf(kept), 1);
+    for (const fd of kept) shut(fd);
   }
 }
 function readStore(path, name) {
   try {
-    return readRegular(path);
+    return readRegular(path, true);
   } catch (e) {
     throw new RouterError(4, `cannot read ${name} (${e?.code ?? 'error'}); refusing to read or append (${path})`);
   }
@@ -1197,7 +1223,9 @@ function appendWhole(path, text, read) {
       // succeeded with no record)
       held = fstatSync(fd, { bigint: true });
       if (!held.isFile()) throw Object.assign(new Error(NOT_A_FILE), { code: NOT_A_FILE });
-      original = bytesOf(fd);
+      // as far as one byte past what the run read: a byte more is a change, and a file another process keeps writing
+      // to is not read without end (GPT review of #193, round 16: R16-2)
+      original = bytesOf(fd, read.bytes.length + 1);
     }
   } catch (e) {
     if (fd !== null) shut(fd);
@@ -1207,8 +1235,9 @@ function appendWhole(path, text, read) {
   // replaced, removed or wrote to between the read and the append, a git checkout of the committed trace, was appended
   // to, the command succeeded, and the ledger no longer read). A file is created only when the run read none, and one
   // the run read is opened without creating one (removed meanwhile, the open fails); the descriptor must hold the file
-  // the run read (GPT review of #193, round 15: R15-4: another file with the same bytes was taken for it), and all it
-  // holds, read to its end, must be what was read (R15-2: a line appended after the size was taken was not read).
+  // the run read (GPT review of #193, round 15: R15-4: another file with the same bytes was taken for it; the read's
+  // descriptor is still open, so its inode number is not another's: round 16, R16-1), and what it holds, read to one
+  // byte past what was read, must be what was read (R15-2: a line appended after the size was taken was not read).
   // Otherwise nothing is appended, and the file is left as it is. A change between this comparison and the write is not
   // seen: node:fs has no append-only-if-unchanged
   if (!created && (read === null || held.dev !== read.dev || held.ino !== read.ino || !original.equals(read.bytes))) {
@@ -1255,15 +1284,16 @@ function shut(fd) {
   try { closeSync(fd); } catch { /* the descriptor is released either way */ }
 }
 // the bytes a file holds, read through its descriptor from the start (the descriptor's own position is past them once
-// it has appended) to its end: until a read returns nothing, not only as far as the size fstat gave, so bytes another
-// process appends after that size was taken are read too (GPT review of #193, round 15: R15-2; a line appended then was
-// not read, and the append's comparison passed)
-function bytesOf(fd) {
-  let bytes = Buffer.alloc(Number(fstatSync(fd).size) + 1);
+// it has appended), as far as its end or limit, whichever comes first. Each caller gives the limit it needs: the read
+// before the line is built, the size the file had when it was opened; the append's comparison and an undo's read-back,
+// one byte past the most the file can hold if it is unchanged, so bytes another process appended after any size was
+// taken are seen (GPT review of #193, round 15: R15-2), and a file it keeps writing to is not read without end (round
+// 16: R16-2; the read to the end grew with the file)
+function bytesOf(fd, limit) {
+  const bytes = Buffer.alloc(limit);
   let got = 0;
-  for (;;) {
-    if (got === bytes.length) bytes = Buffer.concat([bytes, Buffer.alloc(bytes.length)]);
-    const n = readSync(fd, bytes, got, bytes.length - got, got);
+  while (got < limit) {
+    const n = readSync(fd, bytes, got, limit - got, got);
     if (n === 0) break;
     got += n;
   }
@@ -1286,14 +1316,16 @@ function names(path, fd, entry) {
 }
 function undoAppend(fd, path, created, original, line) {
   const base = original ?? Buffer.alloc(0);
+  // the most the file can hold is what it held with the whole line after it: one byte past that is another's
+  const limit = base.length + line.length + 1;
   let cur;
   try {
-    cur = bytesOf(fd);
+    cur = bytesOf(fd, limit);
     const own = cur.length > base.length && cur.subarray(0, base.length).equals(base)
       && line.subarray(0, cur.length - base.length).equals(cur.subarray(base.length));
     if (own) {
       try { ftruncateSync(fd, base.length); } catch { /* read back below */ }
-      cur = bytesOf(fd);
+      cur = bytesOf(fd, limit);
     }
   } catch {
     return 'unknown';
