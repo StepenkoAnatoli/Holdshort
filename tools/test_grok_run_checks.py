@@ -222,7 +222,8 @@ class RunnerIntegrity(Base):
                 import shutil
                 shutil.rmtree(self.state, ignore_errors=True)
                 p, rec = self.run_checks(self.brief("python3 -m unittest discover -s tests", test_body=body), timeout=timeout)
-                ws = json.loads((self.state / "check-1-watchdog.json").read_text(encoding="utf-8"))
+                [wsf] = self.state.glob("check-1-*-watchdog.json")
+                ws = json.loads(wsf.read_text(encoding="utf-8"))
                 self.assertEqual(ws["repairs_used"], 0, ws)
                 self.assertEqual(ws["history"][-1]["outcome"], "success", ws)
 
@@ -242,6 +243,12 @@ class RunnerIntegrity(Base):
                 rec, check = self.verdict(noisy, "python3 -m unittest discover -s tests" + flag)
                 self.assertEqual(check["status"], "advisory-pass", check)
                 self.assertEqual("LEAKED-OUTPUT" in Path(check["output-ref"]).read_text(), leaked)
+        # GPT on c6aa77d, F1: -c turns ^C into a stop of the suite; a stopped suite is incomplete, never a pass
+        interrupted = ("import os, signal, unittest\n\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n"
+                       "    def test_b(self):\n        os.kill(os.getpid(), signal.SIGINT)\n"
+                       "    def test_c(self):\n        self.fail('never run')\n")
+        rec, check = self.verdict(interrupted, "python3 -m unittest discover -s tests -c")
+        self.assertEqual((rec["outcome"], check["status"], check["tests-ran"]), ("partial", "incomplete", 2), check)
         with_local = ("import unittest\n\nclass T(unittest.TestCase):\n    def test_bad(self):\n"
                       "        marker_local = 'LOCAL' + 'VALUE'\n        self.fail('no')\n")
         rec, check = self.verdict(with_local, "python3 -m unittest discover -s tests --locals")
@@ -254,14 +261,14 @@ class Judge(Base):
 
     def log(self, code, unit, timed_out="no", body="--- stdout\nRan 9 tests in 0.1s\n\nOK\n--- stderr\nRan 9 tests\nOK\n"):
         p = self.dir / f"check-{abs(hash((code, unit, timed_out)))}.log"
-        p.write_text(f"$ python3 -m unittest discover -s tests  (sandboxed; /work is the workspace)\nexit {code}\n"
+        p.write_text(f"$ python3 -m unittest discover -s tests  (sandboxed; /work is the workspace)\nrun: R1\nexit {code}\n"
                      f"timed-out: {timed_out}\nunittest: {unit}\nevidence: {RC.EVIDENCE}\n{body}", encoding="utf-8")
         return p
 
     def test_j1_unittest_verdicts_come_from_the_runner_record_only(self):
         def rec(**kw):
             r = {"tests-run": 2, "passed": 2, "failures": 0, "errors": 0, "skipped": 0, "expected-failures": 0,
-                 "unexpected-successes": 0, "tampered": [], "successful": True}
+                 "unexpected-successes": 0, "stopped": False, "tampered": [], "successful": True}
             r.update(kw)
             return json.dumps(r)
         cases = {
@@ -271,6 +278,11 @@ class Judge(Base):
             "only skips": (1, rec(passed=0, skipped=2, successful=False), "no", "no-tests", 2),
             "only expected failures": (1, rec(passed=0, **{"expected-failures": 2}, successful=False), "no", "no-tests", 2),
             "tampered harness": (1, rec(tampered=["run"], successful=False), "no", "tampered", 2),
+            # GPT on c6aa77d, F1: a stopped suite (catchbreak) is incomplete; a stop after a failure (failfast) is failed
+            "stopped after passes": (1, rec(stopped=True, successful=False), "no", "incomplete", 2),
+            "stopped after a failure": (1, rec(stopped=True, passed=1, failures=1, successful=False), "no", "failed", 2),
+            "no stopped field": (0, json.dumps({k: v for k, v in json.loads(rec()).items() if k != "stopped"}), "no",
+                                 "no-log", None),
             "no runner record (output says OK)": (0, "none", "no", "no-log", None),
             "two runner records": (0, "ambiguous", "no", "no-log", None),
             "runner broke": (1, json.dumps({"error": "ImportError"}), "no", "no-log", None),
@@ -284,22 +296,22 @@ class Judge(Base):
         }
         for name, (code, unit, to, status, ran) in cases.items():
             with self.subTest(case=name):
-                ev = RC.judge(self.UT, self.log(code, unit, to))
+                ev = RC.judge(self.UT, "R1", self.log(code, unit, to))
                 self.assertEqual((ev["status"], ev["tests-ran"]), (status, ran))
         self.assertEqual(RC.outcome_of(["advisory-pass", "tampered"]), ("verification-failed", "failed"))
 
     def test_j2_other_checks_no_log_no_sandbox_and_forged_headers(self):
-        self.assertEqual(RC.judge(["python3", "x.py"], self.log(0, "not-applicable"))["status"], "advisory-pass")
-        self.assertEqual(RC.judge(["python3", "x.py"], self.log(2, "not-applicable"))["status"], "failed")
-        self.assertEqual(RC.judge(["python3", "x.py"], self.log(124, "not-applicable", "yes"))["status"], "timed-out")
-        self.assertEqual(RC.judge(["python3", "x.py"], self.dir / "missing.log")["status"], "no-log")
+        self.assertEqual(RC.judge(["python3", "x.py"], "R1", self.log(0, "not-applicable"))["status"], "advisory-pass")
+        self.assertEqual(RC.judge(["python3", "x.py"], "R1", self.log(2, "not-applicable"))["status"], "failed")
+        self.assertEqual(RC.judge(["python3", "x.py"], "R1", self.log(124, "not-applicable", "yes"))["status"], "timed-out")
+        self.assertEqual(RC.judge(["python3", "x.py"], "R1", self.dir / "missing.log")["status"], "no-log")
         p = self.dir / "nosb.log"
-        p.write_text("$ python3 x.py\nNOT RUN: no sandbox (bwrap is not installed)\n", encoding="utf-8")
-        self.assertEqual(RC.judge(["python3", "x.py"], p)["status"], "not-run")
+        p.write_text("$ python3 x.py\nrun: R1\nNOT RUN: no sandbox (bwrap is not installed)\n", encoding="utf-8")
+        self.assertEqual(RC.judge(["python3", "x.py"], "R1", p)["status"], "not-run")
         # the old format (verdict from the run's text) is not evidence any more
         old = self.dir / "old.log"
         old.write_text("$ python3 -m unittest\nexit 0\n--- stdout\n\n--- stderr\nRan 5 tests in 0.1s\n\nOK\n")
-        self.assertEqual(RC.judge(self.UT, old)["status"], "no-log")
+        self.assertEqual(RC.judge(self.UT, "R1", old)["status"], "no-log")
 
     def test_j3_outcomes(self):
         self.assertEqual(RC.outcome_of(["advisory-pass", "advisory-pass"]), ("partial", "advisory"))
@@ -333,7 +345,7 @@ class EvidenceBoundary(Base):
         log = self.dir / "st" / "check-1.log"
         log.symlink_to(target)
         self.brief("python3 -m unittest discover -s tests")
-        p = subprocess.run([sys.executable, str(RUN_CHECKS), "--child", str(log), "10", "--", sys.executable,
+        p = subprocess.run([sys.executable, str(RUN_CHECKS), "--child", str(log), "10", "R1", "--", sys.executable,
                             "-m", "unittest", "discover", "-s", "tests"], capture_output=True, text=True, timeout=120,
                            cwd=self.ws)
         self.assertNotEqual(p.returncode, 0)
@@ -395,24 +407,32 @@ class NoSandbox(Base):
 
 
 class WatchdogExit(Base):
-    """GPT on 0bccd46, F4: a passing log is accepted only when the outer watchdog also succeeded; both are kept."""
+    """GPT on 0bccd46, F4: a passing log counts only when the outer watchdog also succeeded; both are kept.
+    GPT on c6aa77d, F2: the evidence is this invocation's own (a run-specific log path, and a header bound to the run id),
+    so a run sharing the state directory cannot hand its log to another. main() runs in process against a fake route.py
+    and sandbox_grade.py: offline, no sandbox needed."""
 
-    FAKE_ROUTE = ("import json, sys\nfrom pathlib import Path\nRC = {rc}\n"
+    FAKE_ROUTE = ("import json, sys\nfrom pathlib import Path\nRC, MODE = {rc}, {mode!r}\n"
                   "def supervise(command, task_id, state, timeout=30):\n"
-                  "    log = Path(command[3])\n"
+                  "    log, run = Path(command[3]), command[5]\n"
+                  "    if MODE == 'foreign':  # another invocation wrote the fixed name check-1.log; this run wrote nothing\n"
+                  "        log, run = log.parent / 'check-1.log', None\n"
+                  "    elif MODE == 'wrong-run':  # a log at this run's path whose header names another run\n"
+                  "        run = 'another-run'\n"
                   "    rec = {{'tests-run': 1, 'passed': 1, 'failures': 0, 'errors': 0, 'skipped': 0, 'expected-failures': 0,\n"
-                  "           'unexpected-successes': 0, 'tampered': [], 'successful': True}}\n"
+                  "           'unexpected-successes': 0, 'stopped': False, 'tampered': [], 'successful': True}}\n"
                   "    log.write_text('$ python3 -m unittest discover -s tests  (sandboxed; /work is the workspace)\\n'\n"
-                  "                   'exit 0\\ntimed-out: no\\nunittest: ' + json.dumps(rec) + '\\nevidence: {evidence}\\n--- stdout\\n\\n'\n"
-                  "                   '--- stderr\\n')\n"
+                  "                   + ('run: ' + run + '\\n' if run else '') + 'exit 0\\ntimed-out: no\\nunittest: ' + json.dumps(rec) + '\\n'\n"
+                  "                   'evidence: {evidence}\\n--- stdout\\n\\n--- stderr\\n')\n"
                   "    return RC\n")
 
-    def run_main(self, watchdog_rc):
-        fake = self.dir / f"fakehost-{watchdog_rc}"  # one directory per run: a rewritten route.py could load a stale .pyc
+    def run_main(self, watchdog_rc, mode="own"):
+        fake = self.dir / f"fakehost-{watchdog_rc}-{mode}"  # one directory per run: a rewritten route.py could load a stale .pyc
         fake.mkdir()
-        (fake / "route.py").write_text(self.FAKE_ROUTE.format(rc=watchdog_rc, evidence=RC.EVIDENCE), encoding="utf-8")
+        (fake / "route.py").write_text(self.FAKE_ROUTE.format(rc=watchdog_rc, mode=mode, evidence=RC.EVIDENCE),
+                                       encoding="utf-8")
         (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n", encoding="utf-8")
-        brief, out = self.brief("python3 -m unittest discover -s tests"), self.dir / f"outcome-{watchdog_rc}.json"
+        brief, out = self.brief("python3 -m unittest discover -s tests"), self.dir / f"outcome-{watchdog_rc}-{mode}.json"
         argv, here, cwd = sys.argv, RC.HERE, os.getcwd()
         sys.argv = ["run_checks.py", "--brief", str(brief), "--state-dir", str(self.state), "--outcome-out", str(out),
                     "--actual-spend", "0"]
@@ -441,6 +461,25 @@ class WatchdogExit(Base):
         self.assertEqual(code, 0)
         self.assert_verdict(rec, "partial", "advisory")
         self.assertEqual((check["status"], check["watchdog-exit"]), ("advisory-pass", 0), check)
+        run = rec["evidence"]["run-id"]
+        self.assertEqual(Path(check["output-ref"]).name, f"check-1-{run}.log")
+
+    def test_w3_another_invocations_log_is_never_this_runs_evidence(self):
+        # GPT on c6aa77d, F2: with a fixed name, a concurrent run sharing the state directory could supply the log
+        for mode in ("foreign", "wrong-run"):
+            with self.subTest(mode=mode):
+                code, rec = self.run_main(0, mode)
+                check = rec["evidence"]["checks"][0]
+                self.assertEqual(code, 1, rec)
+                self.assert_verdict(rec, "partial", "unverified")
+                self.assertEqual(check["status"], "no-log", check)
+
+    def test_w4_each_invocation_has_its_own_paths(self):
+        _, first = self.run_main(0)
+        _, second = self.run_main(1)
+        a, b = first["evidence"]["checks"][0]["output-ref"], second["evidence"]["checks"][0]["output-ref"]
+        self.assertNotEqual(a, b)
+        self.assertTrue(Path(a).exists() and Path(b).exists(), "a later run does not delete an earlier run's log")
 
 
 @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available (run_checks.py runs no check without it)")
@@ -474,7 +513,7 @@ class AdvisoryLimit(Base):
 class NothingClaimsVerification(unittest.TestCase):
     def test_a2_no_combination_of_statuses_is_accepted_or_verified(self):
         statuses = ["advisory-pass", "failed", "tampered", "no-tests", "timed-out", "not-run", "no-log", "watchdog-failed",
-                    "passed"]
+                    "incomplete", "passed"]
         import itertools
         for n in (1, 2):
             for combo in itertools.product(statuses, repeat=n):

@@ -812,7 +812,7 @@ class Helpers(Base):
                            capture_output=True, text=True, timeout=180)
         self.assertFalse(escaped.exists(), "a check wrote outside the workspace")
         if sandbox_ok():
-            self.assertEqual(p.returncode, 0, p.stdout + p.stderr + (self.dir / "st" / "check-1.log").read_text())
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr + "".join(f.read_text() for f in (self.dir / "st").glob("check-1-*.log")))
             self.assertIn("check 1: ADVISORY PASS", p.stdout)
             self.assertEqual((self.ws / "probe-result.txt").read_text(encoding="utf-8"), "")  # the workspace is writable
         else:

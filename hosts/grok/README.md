@@ -230,6 +230,9 @@ opt-in OpenRouter real mode described below.
       actually passed:
       - zero tests, or only skips and expected failures: `no-tests`;
       - a timeout: `timed-out`, which is indeterminate, not failed;
+      - a suite stopped before its end with no failure (`-c` and ^C):
+        `incomplete`, indeterminate; a `-f` stop after a failure is
+        `failed`;
       - a sandbox that cannot start: `not-run`;
       - a passing log whose `host_watchdog` run did not exit 0 (an outer
         timeout, an outcome it could not establish, an escalation):
@@ -241,9 +244,13 @@ opt-in OpenRouter real mode described below.
       The child exits 0 once its log is written, so a verdict never
       counts as a failed `host_watchdog` attempt and never spends a repair.
     - **Where evidence lives.** The state directory and the outcome file
-      must be outside the workspace (exit 2). Logs are created
-      `O_EXCL|O_NOFOLLOW`, after any older or planted log is deleted, and
-      the outcome file is written without following a symlink.
+      must be outside the workspace (exit 2). Each invocation draws a run
+      id: its logs are `check-N-<run id>.log` and its watchdog state
+      `check-N-<run id>-watchdog.json`, and each log's header names the run
+      id, which the judge requires. So runs sharing a state directory never
+      read each other's evidence. The record carries `run-id`. Logs are
+      created `O_EXCL|O_NOFOLLOW`, and the outcome file is written without
+      following a symlink.
     - **The outcome record.** `--outcome-out` writes a spec-v2 §10.3
       record. It is never `accepted`:
       - `partial` with `verification: advisory` when every check passed;

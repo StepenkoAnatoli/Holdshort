@@ -20,7 +20,9 @@ The policy carries what the Grok host's gates require (hosts/grok/README.md):
     parameters, the absence of tools and dispatch.py's OUTPUT_CONTRACT, which is what it sends.
   * verifiers (Gate 3): for every verification name of the granted category, the complete permitted
     invocations (whole-suite unittest runs; no filter or extra argument), matching
-    hosts/grok/run_checks.py (python3 commands, run without a shell, pass on exit 0).
+    hosts/grok/run_checks.py (python3 commands, run without a shell, pass on exit 0). A completed pass
+    is advisory, not independently verified: the tests run in the same interpreter as the workspace
+    code, which can forge the result, so a human approves the work (run_checks.py, README).
   * economics (Gate 5): the lead-direct profile that every delegation is compared against. The
     operator chooses it: --lead-model, --lead-input-per-mtok, --lead-output-per-mtok and
     --direct-max-tokens are required, with no defaults. A missing or invalid value, or a lead
@@ -56,14 +58,15 @@ EXECUTION_PATH = ("openrouter_calibrate.py", "openrouter.py", "sandbox_grade.py"
 HARNESS = "holdshort-grok-dispatch (hosts/grok/dispatch.py --real-openrouter, OpenRouter chat completions)"
 # Gate 3 contracts: the complete permitted invocations (any extra argument, such as a -k filter, fails Gate 3),
 # as hosts/grok/run_checks.py runs a check: shlex-split, python3 only, no shell, pass on exit 0. Each runs the
-# whole discovered suite.
+# whole discovered suite. A completed pass is advisory, not independently verified (see run_checks.py).
 VERIFIERS = {"unittest": {"argv": [["python3", "-m", "unittest"],
                                    ["python3", "-m", "unittest", "discover"],
                                    ["python3", "-m", "unittest", "discover", "-s", "tests"],
                                    ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]],
                           "expect": "exit 0",
                           "note": "hosts/grok/run_checks.py runs python3 commands without a shell; exit 0 passes; "
-                                  "only these whole-suite invocations satisfy unittest"}}
+                                  "only these whole-suite invocations satisfy unittest; a completed pass is advisory, "
+                                  "not independently verified: a human approves the work"}}
 
 
 def sha(path: Path) -> str:

@@ -29,12 +29,15 @@ code object of its case, suite, result, loader, runner and main modules and clas
 change still present at the end is "tampered" (a violation; a change undone in time is not seen). It reports on a
 private duplicate of stdout framed with the nonce and leaves with os._exit, so atexit handlers or printed lines
 cannot forge a pass. A pass needs at least one test that passed: zero tests, or only skips and expected failures,
-is no-tests; a timeout is timed-out (indeterminate, not failed). Per check: advisory-pass, failed, tampered,
-no-tests, timed-out, not-run (not python3, or no sandbox), no-log, or watchdog-failed (the log says
+is no-tests; a timeout is timed-out (indeterminate, not failed); a suite stopped before its end with no failure
+(-c and ^C) is incomplete (a -f stop after a failure is failed). Per check: advisory-pass, failed, tampered,
+no-tests, incomplete, timed-out, not-run (not python3, or no sandbox), no-log, or watchdog-failed (the log says
 advisory-pass but host_watchdog did not exit 0; the record keeps watchdog-exit and log-status). Tampering is
 classified before a runner error. The child exits 0 once its log is written, so a verdict never spends a
-host_watchdog repair. Logs are created O_EXCL|O_NOFOLLOW (an older or planted log is deleted first), and the
-state directory and outcome file must be outside the workspace (exit 2).
+host_watchdog repair. Each invocation draws a run id: its logs (check-N-<run id>.log) and watchdog state
+(check-N-<run id>-watchdog.json) are its own, and judge() reads a log only when its header names that run id, so
+runs sharing a state directory never read each other's evidence. Logs are created O_EXCL|O_NOFOLLOW, and the state
+directory and outcome file must be outside the workspace (exit 2).
 --outcome-out writes a spec-v2 §10.3 outcome record. It is never "accepted": "partial" with the additive
 "verification" field "advisory" when every check passed, "verification-failed" ("failed") when any failed or was
 tampered with, otherwise "partial" ("unverified"). It needs --actual-spend, the dispatch's settled cost (§10.3
@@ -152,7 +155,9 @@ def _holdshort_run():
             for test, tb in items:
                 sys.stderr.write(kind + ": " + str(test) + "\\n" + tb + "\\n")
         sys.stderr.write("Ran %d tests (%d passed)\\n" % (counts["tests-run"], counts["passed"]))
-        rec = dict(counts)
+        # a stopped suite (-c turns ^C into result.stop(); failfast stops after a failure) did not run to the end: with no
+        # failure it is incomplete, never a pass (GPT on c6aa77d)
+        rec = dict(counts, stopped=bool(result.shouldStop))
     except BaseException as exc:
         rec = {"error": type(exc).__name__}
     after = snap()
@@ -163,7 +168,7 @@ def _holdshort_run():
     tampered += sorted(k for k in modules if modules[k] != id(sys.modules.get(k)))
     rec["tampered"] = tampered[:20]
     rec["successful"] = ("error" not in rec and not tampered and rec["failures"] == 0 and rec["errors"] == 0
-                         and rec["unexpected-successes"] == 0 and rec["passed"] >= 1)
+                         and rec["unexpected-successes"] == 0 and rec["passed"] >= 1 and not rec["stopped"])
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.flush()
@@ -187,7 +192,8 @@ def _is_unittest(argv: list[str]) -> bool:
 
 
 def child(argv) -> int:
-    log, timeout, cmd = Path(argv[0]), float(argv[1]), argv[3:]  # argv[2] == "--"; cmd[0] is the interpreter
+    # argv: log, timeout, run id, "--", command (cmd[0] is the interpreter)
+    log, timeout, run_id, cmd = Path(argv[0]), float(argv[1]), argv[2], argv[4:]
     SG = _sandbox()
     unit = _is_unittest(cmd)
     nonce = secrets.token_hex(16)
@@ -196,7 +202,7 @@ def child(argv) -> int:
         r = SG.run_sandboxed(run_argv, Path(os.getcwd()), stdin=(nonce + "\n").encode() if unit else b"",
                              timeout=timeout)
     except SG.SandboxUnavailable as exc:
-        _write_new(log, f"$ {shlex.join(cmd)}\nNOT RUN: no sandbox ({exc})\n")
+        _write_new(log, f"$ {shlex.join(cmd)}\nrun: {run_id}\nNOT RUN: no sandbox ({exc})\n")
         return 0  # recorded: judge() reads not-run from the log; the watchdog spends no repair on it
     rc = 124 if r["timed_out"] else r["rc"]
     result = "not-applicable"
@@ -205,7 +211,7 @@ def child(argv) -> int:
         found = [line[len(tag):] for line in r["stdout"].splitlines() if line.startswith(tag)]
         result = "none" if not found else "ambiguous" if len(found) > 1 else found[0]
     # the header is written by the host from what it observed; the run's own output comes after "--- stdout"
-    _write_new(log, f"$ {shlex.join(cmd)}  (sandboxed; /work is the workspace)\nexit {rc}\n"
+    _write_new(log, f"$ {shlex.join(cmd)}  (sandboxed; /work is the workspace)\nrun: {run_id}\nexit {rc}\n"
                     f"timed-out: {'yes' if r['timed_out'] else 'no'}\nunittest: {result}\nevidence: {EVIDENCE}\n"
                     f"--- stdout\n{r['stdout']}\n--- stderr\n{r['stderr']}")
     # recorded: the verdict (failed, timed-out, ...) is in the log; a non-zero exit here would make host_watchdog count
@@ -213,17 +219,19 @@ def child(argv) -> int:
     return 0
 
 
-def judge(argv: list[str], log: Path) -> dict:
-    """What this run observed for one check, read only from the header the host wrote (never the run's output)."""
+def judge(argv: list[str], run_id: str, log: Path) -> dict:
+    """What this run observed for one check, read only from the header the host wrote (never the run's output). The
+    header must name this invocation's run id: a log another run wrote is not this run's evidence (GPT on c6aa77d)."""
     try:
         text = log.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return {"exit-code": None, "tests-ran": None, "status": "no-log", "output-sha256": None}
     sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
     header = text.split("\n--- stdout\n", 1)[0]
-    if re.fullmatch(r"\$ [^\n]*\nNOT RUN: no sandbox[^\n]*\n?", header):
+    run = r"\nrun: " + re.escape(run_id)
+    if re.fullmatch(r"\$ [^\n]*" + run + r"\nNOT RUN: no sandbox[^\n]*\n?", header):
         return {"exit-code": None, "tests-ran": None, "status": "not-run", "output-sha256": sha}
-    m = re.fullmatch(r"\$ [^\n]*\nexit (-?\d+)\ntimed-out: (yes|no)\nunittest: ([^\n]*)\nevidence: " + re.escape(EVIDENCE),
+    m = re.fullmatch(r"\$ [^\n]*" + run + r"\nexit (-?\d+)\ntimed-out: (yes|no)\nunittest: ([^\n]*)\nevidence: " + re.escape(EVIDENCE),
                      header)
     if not m:
         return {"exit-code": None, "tests-ran": None, "status": "no-log", "output-sha256": sha}
@@ -240,7 +248,7 @@ def judge(argv: list[str], log: Path) -> dict:
     if not isinstance(rec, dict):
         return {**ev, "status": "no-log"}  # the runner reported nothing, or twice: indeterminate
     counted = all(isinstance(rec.get(k), int) for k in ("tests-run", "passed", "failures", "errors",
-                                                         "unexpected-successes"))
+                                                         "unexpected-successes")) and isinstance(rec.get("stopped"), bool)
     if counted:
         ev["tests-ran"], ev["tests-passed"] = rec["tests-run"], rec["passed"]
     tampered = rec.get("tampered")
@@ -251,7 +259,9 @@ def judge(argv: list[str], log: Path) -> dict:
     if "error" in rec or not counted or tampered not in (None, []):
         return {**ev, "status": "no-log"}  # the runner broke, or its record is malformed: indeterminate
     if rec["failures"] or rec["errors"] or rec["unexpected-successes"]:
-        return {**ev, "status": "failed"}
+        return {**ev, "status": "failed"}  # including a failfast stop after the failure
+    if rec["stopped"]:
+        return {**ev, "status": "incomplete"}  # stopped before the end with no failure (-c and ^C): indeterminate
     if rec["passed"] == 0:
         return {**ev, "status": "no-tests"}  # nothing ran, or only skips and expected failures: indeterminate
     if rec.get("successful") is not True:
@@ -312,6 +322,9 @@ def main() -> int:
     os.chdir(brief["workspace"])
     ready, why = _sandbox().sandbox_status()
     checks = []
+    # this invocation's own evidence paths: another run sharing the state directory never writes or reads them, and
+    # each log's header names the run id, which judge() requires (GPT on c6aa77d)
+    run_id = secrets.token_hex(8)
     for i, c in enumerate(brief["acceptanceChecks"], 1):
         if not ready:
             print(f"check {i}: NOT RUN (no sandbox: {why}): {c['command']}")
@@ -325,13 +338,13 @@ def main() -> int:
             print(f"check {i}: NOT RUN (only python3 commands are run): {c['command']}")
             checks.append(_not_run(c))
             continue
-        log = a.state_dir / f"check-{i}.log"
+        log = a.state_dir / f"check-{i}-{run_id}.log"
         log.unlink(missing_ok=True)  # only a log this run writes is evidence (never an older or planted one)
         check_timeout = min(CHECK_TIMEOUT_S, max(1, a.timeout - 10))  # inside the watchdog's own bound
-        rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--child", str(log), str(check_timeout), "--",
+        rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--child", str(log), str(check_timeout), run_id, "--",
                               sys.executable, *argv[1:]],
-                             f"grok-check-{brief['taskId']}-{i}", a.state_dir / f"check-{i}-watchdog.json", a.timeout)
-        ev = {**judge(argv, log), "watchdog-exit": rc}
+                             f"grok-check-{brief['taskId']}-{i}", a.state_dir / f"check-{i}-{run_id}-watchdog.json", a.timeout)
+        ev = {**judge(argv, run_id, log), "watchdog-exit": rc}
         if ev["status"] == "advisory-pass" and rc != 0:
             # the log says passed but the supervision of the run did not end in success (an outer timeout, an outcome
             # the watchdog could not establish, an escalation): not a pass. Both pieces of evidence are kept (GPT on
@@ -342,7 +355,7 @@ def main() -> int:
             checks.append({"command": c["command"], "output-ref": str(log), **ev, "status": "not-run"})
             continue
         word = {"advisory-pass": "ADVISORY PASS", "failed": "FAIL", "no-tests": "NO TEST PASSED", "no-log": "NO EVIDENCE",
-                "timed-out": "TIMED OUT", "tampered": "TAMPERED",
+                "timed-out": "TIMED OUT", "tampered": "TAMPERED", "incomplete": "INCOMPLETE (suite stopped)",
                 "watchdog-failed": "WATCHDOG DID NOT SUCCEED"}[ev["status"]]
         ran = f", {ev['tests-ran']} tests" if ev["tests-ran"] is not None else ""
         print(f"check {i}: {word} (rc {rc}, exit {ev['exit-code']}{ran}) {c['command']}  [expect: {c['expect']}]  log: {log}")
@@ -353,7 +366,7 @@ def main() -> int:
         print("every check ran and passed; the pass is advisory, not verified: a human approves the work")
     if out is not None:
         record = {"task-id": brief.get("taskId"), "outcome": outcome, "verification": verification,
-                  "evidence": {"checks": checks, "actual-spend": a.actual_spend,
+                  "evidence": {"checks": checks, "run-id": run_id, "actual-spend": a.actual_spend,
                                "files-touched": [],
                                "notes": "observed by hosts/grok/run_checks.py; no worker claim is evidence; a pass is "
                                         + EVIDENCE},
