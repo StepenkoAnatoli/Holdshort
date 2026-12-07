@@ -410,6 +410,37 @@ class T5_Protocol66(unittest.TestCase):
         c = C.classify66(att, rep, None, self.p)
         self.assertEqual(c["label"], "not-qualified")
 
+    def test_g6_a_provider_fault_wins_over_a_budget_stop(self):
+        """GPT review of 974a6b3 (P3): the protocol makes a run with an invalid attempt, an invalid headroom probe or
+        a wrong reported identity invalid-run, but a later budget stop took precedence (not-qualified). A provider
+        fault now wins (nothing about the model is concluded); the run is still reported incomplete. A budget stop
+        with no provider fault, including one before any request, stays not-qualified."""
+        first = self.p["task-order"][0]["id"]
+        att, rep, probe = fixture(self.p, fail=[first], outcome="invalid-run")
+        cut = att[:5]   # the budget stopped the panel after five attempts, the first one invalid
+        cases = {
+            "an invalid attempt": (cut, [], probe),
+            "an invalid headroom probe": (fixture(self.p)[0][:5], [], {**probe, "passed": False, "http-status": 500}),
+            "a wrong reported identity": (fixture(self.p, identity=False)[0][:5], [], probe),
+            "an invalid probe, then nothing": ([], [], {**probe, "passed": False, "response-error": "code 502"}),
+        }
+        for name, (a, r, pr) in cases.items():
+            with self.subTest(case=name):
+                c = C.classify66(a, r, pr, self.p, budget_exhausted=True)
+                self.assertEqual((c["label"], c["complete"]), ("invalid-run", False))
+                self.assertIn("incomplete run (budget exhausted)", c["reasons"])
+        c = C.classify66(cut, [], probe, self.p, budget_exhausted=True)
+        self.assertTrue(c["reasons"][0].startswith("invalid attempts (provider/infra"), c["reasons"])
+        for name, (a, r, pr) in {"valid records": (fixture(self.p)[0][:5], [], probe),
+                                 "before any request": ([], [], None)}.items():
+            with self.subTest(case=name):
+                c = C.classify66(a, r, pr, self.p, budget_exhausted=True)
+                self.assertEqual(c["label"], "not-qualified")
+                self.assertEqual(c["reasons"][0], "incomplete run (budget exhausted)")
+                self.assertNotIn("a response did not report the requested model / provider xAI", c["reasons"])
+        # a complete run is unchanged: a provider fault is invalid-run, a budget stop never happens
+        self.assertEqual(C.classify66(att, rep, probe, self.p)["label"], "invalid-run")
+
     def test_real_run_refused_without_the_pinned_protocol(self):
         calls = []
         for name in ("live_prices", "chat", "key_status"):
@@ -1790,8 +1821,10 @@ class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
                 recs = self.records(published)
                 if name in ("huge", "the largest kept"):
                     # unchanged: settlement charges the reported tokens (never below them), so the budget stops the
-                    # run after the probe; the stopped run is still published
-                    self.assertEqual((rc, published["label"], len(recs)), (2, "not-qualified", 1))
+                    # run after the probe; the stopped run is still published. GPT review of 974a6b3 (P3): the
+                    # invalid probe (a provider error) makes it invalid-run, not the later budget stop
+                    self.assertEqual((rc, published["label"], len(recs)), (2, "invalid-run", 1))
+                    self.assertIn("incomplete run (budget exhausted)", published["reasons"])
                 else:
                     self.assertEqual((rc, published["label"], len(recs)), (0, "invalid-run", 4))
                 for rec in recs:

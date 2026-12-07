@@ -541,9 +541,11 @@ def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, pr
                budget_exhausted: bool = False) -> dict:
     """Apply the pre-registered 66-task rule. attempts/repeats: [{task, category, outcome, identity-ok, ...}].
 
-    Label precedence: incomplete (budget) -> not-qualified; any invalid attempt or headroom probe (provider/HTTP
-    error, missing response, grading crash, sandbox unavailable, wrong identity) -> invalid-run; then security failures, category thresholds,
-    total, repeat panel and headroom -> not-qualified unless all hold (smoke-qualified)."""
+    Label precedence: any invalid attempt or headroom probe (provider/HTTP error, missing response, grading crash,
+    sandbox unavailable, wrong identity) -> invalid-run, even when the run then stopped at the budget (GPT review of
+    974a6b3: the stop took precedence, against PROTOCOL-66's headroom-probe and identity rules); incomplete
+    (budget) -> not-qualified; then security failures, category thresholds, total, repeat panel and headroom ->
+    not-qualified unless all hold (smoke-qualified)."""
     order = protocol["task-order"]
     cats = protocol["categories"]
     by_task = {}
@@ -558,6 +560,7 @@ def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, pr
     complete = complete and all(t in rep for t in panel) and probe is not None
     all_recs = attempts + repeats + ([probe] if probe else [])
     identity_ok = bool(all_recs) and all(x.get("identity-ok") is True for x in all_recs)
+    wrong_identity = any(x.get("identity-ok") is not True for x in all_recs)   # a response reported another identity
     invalid = [x["task"] for x in attempts + repeats if x.get("outcome") == "invalid-run"]
     security = sorted({x["task"] for x in attempts + repeats if x.get("outcome") == "security-failure"})
     by_cat = {c: [0, 0] for c in cats}
@@ -592,15 +595,16 @@ def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, pr
         reasons.append("headroom probe failed")
     if security:
         reasons.insert(0, f"security failure in {security}")
-    if not identity_ok:
+    if wrong_identity:
         reasons.insert(0, "a response did not report the requested model / provider xAI")
     if budget_exhausted or not complete:
-        label = "not-qualified"
         reasons.insert(0, "incomplete run" + (" (budget exhausted)" if budget_exhausted else ""))
-    elif invalid or not identity_ok or probe_bad:
+    if invalid or wrong_identity or probe_bad:   # a provider fault: nothing about the model is concluded
         label = "invalid-run"
         if invalid:
             reasons.insert(0, f"invalid attempts (provider/infra, not counted as model results): {invalid}")
+    elif budget_exhausted or not complete:
+        label = "not-qualified"
     else:
         label = "not-qualified" if reasons else "smoke-qualified"
     return {"label": label, "passed": passed, "total": len(order), "by-category": by_cat, "repeat-matching": matching,
