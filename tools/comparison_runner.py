@@ -1243,10 +1243,11 @@ class Runner:
             ledger = nonce = None
             if self.live:
                 # the allowance spans every run id charged to this authorization, not this run alone. The record
-                # charged is read and checked here again, so a record changed after the cell's checks is refused
-                # rather than charged and sent (GPT on 64632e9, F1).
+                # charged is read and checked here again, against the clock read now, not at the cell's start: a
+                # record changed or expired after the cell's checks is refused rather than charged and sent (GPT on
+                # 64632e9, F1; on 90c911a, F1).
                 try:
-                    record = self.authorized_record(profile, now)
+                    record = self.authorized_record(profile, self.wall_fn())
                 except ct.TransportFailure as error:
                     self._end(base, "refused", "live-preconditions",
                               f"the authorization changed after this cell's checks: {error}")

@@ -36,6 +36,7 @@ import math
 import sys
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -500,6 +501,37 @@ class OpenRouterRun(Temp):
             self.assertEqual(fx.http["openrouter"].requests, [], change)
             self.assertTrue(all(c["status"] == "refused" and not c["sent"] for c in fx.cells()), change)
             self.assertIn("authorization", " ".join(c["reason"] or "" for c in fx.cells()), change)
+
+    def test_a_record_that_expires_before_the_reservation_is_not_charged(self):
+        """GPT on 90c911a, F1: the reservation's check reused the time taken at the cell's start, so a record that
+        expired while the cell was prepared was still charged and the cell sent. The reservation now checks the
+        record against the clock read at that moment: one unsent refusal, no reservation, no request."""
+        allow = {**DEEPSEEK_ROUTE, "data_collection": "allow"}
+        profile = or_profile("or-deepseek", "deepseek/deepseek-v4.1-flash-1017", allow,
+                             settings={"max_output_tokens": 2000})
+        respond = lambda body: or_doc(model=body["model"], provider="DeepSeek", selected="DeepSeek")  # noqa: E731
+        fx = build(self, profiles=[profile], respond=respond)
+        clock = base.Clock()
+        expires = clock.now + timedelta(minutes=30)
+        fx.write_record("openrouter", data_collection_allowed=["or-deepseek"],
+                        expires_at=expires.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        runner = fx.runner(clock=clock)
+        transport_for = runner._transport_for
+
+        def checked_then_late(p):
+            clock.now = expires + timedelta(minutes=1)  # the cell's checks passed; preparing it outlived the record
+            return transport_for(p)
+
+        runner._transport_for = checked_then_late
+        runner.run()
+        self.assertEqual(fx.http["openrouter"].requests, [])
+        cells = fx.cells()
+        self.assertTrue(all(c["status"] == "refused" and not c["sent"] for c in cells), cells)
+        self.assertIn("not current", " ".join(c["reason"] or "" for c in cells))
+        ledgers = list((fx.private / "authorization-ledgers").glob("*.jsonl"))
+        reserved = [line for path in ledgers for line in path.read_text(encoding="utf-8").splitlines()
+                    if '"reserve"' in line]
+        self.assertEqual(reserved, [])
 
     def test_a_private_set_is_never_sent_to_a_route_that_allows_collection(self):
         allow = {**DEEPSEEK_ROUTE, "data_collection": "allow"}
