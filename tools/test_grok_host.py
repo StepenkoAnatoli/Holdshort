@@ -1885,6 +1885,39 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
                 self.assertIn(expect, json.loads((auth.parent / "child-refusal.json").read_text())["refused-in-child"])
                 self.assertFalse((auth.parent / "response.json").exists())
 
+    def test_f3_the_decision_is_written_without_newline_translation(self):
+        # GPT on 9d89e01 (P3): on Linux write_text() and write_bytes() write the same bytes, so test_g4 could not tell
+        # them apart. Here write_text() translates "\n" to "\r\n" as it does on Windows: the decision must not change.
+        import contextlib
+        import io
+        from unittest import mock
+        R = _load(ROUTE, "grok_route_gpt_9d8_f3")
+        policy, err = R.load_host_policy(self.policy)
+        self.assertIsNone(err)
+        brief = self.fix / "brief-general.json"
+        first = self.dir / "f3-first.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(R.run_brief(policy, brief, first), 0)
+        n = first.stat().st_size
+        real_write_text = Path.write_text
+
+        def as_on_windows(self_, data, encoding=None, errors=None, newline=None):
+            return real_write_text(self_, data, encoding=encoding, errors=errors,
+                                   newline="\r\n" if newline is None else newline)
+        real_module = R._brief_module
+
+        def at_its_size():
+            m = real_module()
+            m.DECISION_MAX_BYTES = n
+            return m
+        target = self.dir / "f3-windows.json"
+        with mock.patch.object(Path, "write_text", as_on_windows), mock.patch.object(R, "_brief_module", at_its_size), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(R.run_brief(policy, brief, target), 0)
+        self.assertEqual(target.read_bytes(), first.read_bytes())
+        self.assertLessEqual(target.stat().st_size, n)
+
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
