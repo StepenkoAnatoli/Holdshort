@@ -29,6 +29,9 @@ HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parents[1] / "tools"
 
 BRIEF_MAX_BYTES = 256 * 1024
+# a decision embeds the brief (its JSON re-encoded, so up to 6 bytes per brief byte) plus the gate walk:
+# route.py never writes a larger one and dispatch.py reads up to this (64 KiB refused a valid 70 KB brief's)
+DECISION_MAX_BYTES = 8 * BRIEF_MAX_BYTES
 MAX_DEPTH = 32  # explicit: Python's recursion limit differs by version (3.10 crashed later at 990 levels)
 MAX_INT_DIGITS = 4300  # explicit: Python 3.10.0-3.10.6 have no int-to-str limit (backported in 3.10.7); same as #184
 DECISION_SCHEMA = "holdshort-grok-decision/1"

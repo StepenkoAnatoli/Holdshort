@@ -46,7 +46,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-DECISION_MAX_BYTES = 64 * 1024
 REFUSED = 3
 AUTH_SCHEMA = "holdshort-grok-dispatch-auth/1"
 AUTH_TTL_S = 600
@@ -166,7 +165,7 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
     except br.BriefError as exc:
         return None, None, f"brief unusable (Gate 1): {exc}"
     try:
-        given = br.load_json_bounded(args.decision, "decision", DECISION_MAX_BYTES)
+        given = br.load_json_bounded(args.decision, "decision", br.DECISION_MAX_BYTES)
     except br.BriefError as exc:
         return None, None, f"no valid decision: {exc}"
     fresh = br.decide(brief, policy)  # blocks at Gate 1 (never raises) on a policy that cannot be hashed

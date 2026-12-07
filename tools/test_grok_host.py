@@ -1391,6 +1391,42 @@ class BreakTest742(Dispatch):
                 self.assertIn(kind, out.getvalue())
                 self.assertIn("No request sent; no process started.", out.getvalue())
 
+    def test_h3_a_valid_large_brief_gets_a_decision_dispatch_can_read(self):
+        # briefs may be 256 KiB but decisions were capped at 64 KiB: a 70 KB objective gave a decision dispatch refused
+        b = json.loads((self.fix / "brief-general.json").read_text())
+        b["objective"] = "Summarise the transactions. " + "x" * 70000
+        bp = self.write("big-brief.json", b)
+        out = self.dir / "big.decision.json"
+        p = self.route(bp, policy=self.policy, decision_out=out)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        q, _ = self.dispatch(bp, out, state="h3")
+        self.assertNotIn("exceeds", q.stdout)
+        self.assertEqual(q.returncode, 0, q.stdout + q.stderr)
+
+    def test_h3b_route_refuses_to_write_a_decision_over_the_dispatch_bound(self):
+        import contextlib
+        import io
+        from unittest import mock
+        R = _load(ROUTE, "grok_route_bt742_h3b")
+        real = R._brief_module
+
+        def small():
+            m = real()
+            m.DECISION_MAX_BYTES = 1024
+            return m
+        policy, err = R.load_host_policy(self.policy)
+        self.assertIsNone(err)
+        out_file = self.dir / "too-big.decision.json"
+        out = io.StringIO()
+        with mock.patch.object(R, "_brief_module", small), contextlib.redirect_stdout(out):
+            rc = R.run_brief(policy, self.fix / "brief-general.json", out_file)
+        self.assertEqual(rc, 1, out.getvalue())
+        self.assertIn("the decision exceeds 1024 bytes; not written", out.getvalue())
+        self.assertFalse(out_file.exists())
+        with contextlib.redirect_stdout(io.StringIO()):  # control: the real bound writes it
+            self.assertEqual(R.run_brief(policy, self.fix / "brief-general.json", out_file), 0)
+        self.assertTrue(out_file.exists())
+
     def test_h6_a_directory_or_fifo_brief_is_not_reported_missing(self):
         import os
         d = self.dir / "a-dir"
@@ -1403,6 +1439,56 @@ class BreakTest742(Dispatch):
                 self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
                 self.assertIn("not a regular file", p.stdout)
                 self.assertNotIn("missing", p.stdout)
+
+    def padded(self, base: dict, size: int, multibyte: bool) -> bytes:
+        """base as compact JSON with a pad field, exactly size bytes (é is 2 bytes in UTF-8)."""
+        doc = dict(base, pad="")
+        room = size - len(json.dumps(doc, ensure_ascii=False).encode("utf-8"))
+        doc["pad"] = ("é" * (room // 2) + "x" * (room % 2)) if multibyte else "x" * room
+        data = json.dumps(doc, ensure_ascii=False).encode("utf-8")
+        self.assertEqual(len(data), size)
+        return data
+
+    def test_k5b_the_loader_reads_at_most_its_bound_plus_one_byte(self):
+        # GPT on 742a375 (P3): test_k5 would pass with an unbounded read() checked afterwards
+        from unittest import mock
+        reads = []
+        real_open = Path.open
+
+        class Recorder:
+            def __init__(self, fh):
+                self.fh = fh
+
+            def read(self, n=-1):
+                reads.append(n)
+                if n is None or n < 0:
+                    raise AssertionError("an unbounded read()")
+                return self.fh.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.fh.close()
+
+        def opener(self_, *a, **k):
+            return Recorder(real_open(self_, *a, **k))
+        cases = [("brief", BR.BRIEF_MAX_BYTES, read("brief-general.json")),
+                 ("decision", BR.DECISION_MAX_BYTES, {"decision-sha256": "a" * 64})]
+        for what, limit, base in cases:
+            for multibyte in (False, True):
+                for size, ok in ((limit, True), (limit + 1, False)):
+                    with self.subTest(what=what, multibyte=multibyte, size=size):
+                        path = self.dir / f"{what}-{multibyte}-{size}.json"
+                        path.write_bytes(self.padded(base, size, multibyte))
+                        reads.clear()
+                        with mock.patch.object(Path, "open", opener):
+                            if ok:
+                                self.assertIn("pad", BR.load_json_bounded(path, what, limit))
+                            else:
+                                with self.assertRaises(BR.BriefError):
+                                    BR.load_json_bounded(path, what, limit)
+                        self.assertTrue(all(n == limit + 1 for n in reads) and (reads or not ok), reads)
 
     def test_k3b_the_sending_child_reports_a_refusal_when_brief_route_cannot_be_loaded(self):
         # GPT on 742a375 (P3): test_k3 covered only the parent; the child must refuse, escape and record it too
