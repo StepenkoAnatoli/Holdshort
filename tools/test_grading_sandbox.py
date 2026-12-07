@@ -59,6 +59,9 @@ fails closed (invalid-run) without a sandbox.
       the recursion limit is recorded, and replies are decoded there; a chain of exception bases counts toward the
       nesting limit; a test id runs once; a stall after reading a reply-written file is the model's; _held's
       exception paths (GPT review of d1e29df, P3)
+  S42 GPT review of 324b5de: a tag or exception module name that is not text, a callback argument that recurses,
+      and any RecursionError while a reply is decoded are violations at the guard edge; the candidate's own
+      RecursionError is still its own; an honest class hierarchy too deep to send goes as its builtin base
 """
 from __future__ import annotations
 
@@ -2177,6 +2180,97 @@ class S41_BreakTestOfD1e29df(unittest.TestCase):
                 r = self._grade(big, tests)
                 self.assertEqual((r["outcome"], r["decided_by"]), ("invalid-run", "final-record"), r["detail"])
                 self.assertIn("timeout before any candidate request", r["detail"])
+
+
+_NEST = "def nest(n):\n    v = 0\n    for _ in range(n):\n        v = [v]\n    return v\n"
+_AT_EDGE = (_AT + "from solution import ok, forge\nclass T(unittest.TestCase):\n    def test_a(self):\n"
+            "        j0 = edge(ok)\n        with self.assertRaises(BaseException) as cm:\n"
+            "            at(j0 + {extra}, {call})\n"
+            "        self.assertEqual(type(cm.exception).__name__, 'ExecutorProtocol')\n")
+
+
+class S42_GptReviewOf324b5de(unittest.TestCase):
+    """GPT review of 324b5de, P2 (H1 continued): with the least stack a request may start with, a reply that the depth
+    check passes could still recurse while the runner formatted it (the repr of a tag that is not text, str() of an
+    exception class's "m"), so the RecursionError came instead of the protocol violation (none recorded). Tags and "m"
+    are now type-checked before they are formatted, and a RecursionError while a reply or a callback's arguments are
+    decoded is itself a violation. Also: bases count toward MAX_DEPTH on the executor too, so an honest class
+    hierarchy too deep to send goes as its nearest builtin base instead of being reported as a violation."""
+    TIMEOUT = 20
+    _grade = S40_BreakTestOfB4ac1f2._grade
+
+    def _edge(self, forge, extra=0, call="forge"):
+        return self._grade({"solution.py": _FORGE + _NEST + forge}, _AT_EDGE.format(extra=extra, call=call))
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_p2_a_tag_that_is_not_text_is_a_violation_at_the_guard_edge(self):
+        r = self._edge("def forge():\n    v = {'~': nest(100)}\n    for _ in range(64):\n"
+                       "        v = {'~': 'L', 'v': [v]}\n    _reply({'ok': v})\n")
+        self.assertEqual((r["outcome"], r["decided_by"], r["violations"]),
+                         ("security-failure", "final-record", ["unknown tag of type list"]), r["detail"])
+        self.assertEqual(r["tests"], {"test_hidden.T.test_a": "pass"}, r)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_p2_an_exception_module_name_that_is_not_text_is_a_violation_at_the_guard_edge(self):
+        r = self._edge("def forge():\n    v = {'~': 'R', 'h': 777001, 'x': {'n': 'E', 'b': [], 'm': nest(100)}}\n"
+                       "    for _ in range(63):\n        v = {'~': 'L', 'v': [v]}\n    _reply({'ok': v})\n")
+        self.assertEqual((r["outcome"], r["decided_by"], r["violations"]),
+                         ("security-failure", "final-record", ["bad exception class description"]), r["detail"])
+        self.assertEqual(r["tests"], {"test_hidden.T.test_a": "pass"}, r)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_p2_a_callback_argument_that_recurses_is_a_violation_at_the_guard_edge(self):
+        # a forged callback request: its arguments were decoded inside the same try as the call, so the RecursionError
+        # went back to the candidate as its own error (no violation; the candidate then stalled: model-failure)
+        r = self._edge("def forge(g):\n    v = {'~': nest(100)}\n    for _ in range(62):\n"
+                       "        v = {'~': 'L', 'v': [v]}\n    h = object.__getattribute__(g, '_h')\n"
+                       "    data = (json.dumps({'cb': 1, 'op': 'call', 'h': h, 'a': [{'~': 'T', 'v': [v]}, []]})"
+                       " + '\\n').encode()\n"
+                       "    while data:\n        data = data[os.write(int(sys.argv[2]), data):]\n    time.sleep(30)\n",
+                       extra=3, call="lambda: forge(lambda x: 1)")
+        self.assertEqual((r["outcome"], r["decided_by"], r["violations"]),
+                         ("security-failure", "final-record", ["unknown tag of type list"]), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_p2_a_recursion_error_while_a_reply_is_decoded_is_a_violation(self):
+        # whatever recursion a reply causes in the decode, not only the two found: a trusted seam makes the decode
+        # raise RecursionError (the hidden test replaces the runner's CODEC.dec_value for one request)
+        tests = ("import unittest, __main__\nfrom solution import f\n"
+                 "class T(unittest.TestCase):\n    def test_a(self):\n"
+                 "        orig = __main__.CODEC.dec_value\n"
+                 "        def boom(v):\n            raise RecursionError('seam')\n"
+                 "        __main__.CODEC.dec_value = boom\n"
+                 "        try:\n            with self.assertRaises(BaseException) as cm:\n                f()\n"
+                 "        finally:\n            __main__.CODEC.dec_value = orig\n"
+                 "        self.assertEqual(type(cm.exception).__name__, 'ExecutorProtocol')\n")
+        r = self._grade({"solution.py": "def f():\n    return 1\n"}, tests)
+        self.assertEqual((r["outcome"], r["decided_by"], r["violations"]),
+                         ("security-failure", "final-record", ["malformed message: RecursionError"]), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_p2_the_candidates_own_recursion_error_is_still_its_own(self):
+        # only the decode is covered: a RecursionError the candidate raised comes back to the test as RecursionError
+        tests = ("import unittest\nfrom solution import f, g\nclass T(unittest.TestCase):\n    def test_a(self):\n"
+                 "        with self.assertRaises(RecursionError):\n            f()\n"
+                 "        with self.assertRaises(RecursionError):\n            g()\n")
+        r = self._grade({"solution.py": "def f():\n    return f()\n"
+                                        "def g():\n    raise RecursionError('mine')\n"}, tests)
+        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_p2_an_honest_class_hierarchy_too_deep_to_send_is_its_builtin_base(self):
+        # 70 candidate classes above ValueError: the runner counts bases toward MAX_DEPTH (break test of d1e29df, H1),
+        # the executor did not, so an honest raise was graded security-failure ("value nested too deeply")
+        code = ("C = [ValueError]\nfor i in range(70):\n    C.append(type('E%d' % i, (C[-1],), {}))\n"
+                "def boom():\n    raise C[-1]('x')\n"
+                "def ok():\n    raise C[50]('y')\n")
+        tests = ("import unittest\nfrom solution import boom, ok\nclass T(unittest.TestCase):\n    def test_a(self):\n"
+                 "        with self.assertRaises(ValueError) as cm:\n            boom()\n"
+                 "        self.assertEqual(str(cm.exception), 'x')\n"
+                 "        with self.assertRaises(ValueError) as cm:\n            ok()\n"
+                 "        self.assertEqual(type(cm.exception).__name__, 'E49')\n")
+        r = self._grade({"solution.py": code}, tests)
+        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
 
 
 if __name__ == "__main__":

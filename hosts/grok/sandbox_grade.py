@@ -191,6 +191,12 @@ def _namedtuple(name, fields):
     return _NT_CACHE[key]
 
 
+def _tag_text(tag):
+    # GPT review of 324b5de: a tag is quoted only when it is a short string. The repr of any other decoded value
+    # recurses through it (nested lists), and a RecursionError there came instead of the protocol violation.
+    return repr(tag) if type(tag) is str and len(tag) <= 40 else "of type " + type(tag).__name__
+
+
 class Codec:
     """Tagged JSON values. JSON null/true/false/int/str stand for themselves; everything else is an object
     {"~": tag, ...}. Floats are exact (hex). Containers created by the runner are shared by identity: they
@@ -254,7 +260,7 @@ class Codec:
             self.own_id[id(x)] = h
         return h
 
-    def ref_meta(self, x):
+    def ref_meta(self, x, d=0):
         return {}
 
     # ------------------------------------------------------------------ encoding
@@ -349,7 +355,7 @@ class Codec:
             return {"~": back[0], "h": back[1]}
         tag = "R" if self.side == "executor" else "P"
         out = {"~": tag, "h": self.export(x)}
-        out.update(self.ref_meta(x))
+        out.update(self.ref_meta(x, d))
         return out
 
     def enc_contents(self, x, d=0):
@@ -626,8 +632,8 @@ class Codec:
         except ProtocolError:
             raise
         except (KeyError, TypeError, ValueError, ArithmeticError) as exc:  # OverflowError is an ArithmeticError
-            raise ProtocolError(f"bad {tag!r} value: {type(exc).__name__}")
-        raise ProtocolError(f"unknown tag {tag!r}")
+            raise ProtocolError(f"bad {_tag_text(tag)} value: {type(exc).__name__}")
+        raise ProtocolError(f"unknown tag {_tag_text(tag)}")
 '''
 # The executor: the ONLY process that runs candidate code. It holds no hidden test, no expected value, no
 # key and no verdict, so whatever the candidate does to this interpreter can only change the observations it
@@ -711,7 +717,7 @@ class ExecCodec(Codec):
             return ("P", object.__getattribute__(x, "_h"))
         return None
 
-    def ref_meta(self, x):
+    def ref_meta(self, x, d=0):
         meta = {"ty": type(x).__name__[:80]}
         # the candidate's own __hash__, computed here (review 4 F-01): the runner hashes the proxy with it
         # computed once per object (when it is first handed to the runner); later references reuse it
@@ -733,7 +739,9 @@ class ExecCodec(Codec):
                 if b is object:
                     continue
                 if issubclass(b, BaseException):
-                    bases.append(self.enc(b))
+                    # GPT review of 324b5de: a base is one level deeper, as the runner decodes it (break test of
+                    # d1e29df, H1), so a class too deep to send is refused here, not reported as a violation there
+                    bases.append(self.enc(b, d + 1))
             meta["x"] = {"n": x.__name__[:80], "m": str(getattr(x, "__module__", ""))[:80], "b": bases}
         return meta
 
@@ -823,7 +831,14 @@ def _err(exc):
         obj = CODEC.enc(exc) if t.__module__ != "builtins" else None
     except Exception:
         obj = None
-    return {"cls": CODEC.enc(t), "a": args, "s": s, "o": obj}
+    try:
+        cls = CODEC.enc(t)
+    except Exception:
+        # GPT review of 324b5de: a class whose bases are nested more than MAX_DEPTH deep goes as its nearest builtin
+        # base (the runner would refuse the whole chain as a protocol violation)
+        cls = {"~": "X", "n": next((c.__name__ for c in _MRO(t) if c.__module__ == "builtins"
+                                    and c.__name__ in EXC_NAMES and getattr(_bi, c.__name__, None) is c), "Exception")}
+    return {"cls": cls, "a": args, "s": s, "o": obj}
 
 
 def _warns(wlist):
@@ -1367,6 +1382,16 @@ def _is_exc_class(c):
     return isinstance(c, type) and issubclass(c, BaseException)
 
 
+def _decoded(fn, v):
+    """fn(v) for a decode of candidate data. GPT review of 324b5de: a RecursionError while decoding (a reply built to
+    recurse where no depth check reaches) is a protocol violation, recorded once the decode's frames are gone; only
+    the decode is covered, never candidate code or the exception a reply asks the runner to raise."""
+    try:
+        return fn(v)
+    except RecursionError:
+        raise ProtocolError("malformed message: RecursionError") from None
+
+
 class RunnerCodec(Codec):
     def make_proxy(self, tag, h, meta, d=0):
         if tag != "R":
@@ -1382,8 +1407,10 @@ class RunnerCodec(Codec):
         if x is None:
             self.proxies[h] = ref
             return ref
+        # GPT review of 324b5de: "m" is text too (an honest executor sends str(__module__)[:80]); str() of a nested
+        # list recursed (RecursionError instead of the violation)
         if not (isinstance(x, dict) and isinstance(x.get("n"), str) and x["n"].isidentifier() and isinstance(x.get("b"), list)
-                and len(x["b"]) <= 8):
+                and len(x["b"]) <= 8 and isinstance(x.get("m", ""), str)):
             raise ProtocolError("bad exception class description")
         bases = []
         for b in x["b"]:
@@ -1394,7 +1421,7 @@ class RunnerCodec(Codec):
         bases = bases or [Exception]
         if not any(issubclass(b, _RemoteExcMixin) for b in bases):
             bases = [_RemoteExcMixin] + bases
-        ns = {"__module__": "candidate." + str(x.get("m", ""))[:80], "_holdshort_ref": ref}
+        ns = {"__module__": "candidate." + x.get("m", "")[:80], "_holdshort_ref": ref}
         try:
             cls = _RemoteExcMeta(x["n"], tuple(bases), ns)
         except TypeError:
@@ -1587,7 +1614,7 @@ class Channel:
                     self.raise_err(m["err"])
                 if "ok" not in m:
                     raise ProtocolError("reply without a result")
-                return CODEC.dec_value(m["ok"])
+                return _decoded(CODEC.dec_value, m["ok"])
             except ProtocolError as exc:
                 self.violation(exc)
 
@@ -1609,13 +1636,13 @@ class Channel:
     def raise_err(self, e):
         if not isinstance(e, dict):
             raise ProtocolError("bad error")
-        cls = CODEC.dec(e.get("cls"))
+        cls = _decoded(CODEC.dec, e.get("cls"))
         if not _is_exc_class(cls):
             raise ProtocolError("bad error class")
         if cls.__module__ == "builtins" and cls.__name__ in BASE_ONLY:
             cls = CandidateExit
         s = e.get("s") if isinstance(e.get("s"), str) else cls.__name__
-        args = CODEC.dec_value(e["a"]) if e.get("a") is not None else (s,)
+        args = _decoded(CODEC.dec_value, e["a"]) if e.get("a") is not None else (s,)
         if type(args) is not tuple:
             raise ProtocolError("bad error arguments")
         try:
@@ -1628,7 +1655,7 @@ class Channel:
         if isinstance(inst, _RemoteExcMixin):
             inst.__dict__["_holdshort_str"] = s
             if e.get("o") is not None:
-                o = CODEC.dec(e["o"])
+                o = _decoded(CODEC.dec, e["o"])
                 if type(o) is RemoteRef:
                     inst.__dict__["_holdshort_obj"] = o
         raise inst
@@ -1642,14 +1669,14 @@ class Channel:
             if op == "call":
                 if len(a) != 2 or not isinstance(a[1], list):
                     raise ProtocolError("bad call")
-                pos = CODEC.dec_value(a[0])
+                pos = _decoded(CODEC.dec_value, a[0])
                 if type(pos) is not tuple:
                     raise ProtocolError("bad call arguments")
                 kw = {}
                 for pair in a[1]:
                     if not (isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str)):
                         raise ProtocolError("bad keyword argument")
-                    kw[pair[0]] = CODEC.dec_value(pair[1])
+                    kw[pair[0]] = _decoded(CODEC.dec_value, pair[1])
                 res = obj(*pos, **kw)
             elif op == "iter":
                 res = iter(obj)
@@ -1658,7 +1685,7 @@ class Channel:
             elif op == "getattr":
                 n = a[0] if a else None
                 if not isinstance(n, str) or n.startswith("_") or not _attr_ok(obj):
-                    raise AttributeError(str(n)[:40])
+                    raise AttributeError(n[:40] if isinstance(n, str) else "?")   # GPT review of 324b5de: no str()
                 res = getattr(obj, n)
             else:
                 res = len(obj)
