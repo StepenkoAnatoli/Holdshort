@@ -101,9 +101,10 @@ also take `--now <iso>`. `dispatch` requires `--project-stop <json>` and takes `
 Exit codes: 0 done; 2 invalid input, including a `now` earlier than the task's latest ledger event (the task clock
 is monotonic), a `difficultyTier` below the floor under an enforced policy, and a usage reading `usage` refuses; 3 refused; 4 ledger integrity (an unparseable or non-§10.5 line,
 a seq gap, or a last line with no trailing newline; the same for an unparseable or unterminated `usage.jsonl`; either file
-standing and unreadable, such as a folder of that name or a link that leads nowhere, which is never read as no file), a
-write or append that failed, and a trace lock that could not be taken, or released after a command that otherwise
-succeeded (below; a command that failed keeps its own exit code, and its message names the lock or folder left).
+standing and unreadable, such as a folder of that name or a link that leads nowhere, which is never read as no file, or
+neither a file nor a folder, such as a FIFO, which is not read), a write or append that failed, and a trace lock that
+could not be taken, or released after a command that otherwise succeeded (below; a command that failed keeps its own
+exit code, and its message names the lock or folder left).
 The adapter refuses to append to a ledger it cannot read; it never skips a line. An append that fails (a full disk,
 a ledger it cannot write) is exit 4 and leaves `ledger.jsonl` or `usage.jsonl` as it was. The append opens the file once
 and keeps it open: what the file held, the append, its read-back and its undo all go through that descriptor, so an undo
@@ -145,7 +146,8 @@ wait was over is removed again, unwritten, before the run refuses. A writer whos
 (another run's refusal removing the folder it made) makes the folder again, and its next try follows the same rule: with
 a wait of 0, it refuses and says to run the command again. A run killed while holding it leaves it, and every
 later run refuses, naming the lock's pid, command and start time (or `unreadable`, for a lock that stands and cannot
-be read, such as a link that leads nowhere), until the lead removes it once no run is in progress.
+be read, such as a link that leads nowhere, or is not read, such as a FIFO), until the lead removes it once no run is in
+progress.
 A run killed after creating a decision or Outcome file and before appending its line leaves that file too: the next run
 that records the same seq of that task refuses to overwrite it (exit 4), and the lead removes it (no ledger line names
 it). `rate` killed between writing its copy of `qualification-stats.json` and renaming it leaves
@@ -167,7 +169,9 @@ they refuse it (exit 4), as the writers do. Limits:
 the lock relies on the filesystem's exclusive create, which some network filesystems do not make atomic; `status` and
 the usage summary need write access to an existing trace (on a read-only one they refuse, exit 4, rather than read
 without the lock); on Windows a lock being removed while another process reads it can fail the next create with EPERM,
-which refuses (exit 4) rather than proceed; a policy's typed references read the outcome store beside the policy file
+which refuses (exit 4) rather than proceed; a FIFO put at `route.lock`, `ledger.jsonl` or `usage.jsonl` between the look
+that finds a file there and the read is read, and blocks the run; a policy's typed references read the outcome store
+beside the policy file
 without that store's lock when the command runs on another trace (`--trace`), so a run recording into that store at the
 same moment can make it unreadable for that instant, refused as an invalid policy (exit 2): run the command again; and a
 run waits with `Atomics.wait`, so a program that calls the exported functions in-process blocks for up to 10 s on a

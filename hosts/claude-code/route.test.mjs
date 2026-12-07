@@ -1733,6 +1733,46 @@ test('fourth break test of #193 (H5): a reader that reads the trace again under 
   assert.deepEqual(tries, [0, 25, 50]);
 });
 
+// fourth break test of #193 (H7): a FIFO at route.lock or ledger.jsonl made the run hang (its read blocked), past its
+// wait. Each case runs in a child, so one that hangs is killed and fails rather than hanging the suite
+test('fourth break test of #193 (H7): a route.lock or ledger.jsonl that is neither a file nor a folder (a FIFO) is not read: the run refuses', { skip: process.platform === 'win32' }, () => {
+  for (const [which, expected] of [
+    ['route.lock', /^refused 4 the trace is locked by another run \(route\.lock: unreadable\); nothing is read or written/],
+    ['ledger.jsonl', /^refused 4 cannot read ledger\.jsonl \(not a regular file\); refusing to read or append \(/]
+  ]) {
+    const trace = tmp();
+    run(req({ taskId: 'f7-1' }), { traceDir: trace });
+    FS.rmSync(join(trace, which), { force: true });
+    assert.equal(spawnSync('mkfifo', [join(trace, which)]).status, 0);
+    const c = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      const r = await import(${JSON.stringify(ROUTE)});
+      try { r.status('f7-1', { traceDir: ${JSON.stringify(trace)}, policyPath: ${JSON.stringify(POLICY_PATH)}, lockWaitMs: 0 }); console.log('answered'); }
+      catch (e) { console.log('refused', e.code, e.message); }`], { encoding: 'utf8', timeout: 15000 });
+    assert.equal(c.signal, null, `${which}: the run ends on its own`);
+    assert.match(c.stdout, expected, which);
+    assert.ok(!existsSync(join(trace, 'route.lock')) || which === 'route.lock', 'the run that refused at the ledger released its lock');
+  }
+  // the run's own lock replaced by a FIFO while it runs (here as it loads its policy): its release does not read it, and
+  // leaves it, as another's (the next run names it unreadable)
+  const trace = tmp();
+  run(req({ taskId: 'f7-2' }), { traceDir: trace });
+  const lock = join(trace, 'route.lock');
+  const c = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { createRequire, syncBuiltinESMExports } from 'node:module';
+    import { execFileSync } from 'node:child_process';
+    const FS = createRequire(import.meta.url)('node:fs');
+    const read = FS.readFileSync;
+    let done = false;
+    FS.readFileSync = (p, ...rest) => { if (!done && String(p) === ${JSON.stringify(POLICY_PATH)}) { done = true; FS.rmSync(${JSON.stringify(lock)}); execFileSync('mkfifo', [${JSON.stringify(lock)}]); } return read(p, ...rest); };
+    syncBuiltinESMExports();
+    const r = await import(${JSON.stringify(ROUTE)});
+    try { r.status('f7-2', { traceDir: ${JSON.stringify(trace)}, policyPath: ${JSON.stringify(POLICY_PATH)} }); console.log('answered', done); }
+    catch (e) { console.log('refused', e.code, e.message); }`], { encoding: 'utf8', timeout: 15000 });
+  assert.equal(c.signal, null, 'the release ends on its own');
+  assert.equal(c.stdout, 'answered true\n', c.stderr);
+  assert.ok(FS.lstatSync(lock).isFIFO());
+});
+
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,
 // a wait of NaN or '50' never ended (Atomics.wait reads NaN as forever; Date.now() + '50' is a string), and a wall clock
 // stepped back an hour stretched a 100 ms wait by that hour. Each case runs in a child, so one that never ends is killed

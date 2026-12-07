@@ -834,6 +834,7 @@ const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
 // exclusive create meets it every time (third break test: H4: it was read as gone, and every run was told to run again)
 function lockHolder(path) {
   try {
+    if (special(path)) return 'unreadable';
     const h = JSON.parse(readFileSync(path, 'utf8'));
     if (isInt(h?.pid) && isStr(h.command) && isStr(h.since)) return `pid ${h.pid}, ${h.command}, since ${h.since}`;
   } catch (e) {
@@ -849,7 +850,7 @@ function lockHolder(path) {
 // lock replaced by a link that leads nowhere stands, and is named
 function unlock(path, owner) {
   try {
-    if (JSON.parse(readFileSync(path, 'utf8'))?.owner !== owner) return null;
+    if (special(path) || JSON.parse(readFileSync(path, 'utf8'))?.owner !== owner) return null;
     unlinkSync(path);
     return null;
   } catch (e) {
@@ -1054,8 +1055,17 @@ function stands(path) {
     return !['ENOENT', 'ENOTDIR'].includes(e?.code);
   }
 }
+// what the path leads to is neither a file nor a folder (a FIFO, a socket, a device): a read of it can block with no
+// deadline, so the lock and the stores are not read (fourth break test: H7: a FIFO at route.lock or ledger.jsonl
+// made the run hang, past its wait). A folder is read and fails (EISDIR) as before. Throws as statSync does. A FIFO
+// put at the path between this look and the read is still read: node:fs has no open-only-if-a-file (README, Limits)
+function special(path) {
+  const st = statSync(path);
+  return !st.isFile() && !st.isDirectory();
+}
 function readStore(path, name) {
   try {
+    if (special(path)) throw Object.assign(new Error('not a regular file'), { code: 'not a regular file' });
     return readFileSync(path);
   } catch (e) {
     throw new RouterError(4, `cannot read ${name} (${e?.code ?? 'error'}); refusing to read or append (${path})`);
