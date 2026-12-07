@@ -428,6 +428,16 @@ After the break test of #179 at 1cd1d18 (its contract probes on that delta; test
   - tail() reads by position (fstat, pread), never through the offset the child's stdout shares: a write after its
     seek overwrote the marker without growing the file, and the real filter failed B3 (H3); the cut-output skip says
     the output may only have grown while read (H4)
+
+After GPT's thirtieth review of #179 (test code only):
+  - B3 reads back that its runner is non-dumpable (PR_GET_DUMPABLE) before the case starts, not only that the setter
+    returned 0: an outer policy that answered the runner's call with 0 and did not make it left the runner dumpable
+    while the case reported itself non-dumpable, a child traced the runner, and B3 passed
+  - the cut-output reason names every way an output counts as cut: it exceeded 64 KiB, changed while read, or was read
+    short
+  - the comment on the import guard states its boundary: it covers imports only, and the files the loaded code is
+    mapped from stay trusted (a run whose Python install its children can write trusts them with it); the comment on
+    re-reading a record of a task being released says why "Z" with one thread cannot come from that race
 """
 from __future__ import annotations
 
@@ -1438,8 +1448,13 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # child runs as this case's uid and can write where Python looks for a module (this script's directory, tools/,
     # a standard library the uid owns). The control wrote platform.py next to this script, the case imported it only
     # later (for the filter), and the child's code ran inside the case: it hid a process the probe left, and B3
-    # passed with it running (the break test of 1cd1d18, H1). Once the first child may run, no module is imported
-    # at all (see the guard before the control)
+    # passed with it running (the break test of 1cd1d18, H1). Once the first child may run, no new module is loaded
+    # through the import system at all (see the guard before the control). The guard covers imports only: the files
+    # the code already loaded is mapped from (the Python binary, its extension modules, libc) stay trusted. A child
+    # that can write one can change code already in memory (a private mapping does not hide later writes to its
+    # file), which no guard here sees: a run whose Python install its children can write (as setup-python's is, for
+    # the runner's uid in CI) trusts its children with those files, as a run holding the capabilities named below
+    # trusts them with those (GPT's thirtieth review)
     import codecs, ctypes, locale, platform, resource, struct, tempfile
     for _encoding in {sys.getfilesystemencoding(), locale.getpreferredencoding(False), "ascii", "utf-8"}:
         codecs.lookup(_encoding)
@@ -1661,10 +1676,13 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                         # was read: when a thread other than the main one execs, the kernel moves it onto the
                         # process's pid and releases the old main thread, and a read that had taken the old one
                         # printed "X" or "Z" with "Threads: 0" (or "X" with "Threads: 2") while the process ran on.
-                        # In 4 million reads of a process exec'ing that way none read "Z" with "Threads: 1", while
-                        # 809 read X; B3 passed 5 times in 20 with such a process running (the break test of 1cd1d18,
-                        # H6). So such a record is read again: the pid then names the process's live thread, or
-                        # nothing (gone). One that still reads so after 100 reads is unreadable, as is a thread count
+                        # A "Z" with "Threads: 1" cannot come from that race: the count is read under the task's
+                        # signal-handler lock, and releasing the old main thread drops it from the count and clears
+                        # its handlers under that lock, so a read of the old one counts it with the live thread (2 or
+                        # more) or gets the fallback 0 (GPT's thirtieth review); in 4 million reads of a process
+                        # exec'ing that way none read "Z" with 1, while 809 read X, and B3 passed 5 times in 20 with
+                        # such a process running (the break test of 1cd1d18, H6). So such a record is read again: the
+                        # pid then names the process's live thread, or nothing (gone). One that still reads so after 100 reads is unreadable, as is a thread count
                         # below 1 otherwise, never a sign the process is gone (GPT's twenty-seventh review)
                         for _ in range(100):
                             with open(f"/proc/{name}/status", "rb") as f:
