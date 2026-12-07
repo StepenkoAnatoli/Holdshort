@@ -2259,6 +2259,31 @@ class GPTReviewEb817e9(GPTReview8734a32):
         self.assertFalse(D._synchronous(shared_async))
         self.assertIsNone(D._call_layers(looped))
 
+    def test_t1_a_ledger_ending_without_a_newline_is_refused_not_appended_to(self):
+        D = _load(DISPATCH, "grok_dispatch_gpt_eb8_t1")
+        h = "ab" * 32
+        for which in ("ledger", "auth ledger"):
+            with self.subTest(which):
+                ledger = self.dir / f"t1-{which.replace(' ', '-')}.txt"
+                auth = ledger.with_name(ledger.name + ".auth")
+                ledger.write_text(h + "\n")
+                auth.write_text("")
+                target = ledger if which == "ledger" else auth
+                target.write_bytes(target.read_bytes() + b"cd" * 10)  # an interrupted write: no newline
+                before = (ledger.read_bytes(), auth.read_bytes())
+                t, rc, out = self.run_parent(D, self.with_ledger(self.dispatch_args(self.own_brief(
+                    f"t1-{which.replace(' ', '-')}")), ledger))
+                self.assertFalse(t.is_alive())
+                self.assertEqual(rc, 3, out)
+                self.assertIn(f"ledger {target.name} ends without a newline", out)
+                self.assertNotIn("Dispatching", out)
+                self.assertEqual((ledger.read_bytes(), auth.read_bytes()), before)
+        tail = self.dir / "t1-append.txt"
+        tail.write_bytes(b"ef" * 10)
+        with self.assertRaisesRegex(OSError, "ends without a newline"):  # every append, not only the reservation
+            D._append_line(tail, "cd" * 32)
+        self.assertEqual(tail.read_bytes(), b"ef" * 10)
+
     # end of GPTReviewEb817e9
 
 

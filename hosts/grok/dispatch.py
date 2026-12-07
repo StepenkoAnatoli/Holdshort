@@ -276,12 +276,14 @@ def _ledger_entry(raw: bytes, path: Path) -> list[str]:
         raise OSError(f"ledger {path.name} is not valid UTF-8; refusing") from None
 
 
-def _ledger_scan(path: Path, visit=None) -> int:
+def _ledger_scan(path: Path, visit=None, terminated: bool = False) -> int:
     """Read the whole ledger in chunks and call visit(parts) for each non-blank entry; return its size in bytes
     (0 if it does not exist). Nothing is kept per line, so memory is bounded by the chunk and LEDGER_LINE_MAX, not
     by the ledger (GPT on 8734a32: blank lines were kept as empty entries). A regular file only (never through a
     symlink, O_NONBLOCK so a FIFO does not block the open), never past LEDGER_MAX_BYTES, no line over
-    LEDGER_LINE_MAX, valid UTF-8 throughout. Anything else is an OSError, which every caller turns into a refusal."""
+    LEDGER_LINE_MAX, valid UTF-8 throughout. Anything else is an OSError, which every caller turns into a refusal.
+    terminated=True also refuses a last line without its newline (GPT on eb817e9): an interrupted write leaves one,
+    and the next append would join it to the new record."""
     try:
         fd = os.open(path, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)  # never through a symlink (OSError)
     except FileNotFoundError:
@@ -312,6 +314,8 @@ def _ledger_scan(path: Path, visit=None) -> int:
             pending = data[start:]
             if len(pending) > LEDGER_LINE_MAX:  # a line still growing past the bound: stop reading
                 raise OSError(f"ledger {path.name} has a line longer than {LEDGER_LINE_MAX} bytes; refusing")
+        if terminated and pending:
+            raise OSError(f"ledger {path.name} ends without a newline (an interrupted write?); refusing")
         entry(pending)
     finally:
         os.close(fd)
@@ -326,14 +330,20 @@ def _ledger_has(path: Path, h: str) -> bool:
 
 def _append_line(path: Path, line: str) -> None:
     """Append one line under the caller's lock. Never takes the ledger past LEDGER_MAX_BYTES (it is then refused, not
-    written), so a later read is never refused for an append this process made."""
+    written), so a later read is never refused for an append this process made. A ledger whose last line has no
+    newline is refused, not appended to: the new record would be joined to it (GPT on eb817e9)."""
     data = (line + "\n").encode("utf-8")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600)
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_size + len(data) > LEDGER_MAX_BYTES:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size + len(data) > LEDGER_MAX_BYTES:
+            raise OSError(f"ledger {path.name} is full or not a regular file ({st.st_size} bytes; the bound is "
+                          f"{LEDGER_MAX_BYTES}); refusing")
+        if st.st_size and os.pread(fd, 1, st.st_size - 1) != b"\n":
+            raise OSError(f"ledger {path.name} ends without a newline (an interrupted write?); refusing")
+    except BaseException:
         os.close(fd)
-        raise OSError(f"ledger {path.name} is full or not a regular file ({st.st_size} bytes; the bound is "
-                      f"{LEDGER_MAX_BYTES}); refusing")
+        raise
     with os.fdopen(fd, "a", encoding="utf-8") as fh:
         fh.write(line + "\n")
         fh.flush()
@@ -351,10 +361,10 @@ def _reserve(path: Path, h: str) -> bool:
     when they do not: a full ledger refuses here, never after the hash is reserved or the child started."""
     with _flocked(path), _flocked(_auth_ledger(path)):
         found = []
-        size = _ledger_scan(path, lambda parts: found or (parts[:1] == [h] and found.append(True)))
+        size = _ledger_scan(path, lambda parts: found or (parts[:1] == [h] and found.append(True)), terminated=True)
         if found:
             return False
-        auth_size = _ledger_scan(_auth_ledger(path))
+        auth_size = _ledger_scan(_auth_ledger(path), terminated=True)
         if size + len(h) + 1 > LEDGER_RESERVE_MAX_BYTES or \
                 auth_size + ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES > LEDGER_RESERVE_MAX_BYTES:
             raise OSError(f"ledger {path.name} is full for new dispatches ({size} bytes, its auth ledger {auth_size}; "
