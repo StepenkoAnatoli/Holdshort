@@ -533,6 +533,37 @@ class OpenRouterRun(Temp):
                     if '"reserve"' in line]
         self.assertEqual(reserved, [])
 
+    def test_a_record_that_expires_while_the_ledger_is_awaited_is_not_charged(self):
+        """GPT on 747c557, F1: the record was checked before reserve() opened and locked the spend ledger, so a record
+        that expired while the ledger was awaited was still charged and the cell sent. The record is now checked
+        against the clock again inside the ledger lock, after the scan and before the reservation is written."""
+        allow = {**DEEPSEEK_ROUTE, "data_collection": "allow"}
+        profile = or_profile("or-deepseek", "deepseek/deepseek-v4.1-flash-1017", allow,
+                             settings={"max_output_tokens": 2000})
+        respond = lambda body: or_doc(model=body["model"], provider="DeepSeek", selected="DeepSeek")  # noqa: E731
+        fx = build(self, profiles=[profile], respond=respond)
+        clock = base.Clock()
+        expires = clock.now + timedelta(minutes=30)
+        fx.write_record("openrouter", data_collection_allowed=["or-deepseek"],
+                        expires_at=expires.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        runner = fx.runner(clock=clock)
+        real_open = rn.AuthorizationLedger._open
+
+        def slow_open(ledger):  # every check before reserve() passed; the ledger is awaited past the expiry
+            clock.now = expires + timedelta(minutes=1)
+            return real_open(ledger)
+
+        with mock.patch.object(rn.AuthorizationLedger, "_open", slow_open):
+            runner.run()
+        self.assertEqual(fx.http["openrouter"].requests, [])
+        cells = fx.cells()
+        self.assertTrue(all(c["status"] == "refused" and not c["sent"] for c in cells), cells)
+        self.assertIn("not current", " ".join(c["reason"] or "" for c in cells))
+        ledgers = list((fx.private / "authorization-ledgers").glob("*.jsonl"))
+        reserved = [line for path in ledgers for line in path.read_text(encoding="utf-8").splitlines()
+                    if '"reserve"' in line]
+        self.assertEqual(reserved, [])
+
     def test_a_private_set_is_never_sent_to_a_route_that_allows_collection(self):
         allow = {**DEEPSEEK_ROUTE, "data_collection": "allow"}
         with self.assertRaises(ct.TransportFailure) as caught:

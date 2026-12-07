@@ -462,9 +462,11 @@ authorization in the private directory
 provider, manifest digest and `approved_at`). Before each call it reserves one
 call and the call's worst-case dollars under a file lock, with a fresh nonce;
 afterwards it settles the observed cost under that nonce. The record it charges
-is read again just before the reservation and checked against the time then: a
-replacement that still qualifies is the one charged, and a record that no longer
-passes (changed, unqualified or expired) refuses the cell with nothing sent. Every reservation
+is read again just before the reservation and checked against the time then,
+and that same record is checked once more inside the ledger lock, before the
+reservation is written: a replacement that still qualifies is the one charged,
+and a record that no longer passes (changed, unqualified or expired, also while
+the ledger was awaited) refuses the cell with nothing sent. Every reservation
 counts: one settled by its own nonce counts the settlement, and any other (a
 crash, a kill) stays charged in full, so a cell re-sent after its run directory
 was deleted is charged again. A new allowance is a new record with a new
