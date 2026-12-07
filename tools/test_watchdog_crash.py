@@ -1788,15 +1788,22 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                         # unreadable: an outer filter answered the second read CPython makes of a /proc file N bytes
                         # long (its count 8192 - N) with ESRCH, a process the control left, whose status was N bytes,
                         # read as gone, and B3 passed with it running (the break test of 3537c73, H3). A process that
-                        # ends between the open and the read is not found by the next open
-                        last = None
+                        # ends between the open and the read is not found by the next open. The open alone is in the
+                        # handler that takes a record as gone: a close that failed with ENOENT after a successful read
+                        # reached it as well, and B3 passed with that process running (GPT's thirty-fifth review)
+                        last, gone = None, False
                         for _ in range(100):
-                            with open(f"/proc/{name}/status", "rb") as f:
-                                try:
+                            try:
+                                f = open(f"/proc/{name}/status", "rb")
+                            except (FileNotFoundError, ProcessLookupError):  # its entry is gone: the process too
+                                gone = True
+                                break
+                            try:
+                                with f:
                                     data = f.read()
-                                except OSError as e:
-                                    last = f"could not be read once open ({e!r})"
-                                    continue
+                            except OSError as e:  # opened, then not read or not closed: read again, from a fresh open
+                                last = f"could not be read once open ({e!r})"
+                                continue
                             fields = dict(line.split(b":", 1) for line in data.splitlines() if b":" in line)
                             state = fields[b"State"].split()[0]
                             threads = int(fields[b"Threads"].split()[0])
@@ -1805,10 +1812,10 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                             last = f"read {state!r} with Threads {threads}"
                         else:
                             raise ValueError(f"/proc/{name}/status {last} 100 times")
+                        if gone:
+                            continue
                         session = int(fields[b"NSsid"].split()[0])
                         live = (session == sid or int(name) in seen) and (state != b"Z" or threads > 1)
-                    except (FileNotFoundError, ProcessLookupError):  # gone meanwhile
-                        continue
                     except (OSError, ValueError, IndexError, KeyError):  # refused, or no record: may be the session's
                         unreadable.append(int(name))
                         continue
