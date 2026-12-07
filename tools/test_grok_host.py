@@ -1732,7 +1732,7 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         "BriefError-not-a-class": ("brief_route.py", lambda t: t + "\nBriefError = 'BriefError'\n",
                                    "BriefError is not an Exception subclass"),
         "decide-one-argument": ("brief_route.py", lambda t: t + "\ndef decide(brief):\n    return {}\n",
-                                "decide is not a synchronous function of (brief, policy, now=)"),
+                                "decide is not a synchronous function of (brief, policy) and of (brief, policy, now=)"),
         "load_brief-not-callable": ("brief_route.py", lambda t: t + "\nload_brief = None\n",
                                     "load_brief is not a synchronous function of (path)"),
         "supervise-one-argument": ("route.py", lambda t: t + "\ndef supervise(command):\n    return 0\n",
@@ -1745,6 +1745,9 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
             "\nimport functools\n\n\nasync def _async_supervise(command, task_id, state, timeout=30):\n    return 0\n\n\n"
             "@functools.wraps(_async_supervise)\ndef supervise(*args, **kwargs):\n    return _async_supervise(*args, **kwargs)\n"),
             "supervise is not a synchronous function of"),
+        # GPT on 7e9564d (Convos #15, P2): dispatch also calls decide(brief, policy) without now
+        "decide-now-required": ("brief_route.py", lambda t: t + "\ndef decide(brief, policy, *, now):\n    return {}\n",
+                                "decide is not a synchronous function of (brief, policy) and of (brief, policy, now=)"),
         "decide-generator": ("brief_route.py", lambda t: t + "\ndef decide(brief, policy, now=None):\n    yield {}\n",
                              "decide is not a synchronous function of"),
         "load_brief-async-generator": ("brief_route.py", lambda t: t + "\nasync def load_brief(path):\n    yield {}\n",
@@ -1812,7 +1815,7 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
 
     def test_f1b_the_sending_child_refuses_helper_exports_of_the_wrong_shape(self):
         for label in ("DECISION_MAX_BYTES-a-string", "decide-one-argument", "supervise-one-argument", "supervise-async",
-                      "decide-generator"):
+                      "decide-generator", "decide-now-required"):
             file, edit, expect = self.MALFORMED[label]
             with self.subTest(label):
                 D, argv, auth, _ = self.captured_child(f"f1b-{label}")

@@ -101,7 +101,8 @@ NEEDS = {
                        "DECISION_MAX_BYTES": ("a positive int", _positive_int),
                        "binding_hash": ("a synchronous function of (brief, policy, decision)", _accepts(None, None, None)),
                        "canonical": ("a synchronous function of (value)", _accepts(None)),
-                       "decide": ("a synchronous function of (brief, policy, now=)", _accepts(None, None, now=None)),
+                       "decide": ("a synchronous function of (brief, policy) and of (brief, policy, now=)",
+                                  lambda v: _accepts(None, None)(v) and _accepts(None, None, now=None)(v)),
                        "load_brief": ("a synchronous function of (path)", _accepts(None)),
                        "load_json_bounded": ("a synchronous function of (path, what, max_bytes)", _accepts(None, None, None))},
 }
