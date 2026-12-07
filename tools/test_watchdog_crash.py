@@ -415,6 +415,19 @@ After GPT's twenty-eighth review of #179 (test code only):
     which could not read a process's record, the process it could not see left the session before the next scan, and
     B3 passed. A counter that moved is not an error: the scan is read again, and finds a process started during it
     that is still in the session; one that has left the session by then is the stated setsid limit
+
+After the break test of #179 at 1cd1d18 (its contract probes on that delta; test code only):
+  - B3's case imports every module it uses before its first child, and none after (a finder first on sys.meta_path
+    refuses any): the control wrote platform.py next to the case's script, the case imported it later, and the
+    child's code ran in the case and hid a process the probe left; B3 passed (H1)
+  - B3's runner is non-dumpable from before the case starts, as the case is: a child of the case traced the runner
+    and rewrote the case's result on the runner's read; B3 passed (H2)
+  - a /proc/<pid>/status record that reads X, or counts no thread, is read again: an exec by a thread other than the
+    main one makes a read of the old main thread give X, or Z with no thread, while the process runs on; B3 passed 5
+    times in 20 with such a process in the session (H6, H7)
+  - tail() reads by position (fstat, pread), never through the offset the child's stdout shares: a write after its
+    seek overwrote the marker without growing the file, and the real filter failed B3 (H3); the cut-output skip says
+    the output may only have grown while read (H4)
 """
 from __future__ import annotations
 
@@ -2316,7 +2329,7 @@ class GroupIdReuse(unittest.TestCase):
         # under a tracer (the break test of e7eff8b, H4).
         # B3's own cleanup is a prerequisite too: when the control's or the probe's session is not shown empty after
         # its group's kill (the kill refused, a live process left in it, or a /proc that cannot show every process:
-        # another namespace's, mounted with hidepid, or refusing a process's stat), what that child left may run on,
+        # another namespace's, mounted with hidepid, or refusing a process's status), what that child left may run on,
         # and B3 skips, or fails with the variable (GPT's seventeenth and twentieth reviews; the break test of
         # e7eff8b, H1 and H2). The two checks above still apply to what the probe showed before its session was found
         # not empty.
