@@ -59,6 +59,14 @@ O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 # most REFUSAL_REASON_MAX characters, so the parent reads both back within explicit limits.
 LEDGER_MAX_BYTES = 16 * 1024 * 1024
 LEDGER_LINE_MAX = 1024
+# Capacity (GPT on 8734a32): a new reservation is refused, before anything is recorded, once the ledger plus this
+# dispatch's hash line, or the auth ledger plus its "issued" and "consumed" lines, would pass
+# LEDGER_RESERVE_MAX_BYTES (half the hard bound). The other half is room for the issued/consumed lines of
+# dispatches already reserved (about 210 bytes each: some 40,000 in flight at once), so a dispatch that was
+# reserved does not then fail for room. No append ever takes a ledger past LEDGER_MAX_BYTES (_append_line refuses).
+LEDGER_RESERVE_MAX_BYTES = LEDGER_MAX_BYTES // 2
+ISSUED_LINE_BYTES = len("issued ") + 32 + 1 + 64 + 1 + 64 + 1  # nonce, decision hash, auth hash, newline
+CONSUMED_LINE_BYTES = len("consumed ") + 32 + 1
 RESPONSE_MAX_BYTES = 1024 * 1024
 REFUSAL_REASON_MAX = 4096
 REFUSAL_MAX_BYTES = 64 * 1024
@@ -303,18 +311,40 @@ def _ledger_has(path: Path, h: str) -> bool:
 
 
 def _append_line(path: Path, line: str) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_NOFOLLOW, 0o600)
+    """Append one line under the caller's lock. Never takes the ledger past LEDGER_MAX_BYTES (it is then refused, not
+    written), so a later read is never refused for an append this process made."""
+    data = (line + "\n").encode("utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size + len(data) > LEDGER_MAX_BYTES:
+        os.close(fd)
+        raise OSError(f"ledger {path.name} is full or not a regular file ({st.st_size} bytes; the bound is "
+                      f"{LEDGER_MAX_BYTES}); refusing")
     with os.fdopen(fd, "a", encoding="utf-8") as fh:
         fh.write(line + "\n")
         fh.flush()
         os.fsync(fh.fileno())
 
 
+def _auth_ledger(ledger: Path) -> Path:
+    return ledger.with_name(ledger.name + ".auth")
+
+
 def _reserve(path: Path, h: str) -> bool:
-    """Atomically check and record the decision hash. False when it was already used."""
-    with _flocked(path):
-        if _ledger_has(path, h):
+    """Atomically check and record the decision hash. False when it was already used. Under both writer locks (the
+    ledger's, then the auth ledger's: the only order either is taken in together) it first checks that this
+    dispatch's lines fit below LEDGER_RESERVE_MAX_BYTES in both, and refuses (OSError) before recording anything
+    when they do not: a full ledger refuses here, never after the hash is reserved or the child started."""
+    with _flocked(path), _flocked(_auth_ledger(path)):
+        found = []
+        size = _ledger_scan(path, lambda parts: found or (parts[:1] == [h] and found.append(True)))
+        if found:
             return False
+        auth_size = _ledger_scan(_auth_ledger(path))
+        if size + len(h) + 1 > LEDGER_RESERVE_MAX_BYTES or \
+                auth_size + ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES > LEDGER_RESERVE_MAX_BYTES:
+            raise OSError(f"ledger {path.name} is full for new dispatches ({size} bytes, its auth ledger {auth_size}; "
+                          f"new reservations stop at {LEDGER_RESERVE_MAX_BYTES}): start a new ledger file")
         _append_line(path, h)
     return True
 
@@ -444,7 +474,7 @@ def issue(args, dec: dict, body: dict, price=None) -> Path:
            "decision-sha256": dec["decision-sha256"], "payload-sha256": _sha(payload_bytes)}
     auth_bytes = _canon(doc)
     _write_private(priv / "auth.json", auth_bytes)
-    auth_ledger = args.ledger.with_name(args.ledger.name + ".auth")
+    auth_ledger = _auth_ledger(args.ledger)
     with _flocked(auth_ledger):
         _append_line(auth_ledger, f"issued {nonce} {dec['decision-sha256']} {_sha(auth_bytes)}")
     return priv / "auth.json"
@@ -478,7 +508,7 @@ def child_verify(auth_path: Path):
         if auth.get("mode") != "mock":
             return (*none, "this dispatcher sends to the loopback mock only")
         ledger = Path(auth["ledger"])
-        prob = _consume(ledger.with_name(ledger.name + ".auth"), auth["nonce"], auth["decision-sha256"], _sha(auth_bytes))
+        prob = _consume(_auth_ledger(ledger), auth["nonce"], auth["decision-sha256"], _sha(auth_bytes))
         if prob:
             return (*none, prob)
         age = datetime.now(timezone.utc).timestamp() - float(auth["created-at"])

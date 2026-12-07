@@ -231,6 +231,12 @@ supervision. It does not call the xAI API and does not perform live routing.
   surrogate) blocks at Gate 1. Integer literals over 4300 digits are refused
   on every Python. `mock_xai.py --host ::1` binds IPv6 loopback; it logs GET,
   POST, PUT, PATCH, DELETE, HEAD and OPTIONS and answers the last five 405.
+  Ledger capacity: `--ledger` and `<ledger>.auth` are read in chunks and
+  never past 16 MiB, and no append takes either past that. A new dispatch is
+  refused before anything is recorded (`REFUSED: OSError: ledger … is full
+  for new dispatches`) once either ledger would pass 8 MiB with its lines;
+  the other 8 MiB is room for dispatches already reserved. Then start a new
+  ledger file, and keep the old one: a new file does not know its hashes.
 - `python3 tools/test_grok_host.py` — gate attribution per fixture brief,
   Gates 2–5 by policy variants, exactly one mock request for the general task,
   and no request and no process for blocked, tampered, substituted, replayed

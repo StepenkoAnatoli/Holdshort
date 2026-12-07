@@ -2174,6 +2174,53 @@ class GPTReview8734a32(GPTReview7e9564d):
         with self.assertRaisesRegex(OSError, "is not valid UTF-8"):  # still validated to the end
             D._ledger_has(bad, h)
 
+    def test_c1_a_full_ledger_refuses_before_the_reservation(self):
+        from unittest import mock
+        for which in ("ledger", "auth ledger"):
+            with self.subTest(which):
+                D = _load(DISPATCH, f"grok_dispatch_gpt_873_c1_{which.replace(' ', '_')}")
+                ledger = self.dir / f"c1-{which.replace(' ', '-')}.txt"
+                ledger.write_text("ab" * 32 + "\n")
+                auth = ledger.with_name(ledger.name + ".auth")
+                auth.write_text(("consumed " + "0" * 32 + "\n") * 3)
+                room = (ledger.stat().st_size + 65) if which == "ledger" else (auth.stat().st_size + 170 + 42)
+                before = (ledger.read_bytes(), auth.read_bytes())
+                brief = self.own_brief(f"c1-{which.replace(' ', '-')}")
+                h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
+                # one byte short of what this dispatch needs, in the ledger under test only
+                t, rc, out = self.run_parent(D, self.with_ledger(self.dispatch_args(brief), ledger),
+                                             [mock.patch.object(D, "LEDGER_RESERVE_MAX_BYTES", room - 1, create=True)])
+                self.assertFalse(t.is_alive())
+                self.assertEqual(rc, 3, out)
+                self.assertIn(f"REFUSED: OSError: ledger {ledger.name} is full for new dispatches", out)
+                self.assertNotIn("Dispatching", out)
+                self.assertEqual((ledger.read_bytes(), auth.read_bytes()), before)  # nothing recorded
+                self.assertNotIn(h, ledger.read_text())
+                self.assertEqual(list((self.dir / "st").glob("dispatch-*")), [])
+
+    def test_c2_a_dispatch_reserved_at_the_capacity_bound_completes(self):
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_873_c2")
+        ledger = self.dir / "c2-ledger.txt"  # both ledgers empty: the auth ledger needs 170 + 42 bytes, the ledger 65
+        t, rc, out = self.run_parent(D, self.with_ledger(self.dispatch_args(self.own_brief("c2")), ledger),
+                                     [mock.patch.object(D, "LEDGER_RESERVE_MAX_BYTES", 170 + 42, create=True)])
+        self.assertFalse(t.is_alive())
+        self.assertEqual(rc, 0, out)
+        auth = ledger.with_name(ledger.name + ".auth")
+        self.assertEqual(len(auth.read_bytes()), 170 + 42)  # issued + consumed, exactly as planned
+
+    def test_c3_no_append_takes_a_ledger_past_its_hard_bound(self):
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_873_c3")
+        ledger = self.dir / "c3-ledger.txt"
+        ledger.write_text("ab" * 32 + "\n")  # 65 bytes
+        with mock.patch.object(D, "LEDGER_MAX_BYTES", 130, create=True):
+            D._append_line(ledger, "cd" * 32)  # 130: at the bound
+            with self.assertRaisesRegex(OSError, "c3-ledger.txt is full"):
+                D._append_line(ledger, "x")
+        self.assertEqual(ledger.stat().st_size, 130)
+
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
