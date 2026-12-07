@@ -701,14 +701,18 @@ class PriceSheet(unittest.TestCase):
 
     def test_long_context_and_time_of_day_overrides(self):
         doc = endpoints_doc()
+        long_context = {"min_prompt_tokens": 272000, "prompt": "0.0000002", "completion": "0.00000075",
+                        "input_cache_write": "0.00000025"}
+        # beside a window, even a lowering one, it refuses (GPT round 2 of #195, F1)
         doc["data"]["endpoints"][2]["pricing"]["overrides"] = [
-            {"min_prompt_tokens": 272000, "prompt": "0.0000002", "completion": "0.00000075",
-             "input_cache_write": "0.00000025"},
-            {"utc_days": ["saturday"], "prompt": "0.00000005", "completion": "0.00000025"}]
+            long_context, {"utc_days": ["saturday"], "prompt": "0.00000005", "completion": "0.00000025"}]
+        with self.assertRaisesRegex(op.PriceSheetError, "how the two combine is not listed"):
+            op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")
+        doc["data"]["endpoints"][2]["pricing"]["overrides"] = [long_context]
         row = op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")
         self.assertEqual(row["long_context"], {"threshold_input_tokens": 271999, "input_rate_per_mtok": 0.2,
                                                "output_rate_per_mtok": 0.75, "cache_write_rate_per_mtok": 0.25})
-        self.assertIn("worst case", row["price_overrides_note"])
+        self.assertNotIn("price_overrides_note", row)
         self.assertEqual(rn._reservation_usd(row, 300000, 0), 300000 * 0.25 / 1e6)  # long-context write rate
         self.assertEqual(rn._reservation_usd(row, 1000, 0), 1000 * 0.125 / 1e6)
         doc["data"]["endpoints"][2]["pricing"]["overrides"] = [{"utc_days": ["monday"], "prompt": "0.000001"}]
@@ -768,10 +772,26 @@ class PriceSheet(unittest.TestCase):
         for windows, words in cases:
             with self.assertRaisesRegex(op.PriceSheetError, words, msg=str(windows)):
                 op.row_from_endpoints(deepseek_endpoints_doc(windows=windows), DEEPSEEK_MODEL, "deepseek")
-        # a long-context override beside a window that only lowers is still accepted
-        row = op.row_from_endpoints(deepseek_endpoints_doc(windows=[
-            {"min_prompt_tokens": 100000, "prompt": "0.0000003", "completion": "0.000002"},
-            {"utc_days": ["monday"], "prompt": "0.0000001"}]), DEEPSEEK_MODEL, "deepseek")
+
+    def test_any_time_of_day_window_beside_long_context_pricing_refuses(self):
+        """Which applies to a long prompt inside a window (the window, the long-context tier, or neither) is not listed,
+        so no row bounds every prompt length: any window beside a long-context override refuses, a lowering one too
+        (GPT round 2 of #195, F1). A window below the base can still exceed the long-context rate."""
+        long_context = {"min_prompt_tokens": 100000, "prompt": "0.0000002", "completion": "0.0000008"}
+        cases = [
+            [{**long_context, "prompt": "0.0000003", "completion": "0.000002"},
+             {"utc_days": ["monday"], "prompt": "0.0000001"}],                      # a window that only lowers
+            [long_context, {"utc_days": ["monday"], "prompt": "0.00000014"}],        # below the base, above nothing
+            [{**long_context, "prompt": "0.0000001"},                                 # a declining tier ...
+             {"utc_start": 100, "utc_end": 400, "prompt": "0.00000012"}],           # ... below a lowering window
+            [{"utc_days": ["sunday"], "completion": "0.0000005"}, long_context],     # listed in either order
+        ]
+        for windows in cases:
+            with self.assertRaisesRegex(op.PriceSheetError, "how the two combine is not listed", msg=str(windows)):
+                op.row_from_endpoints(deepseek_endpoints_doc(windows=windows), DEEPSEEK_MODEL, "deepseek")
+        # each alone is still priced: the pinned DeepSeek shape (windows only) and a long-context override only
+        self.assertNotIn("long_context", op.row_from_endpoints(deepseek_endpoints_doc(), DEEPSEEK_MODEL, "deepseek"))
+        row = op.row_from_endpoints(deepseek_endpoints_doc(windows=[long_context]), DEEPSEEK_MODEL, "deepseek")
         self.assertEqual(row["long_context"]["threshold_input_tokens"], 99999)
 
     def test_with_no_listed_write_price_a_window_write_rate_above_its_input_is_kept(self):
@@ -847,6 +867,39 @@ class PriceSheet(unittest.TestCase):
             model = DEEPSEEK_MODEL if slug == "deepseek" else "openai/gpt-6-luna"
             with self.assertRaisesRegex(op.PriceSheetError, words, msg=words):
                 op.row_from_endpoints(doc, model, slug)
+
+    def test_only_recognized_additive_fees_are_exempt_at_zero(self):
+        """A zero value exempts only a recognized additive fee (request, image, image_output, audio, input_audio_cache,
+        internal_reasoning); an unknown or condition-like key refuses whatever its value, since zero can be a
+        meaningful condition (GPT round 2 of #195, F2)."""
+        def luna(change):
+            doc = endpoints_doc()
+            change(doc["data"]["endpoints"][2]["pricing"])
+            return doc
+        lc = {"min_prompt_tokens": 272000, "prompt": "0.0000002", "completion": "0.00000075",
+              "input_cache_write": "0.00000025"}
+        refused = [
+            (luna(lambda p: p.update(max_prompt_tokens="0")), "openai", "'max_prompt_tokens'"),
+            (luna(lambda p: p.update(foo="0")), "openai", "'foo'"),
+            (luna(lambda p: p.update(min_completion_tokens="0.0")), "openai", "'min_completion_tokens'"),
+            (luna(lambda p: p.update(overrides=[{**lc, "max_prompt_tokens": "0"}])), "openai", "'max_prompt_tokens'"),
+            (luna(lambda p: p.update(overrides=[{**lc, "region": "0"}])), "openai", "'region'"),
+            (deepseek_endpoints_doc(windows=[{"utc_days": ["monday"], "prompt": "0.0000001", "utc_tz": "0"}]),
+             "deepseek", "'utc_tz'"),
+            (deepseek_endpoints_doc(windows=[{"utc_days": ["monday"], "prompt": "0.0000001", "user_tier": "0"}]),
+             "deepseek", "'user_tier'"),
+            (luna(lambda p: p.update(request="0.001")), "openai", "'request'"),  # a known fee, nonzero
+        ]
+        for doc, slug, words in refused:
+            model = DEEPSEEK_MODEL if slug == "deepseek" else "openai/gpt-6-luna"
+            with self.assertRaisesRegex(op.PriceSheetError, words, msg=words):
+                op.row_from_endpoints(doc, model, slug)
+        fees = {k: "0" for k in ("request", "image", "image_output", "audio", "input_audio_cache",
+                                 "internal_reasoning")}
+        self.assertEqual(set(fees), op.ADDITIVE_FEES)
+        row = op.row_from_endpoints(luna(lambda p: p.update(fees, overrides=[{**lc, **fees}])), "openai/gpt-6-luna",
+                                    "openai")
+        self.assertEqual(row["input_rate_per_mtok"], 0.1)
 
     def test_every_shape_the_pinned_sheet_uses_is_accepted(self):
         """The pinned rows' shapes: OpenAI's standard endpoint (prompt, completion, cache read and write, discount, a

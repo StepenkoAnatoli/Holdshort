@@ -209,12 +209,14 @@ quantized (fp4, fp8, mxfp4). The GPT rows carry OpenAI's long-context rates as
 `long_context` (2x input, 1.5x output, from 272,000 prompt tokens); this prompt
 is far below that. `tools/openrouter_prices.py` refuses a quantized endpoint, a
 discount, an override that is neither long-context pricing nor a readable
-time-of-day window, a window above the base beside long-context pricing (how the
-two combine is not listed), a window above the base or a long-context override
-that does not restate a listed cache-write price, any pricing field other than
-the input, output, cache-write and cache-read rates and the window or
-long-context conditions unless it is a zero rate (a per-request fee, image,
-audio or reasoning price), and a cache-read rate above the row's lowest input
+time-of-day window, any time-of-day window beside long-context pricing (how
+the two combine is not listed, and a window below the base can still exceed the
+long-context rate), a window above the base or a long-context override that does
+not restate a listed cache-write price, a recognized additive fee (`request`,
+`image`, `image_output`, `audio`, `input_audio_cache`, `internal_reasoning`)
+that is not zero, any other pricing field or condition besides the input,
+output, cache-write and cache-read rates and the window or long-context
+conditions whatever its value, and a cache-read rate above the row's lowest input
 rate. A nonzero `web_search` price (xAI lists one) is accepted and noted in the
 row's `unrequested_prices_note`: the request is a fixed key set with no plugins,
 tools or web search, and a search variant such as `:online` is no model id. A

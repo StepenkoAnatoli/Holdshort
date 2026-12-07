@@ -27,18 +27,20 @@ keeps exactly that provider's **standard** endpoint:
     rate by rate, so the row is the worst case at any hour and is what the
     runner reserves and prices; no credit is claimed for a cheaper window. When
     a window raises a rate, the listed base is kept as `listed_base` and the
-    row's `price_overrides_note` says so. A window that raises a rate refuses
-    together with a long-context override (how the two combine is not listed),
-    or when the endpoint lists a cache-write price the window does not restate.
+    row's `price_overrides_note` says so. Any window refuses together with a
+    long-context override (how the two combine is not listed, and a window below
+    the base can exceed the long-context rate); a window that raises a rate
+    refuses when the endpoint lists a cache-write price it does not restate.
     With no cache-write price listed, a window's write rate is the one it
     restates, else its input rate, and the row takes the dearest of them;
   * refused when the pricing, a window or a long-context override lists any
     field other than the modeled rates (`prompt`, `completion`,
-    `input_cache_write`, `input_cache_read`) and its own conditions, unless it
-    is a zero rate: a per-request fee, image, audio or reasoning price, or a
-    condition the reader does not apply, is not in the row's bound. A
-    `web_search` price may be nonzero (a readable rate): the request never asks
-    for search, and the row's `unrequested_prices_note` records it;
+    `input_cache_write`, `input_cache_read`), its own conditions and a
+    recognized additive fee (`request`, `image`, `image_output`, `audio`,
+    `input_audio_cache`, `internal_reasoning`) at zero: the row prices no such
+    fee, and an unknown key refuses whatever its value. A `web_search` price
+    may be nonzero (a readable rate): the request never asks for search, and
+    the row's `unrequested_prices_note` records it;
   * refused when a listed cache-read rate exceeds the lowest input rate the row
     charges at any prompt length (cache reads are charged at the input rate);
   * refused when the listing names another model, the endpoint carries a
@@ -189,13 +191,17 @@ def row_from_endpoints(doc, model: str, slug: str) -> dict:
     return row
 
 
-# The rates this reader models. Any other field of a pricing object (a per-request fee, web search, images, audio,
-# reasoning, or a condition it does not read) is accepted only as a zero rate: a charge the row does not price, or a
-# condition it does not apply, would let a request cost more than the row bounds.
+# The rates this reader models.
 MODELED_RATES = {"prompt", "completion", "input_cache_write", "input_cache_read"}
+# Additive per-unit fees OpenRouter lists beside the token rates (per request, image, generated image, audio, cached
+# audio input, reasoning token). The row prices none of them, so each is accepted only at zero. Any other key, and any
+# condition other than an override's own (utc_days, utc_start, utc_end; min_prompt_tokens), refuses whatever its value:
+# zero can be a meaningful condition.
+ADDITIVE_FEES = {"request", "image", "image_output", "audio", "input_audio_cache", "internal_reasoning"}
 # Charges for a feature the comparison request never asks for: openrouter_transport's payload is a fixed key set with
-# no `plugins`, `tools` or `web_search_options`, a setting outside it refuses before sending, and a response that names
-# a pipeline stage (a plugin) is a mismatch. Such a price may be nonzero; it must still be a readable rate, and the row
+# no `plugins`, `tools` or `web_search_options`, a setting outside it refuses before sending, a search variant
+# (`:online`) is no model id, and a reply showing a tool or search call is a mismatch
+# (comparison_transports.tool_use_problem). Such a price may be nonzero; it must still be a readable rate, and the row
 # notes that it is not in the bound.
 NEVER_REQUESTED = {"web_search"}
 
@@ -206,12 +212,18 @@ def _is_zero_rate(value) -> bool:
 
 def _only_modeled(prices: dict, structural: set, model: str, what: str) -> None:
     for key, value in prices.items():
+        if key in MODELED_RATES or key in structural:
+            continue
         if key in NEVER_REQUESTED:
             _per_mtok(value, f"{what} {key}")
             continue
-        if key not in MODELED_RATES and key not in structural and not _is_zero_rate(value):
-            raise PriceSheetError(f"{model}: {what} lists {key!r} = {value!r}, a price or condition this reader does "
-                                  "not model; only a zero rate is accepted for it")
+        if key in ADDITIVE_FEES:
+            if not _is_zero_rate(value):
+                raise PriceSheetError(f"{model}: {what} lists a {key!r} fee of {value!r}; the row does not price that "
+                                      "fee, so only a zero rate is accepted for it")
+            continue
+        raise PriceSheetError(f"{model}: {what} lists {key!r} = {value!r}, a price or condition this reader does not "
+                              "know; it is refused whatever its value")
 
 
 def _check_cache_reads(row: dict, prices: dict, model: str) -> None:
@@ -302,9 +314,11 @@ def _apply_overrides(row: dict, overrides, model: str) -> None:
                                   "cache-write price, so that window's write rate is not known")
         for k, rate in charged.items():
             dearest[k] = max(dearest[k], rate)
-    if raising and "long_context" in row:
-        raise PriceSheetError(f"{model}: a time-of-day window raises a rate and the endpoint lists long-context "
-                              "pricing; how the two combine is not listed, so no row is the worst case")
+    if windows and "long_context" in row:
+        # which applies to a long prompt inside a window is not listed; a window below the base can still exceed the
+        # long-context rate, so no row bounds every prompt length
+        raise PriceSheetError(f"{model}: the endpoint lists a time-of-day window and long-context pricing; how the two "
+                              "combine is not listed, so no row is the worst case")
     if not windows:
         return
     if raising:
