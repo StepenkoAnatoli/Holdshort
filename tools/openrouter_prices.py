@@ -16,7 +16,8 @@ keeps exactly that provider's **standard** endpoint:
     object equal to the standard endpoint's (overrides included). Accepted
     siblings are listed in the row's `sibling_endpoints`;
   * the slug is the maker's (`comparison_manifest.openrouter_maker_slug`): the
-    model's namespace, except `x-ai`, whose endpoints are tagged `xai`;
+    model's namespace, except `x-ai`, whose endpoints are tagged `xai`; `xai` is
+    reserved for that and refused as a model namespace;
   * refused when the endpoint reports a quantization (fp8, fp4, int8, ...);
   * a `min_prompt_tokens` price override becomes the row's `long_context`; any
     other override (time of day) may only lower a rate, so the base row stays the
@@ -92,6 +93,8 @@ def row_from_endpoints(doc, model: str, slug: str) -> dict:
     siblings = [e for e in rows if type(e.get("tag")) is str and e["tag"].startswith(slug + "/")
                 and e.get("service_tier") is None]
     maker = cm.openrouter_maker_slug(match.group(1))
+    if maker is None:
+        raise PriceSheetError(f"{model}: {match.group(1)!r} is a reserved provider slug alias, not a model namespace")
     if slug != maker:
         raise PriceSheetError(f"{model}: slug {slug!r} is not {maker!r}, the provider slug of the model's maker")
     if not standard:

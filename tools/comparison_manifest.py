@@ -64,6 +64,7 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 try:
     import comparison_packet as cp
@@ -116,7 +117,8 @@ OPENROUTER_ROUTER_NAMESPACES = ("openrouter",)
 # A maker whose OpenRouter provider slug is not its model namespace. The first-party rule is unchanged: the route
 # pins this exact slug for this namespace and no other. xAI lists its models as `x-ai/...` and its own endpoints as
 # `xai` (`GET /api/v1/models/x-ai/grok-4.20/endpoints`, read 2026-12-06: tags `xai`, `xai/zdr` and two priority
-# tiers, every endpoint named `xAI | x-ai/grok-4.20-20260309`). Every other namespace is its own slug.
+# tiers, every endpoint named `xAI | x-ai/grok-4.20-20260309`). Every other namespace is its own slug. A mapped slug
+# that is not itself a key is reserved: it is no model namespace, so `xai/...` refuses at any slug.
 OPENROUTER_MAKER_SLUGS = {"x-ai": "xai"}
 MAX_OBSERVED_MODELS = 2
 
@@ -272,10 +274,13 @@ def guard_price_rows(doc: dict, root: Path) -> None:
                 "priced for another model would reserve the wrong worst case")
 
 
-def openrouter_maker_slug(namespace: str) -> str:
+def openrouter_maker_slug(namespace: str) -> Optional[str]:
     """The base provider slug of the maker of a model in `namespace`: the namespace itself, unless the maker is listed
-    under another slug (OPENROUTER_MAKER_SLUGS)."""
-    return OPENROUTER_MAKER_SLUGS.get(namespace, namespace)
+    under another slug (OPENROUTER_MAKER_SLUGS). None for a reserved alias (a mapped slug that is not itself a mapped
+    namespace, such as `xai`): it is no model namespace, and callers refuse it."""
+    if namespace in OPENROUTER_MAKER_SLUGS:
+        return OPENROUTER_MAKER_SLUGS[namespace]
+    return None if namespace in OPENROUTER_MAKER_SLUGS.values() else namespace
 
 
 def guard_openrouter_route(profile: dict) -> None:
@@ -295,6 +300,9 @@ def guard_openrouter_route(profile: dict) -> None:
                 "segment such as openai/flex or deepseek/fp8)")
     namespace = match.group(1)
     maker = openrouter_maker_slug(namespace)
+    if maker is None:
+        _refuse(f"profile {pid}: {namespace!r} is a reserved provider slug alias, not a model namespace; it pins only "
+                f"the namespace {next(k for k, v in OPENROUTER_MAKER_SLUGS.items() if v == namespace)!r}")
     if slug != maker:
         named = f"the model's namespace {namespace!r}" if maker == namespace else \
             f"{maker!r}, the provider slug of the maker of namespace {namespace!r}"

@@ -10,7 +10,7 @@ records a live test qualifies are written to a temporary folder. What this pins:
     party: `openai` for GPT, `deepseek` for DeepSeek, `xai` for `x-ai/...`), a
     base slug with no variant, region or tier; its price row names the same slug,
     provider and dated endpoint model;
-  * the request: the pinned endpoint, the OpenAI Responses key set plus
+  * the request: the pinned provider, the OpenAI Responses key set plus
     `provider: {only: [slug], allow_fallbacks: false, require_parameters: true,
     data_collection: "deny"}` (and `zdr: true` for a private task set), the
     router-metadata header on and OpenRouter's response cache off;
@@ -183,8 +183,16 @@ class OpenRouterManifest(Temp):
             with self.assertRaisesRegex(cm.ManifestError, "price row"):
                 build(self, profiles=[grok_profile()], sheet=sheet)
         self.assertEqual(cm.openrouter_maker_slug("x-ai"), "xai")
-        self.assertEqual([cm.openrouter_maker_slug(n) for n in ("openai", "deepseek", "xai")],
-                         ["openai", "deepseek", "xai"])
+        self.assertEqual([cm.openrouter_maker_slug(n) for n in ("openai", "deepseek")], ["openai", "deepseek"])
+        self.assertIsNone(cm.openrouter_maker_slug("xai"))
+
+    def test_a_reserved_slug_alias_is_no_model_namespace(self):
+        """`xai` is the slug of `x-ai/...` only: a model id in the `xai` namespace refuses, at its own slug or any
+        other, so the alias cannot pin a model the maker map does not name (GPT review of #194, F1)."""
+        for slug in ("xai", "x-ai"):
+            route = {"only": slug, "provider_name": "xAI", "observed_models": ["xai/grok-4.20"]}
+            self.refuses(or_profile("or-grok", "xai/grok-4.20", route, settings={"max_output_tokens": 2000}),
+                         "reserved")
 
     def test_a_variant_region_or_tier_slug_refuses(self):
         for slug in ("openai/flex", "openai/fast", "deepseek/fp8", "google-vertex/global", "OpenAI", ""):
@@ -288,6 +296,13 @@ class OpenRouterRequest(Temp):
                 ct.openrouter_transport("x-ai/grok-4.20", {"max_output_tokens": 10}, route, key="k", timeout_s=5,
                                         opener=base.NoNetwork())
             self.assertEqual(caught.exception.reason, "route")
+        # the reserved alias as a model namespace (GPT review of #194, F1): refused before anything is sent
+        route = {"only": "xai", "provider_name": "xAI", "observed_models": ["xai/grok-4.20"]}
+        with self.assertRaises(ct.TransportFailure) as caught:
+            ct.openrouter_transport("xai/grok-4.20", {"max_output_tokens": 10}, route, key="k", timeout_s=5,
+                                    opener=base.NoNetwork())
+        self.assertEqual(caught.exception.reason, "route")
+        self.assertIn("reserved", str(caught.exception))
 
     def test_an_undeclared_setting_or_bad_route_refuses_before_sending(self):
         with self.assertRaises(ct.TransportFailure) as caught:
@@ -581,6 +596,16 @@ class PriceSheet(unittest.TestCase):
         self.assertEqual(row["sibling_endpoints"], ["xai/zdr"])
         with self.assertRaisesRegex(op.PriceSheetError, "provider slug of the model's maker"):
             op.row_from_endpoints(doc, "x-ai/grok-4.20", "x-ai")
+
+    def test_a_reserved_slug_alias_prices_no_model_namespace(self):
+        """A listing for `xai/grok-4.20` priced at `xai` refuses: `xai` is reserved for `x-ai/...` (GPT review of #194,
+        F1). The fixture is synthetic; it does not claim OpenRouter serves such an id."""
+        doc = xai_endpoints_doc()
+        doc["data"]["id"] = "xai/grok-4.20"
+        for endpoint in doc["data"]["endpoints"]:
+            endpoint["name"] = "xAI | xai/grok-4.20-20260309"
+        with self.assertRaisesRegex(op.PriceSheetError, "reserved"):
+            op.row_from_endpoints(doc, "xai/grok-4.20", "xai")
 
     def test_a_sibling_is_accepted_only_when_one_row_prices_it(self):
         row = op.row_from_endpoints(endpoints_doc(extra=[endpoint("openai/eu", "OpenAI", "openai/gpt-6-luna-20260922")]),

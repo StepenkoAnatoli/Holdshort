@@ -217,12 +217,16 @@ the transport):
   the model's namespace, except for xAI, whose models are `x-ai/...` and whose
   endpoints are tagged `xai` (`comparison_manifest.OPENROUTER_MAKER_SLUGS`);
   `x-ai/grok-4.20` therefore pins `xai`, and `xai` is accepted for no other
-  namespace. A base slug never matches the maker's tier endpoints
+  namespace; `xai` is reserved as that alias, so a model id in an `xai/...`
+  namespace refuses (route, transport and price sheet). A base slug never matches the maker's tier endpoints
   (`openai/flex`, `openai/fast`, `xai/priority`, `.../ultrafast`), and a slug
   with a `/` segment refuses. A base slug does reach the maker's non-tier
   variants (`xai/zdr`): the price sheet accepts one only when it is the same
   provider and model, unquantized, at a `pricing` object equal to the standard
-  endpoint's, and lists it in the row's `sibling_endpoints`;
+  endpoint's, and lists it in the row's `sibling_endpoints`. The request pins
+  the provider and its standard tier, not one endpoint: OpenRouter may serve it
+  from the standard endpoint or such a sibling, and the response's router
+  metadata names the provider, not which of its endpoints served;
 - `route.observed_models` is the requested id and the endpoint's dated id
   (`openai/gpt-6-luna-20260922`), both in the model's namespace (`x-ai/...`
   for Grok, not the `xai` slug); the dated id must be the price row's
