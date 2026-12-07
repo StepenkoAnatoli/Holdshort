@@ -21,6 +21,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -105,19 +106,60 @@ def _bounded_int(text: str) -> int:
     return int(text)
 
 
+def _read_bounded(path: Path, what: str, max_bytes: int, size: int) -> bytes:
+    """At most max_bytes + 1 bytes of the regular file at path, as route.load_host_policy reads the policy: the
+    path may have been replaced since stat() (by a FIFO, whose open() would wait for a writer: O_NONBLOCK), so the
+    descriptor's own fstat() decides, and stat()'s size may be stale or understated (procfs reports 0)."""
+    fd, quiet = -1, True  # quiet: a failing close is ignored unless the read completed within the bound
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise BriefError(f"{what} is not a regular file: {path}")
+        chunks, left = [], max_bytes + 1
+        while left:
+            chunk = os.read(fd, left)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        raw = b"".join(chunks)
+        if len(raw) > max_bytes:
+            raise BriefError(f"{what} exceeds {max_bytes} bytes: {path} (more than {max_bytes} bytes read; "
+                             f"its size was given as {size})")
+        quiet = False
+        return raw
+    except BlockingIOError:
+        raise BriefError(f"{what} unreadable: {path}: the open or read would block") from None
+    finally:
+        if fd >= 0:
+            if quiet:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            else:
+                os.close(fd)  # after a full read a failing close is reported (unreadable), as for the policy
+
+
 def load_json_bounded(path: Path, what: str, max_bytes: int):
     """Read a JSON object with a size cap, strict UTF-8, no duplicate keys, bounded depth."""
-    try:  # is_file() re-raises OSErrors other than ENOENT/ENOTDIR/EBADF/ELOOP (ENAMETOOLONG, EACCES on a parent)
-        if not path.is_file():  # a directory or FIFO exists: say so rather than "missing"
-            raise BriefError(f"{what} {'is not a regular file' if path.exists() else 'missing'}: {path}")
-        size = path.stat().st_size
-        if size > max_bytes:
-            raise BriefError(f"{what} exceeds {max_bytes} bytes: {path} ({size} bytes)")
-        # read at most max_bytes + 1 from the open file: the file may have grown since stat() (as route.py's policy read)
-        with path.open("rb") as fh:
-            raw = fh.read(max_bytes + 1)
-        if len(raw) > max_bytes:
-            raise BriefError(f"{what} exceeds {max_bytes} bytes: {path} (it grew after it was measured)")
+    # One stat(), not Path.is_file()/exists(): on 3.10-3.13 those return False for ENOENT/ENOTDIR/EBADF/ELOOP and
+    # raise other OSErrors (ENAMETOOLONG), and from 3.14 return False for every OSError, so one unreadable path
+    # (a symlink loop) would be "missing" on one Python and a traceback or "unreadable" on another (as route.py)
+    try:
+        st = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        raise BriefError(f"{what} missing: {path}") from None
+    except OSError as exc:
+        raise BriefError(f"{what} unreadable: {path}: {exc}") from None
+    except ValueError:  # an embedded NUL
+        raise BriefError(f"{what} missing: {path}") from None
+    if not stat.S_ISREG(st.st_mode):  # it exists: a directory, a FIFO, a device, a socket
+        raise BriefError(f"{what} is not a regular file: {path}")
+    if st.st_size > max_bytes:
+        raise BriefError(f"{what} exceeds {max_bytes} bytes: {path} ({st.st_size} bytes)")
+    try:
+        raw = _read_bounded(path, what, max_bytes, st.st_size)
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_int=_bounded_int)
     except BriefError as exc:
         if str(exc).startswith("integer literal"):

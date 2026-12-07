@@ -1459,45 +1459,48 @@ class BreakTest742(Dispatch):
         return data
 
     def test_k5b_the_loader_reads_at_most_its_bound_plus_one_byte(self):
-        # GPT on 742a375 (P3): test_k5 would pass with an unbounded read() checked afterwards
+        # GPT on 742a375 (P3), and on bfd78ba (P3): count every byte the loader asks for and gets, across all its
+        # reads (os.read returns short chunks here), including files whose stat() size understates them (procfs
+        # reports 0), so the over-limit case reaches the read instead of stopping at the size check
+        import os
         from unittest import mock
         reads = []
-        real_open = Path.open
+        real_read, real_stat = os.read, Path.stat
 
-        class Recorder:
-            def __init__(self, fh):
-                self.fh = fh
+        def short_read(fd, n):
+            got = real_read(fd, min(n, 4096))
+            reads.append((n, len(got)))
+            return got
 
-            def read(self, n=-1):
-                reads.append(n)
-                if n is None or n < 0:
-                    raise AssertionError("an unbounded read()")
-                return self.fh.read(n)
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                self.fh.close()
-
-        def opener(self_, *a, **k):
-            return Recorder(real_open(self_, *a, **k))
+        def understated(self_, *a, **k):
+            st = real_stat(self_, *a, **k)
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 0,
+                                   int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
         cases = [("brief", BR.BRIEF_MAX_BYTES, read("brief-general.json")),
                  ("decision", BR.DECISION_MAX_BYTES, {"decision-sha256": "a" * 64})]
         for what, limit, base in cases:
             for multibyte in (False, True):
-                for size, ok in ((limit, True), (limit + 1, False)):
-                    with self.subTest(what=what, multibyte=multibyte, size=size):
-                        path = self.dir / f"{what}-{multibyte}-{size}.json"
-                        path.write_bytes(self.padded(base, size, multibyte))
-                        reads.clear()
-                        with mock.patch.object(Path, "open", opener):
-                            if ok:
-                                self.assertIn("pad", BR.load_json_bounded(path, what, limit))
-                            else:
-                                with self.assertRaises(BR.BriefError):
-                                    BR.load_json_bounded(path, what, limit)
-                        self.assertTrue(all(n == limit + 1 for n in reads) and (reads or not ok), reads)
+                for size, ok in ((limit, True), (limit + 1, False), (limit + 4097, False)):
+                    for stale in (False, True):
+                        if not ok and not stale:
+                            continue  # refused by the size check before any read (covered by test_k5)
+                        with self.subTest(what=what, multibyte=multibyte, size=size, stale=stale):
+                            path = self.dir / f"{what}-{multibyte}-{size}.json"
+                            if not path.exists():
+                                path.write_bytes(self.padded(base, size, multibyte))
+                            reads.clear()
+                            with mock.patch.object(os, "read", short_read), \
+                                    mock.patch.object(Path, "stat", understated if stale else real_stat):
+                                if ok:
+                                    self.assertIn("pad", BR.load_json_bounded(path, what, limit))
+                                else:
+                                    with self.assertRaisesRegex(BR.BriefError, f"more than {limit} bytes read"):
+                                        BR.load_json_bounded(path, what, limit)
+                            got = 0
+                            for asked, returned in reads:  # never asks for more than the bound has left
+                                self.assertLessEqual(asked, limit + 1 - got, reads[:3])
+                                got += returned
+                            self.assertEqual(got, size if ok else limit + 1)
 
     def test_k3b_the_sending_child_reports_a_refusal_when_brief_route_cannot_be_loaded(self):
         # GPT on 742a375 (P3): test_k3 covered only the parent; the child must refuse, escape and record it too
@@ -1649,6 +1652,43 @@ class GPTReviewBfd78ba(Dispatch):
         with contextlib.redirect_stdout(out):
             self.assertEqual(D.main(args), 3)
         self.assertIn("already used (replay refused)", out.getvalue())
+
+    def test_g2a_a_brief_replaced_by_a_fifo_after_the_check_is_refused_without_blocking(self):
+        import os
+        import threading
+        from unittest import mock
+        fifo = self.dir / "swapped.json"
+        os.mkfifo(fifo)
+        regular = self.fix / "brief-general.json"
+        real_stat = Path.stat
+
+        def checked_before_the_swap(self_, *a, **k):  # stat() saw a regular file; the open finds the FIFO
+            return real_stat(regular if self_ == fifo else self_, *a, **k)
+        result = {}
+
+        def load():
+            try:
+                BR.load_json_bounded(fifo, "brief", BR.BRIEF_MAX_BYTES)
+            except BR.BriefError as exc:
+                result["err"] = str(exc)
+        with mock.patch.object(Path, "stat", checked_before_the_swap):
+            t = threading.Thread(target=load, daemon=True)
+            t.start()
+            t.join(10)
+        if t.is_alive():  # release the blocked open before failing
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            self.fail("load_json_bounded blocked opening a FIFO")
+        self.assertIn("brief is not a regular file", result.get("err", ""))
+
+    def test_g2b_a_symlink_loop_is_unreadable_not_missing(self):
+        loop = self.dir / "loop.json"
+        loop.symlink_to(loop)
+        with self.assertRaisesRegex(BR.BriefError, "brief unreadable: .*loop.json"):
+            BR.load_json_bounded(loop, "brief", BR.BRIEF_MAX_BYTES)
+        p = self.route(loop)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("brief unreadable", p.stdout)
+        self.assertNotIn("brief missing", p.stdout)
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
