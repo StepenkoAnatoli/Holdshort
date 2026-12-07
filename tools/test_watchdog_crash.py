@@ -1592,8 +1592,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         /proc's NSpid for this process is its own pid alone (not another namespace's /proc), the proc mount on /proc
         has no hidepid option (which hides or locks other users' processes from this case), and every
         /proc/<pid>/status listed can be read (an LSM may refuse one). Where any of the three fails, or /proc itself
-        cannot be read (the status, the mount table or the listing refused), the session cannot be shown empty, an
-        unmet prerequisite: with
+        cannot be read (the status, the mount table or the listing refused), or the listing lacks the child's own
+        record (see live_members), the session cannot be shown empty, an unmet prerequisite: with
         hidepid=invisible or hidepid=noaccess, a setuid-root sleeper the control left (as uid 1000) ran on and B3
         passed (GPT's twentieth review). And an empty scan counts only when no pid was given out in this namespace
         while it ran (ns_last_pid unchanged), else /proc is read again: a process started during the scan, or onto a
@@ -1703,7 +1703,7 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 names = os.listdir("/proc")
             except OSError as e:
                 return [], f"/proc could not be listed ({e!r})"
-            found, unreadable = [], []
+            found, unreadable, own = [], [], False
             for name in names:
                 if name.isdigit():
                     try:
@@ -1749,9 +1749,20 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                     except (OSError, ValueError, IndexError, KeyError):  # refused, or no record: may be the session's
                         unreadable.append(int(name))
                         continue
+                    own = own or int(name) == sid
                     if live:
                         found.append(int(name))
-            return found, (f"/proc refused to show processes {unreadable[:10]}" if unreadable else None)
+            if unreadable:
+                return found, f"/proc refused to show processes {unreadable[:10]}"
+            # The child's own record is in every complete listing: it is not reaped until the scans are done. A
+            # listing without it is short: an outer policy that answered getdents64 with 0 (SECCOMP_RET_ERRNO with 0)
+            # made the listing empty without an error, the scan read as settled and empty, and B3 passed with a
+            # process left in the control's session (the break test of 4c109ee, H2). A policy that picks its answer
+            # per call (a seccomp user notifier) can still end a listing after the child's entry, or answer one record
+            # with ENOENT: as with one that makes up data, no check made of calls can rule that out
+            if not own:
+                return found, f"/proc did not show this case's unreaped child {sid}, so its listing is not complete"
+            return found, None
 
         with tempfile.TemporaryFile() as child_out, tempfile.TemporaryFile() as child_err:
             child = subprocess.Popen(argv, stdout=child_out, stderr=child_err, start_new_session=True)
