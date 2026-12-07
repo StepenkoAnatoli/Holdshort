@@ -143,6 +143,35 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _file_sha(path: Path, what: str, limit: int) -> str:
+    """sha256 of the regular file at path, read as brief_route and route.py read it: O_NONBLOCK (a FIFO swapped in
+    does not block the open), the descriptor's own fstat(), and never more than limit + 1 bytes. Anything else is
+    an OSError, which both callers turn into a refusal (GPT on 9d89e01: these reads were unbounded)."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{what} is not a regular file: {path}")
+        digest, left = hashlib.sha256(), limit + 1
+        while left:
+            chunk = os.read(fd, min(left, 1 << 16))
+            if not chunk:
+                break
+            digest.update(chunk)
+            left -= len(chunk)
+        if not left:
+            raise OSError(f"{what} exceeds {limit} bytes: {path}")
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def _file_shas(args) -> tuple[str, str]:
+    """The brief's and the policy's file hashes, each within its loader's bound."""
+    route, br = _load("grok_route", "route.py"), _load("grok_brief_route", "brief_route.py")
+    return (_file_sha(args.brief, "brief", br.BRIEF_MAX_BYTES),
+            _file_sha(args.policy, "policy", route.POLICY_MAX_BYTES))
+
+
 def _canon(obj) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
@@ -295,6 +324,7 @@ def _private_dir_problem(d: Path):
 def issue(args, dec: dict, body: dict, price=None) -> Path:
     """Create the private directory, the hashed hand-off files and an issued, single-use authorization.
     Called only after the decision hash was reserved in the ledger."""
+    brief_sha, policy_sha = _file_shas(args)  # first: a refused read leaves no private directory behind
     args.state_dir.mkdir(parents=True, exist_ok=True)
     nonce = secrets.token_hex(16)
     priv = args.state_dir / f"dispatch-{nonce}"
@@ -306,7 +336,7 @@ def issue(args, dec: dict, body: dict, price=None) -> Path:
            "created-at": datetime.now(timezone.utc).timestamp(), "ttl-s": AUTH_TTL_S,
            "base-url": args.base_url, "brief": str(args.brief.resolve()), "policy": str(args.policy.resolve()),
            "decision": str(args.decision.resolve()), "ledger": str(args.ledger.resolve()),
-           "brief-file-sha256": _sha(args.brief.read_bytes()), "policy-file-sha256": _sha(args.policy.read_bytes()),
+           "brief-file-sha256": brief_sha, "policy-file-sha256": policy_sha,
            "decision-sha256": dec["decision-sha256"], "payload-sha256": _sha(payload_bytes)}
     auth_bytes = _canon(doc)
     _write_private(priv / "auth.json", auth_bytes)
@@ -350,7 +380,7 @@ def child_verify(auth_path: Path):
             return (*none, "authorization expired")
         args = argparse.Namespace(base_url=auth["base-url"], brief=Path(auth["brief"]), policy=Path(auth["policy"]),
                                   decision=Path(auth["decision"]), ledger=ledger)
-        if _sha(args.brief.read_bytes()) != auth["brief-file-sha256"] or _sha(args.policy.read_bytes()) != auth["policy-file-sha256"]:
+        if _file_shas(args) != (auth["brief-file-sha256"], auth["policy-file-sha256"]):
             return (*none, "brief or policy changed after the parent verified them")
         # Gates 1-5 again at the real time, same profile, immediately before the send (gates.md binding item 3)
         brief, dec, why = verify(args, child=True)
@@ -454,7 +484,9 @@ def main(argv=None) -> int:
         brief, dec, why = verify(args)
         if why is None and not _reserve(args.ledger, dec["decision-sha256"]):
             why = f"decision {dec['decision-sha256']} was already used (replay refused)"
-        route = _load("grok_route", "route.py") if why is None else None
+        if why is None:  # after the reservation: a failure here refuses and the hash stays used
+            route = _load("grok_route", "route.py")
+            auth = issue(args, dec, payload_for(brief, dec))
     except OSError as exc:
         why = f"{type(exc).__name__}: {exc}"
     if why is not None:
@@ -462,7 +494,6 @@ def main(argv=None) -> int:
         print("No request sent; no process started.")
         return REFUSED
 
-    auth = issue(args, dec, payload_for(brief, dec))
     print(shown(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} (MOCK only)"),
           flush=True)
     rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(auth)],

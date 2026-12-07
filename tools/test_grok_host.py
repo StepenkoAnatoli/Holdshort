@@ -1807,6 +1807,84 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
                 self.assertIn(expect, err)
                 self.assertIn(expect, json.loads((auth.parent / "child-refusal.json").read_text())["refused-in-child"])
 
+    def swap_after_reservation(self, D, brief: Path, swap):
+        """Run the parent; right after it reserves the decision hash, swap(brief) replaces the brief file."""
+        import contextlib
+        import io
+        import threading
+        from unittest import mock
+        real = D._reserve
+
+        def reserve_then_swap(ledger, h):
+            ok = real(ledger, h)
+            swap(brief)
+            return ok
+        out, box = io.StringIO(), {}
+
+        def go():
+            with mock.patch.object(D, "_reserve", reserve_then_swap), contextlib.redirect_stdout(out):
+                box["rc"] = D.main(self.dispatch_args(brief))
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        t.join(20)
+        if t.is_alive():  # release a blocked FIFO open before failing
+            import os
+            os.close(os.open(brief, os.O_WRONLY | os.O_NONBLOCK))
+            self.fail("dispatch blocked reading the brief")
+        return box.get("rc"), out.getvalue()
+
+    def test_f2a_the_parent_hashes_the_brief_within_its_bound_and_refuses_otherwise(self):
+        import os
+
+        def to_fifo(path):
+            path.unlink()
+            os.mkfifo(path)
+
+        def oversized(path):
+            path.write_bytes(b" " * (BR.BRIEF_MAX_BYTES + 1))
+        for label, swap, expect in (("fifo", to_fifo, "brief is not a regular file"),
+                                    ("oversized", oversized, f"brief exceeds {BR.BRIEF_MAX_BYTES} bytes")):
+            with self.subTest(label):
+                D = _load(DISPATCH, f"grok_dispatch_gpt_9d8_f2a_{label}")
+                b = json.loads((self.fix / "brief-general.json").read_text())
+                b["objective"] += f" (f2a-{label})"
+                brief = self.write(f"f2a-{label}.json", b)
+                h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
+                rc, out = self.swap_after_reservation(D, brief, swap)
+                self.assertEqual(rc, 3, out)
+                self.assertIn(f"REFUSED: OSError: {expect}", out)
+                self.assertNotIn("Dispatching", out)
+                self.assertEqual(list((self.dir / "st").glob("dispatch-*")), [])  # nothing issued, nothing left
+                self.assertIn(h, self.ledger.read_text(encoding="utf-8"))  # reserved before: stays used
+
+    def test_f2b_the_sending_child_hashes_brief_and_policy_within_their_bounds(self):
+        import os
+
+        def brief_to_fifo(brief, policy):
+            brief.unlink()
+            os.mkfifo(brief)
+
+        def policy_oversized(brief, policy):
+            policy.write_bytes(b" " * (1024 * 1024 + 1))  # route.POLICY_MAX_BYTES + 1
+        for label, swap, expect in (("brief-fifo", brief_to_fifo, "brief is not a regular file"),
+                                    ("policy-oversized", policy_oversized, "policy exceeds 1048576 bytes")):
+            with self.subTest(label):
+                D, argv, auth, brief = self.captured_child(f"f2b-{label}")
+                policy = Path(json.loads(auth.read_text())["policy"])
+                saved = policy.read_bytes()
+                try:
+                    swap(brief, policy)
+                    t, rc, err = self.run_child(D, argv)
+                    if t.is_alive():
+                        os.close(os.open(brief, os.O_WRONLY | os.O_NONBLOCK))
+                        self.fail("the child blocked reading the brief")
+                finally:
+                    policy.write_bytes(saved)
+                self.assertEqual(rc, 3, err)
+                self.assertIn(expect, err)
+                self.assertIn(expect, json.loads((auth.parent / "child-refusal.json").read_text())["refused-in-child"])
+                self.assertFalse((auth.parent / "response.json").exists())
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
