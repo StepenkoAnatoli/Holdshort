@@ -14,16 +14,66 @@ opt-in OpenRouter real mode described below.
 - **Real mode (opt-in, OpenRouter only).** `dispatch.py --real-openrouter` sends one
   chat completion to `https://openrouter.ai/api/v1` (no other real host is
   accepted), routed to xAI's own endpoints only (`provider.only: ["xai"]`, no
-  fallbacks). It needs a policy with `"FAKE": false` exactly (missing, null,
+  fallbacks). Every request sends `plugins: [{"id": "web", "enabled": false}]`,
+  so an account or organization default cannot add a web search the
+  reservation does not cover; an admin's "Prevent overrides" setting on the
+  web plugin would defeat this. Other default plugins are not overridden: the
+  Alignment plugin (beta) can add instruction tokens and billed retries, and
+  OpenRouter does not document disabling it per request (an unknown field in
+  its entry is a 400). So before a live run, check that no plugin is enabled
+  by default at openrouter.ai/settings/plugins (owner check). A model slug with a variant suffix (`:online`,
+  `:nitro`, any `:`) is refused. It needs a policy with `"FAKE": false` exactly (missing, null,
   true or a string is refused) whose authorization names destinations
   `openrouter` and `xai`, and `OPENROUTER_API_KEY` in the environment (read in
-  Python only, never printed or logged; request logs say `Bearer [REDACTED]`).
+  Python only, never printed or logged; request logs say `Bearer [REDACTED]`,
+  the exact key is removed from the request body before it is logged,
+  and an error body that echoes the key or a bearer token is redacted before it
+  reaches the ledger, the log or the response file; the exact key is also removed
+  from a successful reply before it is returned or written).
   The watchdog `--timeout` defaults to, and
-  must be at least, 330 s (`chat()` waits up to 300 s for a reply). Redirects are
+  must be at least, 330 s (`chat()` waits up to 300 s for a reply; that is one
+  deadline for the whole call, counted from the sending child's start, so its
+  verification, the spend-ledger lock wait and the request-log write use it up
+  too. The deadline is checked before the log is opened, before the ledger is
+  locked (a free lock past the deadline is not taken), after the pre-send log
+  line (written by a worker given only the time left) and after the request is
+  built; the network then gets the absolute deadline, not a fresh timeout.
+  After the waits, if time is left, the child re-runs Gates 1-5, the decision
+  and the authorization's lifetime, in a worker given only the time left; only
+  an explicit result passes (a worker that ends without one, fails or cannot
+  start refuses). A failure, a recheck that does not finish or an exhausted
+  deadline releases the reservation, sends nothing and is a child refusal
+  (exit 3), not a budget refusal (exit 6). Only a recheck that returns `None`
+  passes; any other result refuses. Any other failure between the
+  reservation and the send (building the log line or the request, a missing
+  key, the timer), of any type, releases the reservation the same way: one
+  guard owns that release, and it releases before formatting anything about
+  the failure. The release waits for
+  the ledger until 15 s past the deadline at most, an absolute ceiling inside
+  the watchdog's 30 s margin; if it cannot be recorded, the refusal names the
+  reservation's call id and says it stays charged at its worst case (fail
+  closed), and that the spend ledger may be inconsistent if the release was
+  partly written (every later read then refuses until it is repaired). A
+  reservation that cannot be written refuses with a ledger error, nothing
+  sent. A request log that is not a regular file (a FIFO, say) refuses at once
+  instead of blocking. A transport failure of any type settles the call at
+  its worst case. An abandoned log worker writes through its own duplicate of the
+  log's descriptor, so a late line can only land in the request log. A single local ledger write or fsync
+  that the kernel blocks cannot be interrupted from Python; the watchdog is the
+  backstop there, and the reservation then stays charged; connection set-up is included, not per socket read:
+  a DNS lookup or TCP connect still running at the deadline is abandoned and
+  its socket closed unused, and at 300 s the call's connections are shut down
+  (through a duplicate of each descriptor, so this reaches the TLS socket too),
+  and the deadline is checked again after connecting and before every send, so
+  a late timer cannot let the POST start: nothing is sent after the deadline, a reply dripped slowly cannot outlast
+  the watchdog, and the call settles at its worst case. A body shorter than
+  its `Content-Length`, or larger than 16 MiB, is a transport failure and
+  settles at the worst case, never as a complete reply). Redirects are
   never followed (the key stays on openrouter.ai). Every mock-mode check still applies. In
   addition, `max_tokens` is set so the worst case fits the decision's
   reservation, and the call is refused when that worst case plus the user's
-  spend ledger (below) would pass `allowances.stop-at-usd`. That limit can never exceed
+  spend ledger (below) would pass `allowances.stop-at-usd` (a limit rounds down to
+  whole microdollars; charges round up). That limit can never exceed
   `openrouter.py` `STOP_AT_USD` ($4.50) under `HARD_CAP_USD` ($5.00). The
   regression tests for real mode are offline: `tools/test_grok_openrouter.py`
   and `tools/test_grok_review_fixes.py` patch the transport, or the case is
@@ -38,15 +88,53 @@ opt-in OpenRouter real mode described below.
   default request log `requests.jsonl`). `<home>` comes from the password
   database, not `$HOME` or `$XDG_STATE_HOME`, so a changed environment cannot
   give the same user a second ledger; this works on Linux and macOS. The
-  directory is created 0700 and refused when it is a symlink, not owned by the
-  user, or open to group or others; the files are 0600 and never opened
-  through a symlink.
+  directory, and any missing parent it creates, is created 0700 whatever the
+  umask, and refused when it is a symlink, not owned by the
+  user, or open to group or others (its parent `holdshort/`, the state root
+  `~/.local/state`, `~/.local` and the home directory must be this user's and
+  not writable by group or others; the state root and `~/.local` must not be
+  symlinks); the files are 0600 and never opened
+  through a symlink. An existing ledger, head, lock, replay or request-log file
+  that group or others can read or write is refused (chmod 600 it).
+  The directory checks read mode bits only: on macOS an extended ACL that lets
+  another user write to an ancestor is not detected (known limit; Linux POSIX
+  ACLs show in the group bits and are caught).
   - `--spend-ledger` and `--ledger` may be left out in real mode. When given,
     each must resolve to that same file and must not be a symlink. A ledger
     file in the directory that is a symlink is refused too. The check runs
     before any request or process, in the parent and again in the child.
-  - `--request-log` defaults to `requests.jsonl` there and may be any path (it
-    carries no guarantee). The mock keeps a caller-chosen `--ledger` (required
+  - `--request-log` defaults to `requests.jsonl` there and may be any other path
+    (it carries no guarantee), except the spend ledger, its head or lock, or the
+    replay or authorization ledger or their locks, which are refused under any
+    name: another spelling, a symlink or a hard link (compared by device and
+    inode). The log is opened and checked before anything is reserved, and
+    both of a call's log lines go to that one checked descriptor: a log that
+    cannot be opened refuses with nothing sent or held, and a log line that
+    fails after the send never loses the reply.
+  - A ledger or filesystem failure (a full disk included) while settling after
+    the request has gone out is not a
+    refusal: the reply is kept, the reservation stays at its worst case, and
+    the dispatch is reported as not settled (exit 5). When the failure comes after the
+    ledger line was written (while updating `.head`), the ledger no longer
+    matches its head and every later reader fails closed until it is repaired
+    by hand; the error says so. A reply nested deeper than 64 levels, one
+    that cannot be re-serialised, one shorter than its `Content-Length`, one
+    whose chunked body was cut short, one over 16 MiB, or one completing after
+    the deadline is not kept and settles at the larger of the worst case and
+    its readable usage numbers, which are kept apart first. When the reply
+    cannot be decoded as a whole (an absurd integer, a body cut inside a later
+    field), its top-level `usage` object alone is read value by value, at the
+    top level only, so text inside the content is never taken for usage. The
+    body is read piece by piece, so a chunk cut short keeps the bytes that
+    arrived, also when a later read times out or the connection is reset.
+    Duplicate `usage` keys, or duplicate fields inside one, never lower the
+    evidence: of each field only valid values count (a finite cost within
+    $1,000,000, whole-number counts within 10^12, the details field only as an
+    object), and the highest valid one wins, so a malformed duplicate cannot
+    mask a valid one. The scan reads the same encodings the reply decoder
+    accepts (UTF-8 with or without a BOM, UTF-16, UTF-32). A 2xx reply other
+    than 200 is never a success, but its readable usage still counts; only a short string `id`, `model` and
+    `provider` from the reply go into the ledger. The mock keeps a caller-chosen `--ledger` (required
     there); it spends nothing.
   - `openrouter_run_policy.py` reads the same spend ledger for the allowance
     (`--spend-ledger` optional, and must be that file when given).
@@ -77,7 +165,11 @@ opt-in OpenRouter real mode described below.
     - it rebuilds the payload and requires it to match the authorized sha256;
     - it takes the price and stop-at from the policy, never from arguments.
   - **Money.** Amounts are integer microdollars (Decimal, rounded up).
-    - Worst cases assume prices 25% above the bound.
+    - Worst cases assume prices 25% above the bound. The bound covers every
+      price tier, the cache-read and cache-write input prices, the
+      internal-reasoning output price and any fixed per-request charge
+      (`pricing.request`), which is
+      also part of the worst case and of a token-priced settlement.
     - The policy's price snapshot must be under 24 h old, and a live price
       fetched just before dispatch must not exceed it. If either cannot be
       established, the dispatch is refused.
@@ -86,13 +178,19 @@ opt-in OpenRouter real mode described below.
       `system`/`user`/`assistant` messages are accepted.
   - **Spend ledger.** Entries are hash-chained, with a `.head` file. Truncation,
     edits or deletion make every reader fail closed (deleting both the ledger
-    and its head is not detectable: a fresh ledger starts; this is a same-user
-    tampering limit, out of reach of candidate code, which runs only in the
-    sandboxed executor). Each reservation is checked and appended in one
-    transaction under `fcntl.flock`; with no flock, real mode refuses. An
-    unsettled reservation left by an earlier process counts at its worst case;
-    two processes cannot jointly reserve past the stop-at; a settlement above
-    its reservation is recorded at the larger amount (tests `SpendGuard` A-E).
+    and its head, which starts a fresh ledger, or rolling both back to an
+    earlier consistent pair, is not detectable by code running as the same
+    user; this is a same-user tampering limit, out of reach of candidate code,
+    which runs only in the sandboxed executor). Each reservation is checked
+    and appended in one transaction under `fcntl.flock`; with no flock, real
+    mode refuses. An unsettled reservation left by an earlier process counts
+    at its worst case; two processes cannot jointly reserve past the stop-at;
+    a settlement above its reservation is recorded at the larger amount (tests
+    `SpendGuard` A-E). Every writer (`chat`, `reserve`, `settle`) refuses any
+    ledger but this user's one `spend_ledger_path()`, or a symlink to it,
+    before anything is created or sent. The ledger is UTF-8 with entries
+    ended by LF only: a reported name holding U+0085, U+2028 or U+2029 is
+    stored raw and read back unchanged.
   - **Provider-side limit (operator action).** The local ledger is not an
     external ceiling. Before a paid calibration the operator must set a
     spending limit on the OpenRouter key in the OpenRouter account; this repo
@@ -103,23 +201,143 @@ opt-in OpenRouter real mode described below.
     run records which applied (`provider-limit-check` in `run.json`).
   - **Settlement.**
     - Unsettled reservations count at their worst case.
-    - Missing, invalid or contradictory usage, any HTTP or transport error,
-      or a reply whose model or provider is not exactly the requested one,
+    - Any HTTP or transport error, and missing or wholly unreadable usage,
       settles at the worst case.
+    - A reply whose model or provider is not exactly the requested one, or
+      whose usage is only partly readable, settles at the larger of the worst
+      case and what its readable usage proves (a valid `usage.cost` alone, or
+      valid token counts alone, counts as proof; with one count unreadable,
+      each readable count still proves its own part: prompt, completion plus
+      reasoning, or reasoning alone). Absurd values (a cost above
+      $1,000,000 or a count above 10^12) prove nothing.
     - Otherwise the cost is the larger of `usage.cost` and tokens × price,
-      with reasoning tokens beyond `completion_tokens` added.
+      with reasoning tokens added on top of `completion_tokens` unless a
+      `total_tokens` of exactly prompt + completion proves they are inside it
+      (or they exceed it): with no total, or a total that includes reasoning,
+      the token count is the upper bound under either billing convention,
+      even when a lower `usage.cost` is reported.
+      A `total_tokens` that equals neither prompt + completion nor prompt +
+      completion + reasoning makes the usage incomplete.
+    - Tokens × price (plus any per-request charge) is computed exactly in
+      integers and rounded up to a whole microdollar.
     - A settlement above 2**53 - 1 microdollars (about $9.0e9, far above the
       hard cap) is recorded at that ceiling, so every amount the ledger holds
       fits a float and a JSON number; once one is recorded, no later
       reservation passes.
+    - The recorded spend can therefore pass the stop-at by one call when a
+      reply proves more than its worst case; every later reservation is then
+      refused.
+    - Open risk (owner decision): the worst case assumes `max_tokens` caps
+      reasoning plus visible output for xAI models through OpenRouter.
+      OpenRouter documents this for "most providers"; it is not yet confirmed
+      for xAI. A reply that used more is still settled at its full reported
+      cost, but that one call can pass its reservation. A profile's
+      `reasoning.max_tokens` at or above `max_tokens` is refused.
     - A wrong-identity HTTP 200 is not a successful dispatch; its content goes
       to `response-content.UNVERIFIED.txt`.
+    - A verified success is published as an immutable bundle in the attempt's
+      private `dispatch-<nonce>/` directory: `reply.txt` and
+      `reply.txt.binding.json` (the decision's hash, the attempt, the brief's
+      hash and the SHA-256 of exactly the bytes published). Both are written
+      and synced under new private temporary names, then linked to their
+      final names (never replacing one), and the directory is synced while
+      the reply still has its staged second name. Removing that staged name
+      is the commit: `apply_files.py` applies a single-linked reply only, so
+      before the commit nothing is applicable, whatever fails and even if the
+      publisher dies. After the commit nothing turns the publication into a
+      failure. The publisher also holds the attempt's `publish.lock`
+      exclusively from the first staged byte until the commit or the
+      rollback, and `apply_files.py` refuses while it is held. The lock file
+      is never removed or replaced; this assumes nothing else replaces it
+      (whoever can write the private attempt directory could), and that the
+      filesystem's `flock` is shared by every process that reads the bundle
+      (an NFS mount with local-only locks would not be). A dead publisher's
+      lock is released when every descriptor of it is closed, so a forked
+      child still holding one delays that. If anything fails before the
+      commit, only the names this report created are removed (a bundle
+      already published for the attempt is kept), the binding first; the
+      call is reported as not published (exit 9), and the reply stays in the
+      response record. A lock that cannot be opened or taken is reported the
+      same way; an error closing it never changes the outcome (a best-effort
+      note on stderr, which a failing stderr cannot turn into an error). If the binding itself cannot be removed, everything else is
+      left as it is: the reply keeps its staged second name, so
+      `apply_files.py` refuses it, and the message says exactly what is left.
+      The parent prints the
+      `apply_files.py` command for the bundle. Concurrent reports cannot
+      cross: nothing is bound under a shared name.
+    - `response-content.txt` in the state directory is a readable copy only;
+      it is never bound and never applied. As hygiene, each real dispatch
+      removes the shared content files once its arguments are parsed; a
+      content file that cannot be removed refuses the dispatch (exit 3).
+    - A record with an `error`, or a reply with an `error` object (even an
+      empty one) at the top level or on any choice (OpenRouter reports a
+      provider failure inside a 200 reply that way, next to partial content),
+      a reported
+      model or provider other than the decision's, or a choice without a
+      message object with string content is neither a success nor INCOMPLETE
+      (exit 5).
+    - A reply cut off at `max_tokens` (`finish_reason: "length"`) with a
+      message is INCOMPLETE, not UNVERIFIED: not a success (owner decision,
+      #192's convention, kept when this branch became #187's head). Its true
+      cost is settled as reported. The child records it and exits 0; its
+      content goes to `response-content.INCOMPLETE.txt` (never bound, never
+      applied), and the parent prints `INCOMPLETE: …` and exits 7. A mock
+      reply cut off the same way is INCOMPLETE too, if it holds a message with
+      string content and is marked MOCK (otherwise 5, or 4 when not MOCK).
+    - A success needs exactly one choice that finishes with `"stop"` and
+      holds a `message` object whose `content` is a string (an empty string
+      counts). A missing, null, non-string or unknown `finish_reason`, more
+      than one choice, a missing or non-object `message`, or missing, null or
+      non-string `content` is UNVERIFIED: its cost is settled, what content
+      there is goes to `response-content.UNVERIFIED.txt`, and it exits 5. The
+      mock prints `NOT a successful dispatch` and exits 5.
+    - The mock reply's `model` must equal the requested model; otherwise it is
+      `NOT a successful dispatch` (exit 5).
+    - **Exit codes.** The sending child exits 0 whenever it has recorded an
+      outcome: any reply, a transport error, or a budget refusal. A reply's
+      verdict therefore never counts as a failed watchdog attempt or spends a
+      repair. The parent decides only from that record, never from the
+      watchdog's exit code:
+      - 0: sent and verified;
+      - 3: refused;
+      - 4: reply unreadable, or not marked MOCK;
+      - 5: not verified (wrong model or provider, an unknown finish, an HTTP
+        or transport error), printed with the cost the ledger settled;
+      - 6: budget refusal;
+      - 7: INCOMPLETE;
+      - 8: the child left no record, or a real record that is malformed (a
+        field missing or of the wrong type, `settled` absent, a number that is
+        negative, not finite or too large, or nesting too deep to decode);
+      - 9: a verified, settled reply whose bundle could not be published
+        (the reply stays in the attempt's private `response.json`, which the
+        message names; normally nothing of the bundle is left, otherwise the
+        message says what is and that it is not applicable).
+    - **One `--state-dir` per task.** Before the decision is used, the parent
+      checks the watchdog state there with the watchdog's own validation, that
+      the directory is writable, and that the watchdog's lock can be taken. A
+      state directory of another task, a task the watchdog has stopped, an
+      interrupted attempt, a directory it cannot write, a lock another
+      dispatch holds, or a `watchdog-state.json.tmp` that is a symlink is
+      refused (exit 3) and the decision stays unused. A regular
+      `watchdog-state.json.tmp` can only be left by an interrupted save; it is
+      removed while the watchdog's lock is held.
   - **Exact task grants.** A policy grants specific tasks by default. A
     category-wide grant counts only with `"allow-category-grants": true` in
     the authorization scope.
   - **File writes.** `apply_files.py` writes through directory descriptors with
     `O_NOFOLLOW` at every component, so a symlink swapped in after the check
-    cannot redirect a write outside the workspace.
+    cannot redirect a write outside the workspace. Each file is written to a new
+    temporary file and renamed over the name, so a hard link to a file outside
+    the workspace is replaced, never written through. The workspace path is
+    resolved once and opened from `/` without following any symlink, so a
+    symlinked ancestor swapped after the check cannot redirect a write.
+    A header with no parsed block (unterminated, CRLF line ends), an END line
+    outside any block (some block was cut short and which one cannot be told,
+    so nothing at all is written), a path given twice (no copy is
+    written, counting every header, parsed or not) and a block that contains
+    another FILE header (an unterminated block that ran into the next file;
+    neither file is written) are listed as discarded, so the exit code is then
+    1.
 - **Real-run helpers (operator tools, not run by the regression gate):**
   - `openrouter_calibrate.py`: a small measured smoke calibration on the 66
     `public-smoke` tasks (labels `smoke-qualified` / `not-qualified` /
@@ -156,7 +374,8 @@ opt-in OpenRouter real mode described below.
     and `tools/test_calibration_tasks.py` / `tools/test_grading_sandbox.py`
     run in the regression gate. See `calibration-tasks/PROVENANCE.md`.
   - `openrouter_run_policy.py`: writes an untracked run policy outside the
-    repo. It holds live prices (the dearest xAI endpoint as the bound, with a
+    repo. It holds live prices (the dearest xAI endpoint as the bound, conditional
+    tiers such as long-context prices and any fixed per-request charge included, with a
     fetched-at stamp), profiles that get the category only when that
     calibration says `smoke-qualified` (`qualification-level` records it),
     authorization text supplied by the operator, and the remaining budget as
@@ -179,7 +398,16 @@ opt-in OpenRouter real mode described below.
       Once the operator adds the lead's own evidence, a cheap lead with a high
       `--direct-max-tokens` blocks delegation at Gate 5, because the adapter
       never dispatches direct.
-  - `apply_files.py`: writes returned files only inside permitted effects.
+  - `apply_files.py --brief B --decision D --state-dir S --attempt N`:
+    writes returned files only inside permitted effects, and only from
+    attempt `N`'s published bundle in `S`. The attempt's directory and files
+    are opened relative to `S` without following any link; the directory
+    must be this user's and private, the reply single-linked, every read
+    size-bounded, and the attempt's `publish.lock` free (taken shared; held
+    by an unfinished publication, it refuses). Decision `D` is the trusted record: its hash must be the
+    one the attempt's `auth.json` and binding name, its `brief-sha256` the
+    hash of `B` (parsed once, then used to apply), and the binding's digest
+    that of exactly the bytes read. Otherwise exit 3, nothing applied.
   - `run_checks.py`: runs the brief's `python3` acceptance checks under the
     watchdog, each inside the grader's bubblewrap sandbox (the workspace is
     the only writable path; no network, no `/proc`, cleared environment).
@@ -244,12 +472,14 @@ opt-in OpenRouter real mode described below.
   `blocked`, the result is advisory-only, and no profile is eligible. Nothing
   is dispatched. A `FirstFailingGate` reason line reports the first missing
   host input in gate order, as a presence check only (this skeleton still
-  does not apply Gates 1–5). Missing or unusable policy, or missing
-  authorization, is Gate 1; missing fingerprints after authorization is
-  Gate 2; with both present the first failing gate is Gate 3, because
-  without a task brief no acceptance contract or verification check is
-  defined before start (missing prices or allowances are still listed as
-  missing inputs, but Gate 4 is never reached). `HumanGate` is
+  does not apply Gates 1–5). A missing or unusable policy, or one with no
+  authorization, fails Gate 1, which is first. Otherwise the first failing
+  gate is reported as `not determined`: a present authorization or
+  fingerprint is not shown to be valid, so Gates 1–2 are not established.
+  The line still says which gate certainly fails (Gate 2 with no
+  fingerprints; otherwise Gate 3, because without a task brief no
+  acceptance contract or verification check is defined before start); the
+  missing inputs are listed under `Host policy:`. `HumanGate` is
   always `none` in this skeleton (it has no user-request provenance).
   `Isolation` is `none` because there is no task brief; a valid
   `isolation_lower_bound` is printed separately as `host isolation floor`.
@@ -263,7 +493,15 @@ opt-in OpenRouter real mode described below.
   (over 32 levels) `--policy` file is also `blocked` / advisory-only, and the
   process exits non-zero. So is one with a duplicate key, an integer over 4300
   digits (on every Python, including 3.10.0-3.10.6, which have no built-in
-  limit), or a lone surrogate escape such as `"\ud800"`.
+  limit), or a lone surrogate escape such as `"\ud800"`. At most 1 MiB + 1
+  byte is ever read, whatever the file's size was a moment earlier.
+- Policy text that is printed (host, profile ids, notes, reasons) is shown with
+  every non-printable character escaped (`\n`, `\x1b`, `\u2028`, ...) and the
+  backslash itself doubled, so a policy cannot start an output line of its
+  own or forge a decision field, and a literal `\n` in policy text never reads
+  like an escaped newline.
+- A bare boolean or number, or a blank string, counts as a missing input (an
+  `"authorization": false` is no authorization: Gate 1).
 
 - `python3 hosts/grok/route.py --policy tests/fixtures/grok-FAKE/policy-FAKE-full.json
   --brief tests/fixtures/grok-FAKE/brief-general.json --decision-out /tmp/d.json`
@@ -337,7 +575,19 @@ opt-in OpenRouter real mode described below.
   it after the gate walk. It is inside the bound decision, not beside it:
   `decision-sha256` covers exactly what the worker is given, and the
   dispatcher's comparison with a fresh decision refuses an edited Brief. The
-  Brief is validated before it is emitted (spec-v2 §14). The mock payload does
+  Brief is validated before it is emitted (spec-v2 §14).
+  Every brief-, policy- or reply-derived string that `route.py --brief` and
+  `dispatch.py` print (gate reasons, task, category, workspace, candidate
+  and profile ids, error and `REFUSED` text, child refusals, the mock's
+  reply) goes through `brief_route.shown()`. That function escapes every
+  non-printable character (newline, CR, NEL, U+2028/9, ESC and other
+  controls), so input cannot forge an output line or drive the terminal.
+  The printed Brief is ASCII JSON.
+  As in `route.py`, `shown()` also doubles a backslash, so a literal `\n`
+  never reads like an escaped newline. `dispatch.py` writes stdout and stderr
+  with `errors="backslashreplace"`, so a console that cannot encode a
+  character (cp1252) gets its escape instead of an error mid-output. Output
+  is flushed before the supervised child starts. The mock payload does
   not carry the Brief yet. Without `--brief` the output is
   unchanged.
 - `python3 hosts/grok/mock_xai.py --log mock.jsonl --port-file port`, then
@@ -361,7 +611,11 @@ opt-in OpenRouter real mode described below.
   the spend-ledger lock and reserving before it posts. A
   refusal there is written to `child-refusal.json`, never to the response
   file. The parent then prints `REFUSED in the sending child…` and exits 3;
-  nothing is sent or reserved, and the decision hash stays used. Every policy
+  nothing is sent or reserved, and the decision hash stays used. A budget or
+  ledger refusal from `chat()` in the child (another process reserved first)
+  is different: nothing is sent either, but the child records
+  `{"refused": …}` in its response file and exits 0, and the parent prints
+  `REFUSED in child (budget): …` and exits 6. Every policy
   load (route `--brief`, dispatch parent and child) goes through
   `route.load_host_policy`; a policy whose content cannot be hashed (a lone
   surrogate) blocks at Gate 1. Integer literals over 4300 digits are refused

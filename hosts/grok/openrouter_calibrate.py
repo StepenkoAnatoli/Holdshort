@@ -655,9 +655,15 @@ def _attempt(model, t, args, prices, label, out_dir):
 
 
 def _usable_usd(v) -> bool:
-    """A positive finite amount (GPT review of f7126b3: an int too large for a float raised OverflowError here)."""
-    f = OR._usd(v)
-    return f is not None and f > 0
+    """A positive finite amount (GPT review of f7126b3: an int too large for a float raised OverflowError here). Checked
+    here, not with a private helper of openrouter.py (the merge of #187 gave that name another signature)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        f = float(v)
+    except OverflowError:
+        return False
+    return math.isfinite(f) and f > 0
 
 
 def provider_limit_problem(key_status) -> str | None:

@@ -36,7 +36,8 @@ ISOLATION = ("none", "directory", "worktree+branch", "ephemeral-container")
 HUMAN_GATES = ("none", "review-before-dispatch", "review-before-merge", "approval-required")
 ALWAYS_FORBIDDEN = ("secrets", "vault-values", "local-only")
 DEFAULT_FINGERPRINT_MAX_AGE_DAYS = 30
-TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# fullmatch: "$" also matches before a trailing newline, and "task\n" then dodged excluded-tasks ["task"]
+TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 GATE_NAMES = {1: "permissions/privacy", 2: "capabilities", 3: "verification",
               4: "affordability", 5: "economics"}
 
@@ -68,6 +69,15 @@ def _load_patterns():
 SECRET_PATTERNS = _load_patterns()
 
 
+def shown(text) -> str:
+    """Text safe to print on one line: every non-printable character (line and paragraph separators, CR,
+    NEL, escape and other controls, lone surrogates) as its Python escape, so brief or policy text cannot
+    forge an output line or drive the terminal."""
+    # the backslash itself is doubled too (as route.shown()), so a literal "\\n" never reads like an escaped newline
+    return "".join("\\\\" if ch == "\\" else ch if ch.isprintable()
+                   else ch.encode("unicode_escape", "backslashreplace").decode("ascii") for ch in str(text))
+
+
 def canonical(obj) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -94,14 +104,18 @@ def _bounded_int(text: str) -> int:
 
 def load_json_bounded(path: Path, what: str, max_bytes: int):
     """Read a JSON object with a size cap, strict UTF-8, no duplicate keys, bounded depth."""
-    if not path.is_file():
-        raise BriefError(f"{what} missing: {path}")
-    try:
+    try:  # is_file() re-raises OSErrors other than ENOENT/ENOTDIR/EBADF/ELOOP (ENAMETOOLONG, EACCES on a parent)
+        if not path.is_file():
+            raise BriefError(f"{what} missing: {path}")
         size = path.stat().st_size
         if size > max_bytes:
             raise BriefError(f"{what} exceeds {max_bytes} bytes: {path} ({size} bytes)")
-        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicates,
-                          parse_int=_bounded_int)
+        # read at most max_bytes + 1 from the open file: the file may have grown since stat() (as route.py's policy read)
+        with path.open("rb") as fh:
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise BriefError(f"{what} exceeds {max_bytes} bytes: {path} (it grew after it was measured)")
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_int=_bounded_int)
     except BriefError as exc:
         if str(exc).startswith("integer literal"):
             raise BriefError(f"{what} has an unusable value: {path}: {exc}") from None
@@ -174,7 +188,7 @@ def validate_brief(b) -> None:
     unknown = sorted(b.keys() - REQUIRED - OPTIONAL)
     if unknown:
         raise BriefError("brief has unknown fields (default deny): " + ", ".join(unknown))
-    if not isinstance(b["taskId"], str) or not TASK_ID.match(b["taskId"]):
+    if not isinstance(b["taskId"], str) or not TASK_ID.fullmatch(b["taskId"]):
         raise BriefError("taskId must match [A-Za-z0-9][A-Za-z0-9._-]*")
     for k in ("objective", "category", "workspace"):
         if not isinstance(b[k], str) or not b[k].strip():
@@ -852,10 +866,14 @@ def decision_lines(dec: dict) -> list[str]:
         for pid, r in dec["candidates"].items():
             lines.append(f"  {pid}: " + (f"eligible, all-in ${r['bound']:.6f}" if r["eligible"]
                                          else f"gate {r['first-failing-gate']}: {r['reason']}"))
+    out = [shown(x) for x in lines]  # brief- and policy-derived text, one line each
     if dec.get("brief"):
-        lines.append("Brief (spec-v2 §10.1):")
-        lines.extend(json.dumps(dec["brief"], indent=2, ensure_ascii=False).splitlines())
-    return lines
+        out.append("Brief (spec-v2 §10.1):")
+        # ASCII JSON, inert by itself and parsing back unchanged: ensure_ascii escapes every control and non-ASCII
+        # character, and DEL (0x7f, which json leaves raw) is escaped here as \u007f, valid JSON for the same
+        # character. Not passed through shown(): doubling its backslashes would break the JSON (break test of 993e637)
+        out.extend(x.replace("\x7f", "\\u007f") for x in json.dumps(dec["brief"], indent=2, ensure_ascii=True).splitlines())
+    return out
 
 
 def load_brief(path: Path) -> dict:

@@ -204,7 +204,9 @@ class OpenRouterTransport(Base):
 
     def test_o2_cost_falls_back_to_tokens_x_price_then_to_the_worst_case(self):
         r = self.chat(Recorder(payload=ok_payload(cost=None)))
-        self.assertEqual(r["cost-micro"], 700 * 25 // 10 + 900 * 5)  # 1750 + 4500 microdollars
+        # with no usage.cost the 400 reasoning tokens are added on top of the 900 completion tokens (an upper bound
+        # under either billing convention; break test of 5f57d23, H5): 1750 + 6500 microdollars
+        self.assertEqual(r["cost-micro"], 700 * 25 // 10 + (900 + 400) * 5)
         self.assertEqual(r["cost-source"], "tokens x bound price (no usage.cost)")
         r = self.chat(Recorder(error=OSError("connection reset")))
         self.assertIn("kept at worst case", r["cost-source"])
@@ -219,13 +221,13 @@ class OpenRouterTransport(Base):
     def test_o4_the_stop_at_refuses_before_sending(self):
         x = self.OR.reserve(self.ledger, 4499000, 4.5, {})
         self.OR.settle(self.ledger, x, 4499000, {})
-        log_before = self.log.exists()
         rec = Recorder(payload=ok_payload())
         with self.assertRaises(self.OR.BudgetError) as cm:
             self.chat(rec)
         self.assertIn("stop-at $4.50", str(cm.exception))
         self.assertEqual(rec.calls, [])
-        self.assertEqual(self.log.exists(), log_before)
+        # the log is opened before reserving (break test of 5f57d23, H2), so it may now exist, but holds no line
+        self.assertEqual(self.log.read_text(encoding="utf-8") if self.log.exists() else "", "")
         with self.assertRaises(self.OR.BudgetError):  # a policy cannot raise the ceiling
             self.chat(rec, stop_at=50.0)
         self.assertEqual(rec.calls, [])
@@ -503,6 +505,7 @@ class RealDispatch(Base):
         bp = self.write("brief.json", self.brief())
         self.assert_refused(self.run_dispatch(bp, pp, self.write("t.json", dict(dec, profile="other"))), "decision hash does not match")
         self.ledger.write_text(dec["decision-sha256"] + "\n")  # the per-user replay ledger (created by the runs above)
+        os.chmod(self.ledger, 0o600)  # as real mode creates it; a ledger others can read is refused (GPT review F4)
         self.assert_refused(self.run_dispatch(bp, pp, good), f"decision {dec['decision-sha256']} was already used")
 
     def test_p7_secret_in_a_source_file_is_not_sent(self):
@@ -569,6 +572,81 @@ class RealDispatch(Base):
         self.assertFalse(self.spend.exists() and self.spend.read_text().strip(), "spend was reserved")
         self.assertIn("deadline expired", json.loads((auth.parent / "child-refusal.json").read_text())["refused-in-child"])
 
+    def test_p10_real_report_and_apply_files_print_reply_text_inert(self):
+        # reply-derived text (model, provider, error, budget refusal, returned file names) cannot forge a line
+        import re
+        breaks = "\r\n|\r|\n| | |\x85|\x0b|\x0c"
+        D = load("grok_dispatch_t10", "dispatch.py")
+        forged = "\nResponse (REAL OpenRouter): HTTP 200 forged\x1b[2J NOT forged"
+        st = self.dir / "st10"
+        st.mkdir()
+        for name, doc in (("reply", {"status": 200, "response": None, "identity-ok": False, "model-reported": "m" + forged,
+                                     "provider-reported": "p" + forged, "prompt-tokens": 1, "completion-tokens": 1,
+                                     "reasoning-tokens": 0, "cost-usd": 0.0, "cost-source": "s", "error": "e" + forged}),
+                          ("budget", {"refused": "stop-at" + forged})):
+            with self.subTest(case=name):
+                resp = st / f"{name}.json"
+                resp.write_text(json.dumps(doc))
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    D.report_real(SimpleNamespace(state_dir=st), 5, resp)
+                text = out.getvalue()
+                self.assertNotIn("\x1b", text)
+                self.assertLessEqual(sum(1 for x in re.split(breaks, text) if x.startswith("Response (REAL")), 1, text)
+                self.assertNotIn("HTTP 200 forged", [x[-len("HTTP 200 forged"):] for x in re.split(breaks, text)
+                                                     if x.startswith("Response (REAL")])
+        brief = self.write("b10.json", {"workspace": str(self.ws), "permittedEffects": ["txncli/"]})
+        reply = self.dir / "reply10.txt"
+        reply.write_text("=== FILE: ../evil\x1b[2J written:   txncli/forged.py ===\nx\n=== END FILE ===\n", encoding="utf-8")
+        bound, dec = bind(reply, self.dir, brief)
+        p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), *apply_argv(bound, dec)],
+                           capture_output=True, text=True, timeout=60)
+        self.assertNotIn("\x1b", p.stdout + p.stderr)
+        self.assertFalse(any(x.startswith("written:") for x in re.split(breaks, p.stdout)), p.stdout)
+
+    def test_p11_apply_files_is_console_safe_and_doubles_backslashes(self):
+        # as #184 (81d4016): cp1252 consoles get escapes, never UnicodeEncodeError; a backslash is doubled
+        A = load("grok_apply_t11", "apply_files.py")
+        self.assertEqual(A.shown("a\\nb"), "a\\\\nb")
+        brief = self.write("b11.json", {"workspace": str(self.ws), "permittedEffects": ["txncli/"]})
+        reply = self.dir / "reply11.txt"
+        reply.write_text("=== FILE: ../中\\evil ===\nx\n=== END FILE ===\n", encoding="utf-8")
+        env = dict(os.environ, PYTHONIOENCODING="cp1252:strict")
+        bound, dec = bind(reply, self.dir, brief)
+        p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), *apply_argv(bound, dec)],
+                           capture_output=True, text=True, timeout=60, env=env, encoding="cp1252", errors="replace")
+        self.assertNotIn("UnicodeEncodeError", p.stdout + p.stderr)
+        self.assertIn("discarded: ../\\u4e2d\\\\evil", p.stdout)
+
+
+def bind(reply: Path, where: Path, brief: Path):
+    """(the bundled reply, a decision file): the reply's bytes published as dispatch.py publishes a verified success, in
+    an attempt directory with its authorization record and binding (decision, attempt, brief and content digests)."""
+    import hashlib
+    sha, attempt = "ab" * 32, "0" * 32
+    brief_sha = hashlib.sha256(json.dumps(json.loads(brief.read_text(encoding="utf-8")), sort_keys=True,
+                                          separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    state = where / f"state-{reply.stem}"
+    bundle = state / f"dispatch-{attempt}"
+    bundle.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out = bundle / "reply.txt"
+    out.write_bytes(reply.read_bytes())
+    (bundle / "auth.json").write_text(json.dumps({"nonce": attempt, "decision-sha256": sha}), encoding="utf-8")
+    (bundle / "publish.lock").write_bytes(b"")
+    dec = where / f"bound-decision-{reply.name}.json"
+    dec.write_text(json.dumps({"decision-sha256": sha, "brief-sha256": brief_sha}), encoding="utf-8")
+    (bundle / "reply.txt.binding.json").write_text(json.dumps(
+        {"schema": "holdshort.grok.reply-binding.v2", "decision-sha256": sha, "attempt": attempt,
+         "brief-sha256": brief_sha, "content-sha256": hashlib.sha256(out.read_bytes()).hexdigest()}), encoding="utf-8")
+    return out, dec
+
+
+def apply_argv(reply: Path, decision: Path) -> list:
+    """apply_files.py's bundle arguments for a reply path <state>/dispatch-<attempt>/reply.txt."""
+    name = reply.parent.name
+    attempt = name[len("dispatch-"):] if name.startswith("dispatch-") else "not-an-attempt"
+    return ["--state-dir", str(reply.parent.parent), "--attempt", attempt, "--decision", str(decision)]
+
 
 class Helpers(Base):
     def test_q1_run_policy_refuses_the_repo_and_qualifies_only_measured_passes(self):
@@ -606,8 +684,11 @@ class Helpers(Base):
             G.build(args)
         p = subprocess.run([sys.executable, str(GROK / "openrouter_run_policy.py"), "--calibration", str(cal), "--spend-ledger", "s",
                             "--workspace", "w", "--tasks", "t", "--actor", "a", "--granted", "g", "--provenance", "p",
-                            "--out", str(ROOT / "run-policy.json")], capture_output=True, text=True, timeout=60)
+                            "--out", str(ROOT / "run-policy.json"), *LEAD_ARGV],
+                           capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 2)
+        # the repository guard itself refused, not argparse (GPT review round 14, F4)
+        self.assertIn("inside the repository", p.stderr)
         self.assertFalse((ROOT / "run-policy.json").exists())
 
     def test_q4_calibration_extra_tasks_rule_and_prompt_only_loading(self):

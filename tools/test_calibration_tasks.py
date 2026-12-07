@@ -1797,7 +1797,8 @@ class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
             responses = [e for e in map(json.loads, lines) if "response-status" in e]
             ledger = C.OR.spend_ledger_path()
             C.OR.spent_usd(ledger)   # the ledger still verifies
-            settled = [e for e in map(json.loads, ledger.read_text().splitlines()) if e["entry"] == "settle"]
+            # the ledger ends an entry with LF only (it writes U+0085, U+2028 and U+2029 raw): never splitlines()
+            settled = [e for e in map(json.loads, ledger.read_text().split("\n")[:-1]) if e["entry"] == "settle"]
         return rc, published, responses, settled
 
     def records(self, published):
@@ -1814,20 +1815,22 @@ class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
             "a list and an object": ({"prompt_tokens": [10], "completion_tokens": {"n": 5},
                                       "completion_tokens_details": {"reasoning_tokens": "2"}}, (None, None, None)),
             "huge": ({"prompt_tokens": 2 ** 53, "completion_tokens": 10 ** 30}, (None, None, None)),
-            "the largest kept": ({"prompt_tokens": 2 ** 53 - 1, "completion_tokens": 0}, (2 ** 53 - 1, 0, None)),
+            "the largest kept": ({"prompt_tokens": 10 ** 12, "completion_tokens": 0}, (10 ** 12, 0, None)),
+            "just above it": ({"prompt_tokens": 10 ** 12 + 1, "completion_tokens": 0}, (None, 0, None)),
             "missing": (None, (None, None, None)),
             "not an object": ("lots", (None, None, None)),
-            "a lone surrogate": ({"prompt_tokens": "\ud800", "completion_tokens": 5}, (None, 5, None)),
+            "a lone surrogate": ({"prompt_tokens": "\ud800", "completion_tokens": 5}, (None, None, None)),
         }
         for name, (usage, want) in cases.items():
             with self.subTest(usage=name):
                 rc, published, responses, settled = self.publish(self.body(usage))
                 self.assertIsNotNone(published, "results.json was not written")
                 recs = self.records(published)
-                if name in ("huge", "the largest kept"):
-                    # unchanged: settlement charges the reported tokens (never below them), so the budget stops the
-                    # run after the probe; the stopped run is still published. GPT review of 974a6b3 (P3): the
-                    # invalid probe (a provider error) makes it invalid-run, not the later budget stop
+                if name == "the largest kept":
+                    # settlement charges the reported tokens (never below them), so the budget stops the run after the
+                    # probe; the stopped run is still published. GPT review of 974a6b3 (P3): the invalid probe (a
+                    # provider error) makes it invalid-run, not the later budget stop. A count above 10**12 (#187's
+                    # MAX_TOKEN_COUNT) is not a measurement: it proves nothing and settles at the worst case
                     self.assertEqual((rc, published["label"], len(recs)), (2, "invalid-run", 1))
                     self.assertIn("incomplete run (budget exhausted)", published["reasons"])
                 else:
@@ -1837,8 +1840,9 @@ class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
                 self.assertEqual(published["tokens"], len(recs) * ((want[0] or 0) + (want[1] or 0)))
                 for e in settled:   # the ledger keeps the checked counts
                     self.assertEqual((e["prompt-tokens"], e["completion-tokens"], e["reasoning-tokens"]), want)
-                for e in responses:   # the private request log keeps them as sent
-                    self.assertEqual(e["response-meta"].get("usage"), usage)
+                for e in responses:   # the private request log keeps them as sent; a reply that cannot be written
+                    # as UTF-8 (a lone surrogate) is not kept at all (#187, break test of bfc09fa H1)
+                    self.assertEqual(e["response-meta"].get("usage"), None if name == "a lone surrogate" else usage)
         # any reply, not only a provider error: a text reply with a string counter is graded and published
         good = self.body({"prompt_tokens": "10", "completion_tokens": 5})
         good["choices"] = [{"message": {"content": "no code here"}, "finish_reason": "stop"}]
@@ -1849,8 +1853,7 @@ class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
 
     def test_g5_reported_names_are_published_as_text(self):
         cases = {   # name: (top-level fields as sent, model-reported and provider-reported recorded)
-            "a lone surrogate": ({"model": self.M + "\ud800", "provider": "xAI\udfff"},
-                                 (self.M + "\\ud800", "xAI\\udfff")),
+            "a lone surrogate": ({"model": self.M + "\ud800", "provider": "xAI\udfff"}, (None, None)),
             "not text": ({"model": 7, "provider": ["xAI"]}, (None, None)),
             "too long": ({"model": "m" * 1000}, ("m" * 200, "xAI")),
         }
@@ -1863,15 +1866,16 @@ class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
                     self.assertEqual((rec["model-reported"], rec["provider-reported"]), want)
                 for e in settled:
                     self.assertEqual((e["model-reported"], e["provider-reported"]), want)
-                for e in responses:
+                for e in responses:   # as sent; a reply that cannot be written as UTF-8 is not kept (#187)
                     for k, v in top.items():
-                        self.assertEqual(e["response-meta"][k], v)
+                        self.assertEqual(e["response-meta"].get(k), None if name == "a lone surrogate" else v)
 
     def test_g5_a_cost_too_large_for_a_float_settles_at_the_worst_case(self):
         rc, published, _r, settled = self.publish(self.body({"prompt_tokens": 10, "completion_tokens": 5,
                                                              "cost": 10 ** 400}))
         self.assertEqual((rc, published["label"]), (0, "invalid-run"))
-        self.assertEqual({e["cost-source"] for e in settled}, {"usage.cost invalid: kept at worst case"})
+        self.assertEqual({e["cost-source"] for e in settled},
+                         {"tokens x bound price (usage.cost invalid): kept at worst case"})
         self.assertEqual([e["cost-micro"] for e in settled], [e["worst-case-micro"] for e in settled])
 
     def test_g5_a_key_limit_too_large_for_a_float_is_refused_cleanly(self):
@@ -1892,66 +1896,78 @@ class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
         self.assertIn("provider error", C.probe_problems(published["headroom"]))
         self.assertTrue(all(e["cost-source"].startswith("HTTP 200 or unreadable reply") for e in settled))
 
-    HUGE = {   # GPT review of 974a6b3 (P2): settlements whose dollar value is out of a float's range, or whose
-        # microdollar amount has more digits than json writes (4300 on Python 3.11 and later)
+    HUGE = {   # GPT review of 974a6b3 (P2): usage values that made a settlement out of a float's dollar range, or
+        # with more digits than json writes (4300 on Python 3.11 and later). Since the merge of #187 a count above
+        # 10**12 or a usage.cost above $1e6 is not a measurement: it proves nothing
         "prompt tokens 10**400": {"prompt_tokens": 10 ** 400, "completion_tokens": 1},
         "4300-digit counts": {"prompt_tokens": 9 * 10 ** 4299, "completion_tokens": 9 * 10 ** 4299},
         "usage.cost near the float limit": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 1.7e308},
     }
 
-    def test_g6_a_settlement_too_large_for_a_dollar_float_is_published(self):
-        """GPT review of 974a6b3 (P2): settlement charged the reported tokens however large; a settlement whose
-        dollar value is beyond a float (or, on Python 3.11 and later, whose microdollar amount json cannot write) was
-        written to the ledger (or failed to be) and then stopped the run before results.json. It is settled at the
-        ceiling, still far above any stop, so the budget stops the run after the probe, which is published."""
-        OR = load("or_ceiling", GROK / "openrouter.py")
+    def test_g6_absurd_usage_values_settle_at_the_worst_case_and_are_published(self):
+        """GPT review of 974a6b3 (P2): a settlement charged absurd reported usage however large, and one beyond a
+        float's dollar range (or json's digit limit) stopped the run before results.json. Since the merge of #187 such
+        values prove nothing: each request settles at its worst case, the run goes on and is published."""
         for name, usage in self.HUGE.items():
             with self.subTest(usage=name):
                 rc, published, _r, settled = self.publish(self.body(usage))
                 self.assertIsNotNone(published, "results.json was not written")
-                self.assertEqual((rc, published["label"], len(self.records(published))), (2, "invalid-run", 1))
-                self.assertIn("stopped", self.results)
-                self.assertEqual([e["cost-micro"] for e in settled], [OR.SETTLE_CEILING_MICRO])
-                self.assertIn("ceiling", settled[0]["cost-source"])
-                self.assertEqual(published["headroom"]["cost-usd"], OR.SETTLE_CEILING_MICRO / OR.MICRO)
+                self.assertEqual((rc, published["label"], len(self.records(published))), (0, "invalid-run", 4))
+                self.assertEqual([e["cost-micro"] for e in settled], [e["worst-case-micro"] for e in settled])
+                self.assertTrue(all("kept at worst case" in e["cost-source"] for e in settled))
                 self.assertTrue(math.isfinite(self.results["spent-total-usd"]))
-                self.assertGreater(self.results["spent-total-usd"], OR.HARD_CAP_USD)
+                self.assertLessEqual(self.results["spent-total-usd"], 4.5)   # the stop
 
-    def test_g6_settlement_is_unchanged_below_the_ceiling_and_capped_above(self):
+    def test_g6_settlement_is_exact_below_the_ceiling_and_capped_above(self):
         OR = load("or_ceiling", GROK / "openrouter.py")
         price = {"input-per-mtok": 2.0, "output-per-mtok": 3.0}
-        def settle(usage):
-            return OR.settlement(200, {"usage": usage}, price, 77, 10, True)
-        self.assertGreater(OR.SETTLE_CEILING_MICRO, 10 ** 6 * OR.HARD_CAP_MICRO)   # far above any stop
+
+        def settle(usage, p=price, identity_ok=True):
+            return OR.settlement(200, {"usage": usage}, p, 77, 10, identity_ok)
+        top = OR.SETTLE_CEILING_MICRO
+        self.assertGreater(top, 10 ** 6 * OR.HARD_CAP_MICRO)   # far above any stop
         self.assertEqual(settle({"prompt_tokens": 10, "completion_tokens": 5}), (35, "tokens x bound price (no usage.cost)"))
         self.assertEqual(settle({"prompt_tokens": 10, "completion_tokens": 5, "cost": 1.0}), (10 ** 6, "usage.cost"))
-        top = OR.SETTLE_CEILING_MICRO   # 2 * (top - 3) // 2 + 3 == top: at the ceiling, unchanged
-        self.assertEqual(settle({"prompt_tokens": (top - 3) // 2, "completion_tokens": 1}),
+        # counts prove nothing above 10**12 and a usage.cost nothing above $1e6, so only an absurd price reaches the
+        # ceiling: top = 20394401 x 441650591 exactly
+        dear = {"input-per-mtok": 441650591.0, "output-per-mtok": 1.0}
+        self.assertEqual(settle({"prompt_tokens": 20394401, "completion_tokens": 0}, dear),
                          (top, "tokens x bound price (no usage.cost)"))
-        for usage in [*self.HUGE.values(), {"prompt_tokens": (top - 3) // 2 + 1, "completion_tokens": 1},
-                      {"prompt_tokens": top, "completion_tokens": 0},
-                      {"prompt_tokens": 0, "completion_tokens": 0, "cost": (top + 1) / OR.MICRO}]:
-            with self.subTest(usage=str(usage)[:60]):
-                cost, source = settle(usage)
+        huge_price = {"input-per-mtok": 1.7e308, "output-per-mtok": 1.7e308, "request-usd": 1e300}
+        for usage, p, identity_ok in (
+                ({"prompt_tokens": 20394402, "completion_tokens": 0}, dear, True),
+                ({"prompt_tokens": 10 ** 12, "completion_tokens": 10 ** 12,
+                  "completion_tokens_details": {"reasoning_tokens": 10 ** 12}}, huge_price, True),
+                ({"prompt_tokens": 10 ** 12, "completion_tokens": "x"}, dear, True),   # partly readable: still proof
+                ({"prompt_tokens": 1, "completion_tokens": 1}, huge_price, False)):     # another identity
+            with self.subTest(usage=str(usage)[:60], identity_ok=identity_ok):
+                cost, source = settle(usage, p, identity_ok)
                 self.assertEqual(cost, top)
-                self.assertIn("ceiling", source)
-        self.assertEqual(settle({"prompt_tokens": 1, "completion_tokens": 1, "cost": 10 ** 400}),
-                         (77, "usage.cost invalid: kept at worst case"))
-        # a count of about a million digits (only with Python's int digit limit off): the Decimal product overflowed
-        for usage in ({"prompt_tokens": 10 ** 1000000, "completion_tokens": 1},
-                      {"prompt_tokens": 1, "completion_tokens": 1, "completion_tokens_details": {"reasoning_tokens": 10 ** 1000000}}):
-            with self.subTest(usage="a million digits"):
-                self.assertEqual(settle(usage)[0], top)
-        # below the ceiling the exact integer form gives what the Decimal form gave
-        from decimal import Decimal
-        for pin, pout in ((2.0, 3.0), (0.2, 1.5), (3.0, 15.0), (1.25, 10.0), (0.05, 0.4), (7e-05, 123.456)):
-            for pt, ct, rt in ((0, 0, None), (1, 1, None), (700, 900, 5100), (123457, 98765, 1), (2 ** 40, 3 ** 20, None)):
-                with self.subTest(price=(pin, pout), tokens=(pt, ct, rt)):
-                    usage = {"prompt_tokens": pt, "completion_tokens": ct, "completion_tokens_details": {"reasoning_tokens": rt}}
-                    out = ct + rt if rt is not None and rt > ct else ct
-                    want = OR._ceil(Decimal(pt) * Decimal(str(pin)) + Decimal(out) * Decimal(str(pout)))
-                    got = OR.settlement(200, {"usage": usage}, {"input-per-mtok": pin, "output-per-mtok": pout}, 77, 10, True)
-                    self.assertEqual(got, (want, "tokens x bound price (no usage.cost)"))
+                self.assertIn("above the ceiling, settled at the ceiling", source)
+        # absurd values prove nothing: the worst case, however many digits (a million: Python's int digit limit off)
+        for name, usage in [*self.HUGE.items(), ("a million-digit count", {"prompt_tokens": 10 ** 1000000,
+                                                                             "completion_tokens": 1}),
+                            ("a million-digit reasoning count", {"prompt_tokens": 1, "completion_tokens": 1,
+                             "completion_tokens_details": {"reasoning_tokens": 10 ** 1000000}}),
+                            ("usage.cost 10**400", {"prompt_tokens": 1, "completion_tokens": 1, "cost": 10 ** 400})]:
+            with self.subTest(usage=name):
+                self.assertEqual(settle(usage)[0], 77)
+        # tokens x price (plus the per-request charge) is the exact ceiling of the exact sum. The last two prices are
+        # absurd on purpose: in Decimal's default 28-digit context the sum rounded down past a whole microdollar
+        # (10**12 at $1/MTok plus 1 token at $1e-16/MTok gave 10**12, not 10**12 + 1)
+        from fractions import Fraction
+        for pin, pout, req in ((2.0, 3.0, 0), (0.2, 1.5, 0), (3.0, 15.0, 0), (1.25, 10.0, 0.005), (0.05, 0.4, 0),
+                               (7e-05, 123.456, 1e-06), (1.0, 1e-16, 0), (1.0, 1.0, 1e-22)):
+            for pt, ct, rt in ((0, 0, None), (1, 1, None), (700, 900, 5100), (123457, 98765, 1), (10 ** 12, 3 ** 20, None),
+                               (10 ** 12, 1, None), (10 ** 12, 0, None)):
+                with self.subTest(price=(pin, pout, req), tokens=(pt, ct, rt)):
+                    usage = {"prompt_tokens": pt, "completion_tokens": ct,
+                             "completion_tokens_details": {"reasoning_tokens": rt}}
+                    out = ct + (rt or 0)   # no total_tokens: reasoning is counted on top (#187, GPT on aa4e45d F3)
+                    exact = Fraction(pt) * Fraction(str(pin)) + Fraction(out) * Fraction(str(pout)) + Fraction(str(req)) * OR.MICRO
+                    want = min(math.ceil(exact), top)
+                    got = settle(usage, {"input-per-mtok": pin, "output-per-mtok": pout, "request-usd": req})
+                    self.assertEqual(got[0], want)
 
     def test_g6_a_worst_case_beyond_a_float_is_refused_as_over_budget(self):
         """The refusal's text renders the worst case in dollars: one beyond a float (an absurd --max-tokens) raised
@@ -1967,13 +1983,16 @@ class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
                 OR.reserve(led, 10 ** 400, OR.STOP_AT_USD, {"kind": "t"})
             self.assertEqual(OR.read_ledger(led), [])
 
-    def test_g6_a_ledger_holding_a_huge_settlement_still_publishes_later_runs(self):
-        """Before the fix the first run wrote the settlement and stopped; every later run on that ledger stopped at
-        start (OverflowError in spent_usd) before writing results.json. Now a later run is refused at its first
-        reservation (the budget is spent) and published as an incomplete run with no records."""
+    def test_g6_a_ledger_holding_a_settlement_at_the_ceiling_still_publishes_later_runs(self):
+        """GPT review of 974a6b3 (P2): a ledger holding a settlement beyond a float stopped every later run at start
+        (OverflowError in spent_usd) before results.json. A settlement is at most the ceiling, so a later run is
+        refused at its first reservation (the budget is spent) and published as an incomplete run with no records."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "shared-state-root"
-            self.publish(self.body(self.HUGE["prompt tokens 10**400"]), state_root=root)
+            OR = load("or_ceiling_ledger", GROK / "openrouter.py")
+            OR.TEST_STATE_ROOT = root
+            led = OR.spend_ledger_path()
+            OR.settle(led, OR.reserve(led, 1000, OR.STOP_AT_USD, {"kind": "t"}), OR.SETTLE_CEILING_MICRO, {"kind": "t"})
             good = self.body({"prompt_tokens": 1, "completion_tokens": 1})
             good["choices"] = [{"message": {"content": "work\nANSWER=1"}, "finish_reason": "stop"}]
             rc, published, _r, settled = self.publish(good, state_root=root)
@@ -1983,6 +2002,53 @@ class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
             self.assertEqual(published["reasons"][0], "incomplete run (budget exhausted)")
             self.assertNotIn("a response did not report the requested model / provider xAI", published["reasons"])
             self.assertEqual(len(settled), 1)
+            self.assertEqual(self.results["spent-total-usd"], OR.SETTLE_CEILING_MICRO / OR.MICRO)
+
+    def test_g7_line_separators_in_reported_names_keep_the_ledger_readable(self):
+        """GPT review of 58159a4 (F1): the ledger is UTF-8 (ensure_ascii=False), so a reported name holding U+0085,
+        U+2028 or U+2029 is written raw, and an entry ends with LF. The reader split on every line boundary
+        (str.splitlines), so such a name broke the chain: the next reservation was refused (the run stopped after one
+        request) and every later read of the ledger failed. The reader splits on LF only (#187's framing)."""
+        for sep in ("\u2028", "\u2029", "\x85"):
+            for field, top in (("generation id", {"id": "gen" + sep + "1"}), ("model", {"model": self.M + sep}),
+                               ("provider", {"provider": "xAI" + sep})):
+                with self.subTest(sep=hex(ord(sep)), field=field):
+                    rc, published, _r, settled = self.publish(self.body({"prompt_tokens": 1, "completion_tokens": 1},
+                                                                        **top))
+                    self.assertIsNotNone(published, "results.json was not written")
+                    self.assertEqual((rc, published["label"], len(self.records(published))), (0, "invalid-run", 4))
+                    want = (top.get("model", self.M), top.get("provider", "xAI"))
+                    for rec in self.records(published):
+                        self.assertEqual((rec["model-reported"], rec["provider-reported"]), want)
+                    self.assertEqual(len(settled), 4)
+                    for e in settled:   # the names round-trip through the ledger unchanged
+                        self.assertEqual((e["model-reported"], e["provider-reported"], e["generation-id"]),
+                                         (*want, top.get("id", "gen-1")))
+
+    def test_g7_a_usable_cost_without_usable_token_counts_is_never_booked_below_it(self):
+        """GPT review of 58159a4 (F2): with the token counts missing or malformed, settlement returned the reservation
+        before it looked at usage.cost, so a higher reported charge was booked low. A usage that is not complete
+        settles at the larger of the reservation and what its readable fields prove (#187's _proven_cost)."""
+        OR = load("or_settle_g7", GROK / "openrouter.py")
+        price, worst = {"input-per-mtok": 2.0, "output-per-mtok": 3.0}, 77
+        unusable = ({}, {"prompt_tokens": "10", "completion_tokens": 5}, {"prompt_tokens": None, "completion_tokens": None},
+                    {"prompt_tokens": -1, "completion_tokens": 1.5}, {"prompt_tokens": True, "completion_tokens": [1]},
+                    {"completion_tokens": 5})
+        for counts in unusable:
+            for status, identity_ok in ((200, True), (200, False), (500, False)):
+                for cost, want in ((0.5, 500000), (1e-05, worst), (0, worst)):
+                    with self.subTest(counts=counts, status=status, identity_ok=identity_ok, cost=cost):
+                        got, _source = OR.settlement(status, {"usage": {**counts, "cost": cost}}, price, worst, 10,
+                                                     identity_ok)
+                        self.assertEqual(got, want)
+        # through main(): every request reports a charge of $0.25 (above each reservation) and no token counts; each
+        # is booked at $0.25 (the run's budget is $1.50)
+        rc, published, _r, settled = self.publish(self.body({"cost": 0.25}))
+        self.assertIsNotNone(published, "results.json was not written")
+        self.assertEqual((rc, published["label"], len(self.records(published))), (0, "invalid-run", 4))
+        self.assertTrue(all(e["worst-case-micro"] < 250000 for e in settled))
+        self.assertEqual([e["cost-micro"] for e in settled], [250000] * 4)
+        self.assertEqual(self.results["spent-total-usd"], 1.0)
 
 
 if __name__ == "__main__":
