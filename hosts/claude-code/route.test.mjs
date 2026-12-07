@@ -1699,7 +1699,8 @@ test('fourth break test of #193 (H5): a reader that reads the trace again under 
     if (pauses === 2) { removed = true; FS.rmSync(trace, { recursive: true, force: true }); }
     return 'timed-out';
   };
-  performance.now = () => t;
+  // defined, not assigned: on Node 18 performance has no writable now to assign to
+  Object.defineProperty(performance, 'now', { value: () => t, configurable: true, writable: true });
   const policyRead = (orig) => (p, ...rest) => {
     if (removed && !remade && String(p) === POLICY_PATH) { remade = true; FS.mkdirSync(trace); FS.writeFileSync(join(trace, 'route.lock'), stale); }
     return orig(p, ...rest);
@@ -1723,7 +1724,7 @@ test('fourth break test of #193 (H5): a reader that reads the trace again under 
   tries.length = 0;
   const slowRead = (orig) => (p, ...rest) => { if (removed && !remade && String(p) === POLICY_PATH) t = 120; return policyRead(orig)(p, ...rest); };
   Atomics.wait = (arr, i, v, ms) => { t += ms; pauses += 1; if (pauses === 2) { removed = true; FS.rmSync(trace, { recursive: true, force: true }); } return 'timed-out'; };
-  performance.now = () => t;
+  Object.defineProperty(performance, 'now', { value: () => t, configurable: true, writable: true });
   try {
     assert.throws(() => withFs({ readFileSync: slowRead, openSync: tryLog }, () => status('f5-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 100 }), { lockToo: true }), { code: 4, message: /^the trace is locked by another run \(route\.lock: pid 999999, decide/ });
   } finally {
