@@ -2455,17 +2455,17 @@ class GroupIdReuse(unittest.TestCase):
         # break test of 1cd1d18, H2). The runner stays so after B3: a process the case's children left (the setsid
         # limit) could otherwise trace it once B3 has run and change what it records. B3 trusts every process of
         # its uid that runs while it starts. The runner is dumpable until B3, and the case from its exec until it
-        # makes itself non-dumpable. Until then only the host's ptrace policy keeps such a process from tracing
-        # them, and nothing keeps it from opening their descriptors through /proc (read access, which Yama's
-        # ptrace_scope 1 does not limit). A tracer attached to the runner before B3 stays attached and can make every
+        # makes itself non-dumpable. Until then the kernel's own access check lets such a process trace them, unless
+        # the host's ptrace policy refuses, and open their descriptors through /proc (read access, to which Yama adds
+        # no check of its own). A tracer attached to the runner before B3 stays attached and can make every
         # check below answer as it likes: a process started before the run, not the runner's ancestor, traced it
         # from its start, skipped both prctl calls, wrote root into its statx result and the case's result into its
         # read, and B3 passed with a process left (the break test of 4c109ee, H6). One that stopped the case as it
         # started, opened its stdout (case()'s pipe) through /proc and wrote a passing line once the case had ended
         # made B3 pass with its filter made not to trap (the break test of 3537c73, H1). Such a process could as
         # well rewrite this file or the code under test before the run. Yama's ptrace_scope 1, as on GitHub's
-        # runners, limits tracing (not those opens) to a process's descendants and the tracers it names
-        # (PR_SET_PTRACER)
+        # runners, normally limits tracing to a process's descendants; a process can also name a tracer it allows,
+        # and that tracer's descendants (PR_SET_PTRACER)
         # What is in force is read back, not taken from the setter's return: an outer policy can answer the call with
         # 0 and not make it (SECCOMP_RET_ERRNO with 0), and matched to the runner's call site alone it left the
         # runner dumpable while the case, after exec, made itself non-dumpable and reported so; a child traced the
