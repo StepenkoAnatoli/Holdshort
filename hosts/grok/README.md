@@ -180,11 +180,35 @@ opt-in OpenRouter real mode described below.
     watchdog, each inside the grader's bubblewrap sandbox (the workspace is
     the only writable path; no network, no `/proc`, cleared environment).
     Without a working sandbox no check runs.
-    This is the post-run verification (gates.md Gate 3 after execution;
-    fixture S10). A worker's "tests passed" is never evidence. Each check's
-    verdict is read only from a header the host writes for this run: the exit
-    code, whether it timed out, and for unittest the runner's own record. The
-    run's output is kept in the log but never judged.
+    This is the post-run check (gates.md Gate 3 after execution; fixture
+    S10). A worker's "tests passed" is never evidence. Each check's verdict
+    is read only from a header the host writes for this run: the exit code,
+    whether it timed out, for unittest the runner's own record, and an
+    `evidence:` line that says the result is advisory. The run's output is
+    kept in the log but never judged.
+    - **A pass is advisory, never verified.** This is the owner's decision
+      on GPT's F1 for `0bccd46`: "Advisory for part C, make it honest".
+      - The tested code runs in the same interpreter as the code that counts
+        and reports its result, so it can forge a pass. Two ways were
+        reproduced, and on `0bccd46` both made a failing suite `accepted`:
+        - patch `unittest.TestCase.run` to record success without running
+          the test, and restore the original in `tearDownModule`, so the
+          end-of-run snapshot sees nothing;
+        - in `tearDownModule`, walk the frames up to the runner's function
+          and change its pass and failure counts.
+      - The tests are discovered in the workspace (`discover -s tests` in
+        `/work`), which is model-writable: the model can also simply change
+        the tests.
+      - So no run of `run_checks.py` is ever `accepted` or `verified`. When
+        every check passes, each check is `advisory-pass`, the record is
+        `partial` with `verification: advisory`, and the exit code is 0.
+        Exit 0 means every check ran and passed; the record says
+        partial / advisory; a human approves the work.
+      - The integrity checks below are defence in depth that catches simple
+        tampering. They are not a verification boundary.
+      - Independent verification is a separate follow-up the owner can
+        choose: an executor/runner split with host-owned tests, as
+        `sandbox_grade.py` does for grading.
     - **The unittest runner.**
       - `python3 -m unittest …` runs through a runner the host supplies.
         It gets a per-run nonce on stdin before any test module loads.
@@ -194,18 +218,16 @@ opt-in OpenRouter real mode described below.
         `-b`, `--locals`, `-c` and the warnings setting.
       - Before discovery it snapshots the unittest machinery: every
         attribute and function code object of `unittest`'s case, suite,
-        result, loader, runner and main modules and classes. Any change by
-        the end is `tampered`, a violation. One exception: a submodule
-        imported the normal way, such as `unittest.mock`, is not a change.
+        result, loader, runner and main modules and classes. Any change
+        still present at the end is `tampered`, a violation (a change undone
+        in time is not seen). One exception: a submodule imported the normal
+        way, such as `unittest.mock`, is not a change.
       - It reports framed with the nonce on a private copy of stdout, then
         leaves with `os._exit`. So a replaced `TestProgram.runTests`, a
-        patched `TestCase.run`, an `atexit` handler or a printed
-        `Ran 5 tests … OK` cannot forge a pass.
-      - Residual: code that deliberately reaches the runner's own frame or
-        objects (for example through `gc`) could still forge one. In-process
-        evidence cannot be made proof against that, so the diff still needs
-        human review.
-    - **Verdicts.** A pass needs at least one test that actually passed:
+        patched `TestCase.run` that stays patched, an `atexit` handler or a
+        printed `Ran 5 tests … OK` does not produce a pass.
+    - **Verdicts.** A pass (`advisory-pass`) needs at least one test that
+      actually passed:
       - zero tests, or only skips and expected failures: `no-tests`;
       - a timeout: `timed-out`, which is indeterminate, not failed;
       - a sandbox that cannot start: `not-run`;
@@ -223,12 +245,13 @@ opt-in OpenRouter real mode described below.
       `O_EXCL|O_NOFOLLOW`, after any older or planted log is deleted, and
       the outcome file is written without following a symlink.
     - **The outcome record.** `--outcome-out` writes a spec-v2 §10.3
-      record:
-      - `accepted` when every check passed;
-      - `verification-failed` when any failed;
-      - otherwise `partial`, because §10.3 has no "unverified".
-      It carries the additive `verification` field: `verified`, `failed` or
-      `unverified`. It requires `--actual-spend`, the dispatch's settled
+      record. It is never `accepted`:
+      - `partial` with `verification: advisory` when every check passed;
+      - `verification-failed` (`failed`) when any failed or was tampered
+        with;
+      - otherwise `partial` (`unverified`), because §10.3 has no
+        "unverified".
+      The `verification` field is additive. Its `notes` state the limit. It requires `--actual-spend`, the dispatch's settled
       cost, because §10.3 allows a null spend only with an estimate-only
       basis.
     - `--decision` binds the record to the dispatched decision

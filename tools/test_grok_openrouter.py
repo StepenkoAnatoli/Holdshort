@@ -791,7 +791,7 @@ class Helpers(Base):
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("check 2: NOT RUN", p.stdout)
         if sandbox_ok():
-            self.assertIn("check 1: PASS", p.stdout)
+            self.assertIn("check 1: ADVISORY PASS", p.stdout)
             self.assertIn("nothing was left running, verified", p.stderr)
         else:
             self.assertIn("check 1: NOT RUN (no sandbox", p.stdout)
@@ -813,7 +813,7 @@ class Helpers(Base):
         self.assertFalse(escaped.exists(), "a check wrote outside the workspace")
         if sandbox_ok():
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr + (self.dir / "st" / "check-1.log").read_text())
-            self.assertIn("check 1: PASS", p.stdout)
+            self.assertIn("check 1: ADVISORY PASS", p.stdout)
             self.assertEqual((self.ws / "probe-result.txt").read_text(encoding="utf-8"), "")  # the workspace is writable
         else:
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)

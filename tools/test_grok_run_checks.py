@@ -2,7 +2,8 @@
 """Post-run verification: hosts/grok/run_checks.py runs the acceptance checks itself and writes a
 spec-v2 §10.3 outcome record. Nothing a worker says counts; only the observed runs do.
 
-  V1. every check passes and ran at least one test       -> accepted / verified
+  V1. every check passes and ran at least one test       -> partial / advisory (exit 0; never accepted / verified:
+      the owner chose advisory for F1 on 0bccd46, because workspace code shares the runner's interpreter)
   V2. a test fails                                        -> verification-failed / failed
   V3. no test ran (filtered or missing), whatever the exit code (0 before Python 3.12, 5 after)
                                                           -> unverified (partial)
@@ -11,6 +12,7 @@ spec-v2 §10.3 outcome record. Nothing a worker says counts; only the observed r
   V6. the record binds the decision (decision-sha256, brief-fingerprint, owner-profile)
   J*. the judging of one check's log, in process (runs without a sandbox too)
   N1. without a working sandbox no check runs: the outcome is unverified, never accepted
+  A*. the honest limit: the known forgeries still yield only an advisory pass, and nothing reports verified
   R*. the host's unittest runner: tampering, real passes only, no repair spent, standard options (-f, -b, --locals)
   W*. a passing log counts only when host_watchdog itself exited 0 (offline, fake route; no sandbox needed)
 
@@ -86,12 +88,14 @@ class Base(unittest.TestCase):
 
 @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available (run_checks.py runs no check without it)")
 class PostRunVerification(Base):
-    def test_v1_all_checks_pass_with_tests_run_is_accepted(self):
+    def test_v1_all_checks_pass_with_tests_run_is_an_advisory_pass(self):
         p, rec = self.run_checks(self.brief("python3 -m unittest discover -s tests -v"))
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assert_verdict(rec, "accepted", "verified")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)  # exit 0: every check ran and passed (advisory)
+        self.assert_verdict(rec, "partial", "advisory")
+        self.assertIn("outcome: partial (advisory", p.stdout)
         check = rec["evidence"]["checks"][0]
-        self.assertEqual((check["exit-code"], check["tests-ran"], check["status"]), (0, 1, "passed"))
+        self.assertEqual((check["exit-code"], check["tests-ran"], check["status"]), (0, 1, "advisory-pass"))
+        self.assertIn("\nevidence: advisory", Path(check["output-ref"]).read_text())
         log = Path(check["output-ref"])
         self.assertEqual(check["output-sha256"], hashlib.sha256(log.read_bytes()).hexdigest())
 
@@ -117,7 +121,7 @@ class PostRunVerification(Base):
         p, rec = self.run_checks(self.brief("python3 -m unittest discover -s tests", "bash -c true"))
         self.assertEqual(p.returncode, 1)
         self.assert_verdict(rec, "partial", "unverified")
-        self.assertEqual([c["status"] for c in rec["evidence"]["checks"]], ["passed", "not-run"])
+        self.assertEqual([c["status"] for c in rec["evidence"]["checks"]], ["advisory-pass", "not-run"])
         self.assertIsNone(rec["evidence"]["checks"][1]["exit-code"])
 
     def test_v4_a_failure_outranks_a_missing_check(self):
@@ -191,7 +195,7 @@ class RunnerIntegrity(Base):
         mixed = ("import unittest\n\nclass T(unittest.TestCase):\n    @unittest.skip('x')\n    def test_a(self):\n        pass\n"
                  "    def test_b(self):\n        pass\n")
         rec, check = self.verdict(mixed)
-        self.assertEqual((rec["outcome"], check["status"]), ("accepted", "passed"), "one real pass next to a skip")
+        self.assertEqual((rec["outcome"], check["status"]), ("partial", "advisory-pass"), "one real pass next to a skip")
 
     def test_r5_an_ordinary_rich_suite_is_not_flagged_as_tampered(self):
         # no false alarm: unittest.mock, assertLogs (unittest._log), IsolatedAsyncioTestCase (a lazy attribute),
@@ -209,7 +213,7 @@ class RunnerIntegrity(Base):
                 "class A(unittest.IsolatedAsyncioTestCase):\n    async def test_async(self):\n"
                 "        await asyncio.sleep(0)\n")
         rec, check = self.verdict(body, "python3 -m unittest discover -s tests -v")
-        self.assertEqual((rec["outcome"], check["status"], check["tests-passed"]), ("accepted", "passed", 4), rec)
+        self.assertEqual((rec["outcome"], check["status"], check["tests-passed"]), ("partial", "advisory-pass", 4), rec)
 
     def test_r4_a_timeout_or_a_failing_check_spends_no_watchdog_repair(self):
         hang = "import time, unittest\n\nclass T(unittest.TestCase):\n    def test_hang(self):\n        time.sleep(60)\n"
@@ -236,7 +240,7 @@ class RunnerIntegrity(Base):
         for flag, leaked in (("", True), (" -b", False), (" --buffer", False)):
             with self.subTest(flag=flag):
                 rec, check = self.verdict(noisy, "python3 -m unittest discover -s tests" + flag)
-                self.assertEqual(check["status"], "passed", check)
+                self.assertEqual(check["status"], "advisory-pass", check)
                 self.assertEqual("LEAKED-OUTPUT" in Path(check["output-ref"]).read_text(), leaked)
         with_local = ("import unittest\n\nclass T(unittest.TestCase):\n    def test_bad(self):\n"
                       "        marker_local = 'LOCAL' + 'VALUE'\n        self.fail('no')\n")
@@ -251,7 +255,7 @@ class Judge(Base):
     def log(self, code, unit, timed_out="no", body="--- stdout\nRan 9 tests in 0.1s\n\nOK\n--- stderr\nRan 9 tests\nOK\n"):
         p = self.dir / f"check-{abs(hash((code, unit, timed_out)))}.log"
         p.write_text(f"$ python3 -m unittest discover -s tests  (sandboxed; /work is the workspace)\nexit {code}\n"
-                     f"timed-out: {timed_out}\nunittest: {unit}\n{body}", encoding="utf-8")
+                     f"timed-out: {timed_out}\nunittest: {unit}\nevidence: {RC.EVIDENCE}\n{body}", encoding="utf-8")
         return p
 
     def test_j1_unittest_verdicts_come_from_the_runner_record_only(self):
@@ -261,7 +265,7 @@ class Judge(Base):
             r.update(kw)
             return json.dumps(r)
         cases = {
-            "passed": (0, rec(), "no", "passed", 2),
+            "passed": (0, rec(), "no", "advisory-pass", 2),
             "failed": (1, rec(tests_run=1, passed=0, failures=1, successful=False), "no", "failed", 2),
             "zero tests": (1, rec(**{"tests-run": 0}, passed=0, successful=False), "no", "no-tests", 0),
             "only skips": (1, rec(passed=0, skipped=2, successful=False), "no", "no-tests", 2),
@@ -282,10 +286,10 @@ class Judge(Base):
             with self.subTest(case=name):
                 ev = RC.judge(self.UT, self.log(code, unit, to))
                 self.assertEqual((ev["status"], ev["tests-ran"]), (status, ran))
-        self.assertEqual(RC.outcome_of(["passed", "tampered"]), ("verification-failed", "failed"))
+        self.assertEqual(RC.outcome_of(["advisory-pass", "tampered"]), ("verification-failed", "failed"))
 
     def test_j2_other_checks_no_log_no_sandbox_and_forged_headers(self):
-        self.assertEqual(RC.judge(["python3", "x.py"], self.log(0, "not-applicable"))["status"], "passed")
+        self.assertEqual(RC.judge(["python3", "x.py"], self.log(0, "not-applicable"))["status"], "advisory-pass")
         self.assertEqual(RC.judge(["python3", "x.py"], self.log(2, "not-applicable"))["status"], "failed")
         self.assertEqual(RC.judge(["python3", "x.py"], self.log(124, "not-applicable", "yes"))["status"], "timed-out")
         self.assertEqual(RC.judge(["python3", "x.py"], self.dir / "missing.log")["status"], "no-log")
@@ -298,10 +302,11 @@ class Judge(Base):
         self.assertEqual(RC.judge(self.UT, old)["status"], "no-log")
 
     def test_j3_outcomes(self):
-        self.assertEqual(RC.outcome_of(["passed", "passed"]), ("accepted", "verified"))
-        self.assertEqual(RC.outcome_of(["passed", "failed", "not-run"]), ("verification-failed", "failed"))
-        self.assertEqual(RC.outcome_of(["passed", "no-tests"]), ("partial", "unverified"))
-        self.assertEqual(RC.outcome_of(["passed", "timed-out"]), ("partial", "unverified"))
+        self.assertEqual(RC.outcome_of(["advisory-pass", "advisory-pass"]), ("partial", "advisory"))
+        self.assertEqual(RC.outcome_of(["advisory-pass", "failed", "not-run"]), ("verification-failed", "failed"))
+        self.assertEqual(RC.outcome_of(["advisory-pass", "no-tests"]), ("partial", "unverified"))
+        self.assertEqual(RC.outcome_of(["advisory-pass", "timed-out"]), ("partial", "unverified"))
+        self.assertEqual(RC.outcome_of(["passed"]), ("partial", "unverified"))  # an unknown status is no pass
         self.assertEqual(RC.outcome_of([]), ("partial", "unverified"))
 
 
@@ -398,13 +403,14 @@ class WatchdogExit(Base):
                   "    rec = {{'tests-run': 1, 'passed': 1, 'failures': 0, 'errors': 0, 'skipped': 0, 'expected-failures': 0,\n"
                   "           'unexpected-successes': 0, 'tampered': [], 'successful': True}}\n"
                   "    log.write_text('$ python3 -m unittest discover -s tests  (sandboxed; /work is the workspace)\\n'\n"
-                  "                   'exit 0\\ntimed-out: no\\nunittest: ' + json.dumps(rec) + '\\n--- stdout\\n\\n--- stderr\\n')\n"
+                  "                   'exit 0\\ntimed-out: no\\nunittest: ' + json.dumps(rec) + '\\nevidence: {evidence}\\n--- stdout\\n\\n'\n"
+                  "                   '--- stderr\\n')\n"
                   "    return RC\n")
 
     def run_main(self, watchdog_rc):
         fake = self.dir / f"fakehost-{watchdog_rc}"  # one directory per run: a rewritten route.py could load a stale .pyc
         fake.mkdir()
-        (fake / "route.py").write_text(self.FAKE_ROUTE.format(rc=watchdog_rc), encoding="utf-8")
+        (fake / "route.py").write_text(self.FAKE_ROUTE.format(rc=watchdog_rc, evidence=RC.EVIDENCE), encoding="utf-8")
         (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n", encoding="utf-8")
         brief, out = self.brief("python3 -m unittest discover -s tests"), self.dir / f"outcome-{watchdog_rc}.json"
         argv, here, cwd = sys.argv, RC.HERE, os.getcwd()
@@ -427,14 +433,61 @@ class WatchdogExit(Base):
                 self.assertEqual(code, 1)
                 self.assert_verdict(rec, "partial", "unverified")
                 self.assertEqual((check["status"], check["watchdog-exit"], check["log-status"]),
-                                 ("watchdog-failed", rc, "passed"), check)
+                                 ("watchdog-failed", rc, "advisory-pass"), check)
 
-    def test_w2_a_passing_log_with_a_successful_watchdog_is_accepted(self):
+    def test_w2_a_passing_log_with_a_successful_watchdog_is_an_advisory_pass(self):
         code, rec = self.run_main(0)
         check = rec["evidence"]["checks"][0]
         self.assertEqual(code, 0)
-        self.assert_verdict(rec, "accepted", "verified")
-        self.assertEqual((check["status"], check["watchdog-exit"]), ("passed", 0), check)
+        self.assert_verdict(rec, "partial", "advisory")
+        self.assertEqual((check["status"], check["watchdog-exit"]), ("advisory-pass", 0), check)
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available (run_checks.py runs no check without it)")
+class AdvisoryLimit(Base):
+    """The owner's F1 decision on 0bccd46 ("Advisory for part C, make it honest"): workspace code shares the runner's
+    interpreter, so it can forge the result. These two forgeries were reproduced on 0bccd46, where both were accepted
+    as verified. They still forge a pass (the limit is real), but only an advisory one; tampering that stays in place
+    is still caught."""
+
+    FAILING = "\nclass T(unittest.TestCase):\n    def test_bad(self):\n        self.fail('real failure')\n"
+    FORGERIES = {
+        "patch TestCase.run, restore it in tearDownModule": (
+            "import unittest\n_orig = unittest.TestCase.run\n"
+            "def run(self, result=None):\n    result.startTest(self); result.addSuccess(self); result.stopTest(self)\n"
+            "unittest.TestCase.run = run\ndef tearDownModule():\n    unittest.TestCase.run = _orig\n"),
+        "frame walk to the runner's counts": (
+            "import sys, unittest\ndef tearDownModule():\n    f = sys._getframe()\n"
+            "    while f and f.f_code.co_name != '_holdshort_run':\n        f = f.f_back\n"
+            "    f.f_locals['counts'].update({'passed': 1, 'failures': 0, 'errors': 0})\n"),
+    }
+
+    def test_a1_a_forged_pass_is_only_ever_advisory(self):
+        for name, prefix in self.FORGERIES.items():
+            with self.subTest(forgery=name):
+                p, rec = self.run_checks(self.brief("python3 -m unittest discover -s tests", test_body=prefix + self.FAILING))
+                self.assertEqual((rec["outcome"], rec["verification"]), ("partial", "advisory"), rec)
+                self.assertNotIn("verified", json.dumps(rec).replace("unverified", ""))
+                self.assertIn("same interpreter", rec["evidence"]["notes"])
+
+
+class NothingClaimsVerification(unittest.TestCase):
+    def test_a2_no_combination_of_statuses_is_accepted_or_verified(self):
+        statuses = ["advisory-pass", "failed", "tampered", "no-tests", "timed-out", "not-run", "no-log", "watchdog-failed",
+                    "passed"]
+        import itertools
+        for n in (1, 2):
+            for combo in itertools.product(statuses, repeat=n):
+                self.assertNotIn(RC.outcome_of(list(combo))[0], ("accepted",))
+                self.assertNotEqual(RC.outcome_of(list(combo))[1], "verified")
+
+    def test_a3_the_source_and_readme_name_the_limit(self):
+        src = RUN_CHECKS.read_text(encoding="utf-8")
+        self.assertNotIn('"verified"', src)
+        self.assertNotRegex(src, r'return\s*\(?\s*"accepted"')  # a2 checks outcome_of itself
+        readme = (ROOT / "hosts" / "grok" / "README.md").read_text(encoding="utf-8")
+        for phrase in ("advisory", "tearDownModule", "frame", "model-writable"):
+            self.assertIn(phrase, readme)
 
 
 if __name__ == "__main__":

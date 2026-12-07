@@ -11,32 +11,36 @@ working sandbox no check runs (each is reported NOT RUN and the exit is 1); ther
 unsandboxed fallback (review of PR #186, finding 2).
 Only commands starting with python3 are run; anything else is reported as not run.
 
-Post-run verification (gates.md Gate 3: after execution, missing or indeterminate evidence is
-unverified, an observed violation is failed; fixture S10: a worker's "tests passed" is never
-evidence). Each check's verdict is read only from a header the host writes for this run (exit code,
-timed-out, and for unittest the runner's record); the run's own output is kept in the log but never
-judged. A python3 -m unittest check runs through a host-supplied runner (RUNNER, given to the
-sandboxed interpreter with -c): it receives a per-run nonce on stdin before any test module loads,
-discovers the suite exactly as python3 -m unittest <args> but runs it itself with a result class
-that lives only inside the runner (honouring -f, -b, --locals, -c and the warnings setting), and counts a test as passed only when its body succeeded. It
-snapshots the unittest machinery (every attribute and function code object of its case, suite,
-result, loader, runner and main modules and classes) before discovery; any change by the end is
-"tampered" (a violation). It reports on a private duplicate of stdout framed with the nonce and
-leaves with os._exit, so atexit handlers or printed lines cannot forge a pass. Residual: code that
-deliberately reaches the runner's own frame or objects (for example through gc) could still forge
-one; in-process evidence cannot be made proof against that. A pass needs at least one test that
-passed: zero tests, or only skips and expected failures, is no-tests; a timeout is timed-out
-(indeterminate, not failed). Per check: passed, failed, tampered, no-tests, timed-out, not-run
-(not python3, or no sandbox), no-log, or watchdog-failed (the log says passed but host_watchdog did not
-exit 0; the record keeps watchdog-exit and log-status). Tampering is classified before a runner error.
-The child exits 0 once its log is written, so a verdict never spends a host_watchdog repair. Logs are created O_EXCL|O_NOFOLLOW (an older or planted log is
-deleted first), and the state directory and outcome file must be outside the workspace (exit 2).
---outcome-out writes a spec-v2 §10.3 outcome record: "accepted" when every check passed,
-"verification-failed" when any failed, otherwise "partial" (§10.3 has no "unverified"; the
-additive "verification" field says "verified", "failed" or "unverified"). It needs --actual-spend,
-the dispatch's settled cost (§10.3 allows a null spend only with an estimate-only basis).
---decision binds it to the dispatched decision (decision-sha256, brief-fingerprint, owner profile).
-Exit 0 only when every check passed.
+Post-run check (gates.md Gate 3: after execution, missing or indeterminate evidence is unverified, an
+observed violation is failed; fixture S10: a worker's "tests passed" is never evidence). A PASS IS ADVISORY,
+NEVER VERIFIED (the owner's decision on GPT's F1 for 0bccd46): the tested code runs in the same interpreter as
+whatever counts and reports its result, so it can forge a pass (reproduced: patch TestCase.run and restore it in
+tearDownModule; walk the frames up to the runner and change its counts), and the tests are discovered in the
+workspace, which the model writes. A human approves the work. Independent verification (an executor/runner
+split with host-owned tests, as sandbox_grade.py does for grading) is a separate follow-up.
+Each check's verdict is read only from a header the host writes for this run (exit code, timed-out, for
+unittest the runner's record, and the evidence line EVIDENCE); the run's own output is kept in the log but never
+judged. A python3 -m unittest check runs through a host-supplied runner (RUNNER, given to the sandboxed
+interpreter with -c): it receives a per-run nonce on stdin before any test module loads, discovers the suite
+exactly as python3 -m unittest <args> but runs it itself with a result class that lives only inside the runner
+(honouring -f, -b, --locals, -c and the warnings setting), and counts a test as passed only when its body
+succeeded. Defence in depth, not a boundary: it snapshots the unittest machinery (every attribute and function
+code object of its case, suite, result, loader, runner and main modules and classes) before discovery, and a
+change still present at the end is "tampered" (a violation; a change undone in time is not seen). It reports on a
+private duplicate of stdout framed with the nonce and leaves with os._exit, so atexit handlers or printed lines
+cannot forge a pass. A pass needs at least one test that passed: zero tests, or only skips and expected failures,
+is no-tests; a timeout is timed-out (indeterminate, not failed). Per check: advisory-pass, failed, tampered,
+no-tests, timed-out, not-run (not python3, or no sandbox), no-log, or watchdog-failed (the log says
+advisory-pass but host_watchdog did not exit 0; the record keeps watchdog-exit and log-status). Tampering is
+classified before a runner error. The child exits 0 once its log is written, so a verdict never spends a
+host_watchdog repair. Logs are created O_EXCL|O_NOFOLLOW (an older or planted log is deleted first), and the
+state directory and outcome file must be outside the workspace (exit 2).
+--outcome-out writes a spec-v2 §10.3 outcome record. It is never "accepted": "partial" with the additive
+"verification" field "advisory" when every check passed, "verification-failed" ("failed") when any failed or was
+tampered with, otherwise "partial" ("unverified"). It needs --actual-spend, the dispatch's settled cost (§10.3
+allows a null spend only with an estimate-only basis). --decision binds it to the dispatched decision
+(decision-sha256, brief-fingerprint, owner profile).
+Exit 0 = every check ran and passed; the record says partial / advisory; a human approves the work. Otherwise 1.
 """
 from __future__ import annotations
 
@@ -55,6 +59,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CHECK_TIMEOUT_S = 110      # wall clock per check inside the sandbox (the watchdog's own timeout is the outer bound)
 NO_SANDBOX = 97            # the child's exit when the sandbox cannot start: reported as NOT RUN, never as a result
+# What a pass is worth (the owner's decision on GPT's F1 for 0bccd46: "Advisory for part C, make it honest"). The check
+# runs workspace code in the same interpreter as whatever counts and reports its result, and the tests themselves are
+# discovered in the model-writable workspace, so a pass is advisory: a human approves the work. Written into every log
+# header and every outcome record.
+EVIDENCE = ("advisory (in-process: workspace code runs in the same interpreter as the runner and can forge the result; "
+            "the integrity snapshot detects only simple tampering; tests found in the workspace are model-writable)")
 
 
 def _sandbox():
@@ -196,7 +206,7 @@ def child(argv) -> int:
         result = "none" if not found else "ambiguous" if len(found) > 1 else found[0]
     # the header is written by the host from what it observed; the run's own output comes after "--- stdout"
     _write_new(log, f"$ {shlex.join(cmd)}  (sandboxed; /work is the workspace)\nexit {rc}\n"
-                    f"timed-out: {'yes' if r['timed_out'] else 'no'}\nunittest: {result}\n"
+                    f"timed-out: {'yes' if r['timed_out'] else 'no'}\nunittest: {result}\nevidence: {EVIDENCE}\n"
                     f"--- stdout\n{r['stdout']}\n--- stderr\n{r['stderr']}")
     # recorded: the verdict (failed, timed-out, ...) is in the log; a non-zero exit here would make host_watchdog count
     # a failed attempt and spend a repair on a verification result (GPT on 966b74c)
@@ -213,7 +223,8 @@ def judge(argv: list[str], log: Path) -> dict:
     header = text.split("\n--- stdout\n", 1)[0]
     if re.fullmatch(r"\$ [^\n]*\nNOT RUN: no sandbox[^\n]*\n?", header):
         return {"exit-code": None, "tests-ran": None, "status": "not-run", "output-sha256": sha}
-    m = re.fullmatch(r"\$ [^\n]*\nexit (-?\d+)\ntimed-out: (yes|no)\nunittest: ([^\n]*)", header)
+    m = re.fullmatch(r"\$ [^\n]*\nexit (-?\d+)\ntimed-out: (yes|no)\nunittest: ([^\n]*)\nevidence: " + re.escape(EVIDENCE),
+                     header)
     if not m:
         return {"exit-code": None, "tests-ran": None, "status": "no-log", "output-sha256": sha}
     code, timed_out, unit = int(m.group(1)), m.group(2) == "yes", m.group(3)
@@ -221,7 +232,7 @@ def judge(argv: list[str], log: Path) -> dict:
     if timed_out:
         return {**ev, "status": "timed-out"}  # no observed violation: indeterminate, not failed
     if not _is_unittest(argv):
-        return {**ev, "status": "passed" if code == 0 else "failed"}
+        return {**ev, "status": "advisory-pass" if code == 0 else "failed"}
     try:
         rec = json.loads(unit)
     except ValueError:
@@ -245,12 +256,13 @@ def judge(argv: list[str], log: Path) -> dict:
         return {**ev, "status": "no-tests"}  # nothing ran, or only skips and expected failures: indeterminate
     if rec.get("successful") is not True:
         return {**ev, "status": "no-log"}
-    return {**ev, "status": "passed" if code == 0 else "no-log"}
+    return {**ev, "status": "advisory-pass" if code == 0 else "no-log"}
 
 
 def outcome_of(statuses: list[str]) -> tuple[str, str]:
-    if statuses and all(s == "passed" for s in statuses):
-        return "accepted", "verified"
+    """Never accepted / verified: a pass observed in process is advisory (EVIDENCE); a human approves the work."""
+    if statuses and all(s == "advisory-pass" for s in statuses):
+        return "partial", "advisory"
     if any(s in ("failed", "tampered") for s in statuses):
         return "verification-failed", "failed"
     return "partial", "unverified"
@@ -320,16 +332,16 @@ def main() -> int:
                               sys.executable, *argv[1:]],
                              f"grok-check-{brief['taskId']}-{i}", a.state_dir / f"check-{i}-watchdog.json", a.timeout)
         ev = {**judge(argv, log), "watchdog-exit": rc}
-        if ev["status"] == "passed" and rc != 0:
+        if ev["status"] == "advisory-pass" and rc != 0:
             # the log says passed but the supervision of the run did not end in success (an outer timeout, an outcome
             # the watchdog could not establish, an escalation): not a pass. Both pieces of evidence are kept (GPT on
             # 0bccd46). An observed failure or tampering stays what it is.
-            ev = {**ev, "status": "watchdog-failed", "log-status": "passed"}
+            ev = {**ev, "status": "watchdog-failed", "log-status": "advisory-pass"}
         if rc == NO_SANDBOX or ev["status"] == "not-run":
             print(f"check {i}: NOT RUN (no sandbox) {c['command']}  log: {log}")
             checks.append({"command": c["command"], "output-ref": str(log), **ev, "status": "not-run"})
             continue
-        word = {"passed": "PASS", "failed": "FAIL", "no-tests": "NO TEST PASSED", "no-log": "NO EVIDENCE",
+        word = {"advisory-pass": "ADVISORY PASS", "failed": "FAIL", "no-tests": "NO TEST PASSED", "no-log": "NO EVIDENCE",
                 "timed-out": "TIMED OUT", "tampered": "TAMPERED",
                 "watchdog-failed": "WATCHDOG DID NOT SUCCEED"}[ev["status"]]
         ran = f", {ev['tests-ran']} tests" if ev["tests-ran"] is not None else ""
@@ -337,18 +349,22 @@ def main() -> int:
         checks.append({"command": c["command"], "output-ref": str(log), **ev})
     outcome, verification = outcome_of([c["status"] for c in checks])
     print(f"outcome: {outcome} ({verification})")
+    if verification == "advisory":
+        print("every check ran and passed; the pass is advisory, not verified: a human approves the work")
     if out is not None:
         record = {"task-id": brief.get("taskId"), "outcome": outcome, "verification": verification,
                   "evidence": {"checks": checks, "actual-spend": a.actual_spend,
                                "files-touched": [],
-                               "notes": "observed by hosts/grok/run_checks.py; no worker claim is evidence"},
+                               "notes": "observed by hosts/grok/run_checks.py; no worker claim is evidence; a pass is "
+                                        + EVIDENCE},
                   "original-brief-fingerprint": dec.get("brief-fingerprint"), "owner-profile": dec.get("profile"),
                   "decision-sha256": dec.get("decision-sha256")}
         out.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)  # never via a symlink
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(record, indent=2) + "\n")
-    return 0 if outcome == "accepted" else 1
+    # exit 0 = every check ran and passed; the record says partial / advisory; a human approves the work
+    return 0 if verification == "advisory" else 1
 
 
 if __name__ == "__main__":
