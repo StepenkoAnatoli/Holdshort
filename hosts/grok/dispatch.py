@@ -758,6 +758,9 @@ def main(argv=None) -> int:
     if isinstance(reply, dict) and "transport-error" in reply:
         print(shown(f"NOT a successful dispatch: {reply['transport-error']}"))
         return UNVERIFIED_RC
+    if isinstance(reply, dict) and reply.get("error") is not None:  # an error object, even empty, is never a success
+        print("NOT a successful dispatch: the MOCK reply carries an error")
+        return UNVERIFIED_RC
     # identity before finish, as in real mode (INCOMPLETE needs the right identity): a cut-off reply from another
     # model is not verified, never INCOMPLETE (break test of 3d215f8, H6)
     if not isinstance(reply, dict) or reply.get("model") != dec["profile-model"]:
@@ -869,6 +872,21 @@ def _publish_bundle(priv: Path, dec: dict, data: bytes):
     doc = {"schema": BINDING_SCHEMA, "decision-sha256": dec["decision-sha256"],
            "attempt": priv.name.removeprefix("dispatch-"), "brief-sha256": dec.get("brief-sha256"),
            "content-sha256": hashlib.sha256(data).hexdigest()}
+    import fcntl
+    lock_fd = os.open(priv / PUBLISH_LOCK, os.O_RDWR | os.O_CREAT | O_NOFOLLOW, 0o600)
+    try:
+        # held from the first staged byte until the directory is synced or the bundle withdrawn: apply_files.py takes
+        # this lock shared and refuses while it is held, so no reader sees a publication that is unfinished or later
+        # rolled back (GPT review of 10e5671, P1). A publisher that dies releases it with its process: its bundle is
+        # then committed when the binding's name exists and the reply has exactly one name (a staged temporary name
+        # left behind keeps a second one, which apply_files.py refuses). The lock file itself is never removed.
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        return _publish_locked(priv, reply, binding, doc, data)
+    finally:
+        os.close(lock_fd)
+
+
+def _publish_locked(priv: Path, reply: Path, binding: Path, doc: dict, data: bytes):
     created, staged = [], []  # names this call created: the only ones it may remove
     try:
         for final, blob in ((reply, data), (binding, json.dumps(doc, sort_keys=True).encode())):
@@ -888,11 +906,32 @@ def _publish_bundle(priv: Path, dec: dict, data: bytes):
             created.remove(tmp)
         _fsync_dir(priv)
     except OSError as exc:
-        for path in reversed(created):  # the binding first: never a binding without its reply
+        why = f"{exc.strerror or exc}"
+        if binding in created:  # withdraw the binding first; if it cannot be, its reply is never removed
+            try:
+                binding.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc2:
+                return None, why + "; " + _withdrawal_failed(priv, reply, binding, exc2)
+            created.remove(binding)
+        for path in reversed(created):
             with contextlib.suppress(OSError):
                 path.unlink()
-        return None, f"{exc.strerror or exc}"
+        return None, why
     return reply, None
+
+
+def _withdrawal_failed(priv: Path, reply: Path, binding: Path, exc: OSError) -> str:
+    """The binding of a failed publication could not be removed (GPT review of 10e5671, P3): keep its reply, never a
+    binding without one, and give the reply a second name, which apply_files.py refuses (it applies a single-linked
+    reply only). Says exactly what is left."""
+    left = f"the bundle could not be withdrawn ({exc.strerror or exc}): {binding} and {reply} are left"
+    try:
+        os.link(reply, priv / f".{BUNDLE_REPLY}.withdrawn-{secrets.token_hex(8)}")
+    except OSError as exc3:
+        return left + f", and the reply could not be marked withdrawn ({exc3.strerror or exc3}): do not apply it"
+    return left + "; the reply has a second name, so apply_files.py refuses it"
 
 
 def _fsync_dir(d: Path) -> None:
@@ -918,6 +957,7 @@ CONTENT_FILES = ("response-content.txt", INCOMPLETE_CONTENT, "response-content.U
 BINDING_SUFFIX = ".binding.json"  # <reply>.binding.json: the decision, attempt, brief and digest of a success
 BINDING_SCHEMA = "holdshort.grok.reply-binding.v2"
 BUNDLE_REPLY = "reply.txt"  # in the attempt's private dispatch-<nonce>/ directory, beside the response record
+PUBLISH_LOCK = "publish.lock"  # held exclusively while a bundle is published or withdrawn; apply_files.py takes it shared
 
 
 def _clear_content(state_dir: Path):
@@ -1013,7 +1053,8 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None) -> int:
     settled = r["settled"]  # chat() keeps the reply when settling failed after the send (da52177); checked above
     # an error in the record, or an "error" object inside the reply itself, is never a success nor INCOMPLETE
     # (GPT review of 7d7e519)
-    errored = bool(r.get("error")) or (isinstance(r.get("response"), dict) and bool(r["response"].get("error")))
+    # an error object in the reply counts even when empty ({}), as it did in completion_problem() (GPT on 10e5671)
+    errored = bool(r.get("error")) or (isinstance(r.get("response"), dict) and r["response"].get("error") is not None)
     # the identity chat() checked, and the record's reported model and provider against this decision (GPT, 11f931c)
     identity = r.get("identity-ok") is True and (dec is None or (
         r["model-reported"] == dec.get("profile-model")

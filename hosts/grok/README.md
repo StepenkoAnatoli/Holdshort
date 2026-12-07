@@ -164,18 +164,28 @@ opt-in OpenRouter real mode described below.
       `reply.txt.binding.json` (the decision's hash, the attempt, the brief's
       hash and the SHA-256 of exactly the bytes published). Both are written
       and synced under new private temporary names, then linked to their
-      final names (never replacing one), the binding last: a reader that
-      finds the binding finds both durable. If anything fails, only the
-      names this report created are removed (a bundle already published for
-      the attempt is kept), the call is reported as not published (exit 9)
-      and the reply stays in the response record. The parent prints the
+      final names (never replacing one), the binding last, and the
+      directory is synced. The publisher holds the attempt's `publish.lock`
+      exclusively from the first staged byte until the directory is synced
+      or the bundle withdrawn, and `apply_files.py` refuses while it is held,
+      so no reader sees an unfinished publication or one later rolled back.
+      If anything fails, only the names this report created are removed (a
+      bundle already published for the attempt is kept), the binding first;
+      the call is reported as not published (exit 9) and the reply stays in
+      the response record. If the binding itself cannot be removed, its
+      reply is kept with it (never a binding without its reply), the reply
+      is given a second name so `apply_files.py` refuses it, and the message
+      says exactly what is left. A publisher that dies releases the lock with
+      its process; what it left is applicable only if the binding exists and
+      the reply has exactly one name. The parent prints the
       `apply_files.py` command for the bundle. Concurrent reports cannot
       cross: nothing is bound under a shared name.
     - `response-content.txt` in the state directory is a readable copy only;
       it is never bound and never applied. As hygiene, each real dispatch
       removes the shared content files once its arguments are parsed; a
       content file that cannot be removed refuses the dispatch (exit 3).
-    - A record with an `error`, or a reply with an `error` object, a reported
+    - A record with an `error`, or a reply with an `error` object (even an
+      empty one), a reported
       model or provider other than the decision's, or a choice without a
       message object with string content is neither a success nor INCOMPLETE
       (exit 5).
@@ -211,8 +221,9 @@ opt-in OpenRouter real mode described below.
         field missing or of the wrong type, `settled` absent, a number that is
         negative, not finite or too large, or nesting too deep to decode);
       - 9: a verified, settled reply whose bundle could not be published
-        (nothing is left of it; the reply stays in the attempt's private
-        `response.json`, which the message names).
+        (the reply stays in the attempt's private `response.json`, which the
+        message names; normally nothing of the bundle is left, otherwise the
+        message says what is and that it is not applicable).
     - **One `--state-dir` per task.** Before the decision is used, the parent
       checks the watchdog state there with the watchdog's own validation, that
       the directory is writable, and that the watchdog's lock can be taken. A
@@ -270,7 +281,8 @@ opt-in OpenRouter real mode described below.
     attempt `N`'s published bundle in `S`. The attempt's directory and files
     are opened relative to `S` without following any link; the directory
     must be this user's and private, the reply single-linked, every read
-    size-bounded. Decision `D` is the trusted record: its hash must be the
+    size-bounded, and the attempt's `publish.lock` free (taken shared; held
+    by an unfinished publication, it refuses). Decision `D` is the trusted record: its hash must be the
     one the attempt's `auth.json` and binding name, its `brief-sha256` the
     hash of `B` (parsed once, then used to apply), and the binding's digest
     that of exactly the bytes read. Otherwise exit 3, nothing applied.
