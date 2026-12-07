@@ -913,7 +913,8 @@ class BreakTest993(Base):
                 close = [x for x in r.stdout.splitlines() if x.startswith("No dispatch.")]
                 self.assertEqual(len(walk), 1, r.stdout)
                 self.assertTrue(walk[0].startswith(f"  {once}: "), walk)
-                self.assertIn(f" {once} is not eligible" if r.stdout.count("lead-grok-FAKE") == 0 else f"{once} and", close[0])
+                q = f'"{once}"'  # #184 (1ab20af) quotes each id in the closing line, escaped once inside the quotes
+                self.assertIn(f" {q} is not eligible" if r.stdout.count("lead-grok-FAKE") == 0 else f"{q} and", close[0])
 
     def test_k3_a_refusal_prints_even_when_brief_route_cannot_be_loaded(self):
         # H3: dispatch.shown() reloaded brief_route.py on every call, so an OSError loading it (the very error being

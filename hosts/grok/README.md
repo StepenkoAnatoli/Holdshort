@@ -67,9 +67,9 @@ supervision. It does not call the xAI API and does not perform live routing.
   `host-policy.json`. The shipped file is a template: it has no authorization,
   capability fingerprints, prices, or remaining allowances, so the route is
   `blocked`, the result is advisory-only, and no profile is eligible. Nothing
-  is dispatched. A `FirstFailingGate` reason line reports the first missing
-  host input in gate order, as a presence check only (this skeleton still
-  does not apply Gates 1–5). A missing or unusable policy, or one with no
+  is dispatched. A `FirstFailingGate` reason line reports the first failing
+  gate where a presence check can place it (this skeleton still does not
+  apply Gates 1–5). A missing or unusable policy, or one with no
   authorization, fails Gate 1, which is first. Otherwise the first failing
   gate is reported as `not determined`: a present authorization or
   fingerprint is not shown to be valid, so Gates 1–2 are not established.
@@ -83,22 +83,41 @@ supervision. It does not call the xAI API and does not perform live routing.
   Exit 0 means the skeleton ran and refused honestly, not that a profile is
   usable.
 - `python3 hosts/grok/route.py --supervise-demo` — the same check, then a
-  harmless local command (`python3 -c "print('ok')"`) under
+  harmless local command (`print('ok')` in the Python running the route) under
   `tools/host_watchdog.py --cleanup-on-exit`. That is not a model call and
-  does not make a profile eligible.
-- A missing, invalid, non-UTF-8, oversized (over 1 MiB), or too-deeply-nested
+  does not make a profile eligible. `supervise rc=0` means the command
+  completed; host_watchdog returns 0 whatever its exit cleanup could verify,
+  and its own `after the command exited` line on stderr says which. A demo
+  that cannot create its temporary directory, start the supervisor or clean
+  up prints `supervise demo could not run or clean up: ...` and counts as a
+  supervise failure (exit 1), ranked after a validation or policy failure.
+- A missing, not-a-regular-file (a directory, a device), invalid, non-UTF-8,
+  oversized (over 1 MiB), or too-deeply-nested
   (over 32 levels) `--policy` file is also `blocked` / advisory-only, and the
   process exits non-zero. So is one with a duplicate key, an integer over 4300
   digits (on every Python, including 3.10.0-3.10.6, which have no built-in
-  limit), or a lone surrogate escape such as `"\ud800"`. At most 1 MiB + 1
-  byte is ever read, whatever the file's size was a moment earlier.
+  limit; from 3.10.7, a lower limit set with `PYTHONINTMAXSTRDIGITS` or
+  `-X int_max_str_digits` refuses shorter integers too), or a lone surrogate
+  escape such as `"\ud800"`. At most 1 MiB + 1 byte is ever read from the
+  file (the descriptor is read directly, with no read-ahead buffer), whatever
+  its size was a moment earlier. The file is opened non-blocking, so a FIFO
+  swapped in after the check cannot make the open wait; a path that is not a
+  regular file when it is opened is refused, and an open or read that would
+  have to wait is reported as unreadable. (A hung network or FUSE mount can
+  still block inside the open.)
 - Policy text that is printed (host, profile ids, notes, reasons) is shown with
   every non-printable character escaped (`\n`, `\x1b`, `\u2028`, ...) and the
   backslash itself doubled, so a policy cannot start an output line of its
   own or forge a decision field, and a literal `\n` in policy text never reads
   like an escaped newline.
 - A bare boolean or number, or a blank string, counts as a missing input (an
-  `"authorization": false` is no authorization: Gate 1).
+  `"authorization": false` is no authorization: Gate 1). So does an object or
+  list with no content inside it: only `null`, booleans, `NaN` or
+  `Infinity`, blank strings, or empty objects and lists (`{"x": null}`,
+  `[[], {}]`). Inside an object or list, a finite number or a non-blank
+  string is content (`{"limit": 5}` is provided).
+- Profile ids are printed in double quotes (a `"` inside one is escaped), so
+  an id cannot reword the line it appears in.
 
 - `python3 hosts/grok/route.py --policy tests/fixtures/grok-FAKE/policy-FAKE-full.json
   --brief tests/fixtures/grok-FAKE/brief-general.json --decision-out /tmp/d.json`
