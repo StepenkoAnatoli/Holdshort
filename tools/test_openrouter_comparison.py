@@ -595,7 +595,9 @@ class OpenRouterRun(Temp):
     def test_a_record_that_expires_while_the_ledger_is_awaited_is_not_charged(self):
         """GPT on 747c557, F1: the record was checked before reserve() opened and locked the spend ledger, so a record
         that expired while the ledger was awaited was still charged and the cell sent. The record is now checked
-        against the clock again inside the ledger lock, after the scan and before the reservation is written."""
+        against the clock again inside the ledger lock, after the scan and before the reservation is written. The
+        clock moves while the lock is awaited, so a check moved back between opening and locking fails this test
+        (GPT on 1d5fa9b, P3)."""
         allow = {**DEEPSEEK_ROUTE, "data_collection": "allow"}
         profile = or_profile("or-deepseek", "deepseek/deepseek-v4.1-flash-1017", allow,
                              settings={"max_output_tokens": 2000})
@@ -606,13 +608,13 @@ class OpenRouterRun(Temp):
         fx.write_record("openrouter", data_collection_allowed=["or-deepseek"],
                         expires_at=expires.strftime("%Y-%m-%dT%H:%M:%SZ"))
         runner = fx.runner(clock=clock)
-        real_open = rn.AuthorizationLedger._open
+        real_lock = rn._lock
 
-        def slow_open(ledger):  # every check before reserve() passed; the ledger is awaited past the expiry
-            clock.now = expires + timedelta(minutes=1)
-            return real_open(ledger)
+        def slow_lock(handle):  # every check before the lock passed; the lock is awaited past the expiry
+            clock.now = expires + timedelta(minutes=1)  # the clock moves only once the ledger is opened and
+            return real_lock(handle)  # its lock requested, so a check made before the lock still passes (GPT, P3)
 
-        with mock.patch.object(rn.AuthorizationLedger, "_open", slow_open):
+        with mock.patch.object(rn, "_lock", slow_lock):
             runner.run()
         self.assertEqual(fx.http["openrouter"].requests, [])
         cells = fx.cells()
