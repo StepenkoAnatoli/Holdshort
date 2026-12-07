@@ -796,6 +796,31 @@ class Crash(unittest.TestCase):
         self.assertFalse(alive(z.pid))
         z.wait()
 
+PROC_STAT_OWNER = r'''
+def proc_stat_owner():
+    """The uid that owns this process's /proc/<pid>/stat, and why it is not known (or None). Linux makes the entries
+    under /proc/<pid> root's while the process is not dumpable (the directory itself keeps the process's uid): an
+    observation of dumpability that does not go through prctl, whose answer an outer policy can make up (0 without
+    making the call: SECCOMP_RET_ERRNO with 0) for the getter as well as the setter (GPT's thirty-first review). It is
+    read with statx into a buffer filled with 0xFF first, so a statx answered so leaves the buffer as it was and reads
+    as no answer, never as root. As root, the entries are root's either way: the observation says nothing there."""
+    import ctypes, platform, struct
+    nr = {"x86_64": 332, "aarch64": 291}.get(platform.machine())  # statx
+    if nr is None:
+        return None, f"no statx number known for {platform.machine()}"
+    libc = ctypes.CDLL(None, use_errno=True)
+    buf = ctypes.create_string_buffer(b"\xff" * 256, 256)  # struct statx: stx_mask at 0, stx_uid at 20
+    path = f"/proc/{os.getpid()}/stat".encode()
+    if libc.syscall(ctypes.c_long(nr), ctypes.c_int(-100), ctypes.c_char_p(path), ctypes.c_int(0),
+                    ctypes.c_uint(0x8), buf) != 0:  # AT_FDCWD, no flags, STATX_UID
+        return None, f"statx of {path.decode()} failed: {os.strerror(ctypes.get_errno())}"
+    mask, uid = struct.unpack_from("=I", buf.raw, 0)[0], struct.unpack_from("=I", buf.raw, 20)[0]
+    if mask == 0xFFFFFFFF or not mask & 0x8:  # STATX_UID not filled in: the call did not answer
+        return None, f"statx of {path.decode()} returned without filling in its owner"
+    return uid, None
+'''
+exec(PROC_STAT_OWNER)  # the runner's copy; the case's program gets the same source (below)
+
 REUSE = r'''
 import errno, json, os, signal, socket, subprocess, sys, time, types
 sys.path.insert(0, sys.argv[1])
@@ -903,6 +928,7 @@ def group_flag():  # whether this kernel (or the simulated one) signals the grou
         os.close(fd)
         leader.kill()
         leader.wait()
+#@PROC_STAT_OWNER@
 def deny_pidfd_send_signal(err, trap=False):  # B1, B3: a real seccomp filter on this process and its children; why not
     # it could not be installed, or None. With trap, the call raises SIGSYS (SECCOMP_RET_TRAP) instead of failing with err
     import ctypes, platform, struct
@@ -1499,6 +1525,15 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         print(json.dumps(out))
         sys.exit(0)
     out["dumpable"] = libc.prctl(3, 0, 0, 0, 0)  # PR_GET_DUMPABLE: 0, so no child without CAP_SYS_PTRACE can trace it
+    # and seen so outside prctl, which an outer policy can answer with a made-up 0 for both calls: the case then
+    # reported itself non-dumpable, a child traced it, skipped its kill, and B3 passed (GPT's thirty-first review)
+    out["proc_owner"], unknown = proc_stat_owner()
+    if out["dumpable"] == 0 and os.geteuid() != 0 and (unknown or out["proc_owner"] != 0):
+        out["unusable"] = ("B3's children could trace its case here: "
+                           + (unknown or f"its /proc entries are owned by uid {out['proc_owner']}, not root, though "
+                                         "PR_GET_DUMPABLE answered 0"))
+        print(json.dumps(out))
+        sys.exit(0)
 
     class NoImports:  # first on sys.meta_path: any module not yet imported is refused, so no child's file is run here
         @staticmethod
@@ -1922,6 +1957,7 @@ elif case.startswith("status-kept-"):  # B2, as PID 1 of a pid namespace of its 
 out["killpg"] = calls
 print(json.dumps(out))
 '''
+REUSE = REUSE.replace("#@PROC_STAT_OWNER@\n", PROC_STAT_OWNER.lstrip("\n"))
 
 
 # Run as PID 1 of a new pid namespace: whether the next pid can be chosen there (/proc/sys/kernel/ns_last_pid), as R7
@@ -2324,13 +2360,25 @@ class GroupIdReuse(unittest.TestCase):
         # 0 and not make it (SECCOMP_RET_ERRNO with 0), and matched to the runner's call site alone it left the
         # runner dumpable while the case, after exec, made itself non-dumpable and reported so; a child traced the
         # runner and B3 passed (GPT's thirtieth review)
+        # The getter's answer can be made up as well (GPT's thirty-first review), so the runner is also seen
+        # non-dumpable outside prctl, from its /proc entries' owner (proc_stat_owner), unless it runs as root
         import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
         why = None
         if libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE 0
             why = f"B3's runner cannot be made non-dumpable: {os.strerror(ctypes.get_errno())}"
-        elif libc.prctl(3, 0, 0, 0, 0) != 0:  # PR_GET_DUMPABLE: what is in force
-            why = "B3's runner is still dumpable after PR_SET_DUMPABLE 0 reported success"
+        else:
+            state = libc.prctl(3, 0, 0, 0, 0)  # PR_GET_DUMPABLE: what is in force
+            state_error = os.strerror(ctypes.get_errno())
+            owner, unknown = proc_stat_owner()
+            if state < 0:
+                why = f"B3's runner's dumpability could not be read back: {state_error}"
+            elif state != 0:
+                why = "B3's runner is still dumpable after PR_SET_DUMPABLE 0 reported success"
+            elif os.geteuid() != 0 and (unknown or owner != 0):
+                why = ("B3's runner cannot be shown non-dumpable: "
+                       + (unknown or f"its /proc entries are owned by uid {owner}, not root, though PR_GET_DUMPABLE "
+                                     "answered 0"))
         if why:
             if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
                 self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
@@ -2396,6 +2444,8 @@ class GroupIdReuse(unittest.TestCase):
         # nor trace B3's case (PR_SET_DUMPABLE 0): a member that traced it skipped its kill and passed B3 (the break
         # test of 71dbfc5, H8)
         self.assertEqual(r.get("dumpable"), 0, f"B3's children could trace its case: {r}")
+        if os.geteuid() != 0:  # and seen so outside prctl: its /proc entries are root's (GPT's thirty-first review)
+            self.assertEqual(r.get("proc_owner"), 0, f"B3's case's /proc entries are not root's: {r}")
         # nor have it import a module they wrote: it imports none once they may run (the break test of 1cd1d18, H1)
         self.assertIs(r.get("imports_closed"), True, f"B3's case could import a module its children wrote: {r}")
         self.assertEqual(r["timeout"], ["verified", ""], r)
