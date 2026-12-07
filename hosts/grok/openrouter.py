@@ -1022,7 +1022,10 @@ def _exc_text(exc) -> str:
     try:
         return f"{type(exc).__name__}: {exc}"
     except BaseException:  # noqa: BLE001
-        return type(exc).__name__
+        try:
+            return str(type(exc).__name__)
+        except BaseException:  # noqa: BLE001 - even the type's name can be a property that fails (GPT round 20, F1)
+            return "an exception that cannot be described"
 
 
 def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, expected_provider, est, mt, worst,
@@ -1033,18 +1036,22 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
     # releases the reservation, or names it as still charged (GPT round 17, R17-2). This guard alone releases:
     # _prepare_send() never settles, it only reports a refusal (_Refusal) or fails, so a failure of any type, a
     # BudgetError included, is released exactly once here (GPT round 18, R18-3). The release comes first: nothing of
-    # the failure is formatted before it, so a formatter that blocks cannot hold the reservation (GPT round 19, R19-1)
+    # the failure is formatted before it, so a formatter that blocks cannot hold the reservation (GPT round 19, R19-1),
+    # and nothing of the exception's own code runs before it either: type() and `is` call no method of the exception,
+    # and the reason is read only from an exact _Refusal, whose attributes are this module's own strings (GPT round
+    # 20, F1). A subclass or anything else is released as a plain preparation failure
     try:
         req, timeout, call, timer = _prepare_send(body, ledger, log_fd, kind, label, timeout, worst, deadline_at,
                                                   recheck, call_id)
     except BaseException as exc:
         _CALL.deadline = None
-        refusal = exc if isinstance(exc, _Refusal) else None
-        left = _release(ledger, call_id, kind, label, refusal.why if refusal else "preparing the request failed",
-                        deadline_at, worst)
-        if not isinstance(exc, Exception):
+        kind_of = type(exc)
+        refusal = exc if kind_of is _Refusal else None
+        left = _release(ledger, call_id, kind, label,
+                        refusal.why if refusal is not None else "preparing the request failed", deadline_at, worst)
+        if not issubclass(kind_of, Exception):
             raise
-        if refusal:
+        if refusal is not None:
             raise refusal.cls(refusal.message + left) from exc
         raise RecheckRefused(f"preparing the request failed ({_exc_text(exc)}); nothing sent" + left) from exc
     return _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, est, mt, worst, call_id,

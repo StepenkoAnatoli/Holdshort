@@ -232,7 +232,9 @@ opt-in OpenRouter real mode described below.
       removes the shared content files once its arguments are parsed; a
       content file that cannot be removed refuses the dispatch (exit 3).
     - A record with an `error`, or a reply with an `error` object (even an
-      empty one), a reported
+      empty one) at the top level or on any choice (OpenRouter reports a
+      provider failure inside a 200 reply that way, next to partial content),
+      a reported
       model or provider other than the decision's, or a choice without a
       message object with string content is neither a success nor INCOMPLETE
       (exit 5).

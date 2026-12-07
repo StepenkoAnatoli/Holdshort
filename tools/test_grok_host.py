@@ -1629,6 +1629,19 @@ class BreakTest3d215f8(IncompleteMock):
                 self.assertNotIn("INCOMPLETE", p.stdout)
                 self.assertNotIn("Response (MOCK)", p.stdout)
 
+    def test_gpt20_an_error_on_the_mock_reply_choice_is_an_error(self):
+        # the coordinator on 5ae13ae: an "error" next to the choice's content was a success ("stop") or INCOMPLETE
+        brief = self.fix / "brief-general.json"
+        for finish in ("stop", "length"):
+            with self.subTest(finish=finish):
+                self.ledger.unlink(missing_ok=True)
+                one = {"finish_reason": finish, "message": {"content": "MOCK partial"}, "error": {"code": 502}}
+                p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve(finish, choice=one),
+                                     state=f"cerr-{finish}")
+                self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+                self.assertNotIn("INCOMPLETE", p.stdout)
+                self.assertNotIn("Response (MOCK)", p.stdout)
+
     def test_h9_an_unusable_brief_path_is_a_blocked_decision_not_a_traceback(self):
         # is_file() re-raises ENAMETOOLONG: route.py --brief crashed instead of blocking at Gate 1
         p = self.route(Path("/tmp/" + "a" * 300), policy=self.policy)

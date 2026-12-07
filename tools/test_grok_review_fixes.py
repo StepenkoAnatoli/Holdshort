@@ -4031,5 +4031,78 @@ class GPT19_ReviewOfB3db760(Base):
                 self.assertGreaterEqual(r["cost-micro"], 3_000_000, f"{enc}: the duplicate $3 charge was hidden")
 
 
+class GPT20_ReviewOf5ae13ae(Base):
+    """GPT round 20 on 5ae13ae: the guard still inspected the caught exception (isinstance, truth test) before the
+    release (F1); the coordinator's finding: an "error" on the reply's choice was not an error (choice error)."""
+
+    BODY = GPT14_ReviewOfC2554df.BODY
+    PRICE5 = GPT14_ReviewOfC2554df.PRICE5
+    _chat = GPT18_ReviewOfBccc39a._chat
+    _count_releases = GPT19_ReviewOfB3db760._count_releases
+    record = GPT11_ReviewOf7d7e519.record
+    attempt = GPT11_ReviewOf7d7e519.attempt
+    brief_file = GPT11_ReviewOf7d7e519.brief_file
+    dec = GPT11_ReviewOf7d7e519.dec
+    publish = GPT11_ReviewOf7d7e519.publish
+
+    def test_f1_an_exception_that_fails_inspection_is_still_released_once(self):
+        import urllib.request as _ur
+        OR = load("openrouter.py")
+
+        class BadClass(Exception):  # isinstance() falls back to __class__, which raises
+            @property
+            def __class__(self):
+                raise RuntimeError("inspection failed")
+
+        class BadTruth(OR._Refusal):  # a _Refusal look-alike whose truth test raises
+            def __bool__(self):
+                raise RuntimeError("truth test failed")
+
+        class BadAttr(Exception):  # any attribute read raises
+            def __getattribute__(self, name):
+                raise RuntimeError("attribute read failed")
+        for name, make in (("__class__", BadClass), ("__bool__", lambda: BadTruth("w", OR.BudgetError, "m")),
+                           ("__getattribute__", BadAttr)):
+            with self.subTest(name):
+                self.use_state_root(self.dir / f"root-{name}")
+                OR = load("openrouter.py")
+                rec = Recorder(payload=reply())
+                OR.OPENER_FACTORY = rec.factory
+                releases = self._count_releases(OR)
+                real = _ur.Request
+                _ur.Request = lambda *a, make=make, **k: (_ for _ in ()).throw(make())
+                try:
+                    with self.assertRaises(BaseException):
+                        self._chat(OR)
+                finally:
+                    _ur.Request = real
+                self.assertEqual((rec.calls, OR.spent_micro(self.spend), len(releases)), ([], 0, 1))
+
+    def test_f1_a_refusal_keeps_its_reason_in_the_ledger_and_its_class_outward(self):
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Recorder(payload=reply()).factory
+        with self.assertRaises(OR.RecheckRefused) as cm:
+            self._chat(OR, deadline_at=time.monotonic() + 60, recheck=lambda: "the decision changed")
+        self.assertIn("the decision changed", str(cm.exception))
+        settles = [e for e in OR.read_ledger(self.spend) if e["entry"] == "settle"]
+        self.assertEqual(len(settles), 1)
+        self.assertIn("the decision changed", json.dumps(settles[0]))
+
+    def test_choice_error_is_never_a_success_nor_incomplete_in_real_mode(self):
+        for finish in ("stop", "length"):
+            for err in ({"code": 502, "message": "provider failed"}, {}):
+                with self.subTest(finish=finish, err=err):
+                    letter = {("stop", True): "g", ("stop", False): "h", ("length", True): "i",
+                              ("length", False): "j"}[(finish, bool(err))]
+                    resp = {"choices": [{"finish_reason": finish, "message": {"content": "partial"}, "error": err}]}
+                    rc, reply_txt, _, out, D = self.publish(letter=letter, finish=finish, response=resp)
+                    self.assertEqual(rc, D.UNVERIFIED_RC, out)
+                    self.assertFalse(reply_txt.exists())
+                    self.assertNotIn("INCOMPLETE", out)
+                    self.assertIn("error", out)
+                    st = self.dir / f"st-{letter}"
+                    self.assertFalse((st / "response-content.txt").exists(), out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -572,8 +572,10 @@ def success_content(reply):
 
 
 def finish_reason(reply):
-    """The finish_reason of the reply's one choice. None when the reply does not have exactly one choice, or the
-    choice has none (missing, null or not a string): such a reply is never a success."""
+    """The finish_reason of the reply's one choice. None when the reply does not have exactly one choice, the choice
+    has none (missing, null or not a string), or the choice carries an error: such a reply is never a success."""
+    if choice_error(reply):
+        return None
     try:
         choices = reply["choices"]
         if not isinstance(choices, list) or len(choices) != 1:
@@ -582,6 +584,19 @@ def finish_reason(reply):
     except (KeyError, IndexError, TypeError):
         return None
     return f if isinstance(f, str) else None
+
+
+def choice_error(reply) -> bool:
+    """True when any choice of the reply carries an "error" that is not null, even an empty one. OpenRouter reports a
+    provider failure inside a 200 reply this way, next to partial content and finish_reason "error"; content beside an
+    error is never a success nor INCOMPLETE (the coordinator on 5ae13ae; as _provider_error in the calibration)."""
+    choices = reply.get("choices") if isinstance(reply, dict) else None
+    return isinstance(choices, list) and any(isinstance(c, dict) and c.get("error") is not None for c in choices)
+
+
+def reply_error(reply) -> bool:
+    """True when the reply carries an error object at the top level or on a choice, even an empty one."""
+    return (isinstance(reply, dict) and reply.get("error") is not None) or choice_error(reply)
 
 
 def _report_refusal(priv: Path, why: str) -> None:
@@ -781,7 +796,7 @@ def main(argv=None) -> int:
     if isinstance(reply, dict) and "transport-error" in reply:
         print(shown(f"NOT a successful dispatch: {reply['transport-error']}"))
         return UNVERIFIED_RC
-    if isinstance(reply, dict) and reply.get("error") is not None:  # an error object, even empty, is never a success
+    if reply_error(reply):  # an error object, even empty, at the top or on a choice, is never a success
         print("NOT a successful dispatch: the MOCK reply carries an error")
         return UNVERIFIED_RC
     # identity before finish, as in real mode (INCOMPLETE needs the right identity): a cut-off reply from another
@@ -1104,7 +1119,8 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None) -> int:
     # an error in the record, or an "error" object inside the reply itself, is never a success nor INCOMPLETE
     # (GPT review of 7d7e519)
     # an error object in the reply counts even when empty ({}), as it did in completion_problem() (GPT on 10e5671)
-    errored = bool(r.get("error")) or (isinstance(r.get("response"), dict) and r["response"].get("error") is not None)
+    # an error on a choice counts too (the coordinator on 5ae13ae)
+    errored = bool(r.get("error")) or reply_error(r.get("response"))
     # the identity chat() checked, and the record's reported model and provider against this decision (GPT, 11f931c)
     identity = r.get("identity-ok") is True and (dec is None or (
         r["model-reported"] == dec.get("profile-model")
