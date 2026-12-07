@@ -2739,6 +2739,14 @@ class GPT12_ReviewOf78a99a4(Base):
                 self.assertEqual(len(rec.calls), 1)
                 self.assertNotEqual(rc, 0, f"{name}: reported as a successful dispatch\n{self.out}")
                 self.assertFalse((state / "response-content.txt").exists())
+                # this branch's convention (owner decision, #192; the coordinator's decision for the merged head): a
+                # reply cut off at max_tokens with a message is INCOMPLETE (7), not UNVERIFIED; the rest are 5
+                if name == "cut at max_tokens":
+                    self.assertEqual(rc, D.INCOMPLETE_RC, self.out)
+                    self.assertTrue((state / "response-content.INCOMPLETE.txt").exists())
+                else:
+                    self.assertEqual(rc, D.UNVERIFIED_RC, self.out)
+                self.assertEqual(list(state.glob("dispatch-*/reply.txt*")), [], "no bundle for an unverified reply")
 
     def test_f5_a_stray_end_line_writes_nothing_and_leaves_the_file_intact(self):
         A = load("apply_files.py")

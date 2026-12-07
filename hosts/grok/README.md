@@ -176,12 +176,13 @@ opt-in OpenRouter real mode described below.
       model or provider other than the decision's, or a choice without a
       message object with string content is neither a success nor INCOMPLETE
       (exit 5).
-    - A reply cut off at `max_tokens` (`finish_reason: "length"`) is not a
-      success (owner decision). Its true cost is settled as reported. The
-      child exits 7, its content goes to
-      `response-content.INCOMPLETE.txt`, and the parent prints
-      `INCOMPLETE: …` and exits 7. This is #192's convention. A mock reply
-      cut off the same way is INCOMPLETE too.
+    - A reply cut off at `max_tokens` (`finish_reason: "length"`) with a
+      message is INCOMPLETE, not UNVERIFIED: not a success (owner decision,
+      #192's convention, kept when this branch became #187's head). Its true
+      cost is settled as reported. The child records it and exits 0; its
+      content goes to `response-content.INCOMPLETE.txt` (never bound, never
+      applied), and the parent prints `INCOMPLETE: …` and exits 7. A mock
+      reply cut off the same way is INCOMPLETE too.
     - A success needs exactly one choice that finishes with `"stop"` and
       holds a `message` object whose `content` is a string (an empty string
       counts). A missing, null, non-string or unknown `finish_reason`, more
