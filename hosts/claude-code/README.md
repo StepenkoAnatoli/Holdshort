@@ -102,7 +102,8 @@ Exit codes: 0 done; 2 invalid input, including a `now` earlier than the task's l
 is monotonic), a `difficultyTier` below the floor under an enforced policy, and a usage reading `usage` refuses; 3 refused; 4 ledger integrity (an unparseable or non-§10.5 line,
 a seq gap, or a last line with no trailing newline; the same for an unparseable or unterminated `usage.jsonl`; either file
 standing and unreadable, such as a folder of that name or a link that leads nowhere, which is never read as no file), a
-write or append that failed, and a trace lock that could not be taken or released (below).
+write or append that failed, and a trace lock that could not be taken, or released after a command that otherwise
+succeeded (below; a command that failed keeps its own exit code, and its message names the lock or folder left).
 The adapter refuses to append to a ledger it cannot read; it never skips a line. An append that fails (a full disk,
 a ledger it cannot write) is exit 4 and leaves `ledger.jsonl` or `usage.jsonl` as it was. The append opens the file once
 and keeps it open: what the file held, the append, its read-back and its undo all go through that descriptor, so an undo
@@ -160,7 +161,9 @@ this run made, then another process removed and made again meanwhile, is taken f
 `ledger.jsonl` or `usage.jsonl` this run created, and removes again after a failed append, is known by path the same way:
 it is removed only while the path names that file, and a file put at the path between that check and the removal is
 removed too. `status` and the usage summary take no lock on a trace that does not exist, read nothing in it and create
-nothing; if a writer creates the trace meanwhile, they read it once more under the lock. Limits:
+nothing; if a writer creates the trace meanwhile, they read it once more under the lock. A trace path that stands and
+leads to no folder (a link that leads nowhere, a link loop) is not a trace that does not exist: they refuse it (exit 4),
+as the writers do. Limits:
 the lock relies on the filesystem's exclusive create, which some network filesystems do not make atomic; `status` and
 the usage summary need write access to an existing trace (on a read-only one they refuse, exit 4, rather than read
 without the lock); on Windows a lock being removed while another process reads it can fail the next create with EPERM,

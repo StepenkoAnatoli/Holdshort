@@ -1418,7 +1418,8 @@ test('third break test of #193 (H2, H3, H5): a trace folder another run removes 
     if (wrote && !undone && String(p) === t3) { undone = true; FS.unlinkSync(usageFile); FS.rmdirSync(t3); }
     return orig(p, ...rest);
   };
-  const answer = withFs({ readFileSync: writer, existsSync: undo }, () => route.usageSummary({ traceDir: t3, policyPath: USAGE_POLICY_PATH, now: NOW }));
+  // (the reader's look after its pass is stands(), lstat, since the fourth break test's H2; existsSync before)
+  const answer = withFs({ readFileSync: writer, existsSync: undo, lstatSync: undo }, () => route.usageSummary({ traceDir: t3, policyPath: USAGE_POLICY_PATH, now: NOW }));
   assert.ok(wrote && undone);
   assert.equal(answer.reading, null, 'no reading: none was recorded');
   assert.ok(!existsSync(t3));
@@ -1619,6 +1620,60 @@ test('fourth break test of #193 (H1, H4): a ledger or usage.jsonl another proces
   const t5 = tmp();
   run(req({ taskId: 'f1-7' }), { traceDir: t5 });
   assert.equal(withFs({ readFileSync: afterRead(join(t5, 'ledger.jsonl'), () => {}) }, () => dispatch('f1-7', 'cc-opus-high', api(t5))).seq, 2);
+});
+
+// fourth break test of #193 (H2): a reader took a trace path that stands and leads to no folder (a link that leads
+// nowhere, a link loop) for a trace that does not exist: status answered unknown task (exit 2), and the usage summary
+// that no reading was recorded (exit 0), where the writers refused (exit 4). H3 (README): a lock that cannot be removed
+// after a command that failed keeps that command's exit code, and its message names the lock
+test('fourth break test of #193 (H2, H3): status and the usage summary refuse a trace path that stands and leads to no folder, as the writers do; a failed command whose lock stays keeps its exit code and names it', () => {
+  const base = tmp();
+  const real = join(base, 'real');
+  const link = join(base, 'link');
+  run(req({ taskId: 'f2-1' }), { traceDir: real });
+  symlinkSync(real, link);
+  FS.renameSync(real, join(base, 'real.off'));
+  const loop = join(base, 'loop');
+  symlinkSync('loop', loop);
+  for (const [dir, code] of [[link, 'ENOENT'], [loop, 'ELOOP']]) {
+    const refused = { code: 4, message: `cannot lock the trace: its folder cannot be read (${code}); nothing is read or written` };
+    assert.throws(() => status('f2-1', { traceDir: dir, policyPath: POLICY_PATH }), refused);
+    assert.throws(() => route.usageSummary({ traceDir: dir, policyPath: USAGE_POLICY_PATH, now: NOW }), refused);
+    assert.throws(() => run(req({ taskId: 'f2-2' }), { traceDir: dir }), { code: 4, message: `cannot lock the trace: its folder cannot be made (${code}); nothing is read or written` });
+    const c = cli(['status', 'f2-1', '--trace', dir]);
+    assert.equal(c.code, 4, c.stderr);
+  }
+  assert.deepEqual(readdirSync(base).sort(), ['link', 'loop', 'real.off'], 'nothing made');
+  // the trace replaced by a link that leads nowhere between the reader's look and its first try: refused, not absent
+  const t2 = tmp();
+  run(req({ taskId: 'f2-3' }), { traceDir: t2 });
+  let swapped = false;
+  const swap = (orig) => (p, ...rest) => {
+    if (!swapped && basename(String(p)) === 'route.lock' && rest[0] === 'wx') { swapped = true; FS.renameSync(t2, `${t2}.off`); symlinkSync(join(base, 'nowhere'), t2); }
+    return orig(p, ...rest);
+  };
+  assert.throws(() => withFs({ openSync: swap }, () => status('f2-3', { traceDir: t2, policyPath: POLICY_PATH, lockWaitMs: 0 }), { lockToo: true }), { code: 4, message: 'cannot lock the trace: route.lock (ENOENT); nothing is read or written' });
+  assert.ok(swapped);
+  // a trace that does not exist is still read as empty, and nothing is made
+  const none = join(base, 'none');
+  assert.throws(() => status('f2-1', { traceDir: none, policyPath: POLICY_PATH }), { code: 2, message: 'unknown task f2-1: no ledger records' });
+  assert.ok(!existsSync(none));
+  // the same path made a link that leads nowhere during that reader's pass: its look after the pass refuses it, rather
+  // than answer from the pass
+  const gone = join(base, 'gone');
+  let linked = false;
+  const linking = (orig) => (p, ...rest) => {
+    if (!linked && basename(String(p)) === basename(POLICY_PATH)) { linked = true; symlinkSync(join(base, 'nowhere'), gone); }
+    return orig(p, ...rest);
+  };
+  assert.throws(() => withFs({ readFileSync: linking }, () => status('f2-1', { traceDir: gone, policyPath: POLICY_PATH })), { code: 4, message: 'cannot lock the trace: its folder cannot be read (ENOENT); nothing is read or written' });
+  assert.ok(linked);
+  // H3: a refused or invalid command whose lock cannot be removed keeps its exit code; the message names the lock
+  const t3 = tmp();
+  run(req({ taskId: 'f2-4' }), { traceDir: t3 });
+  const keep = (orig) => (p, ...rest) => { if (basename(String(p)) === 'route.lock') throw fsError('EPERM'); return orig(p, ...rest); };
+  assert.throws(() => withFs({ unlinkSync: keep }, () => run(req({ taskId: 'f2-5', objective: '' }), { traceDir: t3 }), { lockToo: true }), { code: 2, message: /; route\.lock could not be removed \(EPERM\): remove it before the next run$/ });
+  assert.ok(existsSync(join(t3, 'route.lock')));
 });
 
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,

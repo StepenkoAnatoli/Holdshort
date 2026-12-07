@@ -922,12 +922,13 @@ function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false
   // trace and reads nothing in it (third break test: H3: a writer that created the trace and removed it again during
   // the reader's pass left the reader answering from what it had read). A writer can create the trace meanwhile and be
   // half-way through its record, so a reader that then finds the trace reads it once more under the lock (GPT review of
-  // #193, round 7)
+  // #193, round 7). Whatever stands at the trace's path counts, as for the stores (stands): one that leads to no folder
+  // is refused, below (fourth break test: H2)
   const readAbsent = () => {
     let result;
     let failure = null;
     try { result = fn(true); } catch (e) { failure = e; }
-    if (!again && existsSync(traceDir)) return withTraceLock(traceDir, command, fn, { waitMs, reader, again: true });
+    if (!again && stands(traceDir)) return withTraceLock(traceDir, command, fn, { waitMs, reader, again: true });
     if (failure !== null) throw failure;
     return result;
   };
@@ -948,8 +949,16 @@ function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false
       throw notTaken(`cannot lock the trace: its folder cannot be made (${e?.code ?? 'error'}); nothing is read or written`);
     }
   };
+  // a reader of a trace path that stands and leads to no folder (a link that leads nowhere, a link loop) refuses, as a
+  // writer does: it is never read as no trace (fourth break test: H2: status answered unknown task, and the usage
+  // summary no reading; the third break test's H1 for the trace itself)
   if (!existsSync(traceDir)) {
-    if (reader) return readAbsent();
+    if (reader) {
+      if (!stands(traceDir)) return readAbsent();
+      let code = 'error';
+      try { statSync(traceDir); } catch (e) { code = e?.code ?? 'error'; }
+      throw notTaken(`cannot lock the trace: its folder cannot be read (${code}); nothing is read or written`);
+    }
     makeFolder();
   }
   const path = join(traceDir, LOCK_NAME);
@@ -974,9 +983,11 @@ function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false
       // finds no trace, as when there was none; a writer makes it again, and its next try is made only before the
       // deadline (third break test: H5: past the deadline, a wait of 0 included, it was refused as route.lock (ENOENT))
       if (e?.code === 'ENOENT') {
-        if (reader) return readAbsent();
-        makeFolder();
-        continue;
+        if (!reader) {
+          makeFolder();
+          continue;
+        }
+        if (!stands(traceDir)) return readAbsent();
       }
       if (e?.code !== 'EEXIST') throw notTaken(`cannot lock the trace: ${LOCK_NAME} (${e?.code ?? 'error'}); nothing is read or written`);
       if (clock() >= deadline) throw held();
