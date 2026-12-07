@@ -597,8 +597,11 @@ class Helpers(Base):
             G.build(args)
         p = subprocess.run([sys.executable, str(GROK / "openrouter_run_policy.py"), "--calibration", str(cal), "--spend-ledger", "s",
                             "--workspace", "w", "--tasks", "t", "--actor", "a", "--granted", "g", "--provenance", "p",
-                            "--out", str(ROOT / "run-policy.json")], capture_output=True, text=True, timeout=60)
+                            "--out", str(ROOT / "run-policy.json"), *LEAD_ARGV],
+                           capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 2)
+        # the repository guard itself refused, not argparse (GPT review round 14, F4)
+        self.assertIn("inside the repository", p.stderr)
         self.assertFalse((ROOT / "run-policy.json").exists())
 
     def test_q5_run_policy_reads_only_this_users_one_spend_ledger(self):

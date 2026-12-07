@@ -63,6 +63,7 @@ import json
 import math
 import os
 import sys
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -617,6 +618,7 @@ def send_child(argv) -> int:
         print("REFUSED in child: the child accepts exactly --send-child <auth.json> from a dispatching parent", file=sys.stderr)
         return REFUSED
     auth_path = Path(argv[1])
+    started = time.monotonic()  # the chat deadline runs from here, preparation included (GPT round 14, F2)
     # child_verify() runs verify(child=True): Gates 1-5 again at the real time, same profile required, immediately
     # before the send (gates.md binding item 3), so time spent after the parent's check cannot carry a passed deadline
     # or an expired fingerprint through
@@ -628,9 +630,24 @@ def send_child(argv) -> int:
     response = auth_path.parent / "response.json"
     if args.real_openrouter:
         OR = _load("grok_openrouter", "openrouter.py")
+
+        def recheck():
+            """The time-sensitive checks again, after chat()'s blocking steps and just before the send: Gates 1-5
+            at the real time, the same decision, and the authorization's lifetime (GPT review round 14, F2)."""
+            _, d, why = verify(args, child=True)
+            if why:
+                return why
+            if d["decision-sha256"] != dec["decision-sha256"]:
+                return "decision differs from the authorized one"
+            auth = json.loads(_read_private(auth_path, 64 * 1024))
+            age = datetime.datetime.now(datetime.timezone.utc).timestamp() - float(auth["created-at"])
+            if not (0 <= age <= min(float(auth["ttl-s"]), AUTH_TTL_S)):
+                return "authorization expired"
+            return None
         try:
             r = OR.chat(body, price, ledger=args.spend_ledger, request_log=args.request_log, kind="dispatch",
-                        label=dec["task-id"], stop_at=args.policy_doc["allowances"]["stop-at-usd"])
+                        label=dec["task-id"], stop_at=args.policy_doc["allowances"]["stop-at-usd"],
+                        deadline_at=started + OR.CHAT_TIMEOUT_S, recheck=recheck)
         except OR.BudgetError as exc:
             _write_private(response, json.dumps({"refused": str(exc)}).encode())
             return 0  # recorded: the parent reports the budget refusal

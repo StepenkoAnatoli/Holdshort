@@ -868,15 +868,24 @@ def _proven_cost(parsed: dict, price: dict):
         raw_total = usage.get("total_tokens")
         if raw_total is not None and _count(raw_total) not in (pt + ct, pt + ct + (rt or 0)):
             details_bad = True
+    elif pt is not None or ct is not None or rt is not None:
+        # one count unreadable or missing: every count that is readable still proves its own part (prompt alone,
+        # completion plus reasoning, or reasoning alone). The usage stays incomplete, so settlement is the larger of
+        # this and the worst case (GPT review round 14, F1)
+        out_tokens = (ct or 0) + (rt or 0)
+        computed = _ceil(Decimal(pt or 0) * _rate(price, "input-per-mtok")
+                         + Decimal(out_tokens) * _rate(price, "output-per-mtok") + _request_micro(price))
     if computed is None and reported is None:
         why = "usage.cost invalid" if cost_bad else "usage token counts missing or invalid"
         return None, why, False
-    complete = computed is not None and not cost_bad and not details_bad
+    complete = pt is not None and ct is not None and not cost_bad and not details_bad
     if reported is None:
         src = "tokens x bound price (no usage.cost)" if not cost_bad else "tokens x bound price (usage.cost invalid)"
         return computed, src, complete
     if computed is None:
         return reported, "usage.cost (token counts missing or invalid)", False
+    if pt is None or ct is None:
+        return max(reported, computed), "usage.cost or the readable token counts, whichever is higher", False
     if reported >= computed:
         return reported, "usage.cost", complete
     return computed, "tokens x bound price (usage.cost was lower)", complete
@@ -899,12 +908,18 @@ def settlement(status, parsed, price: dict, worst_micro: int, max_tokens: int, i
 
 
 def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str, label: str,
-         stop_at: float = STOP_AT_USD, timeout: float = CHAT_TIMEOUT_S, expected_provider: str = EXPECTED_PROVIDER) -> dict:
+         stop_at: float = STOP_AT_USD, timeout: float = CHAT_TIMEOUT_S, expected_provider: str = EXPECTED_PROVIDER,
+         deadline_at: float | None = None, recheck=None) -> dict:
     """One real POST /chat/completions with an atomic reservation, settlement and a redacted request log.
 
     body must carry model, plain-text messages and max_tokens. Raises BudgetError (or LedgerError)
     before sending when the worst case would pass stop_at or the ledger is not intact.
     """
+    # one absolute deadline (time.monotonic()) for everything from here: the log open, the spend-ledger lock wait,
+    # the reservation and the network call. A caller that started earlier (dispatch's child) passes its own start's
+    # deadline, so preparation time counts too and the paid call can never outlast the watchdog (GPT round 14, F2)
+    if deadline_at is None:
+        deadline_at = time.monotonic() + timeout
     if not has_key():
         raise BudgetError(f"{KEY_ENV} is not set")
     body = dict(body)
@@ -938,7 +953,8 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     except OSError as exc:
         raise BudgetError(f"request log {request_log} unusable ({type(exc).__name__}: {exc}); nothing sent") from exc
     try:
-        return _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, expected_provider, est, mt, worst)
+        return _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, expected_provider, est, mt, worst,
+                            deadline_at, recheck)
     finally:
         try:  # a close error never replaces the result or the primary exception (GPT review of 78a99a4, F3)
             os.close(log_fd)
@@ -946,7 +962,16 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
             pass
 
 
-def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, expected_provider, est, mt, worst) -> dict:
+def _release(ledger, call_id, kind, label, why) -> None:
+    """Nothing was sent: settle the reservation at 0. If even that fails it stays at its worst case (fail closed)."""
+    try:
+        settle(ledger, call_id, 0, {"kind": kind, "label": label, "cost-source": f"not sent ({why})"})
+    except (LedgerError, OSError):
+        pass
+
+
+def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, expected_provider, est, mt, worst,
+                 deadline_at, recheck) -> dict:
     call_id = reserve(ledger, worst, stop_at, {"kind": kind, "label": label, "model-requested": body["model"],
                                                "prompt-estimate": est, "max-tokens": mt})
     try:
@@ -955,15 +980,27 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
                             "headers": {"Authorization": "Bearer [REDACTED]", "Content-Type": "application/json"},
                             "body": _redact_key(body)})  # a key the caller put in the prompt is not logged (F6)
     except Exception as exc:  # nothing has been sent: release the reservation and refuse
-        try:
-            settle(ledger, call_id, 0, {"kind": kind, "label": label, "cost-source": "not sent (request log failed)"})
-        except (LedgerError, OSError):
-            pass  # the reservation then stays at its worst case: fail closed
+        _release(ledger, call_id, kind, label, "request log failed")
         raise BudgetError(f"request log write failed ({type(exc).__name__}); nothing sent") from exc
+    # after the blocking steps (lock wait, log write): the time-sensitive checks again, then the time left. A wait
+    # that carried the call past a gate, the authorization's lifetime or the deadline sends nothing (GPT round 14, F2)
+    why = None
+    if recheck is not None:
+        try:
+            why = recheck()
+        except Exception as exc:
+            why = f"recheck before sending failed ({type(exc).__name__})"
+    remaining = deadline_at - time.monotonic()
+    if why is None and remaining <= 0:
+        why = "the call's deadline passed before sending (time spent preparing or waiting for the spend ledger)"
+    if why:
+        _release(ledger, call_id, kind, label, why)
+        raise BudgetError(f"{why}; nothing sent")
+    timeout = min(timeout, remaining)
     req = urllib.request.Request(OPENROUTER_BASE + "/chat/completions", data=json.dumps(body).encode("utf-8"),
                                  headers={"Content-Type": "application/json",
                                           "Authorization": "Bearer " + os.environ[KEY_ENV].strip()}, method="POST")
-    status, parsed, error = None, None, None
+    status, parsed, error, evidence = None, None, None, None
     # one deadline for the whole call: at `timeout` seconds the call's sockets are shut down, so a reply dripped slowly
     # enough to reset every per-read timeout still ends here, settled at the worst case (coordinator's measured H10)
     # (connection set-up included: GPT review of 5184083)
@@ -988,6 +1025,7 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
             if isinstance(left, int) and not isinstance(left, bool) and left > 0:
                 raise ValueError(f"incomplete reply: {left} bytes of the declared Content-Length never arrived")
             parsed = json.loads(data)
+            evidence = _billing_evidence(parsed)
     except urllib.error.HTTPError as exc:
         status = exc.code
         try:
@@ -1020,7 +1058,11 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
     parsed = _redact_key(parsed)  # a reply echoing the key never reaches response.json (GPT review of e761da9)
     p = parsed if isinstance(parsed, dict) else {}
     identity_ok = status == 200 and p.get("model") == body["model"] and p.get("provider") == expected_provider
-    cost, source = settlement(status, parsed, price, worst, mt, identity_ok)
+    # a reply dropped above (unencodable, too deep) is not kept, but the usage it carried was readable: it is still
+    # proof of cost. With no usable reply the identity is not ok, so settlement is max(worst case, that proof)
+    # (GPT review round 14, F1)
+    billed = parsed if parsed is not None else ({"usage": evidence} if evidence else None)
+    cost, source = settlement(status, billed, price, worst, mt, identity_ok)
     usage = p.get("usage") if isinstance(p.get("usage"), dict) else {}
     details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
     meta = {"kind": kind, "label": label, "model-requested": body["model"], "model-reported": _short(p.get("model")),
@@ -1181,6 +1223,28 @@ def _depth_over(obj, limit: int) -> bool:
                 return True
             stack.extend((v, d + 1) for v in (o.values() if isinstance(o, dict) else o))
     return False
+
+
+def _billing_evidence(parsed):
+    """The reply's usage numbers alone (scalars, one level of completion_tokens_details): small, shallow and
+    serialisable whatever else the reply holds, so they survive when the reply itself must be dropped."""
+    usage = parsed.get("usage") if isinstance(parsed, dict) else None
+    if not isinstance(usage, dict):
+        return None
+
+    def num(v):
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else ("unreadable" if v is not None else None)
+    out = {k: num(usage.get(k)) for k in ("prompt_tokens", "completion_tokens", "total_tokens", "cost")}
+    details = usage.get("completion_tokens_details")
+    if isinstance(details, dict):
+        out["completion_tokens_details"] = {"reasoning_tokens": num(details.get("reasoning_tokens"))}
+    elif details is not None:
+        out["completion_tokens_details"] = "unreadable"
+    try:
+        json.dumps(out)
+    except (ValueError, OverflowError):
+        return None
+    return {k: v for k, v in out.items() if v is not None}
 
 
 def _short(v):

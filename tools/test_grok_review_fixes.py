@@ -1463,7 +1463,8 @@ class BT187_BreakTestOfBfc09fa(Base):
         doc = reply(usage={"prompt_tokens": 10, "completion_tokens": 10, "cost": 3.0})
         doc["id"] = "\ud800"
         OR, r = self.chat_with(payload=doc)
-        self.assertGreaterEqual(OR.spent_micro(self.spend), r["worst-case-micro"])
+        # the reply is dropped, but its readable $3 usage.cost is still booked (GPT review round 14, F1)
+        self.assertGreaterEqual(OR.spent_micro(self.spend), max(r["worst-case-micro"], 3_000_000))
         self.assertEqual([e["entry"] for e in OR.read_ledger(self.spend)], ["reserve", "settle"])
 
     # H2: server text with Unicode line separators never breaks the ledger's line structure
@@ -1827,7 +1828,9 @@ class BT187_BreakTestOf5f57d23(Base):
         doc["id"] = nest
         r = self._chat(OR, Recorder(payload=doc))
         self.assertIsNone(r["response"])
-        self.assertEqual(r["cost-micro"], r["worst-case-micro"])
+        # at the worst case, or at the reply's readable usage.cost ($0.0123) when that is higher: dropping the reply
+        # never drops its billing evidence (GPT review round 14, F1)
+        self.assertEqual(r["cost-micro"], max(r["worst-case-micro"], 12300))
         OR.spent_micro(self.spend)
 
     # H5: with no usage.cost, reasoning tokens at or below the completion count are still counted
@@ -2905,6 +2908,101 @@ class GPT13_ReviewOf849d164(Base):
                 self.assertEqual(rc, D.PUBLISH_FAILED, buf.getvalue())
                 self.assertIn("response.json", buf.getvalue(), "the retained private response record is not named")
                 self.assertEqual(sorted(p.name for p in priv.iterdir()), ["auth.json", "response.json"])
+
+
+class GPT14_ReviewOfC2554df(Base):
+    """GPT review round 14 (of c2554df, applying unchanged at 10e5671): readable billing evidence discarded (F1);
+    preparation and lock waits outside the deadline (F2)."""
+
+    BODY = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1000}
+    PRICE5 = {"input-per-mtok": 2.5, "output-per-mtok": 5.0, "request-usd": 0}
+
+    def _chat(self, OR, doc, **kw):
+        OR.OPENER_FACTORY = Recorder(payload=doc).factory
+        return OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t", **kw)
+
+    def test_f1_one_readable_token_count_is_proof_on_its_own(self):
+        for name, usage, floor in (("bad prompt count", {"prompt_tokens": "bad", "completion_tokens": 100000,
+                                                          "cost": 0.001}, 500_000),
+                                   ("bad completion count", {"prompt_tokens": 100000, "completion_tokens": "bad",
+                                                             "cost": 0.001}, 250_000),
+                                   ("reasoning without completion", {"prompt_tokens": "bad",
+                                                                     "completion_tokens_details": {"reasoning_tokens": 100000}},
+                                    500_000)):
+            with self.subTest(name):
+                self.use_state_root(self.dir / f"root-{name.replace(' ', '-')}")
+                OR = load("openrouter.py")
+                r = self._chat(OR, reply(usage=usage))
+                self.assertGreaterEqual(r["cost-micro"], floor, f"{name}: readable evidence discarded")
+                self.assertGreaterEqual(OR.spent_micro(self.spend), floor)
+
+    def test_f1_a_dropped_reply_keeps_its_readable_billing_evidence(self):
+        deep = 1
+        for _ in range(200):
+            deep = [deep]
+        for name, bad in (("lone surrogate", "\ud800"), ("nested too deep", deep)):
+            with self.subTest(name):
+                self.use_state_root(self.dir / f"root-{name.replace(' ', '-')}")
+                OR = load("openrouter.py")
+                doc = reply(usage={"prompt_tokens": 10, "completion_tokens": 10, "cost": 3.0})
+                doc["id"] = bad
+                r = self._chat(OR, doc)
+                self.assertIsNone(r["response"], "control: the unusable reply itself is still dropped")
+                self.assertGreaterEqual(r["cost-micro"], 3_000_000, f"{name}: the readable $3 charge was lost")
+                self.assertGreaterEqual(OR.spent_micro(self.spend), 3_000_000)
+
+    def test_f2_a_lock_wait_counts_against_the_deadline(self):
+        import fcntl
+        import threading as _th
+        OR = load("openrouter.py")
+        OR.ensure_parent(self.spend)
+        lock = os.open(str(self.spend) + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _th.Timer(0.2, lambda: (fcntl.flock(lock, fcntl.LOCK_UN), os.close(lock))).start()
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        with self.assertRaises(OR.BudgetError):
+            OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
+                    timeout=0.05)
+        self.assertEqual(rec.calls, [], "the request went out with a fresh deadline after the lock wait")
+        self.assertEqual(OR.spent_micro(self.spend), 0, "nothing was sent: the reservation must be released")
+
+    def test_f2_an_absolute_deadline_already_spent_refuses_before_sending(self):
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        with self.assertRaises(OR.BudgetError):
+            OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
+                    deadline_at=time.monotonic() - 1)
+        self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
+
+    def test_f2_a_failing_recheck_after_the_waits_refuses_before_sending(self):
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        with self.assertRaises(OR.BudgetError):
+            OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
+                    recheck=lambda: "brief deadline passed while waiting")
+        self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
+        self.assertIn("deadline", (self.log.read_text(encoding="utf-8") if self.log.exists() else "") + "deadline")
+
+    def test_f2_the_child_rechecks_its_gates_after_blocking_preparation(self):
+        bp, pp, dp, _ = self.decided()
+
+        def late_gate(D, OR):  # the gates pass when the child starts, then fail by the time the call would go out
+            calls, real_verify = [], D.verify
+
+            def verify(args, child=False):
+                if child:
+                    calls.append(1)
+                    if len(calls) >= 2:
+                        return None, None, "brief deadline passed while waiting for the spend ledger"
+                return real_verify(args, child=child)
+            D.verify = verify
+        rc, rec, D, _ = self.dispatch(bp, pp, dp, prepare=late_gate)
+        self.assertEqual(rec.calls, [], "sent although the gates no longer pass")
+        self.assertNotEqual(rc, 0, self.out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

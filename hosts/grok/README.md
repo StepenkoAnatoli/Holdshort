@@ -32,7 +32,11 @@ opt-in OpenRouter real mode described below.
   from a successful reply before it is returned or written).
   The watchdog `--timeout` defaults to, and
   must be at least, 330 s (`chat()` waits up to 300 s for a reply; that is one
-  deadline for the whole call, connection set-up included, not per socket read:
+  deadline for the whole call, counted from the sending child's start, so its
+  verification, the spend-ledger lock wait and the request-log write use it up
+  too; after those waits the child re-runs Gates 1-5, the decision and the
+  authorization's lifetime, and a failure or an exhausted deadline releases the
+  reservation and sends nothing; connection set-up is included, not per socket read:
   a DNS lookup or TCP connect still running at the deadline is abandoned and
   its socket closed unused, and at 300 s the call's connections are shut down
   (through a duplicate of each descriptor, so this reaches the TLS socket too),
@@ -89,8 +93,9 @@ opt-in OpenRouter real mode described below.
     the dispatch is reported as not settled (exit 5). When the failure comes after the
     ledger line was written (while updating `.head`), the ledger no longer
     matches its head and every later reader fails closed until it is repaired
-    by hand; the error says so. A reply nested deeper than 64 levels is not
-    kept and settles at the worst case; only a short string `id`, `model` and
+    by hand; the error says so. A reply nested deeper than 64 levels, or one
+    that cannot be re-serialised, is not kept and settles at the larger of the
+    worst case and its readable usage numbers, which are kept apart first; only a short string `id`, `model` and
     `provider` from the reply go into the ledger. The mock keeps a caller-chosen `--ledger` (required
     there); it spends nothing.
   - `openrouter_run_policy.py` reads the same spend ledger for the allowance
@@ -138,7 +143,9 @@ opt-in OpenRouter real mode described below.
     - A reply whose model or provider is not exactly the requested one, or
       whose usage is only partly readable, settles at the larger of the worst
       case and what its readable usage proves (a valid `usage.cost` alone, or
-      valid token counts alone, counts as proof). Absurd values (a cost above
+      valid token counts alone, counts as proof; with one count unreadable,
+      each readable count still proves its own part: prompt, completion plus
+      reasoning, or reasoning alone). Absurd values (a cost above
       $1,000,000 or a count above 10^12) prove nothing.
     - Otherwise the cost is the larger of `usage.cost` and tokens × price,
       with reasoning tokens added on top of `completion_tokens` unless a
