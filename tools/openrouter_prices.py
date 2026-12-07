@@ -203,10 +203,10 @@ MODELED_RATES = {"prompt", "completion", "input_cache_write", "input_cache_read"
 # audio input, reasoning token, web search). The row prices none of them, so each is accepted only at zero. Any other
 # key, and any condition other than an override's own (utc_days, utc_start, utc_end; min_prompt_tokens), refuses
 # whatever its value: zero can be a meaningful condition. A nonzero web_search price refuses too: every request
-# disables the web plugin (`{"id": "web", "enabled": false}`, OpenRouter's documented per-request disable of a default
+# disables the documented plugin ids (`{"id": "web", "enabled": false}`, OpenRouter's per-request disable of a default
 # plugin), but an administrator-enforced default ("Prevent overrides") cannot be overridden by a request, so a search
-# the request did not ask for could still be billed. The row fails closed; the authorization's plugin statement and
-# the runner's over-list settlement cover the zero-fee case.
+# the request did not ask for could still be billed. The row fails closed; the owner's plugin statement, the run key's
+# credit limit and the runner's reported-cost checks cover the rest (comparison_transports, comparison_runner).
 ADDITIVE_FEES = {"request", "image", "image_output", "audio", "input_audio_cache", "internal_reasoning", "web_search"}
 
 

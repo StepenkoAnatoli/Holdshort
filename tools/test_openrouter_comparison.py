@@ -122,10 +122,34 @@ def or_doc(text=PERFECT, *, model="openai/gpt-6-luna", provider="OpenAI", select
     return doc
 
 
+# GET /api/v1/key for the run key, as the limits page documents it: a credit limit at the authorization's allowance
+# ($10), no reset, and the workspace the owner's plugin statement names
+KEY_INFO = {"data": {"label": "comparison-run", "limit": 10.0, "limit_remaining": 10.0, "limit_reset": None,
+                     "include_byok_in_limit": False, "usage": 0, "is_free_tier": False, "workspace_id": "ws-test"}}
+
+
+class ORHTTP(HeaderHTTP):
+    """HeaderHTTP that also answers OpenRouter's current-key read (kept apart from the model requests)."""
+
+    def __init__(self, respond, headers, key_info=None):
+        super().__init__(respond, headers)
+        self.key_info = copy.deepcopy(KEY_INFO) if key_info is None else key_info
+        self.key_reads = []
+
+    def open(self, request, timeout):
+        if request.full_url == ct.OPENROUTER_KEY_ENDPOINT:
+            self.key_reads.append({"method": request.get_method(), "data": request.data,
+                                   "headers": {k.lower(): v for k, v in request.header_items()}})
+            if isinstance(self.key_info, Exception):
+                raise self.key_info
+            return base.HeaderResponse(json.dumps(self.key_info).encode("utf-8"), {})
+        return super().open(request, timeout)
+
+
 class ORFixture(Fixture):
     """Fixture with an OpenRouter price sheet and fake opener."""
 
-    def __init__(self, tmp: Path, *, profiles=None, sheet=None, respond=None, headers=None, **kwargs):
+    def __init__(self, tmp: Path, *, profiles=None, sheet=None, respond=None, headers=None, key_info=None, **kwargs):
         self._sheet = sheet or SHEET
         name = "tools/comparison/prices-openrouter-test.json"
         target = tmp / "root" / name
@@ -139,7 +163,8 @@ class ORFixture(Fixture):
                 kwargs["extra_edit"](doc)
         kwargs.pop("extra_edit", None)
         super().__init__(tmp, profiles=profiles if profiles is not None else [or_profile()], edit=edit, **kwargs)
-        self.http["openrouter"] = HeaderHTTP(respond or (lambda body: or_doc(model=body["model"])), headers or {})
+        self.http["openrouter"] = ORHTTP(respond or (lambda body: or_doc(model=body["model"])), headers or {},
+                                         key_info)
 
     def options(self):
         return {**super().options(), "openrouter": {"opener": self.http["openrouter"]}}
@@ -262,7 +287,7 @@ class OpenRouterRequest(Temp):
             "reasoning": {"effort": "low"}, "service_tier": "default",
             "provider": {"only": ["openai"], "allow_fallbacks": False, "require_parameters": True,
                          "data_collection": "deny"},
-            "plugins": [{"id": "web", "enabled": False}]})
+            "plugins": [{"id": "web", "enabled": False}, {"id": "response-healing", "enabled": False}]})
         headers = request["headers"]
         self.assertEqual(headers["authorization"], "Bearer test-openrouter")
         self.assertEqual(headers.get("x-openrouter-metadata"), "enabled")
@@ -317,8 +342,9 @@ class OpenRouterRequest(Temp):
         transport("prompt text")
         body = http.requests[0]["body"]
         self.assertFalse({"tools", "web_search_options", "tool_choice"} & set(body))
-        # the documented per-request disable of a default web plugin, on every request
-        self.assertEqual(body["plugins"], [{"id": "web", "enabled": False}])
+        # the documented per-request disable of a default plugin, for each documented plugin id, on every request
+        self.assertEqual(body["plugins"], [{"id": "web", "enabled": False}, {"id": "response-healing", "enabled": False}])
+        self.assertEqual(ct.OPENROUTER_PLUGIN_IDS, ("web", "response-healing"))
         for extra in ({"plugins": [{"id": "web"}]}, {"tools": [{"type": "web_search"}]},
                       {"web_search_options": {}}):
             with self.assertRaises(ct.TransportFailure, msg=str(extra)) as caught:
@@ -528,46 +554,179 @@ class OpenRouterRun(Temp):
         self.assertEqual({c["spend"]["basis"] for c in cells}, {"observed"})
         self.assertEqual({c["provider_cost_check"] for c in cells}, {None})
 
-    def test_a_live_openrouter_cell_needs_the_plugin_attestation(self):
-        """The owner states in the authorization record that no administrator-enforced plugin default applies, since
-        that would override the request's disable and the code cannot read account settings (GPT round 4 of #195)."""
+    def test_a_live_openrouter_cell_needs_the_plugin_statement(self):
+        """The owner states that no plugin default (enforced or not) is on in the run key's workspace: the request
+        disables only the documented plugin ids, and no API reads the settings (GPT round 5 of #195)."""
         fx = build(self, profiles=[or_profile()])
-        fx.write_record("openrouter", **{ct.ENFORCED_PLUGINS_FIELD: None})
         record = json.loads((fx.auth_dir / "openrouter.json").read_text(encoding="utf-8"))
-        del record[ct.ENFORCED_PLUGINS_FIELD]
+        del record[ct.PLUGIN_FREE_FIELD]
         (fx.auth_dir / "openrouter.json").write_text(json.dumps(record), encoding="utf-8")
         fx.runner().run()
         cells = fx.cells()
         self.assertFalse(any(c["sent"] for c in cells))
-        self.assertIn(ct.ENFORCED_PLUGINS_FIELD, cells[0]["reason"])
+        self.assertIn(ct.PLUGIN_FREE_FIELD, cells[0]["reason"])
 
-    def test_the_plugin_attestation_is_an_instant_within_the_authorization(self):
+    def test_the_plugin_statement_names_a_workspace_and_is_run_scoped(self):
         fx = build(self, profiles=[or_profile()])
         record = json.loads((fx.auth_dir / "openrouter.json").read_text(encoding="utf-8"))
-        now = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
+        now = datetime(2026, 11, 28, 12, tzinfo=timezone.utc)
         kwargs = dict(manifest_sha256=fx.manifest["manifest_sha256"], profile_id="or-luna", endpoint=None, now=now)
-        field = ct.ENFORCED_PLUGINS_FIELD
-        ct.guard_authorization("openrouter", {**record, field: "2026-06-01T00:00:00Z"}, **kwargs)
-        ct.guard_authorization("openrouter", {**record, field: "2026-01-01T00:00:00Z"}, **kwargs)  # = approved_at
+        field = ct.PLUGIN_FREE_FIELD
+
+        def statement(**change):
+            return {**record, field: {"workspace_id": "ws-test", "checked_at": "2026-11-28T06:00:00Z", **change}}
+        ct.guard_authorization("openrouter", statement(), **kwargs)
+        ct.guard_authorization("openrouter", statement(checked_at="2026-11-27T12:00:00Z"), **kwargs)  # 24 h exactly
+        ct.guard_authorization("openrouter", statement(checked_at="2026-11-28T12:00:00Z"), **kwargs)  # = now
         missing = {k: v for k, v in record.items() if k != field}
-        for bad in (missing, {**record, field: None}, {**record, field: True}, {**record, field: "yes"},
-                    {**record, field: "2026-12-08T00:00:00Z"},      # after now
-                    {**record, field: "2025-12-31T23:59:59Z"}):     # before the authorization's approved_at
+        for bad in (missing, {**record, field: None}, {**record, field: "2026-11-28T06:00:00Z"},
+                    {**record, field: {"workspace_id": "ws-test"}},
+                    {**record, field: {"workspace_id": "ws-test", "checked_at": "2026-11-28T06:00:00Z", "x": 1}},
+                    statement(workspace_id=""), statement(workspace_id=7), statement(workspace_id="ws test\n"),
+                    statement(checked_at="2026-11-27T11:59:59Z"),   # more than 24 h before now
+                    statement(checked_at="2026-11-28T12:00:01Z"),   # after now
+                    statement(checked_at="yesterday"), statement(checked_at=None)):
             with self.assertRaises(ct.TransportFailure, msg=str(bad.get(field, "missing"))) as caught:
                 ct.guard_authorization("openrouter", bad, **kwargs)
             self.assertEqual(caught.exception.reason, "authorization")
             self.assertIn(field, str(caught.exception))
         # the statement is OpenRouter's alone: another provider's record may not carry it
-        other = json.loads(json.dumps({**record, "provider": "openai", "endpoint": ct.ENDPOINTS["openai"]}))
+        other = {**statement(), "provider": "openai", "endpoint": ct.ENDPOINTS["openai"]}
         with self.assertRaisesRegex(ct.TransportFailure, field):
             ct.guard_authorization("openai", other, **kwargs)
+        self.assertFalse(hasattr(ct, "ENFORCED_PLUGINS_FIELD"))
+
+    def test_the_run_key_is_read_once_with_no_body_and_binds_the_run(self):
+        fx = build(self, profiles=[or_profile(), deepseek_profile()],
+                   respond=lambda body: or_doc(model=body["model"],
+                                               provider="DeepSeek" if body["model"].startswith("deepseek") else "OpenAI",
+                                               selected="DeepSeek" if body["model"].startswith("deepseek") else "OpenAI"))
+        fx.runner().run()
+        reads = fx.http["openrouter"].key_reads
+        self.assertEqual(len(reads), 1)
+        self.assertEqual((reads[0]["method"], reads[0]["data"]), ("GET", None))
+        self.assertEqual(reads[0]["headers"]["authorization"], "Bearer test-openrouter")
+        self.assertTrue(all(c["status"] == "completed" for c in fx.cells()))
+
+    def test_the_run_key_must_carry_a_credit_limit_within_the_allowance_in_the_stated_workspace(self):
+        """The provider-side credit limit is the hard cap (GPT round 5 of #195): the run key's own limit must be set,
+        never reset, be no higher than the authorization's spend allowance ($10 here), and the key must belong to the
+        workspace the plugin statement names when the key read reports one."""
+        def with_(**change):
+            info = copy.deepcopy(KEY_INFO)
+            info["data"].update(change)
+            return info
+        no_workspace = copy.deepcopy(KEY_INFO)
+        del no_workspace["data"]["workspace_id"]
+        cases = [
+            (with_(limit=None, limit_remaining=None), "credit limit"),
+            (with_(limit=25.0), "credit limit"),
+            (with_(limit=0), "credit limit"),
+            (with_(limit=True), "credit limit"),
+            (with_(limit_reset="daily"), "resets"),
+            (with_(workspace_id="ws-other"), "workspace"),
+            (with_(workspace_id=7), "workspace"),
+            ({"data": "x"}, "current-key"),
+            ({"nope": {}}, "current-key"),
+            (http_error(401), "current-key"),
+        ]
+        for info, words in cases:
+            with self.subTest(words=words, info=str(info)[:80]):
+                fx = build(self, profiles=[or_profile()], key_info=info)
+                fx.runner().run()
+                cells = fx.cells()
+                self.assertFalse(any(c["sent"] for c in cells))
+                self.assertEqual(cells[0]["reason_code"], "live-preconditions")
+                self.assertIn(words, cells[0]["reason"])
+                self.assertNotIn("test-openrouter", json.dumps(cells))
+        fx = build(self, profiles=[or_profile()], key_info=with_(limit=10.0, limit_remaining=3.0))
+        fx.runner().run()
+        self.assertTrue(all(c["status"] == "completed" for c in fx.cells()))
+        # a key read that reports no workspace: a public set runs (the limit is stated), a private set refuses
+        fx = build(self, profiles=[or_profile()], key_info=no_workspace)
+        fx.runner().run()
+        self.assertTrue(all(c["status"] == "completed" for c in fx.cells()))
+
+    def test_a_key_read_without_a_workspace_refuses_a_private_set(self):
+        no_workspace = copy.deepcopy(KEY_INFO)
+        del no_workspace["data"]["workspace_id"]
+        problems = ct.openrouter_key_problems(no_workspace["data"], {"spend_allowance_usd": 10.0,
+                                                                     ct.PLUGIN_FREE_FIELD: {"workspace_id": "ws-test"}},
+                                              private_task_set=True)
+        self.assertTrue(any("workspace" in p for p in problems), problems)
+        self.assertEqual(ct.openrouter_key_problems(no_workspace["data"], {"spend_allowance_usd": 10.0,
+                                                                           ct.PLUGIN_FREE_FIELD: {"workspace_id":
+                                                                                                  "ws-test"}},
+                                                    private_task_set=False), [])
+
+    # -- unknown cost (GPT round 5 of #195, F3)
+
+    def or_crash_then_resume(self, exc):
+        fx = build(self, profiles=[or_profile()])
+        state = {"sent": 0}
+
+        def factory(profile):
+            real = ct.openrouter_transport(profile["model"], profile["settings"], profile["route"],
+                                           key="test-openrouter", timeout_s=30, opener=fx.http["openrouter"])
+
+            def call(prompt):
+                state["sent"] += 1
+                if state["sent"] == 1:
+                    raise exc
+                return real(prompt)
+            return call
+        with self.assertRaises(type(exc)):
+            fx.runner(transport_factory=factory).run()
+        fx.runner(transport_factory=factory).run()
+        return state["sent"], fx.cells()
+
+    def test_an_interrupted_priced_openrouter_cell_is_unreconciled_and_stops_the_profile(self):
+        sent, cells = self.or_crash_then_resume(KeyboardInterrupt())
+        self.assertEqual(sent, 1)
+        self.assertEqual(cells[0]["status"], "interrupted")
+        self.assertEqual(cells[0]["provider_cost_check"], "unknown")
+        self.assertEqual(cells[0]["spend"]["basis"], "reservation-kept-usage-unknown")
+        self.assertTrue(cells[1:] and all(c["reason_code"] == "profile-stopped" for c in cells[1:]))
+        self.assertTrue(all("provider-cost-unknown" in c["reason"] for c in cells[1:]))
+
+    def test_an_answer_without_a_reported_cost_is_unreconciled_and_stops_the_profile(self):
+        def respond(body):
+            doc = or_doc(model=body["model"])
+            del doc["usage"]["cost"]
+            return doc
+        fx = build(self, profiles=[or_profile()], respond=respond)
+        fx.runner().run()
+        cells = fx.cells()
+        sent = [c for c in cells if c["sent"]]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual((sent[0]["provider_cost_check"], sent[0]["reason_code"], sent[0]["score"]),
+                         ("unknown", "provider-cost-unknown", None))
+        self.assertTrue(all(c["reason_code"] == "profile-stopped" for c in cells if not c["sent"]))
+
+    def test_a_connection_lost_after_sending_is_unreconciled_and_stops_the_profile(self):
+        import urllib.error
+        fx = build(self, profiles=[or_profile()], respond=lambda body: urllib.error.URLError("reset"))
+        fx.runner().run()
+        cells = fx.cells()
+        sent = [c for c in cells if c["sent"]]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual((sent[0]["reason_code"], sent[0]["provider_cost_check"]), ("connection", "unknown"))
+        self.assertTrue(all(c["reason_code"] == "profile-stopped" for c in cells if not c["sent"]))
+
+    def test_an_http_error_answer_is_not_an_unknown_cost(self):
+        fx = build(self, profiles=[or_profile()], respond=lambda body: http_error(500))
+        fx.runner().run()
+        sent = [c for c in fx.cells() if c["sent"]]
+        self.assertEqual(len(sent), 10)  # an HTTP error answer is not billed as a call; a 500 stops nothing
+        self.assertEqual({c["provider_cost_check"] for c in sent}, {None})
 
     def test_the_report_and_the_runner_price_long_context_writes_alike(self):
         sheet = copy.deepcopy(SHEET)
         sheet["profiles"]["or-luna"]["long_context"] = {"threshold_input_tokens": 271999, "input_rate_per_mtok": 0.2,
                                                        "output_rate_per_mtok": 0.75, "cache_write_rate_per_mtok": 0.25}
         usage = {"input_tokens": 300000, "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 300000},
-                 "output_tokens": 700, "output_tokens_details": {"reasoning_tokens": 300}, "total_tokens": 300700}
+                 "output_tokens": 700, "output_tokens_details": {"reasoning_tokens": 300}, "total_tokens": 300700,
+                 "cost": 0.07}  # below the list charge; a priced OpenRouter answer with no cost is unreconciled
         fx = build(self, sheet=sheet, limits={"max_input_tokens": 10_000_000, "max_usd": 1000},
                    respond=lambda body: or_doc(model=body["model"], usage=usage))
         fx.runner().run()

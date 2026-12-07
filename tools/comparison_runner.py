@@ -718,6 +718,7 @@ class Runner:
         self.mono_fn = mono_fn or time.monotonic
         self.authorization_dir = Path(authorization_dir)
         self.transport_options = transport_options or {}
+        self._openrouter_key = None  # the run key's GET /api/v1/key record (or its failure), read once per run
         self.transport_factory = transport_factory or (self._live_transport if live else self._mock_transport)
         self.private_root = guard_private_dir(chosen_private_dir(private_dir, self.env), self.env)
         for attempt in range(1 if run_id else 10):
@@ -845,12 +846,28 @@ class Runner:
                                    now=now, private_task_set=self.private_set)
         except ct.TransportFailure as error:
             reasons.append(str(error))
+        else:
+            if provider == "openrouter" and not problem:
+                reasons.extend(self._openrouter_key_problems(record))
         # independently of the record's first failure (guard_authorization stops there), so an unqualified record
         # and the missing private-set approval are both listed, once each
         egress = self.private_egress_problem(profile)
         if egress and egress not in reasons:
             reasons.append(egress)
         return reasons
+
+    def _openrouter_key_problems(self, record: dict) -> list:
+        """The run key's credit limit and workspace (ct.openrouter_key_problems), read once per run."""
+        if self._openrouter_key is None:
+            try:
+                self._openrouter_key = ct.openrouter_key_info(
+                    self.env[ct.KEY_ENV["openrouter"]], opener=self.transport_options.get("openrouter", {}).get("opener"),
+                    timeout_s=self.manifest["run_limits"]["per_call_timeout_s"])
+            except ct.TransportFailure as error:
+                self._openrouter_key = error
+        if isinstance(self._openrouter_key, ct.TransportFailure):
+            return [str(self._openrouter_key)]
+        return ct.openrouter_key_problems(self._openrouter_key, record, private_task_set=self.private_set)
 
     def private_egress_problem(self, profile: dict) -> Optional[str]:
         """Why a private task set may not go to this profile's provider, or None: the provider's comparison
@@ -966,8 +983,16 @@ class Runner:
                          provider_cost_check=self._interrupted_cost_check(profile))
 
     def _interrupted_cost_check(self, profile: dict):
-        """A sent router cell that never returned has no reported cost: `unknown`, which stops the profile."""
-        return "unknown" if self.live and cm.is_router(profile) else None
+        """A sent router or priced OpenRouter cell that never returned has no reported cost: `unknown` (unreconciled),
+        which stops the profile."""
+        return "unknown" if self.live and (cm.is_router(profile) or self._reconciled(profile)) else None
+
+    @staticmethod
+    def _reconciled(profile: dict) -> bool:
+        """A priced OpenRouter profile: every sent cell's reported usage.cost is checked against its list-rate spend
+        (over-list settles at it; none is unknown), since a plugin or other charge the row does not bound would show
+        only there."""
+        return profile["provider"] == "openrouter" and not cm.is_router(profile)
 
     def _cost_check_of(self, event: dict):
         """An end's provider-cost check; an interrupted live router end journaled without one is `unknown`."""
@@ -1045,12 +1070,16 @@ class Runner:
                       "output_tokens": reservation["output_tokens"] if out_t is None else out_t,
                       "usd": reported, "basis": "provider-reported"}
                      if reported is not None else {**reservation, "basis": "reservation-kept-usage-unknown"})
-        if (self.live and sent and profile["provider"] == "openrouter" and not cm.is_router(profile)
-                and over_list(extra["provider_reported_cost_usd"], spend.get("usd"))):
-            # billed above what the row bounds (a plugin the account enforces, say): the ledger never understates,
-            # and the profile stops
-            spend = {**spend, "usd": extra["provider_reported_cost_usd"], "basis": "provider-reported-over-list"}
-            cost_check = "over-list"
+        if self.live and sent and self._reconciled(profile):
+            reported = extra["provider_reported_cost_usd"]
+            if reported is None and (failure is None or failure.http_status is None):
+                # sent and answered (or cut off) with no reported cost: what it was billed is unknown, so the call is
+                # unreconciled and the profile stops pending reconciliation (an HTTP error answer is not billed)
+                cost_check = "unknown"
+            elif over_list(reported, spend.get("usd")):
+                # billed above what the row bounds (a plugin, say): settled at the reported figure; the profile stops
+                spend = {**spend, "usd": reported, "basis": "provider-reported-over-list"}
+                cost_check = "over-list"
         if not sent:
             spend = {"input_tokens": 0, "output_tokens": 0, "usd": 0.0, "basis": "not-sent"}
         common = dict(sent=sent, attribution=record, prompt_sha256=prompt_sha, raw_sha256=raw_sha, spend=spend,
@@ -1068,6 +1097,11 @@ class Runner:
                              f"the provider-reported cost ${spend['usd']:.6f} is above the list-rate charge, so it is "
                              "settled at the reported figure; the answer is kept privately, not scored, and the "
                              "profile stops", score=None, **common)
+        if result and cost_check == "unknown" and not cm.is_router(profile):
+            return self._end(base, "completed", ROUTER_COST_STOPS[cost_check],
+                             "the answer carries no valid provider-reported cost, so the call is unreconciled (its "
+                             "spend is the list-rate figure); the answer is kept privately, not scored, and the "
+                             "profile stops pending reconciliation", score=None, **common)
         if result and cost_check in ROUTER_COST_STOPS:
             return self._end(base, "completed", ROUTER_COST_STOPS[cost_check],
                              "the router's provider-reported cost is "
@@ -1189,7 +1223,8 @@ class Runner:
             why = "reported a cost over its per-call ceiling (provider-cost-over-ceiling)"
         elif (stopped.get("provider_cost_check") == "unknown" or stopped.get("reason_code") == "provider-cost-unknown"
               or stopped.get("status") == "interrupted"):
-            why = "returned no valid provider-reported cost, a router's only price basis (provider-cost-unknown)"
+            why = ("returned no valid provider-reported cost (a router's only price basis; for a priced OpenRouter "
+                   "profile, an unreconciled call) (provider-cost-unknown)")
         else:
             why = (f"returned HTTP {stopped['http_status']} before any of its cells was answered (a bad or "
                    "unsupported model id, a malformed request, or a rate limit or exhausted quota)")

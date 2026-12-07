@@ -121,13 +121,16 @@ AUTH_FIELDS = {"schema_version", "provider", "status", "endpoint", "manifest_sha
 # (held-out) task set because it does not train on API inputs. Its only value is "approved".
 PRIVATE_SETS_FIELD = "private_task_sets"
 PRIVATE_SETS_APPROVED = "approved"
-# Required on an OpenRouter record, refused on any other: the instant at which the owner checked OpenRouter's Plugins
-# settings (account and organization) and found no plugin default with "Prevent overrides" on. Every request disables
-# the web plugin (`plugins: [{"id": "web", "enabled": false}]`, the documented per-request disable), but an enforced
-# default cannot be overridden by a request, and no API reads those settings, so only the owner can state it. It must
-# fall inside the authorization (approved_at <= it <= now).
-ENFORCED_PLUGINS_FIELD = "no_enforced_plugin_defaults_at"
-OPTIONAL_AUTH_FIELDS = {PRIVATE_SETS_FIELD, ENFORCED_PLUGINS_FIELD}
+# Required on an OpenRouter record, refused on any other: the owner's statement that NO plugin default (enforced or
+# not) is on in the OpenRouter workspace the run key belongs to, {"workspace_id": ..., "checked_at": <instant>}. Every
+# request disables the documented plugin ids (OPENROUTER_PLUGIN_IDS), but other plugins have no documented id, an
+# enforced default ("Prevent overrides") blocks a request's disable, and no API reads plugin settings, so only the
+# owner can state it. Run-scoped: checked_at is at most PLUGIN_STATEMENT_MAX_AGE before now and not after it. The
+# workspace is compared with the run key's own (openrouter_key_problems).
+PLUGIN_FREE_FIELD = "plugin_free_workspace"
+PLUGIN_STATEMENT_MAX_AGE = timedelta(hours=24)
+WORKSPACE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+OPTIONAL_AUTH_FIELDS = {PRIVATE_SETS_FIELD, PLUGIN_FREE_FIELD}
 COUNTERS = ua.COUNTER_FIELDS
 
 
@@ -304,15 +307,19 @@ def guard_authorization(provider: str, record, *, manifest_sha256: str, profile_
     if not approved <= now < expires:
         refuse(f"comparison authorization for {provider} is not current (approved_at <= now < expires_at)")
     if provider == "openrouter":
-        if ENFORCED_PLUGINS_FIELD not in record:
-            refuse(f"OpenRouter comparison authorization must carry {ENFORCED_PLUGINS_FIELD}: the instant the owner "
-                   "found no plugin default with \"Prevent overrides\" on (an enforced default cannot be disabled by "
-                   "the request)")
-        checked = _instant(record[ENFORCED_PLUGINS_FIELD], ENFORCED_PLUGINS_FIELD)
-        if not approved <= checked <= now:
-            refuse(f"comparison authorization {ENFORCED_PLUGINS_FIELD} must fall between approved_at and now")
-    elif ENFORCED_PLUGINS_FIELD in record:
-        refuse(f"{ENFORCED_PLUGINS_FIELD} is an OpenRouter statement; a {provider} record may not carry it")
+        statement = record.get(PLUGIN_FREE_FIELD)
+        if not isinstance(statement, dict) or set(statement) != {"workspace_id", "checked_at"}:
+            refuse(f"OpenRouter comparison authorization must carry {PLUGIN_FREE_FIELD}: {{\"workspace_id\": ..., "
+                   "\"checked_at\": ...}, the owner's statement that no plugin default, enforced or not, is on in the "
+                   "workspace of the run key")
+        if type(statement["workspace_id"]) is not str or not WORKSPACE_ID.fullmatch(statement["workspace_id"]):
+            refuse(f"comparison authorization {PLUGIN_FREE_FIELD}.workspace_id is not a workspace id")
+        checked = _instant(statement["checked_at"], f"{PLUGIN_FREE_FIELD}.checked_at")
+        if not now - PLUGIN_STATEMENT_MAX_AGE <= checked <= now:
+            refuse(f"comparison authorization {PLUGIN_FREE_FIELD}.checked_at must be within "
+                   f"{PLUGIN_STATEMENT_MAX_AGE.total_seconds() / 3600:g} h before now (a statement for this run)")
+    elif PLUGIN_FREE_FIELD in record:
+        refuse(f"{PLUGIN_FREE_FIELD} is an OpenRouter statement; a {provider} record may not carry it")
     if private_task_set and not private_sets_approved(record):
         raise TransportFailure(private_egress_message(provider), reason="private-egress", sent=False,
                                status="refused")
@@ -637,6 +644,13 @@ def _route_problem(model, route) -> Optional[str]:
     return None
 
 
+# The plugin ids OpenRouter's plugins page names (docs/guides/features/plugins): "web" in its examples and
+# "response-healing" in its multi-plugin example. PDF inputs, context compression, Alignment, Armor and the Pareto
+# router are listed there without an id, so no request can name them; the owner's statement covers them.
+OPENROUTER_PLUGIN_IDS = ("web", "response-healing")
+OPENROUTER_KEY_ENDPOINT = "https://openrouter.ai/api/v1/key"
+
+
 def openrouter_payload(model: str, prompt: str, settings: dict, route: dict, *, private_task_set: bool = False) -> dict:
     """The OpenAI Responses payload plus OpenRouter's provider block: one first-party provider (its base slug), no
     fallback, every parameter honoured, no provider that collects data; ZDR endpoints only for a private task set.
@@ -650,10 +664,62 @@ def openrouter_payload(model: str, prompt: str, settings: dict, route: dict, *, 
                            "data_collection": "deny"}
     if private_task_set:
         payload["provider"]["zdr"] = True
-    # the documented per-request disable of a default web plugin (docs/guides/features/plugins, "Disabling a default
-    # plugin"); an administrator-enforced default overrides it, which the authorization's ENFORCED_PLUGINS_FIELD rules out
-    payload["plugins"] = [{"id": "web", "enabled": False}]
+    # the documented per-request disable of a default plugin (docs/guides/features/plugins, "Disabling a default plugin"),
+    # for every plugin id the docs name; an enforced default, or a plugin with no documented id, is ruled out by the
+    # owner's PLUGIN_FREE_FIELD statement
+    payload["plugins"] = [{"id": plugin, "enabled": False} for plugin in OPENROUTER_PLUGIN_IDS]
     return payload
+
+
+def openrouter_key_info(key: str, *, opener=None, timeout_s: float = 30) -> dict:
+    """The run key's own record from GET /api/v1/key (docs/api-reference/limits, "Checking your limits"): its `data`
+    object. Free of model calls; the key is sent only in the Authorization header and never echoed."""
+    request = urllib.request.Request(OPENROUTER_KEY_ENDPOINT, method="GET",
+                                     headers={"authorization": f"Bearer {key}", "user-agent": USER_AGENT})
+    http = opener or dc.build_opener()
+    try:
+        with http.open(request, timeout=_timeout(timeout_s)) as response:
+            body = response.read(MAX_RESPONSE_BYTES + 1)
+        doc = json.loads(body.decode("utf-8")) if len(body) <= MAX_RESPONSE_BYTES else None
+    except urllib.error.HTTPError as error:
+        code = error.code
+        error.close()
+        raise TransportFailure(f"OpenRouter current-key read failed with status {code}", reason="key-info",
+                               sent=False, status="refused") from None
+    except (urllib.error.URLError, ValueError, UnicodeError, RecursionError, OSError, dc.DispatchRefused):
+        raise TransportFailure("OpenRouter current-key read failed", reason="key-info", sent=False,
+                               status="refused") from None
+    data = doc.get("data") if isinstance(doc, dict) else None
+    if not isinstance(data, dict):
+        raise TransportFailure("OpenRouter current-key read returned no key record", reason="key-info", sent=False,
+                               status="refused")
+    return data
+
+
+def openrouter_key_problems(info: dict, record: dict, *, private_task_set: bool) -> list:
+    """Why the run key may not carry this run: its own credit limit is the hard cap, so it must be set, never reset,
+    and be no higher than the authorization's spend allowance; and the key must be in the workspace the owner's plugin
+    statement names. The documented key record does not describe `workspace_id` (it appears in the docs' sample
+    output only): when the read carries none, a public set runs on the statement alone and a private set refuses."""
+    problems = []
+    limit, allowance = info.get("limit"), record.get("spend_allowance_usd")
+    if (type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0
+            or type(allowance) not in (int, float) or limit > allowance):
+        problems.append(f"the OpenRouter run key must have its own credit limit, above 0 and no higher than the "
+                        f"authorization's spend_allowance_usd ({allowance!r}); its limit is {_provider_token(limit)} "
+                        "(null is unlimited): set one in OpenRouter's key settings, the hard cap for the run")
+    if info.get("limit_reset") is not None:
+        problems.append(f"the OpenRouter run key's credit limit resets ({_provider_token(info.get('limit_reset'))}); a "
+                        "resetting limit is no hard cap for the run: set it to never reset")
+    workspace = info.get("workspace_id")
+    stated = (record.get(PLUGIN_FREE_FIELD) or {}).get("workspace_id")
+    if workspace is None:
+        if private_task_set:
+            problems.append("the OpenRouter current-key read reports no workspace_id, so the run key cannot be shown to "
+                            f"be in the workspace {PLUGIN_FREE_FIELD} names; a private task set is refused")
+    elif type(workspace) is not str or workspace != stated:
+        problems.append(f"the OpenRouter run key belongs to another workspace than the one {PLUGIN_FREE_FIELD} names")
+    return problems
 
 
 def _model_token(value) -> str:

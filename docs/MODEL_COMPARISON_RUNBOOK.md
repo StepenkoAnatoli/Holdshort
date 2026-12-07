@@ -217,32 +217,50 @@ not restate a listed cache-write price, a recognized additive fee (`request`,
 `web_search`) that is not zero, any other pricing field or condition besides the input,
 output, cache-write and cache-read rates and the window or long-context
 conditions whatever its value, and a cache-read rate above the row's lowest input
-rate. Every OpenRouter request disables the web plugin with
-`plugins: [{"id": "web", "enabled": false}]`, OpenRouter's documented
-per-request disable of a default plugin; it carries no tools or
-`web_search_options`, and a search variant such as `:online` is no model id. An
-administrator-enforced plugin default ("Prevent overrides" in OpenRouter's
-Plugins settings) blocks that disable, and no API reads those settings, so:
+rate. Every OpenRouter request disables each plugin id OpenRouter's plugins
+page names, `plugins: [{"id": "web", "enabled": false}, {"id":
+"response-healing", "enabled": false}]`, its documented per-request disable of a
+default plugin; it carries no tools or `web_search_options`, and a search variant
+such as `:online` is no model id. The other plugins on that page (PDF inputs,
+context compression, Alignment, Armor, the Pareto router) have no documented id,
+an administrator-enforced default ("Prevent overrides") blocks a request's
+disable, and no API reads plugin settings, so:
 
 - a nonzero `web_search` price still refuses (fail closed). xAI's listing (read
   2026-12-06) lists one, so Grok cannot be priced until the owner decides
   otherwise;
-- the OpenRouter authorization record must carry
-  `no_enforced_plugin_defaults_at`: the instant the owner checked the account's
-  and organization's Plugins settings and found no plugin with "Prevent
-  overrides" on. It must fall between `approved_at` and now; without it no
-  OpenRouter cell is sent. Another provider's record may not carry it;
+- the OpenRouter authorization record must carry `plugin_free_workspace`:
+  `{"workspace_id": "<the run key's workspace>", "checked_at": "<instant>"}`,
+  the owner's statement that no plugin default, enforced or not, is on in that
+  workspace (Settings > Plugins). It is run-scoped: `checked_at` must be at most
+  24 hours before now and not after it, so it is written for each run (the run's
+  `max_wall_seconds` is 8 hours). Without it no OpenRouter cell is sent; another
+  provider's record may not carry it;
+- before the first OpenRouter cell the runner reads the run key's own record
+  (`GET https://openrouter.ai/api/v1/key`, no model call), once per run. The
+  key's credit limit is the hard cap: `limit` must be set (null is unlimited),
+  above 0 and no higher than the authorization's `spend_allowance_usd`, and
+  `limit_reset` must be null (a resetting limit is no cap). When the read
+  carries a `workspace_id` it must equal the statement's; OpenRouter documents
+  that field only in a sample response, so when it is absent a public task set
+  runs on the statement alone and a private set refuses. A failed read refuses;
 - a cell whose provider-reported `usage.cost` is above its list-rate charge by
   more than rounding ($0.000001 plus one part in a million) settles at the
   reported figure (spend basis `provider-reported-over-list`, cost check
-  `over-list`), is kept unscored, and stops the profile, so the ledger never
-  understates.
+  `over-list`), is kept unscored, and stops the profile;
+- a sent cell with no reported cost (an answer without `usage.cost`, a
+  connection cut after sending, or a call interrupted and found on resume) is
+  unreconciled (cost check `unknown`, reason `provider-cost-unknown`): its spend
+  is the list-rate figure or the kept reservation, which may understate an
+  unbounded charge, so the profile stops pending reconciliation against
+  OpenRouter's activity log. An HTTP error answer is not treated as billed.
+  The key's credit limit, not the ledger, is the hard cap.
 
 A reply that shows a tool or search anyway (an output item other than a message or
 reasoning, or a nonzero web-search or server-tool counter in `usage`, such as
 the documented `usage.server_tool_use_details.web_search_requests`) is an
-identity mismatch: kept, unscored, and the profile stops; a reported cost above
-the list charge settles at the reported figure, as above. With no cache-write price listed, each window's and the long-context
+identity mismatch: kept, unscored, and the profile stops; its reported cost is
+checked as above. With no cache-write price listed, each window's and the long-context
 override's write rate is the one it restates, else its own input rate, and the
 row takes the dearest. Worst case
 (`comparison_runner._reservation_usd` at the longest run id): luna $0.16,
