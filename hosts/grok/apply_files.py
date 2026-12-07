@@ -253,9 +253,20 @@ def bound_reply(state_dir: Path, attempt: str, decision: Path, brief: dict):
             st = os.fstat(afd)
             if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) & 0o077:
                 raise ValueError("the attempt directory is not this user's private directory")
-            auth = json.loads(_read_at(afd, "auth.json", 64 * 1024))
-            binding = json.loads(_read_at(afd, "reply.txt.binding.json", MAX_BINDING_BYTES))
-            raw = _read_at(afd, "reply.txt", MAX_REPLY_BYTES, single_link=True)
+            # the publisher holds publish.lock exclusively until its bundle is synced or withdrawn: refuse while it is
+            # held, never read an unfinished publication (GPT review of 10e5671, P1)
+            import fcntl
+            lfd = os.open("publish.lock", os.O_RDONLY | nofollow, dir_fd=afd)
+            try:
+                try:
+                    fcntl.flock(lfd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return None, f"the publication of attempt {attempt} is unfinished (its publisher holds the lock); retry"
+                auth = json.loads(_read_at(afd, "auth.json", 64 * 1024))
+                binding = json.loads(_read_at(afd, "reply.txt.binding.json", MAX_BINDING_BYTES))
+                raw = _read_at(afd, "reply.txt", MAX_REPLY_BYTES, single_link=True)
+            finally:
+                os.close(lfd)
         finally:
             os.close(afd)
     except (OSError, ValueError, AttributeError, RecursionError) as exc:

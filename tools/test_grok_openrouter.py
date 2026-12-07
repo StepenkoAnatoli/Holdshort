@@ -546,6 +546,7 @@ def bind(reply: Path, where: Path, brief: Path):
     out = bundle / "reply.txt"
     out.write_bytes(reply.read_bytes())
     (bundle / "auth.json").write_text(json.dumps({"nonce": attempt, "decision-sha256": sha}), encoding="utf-8")
+    (bundle / "publish.lock").write_bytes(b"")
     dec = where / f"bound-decision-{reply.name}.json"
     dec.write_text(json.dumps({"decision-sha256": sha, "brief-sha256": brief_sha}), encoding="utf-8")
     (bundle / "reply.txt.binding.json").write_text(json.dumps(

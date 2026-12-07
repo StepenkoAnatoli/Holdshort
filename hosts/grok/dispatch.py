@@ -775,6 +775,9 @@ def main(argv=None) -> int:
     if isinstance(reply, dict) and "transport-error" in reply:
         print(shown(f"NOT a successful dispatch: {reply['transport-error']}"))
         return UNVERIFIED_RC
+    if isinstance(reply, dict) and reply.get("error") is not None:  # an error object, even empty, is never a success
+        print("NOT a successful dispatch: the MOCK reply carries an error")
+        return UNVERIFIED_RC
     # identity before finish, as in real mode (INCOMPLETE needs the right identity): a cut-off reply from another
     # model is not verified, never INCOMPLETE (break test of 3d215f8, H6)
     if not isinstance(reply, dict) or reply.get("model") != dec["profile-model"]:
@@ -886,6 +889,34 @@ def _publish_bundle(priv: Path, dec: dict, data: bytes):
     doc = {"schema": BINDING_SCHEMA, "decision-sha256": dec["decision-sha256"],
            "attempt": priv.name.removeprefix("dispatch-"), "brief-sha256": dec.get("brief-sha256"),
            "content-sha256": hashlib.sha256(data).hexdigest()}
+    import fcntl
+    try:  # a lock that cannot be opened or taken is a publication failure like any other (GPT review of 9d61661, P2)
+        lock_fd = os.open(priv / PUBLISH_LOCK, os.O_RDWR | os.O_CREAT | O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        return None, f"{PUBLISH_LOCK} cannot be opened ({exc.strerror or exc})"
+    try:
+        # held from the first staged byte until the bundle is committed or withdrawn: apply_files.py takes this lock
+        # shared and refuses while it is held, so no reader sees a publication that is unfinished or later rolled back
+        # (GPT review of 10e5671, P1). The lock file is never removed or replaced. A publisher that dies releases it
+        # when every descriptor of it is closed (a forked child holding one delays that); what it left is applicable
+        # only if committed, see _publish_locked().
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            return None, f"{PUBLISH_LOCK} cannot be taken ({exc.strerror or exc})"
+        return _publish_locked(priv, reply, binding, doc, data)
+    finally:
+        os.close(lock_fd)
+
+
+def _publish_locked(priv: Path, reply: Path, binding: Path, doc: dict, data: bytes):
+    """Stage, link and sync the bundle; commit it by removing the reply's staged name last (GPT review of 9d61661, P1).
+
+    Until that final unlink the reply has a second name, which apply_files.py refuses (it applies a single-linked
+    reply only): a failure, a failed rollback or the publisher's death at any earlier point leaves nothing applicable,
+    with no further filesystem change needed to keep it so. That unlink is the commit; nothing after it can turn the
+    publication into a failure (a later directory sync is best effort: if the unlink were lost in a crash, the second
+    name would come back and the bundle would be refused, never wrongly applied)."""
     created, staged = [], []  # names this call created: the only ones it may remove
     try:
         for final, blob in ((reply, data), (binding, json.dumps(doc, sort_keys=True).encode())):
@@ -897,18 +928,32 @@ def _publish_bundle(priv: Path, dec: dict, data: bytes):
                 fh.flush()
                 os.fsync(fh.fileno())
             staged.append((tmp, final))
-        for tmp, final in staged:  # reply first; the binding's name appears last and commits the bundle
+        for tmp, final in staged:  # reply first, then the binding
             os.link(tmp, final)
             created.append(final)
-        for tmp, _ in staged:
-            os.unlink(tmp)
-            created.remove(tmp)
-        _fsync_dir(priv)
+        reply_tmp, binding_tmp = staged[0][0], staged[1][0]
+        os.unlink(binding_tmp)
+        created.remove(binding_tmp)
+        _fsync_dir(priv)  # both final names durable while the reply still has its staged second name
+        os.unlink(reply_tmp)  # the commit: the reply now has one name
+        created.remove(reply_tmp)
     except OSError as exc:
-        for path in reversed(created):  # the binding first: never a binding without its reply
+        why = f"{exc.strerror or exc}"
+        if binding in created:  # withdraw the binding first; if it cannot be, leave everything else as it is
+            try:
+                binding.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc2:
+                return None, (f"{why}; the bundle could not be withdrawn ({exc2.strerror or exc2}): {binding} and {reply} "
+                              f"are left, and the reply keeps its staged second name, so apply_files.py refuses it")
+            created.remove(binding)
+        for path in reversed(created):
             with contextlib.suppress(OSError):
                 path.unlink()
-        return None, f"{exc.strerror or exc}"
+        return None, why
+    with contextlib.suppress(OSError):  # after the commit: best effort, never a failure
+        _fsync_dir(priv)
     return reply, None
 
 
@@ -935,6 +980,7 @@ CONTENT_FILES = ("response-content.txt", INCOMPLETE_CONTENT, "response-content.U
 BINDING_SUFFIX = ".binding.json"  # <reply>.binding.json: the decision, attempt, brief and digest of a success
 BINDING_SCHEMA = "holdshort.grok.reply-binding.v2"
 BUNDLE_REPLY = "reply.txt"  # in the attempt's private dispatch-<nonce>/ directory, beside the response record
+PUBLISH_LOCK = "publish.lock"  # held exclusively while a bundle is published or withdrawn; apply_files.py takes it shared
 
 
 def _clear_content(state_dir: Path):
@@ -1030,7 +1076,8 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None) -> int:
     settled = r["settled"]  # chat() keeps the reply when settling failed after the send (da52177); checked above
     # an error in the record, or an "error" object inside the reply itself, is never a success nor INCOMPLETE
     # (GPT review of 7d7e519)
-    errored = bool(r.get("error")) or (isinstance(r.get("response"), dict) and bool(r["response"].get("error")))
+    # an error object in the reply counts even when empty ({}), as it did in completion_problem() (GPT on 10e5671)
+    errored = bool(r.get("error")) or (isinstance(r.get("response"), dict) and r["response"].get("error") is not None)
     # the identity chat() checked, and the record's reported model and provider against this decision (GPT, 11f931c)
     identity = r.get("identity-ok") is True and (dec is None or (
         r["model-reported"] == dec.get("profile-model")

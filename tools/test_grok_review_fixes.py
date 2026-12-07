@@ -74,6 +74,7 @@ def bind(reply: Path, where: Path, brief: Path):
     out = bundle / "reply.txt"
     out.write_bytes(reply.read_bytes())
     (bundle / "auth.json").write_text(json.dumps({"nonce": attempt, "decision-sha256": sha}), encoding="utf-8")
+    (bundle / "publish.lock").write_bytes(b"")
     dec = where / f"bound-decision-{reply.name}.json"
     dec.write_text(json.dumps({"decision-sha256": sha, "brief-sha256": brief_sha}), encoding="utf-8")
     (bundle / "reply.txt.binding.json").write_text(json.dumps(
@@ -2539,7 +2540,7 @@ class GPT11_ReviewOf7d7e519(Base):
                     os.fsync = orig
                 self.assertEqual(rc, D.PUBLISH_FAILED, buf.getvalue())
                 self.assertIn("could not be published", buf.getvalue())
-                self.assertEqual(sorted(f.name for f in resp.parent.iterdir()), ["auth.json", "response.json"])
+                self.assertEqual(sorted(f.name for f in resp.parent.iterdir() if f.name != "publish.lock"), ["auth.json", "response.json"])
 
     def test_p2_an_error_inside_the_reply_or_with_a_cut_off_reply_is_not_verified(self):
         cases = {"error object in the reply": dict(response={
@@ -2598,7 +2599,7 @@ class GPT12_ReviewOf11f931c(GPT11_ReviewOf7d7e519):
             os.fsync = orig
         self.assertEqual(seen.get("reader"), 3, "a reader accepted the bundle before it was durable")
         self.assertEqual(rc, D.PUBLISH_FAILED, buf.getvalue())
-        self.assertEqual(sorted(f.name for f in resp.parent.iterdir()), ["auth.json", "response.json"])
+        self.assertEqual(sorted(f.name for f in resp.parent.iterdir() if f.name != "publish.lock"), ["auth.json", "response.json"])
 
     def test_p2_a_repeated_publication_keeps_the_first_bundle(self):
         rc, reply, decp, out, D = self.publish(letter="c")  # attempt ids are hex
@@ -2643,8 +2644,214 @@ class GPT12_ReviewOf11f931c(GPT11_ReviewOf7d7e519):
             self.assertEqual(D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec), D.UNVERIFIED_RC, buf.getvalue())
 
 
+class GPT14_ReviewOf10e5671(GPT11_ReviewOf7d7e519):
+    """GPT review of 10e5671: a reader applied a bundle during the directory sync that then failed and rolled it back
+    (P1); an empty error object in the reply was not an error (P2); a failed rollback left a binding without its reply
+    (P3)."""
+
+    def test_p1_no_reader_applies_a_bundle_whose_publication_is_unfinished(self):
+        D = load("dispatch.py")
+        st = self.dir / "dirsync"
+        resp = self.attempt(st, "d", self.record("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ==="))
+        dec, decp = self.dec("d")
+        target = self.ws / "txncli" / "a.py"
+        seen = {}
+        orig = D._fsync_dir
+
+        def fsync_dir(d):  # the final names exist; a reader runs the real CLI now, then the directory sync fails
+            seen["reader"] = self.apply(resp.parent / "reply.txt", decp)
+            seen["written"] = target.exists()
+            raise OSError(5, "Input/output error")
+        D._fsync_dir = fsync_dir
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                rc = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+        finally:
+            D._fsync_dir = orig
+        self.assertEqual(seen["reader"].returncode, 3, seen["reader"].stdout + seen["reader"].stderr)
+        self.assertIn("publication", seen["reader"].stderr)
+        self.assertFalse(seen["written"], "the workspace was written from an unfinished publication")
+        self.assertEqual(rc, D.PUBLISH_FAILED, buf.getvalue())
+        self.assertFalse((resp.parent / "reply.txt.binding.json").exists())
+
+    def test_p1_control_a_finished_publication_applies(self):
+        rc, reply, decp, out, _ = self.publish(letter="e")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.apply(reply, decp).returncode, 0)
+
+    def test_p2_an_empty_error_object_in_the_reply_is_an_error(self):
+        for finish, letter in (("stop", "a"), ("length", "b")):
+            with self.subTest(finish=finish):
+                rec = self.record("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ===", finish=finish)
+                rec["response"]["error"] = {}
+                D = load("dispatch.py")
+                st = self.dir / f"emptyerr-{finish}"
+                resp = self.attempt(st, letter, rec)
+                dec, _ = self.dec(letter)
+                with contextlib.redirect_stdout(io.StringIO()) as buf:
+                    rc = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+                self.assertEqual(rc, D.UNVERIFIED_RC, buf.getvalue())
+                self.assertFalse((resp.parent / "reply.txt").exists())
+                self.assertFalse((st / "response-content.INCOMPLETE.txt").exists())
+
+    def test_p3_a_binding_that_cannot_be_withdrawn_keeps_its_reply(self):
+        D = load("dispatch.py")
+        st = self.dir / "rollback"
+        resp = self.attempt(st, "f", self.record("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ==="))
+        dec, _ = self.dec("f")
+        orig_sync, orig_unlink = D._fsync_dir, Path.unlink
+
+        def failing_sync(d):
+            raise OSError(5, "Input/output error")
+
+        def unlink(path, *a, **k):
+            if path.name == "reply.txt.binding.json":
+                raise OSError(5, "Input/output error")
+            return orig_unlink(path, *a, **k)
+        D._fsync_dir = failing_sync
+        Path.unlink = unlink
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                rc = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+        finally:
+            D._fsync_dir, Path.unlink = orig_sync, orig_unlink
+        self.assertEqual(rc, D.PUBLISH_FAILED, buf.getvalue())
+        self.assertTrue((resp.parent / "reply.txt.binding.json").exists(), "probe blind: the binding was removed")
+        self.assertTrue((resp.parent / "reply.txt").exists(), "a binding was left without its reply")
+        self.assertIn("could not be withdrawn", buf.getvalue())
+        p = self.apply(resp.parent / "reply.txt", self.dec("f")[1])  # the reply has a second name: never applied
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+
+
+class GPT15_ReviewOf9d61661(GPT11_ReviewOf7d7e519):
+    """GPT review of 9d61661: a failed publication applicable when the withdrawal link also fails or the publisher dies
+    before it (P1); errors opening or taking publish.lock escaped as exceptions (P2)."""
+
+    def failed_publication(self, letter, extra_patch):
+        D = load("dispatch.py")
+        st = self.dir / f"wd-{letter}"
+        resp = self.attempt(st, letter, self.record("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ==="))
+        dec, decp = self.dec(letter)
+        orig_sync, orig_unlink, orig_link = D._fsync_dir, Path.unlink, os.link
+        links = {"n": 0}
+
+        def failing_sync(d):
+            raise OSError(5, "Input/output error")
+
+        def unlink(path, *a, **k):
+            if path.name == "reply.txt.binding.json":
+                raise OSError(30, "Read-only file system")
+            return orig_unlink(path, *a, **k)
+
+        def link(src, dst, *a, **k):  # the bundle's two names link; any later link fails (a read-only filesystem)
+            links["n"] += 1
+            if links["n"] > 2:
+                raise OSError(30, "Read-only file system")
+            return orig_link(src, dst, *a, **k)
+        D._fsync_dir, Path.unlink = failing_sync, unlink
+        D.os = SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")})
+        D.os.link = link
+        extra_patch(D)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                rc = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+        finally:
+            D._fsync_dir, Path.unlink, D.os = orig_sync, orig_unlink, os
+        return rc, buf.getvalue(), resp.parent / "reply.txt", decp, D
+
+    def test_p1_a_failed_publication_is_refused_even_when_no_new_link_can_be_made(self):
+        rc, out, reply, decp, D = self.failed_publication("a", lambda D: None)
+        self.assertEqual(rc, D.PUBLISH_FAILED, out)
+        p = self.apply(reply, decp)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertFalse((self.ws / "txncli" / "a.py").exists())
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_p1_a_publisher_dying_after_a_failed_sync_leaves_nothing_applicable(self):
+        D = load("dispatch.py")
+        st = self.dir / "death"
+        resp = self.attempt(st, "b", self.record("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ==="))
+        dec, decp = self.dec("b")
+        pid = os.fork()
+        if pid == 0:  # the publisher: the directory sync fails, and it dies when it tries to withdraw the binding
+            try:
+                def failing_sync(d):
+                    raise OSError(5, "Input/output error")
+                orig_unlink = Path.unlink
+
+                def die_at_binding(path, *a, **k):
+                    if path.name == "reply.txt.binding.json":
+                        os._exit(0)
+                    return orig_unlink(path, *a, **k)
+                D._fsync_dir, Path.unlink = failing_sync, die_at_binding
+                with contextlib.redirect_stdout(io.StringIO()):
+                    D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+            finally:
+                os._exit(0)
+        os.waitpid(pid, 0)
+        p = self.apply(resp.parent / "reply.txt", decp)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertFalse((self.ws / "txncli" / "a.py").exists())
+
+    def lock_failure(self, letter, setup=None, patch=None):
+        D = load("dispatch.py")
+        st = self.dir / f"lk-{letter}"
+        resp = self.attempt(st, letter, self.record("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ==="))
+        dec, _ = self.dec(letter)
+        if setup:
+            setup(resp.parent)
+        undo = patch(D) if patch else None
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                try:
+                    rc = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+                except OSError as exc:
+                    self.fail(f"a lock error escaped after settlement: {exc!r}")
+        finally:
+            if undo:
+                undo()
+        self.assertEqual(rc, D.PUBLISH_FAILED, buf.getvalue())
+        self.assertIn("response.json", buf.getvalue())
+        self.assertFalse((resp.parent / "reply.txt.binding.json").exists())
+
+    def test_p2_a_lock_that_cannot_be_opened_is_a_controlled_failure(self):
+        def patch(D):
+            real = os.open
+            fake = SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")})
+
+            def open_(path, flags, *a, **k):
+                if os.path.basename(str(path)) == "publish.lock":
+                    raise OSError(5, "Input/output error")
+                return real(path, flags, *a, **k)
+            fake.open = open_
+            D.os = fake
+            return lambda: setattr(D, "os", os)
+        self.lock_failure("c", patch=patch)
+
+    def test_p2_a_lock_that_cannot_be_taken_is_a_controlled_failure(self):
+        import fcntl
+
+        def patch(D):
+            real = fcntl.flock
+
+            def flock(fd, op):
+                raise OSError(37, "No locks available")
+            fcntl.flock = flock
+            return lambda: setattr(fcntl, "flock", real)
+        self.lock_failure("d", patch=patch)
+
+    def test_p2_a_symlinked_lock_is_a_controlled_failure(self):
+        def setup(priv):
+            target = self.dir / "elsewhere.lock"
+            target.write_text("")
+            os.symlink(target, priv / "publish.lock")
+        self.lock_failure("e", setup=setup)
+
+
 for _name in [n for n in vars(GPT11_ReviewOf7d7e519) if n.startswith("test_")]:
     setattr(GPT12_ReviewOf11f931c, _name, None)  # GPT11's own tests run once, in GPT11
+    setattr(GPT14_ReviewOf10e5671, _name, None)
+    setattr(GPT15_ReviewOf9d61661, _name, None)
 
 
 class GPT12_ReviewOf78a99a4(Base):
@@ -2907,7 +3114,7 @@ class GPT13_ReviewOf849d164(Base):
                     setattr(fake_os, attr, getattr(os, attr))
                 self.assertEqual(rc, D.PUBLISH_FAILED, buf.getvalue())
                 self.assertIn("response.json", buf.getvalue(), "the retained private response record is not named")
-                self.assertEqual(sorted(p.name for p in priv.iterdir()), ["auth.json", "response.json"])
+                self.assertEqual(sorted(p.name for p in priv.iterdir() if p.name != "publish.lock"), ["auth.json", "response.json"])
 
 
 class GPT14_ReviewOfC2554df(Base):
