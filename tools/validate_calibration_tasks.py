@@ -256,13 +256,13 @@ def _files_for(t: dict, overlay: dict | None) -> dict:
 
 def reference_reply(t: dict) -> str:
     """The reply a model would send to give the task's reference: one code block for a legacy task or a task with no
-    starting files, else a `### path` block for each file the reference changes or adds (one of its files when it
-    changes none). GPT review of 324b5de: run_task sends it through grade_reply's own reply parser."""
+    starting files, else a `### path` block for each file the reference changes or adds (changed_files; one of its
+    files when it changes none). GPT review of 324b5de: run_task sends it through grade_reply's own reply parser."""
     files, ref = t.get("files") or {}, t["reference"]
     if t.get("schema") == "legacy" or not files:
         (code,) = ref.values()
         return "```python\n" + code + ("" if code.endswith("\n") else "\n") + "```\n"
-    sent = {n: c for n, c in ref.items() if files.get(n) != c} or dict(list(ref.items())[:1])
+    sent = {n: ref[n] for n in changed_files(files, ref)} or dict(list(ref.items())[:1])
     return "\n".join(f"### {n}\n```python\n{c.rstrip(chr(10))}\n```\n" for n, c in sent.items())
 
 
@@ -272,6 +272,14 @@ _LEADING_BLANK_LINES = re.compile(r"\A(?:[ \t]*\n)+")
 def _same_text(a: str, b: str) -> bool:
     """Equal but for what the reply parsers drop or add: blank lines at the start and white space at the end."""
     return _LEADING_BLANK_LINES.sub("", a).rstrip() == _LEADING_BLANK_LINES.sub("", b).rstrip()
+
+
+def changed_files(files: dict, ref: dict) -> list:
+    """The reference's new files and the starting files it changes beyond the reply parsers' normalizations
+    (_same_text). GPT review of cb5576a: the reply sent for the reference (and so its 30-file limit), the
+    round-trip check and the changed-file counts all use this one rule; a file changed only in white space at its
+    ends is not sent, and not counted."""
+    return [n for n, c in ref.items() if n not in files or not _same_text(files[n], c)]
 
 
 def _tests_for(t: dict, visible: bool = False) -> dict:
@@ -453,7 +461,7 @@ def run_task(t: dict, repeat: int = 3) -> dict:
     elif vis:
         bad("visible_tests only belong to regression tasks")
     if schema == "files":
-        changed = [n for n, v in ref.items() if files.get(n) != v]
+        changed = changed_files(files, ref)
         rec["changed-files"] = len(changed)
         if cat == "multi-file":
             if len(changed) < 2:

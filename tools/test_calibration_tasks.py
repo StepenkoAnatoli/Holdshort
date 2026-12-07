@@ -1448,7 +1448,9 @@ class T19_ReferenceAReplyCanReproduce(unittest.TestCase):
     grade_reply refuses a reply that adds a test module, a non-.py file or a standard-library name, and a task with
     no starting files is answered with one code block (solution.py). GPT review of 324b5de: the reply grammar itself
     (a path with no white space, at most 30 files, a block that ends at the first line ending in a fence) also
-    refused replies the validator passed, so the reference now goes through grade_reply's own reply parser."""
+    refused replies the validator passed, so the reference now goes through grade_reply's own reply parser.
+    GPT review of cb5576a: a starting file the reference changes only in white space at its ends is not sent (it
+    counted toward the 30-file limit) and is not counted as a change."""
     START = {"solution.py": "def add(a, b):\n    return 0\n"}
     OK = "def add(a, b):\n    return a + b\n"
 
@@ -1536,6 +1538,29 @@ class T19_ReferenceAReplyCanReproduce(unittest.TestCase):
                 graded.clear()
                 self.assertEqual(V.run_task(t, 1)["problems"], [])
                 self.assertEqual(graded[0], want)
+
+    def test_f2_a_file_changed_only_as_the_parser_normalizes_is_not_sent_or_counted(self):
+        def grade_files(files, tests, legacy=False, hashseed="0"):
+            ok = files.get("solution.py") == self.OK
+            return {"outcome": "pass" if ok else "model-failure", "detail": "", "tests": {}, "violations": [],
+                    "seconds": 0.0, "decided_by": "final-record"}
+        # 30 starting files the reference rewrites with other white space at their ends, and one real change: a
+        # reply sends solution.py alone, so the reference validates (it was refused: 31 files)
+        start = {**self.START, **{f"helper_{i}.py": f"X = {i}\n" for i in range(30)}}
+        ref = {**{f"helper_{i}.py": ("\n" if i % 2 else "") + f"X = {i}" + ("  \n\n" if i % 3 else "")
+                  for i in range(30)}, "solution.py": self.OK}
+        with self.subTest(case="30 files changed in white space, one for real"), \
+                mock.patch.object(C, "grade_files", side_effect=grade_files):
+            rec = V.run_task(synth(files=start, reference=ref), 1)
+            self.assertEqual((rec["problems"], rec["changed-files"]), ([], 1))
+        # a multi-file reference must change two files for real: white space at a file's ends is no change
+        helper = {"helper.py": "H = 1\n"}
+        multi = synth(category="multi-file", files={**self.START, **helper},
+                      reference={"solution.py": self.OK, "helper.py": "H = 1"})
+        with self.subTest(case="multi-file, one change for real"), \
+                mock.patch.object(C, "grade_files", side_effect=grade_files):
+            rec = V.run_task(multi, 1)
+            self.assertEqual(rec["problems"], ["a multi-file reference must change or add >= 2 files (changes 1)"])
 
 
 if __name__ == "__main__":
