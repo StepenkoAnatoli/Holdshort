@@ -1900,6 +1900,25 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
                 self.assertIn(expect, json.loads((auth.parent / "child-refusal.json").read_text())["refused-in-child"])
                 self.assertFalse((auth.parent / "response.json").exists())
 
+    def test_f2c_file_sha_accepts_up_to_its_limit_and_hashes_every_byte(self):
+        # GPT on 7e9564d (P3): f2a/f2b showed only refusals; an off-by-one that refused exactly `limit` bytes passed them
+        import hashlib
+        import os
+        D = _load(DISPATCH, "grok_dispatch_gpt_9d8_f2c")
+        limit = 3 * 65536 + 17  # spans several 64 KiB reads
+        for size in (0, 1, limit - 1, limit, limit + 1, 2 * limit):
+            with self.subTest(size=size):
+                data = os.urandom(size)
+                path = self.dir / f"f2c-{size}.bin"
+                path.write_bytes(data)
+                if size <= limit:
+                    self.assertEqual(D._file_sha(path, "brief", limit), hashlib.sha256(data).hexdigest())
+                else:
+                    with self.assertRaisesRegex(OSError, f"brief exceeds {limit} bytes"):
+                        D._file_sha(path, "brief", limit)
+        with self.assertRaisesRegex(OSError, "brief is not a regular file"):
+            D._file_sha(self.dir, "brief", limit)
+
     def test_f3_the_decision_is_written_without_newline_translation(self):
         # GPT on 9d89e01 (P3): on Linux write_text() and write_bytes() write the same bytes, so test_g4 could not tell
         # them apart. Here write_text() translates "\n" to "\r\n" as it does on Windows: the decision must not change.
