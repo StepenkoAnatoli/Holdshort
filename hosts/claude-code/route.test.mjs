@@ -1030,6 +1030,7 @@ test('second break test of #193 (H16): a trace path holding .. removes only the 
 });
 
 // GPT review of #193, round 9, at d330501: each case below was reproduced against that commit
+const LOCK_LATE = "this run's wait for route.lock was over before it could take it; nothing is read or written: run the command again";
 test('GPT review of #193, round 9 (F1, F2): a failed append is called restored only when the file reads back as it was, and its decision file is removed only then', () => {
   const trace = tmp();
   run(req({ taskId: 'r9-1' }), { traceDir: trace });
@@ -1073,7 +1074,7 @@ test('GPT review of #193, round 9 (F3): a run whose wait is over takes no lock, 
     return 'timed-out';
   };
   try {
-    assert.throws(() => status('r9-4', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 5 }), { code: 4, message: "the trace was locked by another run until this run's wait was over; nothing is read or written: run the command again" });
+    assert.throws(() => status('r9-4', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 5 }), { code: 4, message: LOCK_LATE });
   } finally {
     Atomics.wait = wait;
   }
@@ -1095,14 +1096,18 @@ test('GPT review of #193, round 9 (F4): a ledger or usage.jsonl that cannot be r
   const reading = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };
   assert.throws(() => route.recordUsage(reading, { traceDir: ut, policyPath: USAGE_POLICY_PATH, now: NOW }), { code: 4, message: `cannot read usage.jsonl (EISDIR); refusing to read or append (${join(ut, 'usage.jsonl')})` });
   // the trace folder's making fails after an ancestor was made: before, the ancestor stayed and the message said
-  // nothing is read or written. It is removed again, or, when it cannot be, named
+  // nothing is read or written. It is removed again, or, when it cannot be, named. The folders are made one at a time
+  // since round 10; a recursive make (d330501's) is given its ancestor here as it made it
   const base = tmp();
   const deep = join(base, 'a', 'b', 't');
-  const partway = (orig) => (path, opts) => { if (String(path) === deep) { orig(join(base, 'a')); throw fsError('EACCES'); } return orig(path, opts); };
+  const partway = (orig) => (path, opts) => {
+    if (String(path) === deep) { if (opts?.recursive) orig(join(base, 'a')); throw fsError('EACCES'); }
+    return orig(path, opts);
+  };
   assert.throws(() => withFs({ mkdirSync: partway }, () => run(req({ taskId: 'r9-6' }), { traceDir: deep })), { code: 4, message: 'cannot lock the trace: its folder cannot be made (EACCES); nothing is read or written' });
   assert.deepEqual(readdirSync(base), [], 'the folder made before the failure is removed again');
   const stuck = (orig) => (path) => { if (String(path) === join(base, 'a')) throw fsError('EBUSY'); return orig(path); };
-  assert.throws(() => withFs({ mkdirSync: partway, rmdirSync: stuck }, () => run(req({ taskId: 'r9-6' }), { traceDir: deep })), { code: 4, message: `cannot lock the trace: its folder cannot be made (EACCES); nothing is read or written, but ${join(base, 'a')} was made and could not be removed: remove it` });
+  assert.throws(() => withFs({ mkdirSync: partway, rmdirSync: stuck }, () => run(req({ taskId: 'r9-6' }), { traceDir: deep })), { code: 4, message: `cannot lock the trace: its folder cannot be made (EACCES); nothing is read or written; ${join(base, 'a')} was made by this run and could not be removed (EBUSY): remove it` });
   assert.deepEqual(readdirSync(base), ['a']);
   // the trace folder this run made goes away while it waits, and making it again fails: the folders the run made are
   // removed. Before, the first of them stayed, and the message named the lock's ENOENT
@@ -1117,6 +1122,92 @@ test('GPT review of #193, round 9 (F4): a ledger or usage.jsonl that cannot be r
   const second = (orig) => (path, opts) => { if (String(path) === t2 && ++makes === 2) throw fsError('EACCES'); return orig(path, opts); };
   assert.throws(() => withFs({ openSync: vanish, mkdirSync: second }, () => run(req({ taskId: 'r9-7' }), { traceDir: t2 }), { lockToo: true }), { code: 4, message: 'cannot lock the trace: its folder cannot be made (EACCES); nothing is read or written' });
   assert.deepEqual(readdirSync(base2), [], 'the folders this run made are removed');
+});
+
+// GPT review of #193, round 10, at 97f8369: each case below was reproduced against that commit
+test('GPT review of #193, round 10 (F3): a lock taken by a try that ended after the deadline is removed again, and the run refuses', () => {
+  const trace = tmp();
+  run(req({ taskId: 'r10-1' }), { traceDir: trace });
+  // the first try meets the lock and the pause ends at once, so the deadline check passes; the run is then descheduled
+  // for 30 ms (here, inside its next create) on a 5 ms wait. Before, it took the lock and ran
+  // a try is the lock's exclusive create ('wx'): node:fs's own reads of the lock open it too on older Node
+  let tries = 0;
+  const isTry = (path, flag) => basename(String(path)) === 'route.lock' && flag === 'wx';
+  const slow = (orig) => (path, ...rest) => {
+    if (isTry(path, rest[0])) {
+      tries += 1;
+      if (tries === 1) throw fsError('EEXIST');
+      if (tries === 2) for (const end = performance.now() + 30; performance.now() < end;);
+    }
+    return orig(path, ...rest);
+  };
+  const wait = Atomics.wait;
+  Atomics.wait = () => 'timed-out';
+  try {
+    assert.throws(() => withFs({ openSync: slow }, () => status('r10-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 5 }), { lockToo: true }), { code: 4, message: LOCK_LATE });
+  } finally {
+    Atomics.wait = wait;
+  }
+  assert.equal(tries, 2);
+  assert.ok(!existsSync(join(trace, 'route.lock')), 'the lock taken late is removed again');
+  // a pause that ends after the deadline is followed by no try: no lock is created only to be removed again
+  tries = 0;
+  const counted = (orig) => (path, ...rest) => { if (isTry(path, rest[0])) tries += 1; return orig(path, ...rest); };
+  writeFileSync(join(trace, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`);
+  Atomics.wait = () => {
+    rmSync(join(trace, 'route.lock'), { force: true });
+    for (const end = performance.now() + 30; performance.now() < end;);
+    return 'timed-out';
+  };
+  try {
+    assert.throws(() => withFs({ openSync: counted }, () => status('r10-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 5 }), { lockToo: true }), { code: 4, message: LOCK_LATE });
+  } finally {
+    Atomics.wait = wait;
+  }
+  assert.equal(tries, 1, 'one try, made before the deadline');
+  // a first try is kept whatever the time it takes: a wait of 0 takes a free lock
+  tries = 0;
+  const first = (orig) => (path, ...rest) => {
+    if (isTry(path, rest[0]) && ++tries === 1) for (const end = performance.now() + 30; performance.now() < end;);
+    return orig(path, ...rest);
+  };
+  assert.doesNotThrow(() => withFs({ openSync: first }, () => status('r10-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 0 }), { lockToo: true }));
+});
+
+test('GPT review of #193, round 10 (F4): the lock removes only folders this run made, and names one that stands empty and cannot be removed', () => {
+  // F4-A: another run makes a/b between this run's look and its make of a/b. Before, the folders missing at the look
+  // were removed on a failure, a/b with them. A make d330501..97f8369 did recursively is given the same here
+  const base = tmp();
+  const deep = join(base, 'a', 'b', 't');
+  const other = join(base, 'a', 'b');
+  const meanwhile = (orig) => (path, opts) => {
+    const p = String(path);
+    if (p === other && !opts?.recursive) { orig(p); throw fsError('EEXIST'); }
+    if (p === deep) { if (opts?.recursive) { orig(join(base, 'a')); orig(other); } throw fsError('EACCES'); }
+    return orig(path, opts);
+  };
+  assert.throws(() => withFs({ mkdirSync: meanwhile }, () => run(req({ taskId: 'r10-2' }), { traceDir: deep })), { code: 4, message: 'cannot lock the trace: its folder cannot be made (EACCES); nothing is read or written' });
+  assert.deepEqual(readdirSync(join(base, 'a')), ['b'], "the other run's folder stays, and a, which holds it");
+  // F4-B: the trace folder this run made cannot be removed after the lock's create fails. Before, the message said
+  // nothing is read or written and named no folder
+  const base2 = tmp();
+  const t2 = join(base2, 'x', 't');
+  const lockFails = (orig) => (path, ...rest) => { if (basename(String(path)) === 'route.lock' && rest[0] === 'wx') throw fsError('EACCES'); return orig(path, ...rest); };
+  const busy = (orig) => (path) => { if (String(path) === t2) throw fsError('EBUSY'); return orig(path); };
+  assert.throws(() => withFs({ openSync: lockFails, rmdirSync: busy }, () => run(req({ taskId: 'r10-3' }), { traceDir: t2 }), { lockToo: true }), { code: 4, message: `cannot lock the trace: route.lock (EACCES); nothing is read or written; ${t2} was made by this run and could not be removed (EBUSY): remove it, then the folders above it up to ${join(base2, 'x')}, which this run made, if they are empty` });
+  assert.deepEqual(readdirSync(base2, { recursive: true }).sort(), ['x', join('x', 't')]);
+  // the same after a command that fails having written nothing (an invalid request, exit 2)
+  const base3 = tmp();
+  const t3 = join(base3, 't');
+  const busy3 = (orig) => (path) => { if (String(path) === t3) throw fsError('EBUSY'); return orig(path); };
+  assert.throws(() => withFs({ rmdirSync: busy3 }, () => run(req({ taskId: 'r10-4', objective: '' }), { traceDir: t3 })), { code: 2, message: new RegExp(`; ${t3.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} was made by this run and could not be removed \\(EBUSY\\): remove it$`) });
+  // a folder that holds what the command wrote is not this run's to remove, whatever its removal fails with (EACCES is
+  // met before ENOTEMPTY): the command succeeds and names nothing
+  const base4 = tmp();
+  const t4 = join(base4, 't');
+  const denied = (orig) => (path) => { if (String(path) === t4) throw fsError('EACCES'); return orig(path); };
+  assert.doesNotThrow(() => withFs({ rmdirSync: denied }, () => run(req({ taskId: 'r10-5' }), { traceDir: t4 })));
+  assert.ok(existsSync(join(t4, 'ledger.jsonl')));
 });
 
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,

@@ -12,7 +12,7 @@
 //       options: --trace <dir> --policy <file> --now <iso> --deviation <reason>
 // Exit: 0 done (any decided route, blocked included), 2 invalid input, 3 refused, 4 ledger integrity.
 import { createHash } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -852,34 +852,60 @@ function unlock(path, owner) {
     return e?.code === 'ENOENT' ? null : `could not be removed (${e?.code ?? 'error'})`;
   }
 }
-// the folders mkdirSync created for the lock (made: the first of them), removed again while empty; one already gone (the
-// trace folder, removed while this run waited) is passed over
-function removeMade(dir, made) {
-  if (!made) return;
-  for (let d = resolve(dir); ; d = dirname(d)) {
-    try { rmdirSync(d); } catch (e) { if (e?.code !== 'ENOENT') return; }
-    if (d === resolve(made) || d === dirname(d)) return;
+// the folders this run made for the lock (made), removed again while empty, deepest first. Only those are removed:
+// makeTraceDir records a folder only when its own mkdirSync made it (GPT review of #193, round 10: the folders missing
+// before a recursive make included one another run made meanwhile, which was removed). One already gone is passed over,
+// and one that holds something (another run's lock or files, or what this run's command wrote) stays: it is not this
+// run's to remove. The first that stands empty and still cannot be removed is returned as a clause naming it and the
+// folders this run made above it, for the caller to add to its message (GPT review of #193, round 10: a removal that
+// failed was silent). Emptiness is read, not inferred from the error: a folder that holds files can fail with EACCES
+// before ENOTEMPTY. Ownership is by path: node:fs has no remove-only-if-it-is-this-one, so a folder another process
+// removed and made again meanwhile is taken for this run's, the same limit as the lock's release
+function removeMade(made) {
+  const chain = [...new Set(made)].sort((x, y) => y.length - x.length);
+  let stuck = null;
+  for (const d of chain) {
+    try {
+      rmdirSync(d);
+    } catch (e) {
+      if (stuck !== null || ['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(e?.code)) continue;
+      let empty = false;
+      try { empty = readdirSync(d).length === 0; } catch { /* not known to be empty: not this run's to name */ }
+      if (empty) stuck = { at: d, code: e?.code ?? 'error' };
+    }
   }
+  if (stuck === null) return '';
+  const above = chain.filter((d) => stuck.at.startsWith(`${d}${sep}`)).pop();
+  return `${stuck.at} was made by this run and could not be removed (${stuck.code}): remove it${above ? `, then the folders above it up to ${above}, which this run made, if they are empty` : ''}`;
 }
-// mkdirSync(dir, { recursive: true }) for the lock, whole or not at all: one that fails partway, having made some of the
-// missing folders, removes them again while empty, and a folder it made that stays is named (GPT review of #193, round 9:
-// a failure after an ancestor was made said nothing is read or written and left the ancestor). The folders it would
-// make are those missing before it (a link counts as present, even dangling: it is not removed)
+// the trace folder for the lock, made one folder at a time from the first that is missing, so the folders this run made
+// are known: one that another run made meanwhile (EEXIST) is not this run's (GPT review of #193, round 10). A link counts
+// as present, even a dangling one, and is never made or removed; a path that leads to no folder (a dangling link) fails
+// as the recursive make did. Returns the folders made; a failure throws with the folders made before it (made), for the
+// caller to remove (GPT review of #193, round 9: a failure after an ancestor was made left the ancestor)
 function makeTraceDir(dir) {
   const present = (d) => { try { lstatSync(d); return true; } catch { return false; } };
   const missing = [];
-  for (let d = dir; !present(d) && dirname(d) !== d; d = dirname(d)) missing.push(d);
+  for (let d = dir; !present(d) && dirname(d) !== d; d = dirname(d)) missing.unshift(d);
+  const made = [];
   try {
-    return mkdirSync(dir, { recursive: true });
+    for (const d of missing) {
+      try {
+        mkdirSync(d);
+        made.push(d);
+      } catch (e) {
+        if (e?.code !== 'EEXIST') throw e;
+      }
+    }
+    statSync(dir);
   } catch (e) {
-    for (const d of missing) { try { rmdirSync(d); } catch { /* one that stays is named below */ } }
-    const left = missing.findLast(present);
-    throw new RouterError(4, `cannot lock the trace: its folder cannot be made (${e?.code ?? 'error'}); nothing is read or written${left ? `, but ${left} was made and could not be removed: remove it` : ''}`);
+    throw Object.assign(new Error(`${e?.code ?? 'error'}`), { code: e?.code, made });
   }
+  return made;
 }
 function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false, again = false } = {}) {
   // the folder as the commands' own paths name it (join reads '..' from the path's text, not from the disk), so the
-  // folders made for the lock are the ones removeMade walks back (second break test: H16: a path holding '..' made one
+  // folders made for the lock are the ones removeMade removes (second break test: H16: a path holding '..' made one
   // chain of folders and removed another, which stood before the run)
   const traceDir = resolve(dir);
   if (!(Number.isFinite(waitMs) && waitMs >= 0)) throw invalid('lockWaitMs must be a finite number of milliseconds, 0 or more');
@@ -894,51 +920,67 @@ function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false
     if (failure !== null) throw failure;
     return result;
   };
-  let made;
+  // a lock not taken: the folders made for it are removed again, and one that stays is named (GPT review of #193, round
+  // 10). A reader makes none
+  const made = [];
+  const notTaken = (message) => {
+    const stuck = removeMade(made);
+    return new RouterError(4, `${message}${stuck ? `; ${stuck}` : ''}`);
+  };
+  // a folder that cannot be made (a path through a file, a dangling link) is a lock not taken, exit 4 (second break test:
+  // H5; before, an unexpected error with exit 1)
+  const makeFolder = () => {
+    try {
+      made.push(...makeTraceDir(traceDir));
+    } catch (e) {
+      made.push(...(e?.made ?? []));
+      throw notTaken(`cannot lock the trace: its folder cannot be made (${e?.code ?? 'error'}); nothing is read or written`);
+    }
+  };
   if (!existsSync(traceDir)) {
     if (reader) return readAbsent();
-    // a folder that cannot be made (a path through a file, a dangling link) is a lock not taken, exit 4 (second break
-    // test: H5; before, an unexpected error with exit 1)
-    made = makeTraceDir(traceDir);
+    makeFolder();
   }
   const path = join(traceDir, LOCK_NAME);
   const owner = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const clock = () => performance.now();
   const deadline = clock() + waitMs;
+  const late = `this run's wait for ${LOCK_NAME} was over before it could take it; nothing is read or written: run the command again`;
   const held = () => {
     const holder = lockHolder(path);
-    if (holder === null) return new RouterError(4, `the trace was locked by another run until this run's wait was over; nothing is read or written: run the command again`);
-    return new RouterError(4, `the trace is locked by another run (${LOCK_NAME}: ${holder}); nothing is read or written. Remove ${LOCK_NAME} only if no run is in progress (a run was killed): removing a lock a run still holds lets two runs write the trace. Then run the command again`);
+    if (holder === null) return notTaken(late);
+    return notTaken(`the trace is locked by another run (${LOCK_NAME}: ${holder}); nothing is read or written. Remove ${LOCK_NAME} only if no run is in progress (a run was killed): removing a lock a run still holds lets two runs write the trace. Then run the command again`);
   };
   let fd;
-  for (;;) {
+  for (let tries = 0; ; tries += 1) {
+    // the first try is made whatever the wait, so a wait of 0 takes a free lock; every later one only before the
+    // deadline (GPT review of #193, round 9: a 5 ms wait whose pause took 30 ms took the lock at its next try)
+    if (tries > 0 && clock() >= deadline) throw held();
     try {
       fd = openSync(path, 'wx');
-      break;
     } catch (e) {
       // the folder went away while this run waited (a run that created it was refused and removed it again): a reader
-      // finds no trace, as when there was none; a writer creates it again
+      // finds no trace, as when there was none; a writer makes it again
       if (e?.code === 'ENOENT' && clock() < deadline) {
         if (reader) return readAbsent();
-        try {
-          made = makeTraceDir(traceDir) ?? made;
-        } catch (m) {
-          removeMade(traceDir, made);
-          throw m;
-        }
+        makeFolder();
         continue;
       }
-      if (e?.code !== 'EEXIST') {
-        removeMade(traceDir, made);
-        throw new RouterError(4, `cannot lock the trace: ${LOCK_NAME} (${e?.code ?? 'error'}); nothing is read or written`);
-      }
+      if (e?.code !== 'EEXIST') throw notTaken(`cannot lock the trace: ${LOCK_NAME} (${e?.code ?? 'error'}); nothing is read or written`);
       if (clock() >= deadline) throw held();
-      // a pause can end late (a busy machine): the deadline is checked again before the next try, so no run takes the
-      // lock after its wait is over (GPT review of #193, round 9: a 5 ms wait whose pause took 30 ms took the lock).
-      // The first try is made whatever the wait, so a wait of 0 still takes a free lock
       pause(Math.max(1, Math.min(25, deadline - clock())));
-      if (clock() >= deadline) throw held();
+      continue;
     }
+    // a try that began before the deadline can end after it (the run descheduled between the check and the create: GPT
+    // review of #193, round 10). A lock taken after the first try is kept only if the deadline has not passed once it is
+    // taken; otherwise it is removed again, unwritten, and the run refuses as if it had not taken it
+    if (tries > 0 && clock() >= deadline) {
+      let left = '';
+      try { closeSync(fd); } catch { /* the removal is what matters */ }
+      try { unlinkSync(path); } catch (r) { left = `; ${LOCK_NAME} could not be removed (${r?.code ?? 'error'}): remove it, then run the command again`; }
+      throw notTaken(`${late}${left}`);
+    }
+    break;
   }
   let failure = null;
   try { writeFileSync(fd, `${JSON.stringify({ pid: process.pid, command, since: new Date().toISOString(), owner })}\n`); } catch (e) { failure = e; }
@@ -947,26 +989,30 @@ function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false
     // the lock was created and not written: it is this run's, and one left behind is named (GPT review of #193, round 7)
     let left = '';
     try { unlinkSync(path); } catch (r) { left = `; ${LOCK_NAME} could not be removed (${r?.code ?? 'error'}): remove it, then run the command again`; }
-    removeMade(traceDir, made);
-    throw new RouterError(4, `cannot lock the trace: ${LOCK_NAME} (${failure?.code ?? 'error'}); nothing is read or written${left}`);
+    throw notTaken(`cannot lock the trace: ${LOCK_NAME} (${failure?.code ?? 'error'}); nothing is read or written${left}`);
   }
+  // after the command, the lock is released and the folders made for it are removed when empty: one that holds what the
+  // command wrote stays. A lock or a folder that stays for another reason is named
+  const release = () => {
+    const left = unlock(path, owner);
+    const stuck = removeMade(made);
+    return [left && `${LOCK_NAME} ${left}: remove it before the next run`, stuck].filter(Boolean);
+  };
   let result;
   try {
     result = fn();
   } catch (e) {
-    const left = unlock(path, owner);
-    removeMade(traceDir, made);
-    if (left) {
-      const note = `; ${LOCK_NAME} ${left}: remove it before the next run`;
+    const notes = release();
+    if (notes.length) {
+      const note = `; ${notes.join('; ')}`;
       if (e instanceof RouterError) throw new RouterError(e.code, `${e.message}${note}`);
-      // any other error (a file that stands, an unexpected one) names the lock too, through main (second break test: H11)
+      // any other error (a file that stands, an unexpected one) names them too, through main (second break test: H11)
       if (e instanceof Error) e.lockNote = note;
     }
     throw e;
   }
-  const left = unlock(path, owner);
-  removeMade(traceDir, made);
-  if (left) throw new RouterError(4, `the command finished, but ${LOCK_NAME} ${left}: remove it before the next run`);
+  const notes = release();
+  if (notes.length) throw new RouterError(4, `the command finished, but ${notes.join('; ')}`);
   return result;
 }
 

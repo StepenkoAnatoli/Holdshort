@@ -117,12 +117,15 @@ if no whole ledger line records it. A file is
 written whole or not at all: a decision or Outcome file whose own write or close fails (a full disk, a file size limit)
 is removed again, exit 4, and `qualification-stats.json` is written beside itself and renamed over, so a failed write
 leaves it as it was. Any failure before the append (a folder that cannot be made, a decision or Outcome file that cannot
-be created, the ledger's read) is exit 4 the same way, and so is a trace folder the lock cannot make: the folders made
-for it before the failure are removed again, and one that cannot be is named. One run
+be created, the ledger's read) is exit 4 the same way, and so is a trace folder the lock cannot make. The lock makes a missing trace folder
+one folder at a time, so it knows which it made (one another run made meanwhile is not its own); when the lock is not
+taken, or the command wrote nothing, it removes again only those, and only while empty. One that stands empty and
+cannot be removed is named; one that holds anything stays. One run
 at a time holds a trace: every command creates `route.lock` in the trace folder (exclusively) before it reads the trace
 and removes it after its last write, so two runs never read the same ledger and append the same seq. A run that meets
-the lock waits up to 10 s, then refuses (exit 4) and writes nothing; it takes no lock once its wait is over, even one
-released during a pause that ended late. A run killed while holding it leaves it, and every
+the lock waits up to 10 s, then refuses (exit 4) and writes nothing. Its first try is made whatever the wait, so a wait of
+0 takes a free lock; it makes no later try once its wait is over, and a lock taken by a later try that ended after the
+wait was over is removed again, unwritten, before the run refuses. A run killed while holding it leaves it, and every
 later run refuses, naming the lock's pid, command and start time, until the lead removes it once no run is in progress.
 A run killed after creating a decision or Outcome file and before appending its line leaves that file too: the next run
 that records the same seq of that task refuses to overwrite it (exit 4), and the lead removes it (no ledger line names
@@ -134,7 +137,8 @@ command, start time and an owner id, no credential-shaped line, and git ignores 
 `git stash -u` and `git add -A` neither remove a lock a run holds nor commit a stale one. A run removes its lock only while
 its own owner id is in it, so a lock removed by hand and taken by another run is usually left, but `node:fs` has no atomic
 compare-and-remove, and a lock retaken between that check and the removal is removed too. A lock that could not be
-written or removed is named, for the lead to remove. `status` and the usage summary take no lock on a trace that does
+written or removed is named, for the lead to remove. Folders are known as this run's by path, for the same reason: one
+this run made, then another process removed and made again meanwhile, is taken for this run's and removed if empty. `status` and the usage summary take no lock on a trace that does
 not exist, and create nothing; if a writer creates the trace meanwhile, they read it once more under the lock. Limits:
 the lock relies on the filesystem's exclusive create, which some network filesystems do not make atomic; `status` and
 the usage summary need write access to an existing trace (on a read-only one they refuse, exit 4, rather than read
