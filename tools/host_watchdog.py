@@ -388,6 +388,17 @@ def main(argv: list[str] | None = None) -> int:
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         safe_print("host_watchdog: FAIL-CLOSED — --timeout must be > 0", file=sys.stderr)
         return 3
+    for fd in args.hold_fd:  # before any state or descriptor of this process exists (GPT on 2211eb2)
+        is_open = fd >= 0
+        if is_open:
+            try:
+                os.fstat(fd)
+            except OSError:
+                is_open = False
+        if not is_open:
+            safe_print("host_watchdog: FAIL-CLOSED — --hold-fd must name a descriptor this process inherited open",
+                       file=sys.stderr)
+            return 3
     if args.allowance not in (0, REPAIR_ALLOWANCE_DEFAULT):
         safe_print("host_watchdog: FAIL-CLOSED — --allowance must be 0 or 1 (R01/R02/R03)", file=sys.stderr)
         return 3
@@ -498,7 +509,7 @@ def _run_locked(args, cmd: list[str]) -> int:
     if result.timed_out:
         tail = ((proc.stdout or "") + (proc.stderr or ""))[-2000:]
         state["attempts"] += 1
-        state["history"].append({"ts": time.time(), "outcome": "timeout",
+        state["history"].append({"ts": time.time(), "outcome": "timeout", "cleanup": result.cleanup,
                                  "elapsed_s": round(elapsed, 2), "log_tail": tail[-1000:]})
         save_state(args.state, state)
         return _escalate(args, state, f"wall-clock timeout: {elapsed:.1f}s >= {args.timeout:g}s — {result.cleanup_summary()}",
@@ -506,7 +517,7 @@ def _run_locked(args, cmd: list[str]) -> int:
 
     if proc.returncode == 0:
         state["attempts"] += 1
-        state["history"].append({"ts": time.time(), "outcome": "success",
+        state["history"].append({"ts": time.time(), "outcome": "success", "exit_cleanup": result.exit_cleanup,
                                  "elapsed_s": round(elapsed, 2),
                                  "log_tail": ((proc.stdout or "")[-1000:])})
         save_state(args.state, state)
@@ -526,7 +537,7 @@ def _run_locked(args, cmd: list[str]) -> int:
                              calls_limit=args.calls_limit, cash_spent=args.cash_spent,
                              cash_cap=args.cash_cap, human_requested=args.human_requested)
     state["attempts"] += 1
-    state["history"].append({"ts": time.time(), "outcome": "failed",
+    state["history"].append({"ts": time.time(), "outcome": "failed", "exit_cleanup": result.exit_cleanup,
                              "elapsed_s": round(elapsed, 2),
                              "failing_tests": curr["failing_tests"], "diff_hash": curr["diff_hash"],
                              "error": curr["error"],

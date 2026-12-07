@@ -345,7 +345,7 @@ class EvidenceBoundary(Base):
         log = self.dir / "st" / "check-1.log"
         log.symlink_to(target)
         self.brief("python3 -m unittest discover -s tests")
-        p = subprocess.run([sys.executable, str(RUN_CHECKS), "--child", str(log), "10", "R1", "--", sys.executable,
+        p = subprocess.run([sys.executable, str(RUN_CHECKS), "--child", str(log), "10", "R1", "0:0", "--", sys.executable,
                             "-m", "unittest", "discover", "-s", "tests"], capture_output=True, text=True, timeout=120,
                            cwd=self.ws)
         self.assertNotEqual(p.returncode, 0)
@@ -412,9 +412,14 @@ class WatchdogExit(Base):
     so a run sharing the state directory cannot hand its log to another. main() runs in process against a fake route.py
     and sandbox_grade.py: offline, no sandbox needed."""
 
-    FAKE_ROUTE = ("import json, sys\nfrom pathlib import Path\nRC, MODE = {rc}, {mode!r}\n"
+    FAKE_ROUTE = ("import json, sys\nfrom pathlib import Path\nRC, MODE, CLEANUP = {rc}, {mode!r}, {cleanup!r}\n"
                   "def supervise(command, task_id, state, timeout=30, hold_fd=None):\n"
                   "    log, run = Path(command[3]), command[5]\n"
+                  "    entry = {{'outcome': 'success' if RC == 0 else 'failed'}}\n"
+                  "    if CLEANUP != 'absent':\n"
+                  "        entry['exit_cleanup'] = CLEANUP\n"
+                  "    if CLEANUP != 'no-state':  # host_watchdog's per-run state, as it records the attempt\n"
+                  "        Path(state).write_text(json.dumps({{'history': [entry]}}))\n"
                   "    if MODE == 'foreign':  # another invocation wrote the fixed name check-1.log; this run wrote nothing\n"
                   "        log, run = log.parent / 'check-1.log', None\n"
                   "    elif MODE == 'wrong-run':  # a log at this run's path whose header names another run\n"
@@ -426,16 +431,16 @@ class WatchdogExit(Base):
                   "                   'evidence: {evidence}\\n--- stdout\\n\\n--- stderr\\n')\n"
                   "    return RC\n")
 
-    def run_main(self, watchdog_rc, mode="own"):
-        fake = self.dir / f"fakehost-{watchdog_rc}-{mode}"  # one directory per run: a rewritten route.py could load a stale .pyc
-        fake.mkdir()
-        (fake / "route.py").write_text(self.FAKE_ROUTE.format(rc=watchdog_rc, mode=mode, evidence=RC.EVIDENCE),
-                                       encoding="utf-8")
+    def run_main(self, watchdog_rc, mode="own", cleanup="none-left", extra=()):
+        fake = self.dir / f"fakehost-{watchdog_rc}-{mode}-{cleanup}-{len(list(self.dir.glob('fakehost-*')))}"
+        fake.mkdir()  # one directory per run: a rewritten route.py could load a stale .pyc
+        (fake / "route.py").write_text(self.FAKE_ROUTE.format(rc=watchdog_rc, mode=mode, cleanup=cleanup,
+                                                              evidence=RC.EVIDENCE), encoding="utf-8")
         (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n", encoding="utf-8")
-        brief, out = self.brief("python3 -m unittest discover -s tests"), self.dir / f"outcome-{watchdog_rc}-{mode}.json"
+        brief, out = self.brief("python3 -m unittest discover -s tests"), fake / "outcome.json"
         argv, here, cwd = sys.argv, RC.HERE, os.getcwd()
         sys.argv = ["run_checks.py", "--brief", str(brief), "--state-dir", str(self.state), "--outcome-out", str(out),
-                    "--actual-spend", "0"]
+                    "--actual-spend", "0", *extra]
         RC.HERE = fake
         try:
             with contextlib.redirect_stdout(io.StringIO()):
@@ -443,7 +448,7 @@ class WatchdogExit(Base):
         finally:
             sys.argv, RC.HERE = argv, here
             os.chdir(cwd)
-        return code, json.loads(out.read_text(encoding="utf-8"))
+        return code, (json.loads(out.read_text(encoding="utf-8")) if out.exists() else None)
 
     def test_w1_a_passing_log_after_a_failed_watchdog_is_not_accepted(self):
         for rc in (2, 3, 1):
@@ -480,6 +485,41 @@ class WatchdogExit(Base):
         a, b = first["evidence"]["checks"][0]["output-ref"], second["evidence"]["checks"][0]["output-ref"]
         self.assertNotEqual(a, b)
         self.assertTrue(Path(a).exists() and Path(b).exists(), "a later run does not delete an earlier run's log")
+
+    def marker(self) -> Path:
+        return self.ws.parent / f".{self.ws.name}.holdshort-quarantine.json"
+
+    def test_q1_a_check_whose_cleanup_is_not_verified_is_no_pass_and_quarantines_the_workspace(self):
+        # GPT on 2211eb2, F1: the watchdog can return the command's success after a cleanup that is not verified
+        for cleanup in ("not-verified", "failed", "absent"):
+            with self.subTest(cleanup=cleanup):
+                self.marker().unlink(missing_ok=True)
+                code, rec = self.run_main(0, cleanup=cleanup)
+                check = rec["evidence"]["checks"][0]
+                self.assertEqual(code, 1, rec)
+                self.assert_verdict(rec, "partial", "unverified")
+                self.assertEqual((check["status"], check["log-status"]), ("cleanup-unverified", "advisory-pass"), check)
+                self.assertTrue(self.marker().exists())
+                marker = json.loads(self.marker().read_text())
+                self.assertEqual(marker["run-id"], rec["evidence"]["run-id"])
+
+    def test_q2_a_quarantined_workspace_is_refused_until_a_human_clears_it(self):
+        code, rec = self.run_main(0, cleanup="not-verified")
+        self.assertTrue(self.marker().exists())
+        code, rec = self.run_main(0)  # cleanup verified this time, but the workspace is quarantined
+        self.assertEqual((code, rec), (2, None))
+        code, rec = self.run_main(0, extra=["--clear-quarantine"])
+        self.assertEqual((code, rec), (0, None))  # clears the marker and runs nothing
+        self.assertFalse(self.marker().exists())
+        code, rec = self.run_main(0)
+        self.assertEqual((code, rec["evidence"]["checks"][0]["status"]), (0, "advisory-pass"))
+        self.assertFalse(self.marker().exists(), "a verified cleanup leaves no marker")
+
+    def test_q3_a_verified_cleanup_or_nothing_run_leaves_no_quarantine(self):
+        for cleanup in ("none-left", "verified", "no-state"):
+            with self.subTest(cleanup=cleanup):
+                self.run_main(0, cleanup=cleanup)
+                self.assertFalse(self.marker().exists())
 
     # Two invocations on the same workspace, each in its own process and with its own state directory. A readiness
     # barrier starts both main() calls together, and the fake supervise() of whichever check starts first waits until the
@@ -669,11 +709,97 @@ class LockOutlivesTheFrontEnd(Base):
         self.assertFalse(self.lock_is_free())
         self.wait_free(command_pid, limit=20)  # the keeper sees its control pipe close, ends the tree, then exits
 
+    def test_h4_a_bad_hold_fd_fails_cleanly_before_any_state_is_written(self):
+        # GPT on 2211eb2, F3: a negative or closed descriptor was not rejected (a closed one ran the command)
+        ran = self.dir / "ran"
+        closed = os.open(os.devnull, os.O_RDONLY)
+        os.close(closed)
+        for fd in ("-1", str(closed)):
+            with self.subTest(fd=fd):
+                state = self.dir / f"wd-{fd}.json"
+                p = subprocess.run([sys.executable, str(self.WATCHDOG), "--task-id", "t", "--state", str(state),
+                                    "--timeout", "10", "--hold-fd", fd, "--", sys.executable, "-c",
+                                    f"open({str(ran)!r}, 'w').close()"], capture_output=True, text=True, timeout=60)
+                self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+                self.assertIn("--hold-fd", p.stderr)
+                self.assertFalse(state.exists())
+                self.assertFalse(ran.exists())
+
+    def test_h5_the_watchdog_records_the_cleanup_it_could_verify(self):
+        # GPT on 2211eb2, F1: run_checks.py reads it from the per-run state; the watchdog printed it only
+        state = self.dir / "wd.json"
+        p = subprocess.run([sys.executable, str(self.WATCHDOG), "--task-id", "t", "--state", str(state), "--timeout",
+                            "10", "--cleanup-on-exit", "--", sys.executable, "-c", "pass"], capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(state.read_text())["history"][-1]["exit_cleanup"], "none-left")
+
     def test_h3_the_command_never_holds_the_lock_descriptor(self):
         front, watchdog_pid, command_pid = self.start(sleep=0.5)
         held = (self.dir / "cmd.fds").read_text().split()
         front.wait(timeout=30)
         self.assertTrue(set(held) <= {"0", "1", "2", "3"}, held)  # 3: the listdir handle itself
+
+
+@unittest.skipIf(os.name != "posix", "POSIX only")
+class BindByIdentity(Base):
+    """GPT on 2211eb2, F2: the child turned its working directory (the locked directory) back into a path for bubblewrap,
+    which reopened it at bind time; a workspace replaced at that path in between was mounted instead. The child now
+    checks that its working directory is the locked directory (device and inode from the front end) and gives bubblewrap
+    /proc/self/cwd, which bubblewrap resolves to its own working directory, inherited from the child: the locked one."""
+
+    def child_with(self, identity: str, swap: bool):
+        locked = os.stat(self.ws)
+        seen = {}
+
+        class FakeSG:
+            class SandboxUnavailable(Exception):
+                pass
+
+            @staticmethod
+            def run_sandboxed(argv, work, stdin=b"", timeout=20):
+                if swap:  # the workspace path is replaced after the child chose what to bind, before the bind
+                    os.rename(self.ws, self.dir / "ws-locked")
+                    (self.ws / "tests").mkdir(parents=True)
+                st = os.stat(work)  # what bubblewrap would mount: the path resolved now, in this (the child's) process
+                seen["inode"] = (st.st_dev, st.st_ino)
+                return {"rc": 0, "stdout": "", "stderr": "", "timed_out": False}
+        log = self.dir / "c.log"
+        cwd, sandbox = os.getcwd(), RC._sandbox
+        os.chdir(self.ws)
+        RC._sandbox = lambda: FakeSG
+        try:
+            RC.child([str(log), "10", "R1", identity, "--", sys.executable, "x.py"])
+        finally:
+            RC._sandbox = sandbox
+            os.chdir(cwd)
+        return (locked.st_dev, locked.st_ino), seen, log
+
+    def test_c1_the_bind_source_names_the_locked_directory_even_if_the_path_is_replaced(self):
+        st = os.stat(self.ws)
+        locked, seen, log = self.child_with(f"{st.st_dev}:{st.st_ino}", swap=True)
+        self.assertEqual(seen["inode"], locked)
+
+    def test_c2_a_working_directory_that_is_not_the_locked_one_is_refused(self):
+        locked, seen, log = self.child_with("1:2", swap=False)
+        self.assertEqual(seen, {}, "the sandbox ran in a directory that was not the locked one")
+        self.assertNotEqual(RC.judge(["python3", "x.py"], "R1", log)["status"], "advisory-pass")
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_c3_bubblewrap_mounts_the_locked_directory_after_the_path_is_replaced(self):
+        # the real bind: the source run_checks.py hands bubblewrap, with the path replaced just before the sandbox starts
+        sg = RC._sandbox()
+        (self.ws / "id").write_text("locked")
+        cwd = os.getcwd()
+        os.chdir(self.ws)
+        try:
+            os.rename(self.ws, self.dir / "ws-locked")
+            self.ws.mkdir()
+            (self.ws / "id").write_text("impostor")
+            r = sg.run_sandboxed(["PYTHON", "-c", "print(open('/work/id').read())"], RC.BIND_SOURCE, timeout=30)
+        finally:
+            os.chdir(cwd)
+        self.assertEqual((r["rc"], r["stdout"].strip()), (0, "locked"), r)
 
 
 @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available (run_checks.py runs no check without it)")
@@ -702,10 +828,18 @@ class FrontEndDeath(Base):
         while time.monotonic() < end:
             third = subprocess.run(cmd + ["--state-dir", str(self.dir / "s3")], capture_output=True, text=True,
                                    timeout=120)
-            if third.returncode != 2:
+            if "quarantine" in third.stderr or third.returncode != 2:
                 break
             time.sleep(0.5)
-        self.assertEqual(third.returncode, 0, third.stdout + third.stderr)  # free once the first check's tree ended
+        # the lock is free once the first check's tree ended, but the first invocation never confirmed its cleanup:
+        # the workspace stays quarantined until a human clears it (GPT on 2211eb2)
+        self.assertEqual(third.returncode, 2, third.stdout + third.stderr)
+        self.assertIn("quarantine", third.stderr)
+        clear = subprocess.run(cmd + ["--state-dir", str(self.dir / "s4"), "--clear-quarantine"], capture_output=True,
+                               text=True, timeout=60)
+        self.assertEqual(clear.returncode, 0, clear.stdout + clear.stderr)
+        fourth = subprocess.run(cmd + ["--state-dir", str(self.dir / "s5")], capture_output=True, text=True, timeout=120)
+        self.assertEqual(fourth.returncode, 0, fourth.stdout + fourth.stderr)
 
 
 @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available (run_checks.py runs no check without it)")
@@ -739,7 +873,7 @@ class AdvisoryLimit(Base):
 class NothingClaimsVerification(unittest.TestCase):
     def test_a2_no_combination_of_statuses_is_accepted_or_verified(self):
         statuses = ["advisory-pass", "failed", "tampered", "no-tests", "timed-out", "not-run", "no-log", "watchdog-failed",
-                    "incomplete", "passed"]
+                    "incomplete", "cleanup-unverified", "passed"]
         import itertools
         for n in (1, 2):
             for combo in itertools.product(statuses, repeat=n):
@@ -747,7 +881,9 @@ class NothingClaimsVerification(unittest.TestCase):
                 self.assertNotEqual(RC.outcome_of(list(combo))[1], "verified")
 
     def test_a3_the_source_and_readme_name_the_limit(self):
-        src = RUN_CHECKS.read_text(encoding="utf-8")
+        # VERIFIED_CLEANUP names host_execution's cleanup statuses (a process tree confirmed gone), not a result
+        src = "\n".join(line for line in RUN_CHECKS.read_text(encoding="utf-8").splitlines()
+                        if not line.startswith("VERIFIED_CLEANUP = "))
         self.assertNotIn('"verified"', src)
         self.assertNotRegex(src, r'return\s*\(?\s*"accepted"')  # a2 checks outcome_of itself
         readme = (ROOT / "hosts" / "grok" / "README.md").read_text(encoding="utf-8")

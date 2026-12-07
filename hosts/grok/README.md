@@ -257,8 +257,26 @@ opt-in OpenRouter real mode described below.
       to its keeper, which keeps it until the check's tree has ended. So if
       `run_checks.py` dies mid-check, the workspace stays locked until the
       check is gone. The check never gets the descriptor. The checks run in
-      the locked directory itself (`fchdir` on that descriptor), never in
-      whatever the workspace path names later. Logs are
+      the locked directory itself (`fchdir` on that descriptor). The child
+      checks that its working directory is that directory (device and
+      inode), and bubblewrap binds `/proc/self/cwd`, its own working
+      directory inherited from the child, never a path that a replaced
+      workspace could take over between lookup and bind.
+    - **Quarantine.** A check counts only once `host_watchdog`'s per-run
+      state shows that the kernel confirmed its process tree gone
+      (`none-left` or `verified`). A marker beside the workspace,
+      `.<workspace name>.holdshort-quarantine.json` in its parent directory
+      (outside the sandbox), exists from before each check until that
+      confirmation. If the cleanup is not confirmed (`not-verified`,
+      `failed`, missing), the check is `cleanup-unverified` (never a pass),
+      no further check runs, and the marker stays with the reason. A front
+      end that dies mid-check also leaves it. While the marker exists,
+      every invocation on the workspace is refused (exit 2). To clear it, a
+      human checks that nothing from the run it names still runs (for
+      example `pgrep -af <run id>`), then runs `run_checks.py --brief B
+      --state-dir S --clear-quarantine`. That command takes the workspace
+      lock (so it is refused while any front end, watchdog or keeper of a
+      run still holds it), prints the marker, removes it and runs nothing. Logs are
       created `O_EXCL|O_NOFOLLOW`, and the outcome file is written without
       following a symlink.
     - **The outcome record.** `--outcome-out` writes a spec-v2 §10.3

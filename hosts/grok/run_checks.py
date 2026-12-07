@@ -40,7 +40,12 @@ runs sharing a state directory never read each other's evidence. For the whole i
 flock on the workspace directory itself, whatever the state directory: a second invocation on the same workspace is
 refused (exit 2) before any check runs. Each check's host_watchdog and its keeper hold the same locked descriptor
 (--hold-fd) until the check's tree has ended, so the lock outlives this process if it dies mid-check; the check never
-gets it. The checks run in the locked directory (fchdir), not in whatever the workspace path names later. Logs are created O_EXCL|O_NOFOLLOW, and the state directory and outcome file
+gets it. The checks run in the locked directory (fchdir); the child checks its working directory is that directory
+(st_dev, st_ino) and binds /proc/self/cwd (BIND_SOURCE), never a path. Quarantine: a check counts only once
+host_watchdog's per-run state shows a kernel-confirmed cleanup (none-left, verified); a marker beside the workspace
+(.<name>.holdshort-quarantine.json in its parent) exists from before each check until then, and one left behind (a
+cleanup not confirmed: cleanup-unverified, never a pass; or a front end that died mid-check) refuses every later
+invocation (exit 2) until a human clears it with --clear-quarantine, after checking nothing from that run still runs. Logs are created O_EXCL|O_NOFOLLOW, and the state directory and outcome file
 must be outside the workspace (exit 2).
 --outcome-out writes a spec-v2 §10.3 outcome record. It is never "accepted": "partial" with the additive
 "verification" field "advisory" when every check passed, "verification-failed" ("failed") when any failed or was
@@ -61,6 +66,7 @@ import re
 import secrets
 import shlex
 import sys
+import time
 from pathlib import Path
 
 try:
@@ -69,6 +75,11 @@ except ImportError:  # no flock (Windows): no bubblewrap there either, so no che
     fcntl = None
 
 HERE = Path(__file__).resolve().parent
+# What the child hands bubblewrap to bind as /work: bubblewrap resolves it to its own working directory, inherited from
+# the child, whose working directory the child has just checked is the locked directory. A path naming the workspace
+# would be reopened at bind time and could name a directory that replaced it (GPT on 2211eb2). The sandbox has no /proc.
+BIND_SOURCE = Path("/proc/self/cwd")
+VERIFIED_CLEANUP = ("none-left", "verified")  # host_execution: NONE_LEFT, VERIFIED (kernel-confirmed, nothing left)
 CHECK_TIMEOUT_S = 110      # wall clock per check inside the sandbox (the watchdog's own timeout is the outer bound)
 NO_SANDBOX = 97            # the child's exit when the sandbox cannot start: reported as NOT RUN, never as a result
 # What a pass is worth (the owner's decision on GPT's F1 for 0bccd46: "Advisory for part C, make it honest"). The check
@@ -201,14 +212,19 @@ def _is_unittest(argv: list[str]) -> bool:
 
 
 def child(argv) -> int:
-    # argv: log, timeout, run id, "--", command (cmd[0] is the interpreter)
-    log, timeout, run_id, cmd = Path(argv[0]), float(argv[1]), argv[2], argv[4:]
+    # argv: log, timeout, run id, the locked directory's "st_dev:st_ino", "--", command (cmd[0] is the interpreter)
+    log, timeout, run_id, identity, cmd = Path(argv[0]), float(argv[1]), argv[2], argv[3], argv[5:]
+    st = os.stat(".")
+    if f"{st.st_dev}:{st.st_ino}" != identity:  # the working directory inherited from the front end is not the locked one
+        print(f"run_checks child: refusing: the working directory is not the locked workspace ({identity})",
+              file=sys.stderr)
+        return 1  # no log: no evidence
     SG = _sandbox()
     unit = _is_unittest(cmd)
     nonce = secrets.token_hex(16)
     run_argv = ["PYTHON", "-c", RUNNER, *cmd[3:]] if unit else ["PYTHON", *cmd[1:]]
     try:
-        r = SG.run_sandboxed(run_argv, Path(os.getcwd()), stdin=(nonce + "\n").encode() if unit else b"",
+        r = SG.run_sandboxed(run_argv, BIND_SOURCE, stdin=(nonce + "\n").encode() if unit else b"",
                              timeout=timeout)
     except SG.SandboxUnavailable as exc:
         _write_new(log, f"$ {shlex.join(cmd)}\nrun: {run_id}\nNOT RUN: no sandbox ({exc})\n")
@@ -311,6 +327,44 @@ def _lock_workspace(ws: Path) -> int | None:
     return fd
 
 
+def _quarantine_marker(ws: Path) -> Path:
+    """The workspace's quarantine marker: beside the workspace, outside it (the checks cannot reach it), stable whatever
+    the state directory. It exists from before each check until host_watchdog's record shows a cleanup the kernel
+    confirmed; a marker left behind (a cleanup not verified, or a front end that died mid-check) makes every later
+    invocation refuse until a human clears it with --clear-quarantine (GPT on 2211eb2)."""
+    return ws.parent / f".{ws.name}.holdshort-quarantine.json"
+
+
+def _write_marker(marker: Path, content: dict, new: bool) -> None:
+    text = json.dumps(content, indent=2) + "\n"
+    if new:
+        _write_new(marker, text)
+        return
+    tmp = marker.with_name(marker.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    _write_new(tmp, text)
+    os.replace(tmp, marker)
+
+
+def _cleanup_of(state: Path) -> tuple[bool, str]:
+    """(confirmed, status) of one check's process tree, from host_watchdog's per-run state. No state file: nothing was
+    launched. Otherwise the attempt's recorded cleanup must be one the kernel confirmed; anything else (not verified,
+    failed, missing, an outcome the watchdog could not establish) is not confirmed."""
+    try:
+        raw = state.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return True, "nothing-launched"
+    except OSError:
+        return False, "unreadable"
+    try:
+        history = json.loads(raw).get("history")
+        last = history[-1]
+        status = last.get("exit_cleanup") if last.get("outcome") != "timeout" else last.get("cleanup")
+    except (ValueError, AttributeError, IndexError, TypeError):
+        return False, "unknown"
+    return status in VERIFIED_CLEANUP, status if isinstance(status, str) and status else "unknown"
+
+
 def main() -> int:
     if sys.argv[1:2] == ["--child"]:
         return child(sys.argv[2:])
@@ -320,6 +374,9 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=120)
     ap.add_argument("--outcome-out", type=Path, help="write the spec-v2 §10.3 outcome record (JSON) here")
     ap.add_argument("--decision", type=Path, help="the dispatched decision JSON, to bind the outcome record to it")
+    ap.add_argument("--clear-quarantine", action="store_true",
+                    help="remove the workspace's quarantine marker after checking that nothing from the check it names "
+                         "still runs, then exit (no check runs); refused while another invocation holds the workspace")
     ap.add_argument("--actual-spend", type=float,
                     help="with --outcome-out (required there): the dispatch's settled cost in USD, as dispatch.py "
                          "reported it (0 for the mock)")
@@ -352,13 +409,26 @@ def main() -> int:
               f"time", file=sys.stderr)
         return 2
     try:
-        return _run(a, brief, dec, out, route, ws, lock)
+        marker = _quarantine_marker(ws)
+        if a.clear_quarantine:
+            try:
+                print(f"clearing the quarantine of {ws}: {marker.read_text(encoding='utf-8').strip()}")
+                marker.unlink()
+            except FileNotFoundError:
+                print(f"{ws} is not quarantined")
+            return 0
+        if marker.exists() or marker.is_symlink():
+            print(f"refusing: the workspace {ws} is quarantined ({marker}): a check's cleanup was never confirmed, so a "
+                  f"process from it may still write the workspace. Check that nothing from that run still runs, then "
+                  f"run this command again with --clear-quarantine.", file=sys.stderr)
+            return 2
+        return _run(a, brief, dec, out, route, ws, lock, marker)
     finally:
         if lock >= 0:
             os.close(lock)
 
 
-def _run(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock: int) -> int:
+def _run(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock: int, marker: Path) -> int:
     """Run every check of the brief, with the workspace lock held (main)."""
     a.state_dir.mkdir(parents=True, exist_ok=True)
     # the checks run in the directory that was locked, by its descriptor, never by reopening a path that may since
@@ -367,12 +437,19 @@ def _run(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock: int
         os.fchdir(lock)
     else:
         os.chdir(ws)
+    here = os.stat(".")
+    identity = f"{here.st_dev}:{here.st_ino}"  # the child refuses a working directory that is not this one
+    quarantined = None
     ready, why = _sandbox().sandbox_status()
     checks = []
     # this invocation's own evidence paths: another run sharing the state directory never writes or reads them, and
     # each log's header names the run id, which judge() requires (GPT on c6aa77d)
     run_id = secrets.token_hex(8)
     for i, c in enumerate(brief["acceptanceChecks"], 1):
+        if quarantined is not None:  # a check's tree may still be running: run nothing more in this workspace
+            print(f"check {i}: NOT RUN (the workspace is quarantined after check {quarantined}): {c['command']}")
+            checks.append(_not_run(c))
+            continue
         if not ready:
             print(f"check {i}: NOT RUN (no sandbox: {why}): {c['command']}")
             checks.append(_not_run(c))
@@ -388,11 +465,27 @@ def _run(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock: int
         log = a.state_dir / f"check-{i}-{run_id}.log"
         log.unlink(missing_ok=True)  # only a log this run writes is evidence (never an older or planted one)
         check_timeout = min(CHECK_TIMEOUT_S, max(1, a.timeout - 10))  # inside the watchdog's own bound
-        rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--child", str(log), str(check_timeout), run_id, "--",
+        state = a.state_dir / f"check-{i}-{run_id}-watchdog.json"
+        info = {"workspace": str(ws), "identity": identity, "run-id": run_id, "check": i, "command": c["command"],
+                "state": str(state), "started": time.time(),
+                "reason": "a check was started and its cleanup has not been confirmed (if this file is still here, "
+                          "the run ended before it was)"}
+        _write_marker(marker, info, new=True)
+        rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--child", str(log), str(check_timeout), run_id,
+                              identity, "--",
                               sys.executable, *argv[1:]],
-                             f"grok-check-{brief['taskId']}-{i}", a.state_dir / f"check-{i}-{run_id}-watchdog.json", a.timeout,
+                             f"grok-check-{brief['taskId']}-{i}", state, a.timeout,
                              **({"hold_fd": lock} if lock >= 0 else {}))
-        ev = {**judge(argv, run_id, log), "watchdog-exit": rc}
+        confirmed, cleanup = _cleanup_of(state)
+        ev = {**judge(argv, run_id, log), "watchdog-exit": rc, "cleanup": cleanup}
+        if confirmed:
+            marker.unlink()
+        else:
+            _write_marker(marker, {**info, "cleanup": cleanup, "reason": f"check {i}'s cleanup was not confirmed "
+                                   f"({cleanup}): a process from it may still write the workspace"}, new=False)
+            quarantined = i
+            if ev["status"] == "advisory-pass":  # never a pass while a writer may be left (GPT on 2211eb2)
+                ev = {**ev, "status": "cleanup-unverified", "log-status": "advisory-pass"}
         if ev["status"] == "advisory-pass" and rc != 0:
             # the log says passed but the supervision of the run did not end in success (an outer timeout, an outcome
             # the watchdog could not establish, an escalation): not a pass. Both pieces of evidence are kept (GPT on
@@ -404,7 +497,8 @@ def _run(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock: int
             continue
         word = {"advisory-pass": "ADVISORY PASS", "failed": "FAIL", "no-tests": "NO TEST PASSED", "no-log": "NO EVIDENCE",
                 "timed-out": "TIMED OUT", "tampered": "TAMPERED", "incomplete": "INCOMPLETE (suite stopped)",
-                "watchdog-failed": "WATCHDOG DID NOT SUCCEED"}[ev["status"]]
+                "watchdog-failed": "WATCHDOG DID NOT SUCCEED",
+                "cleanup-unverified": "CLEANUP NOT CONFIRMED"}[ev["status"]]
         ran = f", {ev['tests-ran']} tests" if ev["tests-ran"] is not None else ""
         print(f"check {i}: {word} (rc {rc}, exit {ev['exit-code']}{ran}) {c['command']}  [expect: {c['expect']}]  log: {log}")
         checks.append({"command": c["command"], "output-ref": str(log), **ev})
