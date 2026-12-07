@@ -462,15 +462,19 @@ def check_grader(protocol: dict, sources: dict | None = None) -> dict:
 
 
 def _probe_record(r, want: str) -> dict:
-    """The headroom probe's record: passed when the reply's last line is `want`. Break test of d1e29df, H8: a reply
-    content that is not text is flagged (content-not-text), so probe_problems makes the probe invalid, not failed.
-    GPT review of 324b5de: so is a malformed response (response-malformed: why), and (GPT review of cb5576a) a
-    provider error reported in the response (response-error, set by _rec)."""
+    """The headroom probe's record: passed when the probe is valid (probe_problems finds nothing) and the reply's
+    last line is `want`. Break test of d1e29df, H8: a reply content that is not text is flagged (content-not-text),
+    so probe_problems makes the probe invalid, not failed. GPT review of 324b5de: so is a malformed response
+    (response-malformed: why), and (GPT review of cb5576a) a provider error reported in the response
+    (response-error, set by _rec). GPT review of f7126b3: an invalid probe whose last line matched was recorded as
+    passed (the label was already invalid-run); got keeps the line."""
     content, malformed = _reply_content(r)
     text = content.strip() if isinstance(content, str) else ""
     got = text.splitlines()[-1].strip() if text else ""
-    return _rec(r, {"passed": got == want, "want": want, "got": got[:200], "response-missing": r["response"] is None,
-                    "content-not-text": not isinstance(content, str), "response-malformed": malformed})
+    rec = _rec(r, {"passed": False, "want": want, "got": got[:200], "response-missing": r["response"] is None,
+                   "content-not-text": not isinstance(content, str), "response-malformed": malformed})
+    rec["passed"] = got == want and not probe_problems(rec)
+    return rec
 
 
 def probe_problems(probe: dict | None) -> list[str]:

@@ -1385,6 +1385,35 @@ class T18_ReplyContentThatIsNotText(unittest.TestCase):
                                                             "finish_reason": "stop"}]}), "ANSWER=1")
         self.assertEqual((ok["passed"], C.probe_problems(ok)), (True, []))
 
+    def test_g5_an_invalid_headroom_probe_is_never_passed(self):
+        """GPT review of f7126b3 (P3): a probe whose last line matched was recorded as passed even when it was invalid
+        (a provider error in the response, another HTTP status, a provider error, the wrong identity); probe_problems
+        made the run invalid-run, but the saved record said passed. passed now needs a valid probe."""
+        def r(body, **kw):
+            return {"status": 200, "error": None, "identity-ok": True, "model-reported": "m", "provider-reported": "p",
+                    "response": body, "prompt-tokens": 1, "completion-tokens": 1, "reasoning-tokens": 0,
+                    "cost-usd": 0.0, "cost-source": "stub", **kw}
+        matching = {"choices": [{"message": {"content": "work\nANSWER=1"}, "finish_reason": "stop"}]}
+        cases = {name: r(json.loads(json.dumps(body).replace(json.dumps(self.GOOD)[1:-1], "ANSWER=1")))
+                 for name, body in self.PROVIDER_ERRORS.items()}
+        cases.update({"HTTP status 500": r(matching, status=500), "a provider error": r(matching, error="timeout"),
+                      "the wrong identity": r(matching, **{"identity-ok": False})})
+        for name, resp in cases.items():
+            with self.subTest(case=name):
+                probe = C._probe_record(resp, "ANSWER=1")
+                self.assertTrue(C.probe_problems(probe), probe)
+                self.assertIs(probe["passed"], False, probe)
+                if "choices" in resp["response"]:
+                    self.assertEqual(probe["got"], "ANSWER=1")   # the text did match; the record keeps it
+                c = C.classify66([], [], probe, {"categories": {}, "task-order": [], "repeat-panel": {"tasks": [], "min-matching": 0},
+                                                 "total-min-pass": 0})
+                self.assertEqual(c["label"], "invalid-run")
+                self.assertNotIn("headroom probe failed", c["reasons"])
+        ok = C._probe_record(r(matching), "ANSWER=1")
+        self.assertEqual((ok["passed"], C.probe_problems(ok)), (True, []))
+        wrong = C._probe_record(r({"choices": [{"message": {"content": "ANSWER=2"}}]}), "ANSWER=1")
+        self.assertEqual((wrong["passed"], C.probe_problems(wrong)), (False, []))
+
     def test_f1_through_the_real_transport_with_an_offline_provider_stub(self):
         """The whole attempt path offline: openrouter.chat() parses the documented 200 body from a stub transport
         (no network; a dummy key value; the spend ledger under a temporary state root), and the attempt is invalid."""
