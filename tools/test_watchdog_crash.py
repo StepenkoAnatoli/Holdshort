@@ -820,7 +820,11 @@ def proc_stat_owner():
     which then exempted a uid-1000 runner from the check (GPT's thirty-second review). The entry is named through
     /proc/self, which the kernel resolves to the caller, not by getpid(), whose answer a policy can make up too:
     answered with 1, the runner read pid 1's entries (root's) while it stayed dumpable, a child traced it, and B3
-    passed (the break test of 4c109ee, H3)."""
+    passed (the break test of 4c109ee, H3). In a user namespace that does not map root (bubblewrap, a Nix build
+    sandbox, unshare --user --map-current-user), a non-dumpable process's entries read as the overflow uid (65534),
+    not root, so B3 skips there, or fails with HOLDSHORT_REQUIRE_SECCOMP=1, though the runner and the case are not
+    dumpable (the break test of 4c109ee, H1). That fails closed, and CI's runs, in the initial user namespace, read
+    root; telling the overflow uid from a dumpable process's own uid is not attempted."""
     import ctypes, platform, struct
     nr = {"x86_64": 332, "aarch64": 291}.get(platform.machine())  # statx
     if nr is None:
