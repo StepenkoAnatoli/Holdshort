@@ -285,15 +285,41 @@ def _proc_table() -> dict[int, tuple[str, int, int]]:
 
 
 def _proc_stat(pid: int) -> tuple[str, int, int] | None:
+    """(state, ppid, pgrp) of one process. /proc/<pid>/stat gives the state of its main thread: a process whose main
+    thread has ended while another of its threads runs (pthread_exit in main) shows Z there, yet runs on, and cannot be
+    reaped until its last thread ends, so its pid is still its own. Such a process is given the state of a thread
+    that still runs, and counts as live everywhere a Z is skipped (the contract-probe pilot of 2026-12-03)."""
     if not _proc_is_ours():
         return None
     try:
         with open(f"/proc/{pid}/stat", "rb") as f:
             stat = f.read().decode("ascii", "replace")
         rest = stat[stat.rindex(")") + 2:].split()
-        return rest[0], int(rest[1]), int(rest[2])
+        state = rest[0]
+        if state == "Z":
+            state = _live_thread_state(pid) or state
+        return state, int(rest[1]), int(rest[2])
     except (OSError, ValueError, IndexError):
         return None
+
+
+def _live_thread_state(pid: int) -> str | None:
+    """The state of a thread of `pid` that has not ended (neither Z nor X), or None: none is left, or the threads cannot
+    be read (the process ended meanwhile)."""
+    try:
+        tids = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return None
+    for tid in tids:
+        try:
+            with open(f"/proc/{pid}/task/{tid}/stat", "rb") as f:
+                stat = f.read().decode("ascii", "replace")
+            state = stat[stat.rindex(")") + 2:].split()[0]
+        except (OSError, ValueError, IndexError):
+            continue
+        if state not in ("Z", "X"):
+            return state
+    return None
 
 
 def _children(table) -> dict[int, list[int]]:

@@ -60,28 +60,47 @@ RETURN_SLACK = 20.0
 #   detach       the grandchild drops stdin, stdout and stderr (DEVNULL), and the child exits 0 once it is ready
 #   breakaway    the child starts the grandchild with CREATE_BREAKAWAY_FROM_JOB (Windows); if Windows refuses, it
 #                records that and starts it normally
+#   <mode>-thread-exit  (Linux, x86_64 or aarch64) as <mode> (plain, setsid, detach or detach-setsid), but the
+#                grandchild's main thread then ends alone (the exit system call, as pthread_exit in main does) while
+#                another thread runs on; /proc then shows the grandchild as Z. Its pid is written only once its main
+#                thread is seen to have ended
 TREE = r'''
 import os, subprocess, sys, time
 d, mode = sys.argv[1], sys.argv[2]
+base = mode[:-len("-thread-exit")] if mode.endswith("-thread-exit") else mode
 with open(os.path.join(d, "child.pid.tmp"), "w") as f:
     f.write(str(os.getpid()))
 os.replace(os.path.join(d, "child.pid.tmp"), os.path.join(d, "child.pid"))
 grand = r"""
 import os, signal, sys, time
 d, mode = sys.argv[1], sys.argv[2]
-if mode == "ignore-term":
+base = mode[:-len("-thread-exit")] if mode.endswith("-thread-exit") else mode
+if base == "ignore-term":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-if mode in ("setsid", "storm", "detach-setsid"):
+if base in ("setsid", "storm", "detach-setsid"):
     os.setsid()
-if mode == "storm":
+if base == "storm":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-tmp = os.path.join(d, "grandchild.pid.tmp")
-with open(tmp, "w") as f:
-    f.write(str(os.getpid()))
-os.replace(tmp, os.path.join(d, "grandchild.pid"))
+def write_pid():
+    tmp = os.path.join(d, "grandchild.pid.tmp")
+    with open(tmp, "w") as f:
+        f.write(str(os.getpid()))
+    os.replace(tmp, os.path.join(d, "grandchild.pid"))
+if mode.endswith("-thread-exit"):
+    import ctypes, threading
+    SYS_exit = {"x86_64": 60, "aarch64": 93}[os.uname().machine]
+    def worker():  # runs on after the main thread ends; writes the pid once /proc shows that end
+        while open(f"/proc/{os.getpid()}/stat").read().rsplit(")", 1)[1].split()[0] != "Z":
+            time.sleep(0.01)
+        write_pid()
+        while True:
+            time.sleep(0.2)
+    threading.Thread(target=worker).start()
+    ctypes.CDLL(None).syscall(SYS_exit, 0)  # ends the main thread alone
+write_pid()
 forks = 0
 while True:
-    if mode == "storm" and forks < 400:
+    if base == "storm" and forks < 400:
         forks += 1
         if os.fork() == 0:
             os.setsid()
@@ -92,20 +111,20 @@ while True:
         time.sleep(0.2)
 """
 argv = [sys.executable, "-c", grand, d, mode]
-if mode == "breakaway":  # Windows: ask to leave the supervisor's Job Object
+if base == "breakaway":  # Windows: ask to leave the supervisor's Job Object
     try:
         g = subprocess.Popen(argv, creationflags=0x01000000)  # CREATE_BREAKAWAY_FROM_JOB
     except OSError:
         open(os.path.join(d, "breakaway-refused"), "w").close()
         g = subprocess.Popen(argv)
-elif mode in ("detach", "detach-setsid"):  # a background child that lets go of the output pipes; the command exits
+elif base in ("detach", "detach-setsid"):  # a background child that lets go of the output pipes; the command exits
     g = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 else:
     g = subprocess.Popen(argv)
 while not os.path.exists(os.path.join(d, "grandchild.pid")):
     time.sleep(0.02)
 print("tree ready", flush=True)
-if mode in ("orphan", "detach", "detach-setsid"):
+if base in ("orphan", "detach", "detach-setsid"):
     sys.exit(0)
 while True:
     time.sleep(0.2)
@@ -135,7 +154,21 @@ def alive(pid: int) -> bool:
             stat = Path(f"/proc/{pid}/stat").read_text()
         except OSError:
             return False
-        return stat[stat.rindex(")") + 2] != "Z"
+        if stat[stat.rindex(")") + 2] != "Z":
+            return True
+        # Z is the main thread's state: a process whose main thread ended while another thread runs is still alive
+        try:
+            tasks = os.listdir(f"/proc/{pid}/task")
+        except OSError:
+            return False
+        for tid in tasks:
+            try:
+                t = Path(f"/proc/{pid}/task/{tid}/stat").read_text()
+            except OSError:
+                continue
+            if t[t.rindex(")") + 2] not in "ZX":
+                return True
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

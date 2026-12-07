@@ -409,6 +409,22 @@ Two guard removals on Linux, each run and then restored byte for byte, fail thes
 `tools/test_host_watchdog.py` checks that the flag reaches the executor only when given, that the line is printed, and
 that the exit code stays the command's when the cleanup failed.
 
+After the contract-probe pilot of 2026-12-03, written red first against `2028db8` (T1 to T4 in
+`tools/test_watchdog_crash.py`, Linux on x86_64 and aarch64). In these cases a process's main thread has ended while
+another of its threads runs, as after `pthread_exit` in `main`. `/proc/<pid>/stat` then shows `Z`, and every scan
+skipped the process as a zombie. On `2028db8` such a process survived each of these, in the command's group and after
+`setsid`:
+- a timeout;
+- `--cleanup-on-exit`;
+- a killed watchdog.
+
+On this kernel (6.18), `waitid` showed no exit for it, it could not be reaped, and a SIGKILL through its pidfd ended
+it. So its pid stays its own while it runs, and signalling it is as safe as signalling any unreaped process.
+`_proc_stat` now gives a process shown as `Z` the state of a thread of it that has not ended, read from
+`/proc/<pid>/task`. Every check that skips a zombie then counts it as live. A real zombie, with no such thread, is
+still `Z` (T4). The tests' own `alive()` reads the threads the same way, so a gone check cannot pass on such a
+process.
+
 ## Consequences
 
 - A host can make a task leave nothing running, and learn whether that was verified. On macOS it cannot be.
