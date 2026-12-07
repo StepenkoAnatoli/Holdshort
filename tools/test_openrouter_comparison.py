@@ -611,6 +611,117 @@ class PriceSheet(unittest.TestCase):
             {"utc_days": ["monday"], "prompt": "0.0000001"}]), DEEPSEEK_MODEL, "deepseek")
         self.assertEqual(row["long_context"]["threshold_input_tokens"], 99999)
 
+    def test_with_no_listed_write_price_a_window_write_rate_above_its_input_is_kept(self):
+        """No base write price: a window's explicit write rate counts, and an unlisted one follows that window's input
+        rate; the row's write rate is the dearest of them (GPT round 1, F1)."""
+        cases = [  # (windows, expected row write rate)
+            ([{"utc_days": ["monday"], "prompt": "0.0000003", "completion": "0.0000012",
+               "input_cache_write": "0.0000005"}], 0.5),
+            ([{"utc_days": ["monday"], "input_cache_write": "0.0000004"}], 0.4),  # raises only the write rate
+            ([{"utc_days": ["monday"], "prompt": "0.0000003", "input_cache_write": "0.0000002"},
+              {"utc_days": ["tuesday"], "prompt": "0.0000002"}], 0.2),
+            ([*copy.deepcopy(DEEPSEEK_WINDOWS), {"utc_days": ["sunday"], "input_cache_write": "0.0000007"}], 0.7),
+        ]
+        for windows, write in cases:
+            row = op.row_from_endpoints(deepseek_endpoints_doc(windows=windows), DEEPSEEK_MODEL, "deepseek")
+            self.assertEqual(row["cache_write_rate_per_mtok"], write, msg=str(windows))
+            self.assertEqual(row["listed_base"]["cache_write_rate_per_mtok"], 0.15)
+        pinned = json.loads(SHEET_PATH.read_text(encoding="utf-8"))["profiles"]["deepseek-v4.1-flash-1017"]
+        status, lines = op.compare_row(pinned, op.row_from_endpoints(deepseek_endpoints_doc(windows=cases[0][0]),
+                                                                     DEEPSEEK_MODEL, "deepseek"))
+        self.assertEqual(status, "exceeds")
+        self.assertIn("cache write at 0+ prompt tokens: now 0.5 > pinned 0.3 per Mtok", lines)
+
+    def test_with_no_listed_write_price_a_long_context_write_follows_its_input_rate(self):
+        """An unlisted write price follows the input rate above a long-context threshold too, and a listed one must be
+        restated by the long-context override (its write rate there is otherwise not known)."""
+        row = op.row_from_endpoints(deepseek_endpoints_doc(windows=[
+            {"min_prompt_tokens": 100000, "prompt": "0.0000003", "completion": "0.000002"}]), DEEPSEEK_MODEL, "deepseek")
+        self.assertEqual(row["long_context"]["cache_write_rate_per_mtok"], 0.3)
+        self.assertEqual(rn.pricing.cache_write_rate(row, 200000), 0.3)
+        doc = endpoints_doc()
+        doc["data"]["endpoints"][2]["pricing"]["overrides"] = [
+            {"min_prompt_tokens": 272000, "prompt": "0.0000002", "completion": "0.00000075"}]
+        with self.assertRaisesRegex(op.PriceSheetError, "does not restate the listed cache-write price"):
+            op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")
+
+    def test_billable_fields_the_reader_does_not_model_refuse(self):
+        """A price or condition the reader does not model refuses unless it is a zero rate; a cache-read rate above the
+        lowest input rate the row charges refuses, since cache reads are charged at the input rate (GPT round 1, F2)."""
+        def luna(change):
+            doc = endpoints_doc()
+            change(doc["data"]["endpoints"][2]["pricing"])
+            return doc
+
+        refused = [
+            (luna(lambda p: p.update(request="0.001")), "openai", "'request'"),
+            (luna(lambda p: p.update(web_search="0.01")), "openai", "'web_search'"),
+            (luna(lambda p: p.update(internal_reasoning="0.000001")), "openai", "'internal_reasoning'"),
+            (luna(lambda p: p.update(image="0.0001")), "openai", "'image'"),
+            (luna(lambda p: p.update(tiers=[])), "openai", "'tiers'"),
+            (luna(lambda p: p.update(request=0)), "openai", "'request'"),  # not a decimal string
+            (luna(lambda p: p.update(input_cache_read="0.0000002")), "openai", "cache-read"),
+            (luna(lambda p: p.update(input_cache_read="abc")), "openai", "rate"),
+            (luna(lambda p: p.update(overrides=[
+                {"min_prompt_tokens": 272000, "max_prompt_tokens": 500000, "prompt": "0.0000002",
+                 "completion": "0.00000075", "input_cache_write": "0.00000025"}])), "openai", "'max_prompt_tokens'"),
+            (luna(lambda p: p.update(overrides=[
+                {"min_prompt_tokens": 272000, "prompt": "0.0000002", "completion": "0.00000075",
+                 "input_cache_write": "0.00000025", "request": "0.01"}])), "openai", "'request'"),
+            (luna(lambda p: p.update(overrides=[  # a long-context read above the short-prompt input rate
+                {"min_prompt_tokens": 272000, "prompt": "0.0000002", "completion": "0.00000075",
+                 "input_cache_write": "0.00000025", "input_cache_read": "0.00000015"}])), "openai", "cache-read"),
+            (deepseek_endpoints_doc(windows=[{"utc_days": ["monday"], "prompt": "0.0000003", "request": "0.001"}]),
+             "deepseek", "'request'"),
+            (deepseek_endpoints_doc(windows=[{"utc_days": ["monday"], "region": "eu", "prompt": "0.0000001"}]),
+             "deepseek", "'region'"),
+            (deepseek_endpoints_doc(windows=[{"utc_days": ["monday"], "min_completion_tokens": 1000,
+                                              "prompt": "0.0000001"}]), "deepseek", "'min_completion_tokens'"),
+            (deepseek_endpoints_doc(windows=[{"utc_days": ["monday"], "prompt": "0.0000001",
+                                              "input_cache_read": "0.0000004"}]), "deepseek", "cache-read"),
+        ]
+        for doc, slug, words in refused:
+            model = DEEPSEEK_MODEL if slug == "deepseek" else "openai/gpt-6-luna"
+            with self.assertRaisesRegex(op.PriceSheetError, words, msg=words):
+                op.row_from_endpoints(doc, model, slug)
+
+    def test_every_shape_the_pinned_sheet_uses_is_accepted(self):
+        """The pinned rows' shapes: OpenAI's standard endpoint (prompt, completion, cache read and write, discount, a
+        long-context override restating every rate) and DeepSeek's (no write price, time-of-day windows with a cache
+        read), with zero-rated fields the reader does not model."""
+        zeros = {"request": "0", "image": "0", "web_search": "0", "internal_reasoning": "0", "audio": "0.0"}
+        doc = endpoints_doc()
+        doc["data"]["endpoints"][2]["pricing"].update(zeros, overrides=[
+            {"min_prompt_tokens": 272000, "prompt": "0.0000002", "completion": "0.00000075",
+             "input_cache_read": "0.00000002", "input_cache_write": "0.00000025", **zeros}])
+        row = op.row_from_endpoints(doc, "openai/gpt-6-luna", "openai")
+        pinned = json.loads(SHEET_PATH.read_text(encoding="utf-8"))["profiles"]
+        self.assertEqual(op.compare_row(pinned["gpt-6-luna-medium"], row), ("within", []))
+        windows = [{**w, **zeros} for w in DEEPSEEK_WINDOWS]
+        doc = deepseek_endpoints_doc(windows=windows)
+        doc["data"]["endpoints"][1]["pricing"].update(zeros)
+        row = op.row_from_endpoints(doc, DEEPSEEK_MODEL, "deepseek")
+        self.assertEqual(op.compare_row(pinned["deepseek-v4.1-flash-1017"], row), ("within", []))
+        self.assertEqual(op.compare_row(pinned["deepseek-v4.1-flash-1017"],
+                                        op.row_from_endpoints(deepseek_endpoints_doc(), DEEPSEEK_MODEL, "deepseek")),
+                         ("within", []))
+
+    def test_an_invalid_pinned_write_rate_is_never_within(self):
+        """A pinned write rate that is not a finite non-negative number refuses rather than bounding (GPT round 1,
+        F3)."""
+        sheet = json.loads(SHEET_PATH.read_text(encoding="utf-8"))["profiles"]
+        current = op.row_from_endpoints(deepseek_endpoints_doc(), DEEPSEEK_MODEL, "deepseek")
+        for bad in (float("nan"), float("inf"), -1.0, "0.3", True, None):
+            pinned = {**sheet["deepseek-v4.1-flash-1017"], "cache_write_rate_per_mtok": bad}
+            with self.assertRaises(rn.pricing.UnpriceableProfile, msg=repr(bad)):
+                op.compare_row(pinned, current)
+        luna = sheet["gpt-6-luna-medium"]
+        for bad in (float("nan"), float("inf"), -1.0, "0.25", False, None):
+            pinned = copy.deepcopy(luna)
+            pinned["long_context"]["cache_write_rate_per_mtok"] = bad
+            with self.assertRaises(rn.pricing.UnpriceableProfile, msg=repr(bad)):
+                op.compare_row(pinned, copy.deepcopy(luna))
+
     def test_the_report_prices_long_context_writes_as_the_runner_does(self):
         row = json.loads(SHEET_PATH.read_text(encoding="utf-8"))["profiles"]["gpt-6.1-sol-medium"]
         self.assertEqual(rn._usd(row, 300000, 0, 300000), 1.5)

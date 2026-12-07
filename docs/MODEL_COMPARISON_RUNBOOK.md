@@ -210,8 +210,14 @@ quantized (fp4, fp8, mxfp4). The GPT rows carry OpenAI's long-context rates as
 is far below that. `tools/openrouter_prices.py` refuses a quantized endpoint, a
 discount, an override that is neither long-context pricing nor a readable
 time-of-day window, a window above the base beside long-context pricing (how the
-two combine is not listed), and a window above the base that does not restate a
-listed cache-write price. Worst case
+two combine is not listed), a window above the base or a long-context override
+that does not restate a listed cache-write price, any pricing field other than
+the input, output, cache-write and cache-read rates and the window or
+long-context conditions unless it is a zero rate (a per-request fee, web search,
+image, audio or reasoning price), and a cache-read rate above the row's lowest
+input rate. With no cache-write price listed, each window's and the long-context
+override's write rate is the one it restates, else its own input rate, and the
+row takes the dearest. Worst case
 (`comparison_runner._reservation_usd` at the longest run id): luna $0.16,
 6.1-sol $3.06, astra $15.30, DeepSeek $0.37, **$18.87 in all**;
 `run_limits.max_usd` is 19.
@@ -269,7 +275,8 @@ A rate above the pinned one, a changed endpoint or a listing the reader refuses
 fails the check and needs a new sheet revision and manifest. A rate below the
 pinned one passes, and the check prints how much the pinned row overstates it.
 On 2026-12-06 all four v4 rows were within, DeepSeek at exactly its pinned
-$0.30/$1.20. To build a fresh sheet instead:
+$0.30/$1.20 (read by the reader before it refused nonzero unmodeled fields and
+cache-read rates above the input rate; run `--check` again before going live). To build a fresh sheet instead:
 
 ```bash
 python tools/openrouter_prices.py --revision openrouter-endpoints-YYYY-MM-DD \

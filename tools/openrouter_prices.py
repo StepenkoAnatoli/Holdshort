@@ -13,7 +13,9 @@ keeps exactly that provider's **standard** endpoint:
     shares the slug (`openai/eu`, `deepseek/fp8`): a base slug would route to it
     too, so one row could not price every endpoint the request may reach;
   * refused when the endpoint reports a quantization (fp8, fp4, int8, ...);
-  * a `min_prompt_tokens` price override becomes the row's `long_context`;
+  * a `min_prompt_tokens` price override becomes the row's `long_context`; it
+    must restate a listed cache-write price (with none listed, its write rate is
+    its input rate);
   * any other override prices a time-of-day window (`utc_days`, `utc_start`,
     `utc_end`). The row's rates are the dearest of the base and every window,
     rate by rate, so the row is the worst case at any hour and is what the
@@ -21,7 +23,16 @@ keeps exactly that provider's **standard** endpoint:
     a window raises a rate, the listed base is kept as `listed_base` and the
     row's `price_overrides_note` says so. A window that raises a rate refuses
     together with a long-context override (how the two combine is not listed),
-    or when the endpoint lists a cache-write price the window does not restate;
+    or when the endpoint lists a cache-write price the window does not restate.
+    With no cache-write price listed, a window's write rate is the one it
+    restates, else its input rate, and the row takes the dearest of them;
+  * refused when the pricing, a window or a long-context override lists any
+    field other than the modeled rates (`prompt`, `completion`,
+    `input_cache_write`, `input_cache_read`) and its own conditions, unless it
+    is a zero rate: a per-request fee, web search, image, audio or reasoning
+    price, or a condition the reader does not apply, is not in the row's bound;
+  * refused when a listed cache-read rate exceeds the lowest input rate the row
+    charges at any prompt length (cache reads are charged at the input rate);
   * refused when the listing names another model, the endpoint carries a
     discount (the list rate would not be the billed rate), a rate is not a
     non-negative decimal, or the endpoint's `name` is not
@@ -130,6 +141,7 @@ def row_from_endpoints(doc, model: str, slug: str) -> dict:
     if quantization not in UNQUANTIZED:
         raise PriceSheetError(f"{model}: the {slug!r} endpoint reports quantization {quantization!r}; a comparison "
                               "profile never runs on a quantized host")
+    _only_modeled(pricing, {"discount", "overrides"}, model, "the endpoint's pricing")
     row = {"model": model, "provider_slug": slug, "provider_name": provider, "endpoint_model": dated,
            "service_tier": None, "quantization": quantization,
            "input_rate_per_mtok": _per_mtok(pricing.get("prompt"), "input"),
@@ -142,7 +154,41 @@ def row_from_endpoints(doc, model: str, slug: str) -> dict:
     else:
         row["cache_write_rate_per_mtok"] = _per_mtok(write, "cache-write")
     _apply_overrides(row, pricing.get("overrides"), model)
+    _check_cache_reads(row, pricing, model)
     return row
+
+
+# The rates this reader models. Any other field of a pricing object (a per-request fee, web search, images, audio,
+# reasoning, or a condition it does not read) is accepted only as a zero rate: a charge the row does not price, or a
+# condition it does not apply, would let a request cost more than the row bounds.
+MODELED_RATES = {"prompt", "completion", "input_cache_write", "input_cache_read"}
+
+
+def _is_zero_rate(value) -> bool:
+    return type(value) is str and RATE.fullmatch(value) is not None and Decimal(value) == 0
+
+
+def _only_modeled(prices: dict, structural: set, model: str, what: str) -> None:
+    for key, value in prices.items():
+        if key not in MODELED_RATES and key not in structural and not _is_zero_rate(value):
+            raise PriceSheetError(f"{model}: {what} lists {key!r} = {value!r}, a price or condition this reader does "
+                                  "not model; only a zero rate is accepted for it")
+
+
+def _check_cache_reads(row: dict, prices: dict, model: str) -> None:
+    """Cache reads get no credit: the runner charges them at the input rate. That bounds them only if no listed read
+    rate (base, any window, long context) exceeds the lowest input rate the row charges at any prompt length."""
+    lowest = row["input_rate_per_mtok"]
+    if "long_context" in row:
+        lowest = min(lowest, row["long_context"]["input_rate_per_mtok"])
+    sources = [prices, *(prices.get("overrides") or [])]
+    for source in sources:
+        if source.get("input_cache_read") is None:
+            continue
+        read = _per_mtok(source["input_cache_read"], "cache-read")
+        if read > lowest:
+            raise PriceSheetError(f"{model}: a cache-read rate of {read:g} per Mtok exceeds the row's lowest input rate "
+                                  f"({lowest:g}); cache reads are charged at the input rate, which would not bound it")
 
 
 # The conditions of a time-of-day price window, as OpenRouter lists them (`utc_start`/`utc_end` are HHMM in UTC)
@@ -188,26 +234,35 @@ def _apply_overrides(row: dict, overrides, model: str) -> None:
             if (type(threshold) is not int or threshold <= 0 or "long_context" in row
                     or not {"prompt", "completion"} <= set(rates) or WINDOW_KEYS & set(override)):
                 raise PriceSheetError(f"{model}: a long-context override is malformed or repeated")
+            _only_modeled(override, {"min_prompt_tokens"}, model, "a long-context override")
             row["long_context"] = {"threshold_input_tokens": threshold - 1,
                                    "input_rate_per_mtok": rates["prompt"],
                                    "output_rate_per_mtok": rates["completion"]}
             if "input_cache_write" in rates:
                 row["long_context"]["cache_write_rate_per_mtok"] = rates["input_cache_write"]
+            elif write_listed:
+                raise PriceSheetError(f"{model}: a long-context override does not restate the listed cache-write "
+                                      "price, so its write rate above the threshold is not known")
+            else:  # an unlisted write price follows the input rate, above the threshold too
+                row["long_context"]["cache_write_rate_per_mtok"] = rates["prompt"]
             continue
         if not _window_ok(override):
             raise PriceSheetError(f"{model}: a price override is neither long-context pricing nor a readable "
                                   "time-of-day window")
+        _only_modeled(override, WINDOW_KEYS, model, "a time-of-day window")
         windows += 1
-        if not any(rate > base[k] for k, rate in rates.items()):
+        charged = dict(rates)
+        if not write_listed and "input_cache_write" not in charged:
+            # an unlisted write price follows the input rate, in a window too
+            charged["input_cache_write"] = charged.get("prompt", base["prompt"])
+        if not any(rate > base[k] for k, rate in charged.items()):
             continue
         raising += 1
         if write_listed and "input_cache_write" not in rates:
             raise PriceSheetError(f"{model}: a time-of-day window raises a rate but does not restate the listed "
                                   "cache-write price, so that window's write rate is not known")
-        for k, rate in rates.items():
+        for k, rate in charged.items():
             dearest[k] = max(dearest[k], rate)
-    if not write_listed:
-        dearest["input_cache_write"] = dearest["prompt"]  # an unlisted write price follows the input rate
     if raising and "long_context" in row:
         raise PriceSheetError(f"{model}: a time-of-day window raises a rate and the endpoint lists long-context "
                               "pricing; how the two combine is not listed, so no row is the worst case")
