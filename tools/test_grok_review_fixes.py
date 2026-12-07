@@ -2720,9 +2720,135 @@ class GPT14_ReviewOf10e5671(GPT11_ReviewOf7d7e519):
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
 
 
+class GPT15_ReviewOf9d61661(GPT11_ReviewOf7d7e519):
+    """GPT review of 9d61661: a failed publication applicable when the withdrawal link also fails or the publisher dies
+    before it (P1); errors opening or taking publish.lock escaped as exceptions (P2)."""
+
+    def failed_publication(self, letter, extra_patch):
+        D = load("dispatch.py")
+        st = self.dir / f"wd-{letter}"
+        resp = self.attempt(st, letter, self.record("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ==="))
+        dec, decp = self.dec(letter)
+        orig_sync, orig_unlink, orig_link = D._fsync_dir, Path.unlink, os.link
+        links = {"n": 0}
+
+        def failing_sync(d):
+            raise OSError(5, "Input/output error")
+
+        def unlink(path, *a, **k):
+            if path.name == "reply.txt.binding.json":
+                raise OSError(30, "Read-only file system")
+            return orig_unlink(path, *a, **k)
+
+        def link(src, dst, *a, **k):  # the bundle's two names link; any later link fails (a read-only filesystem)
+            links["n"] += 1
+            if links["n"] > 2:
+                raise OSError(30, "Read-only file system")
+            return orig_link(src, dst, *a, **k)
+        D._fsync_dir, Path.unlink = failing_sync, unlink
+        D.os = SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")})
+        D.os.link = link
+        extra_patch(D)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                rc = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+        finally:
+            D._fsync_dir, Path.unlink, D.os = orig_sync, orig_unlink, os
+        return rc, buf.getvalue(), resp.parent / "reply.txt", decp, D
+
+    def test_p1_a_failed_publication_is_refused_even_when_no_new_link_can_be_made(self):
+        rc, out, reply, decp, D = self.failed_publication("a", lambda D: None)
+        self.assertEqual(rc, D.PUBLISH_FAILED, out)
+        p = self.apply(reply, decp)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertFalse((self.ws / "txncli" / "a.py").exists())
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_p1_a_publisher_dying_after_a_failed_sync_leaves_nothing_applicable(self):
+        D = load("dispatch.py")
+        st = self.dir / "death"
+        resp = self.attempt(st, "b", self.record("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ==="))
+        dec, decp = self.dec("b")
+        pid = os.fork()
+        if pid == 0:  # the publisher: the directory sync fails, and it dies when it tries to withdraw the binding
+            try:
+                def failing_sync(d):
+                    raise OSError(5, "Input/output error")
+                orig_unlink = Path.unlink
+
+                def die_at_binding(path, *a, **k):
+                    if path.name == "reply.txt.binding.json":
+                        os._exit(0)
+                    return orig_unlink(path, *a, **k)
+                D._fsync_dir, Path.unlink = failing_sync, die_at_binding
+                with contextlib.redirect_stdout(io.StringIO()):
+                    D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+            finally:
+                os._exit(0)
+        os.waitpid(pid, 0)
+        p = self.apply(resp.parent / "reply.txt", decp)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertFalse((self.ws / "txncli" / "a.py").exists())
+
+    def lock_failure(self, letter, setup=None, patch=None):
+        D = load("dispatch.py")
+        st = self.dir / f"lk-{letter}"
+        resp = self.attempt(st, letter, self.record("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ==="))
+        dec, _ = self.dec(letter)
+        if setup:
+            setup(resp.parent)
+        undo = patch(D) if patch else None
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                try:
+                    rc = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+                except OSError as exc:
+                    self.fail(f"a lock error escaped after settlement: {exc!r}")
+        finally:
+            if undo:
+                undo()
+        self.assertEqual(rc, D.PUBLISH_FAILED, buf.getvalue())
+        self.assertIn("response.json", buf.getvalue())
+        self.assertFalse((resp.parent / "reply.txt.binding.json").exists())
+
+    def test_p2_a_lock_that_cannot_be_opened_is_a_controlled_failure(self):
+        def patch(D):
+            real = os.open
+            fake = SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")})
+
+            def open_(path, flags, *a, **k):
+                if os.path.basename(str(path)) == "publish.lock":
+                    raise OSError(5, "Input/output error")
+                return real(path, flags, *a, **k)
+            fake.open = open_
+            D.os = fake
+            return lambda: setattr(D, "os", os)
+        self.lock_failure("c", patch=patch)
+
+    def test_p2_a_lock_that_cannot_be_taken_is_a_controlled_failure(self):
+        import fcntl
+
+        def patch(D):
+            real = fcntl.flock
+
+            def flock(fd, op):
+                raise OSError(37, "No locks available")
+            fcntl.flock = flock
+            return lambda: setattr(fcntl, "flock", real)
+        self.lock_failure("d", patch=patch)
+
+    def test_p2_a_symlinked_lock_is_a_controlled_failure(self):
+        def setup(priv):
+            target = self.dir / "elsewhere.lock"
+            target.write_text("")
+            os.symlink(target, priv / "publish.lock")
+        self.lock_failure("e", setup=setup)
+
+
 for _name in [n for n in vars(GPT11_ReviewOf7d7e519) if n.startswith("test_")]:
     setattr(GPT12_ReviewOf11f931c, _name, None)  # GPT11's own tests run once, in GPT11
     setattr(GPT14_ReviewOf10e5671, _name, None)
+    setattr(GPT15_ReviewOf9d61661, _name, None)
 
 
 class GPT12_ReviewOf78a99a4(Base):

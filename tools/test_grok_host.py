@@ -1328,7 +1328,7 @@ class GptRound2(Dispatch):
 class IncompleteMock(Dispatch):
     """Owner decision: a reply with finish_reason "length" is INCOMPLETE in mock mode too (exit 7)."""
 
-    def serve(self, finish, model=None, choice=None):
+    def serve(self, finish, model=None, choice=None, extra=None):
         import http.server
         import threading
 
@@ -1340,7 +1340,7 @@ class IncompleteMock(Dispatch):
                 req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
                 one = choice if choice is not None else {"finish_reason": finish, "message": {"content": "MOCK cut"}}
                 body = json.dumps({"mock": True, "model": model if model is not None else req.get("model"),
-                                   "choices": [one]}).encode()
+                                   "choices": [one], **(extra or {})}).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -1604,6 +1604,18 @@ class BreakTest3d215f8(IncompleteMock):
         self.assertIn("REFUSED: the supervisor has stopped task general-task", buf.getvalue())
         p, _ = self.dispatch(bp, dp, state="st7-new")  # the third decision was never used
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_gpt15_an_empty_error_object_in_a_mock_reply_is_an_error(self):
+        # GPT on 9d61661: the mock side of 9d61661's P2 fix had no regression test
+        brief = self.fix / "brief-general.json"
+        for finish in ("stop", "length"):
+            with self.subTest(finish=finish):
+                self.ledger.unlink(missing_ok=True)
+                p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve(finish, extra={"error": {}}),
+                                     state=f"err-{finish}")
+                self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+                self.assertNotIn("INCOMPLETE", p.stdout)
+                self.assertNotIn("Response (MOCK)", p.stdout)
 
     def test_h9_an_unusable_brief_path_is_a_blocked_decision_not_a_traceback(self):
         # is_file() re-raises ENAMETOOLONG: route.py --brief crashed instead of blocking at Gate 1

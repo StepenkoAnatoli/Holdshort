@@ -164,20 +164,28 @@ opt-in OpenRouter real mode described below.
       `reply.txt.binding.json` (the decision's hash, the attempt, the brief's
       hash and the SHA-256 of exactly the bytes published). Both are written
       and synced under new private temporary names, then linked to their
-      final names (never replacing one), the binding last, and the
-      directory is synced. The publisher holds the attempt's `publish.lock`
-      exclusively from the first staged byte until the directory is synced
-      or the bundle withdrawn, and `apply_files.py` refuses while it is held,
-      so no reader sees an unfinished publication or one later rolled back.
-      If anything fails, only the names this report created are removed (a
-      bundle already published for the attempt is kept), the binding first;
-      the call is reported as not published (exit 9) and the reply stays in
-      the response record. If the binding itself cannot be removed, its
-      reply is kept with it (never a binding without its reply), the reply
-      is given a second name so `apply_files.py` refuses it, and the message
-      says exactly what is left. A publisher that dies releases the lock with
-      its process; what it left is applicable only if the binding exists and
-      the reply has exactly one name. The parent prints the
+      final names (never replacing one), and the directory is synced while
+      the reply still has its staged second name. Removing that staged name
+      is the commit: `apply_files.py` applies a single-linked reply only, so
+      before the commit nothing is applicable, whatever fails and even if the
+      publisher dies. After the commit nothing turns the publication into a
+      failure. The publisher also holds the attempt's `publish.lock`
+      exclusively from the first staged byte until the commit or the
+      rollback, and `apply_files.py` refuses while it is held. The lock file
+      is never removed or replaced; this assumes nothing else replaces it
+      (whoever can write the private attempt directory could), and that the
+      filesystem's `flock` is shared by every process that reads the bundle
+      (an NFS mount with local-only locks would not be). A dead publisher's
+      lock is released when every descriptor of it is closed, so a forked
+      child still holding one delays that. If anything fails before the
+      commit, only the names this report created are removed (a bundle
+      already published for the attempt is kept), the binding first; the
+      call is reported as not published (exit 9), and the reply stays in the
+      response record. A lock that cannot be opened or taken is reported the
+      same way. If the binding itself cannot be removed, everything else is
+      left as it is: the reply keeps its staged second name, so
+      `apply_files.py` refuses it, and the message says exactly what is left.
+      The parent prints the
       `apply_files.py` command for the bundle. Concurrent reports cannot
       cross: nothing is bound under a shared name.
     - `response-content.txt` in the state directory is a readable copy only;

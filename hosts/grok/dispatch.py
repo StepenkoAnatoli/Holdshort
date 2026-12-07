@@ -873,20 +873,33 @@ def _publish_bundle(priv: Path, dec: dict, data: bytes):
            "attempt": priv.name.removeprefix("dispatch-"), "brief-sha256": dec.get("brief-sha256"),
            "content-sha256": hashlib.sha256(data).hexdigest()}
     import fcntl
-    lock_fd = os.open(priv / PUBLISH_LOCK, os.O_RDWR | os.O_CREAT | O_NOFOLLOW, 0o600)
+    try:  # a lock that cannot be opened or taken is a publication failure like any other (GPT review of 9d61661, P2)
+        lock_fd = os.open(priv / PUBLISH_LOCK, os.O_RDWR | os.O_CREAT | O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        return None, f"{PUBLISH_LOCK} cannot be opened ({exc.strerror or exc})"
     try:
-        # held from the first staged byte until the directory is synced or the bundle withdrawn: apply_files.py takes
-        # this lock shared and refuses while it is held, so no reader sees a publication that is unfinished or later
-        # rolled back (GPT review of 10e5671, P1). A publisher that dies releases it with its process: its bundle is
-        # then committed when the binding's name exists and the reply has exactly one name (a staged temporary name
-        # left behind keeps a second one, which apply_files.py refuses). The lock file itself is never removed.
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        # held from the first staged byte until the bundle is committed or withdrawn: apply_files.py takes this lock
+        # shared and refuses while it is held, so no reader sees a publication that is unfinished or later rolled back
+        # (GPT review of 10e5671, P1). The lock file is never removed or replaced. A publisher that dies releases it
+        # when every descriptor of it is closed (a forked child holding one delays that); what it left is applicable
+        # only if committed, see _publish_locked().
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            return None, f"{PUBLISH_LOCK} cannot be taken ({exc.strerror or exc})"
         return _publish_locked(priv, reply, binding, doc, data)
     finally:
         os.close(lock_fd)
 
 
 def _publish_locked(priv: Path, reply: Path, binding: Path, doc: dict, data: bytes):
+    """Stage, link and sync the bundle; commit it by removing the reply's staged name last (GPT review of 9d61661, P1).
+
+    Until that final unlink the reply has a second name, which apply_files.py refuses (it applies a single-linked
+    reply only): a failure, a failed rollback or the publisher's death at any earlier point leaves nothing applicable,
+    with no further filesystem change needed to keep it so. That unlink is the commit; nothing after it can turn the
+    publication into a failure (a later directory sync is best effort: if the unlink were lost in a crash, the second
+    name would come back and the bundle would be refused, never wrongly applied)."""
     created, staged = [], []  # names this call created: the only ones it may remove
     try:
         for final, blob in ((reply, data), (binding, json.dumps(doc, sort_keys=True).encode())):
@@ -898,40 +911,33 @@ def _publish_locked(priv: Path, reply: Path, binding: Path, doc: dict, data: byt
                 fh.flush()
                 os.fsync(fh.fileno())
             staged.append((tmp, final))
-        for tmp, final in staged:  # reply first; the binding's name appears last and commits the bundle
+        for tmp, final in staged:  # reply first, then the binding
             os.link(tmp, final)
             created.append(final)
-        for tmp, _ in staged:
-            os.unlink(tmp)
-            created.remove(tmp)
-        _fsync_dir(priv)
+        reply_tmp, binding_tmp = staged[0][0], staged[1][0]
+        os.unlink(binding_tmp)
+        created.remove(binding_tmp)
+        _fsync_dir(priv)  # both final names durable while the reply still has its staged second name
+        os.unlink(reply_tmp)  # the commit: the reply now has one name
+        created.remove(reply_tmp)
     except OSError as exc:
         why = f"{exc.strerror or exc}"
-        if binding in created:  # withdraw the binding first; if it cannot be, its reply is never removed
+        if binding in created:  # withdraw the binding first; if it cannot be, leave everything else as it is
             try:
                 binding.unlink()
             except FileNotFoundError:
                 pass
             except OSError as exc2:
-                return None, why + "; " + _withdrawal_failed(priv, reply, binding, exc2)
+                return None, (f"{why}; the bundle could not be withdrawn ({exc2.strerror or exc2}): {binding} and {reply} "
+                              f"are left, and the reply keeps its staged second name, so apply_files.py refuses it")
             created.remove(binding)
         for path in reversed(created):
             with contextlib.suppress(OSError):
                 path.unlink()
         return None, why
+    with contextlib.suppress(OSError):  # after the commit: best effort, never a failure
+        _fsync_dir(priv)
     return reply, None
-
-
-def _withdrawal_failed(priv: Path, reply: Path, binding: Path, exc: OSError) -> str:
-    """The binding of a failed publication could not be removed (GPT review of 10e5671, P3): keep its reply, never a
-    binding without one, and give the reply a second name, which apply_files.py refuses (it applies a single-linked
-    reply only). Says exactly what is left."""
-    left = f"the bundle could not be withdrawn ({exc.strerror or exc}): {binding} and {reply} are left"
-    try:
-        os.link(reply, priv / f".{BUNDLE_REPLY}.withdrawn-{secrets.token_hex(8)}")
-    except OSError as exc3:
-        return left + f", and the reply could not be marked withdrawn ({exc3.strerror or exc3}): do not apply it"
-    return left + "; the reply has a second name, so apply_files.py refuses it"
 
 
 def _fsync_dir(d: Path) -> None:
