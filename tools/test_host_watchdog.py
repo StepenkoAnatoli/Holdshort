@@ -777,11 +777,13 @@ class AsciiLocale(unittest.TestCase):
             for tail in (state["history"][0]["log_tail"], package["log_tail"]):
                 self.assertIn("caf\u00e9 \u2014 \u65e5 ok\n", tail)
                 self.assertIn("err \u00e9 \ufffd \ufffd end\n", tail)
-            # and stdout: a completed task's non-ASCII id prints as its own bytes, as it did before
+            # and stdout: a completed task's non-ASCII id prints as its own bytes (Linux, as before); on macOS it is a
+            # real character, escaped (before, it raised UnicodeEncodeError there after the task had run)
             done = in_locale([sys.executable, str(TOOL), "--task-id", b"caf\xc3\xa9", "--state", str(root / "s.json"),
                               "--timeout", "30", "--", sys.executable, "-c", "pass"], ASCII_LOCALE)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-            self.assertIn(b"task caf\xc3\xa9 completed", done.stdout)
+            shown = b"caf\xc3\xa9" if self.argument(b"caf\xc3\xa9") != "caf\u00e9" else b"caf\\xe9"
+            self.assertIn(b"task " + shown + b" completed", done.stdout)
             self.assertEqual(done.stderr, b"")
 
     def test_l4_escaped_lines_keep_their_order_among_plain_ones_on_an_ascii_pipe(self):
