@@ -2176,7 +2176,15 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         # close with EBADF, or with 0, and leave the descriptor open (GPT's forty-third review). Stdin is not one of
         # case()'s pipes (case() captures stdout and stderr only), so a refused close of it does not stop the asker: it
         # did, and a usable preflight skipped (GPT's forty-third review)
-        asker = os.fork()
+        # The fork and the waits for the asker are the preflight's own calls, which the cleanup does not make: a
+        # refusal of either is reported, never raised. A refused fork (EPERM, or ENOMEM where the kernel will not commit
+        # a copy of this process, as under strict overcommit, though Popen's vfork works) ended the case, and B3 failed
+        # "1 != 0", as did a refused wait4 with WNOHANG, where B3 had passed before the asker (the break test of
+        # e9c2101, H1)
+        try:
+            asker = os.fork()
+        except OSError as e:
+            return f"the child that was to ask waitid with P_ALL could not be started ({e!r})"
         if asker == 0:  # asks, and ends whatever the answer; only how it ends counts
             code = 3  # until stdout and stderr are shown closed
             try:
@@ -2208,17 +2216,25 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 if time.monotonic() >= deadline:
                     return None
                 time.sleep(0.01)
-        status = ended_by(time.monotonic() + limit)
-        if status is None:
-            why = (f"waitid with P_ALL, whose answer the cleanup rests on, did not return in {limit} s in the child "
-                   "that asked it (a made-up EINTR, which CPython retries, holds it)")
+        try:
+            status = ended_by(time.monotonic() + limit)
+            if status is None:
+                why = (f"waitid with P_ALL, whose answer the cleanup rests on, did not return in {limit} s in the "
+                       "child that asked it (a made-up EINTR, which CPython retries, holds it)")
+                try:
+                    os.kill(asker, signal.SIGKILL)
+                except OSError as e:
+                    return f"{why}, and the kill of that child was refused ({e!r}): it may run on"
+                if ended_by(time.monotonic() + limit) is None:
+                    return f"{why}, and that child was not seen to end within {limit} s of SIGKILL: it may run on"
+                return why
+        except OSError as e:  # the wait for the asker refused: how it ends cannot be seen
             try:
                 os.kill(asker, signal.SIGKILL)
-            except OSError as e:
-                return f"{why}, and the kill of that child was refused ({e!r}): it may run on"
-            if ended_by(time.monotonic() + limit) is None:
-                return f"{why}, and that child was not seen to end within {limit} s of SIGKILL: it may run on"
-            return why
+            except OSError:
+                pass
+            return (f"how the child that was to ask waitid with P_ALL ended could not be seen (its wait was refused: "
+                    f"{e!r}): it may run on")
         if os.WIFSIGNALED(status):
             return ("waitid with P_ALL, whose answer the cleanup rests on, ended the child that asked it by signal "
                     f"{os.WTERMSIG(status)}")
@@ -2984,14 +3000,22 @@ class GroupIdReuse(unittest.TestCase):
         # and the limit after SIGKILL, no wait blocks, and a refused kill or a child not seen to end is reported, not
         # raised (GPT's forty-first review: a refused kill ended the case, and the wait after SIGKILL had no bound).
         # Nor does it end early: the child is given the whole limit, and the limit after SIGKILL, before it is killed
-        # or reported; deadlines taken as already past passed upper bounds alone (GPT's forty-second review)
+        # or reported; deadlines taken as already past passed upper bounds alone (GPT's forty-second review). A refused
+        # fork, or a refused wait for the child, is reported too: either ended the case (the break test of e9c2101, H1)
         import types
 
-        def ask(answer, kill_refused=False, dies=True, answer_at=0):  # (why, the clock at the end, the kills sent)
-            now, kills = [0.0], []
+        def ask(answer, kill_refused=False, dies=True, answer_at=0, fork_error=None, wait_error=None):
+            now, kills = [0.0], []  # returns (why, the clock at the end, the kills sent)
+
+            def fork():
+                if fork_error:
+                    raise fork_error
+                return 42
 
             def waitpid(pid, flags):
                 self.assertEqual((pid, flags), (42, os.WNOHANG), "a wait that blocks, or not the asker's")
+                if wait_error:
+                    raise wait_error
                 if kills:
                     return (42, signal.SIGKILL) if dies else (0, 0)
                 return answer if now[0] >= answer_at else (0, 0)
@@ -3000,7 +3024,7 @@ class GroupIdReuse(unittest.TestCase):
                 if kill_refused:
                     raise PermissionError(errno.EPERM, "Operation not permitted")
                 kills.append((pid, sig))
-            fake_os = types.SimpleNamespace(fork=lambda: 42, waitpid=waitpid, kill=kill, WNOHANG=os.WNOHANG,
+            fake_os = types.SimpleNamespace(fork=fork, waitpid=waitpid, kill=kill, WNOHANG=os.WNOHANG,
                                             WIFSIGNALED=os.WIFSIGNALED, WTERMSIG=os.WTERMSIG,
                                             WIFEXITED=os.WIFEXITED, WEXITSTATUS=os.WEXITSTATUS)
             clock = types.SimpleNamespace(monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
@@ -3026,6 +3050,13 @@ class GroupIdReuse(unittest.TestCase):
         why, at, kills = ask((0, 0), dies=False)  # SIGKILL sent, the child not seen to end
         self.assertIn("not seen to end within 5 s of SIGKILL: it may run on", why)
         self.assertTrue(10 <= at < 10.1, at)
+        for error in (PermissionError(errno.EPERM, "Operation not permitted"), OSError(errno.ENOMEM, "No memory")):
+            why, at, kills = ask((42, 0), fork_error=error)  # refused, or no memory for a copy (strict overcommit)
+            self.assertIn(f"the child that was to ask waitid with P_ALL could not be started ({error!r})", why or "")
+            self.assertEqual((at, kills), (0.0, []))
+        why, at, kills = ask((42, 0), wait_error=PermissionError(errno.EPERM, "Operation not permitted"))
+        self.assertIn("ended could not be seen (its wait was refused: PermissionError", why or "")
+        self.assertEqual(kills, [(42, signal.SIGKILL)])
 
     @unittest.skipUnless(LINUX, "B3's case asks waitid on Linux")
     def test_b3_preflight_child_asks_only_once_its_output_is_shown_closed(self):
