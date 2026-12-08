@@ -736,7 +736,8 @@ class OpenRouterRun(Temp):
         self.assertEqual(len(settles), 1)
         self.assertEqual((settles[0]["usd"], settles[0]["nonce"]), (0.5, events[0]["nonce"]))
         self.assertTrue(settles[0].get("reconciled"))
-        self.assertEqual([e["event"] for e in events], ["reserve", "settle", "hold"])
+        self.assertEqual([e["event"] for e in events], ["reserve", "settle"])
+        self.assertEqual(settles[0]["hold"], "over-list")  # the hold is in the settle record (round 9)
         self.assertFalse(any(c["sent"] for c in fx.cells()))
         # idempotent: a second reconciliation writes nothing more for run a
         fx.evidence = fx.evidence.parent / "evidence-c"  # a third run needs evidence of its own
@@ -826,8 +827,8 @@ class OpenRouterRun(Temp):
             with self.subTest(check=check):
                 fx = build(self, profiles=[or_profile()], respond=respond)
                 fx.runner(run_id="mc-run-a").run()
-                holds = [e for e in self.ledger_events(fx) if e["event"] == "hold"]
-                self.assertEqual([(h["run_id"], h["check"]) for h in holds], [("mc-run-a", check)])
+                holds = [e for e in self.ledger_events(fx) if e["event"] == "settle" and e.get("hold")]
+                self.assertEqual([(h["run_id"], h["hold"]) for h in holds], [("mc-run-a", check)])
                 fx.http["openrouter"].respond = lambda body: or_doc(model=body["model"])
                 sent_before = len(fx.http["openrouter"].requests)
                 fx.evidence = fx.evidence.parent / f"evidence-b-{check}"
@@ -849,6 +850,64 @@ class OpenRouterRun(Temp):
         cells = fx.cells()
         self.assertTrue(all(not c["sent"] and c["reason_code"] == "authorization-hold" for c in cells), cells[0])
         self.assertIn("no journaled end", cells[0]["reason"])
+
+    def test_the_hold_is_in_the_settle_record_itself(self):
+        """The cost hold is part of the one durable record that settles the reservation, so no stop can leave the
+        reservation settled without its hold (GPT round 9 of #195, P2)."""
+        def no_cost(body):
+            doc = or_doc(model=body["model"])
+            del doc["usage"]["cost"]
+            return doc
+        real = rn.AuthorizationLedger._append
+
+        def append_then_die(ledger, handle, event):
+            real(ledger, handle, event)
+            if event["event"] == "settle":
+                raise SystemExit("killed just after the settle line")
+        fx = build(self, profiles=[or_profile()], respond=no_cost)
+        with mock.patch.object(rn.AuthorizationLedger, "_append", append_then_die):
+            with self.assertRaises(SystemExit):
+                fx.runner(run_id="mc-run-a").run()
+        settle = [e for e in self.ledger_events(fx) if e["event"] == "settle"]
+        self.assertEqual(len(settle), 1)
+        self.assertEqual(settle[0].get("hold"), "unknown")
+        fx.http["openrouter"].respond = lambda body: or_doc(model=body["model"])
+        sent = len(fx.http["openrouter"].requests)
+        fx.runner(run_id="mc-run-b").run()
+        self.assertEqual(len(fx.http["openrouter"].requests), sent)
+        self.assertTrue(all(c["reason_code"] == "authorization-hold" for c in fx.cells()))
+
+    def test_an_oversized_or_irregular_journal_never_settles_a_reservation(self):
+        """Another run's journal is opened by descriptor beneath the private root, must be a regular file and is read
+        only up to a bound; past it, or not a regular file, it counts as no end (GPT round 9 of #195, P2)."""
+        def oversized(fx):
+            path = fx.private / "mc-run-a" / "journal.jsonl"
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"event": "note", "pad": "x" * (rn.MAX_JOURNAL_BYTES + 1)}) + "\n")
+
+        def fifo(fx):
+            path = fx.private / "mc-run-a" / "journal.jsonl"
+            path.unlink()
+            os.mkfifo(path)  # an open for reading would block for a writer; it must be refused, not waited on
+
+        cases = [("oversized", oversized)] + ([("fifo", fifo)] if hasattr(os, "mkfifo") else [])
+        for name, spoil in cases:
+            with self.subTest(case=name), mock.patch.object(rn, "MAX_JOURNAL_BYTES", 4096):
+                fx = build(self, profiles=[or_profile()])
+                with mock.patch.object(rn.AuthorizationLedger, "settle", side_effect=SystemExit("killed")):
+                    with self.assertRaises(SystemExit):
+                        fx.runner(run_id="mc-run-a").run()
+                nonce = self.ledger_events(fx)[0]["nonce"]
+                spoil(fx)
+                fx.runner(run_id="mc-run-b").run()
+                self.assertFalse([e for e in self.ledger_events(fx) if e.get("nonce") == nonce and e["event"] != "reserve"])
+
+    def test_a_journaled_number_beyond_float_range_is_malformed(self):
+        """math.isfinite raises OverflowError on a huge integer; the validator calls such an end malformed (GPT round 9
+        of #195, P3)."""
+        for usd in (10 ** 400, -(10 ** 400)):
+            self.assertFalse(rn._well_formed_end({"sent": True, "spend": {"usd": usd}}))
+        self.assertTrue(rn._well_formed_end({"sent": True, "spend": {"usd": 0.5, "input_tokens": 3}}))
 
     def test_an_unreconciled_or_over_list_cost_stops_every_profile_on_the_authorization(self):
         """Profiles on one provider share its key and its authorization's allowance: an unknown or over-list cost

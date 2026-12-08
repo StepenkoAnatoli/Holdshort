@@ -88,6 +88,7 @@ import math
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import time
@@ -142,6 +143,8 @@ ROUTER_COST_STOPS = {"unknown": "provider-cost-unknown", "over-ceiling": "provid
 # (unknown) or shows a charge the row does not bound (over-list), and every profile of the provider shares the key and
 # the allowance. A router's cost stops stay profile-scoped: its reservation is its declared per-call ceiling.
 SHARED_ALLOWANCE_STOPS = ("unknown", "over-list")
+# Another run's journal is read for recovery only up to this size; a larger one counts as untrustworthy
+MAX_JOURNAL_BYTES = 64 * 1024 * 1024
 # A priced OpenRouter cell whose reported usage.cost exceeds its list-rate charge by more than this (absolute USD plus a
 # relative share, for rounding) was billed for something the row does not bound: it settles at the reported figure.
 OVER_LIST_TOLERANCE_USD = 1e-6
@@ -629,8 +632,9 @@ class AuthorizationLedger:
     def _hold(events: list, now: Optional[datetime], stale_after: timedelta) -> Optional[str]:
         """Why the allowance is held, or None: a hold line, or a stale reserve with no settlement."""
         for event in events:
-            if event["event"] == "hold":
-                return (f"run {event.get('run_id')} cell {event.get('cell_id')} reported {event.get('check')} cost")
+            if event["event"] == "hold" or (event["event"] == "settle" and event.get("hold") is not None):
+                return (f"run {event.get('run_id')} cell {event.get('cell_id')} reported "
+                        f"{event.get('hold', event.get('check'))} cost")
         settled = {e["nonce"] for e in events if e["event"] == "settle" and e.get("nonce")}
         for event in events:
             if event["event"] != "reserve" or (event.get("nonce") and event["nonce"] in settled):
@@ -657,13 +661,10 @@ class AuthorizationLedger:
             spent = _settled(end)
             line = {"event": "settle", "run_id": event.get("run_id"), "cell_id": event.get("cell_id"),
                     "nonce": nonce, "calls": spent["calls"], "usd": spent["usd"], "reconciled": True}
+            if self.identity["provider"] == "openrouter" and end.get("provider_cost_check") in SHARED_ALLOWANCE_STOPS:
+                line["hold"] = end["provider_cost_check"]  # in the same record: never settled without its hold
             self._append(handle, line)
             written.append({**self.identity, **line})
-            if self.identity["provider"] == "openrouter" and end.get("provider_cost_check") in SHARED_ALLOWANCE_STOPS:
-                hold = {"event": "hold", "run_id": event.get("run_id"), "cell_id": event.get("cell_id"),
-                        "nonce": nonce, "check": end["provider_cost_check"]}
-                self._append(handle, hold)
-                written.append({**self.identity, **hold})
             settled.add(nonce)
         return written
 
@@ -672,11 +673,10 @@ class AuthorizationLedger:
         with self._open() as handle:
             _lock(handle)
             self._read(handle)
-            self._append(handle, {"event": "settle", "run_id": run_id, "cell_id": cell_id, "nonce": nonce,
-                                  "calls": calls, "usd": usd})
+            line = {"event": "settle", "run_id": run_id, "cell_id": cell_id, "nonce": nonce, "calls": calls, "usd": usd}
             if hold is not None:
-                self._append(handle, {"event": "hold", "run_id": run_id, "cell_id": cell_id, "nonce": nonce,
-                                      "check": hold})
+                line["hold"] = hold  # one durable record settles the reservation and holds the allowance
+            self._append(handle, line)
 
 
 # --------------------------------------------------------------------------- pricing / limits
@@ -768,7 +768,10 @@ def _well_formed_end(end) -> bool:
     usd = spend.get("usd")
     if usd is None:
         return not end["sent"]
-    if type(usd) not in (int, float) or not math.isfinite(usd) or usd < 0:
+    try:
+        if type(usd) not in (int, float) or not math.isfinite(usd) or usd < 0:
+            return False
+    except OverflowError:  # an int beyond float range
         return False
     return all(spend.get(k) is None or (type(spend.get(k)) is int and spend[k] >= 0)
                for k in ("input_tokens", "output_tokens"))
@@ -1312,15 +1315,7 @@ class Runner:
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,79}", run_id):
                 return None
             try:
-                directory = self.private_root / run_id
-                if directory.is_symlink() or not directory.is_dir():
-                    return None
-                self._guard(directory)
-                if directory.resolve().parent != self.private_root.resolve():
-                    return None
-                fd = _open_private(directory / "journal.jsonl", os.O_RDONLY)
-                with os.fdopen(fd, "r", encoding="utf-8") as handle:
-                    events = [json.loads(line) for line in handle.read().splitlines()]
+                events = self._read_other_journal(run_id)
             except Exception:  # noqa: BLE001 - an untrustworthy journal settles nothing
                 return None
         started = False
@@ -1332,6 +1327,32 @@ class Runner:
             elif event.get("event") == "end" and started:
                 return event if _well_formed_end(event) else None
         return None
+
+    def _read_other_journal(self, run_id: str) -> list:
+        """Another run's journal events, read through descriptors: the guarded private root, then the run directory
+        beneath it and the journal beneath that, each opened without following a symlink (so the file read is the
+        one under the directory checked); it must be a regular file no larger than MAX_JOURNAL_BYTES, opened
+        non-blocking so a FIFO is refused, not waited on. Raises on anything else (GPT round 9 of #195, P2)."""
+        self._guard(self.private_root)
+        flags = os.O_RDONLY | _NOFOLLOW | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+        root = os.open(self.private_root, flags)
+        try:
+            run = os.open(run_id, flags, dir_fd=root)
+            try:
+                fd = os.open("journal.jsonl", os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+                             | getattr(os, "O_CLOEXEC", 0), dir_fd=run)
+            finally:
+                os.close(run)
+        finally:
+            os.close(root)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_JOURNAL_BYTES:
+                raise ValueError("not a bounded regular journal")
+            data = handle.read(MAX_JOURNAL_BYTES + 1)
+        if len(data) > MAX_JOURNAL_BYTES:
+            raise ValueError("journal exceeds its bound")
+        return [json.loads(line) for line in data.decode("utf-8").splitlines()]
 
     def ledger(self, provider: str, record: dict) -> AuthorizationLedger:
         return AuthorizationLedger(self.private_root, provider, self.manifest["manifest_sha256"],
