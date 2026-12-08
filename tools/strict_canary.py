@@ -575,8 +575,10 @@ class StrictCanary:
 
         The first page is always read; no later page is asked for once the
         deadline has passed, so a scan overruns the deadline by at most the
-        one request in flight (each request is bounded by the HTTP client's
-        own timeout, 30 s by default)."""
+        one request in flight. That request is not bounded in wall-clock time:
+        the client's 30 s default is a socket timeout, applied to each blocking
+        operation (the connect, each read) separately. A request that hits it
+        is a transport failure."""
         name = urllib.parse.quote(CHECK_NAME, safe="")
         for page in range(1, CHECK_RUN_MAX_PAGES + 1):
             if page > 1 and self._monotonic() >= deadline:
@@ -752,7 +754,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="seconds to wait at each poll: the new branch, the marker commit on it, "
                              "a synthetic check run to be listed, a mergeable_state transition, or the "
                              "refreshed head. A request in flight at the deadline is not cut short; "
-                             "each request has its own 30 s HTTP timeout")
+                             "the client's 30 s socket timeout applies to each blocking operation of "
+                             "a request (the connect, each read), not to the request as a whole")
     parser.add_argument("--poll-interval", type=float, default=5.0)
     parser.add_argument("--api-root", default=API_ROOT, help="for tests/GHES")
     args = parser.parse_args(argv)

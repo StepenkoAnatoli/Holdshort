@@ -916,12 +916,19 @@ class ReviewRound3(unittest.TestCase):
         self.assertTrue(any("page=2" in path for path in self.pages(api)))
 
     def test_the_first_page_is_fetched_even_with_no_budget_left(self):
-        # A poll always lists at least once; the deadline only stops the pages
-        # after the first, and the polls after the first.
-        api, canary, clock = self.clocked(7.0)
-        code = canary.run()
-        self.assertEqual(code, 0, canary.failure)
-        self.assertEqual(len(self.pages(api)), 1)
+        # A scan always lists at least once; the deadline only stops the pages
+        # after the first. The scan starts with the deadline already passed.
+        for filler, found in ((0, True), (100, False)):
+            with self.subTest(filler=filler):
+                api, canary, clock = self.clocked(0.0, listing_filler=filler)
+                api.created_runs.append({"id": 1001, "name": sc.CHECK_NAME, "head_sha": HEAD1,
+                                         "status": "completed", "conclusion": "success"})
+                clock.t = 10.0
+                green = canary._find_created_run(HEAD1, 1001, deadline=5.0)
+                self.assertEqual(bool(green), found)
+                pages = self.pages(api)
+                self.assertEqual(len(pages), 1, pages)
+                self.assertIn("page=1", pages[0])
 
 
 class GuardsPinned(unittest.TestCase):
