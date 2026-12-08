@@ -261,11 +261,13 @@ def state_write_problem(path: Path) -> str | None:
     dispatcher creates it first); <state>.tmp, opened for writing with creation as open(tmp, "w") opens it, but not
     truncated, and when absent created only exclusively and removed again; the rename of <state>.tmp over the state:
     the state must not be a directory, and in a sticky directory (POSIX, not root) the caller must own the directory or
-    both the file it renames and the file it replaces; and, on POSIX, the directory opened read-only to flush it.
+    both the file it renames and the file it replaces; <state>.tmp flushed (save_state fsyncs it) and, on POSIX, the
+    directory opened read-only and flushed, as save_state does after the rename (GPT on d081534: a filesystem can
+    refuse a directory fsync, EINVAL, although the directory opens; an fsync changes no content).
     Stricter than save_state in one case: a <state>.tmp that is not a regular file (a symbolic link save_state would
     write through, a FIFO its open would block on, a directory, a device) is refused without being opened. Not checked:
-    the rename itself (performing it would replace the state), and the space the write needs (a full disk or quota
-    still fails save_state)."""
+    the rename itself (performing it would replace the state), and the I/O limits of the write itself: the space it
+    needs (a full disk or quota) and an I/O error while it is written or flushed still fail save_state."""
     tmp = _state_tmp(path)
     parent = path.parent
     try:
@@ -287,16 +289,34 @@ def state_write_problem(path: Path) -> str | None:
     flags = (os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
              | getattr(os, "O_BINARY", 0) | (os.O_EXCL if st_tmp is None else 0))
     try:
-        os.close(os.open(tmp, flags, 0o666))
-        if st_tmp is None:
-            os.unlink(tmp)
+        fd = os.open(tmp, flags, 0o666)
     except OSError as e:
         return f"{tmp} cannot be opened for writing ({e.strerror or e})"
+    unflushed = None
+    try:
+        os.fsync(fd)
+    except OSError as e:
+        unflushed = f"{tmp} cannot be flushed ({e.strerror or e})"
+    finally:
+        os.close(fd)
+    if st_tmp is None:
+        try:
+            os.unlink(tmp)
+        except OSError as e:
+            return f"{tmp} was created by this check and cannot be removed ({e.strerror or e})"
+    if unflushed:
+        return unflushed
     if os.name != "nt":
         try:
-            os.close(os.open(parent, os.O_RDONLY))
+            fd = os.open(parent, os.O_RDONLY)
         except OSError as e:
             return f"{parent} cannot be opened to flush the state ({e.strerror or e})"
+        try:
+            os.fsync(fd)
+        except OSError as e:
+            return f"{parent} cannot be flushed ({e.strerror or e}); save_state flushes it after every write"
+        finally:
+            os.close(fd)
     return None
 
 

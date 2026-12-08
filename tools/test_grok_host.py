@@ -2763,7 +2763,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 
 
 class GPTReview7da420c(OwnerDecisions46fa979):
-    """GPT's reviews of 7da420c (Convos #71: q1, q2) and d081534 (Convos #73: q3)."""
+    """GPT's reviews of 7da420c (Convos #71: q1, q2) and d081534 (Convos #73: q3, q4)."""
 
     def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
         self.assertFalse(t.is_alive())
@@ -2855,6 +2855,29 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             self.assertIsNone(D.supervisor_problem(st, "general-task", ok))
         self.assertEqual(self.mock.requests(), [])
 
+    def test_q4_a_state_directory_the_filesystem_cannot_flush_is_refused_before_the_reservation(self):
+        # GPT on d081534, F2: the preflight opened the directory but did not flush it; the watchdog's save_state does,
+        # after the reservation
+        import errno
+        import os
+        import stat
+        from unittest import mock
+        if os.name == "nt":
+            self.skipTest("save_state flushes the directory on POSIX only")
+        D = _load(DISPATCH, "grok_dispatch_gpt_d08_q4")
+        brief = self.own_brief("q4")
+        h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
+        st = self.dir / "st"
+        st.mkdir(exist_ok=True)
+        real = os.fsync
+
+        def fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode) and os.path.samestat(os.fstat(fd), os.stat(st)):
+                raise OSError(errno.EINVAL, "Invalid argument")
+            return real(fd)
+        t, rc, out = self.run_parent(D, self.dispatch_args(brief), patches=[mock.patch.object(os, "fsync", fsync)])
+        self.assert_refused_before_reservation(out, rc, t, h, st, "cannot be flushed")
+        self.assertEqual(self.mock.requests(), [])
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch

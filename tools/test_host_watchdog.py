@@ -882,6 +882,30 @@ class SupervisorPreflight(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stderr)  # the watchdog refuses it itself, before its lock or state
         self.assertIn(f"--timeout must be at most {bound} seconds", r.stderr)
 
+    @unittest.skipIf(__import__("os").name == "nt", "save_state flushes the directory on POSIX only")
+    def test_state_write_problem_refuses_a_directory_the_filesystem_cannot_flush(self):
+        # GPT on d081534, F2: opening the directory does not show that it can be flushed; a filesystem that answers a
+        # directory fsync with EINVAL passed the check and failed save_state
+        import errno
+        import os
+        import stat
+        real = os.fsync
+
+        def fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "Invalid argument")
+            return real(fd)
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "watchdog-state.json"
+            with patch.object(wd.os, "fsync", fsync):
+                problem = wd.state_write_problem(s)
+                with self.assertRaises(OSError):
+                    wd.save_state(s, self.STATE)
+            self.assertIsNotNone(problem)
+            self.assertIn("cannot be flushed", problem)
+            s.unlink(missing_ok=True)
+            self.assertIsNone(wd.state_write_problem(s))  # control: the same directory, flushed for real
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
