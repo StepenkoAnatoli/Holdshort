@@ -2875,26 +2875,33 @@ class GroupIdReuse(unittest.TestCase):
                 finally:
                     answered.set()
 
-            def feed(fd=w):
+            def feed(fd):  # writes through a descriptor of its own, which it alone closes: none of its writes can
+                # reach a descriptor number the test has released, as a feeder still writing past the test's wait did
+                # (GPT's forty-second review)
                 block, left = bytes(65536), size
                 try:
                     while left:
                         left -= os.write(fd, block[:min(left, len(block))])
                 except BrokenPipeError:  # read_all answered, and closed its end
                     pass
-            reader, feeder = (threading.Thread(target=t, daemon=True) for t in (read, feed))
+                finally:
+                    os.close(fd)
+            reader = threading.Thread(target=read, daemon=True)
+            feeder = threading.Thread(target=feed, args=(os.dup(w),), daemon=True)
             reader.start()
             feeder.start()
             try:
-                feeder.join(60)  # every byte written, or the reader gone
+                feeder.join(60)  # every byte written and its end closed, or the reader gone
                 if close_after_feed:
-                    os.close(w)  # the end of file
+                    os.close(w)  # the end of file, the feeder's end closed too
                     w = None
                 answered.wait(60)  # a reader that waits for an end of file the test does not give answers only below
             finally:
                 if w is not None:
                     os.close(w)  # releases a reader that waits for the end of file
-                reader.join(60)
+                reader.join(60)  # its end closed with it: a feeder still writing ends with EPIPE
+                feeder.join(60)
+            self.assertFalse(reader.is_alive() or feeder.is_alive(), "a thread of the test did not end")
             return outcome, bool(eof)
         self.assertEqual(read_through(64 << 20, True), ({"read": 64 << 20}, True))
         self.assertEqual(read_through((64 << 20) + 1, False), ({"errno": errno.EFBIG}, False))
