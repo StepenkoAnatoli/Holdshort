@@ -309,7 +309,7 @@ def _flocked(*paths: Path):
     # and wait forever for the other (GPT on 26570ad, 3). The same file under two of the names is refused before any
     # flock: a second open file description would wait forever for this process's own lock (GPT on 1d5ac28, F2).
     for _ in range(LOCK_ATTEMPTS):
-        fds, sts = [], []
+        fds, sts, locked, held = [], [], [], False
         try:
             for path in paths:
                 fds.append(os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600))
@@ -321,21 +321,38 @@ def _flocked(*paths: Path):
                     raise OSError(f"ledger {path.name} is the same file as the ledger locked with it (another name for "
                                   "it); refusing")
                 sts.append(st)
-            locked = []
-            try:
-                for i in sorted(range(len(fds)), key=lambda i: (sts[i].st_dev, sts[i].st_ino)):
-                    fcntl.flock(fds[i], fcntl.LOCK_EX)
-                    locked.append(i)
-                if all(_names_locked(path, st) for path, st in zip(paths, sts)):
-                    yield fds[0] if len(fds) == 1 else tuple(fds)
-                    return
-            finally:
-                for i in reversed(locked):
-                    fcntl.flock(fds[i], fcntl.LOCK_UN)
-        finally:
-            for fd in fds:
-                os.close(fd)
+            for i in sorted(range(len(fds)), key=lambda i: (sts[i].st_dev, sts[i].st_ino)):
+                fcntl.flock(fds[i], fcntl.LOCK_EX)
+                locked.append(i)
+            held = all(_names_locked(path, st) for path, st in zip(paths, sts))
+            if held:
+                yield fds[0] if len(fds) == 1 else tuple(fds)
+        except BaseException:
+            _release(fcntl, fds, locked, quiet=True)  # an error in flight is the one reported
+            raise
+        _release(fcntl, fds, locked)
+        if held:
+            return
     raise OSError(f"ledger {paths[0].name} kept being replaced while it was locked; refusing")
+
+
+def _release(fcntl, fds: list, locked: list, quiet: bool = False) -> None:
+    """Unlock and close every descriptor, each attempted whatever the others did, and never one twice: after a close
+    error the number may already belong to another file (GPT on cf46401, 7: an EIO from the first close left the
+    second open). The first error is raised afterwards, unless quiet (another error is already being reported)."""
+    first = None
+    for i in reversed(locked):
+        try:
+            fcntl.flock(fds[i], fcntl.LOCK_UN)
+        except OSError as exc:
+            first = first or exc
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError as exc:
+            first = first or exc
+    if first is not None and not quiet:
+        raise first
 
 
 def _ledger_file_problem(st, path: Path):

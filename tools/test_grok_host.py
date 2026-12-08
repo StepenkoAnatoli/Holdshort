@@ -2774,7 +2774,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 class GPTReview7da420c(OwnerDecisions46fa979):
     """GPT's reviews of 7da420c (Convos #71: q1, q2), d081534 (Convos #73: q3, q4), 1d5ac28 (Convos #75:
     q5-q7), a723774 (Convos #77: q8, q9), 26570ad (Convos #79: q10-q14;
-    q15 pins the owner's decision on its Windows findings) and cf46401 (Convos #84: q10 restated, q16, q17)."""
+    q15 pins the owner's decision on its Windows findings) and cf46401 (Convos #84: q10 restated, q16-q18)."""
 
     def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
         self.assertFalse(t.is_alive())
@@ -3273,7 +3273,8 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         b = json.loads(brief.read_text(encoding="utf-8"))
         args = SimpleNamespace(real_openrouter=False, base_url=self.mock.url, brief=brief, policy=self.policy,
                                decision=decision, ledger=self.ledger, state_dir=self.dir / "q17-state")
-        auth = D.issue(args, dec, D.payload_for(b, dec), None, generation=D._reserve(self.ledger, dec["decision-sha256"]))
+        gen = D._reserve(self.ledger, dec["decision-sha256"])
+        auth = D.issue(args, dec, D.payload_for(b, dec), None, generation=gen)
         real = fcntl.flock
 
         def flock(fd, op):
@@ -3289,6 +3290,27 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         why = json.loads((auth.parent / D.REFUSAL_FILE).read_text())["refused-in-child"]
         self.assertIn("consumption was recorded", why)
         self.assertEqual(self.mock.requests(), [])
+
+    def test_q18_a_failing_close_does_not_leave_the_other_ledger_open(self):
+        # GPT on cf46401, 7: a close that released the first ledger descriptor, then reported EIO, left the second open
+        import os
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_cf4_q18")
+        ledger = self.dir / "q18-ledger.txt"
+        write_pair(ledger, "", "")
+        closed, failed = [], []
+        real = os.close
+
+        def close(fd):
+            real(fd)  # released, then reported as failed (as GPT's check did)
+            closed.append(fd)
+            if not failed:
+                failed.append(fd)
+                raise OSError(5, "Input/output error")
+        with mock.patch.object(os, "close", close):
+            with self.assertRaisesRegex(OSError, "Input/output error"):
+                D._reserve(ledger, "a" * 64)
+        self.assertEqual(len(closed), 2)  # both descriptors closed, and the failed one never again
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch

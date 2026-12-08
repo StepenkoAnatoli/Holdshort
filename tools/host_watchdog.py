@@ -378,8 +378,10 @@ def state_write_problem(path: Path) -> str | None:
             os.fsync(fd)
         except OSError as e:
             unflushed = f"a new file beside {path} cannot be flushed ({e.strerror or e})"
-    finally:
+    try:  # whatever happened above, and never again after an error: the number may belong to another file by then
         os.close(fd)
+    except OSError as e:  # the removal below is still attempted (GPT on cf46401, 7)
+        unflushed = unflushed or f"a new file beside {path} cannot be closed ({e.strerror or e})"
     try:
         os.unlink(tmp)
     except OSError as e:
@@ -391,12 +393,17 @@ def state_write_problem(path: Path) -> str | None:
             fd = os.open(parent, os.O_RDONLY)
         except OSError as e:
             return f"{parent} cannot be opened to flush the state ({e.strerror or e})"
+        problem = None
         try:
             os.fsync(fd)
         except OSError as e:
-            return f"{parent} cannot be flushed ({e.strerror or e}); save_state flushes it after every write"
-        finally:
+            problem = f"{parent} cannot be flushed ({e.strerror or e}); save_state flushes it after every write"
+        try:
             os.close(fd)
+        except OSError as e:
+            problem = problem or f"{parent} cannot be closed after its flush ({e.strerror or e})"
+        if problem:
+            return problem
     return None
 
 

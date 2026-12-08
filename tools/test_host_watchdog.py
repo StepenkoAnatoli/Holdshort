@@ -1197,5 +1197,28 @@ class SupervisorPreflight(unittest.TestCase):
                 self.assertEqual(wd._name_max(Path(td)), 255)
 
 
+    def test_state_write_problem_refuses_and_removes_its_sibling_when_a_close_fails(self):
+        # GPT on cf46401, 7: a close of the probe sibling that reported EIO skipped its removal, and the error escaped
+        # the preflight instead of refusing
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            real, failed = os.close, []
+
+            def close(fd):
+                real(fd)
+                if not failed:
+                    failed.append(fd)
+                    raise OSError(5, "Input/output error")
+            with patch.object(wd.os, "close", close):
+                try:
+                    problem = wd.state_write_problem(s)
+                except OSError as e:
+                    problem = e
+            self.assertIsInstance(problem, str)
+            self.assertIn("Input/output error", problem)
+            self.assertEqual(list(Path(td).iterdir()), [])  # the sibling it created is gone
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
