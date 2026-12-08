@@ -2434,6 +2434,69 @@ class GPTReview6067c87(GPTReviewBde1039):
         self.assertIn(a, D._call_layers(Methods.am))
 
 
+class BreakTest46fa979(GPTReview6067c87):
+    """Break test of 46fa979 (merge gate step 2): contract probes from a fresh reader's hypotheses."""
+
+    def test_b1_a_child_that_did_not_consume_the_authorization_writes_no_refusal_record(self):
+        # H1: a second child on the same authorization, refused at _consume, wrote child-refusal.json; the parent then
+        # printed "No request sent" although the consuming child had sent (it was killed before response.json)
+        import http.server
+        import os
+        import threading
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_bt46f_b1")
+        got, release, posts = threading.Event(), threading.Event(), []
+
+        class Slow(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                posts.append(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                got.set()
+                release.wait(30)
+                try:
+                    self.send_response(200)
+                    self.end_headers()
+                except OSError:
+                    pass
+
+            def log_message(self, *a):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        real, seen = D._load, {}
+
+        def load(name, f):
+            m = real(name, f)
+            if f == "route.py":
+                def supervise(cmd, *a, **k):
+                    child = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    seen["got"] = got.wait(30)  # the consuming child's POST reached the server
+                    child.kill()  # as a timeout kill, before it writes response.json
+                    child.wait()
+                    second = subprocess.run(cmd, capture_output=True, text=True, timeout=60)  # same authorization
+                    seen["second"] = (second.returncode, second.stderr)
+                    seen["auth"] = Path(cmd[-1])
+                    return 2
+                m.supervise = supervise
+            return m
+        args = self.dispatch_args(self.own_brief("b1"))
+        args[args.index("--base-url") + 1] = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
+        finally:
+            release.set()
+            server.shutdown()
+        self.assertTrue(seen["got"])
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(seen["second"][0], 3)
+        self.assertIn("already used", seen["second"][1])
+        self.assertFalse((seen["auth"].parent / "child-refusal.json").exists())
+        self.assertEqual(rc, 2, out)
+        self.assertIn("Supervised send failed: rc=2", out)
+        self.assertNotIn("No request sent", out)
+
+    # end of BreakTest46fa979
+
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
@@ -2461,6 +2524,10 @@ for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPT
              GPTReviewBde1039):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
         setattr(GPTReview6067c87, _name, None)
+for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32, GPTReviewEb817e9,
+             GPTReviewBde1039, GPTReview6067c87):
+    for _name in [n for n in vars(_cls) if n.startswith("test_")]:
+        setattr(BreakTest46fa979, _name, None)
 
 
 if __name__ == "__main__":

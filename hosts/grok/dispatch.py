@@ -548,45 +548,50 @@ def _consume(auth_ledger: Path, nonce: str, decision: str, auth_sha: str):
 
 
 def child_verify(auth_path: Path):
-    """(args, brief, dec, body, None) when the child may send, else (None, None, None, None, reason)."""
+    """(args, brief, dec, body, None, True) when the child may send, else (None, None, None, None, reason,
+    consumed): consumed says whether this child consumed the authorization before it refused. Only a child that
+    did is the one that could have sent, so only its refusal may be reported as "no request sent" (break test of
+    46fa979: a second child refused at _consume wrote that record after the consuming child had sent)."""
     none = (None,) * 4
+    consumed = False
     priv = auth_path.parent
     prob = _private_dir_problem(priv)
     if prob:
-        return (*none, prob)
+        return (*none, prob, consumed)
     try:
         auth_bytes = _read_private(auth_path, 64 * 1024)
         auth = json.loads(auth_bytes)
         if not isinstance(auth, dict) or auth.get("schema") != AUTH_SCHEMA or priv.name != f"dispatch-{auth.get('nonce')}":
-            return (*none, "not a dispatch authorization for this directory")
+            return (*none, "not a dispatch authorization for this directory", consumed)
         if auth.get("mode") != "mock":
-            return (*none, "this dispatcher sends to the loopback mock only")
+            return (*none, "this dispatcher sends to the loopback mock only", consumed)
         ledger = Path(auth["ledger"])
         prob = _consume(_auth_ledger(ledger), auth["nonce"], auth["decision-sha256"], _sha(auth_bytes))
         if prob:
-            return (*none, prob)
+            return (*none, prob, consumed)
+        consumed = True
         age = datetime.now(timezone.utc).timestamp() - float(auth["created-at"])
         if not (0 <= age <= min(float(auth["ttl-s"]), AUTH_TTL_S)):
-            return (*none, "authorization expired")
+            return (*none, "authorization expired", consumed)
         args = argparse.Namespace(base_url=auth["base-url"], brief=Path(auth["brief"]), policy=Path(auth["policy"]),
                                   decision=Path(auth["decision"]), ledger=ledger)
         if _file_shas(args) != (auth["brief-file-sha256"], auth["policy-file-sha256"]):
-            return (*none, "brief or policy changed after the parent verified them")
+            return (*none, "brief or policy changed after the parent verified them", consumed)
         # Gates 1-5 again at the real time, same profile, immediately before the send (gates.md binding item 3)
         brief, dec, why = verify(args, child=True)
         if why:
-            return (*none, why)
+            return (*none, why, consumed)
         if dec["decision-sha256"] != auth["decision-sha256"]:
-            return (*none, "decision differs from the authorized one")
+            return (*none, "decision differs from the authorized one", consumed)
         payload_bytes = _read_private(priv / "payload.json")
         if _sha(payload_bytes) != auth["payload-sha256"]:
-            return (*none, "payload changed after authorization")
+            return (*none, "payload changed after authorization", consumed)
         body = payload_for(brief, dec)
         if _canon(body) != payload_bytes:
-            return (*none, "payload differs from the one rebuilt from the verified brief, policy and decision")
-        return args, brief, dec, body, None
+            return (*none, "payload differs from the one rebuilt from the verified brief, policy and decision", consumed)
+        return args, brief, dec, body, None, consumed
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        return (*none, f"authorization unusable: {type(exc).__name__}: {exc}")
+        return (*none, f"authorization unusable: {type(exc).__name__}: {exc}", consumed)
 
 
 REFUSAL_FILE = "child-refusal.json"
@@ -631,10 +636,11 @@ def send_child(argv) -> int:
               "nothing sent", file=sys.stderr)
         return REFUSED
     auth_path = Path(argv[1])
-    args, brief, dec, body, why = child_verify(auth_path)
+    args, brief, dec, body, why, consumed = child_verify(auth_path)
     if why:
         print(shown(f"REFUSED in child: {why}; nothing sent"), file=sys.stderr)
-        _report_refusal(auth_path.parent, why)
+        if consumed:  # a child that did not consume this authorization cannot speak for the one that did
+            _report_refusal(auth_path.parent, why)
         return REFUSED
     response = auth_path.parent / "response.json"
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
