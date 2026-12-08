@@ -18,7 +18,13 @@ Pinned contracts:
     (otherwise "refused" could just mean "required check never reported");
   * the read-back of that green check polls the eventually consistent
     check-runs list until poll_timeout, at both the pre-merge and post-refresh
-    heads, and fails with the same message when the run never shows;
+    heads, accepts only the run whose id the POST returned (on that head,
+    completed, success), and fails with the same message when it never shows;
+  * every wait is bounded: poll_timeout and poll_interval must be finite and
+    positive (refused before any call; the CLI exits 2), and no sleep runs past
+    the deadline;
+  * the throwaway branch ref is seen to name the marker commit before the
+    compare, which names that commit; malformed listing entries never raise;
   * a step the probe needs being refused for configuration reasons (token scopes,
     or a repository policy blocking Actions-created pull requests) exits 3 as
     "cannot probe" — neither a pass nor a protection verdict;
@@ -84,6 +90,11 @@ class FakeApi:
         mergeable: bool = True,
         compare: tuple[int, int] = (3, 1),
         check_runs_lag: dict[str, int | None] | None = None,
+        foreign_green_runs: tuple[str, ...] = (),
+        listing_junk: tuple = (),
+        check_run_post_body: dict | None = None,
+        ref_lag: int | None = 0,
+        ref_lag_status: int = 200,
     ):
         self.calls: list[tuple[str, str, dict | None]] = []
         self.merge_status = merge_status
@@ -105,6 +116,20 @@ class FakeApi:
         # shows up. Heads not named show it at once.
         self.check_runs_lag = dict(check_runs_lag or {})
         self.check_runs_gets: dict[str, int] = {}  # every listing, read-back or not
+        # Heads that also carry a green `regression-gate` run this probe did not
+        # create (another workflow's, or a stale one): listed with a foreign id.
+        self.foreign_green_runs = set(foreign_green_runs)
+        # Malformed entries put in front of every listing's check_runs.
+        self.listing_junk = list(listing_junk)
+        # Replaces the POST check-runs response body when set.
+        self.check_run_post_body = check_run_post_body
+        # How many reads of the throwaway branch ref miss the marker commit
+        # (None: it never shows), and the status those reads answer with: 200
+        # with the base sha, or 404 for a ref not visible yet.
+        self.ref_lag = ref_lag
+        self.ref_lag_status = ref_lag_status
+        self.ref_gets = 0
+        self.created_runs: list[dict] = []
         self.refreshed = False
         self._refresh_countdown: int | None = None
         self.check_run_heads: list[str] = []
@@ -133,6 +158,14 @@ class FakeApi:
         if method == "PUT" and path.startswith(f"{repo_prefix}/contents/"):
             return 201, {"commit": {"sha": HEAD1}}
 
+        if method == "GET" and path.startswith(f"{repo_prefix}/git/ref/heads/"):
+            self.ref_gets += 1
+            if self.ref_lag is None or self.ref_gets <= self.ref_lag:
+                if self.ref_lag_status != 200:
+                    return self.ref_lag_status, {"message": "Not Found"}
+                return 200, {"ref": "refs/heads/x", "object": {"sha": BASE}}
+            return 200, {"ref": "refs/heads/x", "object": {"sha": HEAD1}}
+
         if method == "GET" and path.startswith(f"{repo_prefix}/compare/"):
             behind, ahead = self.compare
             return 200, {"status": "behind" if behind else "ahead", "behind_by": behind, "ahead_by": ahead}
@@ -142,22 +175,34 @@ class FakeApi:
                 self.check_run_heads.append((body or {}).get("head_sha", ""))
                 return self.check_runs_status, {"message": "Resource not accessible by integration"}
             self.check_run_heads.append((body or {}).get("head_sha", ""))
-            return self.check_runs_status, {"id": len(self.check_run_heads)}
+            run = {
+                "id": 1000 + len(self.check_run_heads),
+                "name": (body or {}).get("name"),
+                "head_sha": (body or {}).get("head_sha"),
+                "status": (body or {}).get("status"),
+                "conclusion": (body or {}).get("conclusion"),
+            }
+            self.created_runs.append(run)
+            if self.check_run_post_body is not None:
+                return self.check_runs_status, self.check_run_post_body
+            return self.check_runs_status, dict(run)
 
         if method == "GET" and path.endswith("/check-runs"):
             if not self.check_runs_green:
                 return 200, {"check_runs": []}
             head = path.split("/commits/")[1].split("/check-runs")[0]
             self.check_runs_gets[head] = self.check_runs_gets.get(head, 0) + 1
+            listed = list(self.listing_junk)
+            if head in self.foreign_green_runs:
+                listed.append({"id": 7, "name": sc.CHECK_NAME, "status": "completed",
+                               "conclusion": "success", "head_sha": head})
+            hidden = False
             if head in self.check_runs_lag:
                 lag = self.check_runs_lag[head]
-                if lag is None or self.check_runs_gets[head] <= lag:
-                    return 200, {"check_runs": []}
-            return 200, {
-                "check_runs": [
-                    {"name": sc.CHECK_NAME, "status": "completed", "conclusion": "success", "head_sha": head}
-                ]
-            }
+                hidden = lag is None or self.check_runs_gets[head] <= lag
+            if not hidden:
+                listed.extend(dict(run) for run in self.created_runs if run["head_sha"] == head)
+            return 200, {"check_runs": listed}
 
         if method == "POST" and path == f"{repo_prefix}/pulls":
             if self.pulls_status >= 300:
@@ -510,6 +555,186 @@ class CheckRunReadBack(unittest.TestCase):
         self.assertIn(f"GET commits/{HEAD1[:7]}/check-runs -> HTTP 502", canary.failure)
         self.assertEqual(len(api.calls_matching("GET", f"/commits/{HEAD1}/check-runs")), 1)
         self.assertEqual(clock.sleeps, [])
+
+
+class ReviewRound1(unittest.TestCase):
+    """GPT review of #202 at 087944c: F1 (the read-back must find the run this
+    probe created, not any green run of that name), F2 (finite, positive
+    polling arguments; a sleep never runs past the deadline), F3 (the marker
+    commit is confirmed on the branch ref before the compare, which compares the
+    commit itself; malformed listing entries do not raise)."""
+
+    # F1 ------------------------------------------------------------------
+
+    def test_f1_a_foreign_green_run_does_not_satisfy_the_read_back(self):
+        # A green regression-gate run that this probe did not create is on the
+        # head, and the probe's own run is never listed.
+        api = FakeApi(foreign_green_runs=(HEAD1,), check_runs_lag={HEAD1: None})
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn(f"no green {sc.CHECK_NAME} check run on {HEAD1[:7]} after creating one", canary.failure)
+        self.assertEqual(api.calls_matching("POST", "/pulls"), [])
+        self.assertEqual(clock.sleeps, [1.0] * 6)
+
+    def test_f1_the_read_back_names_the_created_run(self):
+        api = FakeApi(foreign_green_runs=(HEAD1, HEAD2))
+        canary, code, _ = run_probe_clocked(api)
+        self.assertEqual(code, 0, canary.failure)
+        joined = " | ".join(canary.steps)
+        self.assertIn(f"check run {api.created_runs[0]['id']}", joined)
+        self.assertIn(f"check run {api.created_runs[1]['id']}", joined)
+
+    def test_f1_a_listed_run_with_our_id_but_another_conclusion_is_not_green(self):
+        class Rewritten(FakeApi):
+            def call(self, method, path, body=None):
+                status, payload = super().call(method, path, body)
+                if method == "GET" and path.endswith(f"/commits/{HEAD1}/check-runs"):
+                    for run in payload["check_runs"]:
+                        if isinstance(run, dict) and run.get("id") == 1001:
+                            run["conclusion"] = "failure"
+                return status, payload
+
+        api = Rewritten()
+        canary, code, _ = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn("after creating one", canary.failure)
+        self.assertEqual(api.calls_matching("POST", "/pulls"), [])
+
+    def test_f1_a_create_response_without_an_id_fails_at_once(self):
+        api = FakeApi(check_run_post_body={"name": sc.CHECK_NAME})
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn("carried no id", canary.failure)
+        self.assertEqual(api.calls_matching("GET", f"/commits/{HEAD1}/check-runs"), [])
+        self.assertEqual(api.calls_matching("POST", "/pulls"), [])
+
+    def test_f1_a_create_response_for_another_head_fails_at_once(self):
+        api = FakeApi(check_run_post_body={
+            "id": 5, "name": sc.CHECK_NAME, "head_sha": "9" * 40,
+            "status": "completed", "conclusion": "success",
+        })
+        canary, code, _ = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn("999999", canary.failure)
+        self.assertEqual(api.calls_matching("POST", "/pulls"), [])
+
+    # F2 ------------------------------------------------------------------
+
+    def test_f2_non_finite_or_non_positive_polling_is_refused_before_any_call(self):
+        for timeout, interval in [
+            (float("inf"), 1.0), (float("nan"), 1.0), (0.0, 1.0), (-1.0, 1.0),
+            (6.0, float("inf")), (6.0, float("nan")), (6.0, 0.0), (6.0, -1.0),
+        ]:
+            with self.subTest(timeout=timeout, interval=interval):
+                api = FakeApi()
+                with self.assertRaises(ValueError):
+                    sc.StrictCanary(api, REPO, run_id="t", poll_timeout=timeout, poll_interval=interval)
+                self.assertEqual(api.calls, [])
+
+    def test_f2_cli_refuses_non_finite_polling_with_exit_2(self):
+        import contextlib
+        import os
+        from unittest import mock
+
+        # 127.0.0.1:9 refuses connections, so a probe that did start would end in
+        # a transport error (exit 1), never touch a real API, and never hang.
+        for args in (["--timeout", "inf"], ["--timeout", "nan"], ["--timeout", "0"],
+                     ["--poll-interval", "nan"], ["--poll-interval", "-1"]):
+            with self.subTest(args=args):
+                err = io.StringIO()
+                with mock.patch.dict(os.environ, {"GH_TOKEN": "dummy"}), \
+                        contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    code = sc.main(["--repo", REPO, "--api-root", "http://127.0.0.1:9", *args])
+                self.assertEqual(code, 2)
+                self.assertIn("finite", err.getvalue())
+
+    def test_f2_the_last_sleep_is_capped_to_the_time_left(self):
+        api = FakeApi(check_runs_lag={HEAD1: None})
+        clock = SleepClock()
+        canary = sc.StrictCanary(api, REPO, run_id="t", poll_timeout=2.5, poll_interval=1.0,
+                                 sleep=clock.sleep, monotonic=clock.monotonic)
+        code = canary.run()
+        self.assertEqual(code, 1)
+        self.assertEqual(clock.sleeps, [1.0, 1.0, 0.5])
+        self.assertEqual(clock.t, 2.5)
+        self.assertEqual(readback_gets(api, HEAD1), 4)
+
+    # F3 ------------------------------------------------------------------
+
+    def test_f3_branch_ref_that_shows_the_marker_late_is_waited_for(self):
+        api = FakeApi(ref_lag=2)
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(api.ref_gets, 3)
+        self.assertIn("marker-on-branch", " | ".join(canary.steps))
+
+    def test_f3_branch_ref_that_404s_while_not_visible_is_waited_for(self):
+        api = FakeApi(ref_lag=1, ref_lag_status=404)
+        canary, code, _ = run_probe_clocked(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(api.ref_gets, 2)
+
+    def test_f3_branch_ref_that_never_shows_the_marker_fails_before_any_pr(self):
+        api = FakeApi(ref_lag=None)
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn("never pointed at the marker commit", canary.failure)
+        self.assertEqual(clock.sleeps, [1.0] * 6)
+        self.assertEqual(api.calls_matching("GET", "/compare/"), [])
+        self.assertEqual(api.calls_matching("POST", "/check-runs"), [])
+        self.assertEqual(api.calls_matching("POST", "/pulls"), [])
+        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+
+    def test_f3_branch_ref_error_other_than_404_fails_at_once(self):
+        api = FakeApi(ref_lag=None, ref_lag_status=500)
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn("HTTP 500", canary.failure)
+        self.assertEqual(api.ref_gets, 1)
+        self.assertEqual(clock.sleeps, [])
+
+    def test_f3_compare_names_the_marker_commit_not_the_branch(self):
+        api = FakeApi()
+        run_probe_clocked(api)
+        compares = api.calls_matching("GET", "/compare/")
+        self.assertEqual([c[1] for c in compares], [f"/repos/{REPO}/compare/main...{HEAD1}"])
+
+    def test_f3_malformed_listing_entries_do_not_raise(self):
+        api = FakeApi(listing_junk=(None, "x", 3, ["y"]))
+        canary, code, _ = run_probe_clocked(api)
+        self.assertEqual(code, 0, canary.failure)
+
+    def test_f3_malformed_entries_in_a_failed_positive_control_do_not_raise(self):
+        api = FakeApi(listing_junk=(None, "x"), refreshed_state="blocked")
+        canary, code, _ = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn("checks on head", canary.failure)
+
+    def test_f3_non_list_check_runs_is_read_as_empty(self):
+        class OddListing(FakeApi):
+            def call(self, method, path, body=None):
+                status, payload = super().call(method, path, body)
+                if method == "GET" and path.endswith(f"/commits/{HEAD1}/check-runs"):
+                    return status, {"check_runs": 5}
+                return status, payload
+
+        api = OddListing()
+        canary, code, _ = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn("after creating one", canary.failure)
+
+    def test_f3_non_object_compare_body_fails_cleanly(self):
+        class OddCompare(FakeApi):
+            def call(self, method, path, body=None):
+                status, payload = super().call(method, path, body)
+                if method == "GET" and "/compare/" in path:
+                    return 200, ["not", "an", "object"]
+                return status, payload
+
+        api = OddCompare()
+        canary, code, _ = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn("not stale-with-a-commit", canary.failure)
 
 
 class DisposableArtifacts(unittest.TestCase):

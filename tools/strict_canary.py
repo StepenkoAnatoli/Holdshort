@@ -22,12 +22,16 @@ the end, on every path:
    head is then *behind* `main` while still carrying a commit `main` lacks — a
    plain ancestor head cannot be used, because GitHub refuses to open a pull
    request with no commits between base and head.
+   The branch ref is read back until it names the marker commit, and the
+   compare below names that commit rather than the branch.
 2. Put a green `regression-gate` check run on that head SHA. This precondition
    is what makes the probe mean anything: the refusal must not be explainable as
    "the required check never reported". The check run is created through the API
    by this tool rather than by CI — events authored by `GITHUB_TOKEN` do not
    start workflow runs, so CI cannot be relied on here — and its output text says
-   plainly that it is synthetic and not gate evidence.
+   plainly that it is synthetic and not gate evidence. The read-back polls the
+   commit's check-runs list until the run with the id the POST returned is
+   listed green on that head; another green run of the same name does not count.
 3. Assert the head really is behind `main` (compare API) and that GitHub reports
    the pull request as `behind` (the stale state itself).
 4. Attempt the merge. Strict mode must refuse it — HTTP 405, the status the
@@ -53,7 +57,8 @@ Exit status
 1  the probe ran and the verdict is not PASS: a refusal with an unexpected
    status, a state that never becomes `behind`, a merge that succeeds, or a
    cleanup that fails. An inconclusive canary must never read as a passing one.
-2  misconfiguration — no token at all.
+2  misconfiguration — no token at all, or a --timeout or --poll-interval that is
+   not finite and positive (it could not bound a wait). Nothing is called.
 3  the environment refuses a step the probe needs (token scopes, or a repository
    policy such as `can_approve_pull_request_reviews=false`, which blocks
    `GITHUB_TOKEN` from opening pull requests even with `pull-requests: write`).
@@ -76,6 +81,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import os
 import sys
 import time
@@ -147,6 +153,29 @@ def _decode(raw: bytes):
         return json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         return {}
+
+
+def _check_runs(payload) -> list[dict]:
+    """The object entries of a check-runs listing. A listing whose `check_runs`
+    is not an array, and any entry that is not an object, count as nothing
+    listed: a malformed body must not raise past the probe's verdict."""
+    runs = _field(payload, "check_runs")
+    if not isinstance(runs, list):
+        return []
+    return [run for run in runs if isinstance(run, dict)]
+
+
+def polling_error(poll_timeout, poll_interval) -> str | None:
+    """Why these polling arguments cannot bound a wait, or None. Every wait
+    ends at a deadline of now + poll_timeout, so both must be finite and
+    positive: an infinite or NaN timeout never reaches its deadline, and a zero
+    or negative interval spins."""
+    for name, value in (("timeout", poll_timeout), ("poll interval", poll_interval)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return f"the {name} must be a number, got {value!r}"
+        if not math.isfinite(value) or value <= 0:
+            return f"the {name} must be finite and positive, got {value!r}"
+    return None
 
 
 def _field(payload, key: str, default=None):
@@ -231,6 +260,9 @@ class StrictCanary:
         sleep=time.sleep,
         monotonic=time.monotonic,
     ):
+        problem = polling_error(poll_timeout, poll_interval)
+        if problem:
+            raise ValueError(problem)
         self.api = api
         self.repo = repo
         self.run_id = run_id or os.environ.get("GITHUB_RUN_ID") or time.strftime(
@@ -266,6 +298,10 @@ class StrictCanary:
         if not condition:
             raise ProbeError(message)
 
+    def _pause(self, deadline: float) -> None:
+        """Sleep one poll interval, but never past the deadline."""
+        self._sleep(max(0.0, min(self.poll_interval, deadline - self._monotonic())))
+
     def _wait_state(self, accept: set[str], what: str) -> str:
         deadline = self._monotonic() + self.poll_timeout
         last = "unknown"
@@ -277,7 +313,7 @@ class StrictCanary:
                 return last
             if self._monotonic() >= deadline:
                 return last
-            self._sleep(self.poll_interval)
+            self._pause(deadline)
 
     # ------------------------------------------------------------------ probe
 
@@ -305,6 +341,7 @@ class StrictCanary:
         tip, base = self._pick_base()
         self._create_branch(base)
         self._create_marker_commit()
+        self._wait_marker_on_branch()
         self._assert_behind(tip)
         self._synthetic_green_check(self.head, "pre-merge")
         self._open_pr(base)
@@ -338,7 +375,7 @@ class StrictCanary:
         if status == 200 and isinstance(runs, dict):
             entries = [
                 f"{run.get('name')}={run.get('status')}/{run.get('conclusion')}"
-                for run in (runs.get("check_runs") or [])
+                for run in _check_runs(runs)
             ]
             bits.append("checks on head: " + (", ".join(entries) if entries else "none"))
         else:
@@ -397,13 +434,42 @@ class StrictCanary:
         self.head = sha
         self._step("marker-commit", f"{MARKER_PATH} at {sha[:7]}")
 
-    def _assert_behind(self, tip: str) -> None:
-        status, compare = self.api.call(
-            "GET", f"/repos/{self.repo}/compare/main...{self.branch}"
+    def _wait_marker_on_branch(self) -> None:
+        """Wait until the throwaway branch ref names the marker commit. The
+        contents PUT answers with the commit, which proves the commit, not what
+        the next read of the ref sees; the pull request is opened from the ref,
+        so it must be seen to point there. A 404 means the ref is not visible
+        yet and is waited for; any other non-200 fails at once."""
+        path = f"/repos/{self.repo}/git/ref/heads/{self.branch}"
+        deadline = self._monotonic() + self.poll_timeout
+        seen = None
+        while True:
+            status, ref = self.api.call("GET", path)
+            self._require(status in (200, 404), f"GET git/ref/heads/{self.branch} -> HTTP {status}")
+            seen = _field(_field(ref, "object", {}) or {}, "sha") if status == 200 else None
+            if seen == self.head or self._monotonic() >= deadline:
+                break
+            self._pause(deadline)
+        self._require(
+            seen == self.head,
+            f"branch {self.branch} never pointed at the marker commit {self.head[:7]} within "
+            f"{self.poll_timeout:g}s (last seen {str(seen)[:7] if seen else 'no ref'})",
         )
-        self._require(status == 200, f"GET compare/main...{self.branch} -> HTTP {status}")
-        behind = compare.get("behind_by", 0)
-        ahead = compare.get("ahead_by", 0)
+        self._step("marker-on-branch", f"{self.branch} -> {self.head[:7]}")
+
+    def _assert_behind(self, tip: str) -> None:
+        # Compare the marker commit itself, not the branch name: the commit is
+        # what the PUT returned and what the ref was just seen to point at.
+        status, compare = self.api.call(
+            "GET", f"/repos/{self.repo}/compare/main...{self.head}"
+        )
+        self._require(status == 200, f"GET compare/main...{self.head[:7]} -> HTTP {status}")
+        behind = _field(compare, "behind_by", 0)
+        ahead = _field(compare, "ahead_by", 0)
+        if not isinstance(behind, int) or isinstance(behind, bool):
+            behind = 0
+        if not isinstance(ahead, int) or isinstance(ahead, bool):
+            ahead = 0
         self._require(
             behind >= 1 and ahead >= 1,
             f"throwaway head is not stale-with-a-commit (behind_by={behind}, ahead_by={ahead})",
@@ -429,6 +495,17 @@ class StrictCanary:
                 "a required check that never reported"
             )
         self._require(200 <= status < 300, f"POST check-runs -> HTTP {status}: {payload}")
+        run_id = _field(payload, "id")
+        self._require(
+            isinstance(run_id, int) and not isinstance(run_id, bool),
+            f"POST check-runs -> HTTP {status} but the response carried no id ({payload}): the "
+            "read-back could not tell this probe's run from any other",
+        )
+        created_head = _field(payload, "head_sha")
+        self._require(
+            created_head == head,
+            f"POST check-runs created run {run_id} on {str(created_head)[:7]}, not on {head[:7]}",
+        )
 
         # The commit's check-runs list is eventually consistent: read straight
         # after the POST it can still miss the new run (run 47914928250 failed
@@ -438,20 +515,27 @@ class StrictCanary:
         while True:
             status, runs = self.api.call("GET", f"/repos/{self.repo}/commits/{head}/check-runs")
             self._require(status == 200, f"GET commits/{head[:7]}/check-runs -> HTTP {status}")
+            # Only the run this probe created counts: another green run of the
+            # same name on the head (a stale one, another workflow's) proves
+            # nothing about this POST.
             green = [
                 run
-                for run in (_field(runs, "check_runs") or [])
-                if run.get("name") == CHECK_NAME and run.get("conclusion") == "success"
+                for run in _check_runs(runs)
+                if run.get("id") == run_id
+                and run.get("name") == CHECK_NAME
+                and run.get("head_sha") == head
+                and run.get("status") == "completed"
+                and run.get("conclusion") == "success"
             ]
             if green or self._monotonic() >= deadline:
                 break
-            self._sleep(self.poll_interval)
+            self._pause(deadline)
         self._require(
             bool(green),
             f"no green {CHECK_NAME} check run on {head[:7]} after creating one — the probe "
             "would not be able to tell a stale refusal from a missing check",
         )
-        self._step(f"green-check({label})", f"{len(green)}x {CHECK_NAME}=success on {head[:7]}")
+        self._step(f"green-check({label})", f"check run {run_id} {CHECK_NAME}=success on {head[:7]}")
 
     def _open_pr(self, base: str) -> None:
         status, payload = self.api.call(
@@ -536,7 +620,7 @@ class StrictCanary:
             new_head = _field(_field(pr, "head", {}) or {}, "sha") or self.head
             if new_head != self.head or self._monotonic() >= deadline:
                 break
-            self._sleep(self.poll_interval)
+            self._pause(deadline)
         self._require(
             new_head != self.head,
             f"update-branch answered HTTP {status} but the head never moved from {self.head[:7]} "
@@ -604,6 +688,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--poll-interval", type=float, default=5.0)
     parser.add_argument("--api-root", default=API_ROOT, help="for tests/GHES")
     args = parser.parse_args(argv)
+
+    problem = polling_error(args.timeout, args.poll_interval)
+    if problem:
+        print(f"strict-canary: {problem} — refusing to start", file=sys.stderr)
+        return 2
 
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if not token:
