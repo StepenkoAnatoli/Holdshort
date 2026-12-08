@@ -868,6 +868,32 @@ class BreakTest1e4bd27(Base):
                 self.assertEqual((code, check["status"]), (1, "not-run"), check)
                 self.assertFalse(calls.exists(), "the check was launched")
 
+    def test_b2_a_lock_error_other_than_busy_is_a_refusal_not_a_crash(self):
+        # H7: only BlockingIOError was handled; any other flock or open error escaped as a traceback (exit 1, no record)
+        import errno
+        real = RC.fcntl
+
+        class NoLock:
+            LOCK_EX, LOCK_NB = real.LOCK_EX, real.LOCK_NB
+
+            @staticmethod
+            def flock(fd, op):
+                raise OSError(errno.ENOLCK, "No locks available")
+        fake, calls = self.fake_host()
+        RC.fcntl = NoLock
+        try:
+            code = self.main_with(fake, "--brief", str(self.brief("python3 -m unittest")), "--state-dir",
+                                  str(self.state))
+        finally:
+            RC.fcntl = real
+        self.assertEqual(code, 2)
+        self.assertFalse(calls.exists())
+        # a workspace that does not exist: the same refusal, not an uncaught FileNotFoundError
+        brief = self.brief("python3 -m unittest")
+        import shutil as _shutil
+        _shutil.rmtree(self.ws)
+        self.assertEqual(self.main_with(fake, "--brief", str(brief), "--state-dir", str(self.state)), 2)
+
 
 class SymlinkedTempDir(unittest.TestCase):
     """GPT on 7519b31, P3: where the temp directory itself is reached through a symlink (macOS: /tmp, /var), the

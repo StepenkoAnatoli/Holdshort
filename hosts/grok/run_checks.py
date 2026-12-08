@@ -343,7 +343,7 @@ def _not_run(c: dict) -> dict:
             "tests-ran": None, "watchdog-exit": None, "status": "not-run"}
 
 
-def _lock_workspace(ws: Path) -> int | None:
+def _lock_workspace(ws: Path) -> int | str | None:
     """Hold an exclusive flock on the workspace directory itself for the whole invocation; None when another invocation
     holds it. The lock does not depend on the state directory, the run id or host_watchdog's run-specific state, so two
     invocations on one workspace never run checks in it at the same time (GPT on 7eea0ea). Non-blocking: the second is
@@ -353,12 +353,18 @@ def _lock_workspace(ws: Path) -> int | None:
     The check itself never gets it (the keeper starts it with close_fds), so workspace code cannot unlock it."""
     if fcntl is None:
         return -1
-    fd = os.open(ws, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))  # not inheritable: the checks never hold it
+    try:
+        fd = os.open(ws, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))  # not inheritable: the checks never hold it
+    except OSError as exc:  # missing, not a directory, not readable: a refusal, never a traceback (break test, H7)
+        return f"the workspace {ws} cannot be opened ({exc.strerror})"
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(fd)
         return None
+    except OSError as exc:  # no lock support (ENOLCK), or a filesystem that refuses it
+        os.close(fd)
+        return f"the workspace {ws} cannot be locked ({exc.strerror})"
     return fd
 
 
@@ -569,6 +575,10 @@ def main() -> int:
         print(f"refusing: the quarantine directory: {qfd}", file=sys.stderr)
         return 2
     lock = _lock_workspace(ws)
+    if isinstance(lock, str):
+        os.close(qfd)
+        print(f"refusing: {lock}", file=sys.stderr)
+        return 2
     if lock is None:
         os.close(qfd)
         print(f"refusing: another run_checks.py invocation is running checks in the workspace {ws}; run them one at a "
