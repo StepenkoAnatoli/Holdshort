@@ -450,8 +450,9 @@ class RealDispatch(Base):
         self.assertNotIn("metadata", body)
         est = OR.prompt_tokens_estimate(body)
         self.assertLessEqual(OR.worst_case_micro(est, body["max_tokens"], price), round(dec["all-in-bound-usd"] * 1e6))
-        self.assertTrue(D._reserve(self.ledger, given["decision-sha256"]))
-        auth = D.issue(args, given, body, price)
+        gen = D._reserve(self.ledger, given["decision-sha256"])  # #185: the ledger pair's generation
+        self.assertTrue(gen)
+        auth = D.issue(args, given, body, price, generation=gen)
         self.assertEqual(D.send_child(["--send-child", str(auth)]), 0)
         self.assertEqual(len(rec.calls), 1)
         out = auth.parent / "response.json"
@@ -479,8 +480,9 @@ class RealDispatch(Base):
                                policy_doc=json.loads(pp.read_text()))
         body, price, why = D.real_plan(args, json.loads(bp.read_text()), dec, live_check=False)
         self.assertIsNone(why)
-        self.assertTrue(D._reserve(self.ledger, dec["decision-sha256"]))
-        auth = D.issue(args, dec, body, price)
+        gen = D._reserve(self.ledger, dec["decision-sha256"])  # #185: the ledger pair's generation
+        self.assertTrue(gen)
+        auth = D.issue(args, dec, body, price, generation=gen)
         self.assertEqual(D.send_child(["--send-child", str(auth)]), 3)
         self.assertEqual(rec.calls, [], "the real child sent after its recheck failed")
         self.assertFalse(self.spend.exists() and self.spend.read_text().strip(), "spend was reserved")

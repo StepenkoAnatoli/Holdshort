@@ -4939,8 +4939,13 @@ class Coord25_IntegrationOf26570ad(Base):
 
     def test_a_request_log_at_a_supervisor_file_is_refused_before_the_decision_is_used(self):
         st = self.dir / "state"
-        for name in ("watchdog-state.json", "watchdog-state.json.lock", "watchdog-state.blocked.json",
-                     "watchdog-state.needs-human.json", ".hs-0123456789abcdef.tmp", "WATCHDOG-STATE.JSON"):
+        D = load("dispatch.py")
+        wd = D._load("host_watchdog", D.WATCHDOG_FILE)
+        # the escalation reports are named by the watchdog's package_path (#185's c5e4566 line, GPT on cf46401, 2:
+        # "<stem>.<status>.<16 hex>.json")
+        reports = [wd.package_path(st / D.WATCHDOG_STATE, status).name for status in ("blocked", "needs-human")]
+        for name in ("watchdog-state.json", "watchdog-state.json.lock", *reports, ".hs-0123456789abcdef.tmp",
+                     "WATCHDOG-STATE.JSON"):
             with self.subTest(name):
                 shutil.rmtree(st, ignore_errors=True)  # each case: a fresh state directory and replay-ledger pair
                 for f in (self.used, self.used.with_name(self.used.name + ".auth")):
@@ -4950,7 +4955,9 @@ class Coord25_IntegrationOf26570ad(Base):
     def test_a_request_log_only_resembling_a_temporary_name_is_used(self):
         # #185 (GPT on 26570ad, 9) refuses only the supervisor's exact temporary names, .hs-<SIBLING_HEX hex>.tmp; real
         # mode's own files follow the same rule (the coordinator on the merge of cf46401)
-        for name in (".hs-requests.tmp", ".hs-0123456789abcde.tmp", ".hs-0123456789abcdefg.tmp", ".hs-0123456789ABCDEZ.tmp"):
+        for name in (".hs-requests.tmp", ".hs-0123456789abcde.tmp", ".hs-0123456789abcdefg.tmp", ".hs-0123456789ABCDEZ.tmp",
+                     # the reports' names before #185's c5e4566 line: no longer the supervisor's
+                     "watchdog-state.blocked.json", "watchdog-state.needs-human.json"):
             with self.subTest(name):
                 shutil.rmtree(self.dir / "state", ignore_errors=True)
                 for f in (self.used, self.used.with_name(self.used.name + ".auth")):

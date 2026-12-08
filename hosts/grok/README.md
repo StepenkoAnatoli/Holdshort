@@ -601,8 +601,16 @@ opt-in OpenRouter real mode described below.
   (`REFUSED: OSError: ledger … is full for new dispatches`) if its own would
   not then fit. A dispatch once reserved never fails for room; one that never
   completes keeps its claim. A ledger whose last line has no newline (an
-  interrupted write) is refused, never appended to. When a ledger is full,
-  start a new file and keep the old one: a new file does not know its hashes.
+  interrupted write) is refused, never appended to. `--ledger` and
+  `<ledger>.auth` are one pair: a new pair's two files begin with the same
+  random generation record, written with the files and their directory
+  flushed. A reservation is admitted under that generation, and its
+  issuance and the child's consumption require the pair to still hold it,
+  under both locks. A half pair (one file moved aside) or two files of
+  different generations are refused: nothing is reserved, issued or sent.
+  When a ledger is full, move both files aside together and keep them: a new
+  pair does not know their hashes, and nothing reserved or issued in the old
+  pair is issued or sent from the new one.
 - `python3 tools/test_grok_host.py` — gate attribution per fixture brief,
   Gates 2–5 by policy variants, exactly one mock request for the general task,
   and no request and no process for blocked, tampered, substituted, replayed

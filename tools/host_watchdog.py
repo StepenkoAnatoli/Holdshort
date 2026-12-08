@@ -262,7 +262,7 @@ def _read_regular_text(path) -> str:
 
 
 SIBLING_PREFIX, SIBLING_HEX, SIBLING_SUFFIX = ".hs-", 16, ".tmp"  # _new_sibling's names: prefix, 16 hex, suffix
-NAME_MAX = 255  # bytes in one file name (ext4, APFS; NTFS allows 255 UTF-16 units, which 255 bytes never exceed)
+NAME_MAX = 255  # bytes in one file name where the directory does not say (ext4, APFS; NTFS: 255 UTF-16 units)
 
 
 def _new_sibling(path: Path) -> tuple[int, Path]:
@@ -378,8 +378,10 @@ def state_write_problem(path: Path) -> str | None:
             os.fsync(fd)
         except OSError as e:
             unflushed = f"a new file beside {path} cannot be flushed ({e.strerror or e})"
-    finally:
+    try:  # whatever happened above, and never again after an error: the number may belong to another file by then
         os.close(fd)
+    except OSError as e:  # the removal below is still attempted (GPT on cf46401, 7)
+        unflushed = unflushed or f"a new file beside {path} cannot be closed ({e.strerror or e})"
     try:
         os.unlink(tmp)
     except OSError as e:
@@ -391,12 +393,17 @@ def state_write_problem(path: Path) -> str | None:
             fd = os.open(parent, os.O_RDONLY)
         except OSError as e:
             return f"{parent} cannot be opened to flush the state ({e.strerror or e})"
+        problem = None
         try:
             os.fsync(fd)
         except OSError as e:
-            return f"{parent} cannot be flushed ({e.strerror or e}); save_state flushes it after every write"
-        finally:
+            problem = f"{parent} cannot be flushed ({e.strerror or e}); save_state flushes it after every write"
+        try:
             os.close(fd)
+        except OSError as e:
+            problem = problem or f"{parent} cannot be closed after its flush ({e.strerror or e})"
+        if problem:
+            return problem
     return None
 
 
@@ -731,17 +738,34 @@ def _run_locked(args, cmd: list[str]) -> int:
     return 1
 
 
+def _name_max(directory: Path) -> int:
+    """The longest file name, in bytes, that directory allows: os.pathconf's PC_NAME_MAX for it (or for its nearest
+    existing ancestor), else NAME_MAX where the platform does not report one (Windows has no pathconf)."""
+    d = directory
+    while True:
+        try:
+            limit = int(os.pathconf(d, "PC_NAME_MAX"))
+        except FileNotFoundError:
+            if d.parent == d:
+                return NAME_MAX
+            d = d.parent
+            continue
+        except (AttributeError, ValueError, OSError):
+            return NAME_MAX
+        return limit if limit > 0 else NAME_MAX
+
+
 def package_path(state: Path, status: str) -> Path:
-    """Where the escalation package goes without --escalation-out: beside the state, named for its stem and status.
-    A name over NAME_MAX bytes keeps as much of the stem as fits and adds 16 hex of the stem's sha256, so it stays
-    deterministic, distinct per state and within the limit (GPT on 26570ad, 6: a 249-byte state name, whose lock fits,
-    gave a 257-byte report name, and the report failed after the task had run)."""
-    name = f"{state.stem}.{status}.json"
-    if len(os.fsencode(name)) <= NAME_MAX:
-        return state.with_name(name)
-    tail = f"~{hashlib.sha256(os.fsencode(state.stem)).hexdigest()[:16]}.{status}.json"
+    """Where the escalation package goes without --escalation-out: beside the state, named
+    "<stem>.<status>.<16 hex>.json", the hex being the sha256 of the state's full file name, so two distinct states
+    never share a report (GPT on cf46401, 2: "work.json" and "work.state" shared one, and a long state's shortened name
+    could be a shorter state's plain one; the later report replaced the earlier task's). The stem is shortened, a
+    whole character at a time, until the name fits the directory's own limit (_name_max; GPT on cf46401, 6: a
+    143-byte limit). Before this the name was "<stem>.<status>.json"."""
+    tail = f".{status}.{hashlib.sha256(os.fsencode(state.name)).hexdigest()[:16]}.json"
+    limit = _name_max(state.parent)
     stem = state.stem
-    while stem and len(os.fsencode(stem + tail)) > NAME_MAX:
+    while stem and len(os.fsencode(stem + tail)) > limit:
         stem = stem[:-1]
     return state.with_name(stem + tail)
 
