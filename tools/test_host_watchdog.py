@@ -444,7 +444,7 @@ class Watchdog(unittest.TestCase):
                     self.assertIn("output-\ufffd-tail", saved["history"][0]["log_tail"])
                     if child_exit == 1:
                         self.assertIn("error-\ufffd-tail", saved["history"][0]["log_tail"])
-                        package = json.loads((root / f"state-{child_exit}.blocked.json").read_text(encoding="utf-8"))
+                        package = json.loads(wd.package_path(state, "blocked").read_text(encoding="utf-8"))
                         self.assertIn("output-\ufffd-tail", package["log_tail"])
                         self.assertIn("error-\ufffd-tail", package["log_tail"])
 
@@ -1063,7 +1063,7 @@ class SupervisorPreflight(unittest.TestCase):
                 r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", "--escalation-out", str(out), cmd=fail)
                 self.assertEqual(r.returncode, 2, r.stderr)
                 self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o400)
-                default = d / "state.blocked.json"  # a new report beside the state: owner-only from the start
+                default = wd.package_path(s, "blocked")  # a new report beside the state: owner-only from the start
                 r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", cmd=fail)
                 self.assertEqual(r.returncode, 2, r.stderr)
                 self.assertEqual(stat.S_IMODE(os.stat(default).st_mode), 0o600)
@@ -1083,7 +1083,7 @@ class SupervisorPreflight(unittest.TestCase):
             fail = [sys.executable, "-c", "import sys; sys.exit(1)"]
             r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", cmd=fail)
             self.assertEqual(r.returncode, 2, r.stderr)
-            self.assertTrue((d / ("s" * 235 + ".blocked.json")).is_file())
+            self.assertTrue(wd.package_path(s, "blocked").is_file())
             out = d / ("p" * 250 + ".json")  # an explicit report name of 255 bytes
             r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", "--escalation-out", str(out), cmd=fail)
             self.assertEqual(r.returncode, 2, r.stderr)
@@ -1151,8 +1151,50 @@ class SupervisorPreflight(unittest.TestCase):
                     self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["status"], status)
                     self.assertIn(out, wd.supervisor_paths(s))
                     self.assertEqual(wd.package_path(s, status), out)  # deterministic
-            short = Path(td) / "state.json"  # a name that fits keeps its plain form
-            self.assertEqual(wd.package_path(short, "blocked").name, "state.blocked.json")
+            short = Path(td) / "state.json"  # a name that fits keeps its stem whole
+            self.assertRegex(wd.package_path(short, "blocked").name, r"^state\.blocked\.[0-9a-f]{16}\.json$")
+
+
+    @unittest.skipIf(__import__("os").name == "nt", "Windows limits the whole path, not one name")
+    def test_distinct_states_never_share_a_default_report(self):
+        # GPT on cf46401, 2 (P1): a long state's shortened report name could be a shorter state's plain one (two .json
+        # names of 249 and 247 bytes), and "work.json" and "work.state" shared one: the later report replaced the
+        # earlier task's
+        import hashlib
+        long_stem = "s" * 244
+        short_stem = "s" * 225 + "~" + hashlib.sha256(long_stem.encode()).hexdigest()[:16]
+        fail = [sys.executable, "-c", "import sys; sys.exit(1)"]
+        for a_name, b_name in ((long_stem + ".json", short_stem + ".json"), ("work.json", "work.state")):
+            for status, extra in (("blocked", ()), ("needs-human", ("--human-requested",))):
+                with self.subTest(a=a_name[:12], b=b_name[:12], status=status), tempfile.TemporaryDirectory() as td:
+                    a, b = Path(td) / a_name, Path(td) / b_name
+                    self.assertNotEqual(wd.package_path(a, status), wd.package_path(b, status))
+                    for s in (a, b):
+                        r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", *extra, cmd=fail)
+                        self.assertEqual(r.returncode, 2, r.stderr)
+                    for s in (a, b):  # both reports kept, each where its own state names it
+                        self.assertEqual(json.loads(wd.package_path(s, status).read_text(encoding="utf-8"))["status"],
+                                         status)
+
+    def test_the_default_report_fits_the_directorys_own_name_limit(self):
+        # GPT on cf46401, 6: on a directory with a 143-byte name limit, a 136-byte state (its lock is 141) gave a
+        # 144-byte report name; the limit is the directory's (os.pathconf PC_NAME_MAX), with 255 bytes as the fallback
+        import errno
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / ("s" * 131 + ".json")
+            with patch.object(wd.os, "pathconf", lambda path, name: 143, create=True):
+                for status in ("blocked", "needs-human"):
+                    out = wd.package_path(s, status)
+                    self.assertLessEqual(len(os.fsencode(out.name)), 143)
+                    self.assertIn(out, wd.supervisor_paths(s))
+
+            def unknown(path, name):
+                raise OSError(errno.EINVAL, "Invalid argument")
+            long = Path(td) / ("s" * 244 + ".json")
+            with patch.object(wd.os, "pathconf", unknown, create=True):  # not reported: 255
+                self.assertLessEqual(len(os.fsencode(wd.package_path(long, "blocked").name)), 255)
+                self.assertEqual(wd._name_max(Path(td)), 255)
 
 
 if __name__ == "__main__":

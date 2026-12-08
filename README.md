@@ -178,7 +178,9 @@ python tools/host_watchdog.py --task-id readme-blocked-demo --state .local/readm
 ```
 
 The supervisor exits with code `2` and writes
-`.local/readme-blocked-demo/state.blocked.json` beside the state file. The package
+`.local/readme-blocked-demo/state.blocked.<16 hex>.json` beside the state file
+(the hex identifies the state file, so two states never share a report; before
+this change the name was `state.blocked.json`). The package
 has `status: "blocked"`, `human_requested: false`, and `actions: []`. It records
 the stop without requesting human approval. Human involvement requires an
 explicit request through `--human-requested`.

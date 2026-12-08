@@ -2953,7 +2953,8 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         import os
         D = _load(DISPATCH, "grok_dispatch_gpt_a72_q8")
         cases = {"the state": "watchdog-state.json", "the lock": "watchdog-state.json.lock",
-                 "the default report": "watchdog-state.blocked.json",
+                 "the default report": "watchdog-state.blocked."
+                 + __import__("hashlib").sha256(b"watchdog-state.json").hexdigest()[:16] + ".json",
                  "the state, in other case": "WATCHDOG-STATE.JSON",
                  "a supervisor temporary file": ".hs-0123456789abcdef.tmp"}
         for n, (label, name) in enumerate(cases.items()):
