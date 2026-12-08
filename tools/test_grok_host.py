@@ -2764,7 +2764,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 
 class GPTReview7da420c(OwnerDecisions46fa979):
     """GPT's reviews of 7da420c (Convos #71: q1, q2), d081534 (Convos #73: q3, q4), 1d5ac28 (Convos #75:
-    q5-q7) and a723774 (Convos #77: q8, q9)."""
+    q5-q7), a723774 (Convos #77: q8, q9) and 26570ad (Convos #79: q10)."""
 
     def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
         self.assertFalse(t.is_alive())
@@ -3004,6 +3004,37 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         self.assert_refused_before_reservation(out, rc, t, h, st, "link")
         self.assertFalse(os.path.lexists(target))
         self.assertEqual(self.mock.requests(), [])
+
+    def test_q10_one_issued_authorization_per_decision_even_across_a_ledger_rotation(self):
+        # GPT on 26570ad, 1 (P1): between the reservation and the issuance the reservation existed only in the ledger.
+        # Rotated meanwhile (its .auth kept), the replacement let a second dispatch reserve the same decision, and both
+        # then issued an authorization for it under two nonces.
+        import os
+        D = _load(DISPATCH, "grok_dispatch_gpt_265_q10")
+        brief = self.own_brief("q10")
+        decision = self.decision_for(brief)
+        dec = json.loads(decision.read_text(encoding="utf-8"))
+        b = json.loads(brief.read_text(encoding="utf-8"))
+        h = dec["decision-sha256"]
+        ledger = self.dir / "q10-ledger.txt"
+
+        def args(n):
+            return SimpleNamespace(real_openrouter=False, base_url=self.mock.url, brief=brief, policy=self.policy,
+                                   decision=decision, ledger=ledger, state_dir=self.dir / f"q10-state-{n}")
+        self.assertTrue(D._reserve(ledger, h))  # the first dispatch reserves
+        os.rename(ledger, ledger.with_name(ledger.name + ".1"))  # the ledger is rotated before it issues
+        self.assertTrue(D._reserve(ledger, h))  # a second dispatch reserves the same decision in the replacement
+        first = D.issue(args(1), dec, D.payload_for(b, dec), None)
+        with self.assertRaisesRegex(OSError, "already has an issued authorization"):
+            D.issue(args(2), dec, D.payload_for(b, dec), None)
+        auth = ledger.with_name(ledger.name + ".auth")
+        issued = [line.split() for line in auth.read_text().splitlines() if line.startswith("issued ")]
+        self.assertEqual([r[2] for r in issued], [h])  # at most one usable authorization
+        self.assertEqual(list((self.dir / "q10-state-2").glob("dispatch-*/auth.json")), [])
+        p = subprocess.run([sys.executable, str(DISPATCH), "--send-child", str(first)],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(self.mock.requests()), 1)
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch

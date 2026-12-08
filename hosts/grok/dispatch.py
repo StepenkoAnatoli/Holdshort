@@ -763,10 +763,30 @@ def issue(args, dec: dict, body: dict, price=None) -> Path:
            "decision-sha256": dec["decision-sha256"], "payload-sha256": _sha(payload_bytes)}
     auth_bytes = _canon(doc)
     _write_private(priv / "auth.json", auth_bytes)
-    auth_ledger = _auth_ledger(args.ledger)
-    with _flocked(auth_ledger) as auth_fd:
-        _append_line(auth_ledger, f"issued {nonce} {dec['decision-sha256']} {_sha(auth_bytes)}", auth_fd)
+    try:
+        _record_issued(_auth_ledger(args.ledger), nonce, dec["decision-sha256"], _sha(auth_bytes))
+    except OSError:  # nothing was issued: leave no authorization files behind
+        for name in ("auth.json", "payload.json"):
+            with contextlib.suppress(OSError):
+                (priv / name).unlink()
+        with contextlib.suppress(OSError):
+            priv.rmdir()
+        raise
     return priv / "auth.json"
+
+
+def _record_issued(auth_ledger: Path, nonce: str, decision: str, auth_sha: str) -> None:
+    """Append the issued record under the auth ledger's lock, only if no authorization was issued for this decision
+    yet: one issued authorization per decision, whatever happened to the ledger between the reservation and this
+    issuance (GPT on 26570ad, 1: rotated in between, the replacement let a second dispatch reserve the same decision
+    and both issued). The auth ledger is the durable evidence; the ledger is not consulted."""
+    with _flocked(auth_ledger) as auth_fd:
+        already = []
+        _ledger_scan(auth_ledger, lambda parts: already.append(True) if parts[:1] == ["issued"] and parts[2:3] == [
+            decision] else None, terminated=True, fd=auth_fd)
+        if already:
+            raise OSError(f"decision {decision} already has an issued authorization (one per decision); refusing")
+        _append_line(auth_ledger, f"issued {nonce} {decision} {auth_sha}", auth_fd)
 
 
 def _consume(auth_ledger: Path, nonce: str, decision: str, auth_sha: str):
