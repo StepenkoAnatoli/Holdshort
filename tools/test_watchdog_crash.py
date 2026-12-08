@@ -1728,7 +1728,11 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         the case then ends at case()'s 120 s timeout, and B3 with an error, never a pass (the break test of 360fb6d,
         H3). Only the cleanup's waitid with P_ALL is asked first in a child, given 5 s and then SIGKILL and 5 s more,
         so there it is a skip; a child whose kill is refused, or not seen to take effect, may run on, and the skip says
-        so (GPT's forty-first review).
+        so (GPT's forty-first review). A policy that ends its caller (SIGSYS from SECCOMP_RET_TRAP, or a kill) on any
+        other call this case makes ends the case too, as one on kill(2) does, and B3 fails (-31), never passes: waitid
+        matched by its number alone, which the case first makes to see the control end (only a policy on waitid with
+        P_ALL reaches the preflight, which asks that call in a child and skips), and the fork of that child (the break
+        test of e9c2101, H1 and H2: they said only kill(2)).
 
         An empty listing shows an empty session only where /proc shows every process of this case's PID namespace:
         /proc's NSpid for this process is its own pid alone (not another namespace's /proc), the proc mount on /proc
@@ -2159,11 +2163,12 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # The call is first made by a child of the case's own, which has no child and ends at once, given 5 s and then
     # SIGKILL and 5 s more (ask_in_child), a refused kill and a child not seen to end reported, not raised: a policy
     # that ends its caller on that call (SIGSYS, from SECCOMP_RET_TRAP or a kill) ended the case before it could say so
-    # (GPT's review of 360fb6d), and one that answers it with a made-up EINTR, which CPython retries without end, held
-    # the case until case()'s 120 s timeout (the break test of 360fb6d, H3). Then the case asks itself: both of its
-    # children are reaped, and a child it has that has ended (a startup hook's, say) is reaped here, as the cleanup
-    # reaps one, before "no child" (ECHILD) is required; such a child made B3 skip where the cleanup would have reaped
-    # it and verified (the break test of 360fb6d, H4)
+    # (GPT's review of 360fb6d; one on every waitid ends the case at its first, the control's, as run_bounded's
+    # docstring says: the break test of e9c2101, H2), and one that answers it with a made-up EINTR, which CPython
+    # retries without end, held the case until case()'s 120 s timeout (the break test of 360fb6d, H3). Then the case
+    # asks itself: both of its children are reaped, and a child it has that has ended (a startup hook's, say) is reaped
+    # here, as the cleanup reaps one, before "no child" (ECHILD) is required; such a child made B3 skip where the
+    # cleanup would have reaped it and verified (the break test of 360fb6d, H4)
     def ask_in_child(limit=5):  # why waitid with P_ALL cannot be asked here, from how a child asking it ends, or None
         # The asker has no child, so its call returns at once. It holds none of case()'s pipes: one that could not be
         # ended held case() to its 120 s timeout. It is given LIMIT seconds to end, then SIGKILL and LIMIT seconds more
