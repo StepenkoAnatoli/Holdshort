@@ -297,7 +297,11 @@ def main(argv: list[str] | None = None) -> int:
     log = None
     if args.log is not None:
         args.log.parent.mkdir(parents=True, exist_ok=True)
-        log = args.log.open("a", encoding="utf-8")
+        # backslashreplace: the log stays valid UTF-8 with real Unicode, and a path the OS handed over as surrogate
+        # escapes (an ASCII locale, or bytes that are not UTF-8) is written as \udcXX, the same escape json.dumps writes
+        # in the state file. Strict UTF-8 raised on it: the startup line, a WARN or an alert ended the watch before
+        # the alert was recorded or its --on-new notifier ran.
+        log = args.log.open("a", encoding="utf-8", errors="backslashreplace")
 
     def emit(line: str) -> None:
         # _say, not print: on an ASCII console an alert's ellipsis and em dash raised out of print() before the log

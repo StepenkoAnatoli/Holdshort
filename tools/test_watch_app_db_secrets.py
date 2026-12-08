@@ -337,6 +337,73 @@ class Watcher(unittest.TestCase):
         self.assertIn(digest, recorded.get("alerted", {}))
         self.assertNotIn(FAKE, r.stdout + r.stderr + logged + captured)
 
+    def _watch_every_channel(self, td: str, root_name: str, env: dict | None = None):
+        """One bounded watch (an alert at the startup scan, then a heartbeat scan) of an app dir under root_name, with
+        every channel on: console, --log, --on-new and --state. Returns (result, the store as the watcher spelled
+        it, the fixture's own path to it, digest, log text, notifier bytes, state)."""
+        digest = hashlib.sha256(FAKE.encode()).hexdigest()
+        app = make_app(Path(td) / root_name, {"desktop-v2.db": b"x " + FAKE.encode()})
+        capture, helper = Path(td) / "captured.bin", Path(td) / "capture.py"
+        helper.write_text("import os, sys\n"
+                          "with open(sys.argv[1], 'ab') as out:\n"
+                          "    out.write(os.environ['WATCH_DIGEST'].encode() + b' '\n"
+                          "              + os.fsencode(os.environ['WATCH_STORE']) + b'\\n')\n", encoding="utf-8")
+        state, log = Path(td) / "s.json", Path(td) / "watch.log"
+        cmd = [sys.executable, str(TOOL), "--db-dir", str(app), "--baseline", str(self.empty_baseline),
+               "--max-scans", "2", "--poll", "0.05", "--debounce", "0", "--heartbeat", "0.1", "--verbose",
+               "--state", str(state), "--log", str(log), "--on-new", f"{sys.executable} {helper} {capture}"]
+        e = dict(os.environ)
+        e.pop("FREEBUFF_APP_DB_DIR", None)
+        e.update(env or {})
+        # surrogateescape: under an ASCII locale the child's console writes a path's original bytes back
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="surrogateescape", timeout=30, env=e)
+        recorded = json.loads(state.read_text(encoding="utf-8")) if state.exists() else {}
+        store = recorded.get("alerted", {}).get(digest, {}).get("store", "")
+        logged = log.read_bytes().decode("utf-8") if log.exists() else ""   # strict: the log must stay UTF-8
+        captured = capture.read_bytes() if capture.exists() else b""
+        return r, store, app / "projects" / "p1" / "desktop-v2.db", digest, logged, captured, recorded
+
+    def _assert_every_channel(self, r, store: str, real: Path, digest: str, logged: str, captured: bytes):
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertTrue(store, f"the alert was not recorded in the state:\n{r.stdout}{r.stderr}")
+        self.assertEqual(os.fsencode(store), os.fsencode(str(real)), "the state names another store")
+        shown = store.encode("utf-8", "backslashreplace").decode("utf-8")
+        app_shown = str(Path(store).parent.parent.parent).encode("utf-8", "backslashreplace").decode("utf-8")
+        self.assertIn(f" watching {app_shown} (desktop-v2.*)", logged)
+        self.assertIn(f" NEW github-pat-fine-grained in {shown} @0x2 sha256={digest[:16]}\u2026 \u2014 rotate the "
+                      "value", logged)  # real Unicode stays UTF-8 in the log
+        self.assertEqual(captured, digest.encode() + b" " + os.fsencode(store) + b"\n")  # the notifier got the bytes
+        self.assertIn("scan (heartbeat)", r.stdout, "the watch must go on after the alert")
+        self.assertNotIn(FAKE, r.stdout + r.stderr + logged + captured.decode("utf-8", "replace"))
+
+    # W13 ------------------------------------------------------------------
+    # GPT review of #203: emit() wrote each line to the --log file as strict UTF-8. Under an ASCII locale
+    # (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0) an ordinary non-ASCII path such as r\u00e9po reaches
+    # Python as surrogate escapes, so the startup line raised UnicodeEncodeError and the watch ended before its first
+    # scan: no alert anywhere. The child gets that locale whatever this process's own is.
+    def test_w13_an_ordinary_non_ascii_path_reaches_every_channel_in_an_ascii_locale(self):
+        ascii_locale = {"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0",
+                        "PYTHONIOENCODING": ""}
+        with tempfile.TemporaryDirectory() as td:
+            r, store, real, digest, logged, captured, _ = self._watch_every_channel(
+                td, os.fsdecode("r\u00e9po".encode("utf-8")), env=ascii_locale)
+            self._assert_every_channel(r, store, real, digest, logged, captured)
+        if sys.platform.startswith("linux"):  # glibc's C locale is ASCII: the watcher saw the path's bytes escaped
+            self.assertIn("r\udcc3\udca9po", store)
+            self.assertIn("r\\udcc3\\udca9po", logged)
+
+    # W14 ------------------------------------------------------------------
+    # The same sink in any locale: a path whose bytes are not UTF-8 (here 0xE9, a Latin-1 e-acute) reaches Python as
+    # the surrogate escape \udce9 under every POSIX locale, and the str holds it directly here.
+    def test_w14_a_surrogate_escaped_path_reaches_every_channel_in_any_locale(self):
+        with tempfile.TemporaryDirectory() as td:
+            r, store, real, digest, logged, captured, recorded = self._watch_every_channel(td, "r\udce9po")
+            self._assert_every_channel(r, store, real, digest, logged, captured)
+            self.assertIn("r\udce9po", store)
+            self.assertIn("r\\udce9po", logged)
+            self.assertEqual(recorded.get("alerts"), 1)
+
     # W11 ------------------------------------------------------------------
     def test_w11_scan_policy_is_pure_and_correct(self):
         # never scanned, quiet long enough -> the startup pass
