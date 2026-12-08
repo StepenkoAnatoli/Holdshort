@@ -180,7 +180,10 @@ python tools/host_watchdog.py --task-id readme-blocked-demo --state .local/readm
 The supervisor exits with code `2` and writes
 `.local/readme-blocked-demo/state.blocked.<16 hex>.json` beside the state file
 (the hex identifies the state file, so two states never share a report; before
-this change the name was `state.blocked.json`). The package
+this change the name was `state.blocked.json`). Names ending
+`.blocked.<16 hex>.json` or `.needs-human.<16 hex>.json` are reserved for
+reports: a state named so (in any letter case) is refused with exit `3` before
+anything is created, because another task's report could replace it. The package
 has `status: "blocked"`, `human_requested: false`, and `actions: []`. It records
 the stop without requesting human approval. Human involvement requires an
 explicit request through `--human-requested`.

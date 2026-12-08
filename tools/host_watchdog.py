@@ -28,10 +28,12 @@ import hashlib
 import json
 import math
 import os
+import re
 import stat
 import subprocess
 import sys
 import time
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -612,6 +614,10 @@ def main(argv: list[str] | None = None) -> int:
             args.cash_cap is not None and not _nonnegative_finite(args.cash_cap)):
         safe_print("host_watchdog: FAIL-CLOSED — cash values must be finite and nonnegative", file=sys.stderr)
         return 3
+    name_refused = state_name_problem(args.state)
+    if name_refused:  # refused before the lock, so nothing is created
+        safe_print(f"host_watchdog: FAIL-CLOSED — {name_refused}; nothing launched", file=sys.stderr)
+        return 3
     if args.state.is_dir():  # refused before the lock, so nothing is created beside a directory
         safe_print(f"host_watchdog: FAIL-CLOSED — state file {args.state} invalid (it is a directory); "
                    "preserved for host reconciliation", file=sys.stderr)
@@ -787,13 +793,30 @@ def package_path(state: Path, status: str) -> Path:
     return state.with_name(stem + tail)
 
 
+REPORT_STATUSES = ("blocked", "needs-human")
+_REPORT_TAIL = re.compile(r"\.(?:blocked|needs-human)\.[0-9a-f]{16}\.json\Z")  # package_path's suffix, case folded
+
+
+def state_name_problem(state: Path) -> str | None:
+    """Why the supervisor refuses this state's name, or None. Default reports are a reserved name space: every name
+    package_path gives ends ".<status>.<16 hex>.json", and a state named so (compared after NFD normalization and case
+    folding, as a case-insensitive filesystem compares names) is refused before its lock is taken, so a state is never
+    a path another task's escalation replaces holding only its own lock (GPT on c5e4566, F4: "work.json"'s blocked
+    report "work.blocked.c35b8a9e4d122e8c.json" was a valid state name). Shared with dispatchers that check before they
+    commit to a run (hosts/grok/dispatch.py supervisor_problem)."""
+    if _REPORT_TAIL.search(unicodedata.normalize("NFD", state.name).casefold()):
+        return (f"state file {state} is named like a default escalation report (<stem>.<status>.<16 hex>.json, "
+                "reserved for reports, which replace what is there): choose another name")
+    return None
+
+
 def supervisor_paths(state: Path) -> list[Path]:
     """The fixed paths the supervisor creates or replaces for this state: the state, its lock and the default
     escalation packages (status "blocked" or "needs-human", named by package_path). Its other files are new siblings
     named SIBLING_PREFIX + SIBLING_HEX hex digits + SIBLING_SUFFIX in the state's directory, created exclusively.
     For a dispatcher that must keep its own files apart from these (hosts/grok/dispatch.py supervisor_problem; GPT
     on a723774, F2)."""
-    return [state, _TaskLock(state).path, package_path(state, "blocked"), package_path(state, "needs-human")]
+    return [state, _TaskLock(state).path, *(package_path(state, status) for status in REPORT_STATUSES)]
 
 
 def _escalate(args, state: dict, reason: str, log_tail: str = "") -> int:

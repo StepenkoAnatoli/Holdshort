@@ -596,6 +596,7 @@ NEEDS[WATCHDOG_FILE] = {
     "timeout_problem": ("a synchronous function of (timeout)", _accepts(None)),
     "state_write_problem": ("a synchronous function of (path)", _accepts(None)),
     "supervisor_paths": ("a synchronous function of (state)", _accepts(None)),
+    "state_name_problem": ("a synchronous function of (state)", _accepts(None)),
     "SIBLING_PREFIX": ("a str", lambda v: type(v) is str and v != ""),
     "SIBLING_SUFFIX": ("a str", lambda v: type(v) is str and v != ""),
     "SIBLING_HEX": ("an int", lambda v: type(v) is int and v > 0),
@@ -714,6 +715,9 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout, ledger: Path | No
         if len(shown_timeout) > 40:
             shown_timeout = f"a number of {len(shown_timeout)} characters"
         return f"{prob} (got --timeout {shown_timeout}); the supervisor would refuse to run the child"
+    named = wd.state_name_problem(state_dir / WATCHDOG_STATE)  # before anything is made (GPT on c5e4566, F4)
+    if named:
+        return f"{named}; the supervisor would refuse to run the child"
     if ledger is not None:
         clash = _ledger_clash(wd, state_dir / WATCHDOG_STATE, ledger)
         if clash:

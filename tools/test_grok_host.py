@@ -3423,6 +3423,19 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                 self.assertEqual(sorted(p.name for p in sd.iterdir()), [])  # the probe is gone, nothing else made
         self.assertIsNone(D.supervisor_problem(self.dir / "q20-control", "general-task", 30))
 
+    def test_q21_the_preflight_refuses_a_state_named_like_a_default_report(self):
+        # GPT on c5e4566, F4: the preflight applies the watchdog's own predicate to the state it will use (the
+        # dispatcher's state name is fixed and never reserved; another name is substituted to show the check runs)
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_c55_q21")
+        sd = self.dir / "q21-state"
+        with mock.patch.object(D, "WATCHDOG_STATE", "work.blocked.c35b8a9e4d122e8c.json"):
+            problem = D.supervisor_problem(sd, "general-task", 30)
+        self.assertIsInstance(problem, str)
+        self.assertIn("named like a default escalation report", problem)
+        self.assertFalse(sd.exists())  # refused before the state dir is made
+        self.assertIsNone(D.supervisor_problem(sd, "general-task", 30))
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)

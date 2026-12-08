@@ -1271,5 +1271,43 @@ class SupervisorPreflight(unittest.TestCase):
                     wd.save_state(s, dict(SupervisorPreflight.STATE))
             self.assertEqual(list(Path(td).iterdir()), [])
 
+    def test_a_state_named_like_a_default_report_is_refused(self):
+        # GPT on c5e4566, F4: "work.json"'s blocked report is "work.blocked.<16 hex>.json"; another task whose state was
+        # that path had it replaced by work.json's escalation, which holds only work.json's lock. Report names are
+        # reserved: a state named like one is refused, by the watchdog and by the preflight's predicate
+        fail = [sys.executable, "-c", "import sys; sys.exit(1)"]
+        ok = [sys.executable, "-c", "pass"]
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            a = d / "work.json"
+            for status in ("blocked", "needs-human"):
+                report = wd.package_path(a, status)
+                tail = report.name[len("work"):]
+                spellings = {  # the report's own name, and names a case-insensitive filesystem takes for it
+                    "exact": report.name, "upper case": report.name.upper(),
+                    "kelvin sign for k": "work" + tail.replace("k", "\u212a"),
+                    "no stem": tail, "another stem": "other" + tail,
+                }
+                for label, name in spellings.items():
+                    with self.subTest(status=status, spelling=label):
+                        b = d / name
+                        r = run_watchdog(b, "b", "--timeout", "5", cmd=ok)
+                        self.assertEqual(r.returncode, 3, r.stderr)
+                        self.assertIn("named like a default escalation report", r.stderr)
+                        self.assertEqual(list(d.iterdir()), [])  # refused before its lock: nothing created
+                        self.assertIn("named like a default escalation report", wd.state_name_problem(b))
+            for status, extra in (("blocked", ()), ("needs-human", ("--human-requested",))):
+                r = run_watchdog(a, "a", "--timeout", "5", "--allowance", "0", *extra, cmd=fail)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                a.unlink()
+            self.assertEqual(sorted(p.name for p in d.iterdir() if p.suffix == ".json"),
+                             sorted(wd.package_path(a, st).name for st in ("blocked", "needs-human")))
+            for name in ("work.blocked.json", "work.blocked.c35b.json", "blocked.c35b8a9e4d122e8c.json",
+                         "work.blocked.c35b8a9e4d122e8c.json.bak", "work.failed.c35b8a9e4d122e8c.json"):
+                with self.subTest(control=name):  # names that only resemble a report are states as before
+                    self.assertIsNone(wd.state_name_problem(d / name))
+                    r = run_watchdog(d / name, "c", "--timeout", "5", cmd=ok)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
