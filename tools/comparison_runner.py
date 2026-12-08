@@ -84,6 +84,7 @@ import contextlib
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -573,7 +574,8 @@ class AuthorizationLedger:
         return os.fdopen(_open_private(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND), "a+", encoding="utf-8")
 
     def reserve(self, record: dict, run_id: str, cell_id: str, usd, current: Optional[Callable] = None,
-                journal_end: Optional[Callable] = None) -> tuple:
+                journal_end: Optional[Callable] = None, now: Optional[datetime] = None,
+                stale_after: Optional[timedelta] = None) -> tuple:
         """(nonce, None) once the next call's worst case is charged, or (None, the totals that
         refuse it) with nothing written. `settle` names the nonce. `current`, when given, is called
         inside the lock, after the scan and before anything is written, and raises when the record
@@ -584,12 +586,27 @@ class AuthorizationLedger:
         reserve unsettled although its true spend is known. Before the totals are taken, every such
         reserve, of any run, is settled from its journaled end (marked `reconciled`), so a charge
         above the reservation reaches the shared allowance before anything more is admitted (GPT
-        round 7 of #195, F1). It is idempotent: a settled nonce is never settled again."""
+        round 7 of #195, F1). It is idempotent: a settled nonce is never settled again.
+
+        `journal_end` is called as journal_end(run_id, cell_id, charge), where charge is the reserve's
+        nonce and this ledger's identity: only the end that follows the journaled start carrying that
+        exact charge settles it, so another incarnation of the same run id never does (GPT round 8 of
+        #195, F1). A reconciled end with an unknown or over-list cost also writes a `hold` line.
+
+        With `stale_after` (and `now`), any `hold` line refuses the reservation, and so does a reserve
+        that is still unsettled, has no journaled end and was made more than `stale_after` ago (or
+        carries no time): its run stopped mid-call and what that call cost is unknown. The refusal is
+        (None, totals with a `hold` entry); a hold lifts only with a new authorization (a new
+        approved_at starts a new ledger), after the owner reconciles (GPT round 8 of #195, F3)."""
         with self._open() as handle:
             _lock(handle)
             events = self._read(handle)
             if journal_end is not None:
                 events += self._reconcile(handle, events, journal_end)
+            if stale_after is not None:
+                hold = self._hold(events, now, stale_after)
+                if hold is not None:
+                    return None, {**self.totals(events), "hold": hold}
             totals = self.totals(events)
             if current is not None:
                 current()
@@ -598,9 +615,34 @@ class AuthorizationLedger:
                     allowance is not None and usd is not None and totals["usd"] + usd > allowance):
                 return None, totals
             nonce = secrets.token_hex(16)
-            self._append(handle, {"event": "reserve", "run_id": run_id, "cell_id": cell_id, "nonce": nonce,
-                                  "calls": 1, "usd": usd})
+            line = {"event": "reserve", "run_id": run_id, "cell_id": cell_id, "nonce": nonce, "calls": 1, "usd": usd}
+            if now is not None:
+                line["reserved_at"] = now.isoformat()
+            self._append(handle, line)
         return nonce, None
+
+    def charge(self, nonce: str) -> dict:
+        """What a run journals with a cell's start to bind its end to this reservation."""
+        return {"nonce": nonce, **self.identity}
+
+    @staticmethod
+    def _hold(events: list, now: Optional[datetime], stale_after: timedelta) -> Optional[str]:
+        """Why the allowance is held, or None: a hold line, or a stale reserve with no settlement."""
+        for event in events:
+            if event["event"] == "hold":
+                return (f"run {event.get('run_id')} cell {event.get('cell_id')} reported {event.get('check')} cost")
+        settled = {e["nonce"] for e in events if e["event"] == "settle" and e.get("nonce")}
+        for event in events:
+            if event["event"] != "reserve" or (event.get("nonce") and event["nonce"] in settled):
+                continue
+            try:
+                made = datetime.fromisoformat(event["reserved_at"])
+            except (KeyError, TypeError, ValueError):
+                made = None
+            if made is None or now is None or made.tzinfo is None or now - made > stale_after:
+                return (f"run {event.get('run_id')} cell {event.get('cell_id')} was reserved and has no journaled "
+                        "end: its run stopped mid-call and what it cost is unknown")
+        return None
 
     def _reconcile(self, handle, events: list, journal_end: Callable) -> list:
         settled = {e["nonce"] for e in events if e["event"] == "settle" and e.get("nonce")}
@@ -609,23 +651,32 @@ class AuthorizationLedger:
             nonce = event.get("nonce")
             if event["event"] != "reserve" or not nonce or nonce in settled:
                 continue
-            end = journal_end(event.get("run_id"), event.get("cell_id"))
+            end = journal_end(event.get("run_id"), event.get("cell_id"), self.charge(nonce))
             if end is None:
-                continue  # no end journaled (a call cut off mid-flight): the reservation stays charged in full
+                continue  # no matching, trustworthy end: the reservation stays charged in full
             spent = _settled(end)
             line = {"event": "settle", "run_id": event.get("run_id"), "cell_id": event.get("cell_id"),
                     "nonce": nonce, "calls": spent["calls"], "usd": spent["usd"], "reconciled": True}
             self._append(handle, line)
             written.append({**self.identity, **line})
+            if self.identity["provider"] == "openrouter" and end.get("provider_cost_check") in SHARED_ALLOWANCE_STOPS:
+                hold = {"event": "hold", "run_id": event.get("run_id"), "cell_id": event.get("cell_id"),
+                        "nonce": nonce, "check": end["provider_cost_check"]}
+                self._append(handle, hold)
+                written.append({**self.identity, **hold})
             settled.add(nonce)
         return written
 
-    def settle(self, run_id: str, cell_id: str, nonce: str, calls: int, usd) -> None:
+    def settle(self, run_id: str, cell_id: str, nonce: str, calls: int, usd, hold: Optional[str] = None) -> None:
+        """Settle a reservation; with `hold` (an unknown or over-list cost check), also hold the allowance."""
         with self._open() as handle:
             _lock(handle)
             self._read(handle)
             self._append(handle, {"event": "settle", "run_id": run_id, "cell_id": cell_id, "nonce": nonce,
                                   "calls": calls, "usd": usd})
+            if hold is not None:
+                self._append(handle, {"event": "hold", "run_id": run_id, "cell_id": cell_id, "nonce": nonce,
+                                      "check": hold})
 
 
 # --------------------------------------------------------------------------- pricing / limits
@@ -706,6 +757,21 @@ def guard_limits(limits: dict, totals: dict, reservation: dict, elapsed_s: float
     if elapsed_s + limits["per_call_timeout_s"] > limits["max_wall_seconds"]:
         return "max_wall_seconds"
     return None
+
+
+def _well_formed_end(end) -> bool:
+    """An end whose settlement can be trusted: sent is a bool and its spend dollars a finite non-negative number
+    (None only when not sent), with integer token counts."""
+    spend = end.get("spend") if isinstance(end, dict) else None
+    if type(end.get("sent") if isinstance(end, dict) else None) is not bool or not isinstance(spend, dict):
+        return False
+    usd = spend.get("usd")
+    if usd is None:
+        return not end["sent"]
+    if type(usd) not in (int, float) or not math.isfinite(usd) or usd < 0:
+        return False
+    return all(spend.get(k) is None or (type(spend.get(k)) is int and spend[k] >= 0)
+               for k in ("input_tokens", "output_tokens"))
 
 
 def _settled(end: dict) -> dict:
@@ -1069,11 +1135,14 @@ class Runner:
         except Exception as error:  # noqa: BLE001 - the cell stays unscorable, as at call time
             return None, error
 
-    def _call(self, cell: dict, base: dict, profile: dict, transport, prompt: str, reservation: dict, row):
+    def _call(self, cell: dict, base: dict, profile: dict, transport, prompt: str, reservation: dict, row,
+              charge: Optional[dict] = None):
         prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-        self.journal.append({"event": "start", "cell_id": base["cell_id"], "cell": cell,
-                             "started_at": self.wall_fn().isoformat(), "prompt_sha256": prompt_sha,
-                             "reservation": reservation})
+        start = {"event": "start", "cell_id": base["cell_id"], "cell": cell, "started_at": self.wall_fn().isoformat(),
+                 "prompt_sha256": prompt_sha, "reservation": reservation}
+        if charge is not None:
+            start["charge"] = charge  # binds this cell's end to the ledger reservation it settles
+        self.journal.append(start)
         started = self.wall_fn()
         t0 = self.mono_fn()
         result = failure = None
@@ -1228,19 +1297,41 @@ class Runner:
             raise
         return self.export()
 
-    def _journal_end(self, run_id, cell_id) -> Optional[dict]:
-        """A run's journaled end for a cell, or None: this run's from memory, another's from its journal in the
-        private root (unreadable or corrupt counts as none, so its reservation stays charged in full)."""
+    def _journal_end(self, run_id, cell_id, charge: dict) -> Optional[dict]:
+        """The end a reservation's run journaled for its cell, or None. It must follow the journaled start that
+        carries `charge` (the reserve's nonce and the ledger's identity), so another incarnation of the run id never
+        settles it, and it must be a well-formed end. Another run's journal is read only through its guarded run
+        directory, which must be a real directory directly in the private root, from a file opened without
+        following a symlink; anything unreadable, corrupt or malformed counts as no end, so the reservation stays
+        charged in full (GPT round 8 of #195, F1, F2)."""
         if type(run_id) is not str or type(cell_id) is not str:
             return None
         if run_id == self.run_id:
-            return self.journal.ends().get(cell_id)
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,79}", run_id):
-            return None
-        try:
-            return Journal(self.private_root / run_id / "journal.jsonl", guard=self._guard).ends().get(cell_id)
-        except (RunRefused, OSError):
-            return None
+            events = self.journal.events
+        else:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,79}", run_id):
+                return None
+            try:
+                directory = self.private_root / run_id
+                if directory.is_symlink() or not directory.is_dir():
+                    return None
+                self._guard(directory)
+                if directory.resolve().parent != self.private_root.resolve():
+                    return None
+                fd = _open_private(directory / "journal.jsonl", os.O_RDONLY)
+                with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                    events = [json.loads(line) for line in handle.read().splitlines()]
+            except Exception:  # noqa: BLE001 - an untrustworthy journal settles nothing
+                return None
+        started = False
+        for event in events:
+            if not isinstance(event, dict) or event.get("cell_id") != cell_id:
+                continue
+            if event.get("event") == "start":
+                started = event.get("charge") == charge
+            elif event.get("event") == "end" and started:
+                return event if _well_formed_end(event) else None
+        return None
 
     def ledger(self, provider: str, record: dict) -> AuthorizationLedger:
         return AuthorizationLedger(self.private_root, provider, self.manifest["manifest_sha256"],
@@ -1393,22 +1484,36 @@ class Runner:
                     continue
                 ledger = self.ledger(profile["provider"], record)
                 try:  # the same record, checked again inside the ledger lock: waiting for it can outlive the record
-                    nonce, spent = ledger.reserve(record, self.run_id, cell_id, reservation["usd"],
-                                                  current=lambda: self.check_record(profile, record, self.wall_fn()),
-                                                  journal_end=self._journal_end)
+                    holds = profile["provider"] == "openrouter"
+                    nonce, spent = ledger.reserve(
+                        record, self.run_id, cell_id, reservation["usd"],
+                        current=lambda: self.check_record(profile, record, self.wall_fn()),
+                        journal_end=self._journal_end, now=self.wall_fn(),
+                        stale_after=(timedelta(seconds=self.manifest["run_limits"]["per_call_timeout_s"] + 60)
+                                     if holds else None))
                 except ct.TransportFailure as error:
                     self._end(base, "refused", "live-preconditions",
                               f"the authorization no longer passed when the spend ledger was locked: {error}")
+                    continue
+                if spent is not None and spent.get("hold"):
+                    self._end(base, "refused", "authorization-hold",
+                              f"the {profile['provider']} authorization's allowance is on hold ({spent['hold']}); "
+                              "its spend may be understated, so nothing more is charged to it. Reconcile against "
+                              "the provider's activity log, then re-approve the authorization (a new approved_at "
+                              "starts a new ledger)")
                     continue
                 if spent is not None:
                     self._end(base, "refused", "authorization-allowance",
                               f"the {profile['provider']} authorization's call or spend allowance is exhausted "
                               f"({spent['calls']} calls, ${spent['usd']:.4f} charged across its runs)")
                     continue
-            end = self._call(cell, base, profile, transport, prompt, reservation, row)
+            end = self._call(cell, base, profile, transport, prompt, reservation, row,
+                             charge=ledger.charge(nonce) if ledger is not None else None)
             settled = _settled(end)
             if ledger is not None:
-                ledger.settle(self.run_id, cell_id, nonce, settled["calls"], settled["usd"])
+                check = end.get("provider_cost_check")
+                ledger.settle(self.run_id, cell_id, nonce, settled["calls"], settled["usd"],
+                              hold=check if check in SHARED_ALLOWANCE_STOPS and self._reconciled(profile) else None)
             for name in totals:
                 totals[name] += settled[name]
 

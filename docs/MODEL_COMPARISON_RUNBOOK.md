@@ -269,12 +269,25 @@ authorization's allowance, and the plugin disables and the owner's statement
 are there so nothing outside the row's pricing is billed. After the call the
 reported cost is reconciled. An excess (`over-list`) or unknown cost stops every
 OpenRouter profile of the run, not only the one that incurred it: they share the
-key and the authorization's allowance, which may then be understated. The cell's
-end is journaled before the shared ledger settles it; if the run stops between
-the two, the next reservation against that authorization, from any run, first
-settles that reserve from the journaled end (a `reconciled` settle line), so a
-charge above the reservation reaches the allowance before anything more is
-admitted.
+key and the authorization's allowance, which may then be understated. It also
+writes a `hold` line into the authorization's ledger, so every later
+reservation against that authorization, from any run, refuses
+(`authorization-hold`). So does a reserve with no journaled end once it is older
+than the call timeout plus a minute (its run stopped mid-call, cost unknown); a
+younger one may be a call still in flight in another run. A hold lifts only
+with a new authorization: reconcile against OpenRouter's activity log, then
+re-approve the record with a new `approved_at`, which starts a new ledger.
+
+The cell's end is journaled before the shared ledger settles it. If the run
+stops between the two, the next reservation against that authorization, from
+any run, first settles that reserve from the journaled end (a `reconciled`
+settle line, plus a hold for an unknown or over-list cost). Each start journals
+its reservation's nonce and the authorization's identity (`charge`), and only
+the end following the start with that exact charge settles it, so a later
+incarnation of the same run id never does. Another run's journal is read only
+through its guarded, non-symlinked run directory in the private root, from a
+file opened without following a symlink, and only a well-formed end counts;
+anything else leaves the reservation charged in full.
 
 The residual risk is an auxiliary charge the reservation does not model (a
 plugin that ran despite the statement, say). Nothing bounds it before the call:

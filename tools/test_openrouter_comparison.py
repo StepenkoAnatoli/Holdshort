@@ -34,6 +34,8 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import os
+import shutil
 import math
 import sys
 import tempfile
@@ -725,7 +727,8 @@ class OpenRouterRun(Temp):
         reserved = events[0]["usd"]
         self.assertLess(reserved, 0.5)
         self.assertLess(rn.AuthorizationLedger.totals(events)["usd"], 0.5)  # understated before reconciliation
-        # another run against the same authorization: its first reservation reconciles run a's cell first
+        # another run against the same authorization: its first reservation reconciles run a's cell first, and the
+        # over-list charge also puts a hold on the allowance (GPT round 8 of #195, F3), so nothing of run b is sent
         fx.http["openrouter"].respond = lambda body: or_doc(model=body["model"])
         fx.runner(run_id="mc-run-b").run()
         events = self.ledger_events(fx)
@@ -733,13 +736,119 @@ class OpenRouterRun(Temp):
         self.assertEqual(len(settles), 1)
         self.assertEqual((settles[0]["usd"], settles[0]["nonce"]), (0.5, events[0]["nonce"]))
         self.assertTrue(settles[0].get("reconciled"))
-        self.assertLess(events.index(settles[0]), next(i for i, e in enumerate(events)
-                                                       if e["event"] == "reserve" and e["run_id"] == "mc-run-b"))
+        self.assertEqual([e["event"] for e in events], ["reserve", "settle", "hold"])
+        self.assertFalse(any(c["sent"] for c in fx.cells()))
         # idempotent: a second reconciliation writes nothing more for run a
         fx.evidence = fx.evidence.parent / "evidence-c"  # a third run needs evidence of its own
         fx.runner(run_id="mc-run-c").run()
         self.assertEqual(len([e for e in self.ledger_events(fx)
                               if e["event"] == "settle" and e["run_id"] == "mc-run-a"]), 1)
+
+    def crash_mid_call(self, fx, run_id, **kwargs):
+        """A run killed while its first call is in flight: the reserve and the journaled start exist, no end."""
+        def factory(profile):
+            def call(prompt):
+                raise SystemExit("killed mid-call")
+            return call
+        with self.assertRaises(SystemExit):
+            fx.runner(run_id=run_id, transport_factory=factory, **kwargs).run()
+
+    def test_a_reservation_is_settled_only_from_the_end_of_the_start_that_carries_its_charge(self):
+        """The ledger's reserve is bound to the journaled start by its nonce and the authorization's identity. A later
+        incarnation of the same run id (its directory removed and the run started again) has other starts, so its
+        ends never settle the old reservation, which stays charged in full (GPT round 8 of #195, F1)."""
+        fx = build(self, profiles=[or_profile()])
+        self.crash_mid_call(fx, "mc-run-a")
+        old = self.ledger_events(fx)
+        self.assertEqual([e["event"] for e in old], ["reserve"])
+        start = next(e for e in rn.Journal(fx.private / "mc-run-a" / "journal.jsonl").events if e["event"] == "start")
+        self.assertEqual(start["charge"], {"nonce": old[0]["nonce"], "provider": "openrouter",
+                                           "manifest_sha256": fx.manifest["manifest_sha256"],
+                                           "approved_at": "2026-01-01T00:00:00Z"})
+        shutil.rmtree(fx.private / "mc-run-a")
+        fx.runner(run_id="mc-run-a").run()  # the same run id again: same cell ids, new starts
+        self.assertTrue(all(c["status"] == "completed" for c in fx.cells()))
+        events = self.ledger_events(fx)
+        self.assertFalse([e for e in events if e.get("nonce") == old[0]["nonce"] and e["event"] == "settle"])
+        totals = rn.AuthorizationLedger.totals(events)
+        self.assertEqual(totals["calls"], 11)  # the old reservation still counts in full
+        new = sum(e["usd"] for e in events if e["event"] == "settle")
+        self.assertAlmostEqual(totals["usd"], old[0]["usd"] + new, places=12)
+
+    def test_an_untrustworthy_journal_never_settles_a_reservation(self):
+        """Another run's journal is read only through its guarded, non-symlinked run directory, without following a
+        symlinked file, and only a well-formed end settles; anything else leaves the reservation charged in full
+        (GPT round 8 of #195, F2)."""
+        def tampered(fx):
+            path = fx.private / "mc-run-a" / "journal.jsonl"
+            events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+            for event in events:
+                if event["event"] == "end":
+                    event["spend"]["usd"] = "0.5"
+            path.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+
+        def symlinked_dir(fx):
+            moved = fx.private.parent / "elsewhere-run-a"
+            shutil.move(str(fx.private / "mc-run-a"), str(moved))
+            os.symlink(moved, fx.private / "mc-run-a")
+
+        def symlinked_file(fx):
+            path = fx.private / "mc-run-a" / "journal.jsonl"
+            moved = fx.private.parent / "elsewhere-journal.jsonl"
+            shutil.move(str(path), str(moved))
+            os.symlink(moved, path)
+
+        def garbage(fx):
+            (fx.private / "mc-run-a" / "journal.jsonl").write_text("{not json\n", encoding="utf-8")
+
+        for name, spoil in (("tampered spend", tampered), ("symlinked run directory", symlinked_dir),
+                            ("symlinked journal", symlinked_file), ("corrupt journal", garbage)):
+            with self.subTest(case=name):
+                fx = build(self, profiles=[or_profile()])
+                with mock.patch.object(rn.AuthorizationLedger, "settle", side_effect=SystemExit("killed")):
+                    with self.assertRaises(SystemExit):
+                        fx.runner(run_id="mc-run-a").run()
+                nonce = self.ledger_events(fx)[0]["nonce"]
+                spoil(fx)
+                fx.runner(run_id="mc-run-b").run()
+                self.assertFalse([e for e in self.ledger_events(fx) if e.get("nonce") == nonce and e["event"] != "reserve"])
+
+    def test_an_unresolved_cost_holds_the_shared_allowance_for_every_run(self):
+        """An unknown or over-list cost puts a hold line in the authorization's ledger; every later reservation, from
+        any run, refuses until the owner reconciles and re-approves the authorization (a new approved_at, so a new
+        ledger). A reserve whose run stopped mid-call with no end holds once it is older than the call timeout;
+        younger, it may be a call still in flight elsewhere (GPT round 8 of #195, F3)."""
+        def no_cost(body):
+            doc = or_doc(model=body["model"])
+            del doc["usage"]["cost"]
+            return doc
+        for respond, check in ((no_cost, "unknown"), (self.over_list, "over-list")):
+            with self.subTest(check=check):
+                fx = build(self, profiles=[or_profile()], respond=respond)
+                fx.runner(run_id="mc-run-a").run()
+                holds = [e for e in self.ledger_events(fx) if e["event"] == "hold"]
+                self.assertEqual([(h["run_id"], h["check"]) for h in holds], [("mc-run-a", check)])
+                fx.http["openrouter"].respond = lambda body: or_doc(model=body["model"])
+                sent_before = len(fx.http["openrouter"].requests)
+                fx.evidence = fx.evidence.parent / f"evidence-b-{check}"
+                fx.runner(run_id="mc-run-b").run()
+                cells = fx.cells()
+                self.assertEqual(len(fx.http["openrouter"].requests), sent_before)
+                self.assertTrue(all(not c["sent"] and c["reason_code"] == "authorization-hold" for c in cells), cells[0])
+                self.assertIn("hold", cells[0]["reason"])
+                self.assertIn("approved_at", cells[0]["reason"])
+        # a run killed mid-call: no end, so no hold at once; once older than the call timeout, a hold
+        fx = build(self, profiles=[or_profile()])
+        self.crash_mid_call(fx, "mc-run-a")
+        fx.evidence = fx.evidence.parent / "evidence-young"
+        fx.runner(run_id="mc-run-b").run()
+        self.assertTrue(all(c["status"] == "completed" for c in fx.cells()))
+        fx.evidence = fx.evidence.parent / "evidence-old"
+        later = base.Clock(start=datetime(2026, 11, 28, 18, tzinfo=timezone.utc))
+        fx.runner(run_id="mc-run-c", clock=later).run()
+        cells = fx.cells()
+        self.assertTrue(all(not c["sent"] and c["reason_code"] == "authorization-hold" for c in cells), cells[0])
+        self.assertIn("no journaled end", cells[0]["reason"])
 
     def test_an_unreconciled_or_over_list_cost_stops_every_profile_on_the_authorization(self):
         """Profiles on one provider share its key and its authorization's allowance: an unknown or over-list cost
