@@ -56,20 +56,23 @@ AUTH_SCHEMA = "holdshort-grok-dispatch-auth/1"
 AUTH_TTL_S = 600
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
-# Bounds on what dispatch reads back (GPT on 7e9564d): a ledger line is a 64-hex hash, or an "issued"/"consumed"
-# record of under 200 bytes. 16 MiB holds about 79,000 dispatches: each takes 212 bytes of the auth ledger (and 65
-# of the ledger). Past either bound the ledger is refused, never read on. The child records at most RESPONSE_MAX_BYTES of reply (send_child) and a refusal of at
-# most REFUSAL_REASON_MAX characters, so the parent reads both back within explicit limits.
+# Bounds on what dispatch reads back (GPT on 7e9564d): a ledger line is a 64-hex hash and its task id, or an
+# "issued"/"consumed"/"closed" record, each under 200 bytes. 16 MiB holds about 66,000 dispatches: each claims 252
+# bytes of the auth ledger (and at most 194 of the ledger). Past either bound the ledger is refused, never read on.
+# The child records at most RESPONSE_MAX_BYTES of reply (send_child) and a refusal of at most REFUSAL_REASON_MAX
+# characters, so the parent reads both back within explicit limits.
 LEDGER_MAX_BYTES = 16 * 1024 * 1024
 LEDGER_LINE_MAX = 1024
 LOCK_ATTEMPTS = 8
 HEX32 = re.compile(r"[0-9a-f]{32}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
+TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")  # brief_route.TASK_ID, a decision's task-id (q26 pins it)
 # Capacity (GPT on 8734a32 and eb817e9; break test of 46fa979): every reservation is a durable line in the ledger,
-# and each later writes at most one "issued" and one "consumed" line to the auth ledger. _reserve() matches, under
-# both writer locks, each reservation to its issued record and each issued nonce to its consumed record, counts
-# the bytes still owed (reserved but not issued: issued + consumed; issued but not consumed: consumed) and admits a
-# new one only if the auth ledger plus all of that plus its own lines stays within LEDGER_MAX_BYTES. An auth
+# and each later writes at most one "issued", one "consumed" and one "closed" line to the auth ledger. _reserve()
+# matches, under both writer locks, each reservation to its issued record and each issued nonce to its consumed and
+# closed records, counts the bytes still owed (reserved but not issued: issued + consumed + closed; issued but not
+# consumed: consumed + closed; consumed but not closed: closed) and admits a new one only if the auth ledger plus all
+# of that plus its own lines stays within LEDGER_MAX_BYTES. An auth
 # ledger with a record that matches nothing in the ledger is refused. So a dispatch once reserved never fails for room. A reservation that never completes
 # (refused or interrupted after the reservation) keeps its claim: capacity is lost, never overcommitted.
 # The two files are one pair, bound by a generation (GPT on 26570ad and cf46401: rotating either file between a
@@ -81,6 +84,15 @@ HEX64 = re.compile(r"[0-9a-f]{64}")
 GENERATION_LINE_BYTES = len("generation ") + 32 + 1
 ISSUED_LINE_BYTES = len("issued ") + 32 + 1 + 64 + 1 + 64 + 1  # nonce, decision hash, auth hash, newline
 CONSUMED_LINE_BYTES = len("consumed ") + 32 + 1
+CLOSED_LINE_BYTES = len("closed ") + 32 + 1
+# Job identity (owner decision 2026-12-08, after the double-send check of c5e4566: a policy edit gave the same job a new
+# decision hash, and after a lost response the watchdog's repair sent it again). A ledger reservation is the decision
+# hash and the decision's task id, written together under both locks before anything is issued: the task id is the
+# job, one logical send per ledger pair. A task id is dispatched again only when every earlier dispatch of it is known
+# to have stopped before its request: its authorization was issued and then closed ("closed <nonce>"), by the parent
+# when no child consumed it, or by the consuming child that refused before sending. A reservation never issued, an
+# authorization not yet consumed or closed (a child may still send it), or one consumed and not closed (sent, or its
+# outcome is unknown) blocks the task id: retries and repairs alike, while other task ids carry on.
 RESPONSE_MAX_BYTES = 1024 * 1024
 REFUSAL_REASON_MAX = 4096
 REFUSAL_MAX_BYTES = 64 * 1024
@@ -488,14 +500,16 @@ def _sync_dir(d: Path) -> None:
 
 def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
     """Read the ledger pair through the descriptors _flocked() holds, strictly: None for a new pair (both files empty),
-    else a namespace (generation, reserved, issued, consumed, ledger_size, auth_size). Both files must begin with the
-    same "generation <32 hex>" record (see Capacity); after it the ledger holds one 64-hex decision hash per line, each
-    reserved once, and the auth ledger only the records this dispatcher writes, in order: "issued <32 hex nonce> <64 hex
-    decision> <64 hex auth.json sha256>" (a new nonce, a decision not issued before) and "consumed <nonce>" (an issued,
-    unconsumed nonce). Every issued decision must be reserved in the ledger. Anything else is an OSError: the pair is
-    not one this dispatcher wrote, and nothing below could hold. Memory: one set entry per line of the 16 MiB files."""
+    else a namespace (generation, reserved, jobs, issued, consumed, closed, ledger_size, auth_size). Both files must
+    begin with the same "generation <32 hex>" record (see Capacity); after it the ledger holds one reservation per line,
+    "<64-hex decision hash> <task id>" (see Job identity), each decision reserved once, and the auth ledger only the
+    records this dispatcher writes, in order: "issued <32 hex nonce> <64 hex decision> <64 hex auth.json sha256>" (a new
+    nonce, a decision not issued before), "consumed <nonce>" (an issued nonce, neither consumed nor closed) and "closed
+    <nonce>" (an issued nonce not closed before). Every issued decision must be reserved in the ledger. Anything else
+    is an OSError: the pair is not one this dispatcher wrote, and nothing below could hold. Memory: one set entry per
+    line of the 16 MiB files."""
     auth_path = _auth_ledger(path)
-    issued, consumed, issued_decisions, reserved = {}, set(), set(), set()
+    issued, consumed, closed, issued_decisions, reserved, jobs = {}, set(), set(), set(), set(), {}
     agen, lgen = [], []
 
     def generation(name, parts, box):
@@ -514,20 +528,24 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
                 and HEX64.fullmatch(parts[3]) and parts[1] not in issued and parts[2] not in issued_decisions):
             issued[parts[1]] = (parts[2], parts[3])
             issued_decisions.add(parts[2])
-        elif len(parts) == 2 and parts[0] == "consumed" and parts[1] in issued and parts[1] not in consumed:
+        elif (len(parts) == 2 and parts[0] == "consumed" and parts[1] in issued and parts[1] not in consumed
+              and parts[1] not in closed):
             consumed.add(parts[1])
+        elif len(parts) == 2 and parts[0] == "closed" and parts[1] in issued and parts[1] not in closed:
+            closed.add(parts[1])
         else:
             raise OSError(f"auth ledger {auth_path.name} has a record this dispatcher did not write (or wrote twice): "
                           f"{' '.join(parts)[:80]!r}; refusing")
 
     def ledger_entry(parts):
-        # one decision hash per line, each reserved once (GPT on 26570ad, 7)
+        # one reservation per line, a decision hash and its task id, each decision reserved once (GPT on 26570ad, 7)
         if generation(path.name, parts, lgen):
             return
-        if len(parts) != 1 or not HEX64.fullmatch(parts[0]) or parts[0] in reserved:
+        if len(parts) != 2 or not HEX64.fullmatch(parts[0]) or not TASK_ID.fullmatch(parts[1]) or parts[0] in reserved:
             raise OSError(f"ledger {path.name} has a record this dispatcher did not write (or wrote twice): "
                           f"{' '.join(parts)[:80]!r}; refusing")
         reserved.add(parts[0])
+        jobs.setdefault(parts[1], []).append(parts[0])
     auth_size = _ledger_scan(auth_path, auth_entry, terminated=True, fd=auth_fd, exact=True)
     ledger_size = _ledger_scan(path, ledger_entry, terminated=True, fd=ledger_fd, exact=True)
     if not ledger_size and not auth_size:
@@ -545,11 +563,27 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
     if not issued_decisions <= reserved:
         raise OSError(f"auth ledger {auth_path.name} records issues for decisions that are not reserved in {path.name} "
                       "(was the ledger replaced without its .auth?); refusing")
-    return types.SimpleNamespace(generation=lgen[0], reserved=reserved, issued=issued, consumed=consumed,
-                                 ledger_size=ledger_size, auth_size=auth_size)
+    return types.SimpleNamespace(generation=lgen[0], reserved=reserved, jobs=jobs, issued=issued, consumed=consumed,
+                                 closed=closed, ledger_size=ledger_size, auth_size=auth_size)
 
 
-def _reserve(path: Path, h: str):
+def _job_problem(pair, job: str, path: Path):
+    """Why the task id job may not be dispatched again from this pair (see Job identity), or None."""
+    nonce_of = {d: n for n, (d, _) in pair.issued.items()}
+    for d in pair.jobs.get(job, ()):
+        n = nonce_of.get(d)
+        if n is not None and n in pair.closed:
+            continue  # issued and closed before any request: known to be unsent
+        state = ("reserved and never issued (another dispatch may be issuing it, or stopped there)" if n is None else
+                 "issued and not yet used or closed (a child may still send it)" if n not in pair.consumed else
+                 "used by a child that did not close it: its request may have been sent (the outcome is unknown)")
+        return (f"task {job} was already dispatched from ledger {path.name}: decision {d} is {state}; a task "
+                "id is one job, and it is not dispatched again unless every earlier dispatch is known to have stopped "
+                "before its request (use a new task id for a new job; see hosts/grok/README.md)")
+    return None
+
+
+def _reserve(path: Path, h: str, job: str):
     """Atomically check and record the decision hash: the pair's generation (a str), or None when the decision was
     already used. Under both writer locks (taken together by _flocked, in (device, inode) order) it reads the pair
     (_read_pair; a new pair is created: both files begin with one new generation record, flushed with their
@@ -557,7 +591,9 @@ def _reserve(path: Path, h: str):
     before its first reservation, so a retry after a failed flush never skips it, GPT on c5e4566, F2), counts what
     earlier reservations still owe the auth ledger (see Capacity) and
     refuses (OSError) before recording anything when this dispatch would not fit: a full ledger refuses here, never
-    after the hash is reserved or the child started. The generation returned is the one the issuance must find."""
+    after the hash is reserved or the child started. The generation returned is the one the issuance must find.
+    job, the decision's task id, is reserved with the hash in one line; a task id with an earlier dispatch not known to
+    have stopped before its request is refused (OSError) before anything is recorded (see Job identity)."""
     auth_path = _auth_ledger(path)
     with _flocked(path, auth_path) as (ledger_fd, auth_fd):
         pair = _read_pair(path, ledger_fd, auth_fd)
@@ -566,23 +602,33 @@ def _reserve(path: Path, h: str):
             _append_line(auth_path, f"generation {gen}", auth_fd)  # each flushed as it is written
             _append_line(path, f"generation {gen}", ledger_fd)
             _sync_dir(path.parent)
-            pair = types.SimpleNamespace(generation=gen, reserved=set(), issued={}, consumed=set(),
-                                         ledger_size=GENERATION_LINE_BYTES, auth_size=GENERATION_LINE_BYTES)
+            pair = types.SimpleNamespace(generation=gen, reserved=set(), jobs={}, issued={}, consumed=set(),
+                                         closed=set(), ledger_size=GENERATION_LINE_BYTES,
+                                         auth_size=GENERATION_LINE_BYTES)
         elif not pair.reserved:  # only the generation records: their flush may have failed (GPT on c5e4566, F2)
             os.fsync(auth_fd)
             os.fsync(ledger_fd)
             _sync_dir(path.parent)
         if h in pair.reserved:
             return None
+        if not TASK_ID.fullmatch(job):
+            raise OSError(f"task id {job[:140]!r} is not a valid task id; refusing")
+        blocked = _job_problem(pair, job, path)
+        if blocked:
+            raise OSError(blocked)
+        line = f"{h} {job}"
         unissued = len(pair.reserved - {d for d, _ in pair.issued.values()})
-        owed = (unissued * (ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES)
-                + (len(pair.issued) - len(pair.consumed)) * CONSUMED_LINE_BYTES)
-        if pair.ledger_size + len(h) + 1 > LEDGER_MAX_BYTES or \
-                pair.auth_size + owed + ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES > LEDGER_MAX_BYTES:
+        unconsumed = len([n for n in pair.issued if n not in pair.consumed and n not in pair.closed])
+        unclosed = len([n for n in pair.consumed if n not in pair.closed])
+        owed = (unissued * (ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES + CLOSED_LINE_BYTES)
+                + unconsumed * (CONSUMED_LINE_BYTES + CLOSED_LINE_BYTES) + unclosed * CLOSED_LINE_BYTES)
+        own = ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES + CLOSED_LINE_BYTES
+        if pair.ledger_size + len(line) + 1 > LEDGER_MAX_BYTES or \
+                pair.auth_size + owed + own > LEDGER_MAX_BYTES:
             raise OSError(f"ledger {path.name} is full for new dispatches (ledger {pair.ledger_size} bytes; auth "
                           f"ledger {pair.auth_size} bytes plus {owed} owed to earlier reservations; the bound is "
                           f"{LEDGER_MAX_BYTES}): start a new ledger pair (move both files aside together)")
-        _append_line(path, h, ledger_fd)
+        _append_line(path, line, ledger_fd)
     return pair.generation
 
 
@@ -934,10 +980,31 @@ def _consume(ledger: Path, generation: str, nonce: str, decision: str, auth_sha:
             return "authorization was not issued by a dispatching parent"
         if nonce in pair.consumed:
             return "authorization already used (single use)"
+        if nonce in pair.closed:
+            return "authorization closed (its dispatch stopped before any request)"
         _append_line(auth_path, f"consumed {nonce}", auth_fd)
         if appended is not None:
             appended.append(True)
     return None
+
+
+def _close(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str, consumed_here: bool) -> bool:
+    """Close an issued authorization for good, under both locks (see Job identity): True when it is closed (now or
+    before). consumed_here: the caller is the child that consumed it and refused before sending; any other caller (the
+    parent, after its child exited) closes only an authorization no child consumed, since a consuming child may have
+    sent. A closed authorization can never be consumed, so its dispatch is known to have sent nothing, and its task id
+    may be dispatched again (a repair). False when it is consumed by another, or the pair no longer has it."""
+    auth_path = _auth_ledger(ledger)
+    with _flocked(ledger, auth_path) as (ledger_fd, auth_fd):
+        pair = _read_pair(ledger, ledger_fd, auth_fd)
+        if pair is None or pair.generation != generation or pair.issued.get(nonce) != (decision, auth_sha):
+            return False
+        if nonce in pair.closed:
+            return True
+        if nonce in pair.consumed and not consumed_here:
+            return False
+        _append_line(auth_path, f"closed {nonce}", auth_fd)
+    return True
 
 
 def child_verify(auth_path: Path):
@@ -1039,6 +1106,11 @@ def send_child(argv) -> int:
     args, brief, dec, body, why, consumed = child_verify(auth_path)
     if why:
         if consumed:  # a child that did not consume this authorization cannot speak for the one that did
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):  # unclosed: the task id stays blocked
+                auth_bytes = _read_private(auth_path, 64 * 1024)
+                auth = json.loads(auth_bytes)
+                _close(Path(auth["ledger"]), auth["ledger-generation"], auth["nonce"], auth["decision-sha256"],
+                       _sha(auth_bytes), consumed_here=True)
             _report_refusal(auth_path.parent, why)  # first: the diagnostic below is best effort (GPT on 26570ad, 8)
         with contextlib.suppress(OSError, ValueError):  # a stderr that fails or is closed must not lose the record
             print(shown(f"REFUSED in child: {why}; nothing sent"), file=sys.stderr)
@@ -1087,7 +1159,7 @@ def main(argv=None) -> int:
             why = supervisor_problem(args.state_dir, dec["task-id"], args.timeout, ledger=args.ledger)
         generation = None
         if why is None:
-            generation = _reserve(args.ledger, dec["decision-sha256"])
+            generation = _reserve(args.ledger, dec["decision-sha256"], dec["task-id"])
             if generation is None:
                 why = f"decision {dec['decision-sha256']} was already used (replay refused)"
         if why is None:  # after the reservation: a failure here refuses and the hash stays used
@@ -1105,13 +1177,29 @@ def main(argv=None) -> int:
     rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(auth)],
                          f"grok-dispatch-{dec['task-id']}", args.state_dir / WATCHDOG_STATE, args.timeout)
     response = auth.parent / "response.json"
+    try:  # an authorization no child used is closed for good: nothing was sent, and none can be (see Job identity)
+        auth_bytes = _read_private(auth, 64 * 1024)
+        closed = _close(args.ledger, generation, json.loads(auth_bytes)["nonce"], dec["decision-sha256"],
+                        _sha(auth_bytes), consumed_here=False)
+    except (OSError, ValueError, KeyError, TypeError):
+        closed = False
     refused = _child_refusal(auth.parent)
     if refused is not None:
         print(shown(f"REFUSED in the sending child, immediately before the send: {refused}"))
-        print("No request sent (the decision hash stays recorded as used).")
+        print("No request sent (the decision hash stays recorded as used)." + (
+            "" if closed else f" The authorization could not be closed, so task {dec['task-id']} is not dispatched "
+                              "again from this ledger pair."))
         return REFUSED
     if rc != 0:
-        print(f"Supervised send failed: rc={rc}")
+        if closed:
+            print(f"Supervised send failed: rc={rc}; no child used the authorization, now closed: no request sent")
+            return rc
+        error = None
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            error = json.loads(_read_private(response, RESPONSE_MAX_BYTES).decode("utf-8")).get("error")
+        print(shown(f"Supervised send failed: rc={rc}; the outcome is unknown" + (f" ({error})" if error else "")
+                    + f": the request may have reached the endpoint. Task {dec['task-id']} is not dispatched again "
+                    "from this ledger pair, by a retry or a repair (see hosts/grok/README.md)"))
         return rc
     try:
         reply = json.loads(_read_private(response, RESPONSE_MAX_BYTES).decode("utf-8"))

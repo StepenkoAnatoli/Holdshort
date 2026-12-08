@@ -45,8 +45,26 @@ def write_pair(ledger: Path, ledger_text: str, auth_text: str, gen: str = GEN) -
 
 
 def reservations(ledger: Path) -> list[str]:
-    """The decision hashes a ledger records: its lines after the generation record."""
-    return [line for line in ledger.read_text().splitlines() if not line.startswith("generation ")]
+    """The decision hashes a ledger records: its lines after the generation record, without their task ids."""
+    return [line.split()[0] for line in ledger.read_text().splitlines() if not line.startswith("generation ")]
+
+
+def tj(h: str) -> str:
+    """A task id of its own for a synthetic decision hash h (each reservation is one job; see dispatch Job identity)."""
+    return "t" + h[:16]
+
+
+def PARENT_KEEPS_AUTH(D):
+    """For a test that captures the child's command from a parent run and starts the child itself: the parent's own
+    closing of an authorization its child never used (dispatch Job identity) is left out, as the child is still to
+    run."""
+    from unittest import mock
+    return mock.patch.object(D, "_close", lambda *a, **k: False)
+
+
+def R(h: str) -> str:
+    """The ledger line reserving the synthetic decision h for its own task id (tj), without the newline."""
+    return f"{h} {tj(h)}"
 
 
 def _load(path: Path, name: str):
@@ -1095,7 +1113,7 @@ class GptRound1(Dispatch):
                                state_dir=self.dir / "child-state")
         dec = json.loads(decision.read_text(encoding="utf-8"))
         b = json.loads(brief.read_text(encoding="utf-8"))
-        gen = D._reserve(self.ledger, dec["decision-sha256"])
+        gen = D._reserve(self.ledger, dec["decision-sha256"], dec["task-id"])
         self.assertTrue(gen)
         auth = D.issue(args, dec, D.payload_for(b, dec), None, generation=gen)
         p = subprocess.run([sys.executable, str(DISPATCH), "--send-child", str(auth)],
@@ -1296,7 +1314,7 @@ class GptRound2(Dispatch):
                                decision=decision, ledger=self.ledger, state_dir=self.dir / "r2-state")
         dec = json.loads(decision.read_text(encoding="utf-8"))
         b = json.loads(brief.read_text(encoding="utf-8"))
-        gen = D._reserve(self.ledger, dec["decision-sha256"])
+        gen = D._reserve(self.ledger, dec["decision-sha256"], dec["task-id"])
         self.assertTrue(gen)
         return D.issue(args, dec, D.payload_for(b, dec), None, generation=gen)
 
@@ -1539,7 +1557,8 @@ class BreakTest742(Dispatch):
         brief = self.fix / "brief-general.json"
         args = ["--brief", str(brief), "--policy", str(self.policy), "--decision", str(self.decision_for(brief)),
                 "--base-url", self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / "st")]
-        with mock.patch.object(D, "_load", load_capturing), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(D, "_load", load_capturing), contextlib.redirect_stdout(io.StringIO()), \
+                PARENT_KEEPS_AUTH(D):
             D.main(args)
         auth = Path(captured["cmd"][-1])
 
@@ -1631,7 +1650,8 @@ class GPTReviewBfd78ba(Dispatch):
                     return m
                 b = json.loads((self.fix / "brief-general.json").read_text())
                 b["objective"] += f" ({label})"  # a decision of its own: each is used once
-                with mock.patch.object(D, "_load", load_capturing), contextlib.redirect_stdout(io.StringIO()):
+                with mock.patch.object(D, "_load", load_capturing), contextlib.redirect_stdout(io.StringIO()), \
+                        PARENT_KEEPS_AUTH(D):
                     D.main(self.dispatch_args(self.write(f"g1b-{label}.json", b)))
                 auth = Path(captured["cmd"][-1])
                 here = self.tree(f"g1b-{label}", file, edit)
@@ -1838,7 +1858,8 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         b = json.loads((self.fix / "brief-general.json").read_text())
         b["objective"] += f" ({label})"  # a decision of its own: each is used once
         brief = self.write(f"{label}.json", b)
-        with mock.patch.object(D, "_load", load_capturing), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(D, "_load", load_capturing), contextlib.redirect_stdout(io.StringIO()), \
+                PARENT_KEEPS_AUTH(D):
             D.main(self.dispatch_args(brief))
         return D, captured["cmd"][2:], Path(captured["cmd"][-1]), brief
 
@@ -1880,8 +1901,8 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         from unittest import mock
         real = D._reserve
 
-        def reserve_then_swap(ledger, h):
-            ok = real(ledger, h)
+        def reserve_then_swap(ledger, h, job):
+            ok = real(ledger, h, job)
             swap(brief)
             return ok
         out, box = io.StringIO(), {}
@@ -1910,6 +1931,8 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         for label, swap, expect in (("fifo", to_fifo, "brief is not a regular file"),
                                     ("oversized", oversized, f"brief exceeds {BR.BRIEF_MAX_BYTES} bytes")):
             with self.subTest(label):
+                # a ledger of its own: a reservation never issued blocks its task id (dispatch Job identity)
+                self.ledger = self.dir / f"f2a-{label}-ledger.txt"
                 D = _load(DISPATCH, f"grok_dispatch_gpt_9d8_f2a_{label}")
                 b = json.loads((self.fix / "brief-general.json").read_text())
                 b["objective"] += f" (f2a-{label})"
@@ -2221,9 +2244,12 @@ class GPTReview8734a32(GPTReview7e9564d):
         D = _load(DISPATCH, "grok_dispatch_gpt_873_c1")
         ledger = self.dir / "c1-ledger.txt"
         done = [(f"{i:x}" * 32, f"{i:x}" * 64) for i in (1, 2, 3)]  # three completed dispatches: (nonce, decision)
-        auth = write_pair(ledger, "".join(h + "\n" for _, h in done) + "ab" * 32 + "\n",  # and one reserved, not issued
+        # three completed dispatches and one reserved, not issued
+        auth = write_pair(ledger, "".join(R(h) + "\n" for _, h in done) + R("ab" * 32) + "\n",
                           "".join(f"issued {n} {h} {'d4' * 32}\nconsumed {n}\n" for n, h in done))
-        room = auth.stat().st_size + 212 + 212  # what the reserved one owes, and this dispatch's own lines
+        # what the reserved one owes (issued, consumed, closed: 252), the three consumed ones' closed records (40 each,
+        # never written after a send, still counted), and this dispatch's own lines
+        room = auth.stat().st_size + 252 + 3 * 40 + 252
         before = (ledger.read_bytes(), auth.read_bytes())
         brief = self.own_brief("c1")
         h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
@@ -2240,13 +2266,14 @@ class GPTReview8734a32(GPTReview7e9564d):
     def test_c2_a_dispatch_reserved_at_the_capacity_bound_completes(self):
         from unittest import mock
         D = _load(DISPATCH, "grok_dispatch_gpt_873_c2")
-        ledger = self.dir / "c2-ledger.txt"  # a new pair: this dispatch needs its generation, 170 and 42 auth bytes
+        ledger = self.dir / "c2-ledger.txt"  # a new pair: this dispatch needs its generation, 170, 42 and 40 auth bytes
         t, rc, out = self.run_parent(D, self.with_ledger(self.dispatch_args(self.own_brief("c2")), ledger),
-                                     [mock.patch.object(D, "LEDGER_MAX_BYTES", len(GEN_LINE) + 170 + 42)])
+                                     [mock.patch.object(D, "LEDGER_MAX_BYTES", len(GEN_LINE) + 170 + 42 + 40)])
         self.assertFalse(t.is_alive())
         self.assertEqual(rc, 0, out)
         auth = ledger.with_name(ledger.name + ".auth")
-        self.assertEqual(len(auth.read_bytes()), len(GEN_LINE) + 170 + 42)  # generation, issued, consumed: as planned
+        # generation, issued, consumed: a sent authorization is never closed, and its closed record's room stays kept
+        self.assertEqual(len(auth.read_bytes()), len(GEN_LINE) + 170 + 42)
 
     def test_c3_no_append_takes_a_ledger_past_its_hard_bound(self):
         from unittest import mock
@@ -2300,7 +2327,7 @@ class GPTReviewEb817e9(GPTReview8734a32):
         for which in ("ledger", "auth ledger"):
             with self.subTest(which):
                 ledger = self.dir / f"t1-{which.replace(' ', '-')}.txt"
-                auth = write_pair(ledger, h + "\n", "")
+                auth = write_pair(ledger, R(h) + "\n", "")
                 target = ledger if which == "ledger" else auth
                 target.write_bytes(target.read_bytes() + b"cd" * 10)  # an interrupted write: no newline
                 before = (ledger.read_bytes(), auth.read_bytes())
@@ -2326,9 +2353,12 @@ class GPTReviewEb817e9(GPTReview8734a32):
         self.assertEqual((len(issued), len(consumed)), (170, 42))
         g = len(GEN_LINE)  # the auth ledger's generation record
         cases = {  # label: (ledger, auth ledger, bytes needed for one more reservation)
-            "two admissions before any auth write": (h1 + "\n", "", g + 212 + 212),
-            "issued, not yet consumed": (h1 + "\n", issued, g + 170 + 42 + 212),
-            "issued and consumed": (h1 + "\n", issued + consumed, g + 212 + 212),
+            # each dispatch owes issued + consumed + closed (170 + 42 + 40 = 252) until written (Job identity)
+            "two admissions before any auth write": (R(h1) + "\n", "", g + 252 + 252),
+            "issued, not yet consumed": (R(h1) + "\n", issued, g + 170 + 42 + 40 + 252),
+            "issued and consumed": (R(h1) + "\n", issued + consumed, g + 170 + 42 + 40 + 252),
+            "issued, consumed and closed": (R(h1) + "\n", issued + consumed + f"closed {n1}\n",
+                                            g + 170 + 42 + 40 + 252),
         }
         for label, (ledger_text, auth_text, need) in cases.items():
             for bound, ok in ((need, True), (need - 1, False)):
@@ -2337,10 +2367,10 @@ class GPTReviewEb817e9(GPTReview8734a32):
                     write_pair(ledger, ledger_text, auth_text)
                     with mock.patch.object(D, "LEDGER_MAX_BYTES", bound):
                         if ok:
-                            self.assertTrue(D._reserve(ledger, h2))
+                            self.assertTrue(D._reserve(ledger, h2, tj(h2)))
                         else:
                             with self.assertRaisesRegex(OSError, "is full for new dispatches"):
-                                D._reserve(ledger, h2)
+                                D._reserve(ledger, h2, tj(h2))
                             self.assertEqual(ledger.read_text(), GEN_LINE + ledger_text)  # nothing recorded
 
     # end of GPTReviewEb817e9
@@ -2534,12 +2564,12 @@ class BreakTest46fa979(GPTReview6067c87):
                 go.wait(20)
             return r
         with mock.patch.object(D, "_ledger_scan", scan):
-            a = threading.Thread(target=lambda: res.__setitem__("A", D._reserve(L, h)), name="A")
+            a = threading.Thread(target=lambda: res.__setitem__("A", D._reserve(L, h, tj(h))), name="A")
             a.start()
             self.assertTrue(scanned.wait(20))
             for stale in self.dir.glob("b2-ledger.txt*.lock"):  # a cleanup removes every lock file it finds
                 os.unlink(stale)
-            b = threading.Thread(target=lambda: res.__setitem__("B", D._reserve(L, h)), name="B")
+            b = threading.Thread(target=lambda: res.__setitem__("B", D._reserve(L, h, tj(h))), name="B")
             b.start()
             b.join(1)
             self.assertTrue(b.is_alive(), "the second reservation must wait for the first")
@@ -2555,7 +2585,7 @@ class BreakTest46fa979(GPTReview6067c87):
         d = self.dir / "b2b-dir"
         d.mkdir()
         with self.assertRaises(OSError):
-            D._reserve(d, "ab" * 32)
+            D._reserve(d, "ab" * 32, tj("ab" * 32))
 
     def test_b3_an_auth_ledger_that_is_not_this_ledgers_is_refused_before_the_reservation(self):
         # H3: owed bytes came from whole-file counts, so a rotated ledger's old issued lines hid a new reservation's
@@ -2567,25 +2597,28 @@ class BreakTest46fa979(GPTReview6067c87):
         pair = lambda n, h: f"issued {n} {h} {'d4' * 32}\nconsumed {n}\n"
         cases = {  # label: (ledger, auth ledger, expected refusal)
             "ledger rotated, .auth kept": ("", pair(n1, h1) + pair(n2, h2), "records issues for decisions that are not reserved"),
-            "a foreign line": (h1 + "\n", pair(n1, h1) + "hello world\n", "has a record this dispatcher did not write"),
-            "a reservation line in the auth ledger": (h1 + "\n", h2 + "\n", "has a record this dispatcher did not write"),
-            "an issued nonce twice": (h1 + "\n" + h2 + "\n", f"issued {n1} {h1} {'d4' * 32}\nissued {n1} {h2} {'d4' * 32}\n",
+            "a foreign line": (R(h1) + "\n", pair(n1, h1) + "hello world\n",
+                               "has a record this dispatcher did not write"),
+            "a reservation line in the auth ledger": (R(h1) + "\n", h2 + "\n",
+                                                      "has a record this dispatcher did not write"),
+            "an issued nonce twice": (R(h1) + "\n" + R(h2) + "\n",
+                                      f"issued {n1} {h1} {'d4' * 32}\nissued {n1} {h2} {'d4' * 32}\n",
                                       "did not write (or wrote twice)"),
-            "consumed before issued": (h1 + "\n", f"consumed {n1}\nissued {n1} {h1} {'d4' * 32}\n", "did not write"),
-            "consumed twice": (h1 + "\n", pair(n1, h1) + f"consumed {n1}\n", "did not write (or wrote twice)"),
+            "consumed before issued": (R(h1) + "\n", f"consumed {n1}\nissued {n1} {h1} {'d4' * 32}\n", "did not write"),
+            "consumed twice": (R(h1) + "\n", pair(n1, h1) + f"consumed {n1}\n", "did not write (or wrote twice)"),
             # GPT on 8a875d0 (F4): one decision issued twice under two nonces (issue() runs once per reservation)
-            "one decision issued twice": (h1 + "\n", pair(n1, h1) + pair(n2, h1), "did not write (or wrote twice)"),
+            "one decision issued twice": (R(h1) + "\n", pair(n1, h1) + pair(n2, h1), "did not write (or wrote twice)"),
         }
         for label, (ledger_text, auth_text, expect) in cases.items():
             with self.subTest(label):
                 ledger = self.dir / f"b3-{abs(hash(label))}.txt"
                 auth = write_pair(ledger, ledger_text, auth_text)
                 with self.assertRaisesRegex(OSError, re.escape(expect)):
-                    D._reserve(ledger, "c" * 64)
+                    D._reserve(ledger, "c" * 64, tj("c" * 64))
                 self.assertEqual((ledger.read_text(), auth.read_text()), (GEN_LINE + ledger_text, GEN_LINE + auth_text))
         ok = self.dir / "b3-ok.txt"  # control: the same records, belonging together, are admitted
-        write_pair(ok, h1 + "\n" + h2 + "\n", pair(n1, h1) + pair(n2, h2))
-        self.assertTrue(D._reserve(ok, "c" * 64))
+        write_pair(ok, R(h1) + "\n" + R(h2) + "\n", pair(n1, h1) + pair(n2, h2))
+        self.assertTrue(D._reserve(ok, "c" * 64, tj("c" * 64)))
 
     # end of BreakTest46fa979
 
@@ -2651,7 +2684,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
         for label, (which, foreign, mode) in cases.items():
             with self.subTest(label):
                 ledger = self.dir / f"o5-{abs(hash(label))}.txt"
-                auth = write_pair(ledger, h1 + "\n", "")
+                auth = write_pair(ledger, R(h1) + "\n", "")
                 target = ledger if which == "ledger" else auth
                 os.chmod(target, mode)
                 tid = (os.stat(target).st_dev, os.stat(target).st_ino)
@@ -2665,14 +2698,14 @@ class OwnerDecisions46fa979(BreakTest46fa979):
                 with mock.patch.object(os, "fstat", fstat):
                     with self.assertRaisesRegex(OSError, f"ledger {target.name} is not this user's own file, or group "
                                                          "or others can write it"):
-                        D._reserve(ledger, "c" * 64)
+                        D._reserve(ledger, "c" * 64, tj("c" * 64))
                     with self.assertRaisesRegex(OSError, "is not this user's own file"):  # verify()'s unlocked check
                         D._ledger_has(target, h1)
                 self.assertEqual((ledger.read_bytes(), auth.read_bytes()), before)
         ok = self.dir / "o5-ok.txt"  # control: this user's own 0644 ledger is used
-        write_pair(ok, h1 + "\n", "")
+        write_pair(ok, R(h1) + "\n", "")
         os.chmod(ok, 0o644)
-        self.assertTrue(D._reserve(ok, "c" * 64))
+        self.assertTrue(D._reserve(ok, "c" * 64, tj("c" * 64)))
         self.assertTrue(D._ledger_has(ok, h1))
 
     def test_o6_a_decision_too_large_to_write_is_blocked_by_decide_not_refused_by_the_writer(self):
@@ -2747,7 +2780,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
         D = _load(DISPATCH, "grok_dispatch_gpt_8a8_o8")
         ledger = self.dir / "o8-ledger.txt"
         h_old, h = "a" * 64, "b" * 64
-        write_pair(ledger, h_old + "\n", "")
+        write_pair(ledger, R(h_old) + "\n", "")
         rotated = self.dir / "o8-ledger.txt.1"
         real_scan = D._ledger_scan
 
@@ -2758,13 +2791,14 @@ class OwnerDecisions46fa979(BreakTest46fa979):
                 os.close(fd)
             return real_scan(path, *a, **k)
         with mock.patch.object(D, "_ledger_scan", scan):
-            self.assertFalse(D._reserve(ledger, h_old))  # the locked file still holds h_old: a replay is refused
+            # the locked file still holds h_old: a replay is refused
+            self.assertFalse(D._reserve(ledger, h_old, tj(h_old)))
         self.assertEqual(reservations(rotated), [h_old])
         self.assertEqual(ledger.read_text(), "")  # nothing went into the file now at the path
         os.unlink(ledger)
         os.rename(rotated, ledger)
         with mock.patch.object(D, "_ledger_scan", scan):
-            self.assertTrue(D._reserve(ledger, h))
+            self.assertTrue(D._reserve(ledger, h, tj(h)))
         self.assertEqual(reservations(rotated), [h_old, h])  # appended to the locked (now renamed) file
         self.assertEqual(ledger.read_text(), "")
 
@@ -2806,7 +2840,9 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                 tmp = st / "watchdog-state.json.tmp"
                 prepare(tmp)
                 brief = self.own_brief(f"q1-{n}")
-                t, rc, out = self.run_parent(D, self.dispatch_args(brief) + ["--state-dir", str(st)])
+                # a ledger of its own: each send is the task's one job in its pair (dispatch Job identity)
+                t, rc, out = self.run_parent(D, self.dispatch_args(brief) + ["--state-dir", str(st), "--ledger",
+                                                                             str(self.dir / f"q1-ledger-{n}.txt")])
                 self.assertFalse(t.is_alive())
                 self.assertEqual(rc, 0, out)
                 self.assertTrue(tmp.is_symlink() or tmp.is_dir())
@@ -2908,7 +2944,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
 
         def go():
             try:
-                box["r"] = D._reserve(ledger, "a" * 64)
+                box["r"] = D._reserve(ledger, "a" * 64, tj("a" * 64))
             except OSError as e:
                 box["e"] = e
         th = threading.Thread(target=go, daemon=True)
@@ -3049,9 +3085,9 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         # both files moved aside between a reservation and its issuance: a new pair starts afresh; the old
         # reservation is never issued in it
         L = self.dir / "q10-both.txt"
-        g1 = D._reserve(L, h)
+        g1 = D._reserve(L, h, tj(h))
         aside(L, L.with_name(L.name + ".auth"))
-        g2 = D._reserve(L, h)
+        g2 = D._reserve(L, h, tj(h))
         self.assertTrue(g1 and g2 and g1 != g2)
         with self.assertRaisesRegex(OSError, "changed since decision .* was reserved"):
             issue(L, "both-old", g1)
@@ -3065,22 +3101,22 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             with self.subTest(f"the {which} alone"):
                 L = self.dir / f"q10-{which.replace(' ', '-')}.txt"
                 A = L.with_name(L.name + ".auth")
-                g = D._reserve(L, h)
+                g = D._reserve(L, h, tj(h))
                 aside(A if which == "auth ledger" else L)
                 with self.assertRaisesRegex(OSError, "not a complete pair"):
                     issue(L, f"alone-{which}", g)
                 with self.assertRaisesRegex(OSError, "not a complete pair"):
-                    D._reserve(L, other)
+                    D._reserve(L, other, tj(other))
                 self.assertEqual(issued(f"alone-{which}"), [])
         # a file moved aside after the issuance, before the child consumes: the child sends nothing
         for which in ("auth ledger", "both"):
             with self.subTest(f"after issuance: {which}"):
                 L = self.dir / f"q10-late-{which.replace(' ', '-')}.txt"
                 A = L.with_name(L.name + ".auth")
-                auth = issue(L, f"late-{which}", D._reserve(L, h))
+                auth = issue(L, f"late-{which}", D._reserve(L, h, tj(h)))
                 aside(*((A,) if which == "auth ledger" else (L, A)))
                 if which == "both":
-                    D._reserve(L, other)  # a new pair at the old names
+                    D._reserve(L, other, tj(other))  # a new pair at the old names
                 p = child(auth)
                 self.assertEqual(p.returncode, 3, p.stderr)
                 self.assertIn("nothing sent", p.stderr)
@@ -3089,19 +3125,19 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         # the admitted one issues and is consumed within the bound
         L = self.dir / "q10-full.txt"
         A = L.with_name(L.name + ".auth")
-        with mock.patch.object(D, "LEDGER_MAX_BYTES", len(GEN_LINE) + 170 + 42):
-            g = D._reserve(L, h)
+        with mock.patch.object(D, "LEDGER_MAX_BYTES", len(GEN_LINE) + 170 + 42 + 40):
+            g = D._reserve(L, h, tj(h))
             with self.assertRaisesRegex(OSError, "is full for new dispatches"):
-                D._reserve(L, other)
+                D._reserve(L, other, tj(other))
             aside(L)
             with self.assertRaisesRegex(OSError, "not a complete pair"):
-                D._reserve(L, other)
+                D._reserve(L, other, tj(other))
             os.unlink(L)
             os.rename(L.with_name(L.name + ".old"), L)
             auth = issue(L, "full", g)
             doc = json.loads(auth.read_bytes())
             self.assertIsNone(D._consume(L, g, doc["nonce"], h, D._sha(auth.read_bytes())))
-        self.assertEqual(A.stat().st_size, len(GEN_LINE) + 170 + 42)  # exactly the bound: nothing failed for room
+        self.assertEqual(A.stat().st_size, len(GEN_LINE) + 170 + 42)  # within the bound, its closed record's room kept
 
     def test_q11_two_ledger_pairs_with_their_roles_reversed_do_not_deadlock(self):
         # GPT on 26570ad, 3: two configurations can name the same two files with the ledger and auth ledger roles
@@ -3136,7 +3172,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
 
         def run(name, ledger, h):
             try:
-                box[name] = D._reserve(ledger, h)
+                box[name] = D._reserve(ledger, h, tj(h))
             except OSError as e:
                 box[name] = e
         with mock.patch.object(fcntl, "flock", flock):
@@ -3158,21 +3194,23 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         D = _load(DISPATCH, "grok_dispatch_gpt_265_q12")
         h1 = "1" * 64
         auth_text = f"issued {'a' * 32} {h1} {'b' * 64}\n"
-        cases = {"an issued decision with an extra field": f"{h1} extra\n",
-                 "a reservation recorded twice": f"{h1}\n{h1}\n",
-                 "a line that is not a decision hash": f"{h1}\nnot-a-hash\n",
-                 "an upper-case hash": f"{h1}\n{'C' * 64}\n"}
+        cases = {"an issued decision with an extra field": f"{R(h1)} extra\n",
+                 "a reservation recorded twice": f"{R(h1)}\n{R(h1)}\n",
+                 "a line that is not a decision hash": f"{R(h1)}\nnot-a-hash\n",
+                 "an upper-case hash": f"{R(h1)}\n{'C' * 64} {tj('c' * 64)}\n",
+                 "a reservation without its task id": f"{h1}\n",
+                 "a task id that is not one": f"{h1} -leading-dash\n"}
         for n, (label, primary) in enumerate(cases.items()):
             with self.subTest(label):
                 ledger = self.dir / f"q12-{n}.txt"
                 auth = write_pair(ledger, primary, auth_text)
                 before = (ledger.read_bytes(), auth.read_bytes())
                 with self.assertRaisesRegex(OSError, "has a record this dispatcher did not write"):
-                    D._reserve(ledger, "2" * 64)
+                    D._reserve(ledger, "2" * 64, tj("2" * 64))
                 self.assertEqual((ledger.read_bytes(), auth.read_bytes()), before)
         ok = self.dir / "q12-ok.txt"  # control: the well-formed pair is used
-        write_pair(ok, f"{h1}\n", auth_text)
-        self.assertTrue(D._reserve(ok, "2" * 64))
+        write_pair(ok, f"{R(h1)}\n", auth_text)
+        self.assertTrue(D._reserve(ok, "2" * 64, tj("2" * 64)))
 
     def test_q13_a_consuming_childs_refusal_is_recorded_even_when_its_stderr_fails(self):
         # GPT on 26570ad, 8: the child printed its refusal before recording it; a stderr that raised on that write left
@@ -3253,12 +3291,12 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         sub.mkdir()
         ledger = sub / "ledger.txt"
         with mock.patch.object(os, "fsync", fsync):
-            self.assertTrue(D._reserve(ledger, "a" * 64))
+            self.assertTrue(D._reserve(ledger, "a" * 64, tj("a" * 64)))
         # both generation records, then the directory, then the reservation itself
         self.assertEqual(events, ["file", "file", "dir", "file"])
         events.clear()
         with mock.patch.object(os, "fsync", fsync):
-            self.assertTrue(D._reserve(ledger, "b" * 64))
+            self.assertTrue(D._reserve(ledger, "b" * 64, tj("b" * 64)))
         self.assertEqual(events, ["file"])  # an existing pair: no new names to publish
 
         # GPT on c5e4566, F2: after a failed directory flush the generation records were already there, so a retry
@@ -3275,12 +3313,12 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                 events.clear()
                 with mock.patch.object(os, "fsync", no_dir_flush):
                     with self.assertRaisesRegex(OSError, "Input/output error"):
-                        D._reserve(unflushed, "c" * 64)
+                        D._reserve(unflushed, "c" * 64, tj("c" * 64))
                 self.assertEqual(events, ["file", "file", "dir failed"])  # both records, then the directory again
                 self.assertEqual(reservations(unflushed), [])
         events.clear()
         with mock.patch.object(os, "fsync", fsync):  # the directory flushes again: the first reservation goes in
-            self.assertTrue(D._reserve(unflushed, "c" * 64))
+            self.assertTrue(D._reserve(unflushed, "c" * 64, tj("c" * 64)))
         self.assertEqual(events, ["file", "file", "dir", "file"])
         self.assertEqual(reservations(unflushed), ["c" * 64])
 
@@ -3295,19 +3333,19 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             return real_append(path, line, fd)
         with mock.patch.object(D, "_append_line", append):
             with self.assertRaisesRegex(OSError, "No space left"):
-                D._reserve(half, "d" * 64)
+                D._reserve(half, "d" * 64, tj("d" * 64))
         half_auth = half.with_name(half.name + ".auth")
         self.assertEqual(half.read_bytes(), b"")
         self.assertRegex(half_auth.read_text(), r"\Ageneration [0-9a-f]{32}\n\Z")
         for attempt in range(2):
             with self.assertRaisesRegex(OSError, "not a complete pair.*interrupted start.*hosts/grok/README.md"):
-                D._reserve(half, "d" * 64)
+                D._reserve(half, "d" * 64, tj("d" * 64))
         self.assertEqual(half.read_bytes(), b"")
         readme = (GROK / "README.md").read_text(encoding="utf-8")
         self.assertIn("interrupted start", readme)
         half.unlink()  # the README's recovery
         half_auth.unlink()
-        self.assertTrue(D._reserve(half, "d" * 64))
+        self.assertTrue(D._reserve(half, "d" * 64, tj("d" * 64)))
         self.assertEqual(reservations(half), ["d" * 64])
 
     def test_q17_a_recorded_consumption_survives_a_failing_lock_release(self):
@@ -3322,7 +3360,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         b = json.loads(brief.read_text(encoding="utf-8"))
         args = SimpleNamespace(real_openrouter=False, base_url=self.mock.url, brief=brief, policy=self.policy,
                                decision=decision, ledger=self.ledger, state_dir=self.dir / "q17-state")
-        gen = D._reserve(self.ledger, dec["decision-sha256"])
+        gen = D._reserve(self.ledger, dec["decision-sha256"], dec["task-id"])
         auth = D.issue(args, dec, D.payload_for(b, dec), None, generation=gen)
         real = fcntl.flock
 
@@ -3346,7 +3384,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         from unittest import mock
         D = _load(DISPATCH, "grok_dispatch_gpt_cf4_q18")
         ledger = self.dir / "q18-ledger.txt"
-        write_pair(ledger, "1" * 64 + "\n", "")  # a reservation already in: no directory flush, so two closes only
+        write_pair(ledger, R("1" * 64) + "\n", "")  # a reservation already in: no directory flush, so two closes only
         closed, failed = [], []
         real = os.close
 
@@ -3358,7 +3396,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                 raise OSError(5, "Input/output error")
         with mock.patch.object(os, "close", close):
             with self.assertRaisesRegex(OSError, "Input/output error"):
-                D._reserve(ledger, "a" * 64)
+                D._reserve(ledger, "a" * 64, tj("a" * 64))
         self.assertEqual(len(closed), 2)  # both descriptors closed, and the failed one never again
 
     def test_q19_ledger_lines_are_exactly_the_records_written(self):
@@ -3369,12 +3407,13 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         h1 = "1" * 64
         auth_ok = f"issued {'a' * 32} {h1} {'b' * 64}\n"
         cases = {  # label: (ledger after its generation record, auth ledger after its generation record, file refused)
-            "a blank line in the ledger": (f"{h1}\n\n", auth_ok, "ledger"),
-            "a blank line in the auth ledger": (f"{h1}\n", "\n" + auth_ok, "auth"),
-            "a line of spaces": (f"{h1}\n   \n", auth_ok, "ledger"),
-            "a carriage return": (f"{h1}\r\n", auth_ok, "ledger"),
-            "two spaces inside a record": (f"{h1}\n", auth_ok.replace(" ", "  ", 1), "auth"),
-            "a leading space": (f" {h1}\n", auth_ok, "ledger"),
+            "a blank line in the ledger": (f"{R(h1)}\n\n", auth_ok, "ledger"),
+            "a blank line in the auth ledger": (f"{R(h1)}\n", "\n" + auth_ok, "auth"),
+            "a line of spaces": (f"{R(h1)}\n   \n", auth_ok, "ledger"),
+            "a carriage return": (f"{R(h1)}\r\n", auth_ok, "ledger"),
+            "two spaces inside a record": (f"{R(h1)}\n", auth_ok.replace(" ", "  ", 1), "auth"),
+            "two spaces inside a reservation": (f"{R(h1).replace(' ', '  ')}\n", auth_ok, "ledger"),
+            "a leading space": (f" {R(h1)}\n", auth_ok, "ledger"),
         }
         for n, (label, (primary, auth_text, which)) in enumerate(cases.items()):
             with self.subTest(label):
@@ -3383,11 +3422,11 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                 before = (ledger.read_bytes(), auth.read_bytes())
                 name = (ledger if which == "ledger" else auth).name
                 with self.assertRaisesRegex(OSError, f"ledger {name} has a line this dispatcher did not write"):
-                    D._reserve(ledger, "2" * 64)
+                    D._reserve(ledger, "2" * 64, tj("2" * 64))
                 self.assertEqual((ledger.read_bytes(), auth.read_bytes()), before)
         ok = self.dir / "q19-ok.txt"  # control: the same records, exactly as written, are used
-        write_pair(ok, f"{h1}\n", auth_ok)
-        self.assertTrue(D._reserve(ok, "2" * 64))
+        write_pair(ok, f"{R(h1)}\n", auth_ok)
+        self.assertTrue(D._reserve(ok, "2" * 64, tj("2" * 64)))
 
     def test_q20_the_state_dir_probe_is_removed_whatever_its_close_raises(self):
         # GPT on c5e4566, F6: a delayed EIO from closing the dispatcher's write probe skipped its removal (the
@@ -3450,6 +3489,212 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         self.assertFalse(sd.exists())
         with mock.patch.object(os, "pathconf", lambda p, n: 34, create=True):
             self.assertIsNone(D.supervisor_problem(sd, "general-task", 30))
+
+    # Job identity (owner decision 2026-12-08, after the double-send check of c5e4566): the task id is the job; a job
+    # whose earlier dispatch may have sent is not dispatched again, by a retry or a repair. Counts come from the
+    # loopback server's own log: an exit code cannot show whether a request arrived.
+
+    def drop_server(self, drop_task: str = "general-task"):
+        """(url, posts): a loopback server that logs every POST's metadata to its own file; for drop_task it closes the
+        connection without a status line (the request arrived, its response is lost), for other tasks it answers as
+        the mock does."""
+        import http.server
+        import threading
+        log = self.dir / f"server-{len(list(self.dir.glob('server-*')))}.jsonl"
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                with open(log, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(body["metadata"]) + "\n")
+                if body["metadata"]["task-id"] == drop_task:
+                    self.close_connection = True
+                    return
+                data = json.dumps({"mock": True, "choices": [{"message": {"content": "MOCK reply"}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return (f"http://127.0.0.1:{srv.server_address[1]}",
+                lambda: [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else [])
+
+    def edited_policy(self, name: str, base: Path | None = None) -> Path:
+        """A copy of the policy with its description edited: route, profile and task id stay, the decision hash moves."""
+        pol = json.loads((base or self.policy).read_text(encoding="utf-8"))
+        pol["description"] += f" ({name})"
+        return self.write(f"{name}.json", pol)
+
+    def test_q23_one_job_is_sent_at_most_once_across_a_lost_response_a_retry_and_a_repair(self):
+        url, posts = self.drop_server()
+        brief = self.fix / "brief-general.json"
+        first = self.dir / "q23-first.decision.json"
+        first.write_bytes(self.decision_for(brief).read_bytes())
+        counts, outs = [], []
+        p, st = self.dispatch(brief, first, url=url, state="q23-state")  # the request arrives, its response is lost
+        counts.append(len(posts()))
+        outs.append(p)
+        p, _ = self.dispatch(brief, first, url=url, state="q23-state")  # the retry
+        counts.append(len(posts()))
+        outs.append(p)
+        policy2 = self.edited_policy("q23-policy")  # the repair: the same job under an edited policy
+        second = self.decision_for(brief, policy2)
+        d1, d2 = json.loads(first.read_text()), json.loads(second.read_text())
+        self.assertNotEqual(d1["decision-sha256"], d2["decision-sha256"])  # a new hash: the test is not vacuous
+        same = ("route", "profile", "task-id")
+        self.assertEqual([d1[k] for k in same], [d2[k] for k in same])
+        # the watchdog grants the repair; the dispatcher must refuse it
+        self.assertTrue(json.loads((st / "watchdog-state.json").read_text())["repair_pending"])
+        p, _ = self.dispatch(brief, second, policy=policy2, url=url, state="q23-state")
+        counts.append(len(posts()))
+        outs.append(p)
+        b3 = self.fix / "brief-read-only.json"  # a new job: its own state dir, the same ledger
+        p, _ = self.dispatch(b3, self.decision_for(b3), url=url, state="q23-new-job")
+        counts.append(len(posts()))
+        outs.append(p)
+        self.assertEqual(counts, [1, 1, 1, 2], [o.stdout for o in outs])
+        lost, retry, repair, new_job = outs
+        self.assertNotEqual(lost.returncode, 0)
+        self.assertIn("the outcome is unknown", lost.stdout)  # never reported as not delivered
+        self.assertIn("may have reached the endpoint", lost.stdout)
+        self.assertNotIn("No request sent", lost.stdout)
+        self.assertEqual(retry.returncode, 3, retry.stdout)
+        self.assertIn("was already used (replay refused)", retry.stdout)
+        self.assertEqual(repair.returncode, 3, repair.stdout)
+        self.assertIn("REFUSED: OSError: task general-task was already dispatched", repair.stdout)
+        self.assertIn("its request may have been sent (the outcome is unknown)", repair.stdout)
+        self.assertNotIn(d2["decision-sha256"], self.ledger.read_text())  # refused before the reservation
+        self.assertEqual(new_job.returncode, 0, new_job.stdout + new_job.stderr)
+        self.assertEqual([x["task-id"] for x in posts()], ["general-task", "read-only-task"])
+        self.assertEqual(posts()[0]["holdshort-decision-sha256"], d1["decision-sha256"])
+
+    def test_q24_a_refusal_before_the_send_closes_its_handoff_and_the_repair_sends_once(self):
+        import subprocess
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_c55_q24")
+        brief = self.fix / "brief-general.json"
+        policy = self.edited_policy("q24-policy")  # a copy of its own, edited again during the first attempt
+        first = self.dir / "q24-first.decision.json"
+        first.write_bytes(self.decision_for(brief, policy).read_bytes())
+        st = self.dir / "q24-state"
+        real = D._load
+
+        def load(name, f):
+            m = real(name, f)
+            if f == "route.py":
+                sup = m.supervise
+
+                def supervise(*a, **k):  # the policy changes after the parent verified it: the child must refuse
+                    doc = json.loads(policy.read_text())
+                    doc["description"] += " (edited during the first attempt)"
+                    policy.write_text(json.dumps(doc, indent=2))
+                    return sup(*a, **k)
+                m.supervise = supervise
+            return m
+        args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", self.mock.url,
+                "--ledger", str(self.ledger), "--state-dir", str(st)]
+        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
+        self.assertFalse(t.is_alive())
+        self.assertEqual(rc, 3, out)
+        self.assertIn("REFUSED in the sending child, immediately before the send: brief or policy changed", out)
+        (auth,) = st.glob("dispatch-*/auth.json")
+        nonce = json.loads(auth.read_text())["nonce"]
+        auth_ledger = self.ledger.with_name(self.ledger.name + ".auth")
+        self.assertIn(f"consumed {nonce}\nclosed {nonce}\n", auth_ledger.read_text())  # closed by the refusing child
+        self.assertEqual(self.mock.requests(), [])
+        second = self.decision_for(brief, policy)  # the repair, under the policy as it now is
+        self.assertNotEqual(json.loads(second.read_text())["decision-sha256"],
+                            json.loads(first.read_text())["decision-sha256"])
+        p, _ = self.dispatch(brief, second, policy=policy, state="q24-state")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len(self.mock.requests()), 1)
+        again = subprocess.run([sys.executable, str(DISPATCH), "--send-child", str(auth)], capture_output=True,
+                               text=True, timeout=60)  # the original handoff, after the repair was authorized
+        self.assertEqual(again.returncode, 3, again.stderr)
+        self.assertIn("nothing sent", again.stderr)
+        self.assertEqual(len(self.mock.requests()), 1)
+        self.assertEqual(self.mock.requests()[0]["body"]["metadata"]["holdshort-decision-sha256"],
+                         json.loads(second.read_text())["decision-sha256"])
+
+    @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
+    def test_q25_a_child_killed_after_its_consumption_leaves_the_job_blocked(self):
+        # a child killed after it recorded the consumption, before any close: whether it sent is unknown, so neither
+        # the parent nor anyone else closes the handoff, and no repair is granted; a child killed before its
+        # consumption used nothing: the parent closes the handoff, and the repair sends once
+        import subprocess
+        from unittest import mock
+        script = self.dir / "killed-child.py"
+        script.write_text(f"""import importlib.util, os, signal, sys
+spec = importlib.util.spec_from_file_location("killed_child", {str(DISPATCH)!r})
+d = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(d)
+when = sys.argv.pop(1)
+real = d._consume
+def consume(*a, **k):
+    if when == "before":
+        os.kill(os.getpid(), signal.SIGKILL)
+    r = real(*a, **k)
+    os.kill(os.getpid(), signal.SIGKILL)
+d._consume = consume
+sys.exit(d.main(sys.argv[1:]))
+""")
+        brief = self.fix / "brief-general.json"
+        for when, sends in (("after", 0), ("before", 1)):
+            with self.subTest(killed=when):
+                self.ledger = self.dir / f"q25-{when}-ledger.txt"
+                D = _load(DISPATCH, f"grok_dispatch_c55_q25_{when}")
+                real = D._load
+
+                def load(name, f, when=when):
+                    m = real(name, f)
+                    if f == "route.py":
+                        m.supervise = lambda cmd, *a, **k: subprocess.call([sys.executable, str(script), when,
+                                                                            *cmd[2:]])
+                    return m
+                policy = self.edited_policy(f"q25-{when}-policy")
+                first = self.dir / f"q25-{when}-first.decision.json"
+                first.write_bytes(self.decision_for(brief, policy).read_bytes())
+                st = self.dir / f"q25-{when}-state"
+                args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url",
+                        self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(st)]
+                before = len(self.mock.requests())
+                t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
+                self.assertFalse(t.is_alive())
+                self.assertNotEqual(rc, 0, out)
+                (auth,) = st.glob("dispatch-*/auth.json")
+                nonce = json.loads(auth.read_text())["nonce"]
+                auth_text = self.ledger.with_name(self.ledger.name + ".auth").read_text()
+                if when == "after":
+                    self.assertIn(f"consumed {nonce}\n", auth_text)
+                    self.assertNotIn(f"closed {nonce}", auth_text)
+                    self.assertIn("the outcome is unknown", out)
+                else:
+                    self.assertNotIn(f"consumed {nonce}", auth_text)
+                    self.assertIn(f"closed {nonce}\n", auth_text)  # closed by the parent: nothing was or can be sent
+                    self.assertIn("no child used the authorization, now closed: no request sent", out)
+                second = self.decision_for(brief, self.edited_policy(f"q25-{when}-repair", policy))
+                p, _ = self.dispatch(brief, second, policy=self.dir / f"q25-{when}-repair.json",
+                                     state=f"q25-{when}-state")
+                if when == "after":
+                    self.assertEqual(p.returncode, 3, p.stdout)
+                    self.assertIn("is used by a child that did not close it", p.stdout)
+                else:
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                again = subprocess.run([sys.executable, str(DISPATCH), "--send-child", str(auth)], capture_output=True,
+                                       text=True, timeout=60)  # the first handoff again: never sends
+                self.assertEqual(again.returncode, 3, again.stderr)
+                self.assertEqual(len(self.mock.requests()) - before, sends)
+
+    def test_q26_the_ledgers_task_id_is_the_decisions(self):
+        D = _load(DISPATCH, "grok_dispatch_c55_q26")
+        self.assertEqual(D.TASK_ID.pattern, BR.TASK_ID.pattern)
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch

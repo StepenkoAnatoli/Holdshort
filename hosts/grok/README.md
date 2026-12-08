@@ -211,7 +211,8 @@ supervision. It does not call the xAI API and does not perform live routing.
   --base-url http://127.0.0.1:$(cat port) --ledger ledger.txt --state-dir st`
   — one MOCK request. Refusals print `REFUSED: …`, exit 3, and start no
   process. Replay protection holds at the child boundary, not only in the
-  parent. The parent reserves the decision hash in `--ledger` and then
+  parent. The parent reserves the decision hash, with the decision's task
+  id, in `--ledger` and then
   issues an authorization: a random nonce, the decision hash and the hashes
   of brief, policy and payload, in a fresh private directory (0700; files
   `O_EXCL`, 0600), recorded as issued in `<ledger>.auth`. The child accepts
@@ -234,7 +235,8 @@ supervision. It does not call the xAI API and does not perform live routing.
   Ledger capacity: `--ledger` and `<ledger>.auth` are read in chunks and
   never past 16 MiB, and no append takes either past that. Each reservation
   is a line in `--ledger`; the reservation counts, under both ledger locks,
-  the `issued`/`consumed` lines that earlier reservations will still write,
+  the `issued`/`consumed`/`closed` lines that earlier reservations will still
+  write,
   and a new dispatch is refused before anything is recorded
   (`REFUSED: OSError: ledger … is full for new dispatches`) if its own would
   not then fit. A dispatch once reserved never fails for room; one that never
@@ -256,6 +258,25 @@ supervision. It does not call the xAI API and does not perform live routing.
   empty; this is refused as a half pair. If no file of the pair was moved
   aside, neither holds a record: remove both and dispatch again. If one was
   moved aside, put it back instead.
+- Job identity: a task id is one job, sent at most once per ledger pair. The
+  task id is reserved with the decision hash, under both ledger locks, before
+  anything is issued, so a new decision for the same task (a policy edit
+  gives the same job a new hash) does not make it a new job. A task id is
+  dispatched again (a repair) only when every earlier dispatch of it is known
+  to have sent nothing: its authorization was closed (`closed <nonce>` in
+  `<ledger>.auth`) before any request. The parent closes an authorization no
+  child used once its child has exited; the child that used it closes it
+  when it refuses before sending. Anything else blocks the task id: a
+  reservation never issued, an authorization not yet used or closed (a child
+  may still send it), or one used and not closed. In the last case the
+  request may have reached the endpoint (a lost response, or a child killed
+  after it used the authorization). The parent then reports
+  `Supervised send failed: rc=…; the outcome is unknown …`, never that
+  nothing was sent, and a retry or a repair of that task is refused
+  (`REFUSED: OSError: task … was already dispatched …`), while other task ids
+  carry on. The supervisor (`host_watchdog.py`) still reports one repair
+  remaining after such a failure; the dispatcher refuses it. Reusing a task id
+  for a different job is refused the same way: give a new job a new task id.
 - `python3 tools/test_grok_host.py` — gate attribution per fixture brief,
   Gates 2–5 by policy variants, exactly one mock request for the general task,
   and no request and no process for blocked, tampered, substituted, replayed
