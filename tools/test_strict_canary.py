@@ -924,6 +924,74 @@ class ReviewRound3(unittest.TestCase):
         self.assertEqual(len(self.pages(api)), 1)
 
 
+class GuardsPinned(unittest.TestCase):
+    """Break test of #202 at 78886b4 (H7): with any one of these guards removed
+    the suite stayed green. Each test here fails when its guard is removed."""
+
+    @staticmethod
+    def own_run_rewritten(field: str, value):
+        """A FakeApi that lists the probe's own pre-merge run with one field changed."""
+
+        class Rewritten(FakeApi):
+            def call(self, method, path, body=None):
+                status, payload = super().call(method, path, body)
+                if method == "GET" and path.split("?")[0].endswith(f"/commits/{HEAD1}/check-runs"):
+                    for run in payload["check_runs"]:
+                        if isinstance(run, dict) and run.get("id") == 1001:
+                            run[field] = value
+                return status, payload
+
+        return Rewritten()
+
+    def test_own_id_listed_on_another_head_does_not_count(self):
+        api = self.own_run_rewritten("head_sha", "9" * 40)
+        canary, code, _ = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn("after creating one", canary.failure)
+        self.assertEqual(api.calls_matching("POST", "/pulls"), [])
+
+    def test_own_id_listed_under_another_name_does_not_count(self):
+        api = self.own_run_rewritten("name", "some-other-check")
+        canary, code, _ = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn("after creating one", canary.failure)
+        self.assertEqual(api.calls_matching("POST", "/pulls"), [])
+
+    def test_own_id_listed_as_not_completed_does_not_count(self):
+        # conclusion "success" next to status "in_progress": only a completed run
+        # is a reported check.
+        api = self.own_run_rewritten("status", "in_progress")
+        canary, code, _ = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn("after creating one", canary.failure)
+        self.assertEqual(api.calls_matching("POST", "/pulls"), [])
+
+    def test_bool_polling_arguments_are_refused(self):
+        # bool is an int subclass: True would pass as a 1 s timeout.
+        for timeout, interval in [(True, 1.0), (6.0, True), (False, 1.0)]:
+            with self.subTest(timeout=timeout, interval=interval):
+                self.assertIsNotNone(sc.polling_error(timeout, interval))
+                with self.assertRaises(ValueError):
+                    sc.StrictCanary(FakeApi(), REPO, run_id="t", poll_timeout=timeout, poll_interval=interval)
+
+    def test_branch_seen_at_another_commit_is_not_taken_as_the_new_branch(self):
+        # Before the marker the ref must be seen at the base it was created from;
+        # a ref at some other commit is not the branch this probe just made.
+        class Elsewhere(FakeApi):
+            def call(self, method, path, body=None):
+                status, payload = super().call(method, path, body)
+                if method == "GET" and "/git/ref/heads/" in path and not self.marker_written:
+                    return 200, {"ref": "refs/heads/x", "object": {"sha": "9" * 40}}
+                return status, payload
+
+        api = Elsewhere()
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn("never resolved to the base", canary.failure)
+        self.assertEqual(api.marker_puts, 0)
+        self.assertEqual(clock.sleeps, [1.0] * 6)
+
+
 class DisposableArtifacts(unittest.TestCase):
     def test_marker_lives_under_a_canary_owned_path(self):
         self.assertTrue(sc.MARKER_PATH.startswith("canary/"), sc.MARKER_PATH)
