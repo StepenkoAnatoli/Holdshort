@@ -1090,6 +1090,26 @@ class SupervisorPreflight(unittest.TestCase):
             self.assertTrue(out.is_file())
             self.assertEqual(sorted(p.name for p in d.iterdir() if p.name.endswith(".tmp")), [])
 
+    @unittest.skipIf(__import__("os").name == "nt", "creating a symbolic link needs a privilege on Windows")
+    def test_a_link_at_the_lock_is_refused_and_never_followed(self):
+        # GPT on a723774, F4: _TaskLock opened <state>.lock with O_CREAT through links, so a dangling symbolic link
+        # there made the supervisor (and the dispatch preflight) create its target
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            s = d / "state.json"
+            target = d / "made-through-the-link"
+            os.symlink(target, s.with_name(s.name + ".lock"))
+            lock = wd._TaskLock(s)
+            self.assertEqual(lock.acquire(), wd._TaskLock.FAILED)
+            self.assertIn("link", lock.error)
+            self.assertFalse(os.path.lexists(target))
+            r = run_watchdog(s, "t", "--timeout", "5", cmd=[sys.executable, "-c", "pass"], timeout=30)
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertFalse(os.path.lexists(target))
+            target.write_text("")  # a link to an existing file is refused too
+            self.assertEqual(wd._TaskLock(s).acquire(), wd._TaskLock.FAILED)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

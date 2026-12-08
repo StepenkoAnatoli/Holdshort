@@ -2764,7 +2764,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 
 class GPTReview7da420c(OwnerDecisions46fa979):
     """GPT's reviews of 7da420c (Convos #71: q1, q2), d081534 (Convos #73: q3, q4), 1d5ac28 (Convos #75:
-    q5-q7) and a723774 (Convos #77: q8)."""
+    q5-q7) and a723774 (Convos #77: q8, q9)."""
 
     def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
         self.assertFalse(t.is_alive())
@@ -2986,6 +2986,24 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                                      + ["--state-dir", str(st), "--ledger", str(st / "ledger.txt")])
         self.assertEqual(rc, 0, out)
         self.assertEqual(len(self.mock.requests()), 1)
+
+    def test_q9_a_link_at_the_supervisor_lock_is_refused_and_never_followed(self):
+        # GPT on a723774, F4: the preflight's _TaskLock opened watchdog-state.json.lock with O_CREAT through a link, so
+        # a dangling symbolic link there had its target created and the dispatch went on
+        import os
+        if os.name == "nt":
+            self.skipTest("creating a symbolic link needs a privilege on Windows")
+        D = _load(DISPATCH, "grok_dispatch_gpt_a72_q9")
+        st = self.dir / "q9-st"
+        st.mkdir()
+        target = self.dir / "q9-made-through-the-link"
+        os.symlink(target, st / "watchdog-state.json.lock")
+        brief = self.own_brief("q9")
+        h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
+        t, rc, out = self.run_parent(D, self.dispatch_args(brief) + ["--state-dir", str(st)])
+        self.assert_refused_before_reservation(out, rc, t, h, st, "link")
+        self.assertFalse(os.path.lexists(target))
+        self.assertEqual(self.mock.requests(), [])
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch

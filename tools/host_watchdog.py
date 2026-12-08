@@ -439,7 +439,7 @@ class _TaskLock:
     before it counts as another supervisor's. The descriptor is not inheritable (PEP 446), so a command never holds it.
     The file holds no data and stays in place (removing it would let two supervisors lock two different files). It is
     locked through a read-only descriptor, so a lock file another user created (and cannot be written here) still
-    serves."""
+    serves. It must be a regular file, opened without blocking and never through a link (see acquire)."""
 
     BUSY, OK, FAILED = "busy", "ok", "failed"
     WINDOWS_RETRY_S = 3.0
@@ -453,8 +453,19 @@ class _TaskLock:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             # opened without blocking and checked through its descriptor: a FIFO there must not stall the supervisor
-            # or a dispatcher's preflight (GPT on 1d5ac28, F3)
-            flags = os.O_RDONLY | os.O_CREAT | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+            # or a dispatcher's preflight (GPT on 1d5ac28, F3). Never through a link (GPT on a723774, F4: O_CREAT
+            # through a dangling symbolic link created its target): O_NOFOLLOW where the platform has it, and an lstat
+            # first everywhere, which is the only check on Windows (no O_NOFOLLOW there), refusing a symbolic link or
+            # any reparse point. On Windows a link made between that lstat and the open is still followed.
+            try:
+                st = os.lstat(self.path)
+            except FileNotFoundError:
+                st = None
+            if st is not None and (stat.S_ISLNK(st.st_mode)
+                                   or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise OSError(f"{self.path} is a link; the lock is never taken through one")
+            flags = (os.O_RDONLY | os.O_CREAT | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_BINARY", 0))
             fd = os.open(self.path, flags, 0o666)
             try:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
