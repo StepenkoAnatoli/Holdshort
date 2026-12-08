@@ -608,11 +608,12 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout):
     watchdog's own exit 3 came after the reservation and the issued authorization, under the code that means
     "refused, no process started"). The watchdog's other refusals before it launches are covered too (GPT on
     8a875d0), through its own predicates: a --timeout that is not a finite positive number (timeout_problem, given
-    the value as the watchdog parses it: route.supervise passes str(timeout), read with float(); GPT on 7da420c, F2)
-    and a spent repair allowance with no repair pending (repair_exhausted, at the default allowance route.supervise
-    uses). Its remaining ones cannot arise from what route.supervise passes: an empty --task-id (always
-    "grok-dispatch-<task>"), --allowance, call or cash limits, gate/non-goal/high-risk flags (none passed), no
-    command (always the child).
+    the value as the watchdog parses it: route.supervise passes str(timeout), read with float(); GPT on 7da420c, F2;
+    it also refuses a timeout longer than host_execution.TIMEOUT_MAX_S, the longest wait the executor can make on
+    every platform; GPT on d081534, F1) and a spent repair allowance with no repair pending (repair_exhausted, at the
+    default allowance route.supervise uses). Its remaining ones cannot arise from what route.supervise passes: an
+    empty --task-id (always "grok-dispatch-<task>"), --allowance, call or cash limits, gate/non-goal/high-risk flags
+    (none passed), no command (always the child).
 
     The paths the watchdog creates or replaces before it launches, each checked here (GPT on 7da420c, F1: a random
     sibling was probed while the watchdog writes a fixed one):
@@ -626,11 +627,13 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout):
     - <state>.tmp: save_state's temporary file, by state_write_problem: a regular file or absent (never followed,
       never opened if it is a FIFO or device), opened for writing as save_state opens it but not truncated, and when
       absent created exclusively and removed;
-    - the directory opened read-only, as save_state flushes it on POSIX (state_write_problem).
+    - the directory opened read-only and flushed, as save_state flushes it on POSIX, and <state>.tmp flushed
+      (state_write_problem; GPT on d081534, F2: a directory that opens can still refuse an fsync).
     state_write_problem runs under the lock, as the watchdog saves under it. Not checked, and why: the rename itself
-    (performing it would replace the state); the space a write needs (a full disk can still fail the watchdog's
-    save); the escalation package <state stem>.<status>.json, which the watchdog writes only when it stops a task (the
-    stops it would make before a launch are refused above, and after a launch the send has happened).
+    (performing it would replace the state); the I/O limits of the write itself (a full disk or quota, or an I/O
+    error while it writes or flushes, can still fail the watchdog's save); the escalation package
+    <state stem>.<status>.json, which the watchdog writes only when it stops a task (the stops it would make before a
+    launch are refused above, and after a launch the send has happened).
     The lock is released before the reservation: a dispatch that takes it in between still makes this one's watchdog
     stop, after the reservation, and the paths can change in between. That race remains, as #187's
     supervisor_problem() states for the same check."""

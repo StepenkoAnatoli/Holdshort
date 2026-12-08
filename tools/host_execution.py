@@ -112,6 +112,7 @@ from __future__ import annotations
 import errno
 import json
 import locale
+import math
 import os
 import select
 import signal
@@ -129,6 +130,15 @@ NOTE_EXITSTATUS = 0x04000000  # macOS sys/event.h: with NOTE_EXIT, the exit stat
 TAIL_BYTES = 1 << 20  # per stream; the watchdog keeps at most the last 2000 characters
 CHUNK = 64 * 1024
 GRACE_S = 2.0  # SIGTERM -> SIGKILL, and each later wait for the tree to be gone
+# The longest timeout this executor can wait out on every platform it supports (GPT on d081534: 10**300 passed the
+# watchdog's check, and the wait for it failed after the keeper started). Its waits for a timeout T: on POSIX,
+# select.select on the keeper's reports for at most T plus one grace period (_supervise), and the output threads' join
+# for at most T; on Windows, Popen.wait and the threads' join for at most T, both through WaitForSingleObject, which
+# takes 0 to 0xFFFFFFFE milliseconds (0xFFFFFFFF is INFINITE; CPython's PY_TIMEOUT_MAX for a lock there says the
+# same). Linux's and macOS's waits accept longer ones (tools/test_host_watchdog.py checks each wait at this bound on
+# every platform CI runs). Windows' limit in whole seconds, less a whole grace period so the POSIX wait stays under it
+# too: 4294965 s, about 49.7 days.
+TIMEOUT_MAX_S = 0xFFFFFFFE // 1000 - math.ceil(GRACE_S)
 KEEPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "host_keeper.py")
 
 # the reason suffixes host_watchdog writes after "wall-clock timeout: ...s >= ...s — "

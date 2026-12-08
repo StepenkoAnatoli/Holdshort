@@ -714,7 +714,7 @@ class SupervisorPreflight(unittest.TestCase):
         for bad in (0, -5, 10 ** 400, -(10 ** 400), float("inf"), float("-inf"), float("nan"), None, "30"):
             with self.subTest(bad=bad if not isinstance(bad, int) or abs(bad) < 10 ** 20 else "10**400"):
                 self.assertEqual(wd.timeout_problem(bad), "--timeout must be > 0")
-        for good in (30, 0.5, 10 ** 300, float("1" + "0" * 300)):
+        for good in (30, 0.5):  # 10**300 is finite but longer than the executor can wait: refused, by the next test
             self.assertIsNone(wd.timeout_problem(good))
         r = run_watchdog(Path(tempfile.gettempdir()) / "unused-preflight-state.json", "t",
                          "--timeout", "1" + "0" * 400, cmd=[sys.executable, "-c", "pass"])
@@ -835,6 +835,91 @@ class SupervisorPreflight(unittest.TestCase):
                 else:
                     self.assertIn(expect, p)
                 self.assertTrue(stat.S_ISREG(real_lstat(s).st_mode))
+
+    def test_the_timeout_bound_is_the_longest_wait_the_executor_makes_on_every_platform(self):
+        # GPT on d081534, F1: a finite --timeout such as 10**300 passed the predicate, and the supervisor's wait for it
+        # (select.select on POSIX, after the reservation and the issued authorization) could not represent it
+        import math
+        import select
+        import socket
+        import threading
+        he = wd.host_execution
+        bound = he.TIMEOUT_MAX_S
+        self.assertEqual(bound, 0xFFFFFFFE // 1000 - math.ceil(he.GRACE_S))  # Windows' longest wait less one grace
+        self.assertEqual(bound, 4294965)
+        self.assertIsNone(wd.timeout_problem(bound))  # the bound itself is accepted
+        self.assertIsNone(wd.timeout_problem(30))
+        for over in (math.nextafter(bound, math.inf), bound + 1, 10 ** 300, 1e300):
+            with self.subTest(over=over if over < 1e10 else "10**300"):
+                self.assertIn(f"--timeout must be at most {bound} seconds", wd.timeout_problem(over))
+        # the preflight's verdict for 1e300 against an isolated select, on a local socket pair that is already readable
+        a, b = socket.socketpair()
+        try:
+            b.send(b"x")
+            with self.assertRaises((OverflowError, ValueError, OSError)):
+                select.select([a], [], [], 1e300)
+            # every wait the executor makes for the longest accepted timeout takes it on this platform, without
+            # blocking: select (POSIX, timeout plus one grace period), a finished thread's join (both)
+            self.assertEqual(select.select([a], [], [], bound + he.GRACE_S)[0], [a])
+        finally:
+            a.close()
+            b.close()
+        t = threading.Thread(target=lambda: None)
+        t.start()
+        t.join(bound + he.GRACE_S)
+        self.assertFalse(t.is_alive())
+        if wd.os.name == "nt":  # Popen.wait: WaitForSingleObject in milliseconds, at most 0xFFFFFFFE
+            p = subprocess.Popen([sys.executable, "-c", "pass"])
+            while p.poll() is None:
+                pass
+            p.returncode = None  # make wait() ask Windows again, with the longest timeout
+            self.assertEqual(p.wait(timeout=bound + he.GRACE_S), 0)
+            # beyond the limit the wait is not honoured: for a process still running, a wait of 2**32 milliseconds is
+            # refused (OverflowError) or ends at once (TimeoutExpired: the count wraps), where an honoured one would
+            # block for 49.7 days. CI's Windows runner did not refuse the value (run 48028514355 on 6ec6bbb).
+            live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            box = {}
+
+            def over():
+                try:
+                    live.wait(timeout=4294967.296)
+                    box["r"] = "returned"
+                except Exception as e:  # recorded, asserted below
+                    box["r"] = type(e).__name__
+            th = threading.Thread(target=over, daemon=True)
+            th.start()
+            th.join(15)
+            live.kill()
+            live.wait()
+            self.assertIn(box.get("r"), ("OverflowError", "TimeoutExpired"), "a wait beyond the limit was honoured")
+        r = run_watchdog(Path(tempfile.gettempdir()) / "unused-preflight-state.json", "t",
+                         "--timeout", str(bound + 1), cmd=[sys.executable, "-c", "pass"])
+        self.assertEqual(r.returncode, 3, r.stderr)  # the watchdog refuses it itself, before its lock or state
+        self.assertIn(f"--timeout must be at most {bound} seconds", r.stderr)
+
+    @unittest.skipIf(__import__("os").name == "nt", "save_state flushes the directory on POSIX only")
+    def test_state_write_problem_refuses_a_directory_the_filesystem_cannot_flush(self):
+        # GPT on d081534, F2: opening the directory does not show that it can be flushed; a filesystem that answers a
+        # directory fsync with EINVAL passed the check and failed save_state
+        import errno
+        import os
+        import stat
+        real = os.fsync
+
+        def fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "Invalid argument")
+            return real(fd)
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "watchdog-state.json"
+            with patch.object(wd.os, "fsync", fsync):
+                problem = wd.state_write_problem(s)
+                with self.assertRaises(OSError):
+                    wd.save_state(s, self.STATE)
+            self.assertIsNotNone(problem)
+            self.assertIn("cannot be flushed", problem)
+            s.unlink(missing_ok=True)
+            self.assertIsNone(wd.state_write_problem(s))  # control: the same directory, flushed for real
 
 
 if __name__ == "__main__":
