@@ -2650,6 +2650,75 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual(r["timeout"], ["verified", ""], r)
         self.assertEqual(r["exit"], ["none-left", ""], r)
 
+    @staticmethod
+    def reuse_def(name: str, ns: dict):
+        """The REUSE program's nested function NAME, dedented and defined in NS, so that B3's own /proc readers are
+        tested here without the case around them (GPT's thirty-eighth review: their fixes had no focused test)."""
+        import textwrap
+        lines = REUSE.splitlines()
+        i = next(n for n, line in enumerate(lines) if line.lstrip().startswith(f"def {name}("))
+        indent = len(lines[i]) - len(lines[i].lstrip())
+        j = next((n for n in range(i + 1, len(lines))
+                  if lines[n].strip() and len(lines[n]) - len(lines[n].lstrip()) <= indent), len(lines))
+        exec(textwrap.dedent("\n".join(lines[i:j])), ns)
+        return ns[name]
+
+    @unittest.skipUnless(LINUX, "B3's case reads /proc on Linux; AF_UNIX SOCK_SEQPACKET")
+    def test_b3_reads_each_proc_file_to_its_end(self):
+        # B3's case reads a /proc file to a read of 0 bytes: what a read that would block left is not the whole of it
+        # (GPT's thirty-seventh review), and the bound is in bytes, not in reads, as /proc gives a page or so per read
+        # (the break test of 652c581, H2: 1,024 reads stopped a mount table of 2.3 MB short)
+        import socket
+        import threading
+        read_all = self.reuse_def("read_all", {"os": os, "errno": errno})
+        r, w = os.pipe()
+        os.set_blocking(r, False)
+        os.write(w, b"0123456789")
+        try:
+            with open(r, "rb") as f, self.assertRaises(BlockingIOError):  # its writer is open: no end of file yet
+                read_all(f)
+        finally:
+            os.close(w)
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)  # one record a read, as a seq_file
+        records = [(b"%04d" % i) * 25 for i in range(3000)]  # 3,000 reads of 100 bytes
+
+        def send():
+            with theirs:
+                for record in records:
+                    theirs.send(record)
+        sender = threading.Thread(target=send, daemon=True)
+        sender.start()
+        try:
+            with ours, open(ours.fileno(), "rb", buffering=0, closefd=False) as f:
+                self.assertEqual(read_all(f), b"".join(records))
+        finally:
+            sender.join(10)
+
+    @unittest.skipUnless(LINUX, "B3's case reads /proc on Linux")
+    def test_b3_record_retries_stop_at_the_scans_deadline(self):
+        # A record whose open keeps failing while /proc still lists its pid is opened again after a fresh listing;
+        # past the scans' deadline it is unreadable, with no retry or listing more: a slow listing held one scan until
+        # case()'s 120 s timeout, and B3 ended with an error instead of skipping (GPT's thirty-seventh review)
+        import types
+        listings = []
+
+        def listdir(path):  # a slow listing (very many processes) that still holds pid 7
+            listings.append(path)
+            time.sleep(0.2)
+            return ["7"]
+
+        def refused(path, *args, **kwargs):  # its record's open fails, as one racing an exec can
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", path)
+        ns = {"os": types.SimpleNamespace(listdir=listdir), "time": time, "open": refused}
+        ns["read_all"] = self.reuse_def("read_all", {"os": os, "errno": errno})
+        live_members = self.reuse_def("live_members", ns)
+        start = time.monotonic()
+        found, why = live_members(7, set(), start + 1)
+        self.assertLess(time.monotonic() - start, 5, f"{len(listings)} listings")
+        self.assertEqual(found, [])
+        self.assertIn("/proc could not show processes [7]", why or "")
+        self.assertIn("though /proc still lists it, and the scan's 10 s ran out", why or "")
+
     @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
     def test_b4_linux_a_case_namespace_ends_when_its_launcher_is_killed(self):
         import contextlib
