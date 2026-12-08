@@ -1668,8 +1668,10 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         kill(2) with ESRCH, a member the kill did not reach was seen by the scans, then left the session (setsid), and
         the next scan was empty (the break test of 71dbfc5, H2). If its pid is freed and taken by a new process
         meanwhile, that one counts too, which only keeps the session from being shown empty (fail closed).
-        A descendant that left the session (setsid), which it cannot come back into, is neither reached nor seen: only
-        a PID namespace or a cgroup bounds that.
+        A descendant that left the session (setsid), which it cannot come back into, is neither reached nor seen. A PID
+        namespace or a cgroup bounds that, as would a subreaper made before the child (a descendant whose parent ends is
+        handed to it); this case becomes a subreaper only for the cleanup it checks, once its own children are reaped
+        (the break test of 29e724b, H5: it said "only a PID namespace or a cgroup").
 
         An empty listing shows an empty session only where /proc shows every process of this case's PID namespace:
         /proc's NSpid for this process is its own pid alone (not another namespace's /proc), the proc mount on /proc
