@@ -126,6 +126,12 @@ class FakeResp:
         return False
 
 
+# a blocker in the deadline tests lasts until the test releases it, at most BLOCK_S; the call must return within
+# BOUND_S: far below the blocker, far above any stop of the test process (the coordinator on 26b66c3)
+BLOCK_S = 30.0
+BOUND_S = 10.0
+
+
 class LateByClock:
     """A transport clock the test moves, and an opener that answers "late" by it: the clock stands still (so nothing
     before the send, such as the request-log write, can race it, nor a stopped test process) until the reply is
@@ -3472,13 +3478,28 @@ class GPT15_ReviewOf30c998f(Base):
         OR = load("openrouter.py")
         rec = Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
-        called = []
+        called, release = [], threading.Event()
+        # robust to a stopped test process (the break test stops it for up to 1.5 s): the blocker lasts until the
+        # test releases it (at most BLOCK_S), and the bound is far below that, far above any stop (the coordinator
+        # on 26b66c3)
         t0 = time.monotonic()
-        with self.assertRaises(OR.BudgetError):
-            OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
-                    deadline_at=time.monotonic() + 0.3, recheck=lambda: called.append(1) or time.sleep(3))
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 1.5, f"the recheck held the call {elapsed:.1f} s past its 0.3 s deadline")
+        try:
+            with self.assertRaises(OR.RecheckRefused) as cm:
+                OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
+                        deadline_at=time.monotonic() + 0.3,
+                        recheck=lambda: called.append(1) or release.wait(BLOCK_S))
+            elapsed = time.monotonic() - t0
+        finally:
+            release.set()
+        self.assertLess(elapsed, BOUND_S, f"the recheck held the call {elapsed:.1f} s past its 0.3 s deadline")
+        msg = str(cm.exception)
+        if called == [1]:  # the recheck ran, blocked, and was abandoned at the deadline
+            self.assertIn("the recheck before sending did not finish before the call's deadline", msg)
+        else:  # a stop of the test process carried the call past the deadline first: the recheck never ran
+            self.assertEqual(called, [])
+            self.assertIn("deadline", msg)
+            self.assertNotIn("recheck", msg)
+        self.assertIn("nothing", msg)  # "nothing sent" / "nothing reserved or sent"
         self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
 
     def test_n2_no_recheck_runs_once_the_deadline_has_passed(self):
@@ -3506,17 +3527,26 @@ class GPT15_ReviewOf30c998f(Base):
         OR.ensure_parent(self.spend)
         lock = os.open(str(self.spend) + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(lock, fcntl.LOCK_EX)
-        _th.Timer(3.0, lambda: (fcntl.flock(lock, fcntl.LOCK_UN), os.close(lock))).start()
+        release = _th.Event()
+        holder = _th.Thread(target=lambda: (release.wait(BLOCK_S), fcntl.flock(lock, fcntl.LOCK_UN), os.close(lock)),
+                            daemon=True)
+        holder.start()
         rec = Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
+        # robust to a stopped test process (the break test stops it for up to 1.5 s): the blocker lasts until the
+        # test releases it (at most BLOCK_S), and the bound is far below that, far above any stop (the coordinator
+        # on 26b66c3)
         t0 = time.monotonic()
-        with self.assertRaises(OR.BudgetError):
-            OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
-                    timeout=0.3)
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 1.5, f"waited {elapsed:.1f} s for the ledger lock past a 0.3 s deadline")
+        try:
+            with self.assertRaises(OR.BudgetError):
+                OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
+                        timeout=0.3)
+            elapsed = time.monotonic() - t0
+        finally:
+            release.set()
+            holder.join(BLOCK_S)  # the holder releases before cleanup
+        self.assertLess(elapsed, BOUND_S, f"waited {elapsed:.1f} s for the ledger lock past a 0.3 s deadline")
         self.assertEqual(rec.calls, [])
-        time.sleep(3.0)  # let the holder release before cleanup
 
     def test_n6_a_refusal_after_the_waits_is_a_child_refusal_exit_3(self):
         bp, pp, dp, _ = self.decided()
@@ -3576,22 +3606,31 @@ class GPT16_ReviewOf7587d98(Base):
         OR.CLEANUP_MARGIN_S = 0.3
         rec = Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
-        holder = []
+        holder, release = [], _th.Event()
 
         def recheck():  # another process takes the ledger lock, then the gates fail
             fd = os.open(str(self.spend) + ".lock", os.O_RDWR)
             fcntl.flock(fd, fcntl.LOCK_EX)
-            holder.append(fd)
-            _th.Timer(3.0, lambda: (fcntl.flock(fd, fcntl.LOCK_UN), os.close(fd))).start()
+            t = _th.Thread(target=lambda: (release.wait(BLOCK_S), fcntl.flock(fd, fcntl.LOCK_UN), os.close(fd)),
+                           daemon=True)
+            t.start()
+            holder.append(t)
             return "brief deadline passed"
+        # robust to a stopped test process (the break test stops it for up to 1.5 s): the blocker lasts until the
+        # test releases it (at most BLOCK_S), and the bound is far below that, far above any stop (the coordinator
+        # on 26b66c3)
         t0 = time.monotonic()
-        with self.assertRaises(OR.BudgetError) as cm:
-            self._chat(OR, deadline_at=time.monotonic() + 0.5, recheck=recheck)
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 2.0, f"the release waited {elapsed:.1f} s on the ledger lock")
+        try:
+            with self.assertRaises(OR.BudgetError) as cm:
+                self._chat(OR, deadline_at=time.monotonic() + 0.5, recheck=recheck)
+            elapsed = time.monotonic() - t0
+        finally:
+            release.set()
+            for t in holder:
+                t.join(BLOCK_S)
+        self.assertLess(elapsed, BOUND_S, f"the release waited {elapsed:.1f} s on the ledger lock")
         self.assertEqual(rec.calls, [])
         self.assertIn("stays charged", str(cm.exception))
-        time.sleep(3.0)
         self.assertGreater(OR.spent_micro(self.spend), 0, "fail closed: the unreleased reservation still counts")
 
     def test_r16_1_a_failed_release_is_reported_with_its_call_id(self):
@@ -3632,23 +3671,32 @@ class GPT16_ReviewOf7587d98(Base):
         rec = Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
         real = OR._write_log
-        n = []
+        n, release, done = [], threading.Event(), threading.Event()
 
         def slow(fd, entry):
             n.append(1)
             if len(n) == 1:
-                time.sleep(2.0)
+                release.wait(BLOCK_S)
+                try:
+                    return real(fd, entry)
+                finally:
+                    done.set()
             return real(fd, entry)
         OR._write_log = slow
+        # robust to a stopped test process (the break test stops it for up to 1.5 s): the blocker lasts until the
+        # test releases it (at most BLOCK_S), and the bound is far below that, far above any stop (the coordinator
+        # on 26b66c3)
         t0 = time.monotonic()
         try:
             with self.assertRaises(OR.BudgetError):
                 self._chat(OR, deadline_at=time.monotonic() + 0.3)
+            elapsed = time.monotonic() - t0
         finally:
+            release.set()
+            done.wait(BLOCK_S)  # the abandoned write finishes before cleanup
             OR._write_log = real
-        self.assertLess(time.monotonic() - t0, 1.5, "the pre-send log write held the call past its deadline")
+        self.assertLess(elapsed, BOUND_S, "the pre-send log write held the call past its deadline")
         self.assertEqual(rec.calls, [])
-        time.sleep(2.0)  # let the abandoned write finish before cleanup
         self.assertEqual(OR.spent_micro(self.spend), 0)
 
     def test_r16_2_time_spent_building_the_request_counts(self):
