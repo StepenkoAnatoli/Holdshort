@@ -140,7 +140,7 @@ class Watcher(unittest.TestCase):
             state = Path(td) / "state.json"
             log = Path(td) / "watch.log"
             r = self._run(app, "--once", "--state", str(state), "--log", str(log))
-            blob = r.stdout + r.stderr + state.read_text() + log.read_text()
+            blob = r.stdout + r.stderr + state.read_text(encoding="utf-8") + log.read_text(encoding="utf-8")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("NEW github-pat-fine-grained", r.stdout)
         self.assertIn("NEW anthropic-key", r.stdout)
@@ -304,6 +304,38 @@ class Watcher(unittest.TestCase):
         self.assertIn(hashlib.sha256(FAKE.encode()).hexdigest(), captured)
         self.assertIn("github-pat-fine-grained", captured)
         self.assertNotIn(FAKE, captured, "the notifier must receive a digest, never the value")
+
+    # W12 ------------------------------------------------------------------
+    # An ASCII console (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): the alert line's ellipsis and em dash
+    # raised UnicodeEncodeError out of print() inside emit(), before the log line, the digest's record and the --on-new
+    # notifier. The alert reached none of its channels, and the exception ended the watch, so a later leak went
+    # unseen. PYTHONIOENCODING=ascii gives the child that console in any locale.
+    def test_w12_an_alert_reaches_every_channel_and_the_watch_goes_on_on_an_ascii_console(self):
+        digest = hashlib.sha256(FAKE.encode()).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            app = make_app(Path(td), {"desktop-v2.db": b"x " + FAKE.encode()})
+            capture = Path(td) / "captured.txt"
+            helper = Path(td) / "capture.py"
+            helper.write_text("import os, sys\n"
+                              "open(sys.argv[1], 'a').write(os.environ.get('WATCH_DIGEST', '') + '\\n')\n",
+                              encoding="utf-8")
+            state, log = Path(td) / "s.json", Path(td) / "watch.log"
+            r = self._run(app, "--max-scans", "2", "--poll", "0.05", "--debounce", "0", "--heartbeat", "0.1",
+                          "--verbose", "--state", str(state), "--log", str(log),
+                          "--on-new", f"{sys.executable} {helper} {capture}", env={"PYTHONIOENCODING": "ascii"})
+            captured = capture.read_text(encoding="utf-8") if capture.exists() else ""
+            logged = log.read_text(encoding="utf-8") if log.exists() else ""
+            recorded = json.loads(state.read_text(encoding="utf-8")) if state.exists() else {}
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn(f"NEW github-pat-fine-grained in {app}", r.stdout)
+        self.assertIn(f"sha256={digest[:16]}\\u2026 \\u2014 rotate the value", r.stdout)
+        self.assertIn("scan (startup)", r.stdout)
+        self.assertIn("scan (heartbeat)", r.stdout, "the watch must go on after an alert")
+        self.assertIn(f"sha256={digest[:16]}\u2026 \u2014 rotate the value", logged)  # the log is UTF-8
+        self.assertEqual(captured, digest + "\n")
+        self.assertIn(digest, recorded.get("alerted", {}))
+        self.assertNotIn(FAKE, r.stdout + r.stderr + logged + captured)
 
     # W11 ------------------------------------------------------------------
     def test_w11_scan_policy_is_pure_and_correct(self):

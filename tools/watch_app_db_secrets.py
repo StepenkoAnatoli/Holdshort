@@ -274,6 +274,21 @@ def parse_args(argv: list[str] | None = None):
     return ap.parse_args(argv)
 
 
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.db_dir is not None:
@@ -285,7 +300,9 @@ def main(argv: list[str] | None = None) -> int:
         log = args.log.open("a", encoding="utf-8")
 
     def emit(line: str) -> None:
-        print(line, flush=True)
+        # _say, not print: on an ASCII console an alert's ellipsis and em dash raised out of print() before the log
+        # line, the digest's record and the --on-new notifier, and the exception ended the watch
+        _say(line, flush=True)
         if log is not None:
             log.write(line + "\n")
             log.flush()
