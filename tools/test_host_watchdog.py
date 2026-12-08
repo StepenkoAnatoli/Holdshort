@@ -1220,5 +1220,56 @@ class SupervisorPreflight(unittest.TestCase):
             self.assertEqual(list(Path(td).iterdir()), [])  # the sibling it created is gone
 
 
+    def test_state_write_problem_removes_its_sibling_when_interrupted(self):
+        # GPT on c5e4566, F6: an interruption during the probe sibling's flush skipped both its close and its removal
+        # (they followed the try block); each cleanup is attempted once, and the interruption is what is raised
+        import os
+        for where in ("fsync", "close"):
+            with self.subTest(where), tempfile.TemporaryDirectory() as td:
+                s = Path(td) / "state.json"
+                real_fsync, real_close, real_new = os.fsync, os.close, wd._new_sibling
+                sibling, closed = [], []
+
+                def new_sibling(path):
+                    fd, tmp = real_new(path)
+                    sibling.append(fd)
+                    return fd, tmp
+
+                def fsync(fd):
+                    if where == "fsync" and sibling and fd == sibling[0]:
+                        raise KeyboardInterrupt
+                    return real_fsync(fd)
+
+                def close(fd):
+                    real_close(fd)
+                    if sibling and fd == sibling[0]:
+                        closed.append(fd)
+                        if where == "close":
+                            raise KeyboardInterrupt
+                with patch.object(wd, "_new_sibling", new_sibling), patch.object(wd.os, "fsync", fsync), \
+                        patch.object(wd.os, "close", close):
+                    with self.assertRaises(KeyboardInterrupt):
+                        wd.state_write_problem(s)
+                self.assertEqual(closed, sibling)  # closed once
+                self.assertEqual(list(Path(td).iterdir()), [])  # and removed
+
+    def test_a_save_that_cannot_open_its_sibling_still_removes_it_when_the_close_fails(self):
+        # GPT on c5e4566, F6 (the same pattern in _write_replacing): a failing close skipped the removal
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            real_close = os.close
+
+            def close(fd):
+                real_close(fd)
+                raise OSError(5, "Input/output error")
+
+            def fdopen(*a, **k):
+                raise OSError(24, "Too many open files")
+            with patch.object(wd.os, "fdopen", fdopen), patch.object(wd.os, "close", close):
+                with self.assertRaisesRegex(OSError, "Too many open files"):  # the original error
+                    wd.save_state(s, dict(SupervisorPreflight.STATE))
+            self.assertEqual(list(Path(td).iterdir()), [])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

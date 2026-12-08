@@ -3389,6 +3389,40 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         write_pair(ok, f"{h1}\n", auth_ok)
         self.assertTrue(D._reserve(ok, "2" * 64))
 
+    def test_q20_the_state_dir_probe_is_removed_whatever_its_close_raises(self):
+        # GPT on c5e4566, F6: a delayed EIO from closing the dispatcher's write probe skipped its removal (the
+        # preflight refused and left .dispatch-write-check-* behind); an interruption there must not skip it either
+        import os
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_c55_q20")
+        failures = (("EIO", OSError(5, "Input/output error")), ("interrupt", KeyboardInterrupt()))
+        for n, (label, exc) in enumerate(failures):
+            with self.subTest(label):
+                sd = self.dir / f"q20-state-{n}"
+                sd.mkdir()
+                real_open, real_close, probes = os.open, os.close, {}
+
+                def opener(path, flags, mode=0o777, *a, **k):
+                    fd = real_open(path, flags, mode, *a, **k)
+                    if Path(path).name.startswith(".dispatch-write-check-"):
+                        probes[fd] = path
+                    return fd
+
+                def close(fd):
+                    real_close(fd)  # released, then reported as failed
+                    if probes.pop(fd, None) is not None:
+                        raise exc
+                with mock.patch.object(os, "open", opener), mock.patch.object(os, "close", close):
+                    if isinstance(exc, OSError):
+                        problem = D.supervisor_problem(sd, "general-task", 30)
+                        self.assertIsInstance(problem, str)
+                        self.assertIn("Input/output error", problem)
+                    else:
+                        with self.assertRaises(KeyboardInterrupt):
+                            D.supervisor_problem(sd, "general-task", 30)
+                self.assertEqual(sorted(p.name for p in sd.iterdir()), [])  # the probe is gone, nothing else made
+        self.assertIsNone(D.supervisor_problem(self.dir / "q20-control", "general-task", 30))
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)

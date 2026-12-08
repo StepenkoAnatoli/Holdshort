@@ -265,6 +265,17 @@ SIBLING_PREFIX, SIBLING_HEX, SIBLING_SUFFIX = ".hs-", 16, ".tmp"  # _new_sibling
 NAME_MAX = 255  # bytes in one file name where the directory does not say (ext4, APFS; NTFS: 255 UTF-16 units)
 
 
+def _attempt(step) -> BaseException | None:
+    """Run one cleanup step once: what it raised, or None. Cleanups run in a row through this, each attempted whatever
+    the others raised, and the caller raises what must not be swallowed after all of them (GPT on c5e4566, F6: a close
+    that failed, or an interruption during a flush, skipped the removal after it)."""
+    try:
+        step()
+    except BaseException as e:  # an interruption too: raised by the caller once every cleanup was attempted
+        return e
+    return None
+
+
 def _new_sibling(path: Path) -> tuple[int, Path]:
     """A new file in path's directory, created exclusively (O_EXCL, never through a link) and opened for writing: the
     descriptor and its name. No file that already exists, under any name, is opened (GPT on 1d5ac28, F1: the fixed
@@ -309,9 +320,9 @@ def _write_replacing(path: Path, text: str, *, durable: bool) -> None:
     fd, tmp = _new_sibling(path)
     try:
         f = os.fdopen(fd, "w", encoding="utf-8")
-    except BaseException:
-        os.close(fd)
-        os.unlink(tmp)
+    except BaseException:  # both cleanups attempted, then the original error (GPT on c5e4566, F6)
+        _attempt(lambda: os.close(fd))
+        _attempt(lambda: os.unlink(tmp))
         raise
     try:
         with f:
@@ -368,24 +379,30 @@ def state_write_problem(path: Path) -> str | None:
         fd, tmp = _new_sibling(path)
     except OSError as e:
         return f"a new file cannot be created beside {path} ({e.strerror or e})"
-    unflushed = None
+    unflushed, interrupted = None, None
     try:
-        _narrow_to(fd, path)  # as save_state narrows its sibling to the state's mode (GPT on 26570ad, 4)
-    except OSError as e:
-        unflushed = f"a new file beside {path} cannot be given the state's mode ({e.strerror or e})"
-    else:
         try:
-            os.fsync(fd)
+            _narrow_to(fd, path)  # as save_state narrows its sibling to the state's mode (GPT on 26570ad, 4)
         except OSError as e:
-            unflushed = f"a new file beside {path} cannot be flushed ({e.strerror or e})"
-    try:  # whatever happened above, and never again after an error: the number may belong to another file by then
-        os.close(fd)
-    except OSError as e:  # the removal below is still attempted (GPT on cf46401, 7)
-        unflushed = unflushed or f"a new file beside {path} cannot be closed ({e.strerror or e})"
-    try:
-        os.unlink(tmp)
-    except OSError as e:
-        return f"{tmp} was created by this check and cannot be removed ({e.strerror or e})"
+            unflushed = f"a new file beside {path} cannot be given the state's mode ({e.strerror or e})"
+        else:
+            try:
+                os.fsync(fd)
+            except OSError as e:
+                unflushed = f"a new file beside {path} cannot be flushed ({e.strerror or e})"
+    except BaseException as e:  # an interruption: the close and the removal below still run (GPT on c5e4566, F6)
+        interrupted = e
+    # each attempted once, whatever happened above or to the other: after a close error the number may belong to
+    # another file, and the removal is still attempted (GPT on cf46401, 7)
+    closed = _attempt(lambda: os.close(fd))
+    removed = _attempt(lambda: os.unlink(tmp))
+    for e in (interrupted, closed, removed):  # the first that is not an I/O error is raised, after the cleanups
+        if e is not None and not isinstance(e, OSError):
+            raise e
+    if removed is not None:
+        return f"{tmp} was created by this check and cannot be removed ({removed.strerror or removed})"
+    if closed is not None:
+        unflushed = unflushed or f"a new file beside {path} cannot be closed ({closed.strerror or closed})"
     if unflushed:
         return unflushed
     if os.name != "nt":

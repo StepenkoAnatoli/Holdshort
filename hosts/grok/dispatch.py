@@ -466,6 +466,16 @@ def _auth_ledger(ledger: Path) -> Path:
     return ledger.with_name(ledger.name + ".auth")
 
 
+def _attempt(step):
+    """Run one cleanup step once: what it raised (an interruption too), or None; the caller raises what must not be
+    swallowed after every cleanup was attempted (GPT on c5e4566, F6)."""
+    try:
+        step()
+    except BaseException as exc:
+        return exc
+    return None
+
+
 def _sync_dir(d: Path) -> None:
     """Flush a directory, so names created in it survive a lost machine (POSIX; Windows refuses earlier, at the
     lock)."""
@@ -711,10 +721,20 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout, ledger: Path | No
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         probe = state_dir / f".dispatch-write-check-{secrets.token_hex(8)}"
-        os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600))
-        os.unlink(probe)
+        fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
     except OSError as exc:
         return f"--state-dir {state_dir} is not writable ({exc.strerror or exc}); the supervisor could not keep its state"
+    # the close and the removal each attempted once, whatever the other raised; an interruption is raised after both
+    # (GPT on c5e4566, F6: a close reporting EIO skipped the removal and left the probe behind)
+    closed, removed = _attempt(lambda: os.close(fd)), _attempt(lambda: os.unlink(probe))
+    for exc in (closed, removed):
+        if exc is not None and not isinstance(exc, OSError):
+            raise exc
+    if removed is not None:
+        return f"{probe} was created by this check and cannot be removed ({removed.strerror or removed})"
+    if closed is not None:
+        return (f"--state-dir {state_dir} is not writable ({closed.strerror or closed}); the supervisor could not keep "
+                "its state")
     lock = wd._TaskLock(state_dir / WATCHDOG_STATE)
     got = lock.acquire()
     if got != lock.OK:
