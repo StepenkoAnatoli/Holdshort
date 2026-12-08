@@ -3018,6 +3018,51 @@ class GroupIdReuse(unittest.TestCase):
         self.assertTrue(10 <= at < 10.1, at)
 
     @unittest.skipUnless(LINUX, "B3's case asks waitid on Linux")
+    def test_b3_preflight_child_asks_only_once_its_output_is_shown_closed(self):
+        # The asking child itself (ask_in_child, where fork returns 0): it asks waitid with P_ALL only once stdout and
+        # stderr, case()'s pipes, are closed and shown closed, and ends with status 3 without asking otherwise; a
+        # stdin it cannot close does not stop it. Here its closes, fstat, waitid and exit are the test's own, and a
+        # close can be refused, answered with a made-up EBADF, or answered as made while the descriptor stays open
+        # (GPT's forty-third review: the fake fork returned the parent's answer only, so the child's side was untested)
+        import types
+
+        class Exited(Exception):
+            pass
+
+        def child(how):  # (exit status, the descriptors open at each waitid); HOW: fd -> how its close is answered
+            open_fds, asked = {0, 1, 2}, []
+
+            def close(fd):
+                answer = how.get(fd, "closed")
+                if answer == "closed":
+                    open_fds.discard(fd)
+                elif answer != "left open":  # an errno, the descriptor left open
+                    raise OSError(answer, os.strerror(answer))
+
+            def fstat(fd):
+                if fd not in open_fds:
+                    raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+                return None  # open; what fstat says of it is not read
+
+            def waitid(idtype, ident, options):  # recorded, not asserted: the child swallows what its call raises
+                asked.append((idtype, options, sorted(open_fds)))
+                raise ChildProcessError(errno.ECHILD, "No child processes")
+
+            def _exit(code):
+                raise Exited(code)
+            fake_os = types.SimpleNamespace(fork=lambda: 0, close=close, fstat=fstat, waitid=waitid, _exit=_exit,
+                                            P_ALL=os.P_ALL, WEXITED=os.WEXITED, WNOHANG=os.WNOHANG, WNOWAIT=os.WNOWAIT)
+            with self.assertRaises(Exited) as ended:
+                self.reuse_def("ask_in_child", {"os": fake_os, "errno": errno, "time": time, "signal": signal})()
+            return ended.exception.args[0], asked
+        flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+        self.assertEqual(child({}), (0, [(os.P_ALL, flags, [])]))  # all three closed: it asks, and ends 0
+        self.assertEqual(child({0: errno.EPERM}), (0, [(os.P_ALL, flags, [0])]))  # stdin held: it still asks
+        for fd in (1, 2):
+            for answer in (errno.EPERM, errno.EBADF, "left open"):  # refused, a made-up EBADF, a made-up success
+                self.assertEqual(child({fd: answer}), (3, []), (fd, answer))
+
+    @unittest.skipUnless(LINUX, "B3's case asks waitid on Linux")
     def test_b3_preflight_reaps_up_to_100_ended_children(self):
         # B3's case reaps its own ended children (a startup hook's, say) before it requires "no child" (no_child_left),
         # up to 100, and reads the answer after the last reap: exactly 100 such children leave no child, and 101 are
