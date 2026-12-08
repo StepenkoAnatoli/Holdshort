@@ -303,11 +303,16 @@ opt-in OpenRouter real mode described below.
       refused (exit 2), and the refusal names the marker. To clear it, a
       human reads the marker (it records the workspace path, run id, check,
       command and watchdog state), checks that nothing from that run still
-      runs (for example `pgrep -af <run id>`), then runs
+      runs, then runs
       `run_checks.py --brief B --state-dir S --clear-quarantine`. That
       command takes the workspace lock (so it is refused while any front
       end, watchdog or keeper of a run still holds it), prints the marker,
-      removes it and runs nothing. If the workspace itself is gone, the
+      removes it and runs nothing. It does not look for processes itself:
+      the human's check is the check. The run's processes descend from its
+      `run_checks.py --child` process, whose command line carries the run
+      id (`pgrep -af <run id>` finds that child, not its sandboxed
+      descendants; `ps -ef --forest` shows them under it, and a sandboxed
+      process may outlive it). If the workspace itself is gone, the
       marker can simply be deleted. The state directory and the outcome
       file may not overlap the quarantine directory, and the quarantine
       directory may not be inside the workspace (exit 2).

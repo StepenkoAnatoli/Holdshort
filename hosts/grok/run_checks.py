@@ -563,8 +563,9 @@ def main() -> int:
     ap.add_argument("--outcome-out", type=Path, help="write the spec-v2 §10.3 outcome record (JSON) here")
     ap.add_argument("--decision", type=Path, help="the dispatched decision JSON, to bind the outcome record to it")
     ap.add_argument("--clear-quarantine", action="store_true",
-                    help="remove the workspace's quarantine marker after checking that nothing from the check it names "
-                         "still runs, then exit (no check runs); refused while another invocation holds the workspace")
+                    help="remove the workspace's quarantine marker and exit (no check runs). It does not look for "
+                         "processes: use it only once you have checked that nothing from the run the marker names "
+                         "still runs. Refused while a front end, watchdog or keeper still holds the workspace lock")
     ap.add_argument("--actual-spend", type=float,
                     help="with --outcome-out (required there): the dispatch's settled cost in USD, as dispatch.py "
                          "reported it (0 for the mock)")

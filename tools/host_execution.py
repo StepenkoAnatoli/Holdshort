@@ -1515,10 +1515,13 @@ def run(cmd: list[str], timeout_s: float, *, tail_bytes: int = TAIL_BYTES, grace
     later check; not seen are a reap between the last check and the signal and, without a pidfd (macOS), a later child
     of the calling process that took the reaped keeper's pid (GPT's fifth review of #175).
 
-    hold_fds (POSIX): descriptors the keeper inherits and keeps open until it exits, which is after it has ended or
-    reaped the command's tree; the command never inherits them (the keeper starts it with close_fds). A caller passes a
+    hold_fds (POSIX): descriptors the keeper inherits and keeps open until it exits, which is after its cleanup of the
+    command's tree has run; the command never inherits them (the keeper starts it with close_fds). A caller passes a
     descriptor holding a flock, so the lock lasts as long as the command's tree even if the caller dies (hosts/grok/
-    run_checks.py, GPT on 81c10aa). Windows: ignored; the descriptor stays with the calling process.
+    run_checks.py, GPT on 81c10aa), unless that cleanup could not be verified (a bounded kill that timed out, a
+    not-verified or failed reap): processes may then outlive the keeper and the lock, which the result's cleanup status
+    says (run_checks.py quarantines the workspace then). Windows: ignored; the descriptor stays with the calling
+    process.
     """
     if not WINDOWS:
         return _run_posix(cmd, timeout_s, tail_bytes, grace_s, cleanup_on_exit, hold_fds)
