@@ -42,7 +42,9 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
@@ -164,7 +166,39 @@ def save_baseline(path: Path, digests: dict[str, str], note: str) -> None:
     }
     if note:
         doc["last_update_note"] = note
-    path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    # written beside the baseline and moved over it once complete: a failed write leaves the triage record as it was
+    text = json.dumps(doc, indent=2) + "\n"
+    _replace_atomically(path, lambda fh: fh.write(text))
+
+
+def _replace_atomically(path: Path, write, *, newline: str | None = None) -> None:
+    """Replace path whole or not at all. write(fh) fills a temporary file beside path (the same directory, so
+    os.replace is one rename on one filesystem); it is flushed and fsynced, given path's permission bits (a new file
+    gets the umask's default, as open() would give it), and only then moved over path. On any failure the temporary
+    file is removed and path is left byte for byte as it was, where writing in place had already truncated it. Text
+    is UTF-8, and a lone surrogate is written as its \\udcXX escape (backslashreplace). On Windows os.replace fails
+    while another process holds path open without delete sharing; path is then left as it was and the error raised."""
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with open(fd, "w", encoding="utf-8", errors="backslashreplace", newline=newline) as fh:
+            write(fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+        except FileNotFoundError:
+            umask = os.umask(0)
+            os.umask(umask)
+            mode = 0o666 & ~umask
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def parse_args(argv: list[str] | None = None):

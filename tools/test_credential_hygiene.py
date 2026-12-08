@@ -43,7 +43,10 @@ tools/check_secrets.py itself, and no test ever prints a credential-shaped value
 """
 from __future__ import annotations
 
+import contextlib
+import errno
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -51,6 +54,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 TOOL = REPO / "tools" / "check_credential_hygiene.py"
@@ -125,6 +129,44 @@ def run_cli(tmp: Path, env: dict, *args: str):
         base += ["--store-listing", str(store)]
     return subprocess.run([sys.executable, str(TOOL), *base, *args],
                           capture_output=True, text=True, timeout=120, env=env)
+
+
+@contextlib.contextmanager
+def disk_full_on_write(nth: int = 1, keep: int = 64):
+    """Files open as usual, but the nth text-mode file opened for writing puts down only its first `keep` characters,
+    flushes them and raises ENOSPC: an offline stand-in for a disk that fills part-way through a write."""
+    real_open = io.open
+    opened = [0]
+
+    class Failing:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def write(self, text):
+            self._fh.write(text[:keep])
+            self._fh.flush()
+            raise OSError(errno.ENOSPC, "No space left on device (injected)")
+
+        def __getattr__(self, name):
+            return getattr(self._fh, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._fh.close()
+            return False
+
+    def failing_open(file, mode="r", *args, **kwargs):
+        fh = real_open(file, mode, *args, **kwargs)
+        if any(m in mode for m in "wax") and "b" not in mode:
+            opened[0] += 1
+            if opened[0] == nth:
+                return Failing(fh)
+        return fh
+
+    with mock.patch("builtins.open", failing_open), mock.patch("io.open", failing_open):
+        yield
 
 
 class CredentialHygiene(unittest.TestCase):
@@ -503,6 +545,21 @@ class CredentialHygiene(unittest.TestCase):
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertIn("clean (0 new findings; 1 baselined", again.stdout)
 
+
+    # C22 ------------------------------------------------------------------
+    # GPT review of #203, round 2 (the same in-place write as the live-fill sheet): --update-baseline rewrote the
+    # baseline in place, so a write that failed part-way left a truncated triage record, and every later run then
+    # failed closed on it until it was restored from git. It now goes beside the baseline and replaces it once whole.
+    def test_c22_a_failed_baseline_write_leaves_the_baseline_as_it_was(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "baseline.json"
+            cch.save_baseline(path, {"git:https://example.com": "class=x; triaged"}, "first")
+            before, listing = path.read_bytes(), sorted(os.listdir(td))
+            with disk_full_on_write(), self.assertRaises(OSError):
+                cch.save_baseline(path, {"git:https://example.com": "class=x; triaged", "second": "class=y"}, "second")
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(sorted(os.listdir(td)), listing)
+            self.assertEqual(cch.load_baseline(path), {"git:https://example.com": "class=x; triaged"})
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

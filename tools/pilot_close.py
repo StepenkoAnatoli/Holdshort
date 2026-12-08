@@ -167,17 +167,22 @@ def build_sheet_section(entries, assignments: Optional[Dict[str, dict]],
 
     if action == "generated-skeleton" or filled_lines:
         sheet_path.parent.mkdir(parents=True, exist_ok=True)
-        # backslashreplace, as live_fill_tally writes the sheet: a lone surrogate from the ledger is written as its
-        # \udcXX JSON escape (the sheet reloads to the identical value; a CSV cell shows the escape), real Unicode
-        # stays UTF-8. Strict UTF-8 raised after write_text had truncated the sheet to nothing.
-        sheet_path.write_text(json.dumps(sheet, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
-                              encoding="utf-8", errors="backslashreplace")
+        # Each file is written beside itself and moved over the old one only once complete
+        # (live_fill_tally.replace_atomically), so a failed write leaves the evidence as it was. Its backslashreplace
+        # writes a lone surrogate from the ledger as its \udcXX JSON escape (the sheet reloads to the identical value;
+        # a CSV cell shows the escape); real Unicode stays UTF-8.
+        import live_fill_tally as lft  # noqa: E402
+        text = json.dumps(sheet, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+        lft.replace_atomically(sheet_path, lambda fh: fh.write(text))
         csv_path = sheet_path.with_suffix(".csv")
         import csv as _csv
-        with csv_path.open("w", encoding="utf-8", errors="backslashreplace", newline="") as fh:
+
+        def write_csv(fh) -> None:
             w = _csv.DictWriter(fh, fieldnames=gf.CSV_FIELDS)
             w.writeheader()
             w.writerows(gf.csv_rows(sheet))
+
+        lft.replace_atomically(csv_path, write_csv, newline="")
 
     import live_fill_tally as lft  # noqa: E402
     summary = lft.tally_summary(sheet, prices)

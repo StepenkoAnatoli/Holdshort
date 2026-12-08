@@ -21,7 +21,10 @@ from __future__ import annotations
 import argparse
 import json
 import hashlib
+import os
+import stat
 import sys
+import tempfile
 from pathlib import Path
 from typing import Dict
 
@@ -29,6 +32,36 @@ NOT_MEASURED = "not_measured"
 UNKNOWN_LATENCY = "not_measured_transport_latency"
 MEASURED_REQUIRED = ("ts", "profile_dispatched", "input_tokens", "output_tokens",
                      "cost_usd", "latency_s", "outcome", "task_id")
+
+
+def replace_atomically(path: Path, write, *, newline: str | None = None) -> None:
+    """Replace path whole or not at all. write(fh) fills a temporary file beside path (the same directory, so
+    os.replace is one rename on one filesystem); it is flushed and fsynced, given path's permission bits (a new file
+    gets the umask's default, as open() would give it), and only then moved over path. On any failure the temporary
+    file is removed and path is left byte for byte as it was, where writing in place had already truncated it. Text
+    is UTF-8, and a lone surrogate is written as its \\udcXX escape (backslashreplace). On Windows os.replace fails
+    while another process holds path open without delete sharing; path is then left as it was and the error raised."""
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with open(fd, "w", encoding="utf-8", errors="backslashreplace", newline=newline) as fh:
+            write(fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+        except FileNotFoundError:
+            umask = os.umask(0)
+            os.umask(umask)
+            mode = 0o666 & ~umask
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def load_prices():
@@ -538,11 +571,12 @@ def main(argv=None) -> int:
         amap = json.loads(Path(args.assignments).read_text(encoding="utf-8"))
         findings = import_from_ledger(sheet, entries, amap)
         import_findings = findings
-        # backslashreplace: a lone surrogate (a task id the dispatcher took from an ASCII locale's argv arrives in the
-        # ledger as a \udcXX JSON escape) is written as that same JSON escape, so the sheet reloads to the identical
-        # value; real Unicode stays UTF-8. Strict UTF-8 raised after write_text had truncated the sheet to nothing.
-        sheet_p.write_text(json.dumps(sheet, indent=2, ensure_ascii=False, sort_keys=True) + chr(10),
-                           encoding="utf-8", errors="backslashreplace", newline=chr(10))
+        # replace_atomically: written beside the sheet and moved over it only once complete, so a failed write leaves
+        # the evidence as it was. Its backslashreplace writes a lone surrogate (a task id the dispatcher took from an
+        # ASCII locale's argv arrives in the ledger as a \udcXX JSON escape) as that same JSON escape, so the sheet
+        # reloads to the identical value; real Unicode stays UTF-8.
+        text = json.dumps(sheet, indent=2, ensure_ascii=False, sort_keys=True) + chr(10)
+        replace_atomically(sheet_p, lambda fh: fh.write(text), newline=chr(10))
         if findings:
             print("live_fill_tally --import: FINDINGS (re-derivable, nothing silently dropped):",
                   file=__import__("sys").stderr)
