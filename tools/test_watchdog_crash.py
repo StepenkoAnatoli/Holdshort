@@ -2159,27 +2159,31 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         # ended held case() to its 120 s timeout. It is given LIMIT seconds to end, then SIGKILL and LIMIT seconds more
         # to be seen ended; a refused kill, or one not seen to take effect, is reported, and the asker may run on
         # (GPT's forty-first review: the kill's refusal ended the case, and the wait after it had no bound)
-        # A close of stdout or stderr refused for any reason but EBADF (already closed) ends the asker with status 3
-        # before it asks: kept, the descriptor was case()'s pipe, and under a policy that also refused the kill, the
-        # asker held case() to its 120 s timeout (GPT's forty-second review). Stdin is not one of case()'s pipes (case()
-        # captures stdout and stderr only), so a refused close of it does not stop the asker: it did, and a usable
-        # preflight skipped (GPT's forty-third review)
+        # Stdout and stderr, case()'s pipes, are each closed and then shown closed (fstat answers EBADF), or the asker
+        # ends with status 3 before it asks: kept, the descriptor was case()'s pipe, and under a policy that also
+        # refused the kill, the asker held case() to its 120 s timeout (GPT's forty-second review). Any error of the
+        # close counts, EBADF too: case() gives the case both, so neither was closed before, and a policy can answer a
+        # close with EBADF, or with 0, and leave the descriptor open (GPT's forty-third review). Stdin is not one of
+        # case()'s pipes (case() captures stdout and stderr only), so a refused close of it does not stop the asker: it
+        # did, and a usable preflight skipped (GPT's forty-third review)
         asker = os.fork()
         if asker == 0:  # asks, and ends whatever the answer; only how it ends counts
-            code = 0
+            code = 3  # until stdout and stderr are shown closed
             try:
                 try:
                     os.close(0)
                 except OSError:  # held, it holds nothing case() waits on
                     pass
                 for fd in (1, 2):
+                    os.close(fd)  # an error, EBADF too, ends the asker with status 3
                     try:
-                        os.close(fd)
+                        os.fstat(fd)
                     except OSError as e:
-                        if e.errno != errno.EBADF:
-                            code = 3
-                            break
+                        if e.errno == errno.EBADF:  # shown closed
+                            continue
+                    break  # still open after a close answered as made, or not shown closed: status 3
                 else:
+                    code = 0
                     os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
             except BaseException:
                 pass
