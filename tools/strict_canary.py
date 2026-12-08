@@ -65,8 +65,9 @@ Exit status
 1  the probe ran and the verdict is not PASS: a refusal with an unexpected
    status, a state that never becomes `behind`, a merge that succeeds, or a
    cleanup that fails. An inconclusive canary must never read as a passing one.
-2  misconfiguration — no token at all, or a --timeout or --poll-interval that is
-   not finite and positive (it could not bound a wait). Nothing is called.
+2  misconfiguration — no token at all, a --timeout or --poll-interval that is
+   not finite and positive (it could not bound a wait), or a GITHUB_RUN_ID or
+   GITHUB_RUN_ATTEMPT that is not a positive integer. Nothing is called.
 3  the environment refuses a step the probe needs (token scopes, or a repository
    policy such as `can_approve_pull_request_reviews=false`, which blocks
    `GITHUB_TOKEN` from opening pull requests even with `pull-requests: write`).
@@ -182,11 +183,34 @@ def _check_runs(payload) -> list[dict]:
     return [run for run in runs if isinstance(run, dict)]
 
 
+def default_run_id(environ=os.environ) -> str:
+    """The label for this run's throwaway branch and pull request.
+
+    In Actions it is `<GITHUB_RUN_ID>-<GITHUB_RUN_ATTEMPT>`, so a re-run attempt
+    of the same workflow run gets its own branch and a branch an earlier attempt
+    left behind cannot make it fail with 422 (owner decision on break-test H6,
+    2026-12-08). Both must be positive integers in ASCII digits; anything else
+    raises ValueError (the CLI exits 2). A missing or empty GITHUB_RUN_ATTEMPT
+    is attempt 1 (a local run that sets only the run id; Actions sets both).
+    Without GITHUB_RUN_ID the label is the UTC time to the second, and
+    GITHUB_RUN_ATTEMPT is not used."""
+    run_id = environ.get("GITHUB_RUN_ID")
+    if not run_id:
+        return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    attempt = environ.get("GITHUB_RUN_ATTEMPT") or "1"
+    for name, value in (("GITHUB_RUN_ID", run_id), ("GITHUB_RUN_ATTEMPT", attempt)):
+        if not (value.isascii() and value.isdigit() and int(value) > 0):
+            raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return f"{run_id}-{attempt}"
+
+
 def polling_error(poll_timeout, poll_interval) -> str | None:
     """Why these polling arguments cannot bound a wait, or None. Every wait
     ends at a deadline of now + poll_timeout, so both must be finite and
     positive: an infinite or NaN timeout never reaches its deadline, and a zero
-    or negative interval spins."""
+    or negative interval spins. No floor or ceiling is imposed beyond that: a
+    very small interval or a very large timeout is the operator's choice
+    (owner decision on break-test H5, 2026-12-08)."""
     for name, value in (("timeout", poll_timeout), ("poll interval", poll_interval)):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return f"the {name} must be a number, got {value!r}"
@@ -294,9 +318,7 @@ class StrictCanary:
             raise ValueError(problem)
         self.api = api
         self.repo = repo
-        self.run_id = run_id or os.environ.get("GITHUB_RUN_ID") or time.strftime(
-            "%Y%m%dT%H%M%SZ", time.gmtime()
-        )
+        self.run_id = run_id or default_run_id()
         self.branch = f"canary/strict-probe-{self.run_id}"
         self.poll_timeout = poll_timeout
         self.poll_interval = poll_interval
@@ -824,14 +846,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Self-prove the strict-mode stale-base refusal.")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", DEFAULT_REPO),
                         help="owner/name (default: $GITHUB_REPOSITORY or the canonical repo)")
-    parser.add_argument("--run-id", default=None, help="label for the throwaway branch/PR")
+    parser.add_argument("--run-id", default=None,
+                        help="label for the throwaway branch/PR (default: "
+                             "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT, or the UTC time outside Actions)")
     parser.add_argument("--timeout", type=float, default=240.0,
                         help="seconds to wait at each poll: the new branch, the marker commit on it, "
                              "a synthetic check run to be listed, a mergeable_state transition, or the "
                              "refreshed head. A request in flight at the deadline is not cut short; "
                              "the client's 30 s socket timeout applies to each blocking operation of "
                              "a request (the connect, each read), not to the request as a whole")
-    parser.add_argument("--poll-interval", type=float, default=5.0)
+    parser.add_argument("--poll-interval", type=float, default=5.0,
+                        help="seconds between polls. --timeout and --poll-interval must be finite "
+                             "and positive; no other floor or ceiling is imposed (owner decision)")
     parser.add_argument("--api-root", default=API_ROOT, help="for tests/GHES")
     args = parser.parse_args(argv)
 
@@ -839,6 +865,13 @@ def main(argv: list[str] | None = None) -> int:
     if problem:
         print(f"strict-canary: {problem} — refusing to start", file=sys.stderr)
         return 2
+    run_id = args.run_id
+    if run_id is None:
+        try:
+            run_id = default_run_id()
+        except ValueError as exc:
+            print(f"strict-canary: {exc} — refusing to start", file=sys.stderr)
+            return 2
 
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if not token:
@@ -848,7 +881,7 @@ def main(argv: list[str] | None = None) -> int:
     canary = StrictCanary(
         GitHub(token, api_root=args.api_root),
         args.repo,
-        run_id=args.run_id,
+        run_id=run_id,
         poll_timeout=args.timeout,
         poll_interval=args.poll_interval,
     )

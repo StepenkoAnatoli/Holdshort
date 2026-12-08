@@ -102,6 +102,7 @@ class FakeApi:
         branch_lag: int | None = 0,
         listing_filler: int = 0,
         lose_response: dict | None = None,
+        existing_refs: tuple[str, ...] = (),
     ):
         self.calls: list[tuple[str, str, dict | None]] = []
         self.merge_status = merge_status
@@ -154,6 +155,8 @@ class FakeApi:
         # raises TransportError without creating anything.
         self.lose_response = dict(lose_response or {})
         self.ref_exists = False
+        # Refs left behind by an earlier run: creating one again answers 422.
+        self.existing_refs = set(existing_refs)
         self.ref_sha_override: str | None = None  # what an existing ref points at, if not BASE
         self.pr_opened = False
         self.pr_title_override: str | None = None
@@ -187,6 +190,8 @@ class FakeApi:
             lost = self.lose_response.get("refs")
             if lost == "before":
                 raise sc.TransportError("POST git/refs: TimeoutError: timed out")
+            if (body or {}).get("ref") in self.existing_refs:
+                return 422, {"message": "Reference already exists"}
             if self.create_ref_status >= 300:
                 return self.create_ref_status, {"message": "Resource not accessible by integration"}
             self.ref_exists = True
@@ -1120,6 +1125,104 @@ class LostCreateResponse(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(api.calls_matching("GET", "/git/ref/heads/"), [])
         self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+
+
+class RunAttemptInBranchName(unittest.TestCase):
+    """Owner decision on break-test H6 (2026-12-08): a re-run attempt of the same
+    workflow run gets its own throwaway branch,
+    canary/strict-probe-<GITHUB_RUN_ID>-<GITHUB_RUN_ATTEMPT>, so a branch an
+    earlier attempt left behind cannot make the next attempt fail with 422."""
+
+    @staticmethod
+    def env(run_id=None, attempt=None):
+        import os
+        from unittest import mock
+
+        values = {k: v for k, v in (("GITHUB_RUN_ID", run_id), ("GITHUB_RUN_ATTEMPT", attempt)) if v is not None}
+        patcher = mock.patch.dict(os.environ, values)
+        patcher.start()
+        for key, value in (("GITHUB_RUN_ID", run_id), ("GITHUB_RUN_ATTEMPT", attempt)):
+            if value is None:
+                os.environ.pop(key, None)
+        return patcher
+
+    def canary_in(self, api=None, **env):
+        patcher = self.env(**env)
+        self.addCleanup(patcher.stop)
+        return sc.StrictCanary(api or FakeApi(), REPO, poll_timeout=6.0, poll_interval=1.0,
+                               sleep=lambda _s: None, monotonic=Clock())
+
+    def test_two_attempts_of_one_run_get_distinct_branches(self):
+        first = self.canary_in(run_id="123", attempt="1").branch
+        second = self.canary_in(run_id="123", attempt="2").branch
+        self.assertNotEqual(first, second)
+        self.assertEqual(second, "canary/strict-probe-123-2")
+
+    def test_a_branch_left_by_attempt_one_does_not_fail_attempt_two(self):
+        leftover = self.canary_in(run_id="123", attempt="1").branch
+        api = FakeApi(existing_refs=(f"refs/heads/{leftover}",))
+        canary = self.canary_in(api, run_id="123", attempt="2")
+        code = canary.run()
+        self.assertEqual(code, 0, canary.failure)
+        created = [c[2]["ref"] for c in api.calls_matching("POST", "/git/refs")]
+        self.assertEqual(created, ["refs/heads/canary/strict-probe-123-2"])
+        deleted = [c[1] for c in api.calls_matching("DELETE", "/git/refs/heads/")]
+        self.assertEqual(deleted, [f"/repos/{REPO}/git/refs/heads/canary/strict-probe-123-2"])
+        opened = api.calls_matching("POST", "/pulls")[0][2]
+        self.assertEqual(opened["head"], "canary/strict-probe-123-2")
+
+    def test_lost_create_reconcile_uses_the_attempt_branch(self):
+        api = FakeApi(lose_response={"refs": "transport", "pulls": "transport"})
+        canary = self.canary_in(api, run_id="123", attempt="2")
+        canary.run()
+        reads = [c[1] for c in api.calls_matching("GET", "/git/ref/heads/")]
+        self.assertTrue(reads and all(r.endswith("/canary/strict-probe-123-2") for r in reads), reads)
+        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/canary/strict-probe-123-2")), 1)
+
+    def test_lost_pr_reconcile_looks_up_the_attempt_branch(self):
+        api = FakeApi(lose_response={"pulls": "transport"})
+        canary = self.canary_in(api, run_id="123", attempt="2")
+        canary.run()
+        lookup = [c[1] for c in api.calls_matching("GET", "/pulls?")]
+        self.assertEqual(len(lookup), 1)
+        self.assertIn("head=o:canary/strict-probe-123-2&", lookup[0])
+        self.assertEqual(len(api.calls_matching("PATCH", "/pulls/99")), 1)
+
+    def test_a_run_id_without_an_attempt_is_attempt_one(self):
+        # A local run that sets only GITHUB_RUN_ID (Actions always sets both).
+        self.assertEqual(self.canary_in(run_id="123").branch, "canary/strict-probe-123-1")
+        self.assertEqual(self.canary_in(run_id="123", attempt="").branch, "canary/strict-probe-123-1")
+
+    def test_invalid_run_id_or_attempt_is_refused_before_any_call(self):
+        for run_id, attempt in [("abc", "1"), ("0", "1"), ("-5", "1"), ("1.5", "1"), ("１２", "1"),
+                                ("123", "0"), ("123", "x"), ("123", "-2"), ("123", " 2")]:
+            with self.subTest(run_id=run_id, attempt=attempt):
+                api = FakeApi()
+                with self.assertRaises(ValueError):
+                    self.canary_in(api, run_id=run_id, attempt=attempt)
+                self.assertEqual(api.calls, [])
+
+    def test_cli_refuses_an_invalid_attempt_with_exit_2(self):
+        import contextlib
+        import os
+        from unittest import mock
+
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "dummy", "GITHUB_RUN_ID": "123",
+                                          "GITHUB_RUN_ATTEMPT": "zero"}), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = sc.main(["--repo", REPO, "--api-root", "http://127.0.0.1:9"])
+        self.assertEqual(code, 2)
+        self.assertIn("GITHUB_RUN_ATTEMPT", err.getvalue())
+
+    def test_an_explicit_run_id_is_used_as_given(self):
+        patcher = self.env(run_id="123", attempt="2")
+        self.addCleanup(patcher.stop)
+        self.assertEqual(sc.StrictCanary(FakeApi(), REPO, run_id="manual").branch, "canary/strict-probe-manual")
+
+    def test_without_a_run_id_the_attempt_is_not_used(self):
+        branch = self.canary_in(attempt="2").branch
+        self.assertRegex(branch, r"^canary/strict-probe-\d{8}T\d{6}Z$")
 
 
 class DisposableArtifacts(unittest.TestCase):
