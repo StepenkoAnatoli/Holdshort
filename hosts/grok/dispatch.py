@@ -72,6 +72,13 @@ HEX64 = re.compile(r"[0-9a-f]{64}")
 # new one only if the auth ledger plus all of that plus its own lines stays within LEDGER_MAX_BYTES. An auth
 # ledger with a record that matches nothing in the ledger is refused. So a dispatch once reserved never fails for room. A reservation that never completes
 # (refused or interrupted after the reservation) keeps its claim: capacity is lost, never overcommitted.
+# The two files are one pair, bound by a generation (GPT on 26570ad and cf46401: rotating either file between a
+# reservation and its issuance let a decision be issued twice, or the auth ledger be overbooked): a new pair's files
+# both begin with the same "generation <32 hex>" record, written with the files and their directory flushed. A
+# reservation is admitted under that generation, and its issuance and consumption require the pair to still hold it,
+# under both locks. Files of two generations, or one file without its partner, are refused (nothing reserved, issued
+# or sent): a ledger is started afresh by moving both files aside together.
+GENERATION_LINE_BYTES = len("generation ") + 32 + 1
 ISSUED_LINE_BYTES = len("issued ") + 32 + 1 + 64 + 1 + 64 + 1  # nonce, decision hash, auth hash, newline
 CONSUMED_LINE_BYTES = len("consumed ") + 32 + 1
 RESPONSE_MAX_BYTES = 1024 * 1024
@@ -436,66 +443,104 @@ def _auth_ledger(ledger: Path) -> Path:
     return ledger.with_name(ledger.name + ".auth")
 
 
-def _reserve(path: Path, h: str) -> bool:
-    """Atomically check and record the decision hash. False when it was already used. Under both writer locks (taken
-    together by _flocked, in (device, inode) order) it counts what earlier
-    reservations still owe the auth ledger (see Capacity above) and refuses (OSError) before recording anything
-    when this dispatch would not fit: a full ledger refuses here, never after the hash is reserved or the child
-    started."""
-    with _flocked(path, _auth_ledger(path)) as (ledger_fd, auth_fd):
-        # Read the auth ledger first: which decisions were issued (by nonce), and which nonces were consumed. Every
-        # record must be one this dispatcher writes, in the order it writes them; anything else means the auth
-        # ledger is not this ledger's, and the accounting below could not hold (break test of 46fa979: counts over
-        # whole files let a rotated ledger's old issued lines hide a new reservation's debt). Memory is bounded by
-        # the auth ledger's 16 MiB: at most one set entry per 42-byte record.
-        issued, consumed, issued_decisions = {}, set(), set()
+def _sync_dir(d: Path) -> None:
+    """Flush a directory, so names created in it survive a lost machine (POSIX; Windows refuses earlier, at the
+    lock)."""
+    fd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
-        def auth_entry(parts):
-            # one issuance per reservation: a second issued record for the same decision, under another nonce, is
-            # one this dispatcher never writes (issue() runs once per reservation; GPT on 8a875d0)
-            if (len(parts) == 4 and parts[0] == "issued" and HEX32.fullmatch(parts[1]) and HEX64.fullmatch(parts[2])
-                    and HEX64.fullmatch(parts[3]) and parts[1] not in issued and parts[2] not in issued_decisions):
-                issued[parts[1]] = parts[2]
-                issued_decisions.add(parts[2])
-            elif len(parts) == 2 and parts[0] == "consumed" and parts[1] in issued and parts[1] not in consumed:
-                consumed.add(parts[1])
-            else:
-                raise OSError(f"auth ledger {_auth_ledger(path).name} has a record this dispatcher did not write "
-                              f"(or wrote twice): {' '.join(parts)[:80]!r}; refusing")
-        auth_size = _ledger_scan(_auth_ledger(path), auth_entry, terminated=True, fd=auth_fd)
-        issued_for = set(issued.values())
-        found, matched, unissued, reserved = [], set(), [0], set()
 
-        def ledger_entry(parts):
-            # one decision hash per line, each reserved once: the only records this dispatcher writes here. Anything
-            # else is not evidence of a reservation (GPT on 26570ad, 7: "<issued hash> <extra>" matched an issuance,
-            # and a hash recorded twice counted as more debt). Memory: one set entry per 65-byte line of the 16 MiB
-            # ledger at most.
-            if len(parts) != 1 or not HEX64.fullmatch(parts[0]) or parts[0] in reserved:
-                raise OSError(f"ledger {path.name} has a record this dispatcher did not write (or wrote twice): "
-                              f"{' '.join(parts)[:80]!r}; refusing")
-            reserved.add(parts[0])
-            if parts[0] == h:
-                found.append(True)
-            if parts[0] in issued_for:
-                matched.add(parts[0])
-            else:  # reserved, not issued yet: it may still owe both lines
-                unissued[0] += 1
-        size = _ledger_scan(path, ledger_entry, terminated=True, fd=ledger_fd)
-        if found:
+def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
+    """Read the ledger pair through the descriptors _flocked() holds, strictly: None for a new pair (both files empty),
+    else a namespace (generation, reserved, issued, consumed, ledger_size, auth_size). Both files must begin with the
+    same "generation <32 hex>" record (see Capacity); after it the ledger holds one 64-hex decision hash per line, each
+    reserved once, and the auth ledger only the records this dispatcher writes, in order: "issued <32 hex nonce> <64 hex
+    decision> <64 hex auth.json sha256>" (a new nonce, a decision not issued before) and "consumed <nonce>" (an issued,
+    unconsumed nonce). Every issued decision must be reserved in the ledger. Anything else is an OSError: the pair is
+    not one this dispatcher wrote, and nothing below could hold. Memory: one set entry per line of the 16 MiB files."""
+    auth_path = _auth_ledger(path)
+    issued, consumed, issued_decisions, reserved = {}, set(), set(), set()
+    agen, lgen = [], []
+
+    def generation(name, parts, box):
+        if box:
             return False
-        if matched != issued_for:
-            raise OSError(f"auth ledger {_auth_ledger(path).name} records issues for decisions that are not reserved "
-                          f"in {path.name} (was the ledger replaced without its .auth?); refusing")
-        owed = (unissued[0] * (ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES)
-                + (len(issued) - len(consumed)) * CONSUMED_LINE_BYTES)
-        if size + len(h) + 1 > LEDGER_MAX_BYTES or \
-                auth_size + owed + ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES > LEDGER_MAX_BYTES:
-            raise OSError(f"ledger {path.name} is full for new dispatches (ledger {size} bytes; auth ledger {auth_size} "
-                          f"bytes plus {owed} owed to earlier reservations; the bound is {LEDGER_MAX_BYTES}): start "
-                          f"a new ledger file")
+        if len(parts) == 2 and parts[0] == "generation" and HEX32.fullmatch(parts[1]):
+            box.append(parts[1])
+            return True
+        raise OSError(f"ledger {name} does not begin with its pair's generation record: {' '.join(parts)[:80]!r}; "
+                      "refusing")
+
+    def auth_entry(parts):
+        if generation(auth_path.name, parts, agen):
+            return
+        if (len(parts) == 4 and parts[0] == "issued" and HEX32.fullmatch(parts[1]) and HEX64.fullmatch(parts[2])
+                and HEX64.fullmatch(parts[3]) and parts[1] not in issued and parts[2] not in issued_decisions):
+            issued[parts[1]] = (parts[2], parts[3])
+            issued_decisions.add(parts[2])
+        elif len(parts) == 2 and parts[0] == "consumed" and parts[1] in issued and parts[1] not in consumed:
+            consumed.add(parts[1])
+        else:
+            raise OSError(f"auth ledger {auth_path.name} has a record this dispatcher did not write (or wrote twice): "
+                          f"{' '.join(parts)[:80]!r}; refusing")
+
+    def ledger_entry(parts):
+        # one decision hash per line, each reserved once (GPT on 26570ad, 7)
+        if generation(path.name, parts, lgen):
+            return
+        if len(parts) != 1 or not HEX64.fullmatch(parts[0]) or parts[0] in reserved:
+            raise OSError(f"ledger {path.name} has a record this dispatcher did not write (or wrote twice): "
+                          f"{' '.join(parts)[:80]!r}; refusing")
+        reserved.add(parts[0])
+    auth_size = _ledger_scan(auth_path, auth_entry, terminated=True, fd=auth_fd)
+    ledger_size = _ledger_scan(path, ledger_entry, terminated=True, fd=ledger_fd)
+    if not ledger_size and not auth_size:
+        return None
+    if not lgen or not agen:
+        raise OSError(f"ledger {path.name} and {auth_path.name} are not a complete pair (one has no generation "
+                      "record): the two files are created, kept and moved aside together; refusing")
+    if lgen[0] != agen[0]:
+        raise OSError(f"ledger {path.name} and {auth_path.name} are not one pair (their generations differ): the two "
+                      "files are created, kept and moved aside together; refusing")
+    if not issued_decisions <= reserved:
+        raise OSError(f"auth ledger {auth_path.name} records issues for decisions that are not reserved in {path.name} "
+                      "(was the ledger replaced without its .auth?); refusing")
+    return types.SimpleNamespace(generation=lgen[0], reserved=reserved, issued=issued, consumed=consumed,
+                                 ledger_size=ledger_size, auth_size=auth_size)
+
+
+def _reserve(path: Path, h: str):
+    """Atomically check and record the decision hash: the pair's generation (a str), or None when the decision was
+    already used. Under both writer locks (taken together by _flocked, in (device, inode) order) it reads the pair
+    (_read_pair; a new pair is created: both files begin with one new generation record, flushed with their
+    directory, GPT on cf46401, 4), counts what earlier reservations still owe the auth ledger (see Capacity) and
+    refuses (OSError) before recording anything when this dispatch would not fit: a full ledger refuses here, never
+    after the hash is reserved or the child started. The generation returned is the one the issuance must find."""
+    auth_path = _auth_ledger(path)
+    with _flocked(path, auth_path) as (ledger_fd, auth_fd):
+        pair = _read_pair(path, ledger_fd, auth_fd)
+        if pair is None:
+            gen = secrets.token_hex(16)
+            _append_line(auth_path, f"generation {gen}", auth_fd)
+            _append_line(path, f"generation {gen}", ledger_fd)
+            _sync_dir(path.parent)
+            pair = types.SimpleNamespace(generation=gen, reserved=set(), issued={}, consumed=set(),
+                                         ledger_size=GENERATION_LINE_BYTES, auth_size=GENERATION_LINE_BYTES)
+        if h in pair.reserved:
+            return None
+        unissued = len(pair.reserved - {d for d, _ in pair.issued.values()})
+        owed = (unissued * (ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES)
+                + (len(pair.issued) - len(pair.consumed)) * CONSUMED_LINE_BYTES)
+        if pair.ledger_size + len(h) + 1 > LEDGER_MAX_BYTES or \
+                pair.auth_size + owed + ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES > LEDGER_MAX_BYTES:
+            raise OSError(f"ledger {path.name} is full for new dispatches (ledger {pair.ledger_size} bytes; auth "
+                          f"ledger {pair.auth_size} bytes plus {owed} owed to earlier reservations; the bound is "
+                          f"{LEDGER_MAX_BYTES}): start a new ledger pair (move both files aside together)")
         _append_line(path, h, ledger_fd)
-    return True
+    return pair.generation
 
 
 WATCHDOG_STATE = "watchdog-state.json"
@@ -768,9 +813,9 @@ def _private_dir_problem(d: Path):
     return None
 
 
-def issue(args, dec: dict, body: dict, price=None) -> Path:
+def issue(args, dec: dict, body: dict, price=None, *, generation: str) -> Path:
     """Create the private directory, the hashed hand-off files and an issued, single-use authorization.
-    Called only after the decision hash was reserved in the ledger."""
+    Called only after the decision hash was reserved in the ledger pair of this generation (_reserve's result)."""
     brief_sha, policy_sha = _file_shas(args)  # first: a refused read leaves no private directory behind
     args.state_dir.mkdir(parents=True, exist_ok=True)
     nonce = secrets.token_hex(16)
@@ -784,11 +829,12 @@ def issue(args, dec: dict, body: dict, price=None) -> Path:
            "base-url": args.base_url, "brief": str(args.brief.resolve()), "policy": str(args.policy.resolve()),
            "decision": str(args.decision.resolve()), "ledger": str(args.ledger.resolve()),
            "brief-file-sha256": brief_sha, "policy-file-sha256": policy_sha,
-           "decision-sha256": dec["decision-sha256"], "payload-sha256": _sha(payload_bytes)}
+           "decision-sha256": dec["decision-sha256"], "payload-sha256": _sha(payload_bytes),
+           "ledger-generation": generation}
     auth_bytes = _canon(doc)
     _write_private(priv / "auth.json", auth_bytes)
     try:
-        _record_issued(_auth_ledger(args.ledger), nonce, dec["decision-sha256"], _sha(auth_bytes))
+        _record_issued(args.ledger, generation, nonce, dec["decision-sha256"], _sha(auth_bytes))
     except OSError:  # nothing was issued: leave no authorization files behind
         for name in ("auth.json", "payload.json"):
             with contextlib.suppress(OSError):
@@ -799,31 +845,37 @@ def issue(args, dec: dict, body: dict, price=None) -> Path:
     return priv / "auth.json"
 
 
-def _record_issued(auth_ledger: Path, nonce: str, decision: str, auth_sha: str) -> None:
-    """Append the issued record under the auth ledger's lock, only if no authorization was issued for this decision
-    yet: one issued authorization per decision, whatever happened to the ledger between the reservation and this
-    issuance (GPT on 26570ad, 1: rotated in between, the replacement let a second dispatch reserve the same decision
-    and both issued). The auth ledger is the durable evidence; the ledger is not consulted."""
-    with _flocked(auth_ledger) as auth_fd:
-        already = []
-        _ledger_scan(auth_ledger, lambda parts: already.append(True) if parts[:1] == ["issued"] and parts[2:3] == [
-            decision] else None, terminated=True, fd=auth_fd)
-        if already:
+def _record_issued(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str) -> None:
+    """Append the issued record under both locks, only if the pair still has the generation the decision was reserved
+    under, the decision is reserved in it, and no authorization was issued for it yet: one issued authorization per
+    decision and pair (GPT on 26570ad, 1; GPT on cf46401, 1 and 3: either file rotated between the reservation and
+    the issuance let a decision be issued again, or overbooked the auth ledger). Otherwise nothing is issued."""
+    auth_path = _auth_ledger(ledger)
+    with _flocked(ledger, auth_path) as (ledger_fd, auth_fd):
+        pair = _read_pair(ledger, ledger_fd, auth_fd)
+        if pair is None or pair.generation != generation:
+            raise OSError(f"ledger pair {ledger.name} changed since decision {decision} was reserved (another "
+                          "generation); nothing issued; refusing")
+        if decision not in pair.reserved:
+            raise OSError(f"decision {decision} is not reserved in ledger {ledger.name}; nothing issued; refusing")
+        if any(d == decision for d, _ in pair.issued.values()):
             raise OSError(f"decision {decision} already has an issued authorization (one per decision); refusing")
-        _append_line(auth_ledger, f"issued {nonce} {decision} {auth_sha}", auth_fd)
+        _append_line(auth_path, f"issued {nonce} {decision} {auth_sha}", auth_fd)
 
 
-def _consume(auth_ledger: Path, nonce: str, decision: str, auth_sha: str):
-    with _flocked(auth_ledger) as auth_fd:
-        issued, consumed = ["issued", nonce, decision, auth_sha], ["consumed", nonce]
-        seen = set()
-        _ledger_scan(auth_ledger, lambda parts: seen.add(tuple(parts)) if parts in (issued, consumed) else None,
-                     fd=auth_fd)
-        if tuple(issued) not in seen:
+def _consume(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str):
+    """Record the authorization as consumed, under both locks, in the pair of the generation it was issued in: why the
+    child must not send, or None."""
+    auth_path = _auth_ledger(ledger)
+    with _flocked(ledger, auth_path) as (ledger_fd, auth_fd):
+        pair = _read_pair(ledger, ledger_fd, auth_fd)
+        if pair is None or pair.generation != generation:
+            return "the ledger pair changed since this authorization was issued (another generation)"
+        if pair.issued.get(nonce) != (decision, auth_sha):
             return "authorization was not issued by a dispatching parent"
-        if tuple(consumed) in seen:
+        if nonce in pair.consumed:
             return "authorization already used (single use)"
-        _append_line(auth_ledger, f"consumed {nonce}", auth_fd)
+        _append_line(auth_path, f"consumed {nonce}", auth_fd)
     return None
 
 
@@ -846,7 +898,7 @@ def child_verify(auth_path: Path):
         if auth.get("mode") != "mock":
             return (*none, "this dispatcher sends to the loopback mock only", consumed)
         ledger = Path(auth["ledger"])
-        prob = _consume(_auth_ledger(ledger), auth["nonce"], auth["decision-sha256"], _sha(auth_bytes))
+        prob = _consume(ledger, auth["ledger-generation"], auth["nonce"], auth["decision-sha256"], _sha(auth_bytes))
         if prob:
             return (*none, prob, consumed)
         consumed = True
@@ -965,11 +1017,14 @@ def main(argv=None) -> int:
         brief, dec, why = verify(args)
         if why is None:
             why = supervisor_problem(args.state_dir, dec["task-id"], args.timeout, ledger=args.ledger)
-        if why is None and not _reserve(args.ledger, dec["decision-sha256"]):
-            why = f"decision {dec['decision-sha256']} was already used (replay refused)"
+        generation = None
+        if why is None:
+            generation = _reserve(args.ledger, dec["decision-sha256"])
+            if generation is None:
+                why = f"decision {dec['decision-sha256']} was already used (replay refused)"
         if why is None:  # after the reservation: a failure here refuses and the hash stays used
             route = _load("grok_route", "route.py")
-            auth = issue(args, dec, payload_for(brief, dec))
+            auth = issue(args, dec, payload_for(brief, dec), generation=generation)
     except OSError as exc:
         why = f"{type(exc).__name__}: {exc}"
     if why is not None:
