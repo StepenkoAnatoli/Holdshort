@@ -488,6 +488,12 @@ After the break test of #179 at 8462ad0 (its contract probes on that delta; test
   - the skip says what the first unreadable record gave, not "refused" where its read failed once open (H2)
   - a case without no_new_privs, or still dumpable, is unusable since GPT's review of eac3c3f (B3 skips, or fails
     with HOLDSHORT_REQUIRE_SECCOMP=1), where the notes above say it failed B3; the runner's asserts say so (H1)
+
+After GPT's thirty-seventh review of #179 (test code only):
+  - each /proc file is read with os.read to a read of 0 bytes (its end), at most 64 MiB: the file's own read of
+    everything returned what it had when a later read answered EAGAIN, so a record cut short read as a whole one
+  - a record's retries, and the listings they make, stop at the scans' 10 s deadline (it is then unreadable): a slow
+    listing and a record whose open kept failing held one scan until case()'s 120 s timeout
 """
 from __future__ import annotations
 
