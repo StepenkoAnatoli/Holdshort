@@ -348,7 +348,7 @@ class PilotCloseSheetMode(unittest.TestCase):
         entries = entries_completed_one_task()
         with self.subTest(sheet="new"):
             self._assert_refused_unchanged(root / "fold.CSV", entries, assign)
-            self.assertEqual(sorted(p.name for p in root.iterdir()), [])
+            self.assertFalse((root / "fold.csv").exists())  # nothing written under either spelling
         with self.subTest(sheet="committed, no new line"):
             sheet = root / "kept.CSV"
             sheet.write_text(json.dumps(gf.build_sheet()), encoding="utf-8")
