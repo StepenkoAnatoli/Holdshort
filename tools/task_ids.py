@@ -115,6 +115,43 @@ def git_ref_names(out: bytes, prefix: str = "refs/heads/") -> list[str]:
     return [line[len(prefix):] for line in git_lines(out) if line.startswith(prefix)]
 
 
+# A name git may also read as an object id: 4 hex digits (its shortest abbreviation) to 64 (a full SHA-256 id).
+HEX_NAME = re.compile(r"[0-9a-fA-F]{4,64}")
+
+
+def unambiguous_revision(name: str, run) -> str:
+    """`name`, a revision a caller gave (a --base, a merge commit), as it is to be handed to git: the full name of the
+    one ref or object it names, or `name` itself when it names neither (HEAD).
+
+    git reads a name as the first of these refs that exists (gitrevisions(7)): `name` itself when it is a full ref
+    name, refs/<name>, refs/tags/<name>, refs/heads/<name>, refs/remotes/<name>, refs/remotes/<name>/HEAD. A hex name
+    is also an object id, read before the refs when it is a full id and after them when abbreviated. So a tag `main`
+    stood in for the branch main, and a tag named as a commit's abbreviated id for that commit. Raises ValueError,
+    naming the readings, when `name` has more than one: a full id that is also a ref's name is refused too. Also
+    when `name` is a revision expression (`main~1`), whose names git reads the same way, or git cannot list the
+    refs. `run(*args)` runs git and returns its CompletedProcess, stdout and stderr as bytes."""
+    if run("check-ref-format", "--allow-onelevel", name).returncode != 0:
+        raise ValueError(f"{name!r} is not a ref name or a commit id: name the ref, or give the commit id")
+    candidates = ([name] if name.startswith("refs/") else []) + [
+        f"refs/{name}", f"refs/tags/{name}", f"refs/heads/{name}", f"refs/remotes/{name}", f"refs/remotes/{name}/HEAD"]
+    listed = run("for-each-ref", "--format=%(refname)", *candidates)
+    if listed.returncode != 0:
+        raise ValueError(f"{name!r} cannot be looked up: for-each-ref failed (exit {listed.returncode}): "
+                         f"{listed.stderr.decode(**GIT_PATH_TEXT).strip()}")
+    refs = set(git_lines(listed.stdout))  # a pattern also lists the refs below it: only exact names count
+    readings = [ref for ref in candidates if ref in refs]
+    if HEX_NAME.fullmatch(name):
+        objects = run("rev-parse", f"--disambiguate={name}")
+        if objects.returncode != 0:
+            raise ValueError(f"{name!r} cannot be looked up: rev-parse --disambiguate failed "
+                             f"(exit {objects.returncode}): {objects.stderr.decode(**GIT_PATH_TEXT).strip()}")
+        readings += [oid for oid in git_lines(objects.stdout) if oid]
+    if len(readings) > 1:
+        shown = ", ".join(readings[:4]) + (", ..." if len(readings) > 4 else "")
+        raise ValueError(f"{name!r} is ambiguous ({shown}): name the ref in full")
+    return readings[0] if readings else name
+
+
 def collect_taken(repo_root: Path, registry_ids: set[str] | None = None,
                   ledger_ids: set[str] | None = None) -> set[str]:
     """Task ids already in use: registry + ledger + live worktrees/branches.

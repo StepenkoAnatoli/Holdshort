@@ -15,6 +15,8 @@
   S13. cleanup does not take another merged branch whose name only strips or splits to the worker's for it
   S14. cleanup reads a merged branch as merged whatever the repository's color, column and sort settings
   S15. cleanup keeps uncommitted output that the repository's status.showUntrackedFiles=no hides from status
+  S16. cleanup refuses a --base git can read two ways (a tag `main`) before removing anything
+  S17. spawn starts no worker from a `main` git can read two ways (git's own refusal; a guard)
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -350,6 +352,45 @@ class SpawnWorker(unittest.TestCase):
         self.assertIn("uncommitted content", str(refused.exception))
         self.assertTrue((Path(rec["path"]) / "unsaved.txt").is_file(), "the uncommitted work must survive")
         self.assertIn("a3f9c1d2", json.loads(self.reg.read_text())["workers"])
+
+    # S16 ---------------------------------------------------------------------
+    # cleanup read --base by its short name, and git reads refs/tags/<name> before refs/heads/<name>: with a tag
+    # `main` at the worker's unmerged tip, its branch read as merged into main. `git branch -d` checks the branch
+    # against its upstream (else HEAD), and a worker that pushed its branch has one, so the unmerged branch was
+    # deleted and the worker unregistered. A base git can read two ways now fails closed before anything is removed.
+    def test_s16_cleanup_refuses_an_ambiguous_base_before_removing_anything(self):
+        origin = self.tmp / "origin.git"
+        _git(self.tmp, "init", "-q", "--bare", str(origin), env=self.env)
+        _git(self.repo, "remote", "add", "origin", str(origin), env=self.env)
+        rec = self._spawn(task_id="a3f9c1d2")
+        wp = Path(rec["path"])
+        (wp / "out.txt").write_text("unmerged work\n")
+        _git(wp, "add", "out.txt", env=self.env)
+        _git(wp, "commit", "-qm", "work", env=self.env)
+        _git(wp, "push", "-q", "-u", "origin", rec["branch"], env=self.env)
+        _git(wp, "tag", "main", env=self.env)
+        with self.assertRaises(sw.FailClosed) as refused:
+            sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
+        self.assertIn("base 'main' is ambiguous (refs/tags/main, refs/heads/main)", str(refused.exception))
+        self.assertTrue((wp / "HOLDSHORT_BRIEF.json").is_file(), "nothing is removed, the Brief included")
+        kept = _git(self.repo, "rev-parse", "--verify", "-q", f"refs/heads/{rec['branch']}", env=self.env)
+        self.assertTrue(kept.stdout.strip(), "the unmerged branch is kept")
+        self.assertIn("a3f9c1d2", json.loads(self.reg.read_text())["workers"])
+
+    # S17 ---------------------------------------------------------------------
+    # spawn starts each worker from `main` by its short name. A tag `main` on another commit cannot move that start:
+    # git's own branch creation refuses a start point that names two refs ("ambiguous object name"), so spawn fails
+    # closed and leaves nothing behind. A guard: this passed before cleanup's base check was added.
+    def test_s17_spawn_starts_no_worker_from_an_ambiguous_main(self):
+        _git(self.repo, "commit", "--allow-empty", "-qm", "elsewhere", env=self.env)
+        _git(self.repo, "tag", "main", env=self.env)
+        _git(self.repo, "reset", "-q", "--hard", "HEAD~1", env=self.env)
+        with self.assertRaises(sw.FailClosed) as refused:
+            self._spawn(task_id="a3f9c1d2")
+        self.assertIn("ambiguous", str(refused.exception))
+        self.assertFalse(self.wts.exists() and any(self.wts.iterdir()), "nothing is spawned")
+        self.assertEqual(_git(self.repo, "for-each-ref", "refs/heads/sr/", env=self.env).stdout, "")
+        self.assertFalse(self.reg.exists(), "no registry entry is written")
 
 
 if __name__ == "__main__":

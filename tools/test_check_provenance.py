@@ -19,6 +19,10 @@
   P15. the same with diff.ignoreSubmodules=all in the repository's config
   P16. diff.relative=true narrows nothing, from the root or from a subdirectory given as --repo
   P17. a tag named as the branch does not stand in for it
+  P18. a --base git can read two ways (a tag `main`, a tag named as an abbreviated or full commit id) or a revision
+       expression fails CLOSED (exit 2)
+  P19. a base named in full, a remote-tracking name, or a commit id no ref is named as still proves
+  P20. a --merge-commit git can read two ways fails CLOSED
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -405,6 +409,61 @@ class Provenance(unittest.TestCase):
         with self.assertRaises(cp.Violation) as refused:
             cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"])
         self.assertIn(": ['billing.py']", str(refused.exception))
+
+    # P18 ---------------------------------------------------------------------
+    # --base was resolved by its short name. git reads a name as the first ref of it that exists, refs/tags/<name>
+    # before refs/heads/<name>, and an abbreviated commit id only after the refs: a tag `main` at the branch's tip
+    # stood in for the branch main, the merge-base was the tip, and a branch with an out-of-scope change was PROVED
+    # with no files changed (exit 0). A tag named as main's abbreviated id, or a revision expression on the name
+    # (main~0), did the same. A name git can read two ways now fails closed, and so does an expression. A full commit
+    # id that is also a ref's name is refused too: git would take the commit, but the rule is one reading or none.
+    def test_p18_an_ambiguous_base_fails_closed(self):
+        main = _git(self.repo, "rev-parse", "main", env=self.env).stdout.strip()
+        self._commit("billing.py", "outside\n")
+        _git(self.wt, "tag", "main", env=self.env)
+        r = self._run("--permitted", "src/")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("FAIL-CLOSED", r.stderr)
+        self.assertIn("base 'main' is ambiguous (refs/tags/main, refs/heads/main): name the ref in full", r.stderr)
+        with self.assertRaises(cp.FailClosed) as refused:
+            cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], base="main~0")
+        self.assertIn("base 'main~0' is not a ref name or a commit id", str(refused.exception))
+        for base in (main[:12], main):
+            with self.subTest(base=base):
+                _git(self.wt, "tag", base, env=self.env)
+                with self.assertRaises(cp.FailClosed) as refused:
+                    cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], base=base)
+                self.assertIn(f"base {base!r} is ambiguous (refs/tags/{base}, {main})", str(refused.exception))
+
+    # P19 ---------------------------------------------------------------------
+    # With a tag `main` in place, the ways to name the base unambiguously still prove a legitimate branch: the full
+    # ref name, a remote-tracking name that only refs/remotes/<name> holds, and a commit id, full or abbreviated,
+    # that no ref is named as.
+    def test_p19_a_base_named_in_full_or_by_commit_id_still_proves(self):
+        self._commit("src/keep.py", "base\nchange\n")
+        main = _git(self.repo, "rev-parse", "main", env=self.env).stdout.strip()
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", main, env=self.env)
+        _git(self.wt, "tag", "main", env=self.env)
+        for base in ("refs/heads/main", "origin/main", main, main[:12]):
+            with self.subTest(base=base):
+                report = cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], base=base)
+                self.assertEqual(report["files"], ["src/keep.py"])
+
+    # P20 ---------------------------------------------------------------------
+    # --merge-commit was resolved by its name the same way: a tag named as a commit's abbreviated id, on a commit that
+    # holds the branch, stood in for a commit that does not hold it, and the merge claim was PROVED.
+    def test_p20_an_ambiguous_merge_commit_fails_closed(self):
+        self._commit("src/keep.py", "base\nchange\n")
+        tree = _git(self.repo, "rev-parse", "main^{tree}", env=self.env).stdout.strip()
+        other = _git(self.repo, "commit-tree", tree, "-p", "main", "-m", "not a merge of the branch",
+                     env=self.env).stdout.strip()
+        with self.assertRaises(cp.Violation):
+            cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], merge_commit=other[:12])
+        _git(self.wt, "tag", other[:12], env=self.env)
+        with self.assertRaises(cp.FailClosed) as refused:
+            cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], merge_commit=other[:12])
+        self.assertIn(f"merge commit {other[:12]!r} is ambiguous (refs/tags/{other[:12]}, {other})",
+                      str(refused.exception))
 
 
 if __name__ == "__main__":

@@ -20,7 +20,8 @@ Checks, in order (first failure decides):
      instead when `--merge-commit` is given)
 
 Exit 0 proven; 1 provenance violation (names the offending files/branch);
-2 fail-closed (missing branch, unreadable git, bad args).
+2 fail-closed (missing branch, a --base or --merge-commit git can read two ways,
+unreadable git, bad args).
 """
 from __future__ import annotations
 
@@ -80,6 +81,14 @@ def _must(repo: Path, *args: str, what: str, text: dict | None = ti.GIT_PATH_TEX
     return proc.stdout if text is None else proc.stdout.decode(**text)
 
 
+def _revision(repo: Path, name: str, what: str) -> str:
+    """`name` as git is to be given it (task_ids.unambiguous_revision); FailClosed when git could read it two ways."""
+    try:
+        return ti.unambiguous_revision(name, lambda *args: _git(repo, *args))
+    except ValueError as e:
+        raise FailClosed(f"{what} {e}") from e
+
+
 def _say(text: str = "", **kw) -> None:
     """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
     (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
@@ -117,7 +126,9 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
                  text=None)
     if branch not in ti.git_ref_names(refs):
         raise FailClosed(f"branch {branch!r} absent — nothing to prove provenance of")
-    base_sha = _must(repo, "rev-parse", "--verify", base, what="base resolve").strip()
+    # git reads a short name as the first ref of that name it finds, tags before branches: a tag `main` at the
+    # branch's tip stood in for the branch main, and the empty diff was PROVED. A name with two readings fails closed.
+    base_sha = _must(repo, "rev-parse", "--verify", _revision(repo, base, "base"), what="base resolve").strip()
     # The branch's own ref: git resolves a short name to refs/tags/<name> before refs/heads/<name>, so a tag named as
     # the branch stood in for it.
     tip = _must(repo, "rev-parse", "--verify", f"refs/heads/{branch}", what="branch resolve").strip()
@@ -158,8 +169,9 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
         if here[claimed] != f"refs/heads/{branch}":
             raise Violation(f"worktree {worktree!r} is not on {branch!r}")
     if merge_commit:
-        msg = _must(repo, "log", "-1", "--pretty=%H %s", merge_commit, what="merge lookup", text=COMMIT_TEXT)
-        if tip not in _must(repo, "log", "--pretty=%H", merge_commit, what="merge history"):
+        merge = _revision(repo, merge_commit, "merge commit")
+        msg = _must(repo, "log", "-1", "--pretty=%H %s", merge, what="merge lookup", text=COMMIT_TEXT)
+        if tip not in _must(repo, "log", "--pretty=%H", merge, what="merge history"):
             raise Violation(f"merge commit {merge_commit!r} does not contain {branch!r}")
     return {"task_id": task_id, "branch": branch, "base": base,
             "files": touched, "worktree": worktree or None,

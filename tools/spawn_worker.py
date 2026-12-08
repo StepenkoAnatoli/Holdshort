@@ -85,6 +85,15 @@ def _must(cwd: Path, *args: str, env: dict | None, what: str) -> bytes:
     return proc.stdout
 
 
+def _revision(repo: Path, name: str, env: dict | None) -> str:
+    """`name` as git is to be given it (task_ids.unambiguous_revision); FailClosed when git could read it two ways:
+    a tag `main` at a worker's tip stood in for the branch main, so the unmerged branch read as merged."""
+    try:
+        return ti.unambiguous_revision(name, lambda *args: _git(repo, *args, env=env))
+    except ValueError as e:
+        raise FailClosed(f"base {e}") from e
+
+
 def load_registry(path: Path) -> dict:
     if not path.is_file():
         return {"workers": {}}
@@ -209,6 +218,7 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
     if rec is None:
         raise Refused(f"no registry entry for {task_id!r} — refusing blind cleanup")
     path, branch = Path(rec["path"]), rec["branch"]
+    merged_into = _revision(repo, base, env)  # before anything is removed
     (path / BRIEF_FILENAME).unlink(missing_ok=True)  # environment, never branch content
     # Never destroy evidence: after retracting an UNTRACKED brief a clean worktree is
     # empty-status. Anything else is uncommitted worker output (or a committed brief —
@@ -224,7 +234,7 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
     # for-each-ref prints full ref names in a fixed format; `git branch --merged` is human output, which a
     # repository's color.branch or color.ui (always) wraps in color escapes, so a merged branch read as unmerged.
     # The pattern also matches the refs below the branch: the name is compared exactly.
-    merged = _must(repo, "for-each-ref", "--format=%(refname)", f"--merged={base}", f"refs/heads/{branch}",
+    merged = _must(repo, "for-each-ref", "--format=%(refname)", f"--merged={merged_into}", f"refs/heads/{branch}",
                    env=env, what="merged list")
     is_merged = branch in ti.git_ref_names(merged)
     branch_deleted = False
