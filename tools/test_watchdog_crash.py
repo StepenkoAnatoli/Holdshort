@@ -2068,6 +2068,9 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             (out_text, out_cut), (err_text, _) = tail(child_out), tail(child_err)
             return (None if timed_out else child.returncode), out_text, err_text, timed_out, refused, out_cut
 
+    def ended_with(rc):  # how run_bounded's child ended, as its return code says; None: it was not seen to end
+        return "was not seen to end" if rc is None else f"ended with {rc}"
+
     # The positive control the filter's check needs. It shows only that this Python exposes pidfd_send_signal (the
     # attribute is read, the call is not made) and that pidfd_open works; whether pidfd_send_signal reaches seccomp is
     # what the filter's own check below shows (GPT's twelfth review). The signal call is not made here: the check's
@@ -2088,7 +2091,9 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         # it left may run on, and this case cannot clean up after its children here, so nothing it runs next would
         # start clean (GPT's seventeenth review: B3 went on as if the control had ended clean; the break test of
         # e7eff8b, H1 and H2: so did it when the kill reached only some of the group)
-        out["unusable"] = (f"the control child ended with {rc}, but {refused}: what it left may run on, and B3 cannot "
+        # A child not seen to end (its exit unseen, as waitid was refused, and not reaped within 10 s after its group's
+        # kill) is said to be so: it was reported as "ended with None" (the break test of e9c2101, H4)
+        out["unusable"] = (f"the control child {ended_with(rc)}, but {refused}: what it left may run on, and B3 cannot "
                            "clean up after its children here")
     elif rc != 0:  # no pidfd_send_signal in this Python, or pidfd_open missing, refused or trapped
         out["unusable"] = ("this Python lacks pidfd_send_signal, or pidfd_open does not work here (the control child "
@@ -2148,7 +2153,7 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         # left may run on, so B3 cannot show that its own children are gone, and the cleanup under test does not run
         # (GPT's seventeenth review: a probe ended by SIGSYS passed B3 here). What the probe showed of the filter is
         # kept for the test's own checks
-        out["probe_cleanup_refused"] = f"its probe child ended with {rc}, but {refused}: what it left may run on"
+        out["probe_cleanup_refused"] = f"its probe child {ended_with(rc)}, but {refused}: what it left may run on"
         print(json.dumps(out))
         sys.exit(0)
     # The cleanup under test is the subreaper's, and it shows an empty tree only on the kernel's answer that the case
