@@ -2159,14 +2159,20 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         # ended held case() to its 120 s timeout. It is given LIMIT seconds to end, then SIGKILL and LIMIT seconds more
         # to be seen ended; a refused kill, or one not seen to take effect, is reported, and the asker may run on
         # (GPT's forty-first review: the kill's refusal ended the case, and the wait after it had no bound)
-        # A close refused for any reason but EBADF (already closed) ends the asker with status 3 before it asks: kept,
-        # the descriptor was case()'s pipe, and under a policy that also refused the kill, the asker held case() to its
-        # 120 s timeout (GPT's forty-second review)
+        # A close of stdout or stderr refused for any reason but EBADF (already closed) ends the asker with status 3
+        # before it asks: kept, the descriptor was case()'s pipe, and under a policy that also refused the kill, the
+        # asker held case() to its 120 s timeout (GPT's forty-second review). Stdin is not one of case()'s pipes (case()
+        # captures stdout and stderr only), so a refused close of it does not stop the asker: it did, and a usable
+        # preflight skipped (GPT's forty-third review)
         asker = os.fork()
         if asker == 0:  # asks, and ends whatever the answer; only how it ends counts
             code = 0
             try:
-                for fd in (0, 1, 2):
+                try:
+                    os.close(0)
+                except OSError:  # held, it holds nothing case() waits on
+                    pass
+                for fd in (1, 2):
                     try:
                         os.close(fd)
                     except OSError as e:
@@ -2203,8 +2209,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             return ("waitid with P_ALL, whose answer the cleanup rests on, ended the child that asked it by signal "
                     f"{os.WTERMSIG(status)}")
         if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 3:
-            return ("the child that was to ask waitid with P_ALL could not close its copies of case()'s pipes (a close "
-                    "was refused), so it did not ask")
+            return ("the child that was to ask waitid with P_ALL was not shown to have closed its copies of case()'s "
+                    "stdout and stderr, so it did not ask")
         return None
 
     def no_child_left(reaps=100):  # why the case cannot show it has no child, or None; it reaps its ended children
@@ -2992,8 +2998,8 @@ class GroupIdReuse(unittest.TestCase):
         self.assertTrue(3 <= at < 3.1, at)
         why, _, _ = ask((42, int(signal.SIGSYS)))  # ended by SIGSYS (a policy that traps the call)
         self.assertIn(f"ended the child that asked it by signal {int(signal.SIGSYS)}", why)
-        why, _, kills = ask((42, 3 << 8))  # it could not close a standard descriptor, so it did not ask (status 3)
-        self.assertIn("could not close its copies of case()'s pipes", why or "")
+        why, _, kills = ask((42, 3 << 8))  # its stdout or stderr not shown closed, so it did not ask (status 3)
+        self.assertIn("was not shown to have closed its copies of case()'s stdout and stderr", why or "")
         self.assertEqual(kills, [])
         why, at, kills = ask((0, 0))  # never returns; SIGKILL ends it
         self.assertIn("did not return in 5 s", why)
