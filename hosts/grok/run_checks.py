@@ -539,6 +539,9 @@ def main() -> int:
                     help="with --outcome-out (required there): the dispatch's settled cost in USD, as dispatch.py "
                          "reported it (0 for the mock)")
     a = ap.parse_args()
+    if a.timeout <= 0:  # the watchdog would refuse it after the quarantine marker exists (break test of 1e4bd27, H9)
+        print("refusing: --timeout must be a positive number of seconds", file=sys.stderr)
+        return 2
     if a.outcome_out is not None and not (a.actual_spend is not None and math.isfinite(a.actual_spend)
                                           and a.actual_spend >= 0):
         print("refusing: --outcome-out needs --actual-spend, the settled cost in USD (a finite number >= 0)",

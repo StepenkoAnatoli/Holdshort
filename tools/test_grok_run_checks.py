@@ -928,6 +928,17 @@ class BreakTest1e4bd27(Base):
         self.assertEqual(code, 2)
         self.assertFalse(calls.exists(), "a check ran in a directory that replaced the checked workspace")
 
+    def test_b4_a_bad_timeout_is_refused_before_any_marker(self):
+        # H9: --timeout 0 was not checked; the watchdog then refused (no state) and the workspace was quarantined
+        fake, calls = self.fake_host()
+        for value in ("0", "-5"):
+            with self.subTest(timeout=value):
+                code = self.main_with(fake, "--brief", str(self.brief("python3 -m unittest")), "--state-dir",
+                                      str(self.state), "--timeout", value)
+                self.assertEqual(code, 2)
+                self.assertFalse(self.qdir.exists() and any(self.qdir.iterdir()))
+                self.assertFalse(calls.exists())
+
 
 class SymlinkedTempDir(unittest.TestCase):
     """GPT on 7519b31, P3: where the temp directory itself is reached through a symlink (macOS: /tmp, /var), the
