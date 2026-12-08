@@ -287,6 +287,11 @@ class PilotCloseSheetMode(unittest.TestCase):
         with self.subTest(close="a new sheet"):
             (root / "fresh.csv").symlink_to("fresh.json")
             self._assert_refused_unchanged(root / "fresh.json", entries, assign)
+        # A dangling link to the sheet's name in another case (GPT on d2ea8e0): on a case-insensitive filesystem
+        # (macOS by default) "FOLD.JSON" is the sheet "fold.json", so the CSV's write would land on the sheet.
+        with self.subTest(close="a new sheet, linked in another case"):
+            (root / "fold.csv").symlink_to("FOLD.JSON")
+            self._assert_refused_unchanged(root / "fold.json", entries, assign)
 
     # The same without a symlink. A sheet named *.csv is its own CSV name (with_suffix). A hard link was already refused
     # by replace_atomically's link-count rule at 17b4a0e; it now meets os.path.samefile first.
@@ -300,6 +305,21 @@ class PilotCloseSheetMode(unittest.TestCase):
         with self.subTest(sheet="named .csv, committed, no new line"):
             (root / "committed.csv").write_text(json.dumps(gf.build_sheet()), encoding="utf-8")
             self._assert_refused_unchanged(root / "committed.csv", [], assign)
+        # GPT on d2ea8e0: a sheet named *.CSV and its CSV *.csv are one directory entry on a case-insensitive
+        # filesystem (macOS by default, Windows), where neither realpath nor samefile can tell before either exists.
+        # Names that fold together under Unicode case folding are refused on every filesystem: "\u017f" (long s)
+        # folds to "s". A name the filesystem encoding cannot hold (an ASCII locale) is not tried.
+        for name in ("upper.CSV", "mixed.Csv", "long-s.c\u017fv"):
+            try:
+                os.fsencode(name)
+            except UnicodeEncodeError:
+                continue
+            with self.subTest(sheet=f"named {name}, new"):
+                self._assert_refused_unchanged(root / name, entries, assign)
+            with self.subTest(sheet=f"named {name}, committed, no new line"):
+                committed = root / f"committed-{name}"
+                committed.write_text(json.dumps(gf.build_sheet()), encoding="utf-8")
+                self._assert_refused_unchanged(committed, [], assign)
         for close, lines in (("no new line", entries[:1]), ("a new line", entries)):
             with self.subTest(sheet="hard-linked", close=close):
                 sheet = root / f"hard-{len(lines)}.json"
@@ -307,6 +327,34 @@ class PilotCloseSheetMode(unittest.TestCase):
                 sheet.with_suffix(".csv").unlink()
                 os.link(sheet, sheet.with_suffix(".csv"))
                 self._assert_refused_unchanged(sheet, lines, assign, refusal="are one file|hard links")
+
+    # The same on a filesystem that really folds case (GPT on d2ea8e0, and the owner: a real case-insensitive
+    # filesystem, not only folded names). Where the temporary directory folds case (macOS's APFS by default), "fold.CSV"
+    # and its CSV "fold.csv" are one directory entry: the fixture first shows that, then that the close refuses before
+    # either write, a new sheet and a committed one. Elsewhere it skips, or fails when HOLDSHORT_REQUIRE_CASEFOLD=1, as
+    # the case-insensitive-fs CI job (macOS) sets it.
+    def test_with_sheet_refuses_a_csv_the_filesystem_folds_into_the_sheet(self):
+        import gen_live_fill_sheet as gf
+        root = Path(self.td.name)
+        probe = root / "probe.CSV"
+        probe.write_bytes(b"probe")
+        folds = (root / "probe.csv").is_file() and os.path.samefile(probe, root / "probe.csv")
+        probe.unlink()
+        if not folds:
+            if os.environ.get("HOLDSHORT_REQUIRE_CASEFOLD") == "1":
+                self.fail(f"HOLDSHORT_REQUIRE_CASEFOLD=1, but {root} does not fold case")
+            self.skipTest(f"{root} does not fold case; the case-insensitive-fs CI job (macOS) runs this")
+        assign = {"L-001": {"arm": "B", "cell": "T-01"}}
+        entries = entries_completed_one_task()
+        with self.subTest(sheet="new"):
+            self._assert_refused_unchanged(root / "fold.CSV", entries, assign)
+            self.assertFalse((root / "fold.csv").exists())  # nothing written under either spelling
+        with self.subTest(sheet="committed, no new line"):
+            sheet = root / "kept.CSV"
+            sheet.write_text(json.dumps(gf.build_sheet()), encoding="utf-8")
+            self.assertEqual((root / "kept.csv").read_bytes(), sheet.read_bytes())  # one entry under both names
+            self._assert_refused_unchanged(sheet, [], assign)
+            json.loads(sheet.read_text(encoding="utf-8"))  # still the sheet, not its CSV rendering
 
     # GPT review of #203, round 4 (F2): csv_rows renders slot, repeat and every EMPTY_OBS key of each observation, but
     # the tally took an empty observation without task_id, slot, repeat, ledger_line_no, gate_runner_route,

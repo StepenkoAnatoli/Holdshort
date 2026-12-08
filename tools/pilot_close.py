@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -129,11 +130,19 @@ def split_arg(s, sep=":"):
     return [x for x in s.split(sep) if x]
 
 
+def _folded(path: str) -> str:
+    """path as a case-insensitive filesystem compares names: Unicode case folding after canonical decomposition (macOS
+    folds case and normalization by default, Windows case)."""
+    return unicodedata.normalize("NFD", os.path.normcase(path)).casefold()
+
+
 def _one_file(a: Path, b: Path) -> bool:
-    """Whether names a and b reach one file: the same path once symlinks are resolved (either may not exist yet), or,
-    where both exist, one file under two names (os.path.samefile: a hard link, or two spellings a case-insensitive
-    filesystem folds together)."""
-    if os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b)):
+    """Whether names a and b reach one file: the same path once symlinks are resolved and case is folded (either may
+    not exist yet), or, where both exist, one file under two names (os.path.samefile: a hard link). Folding is applied
+    on every filesystem: "sheet.CSV" and its CSV "sheet.csv" are one entry on a case-insensitive one, and neither
+    realpath nor samefile can show that before either exists; on a case-sensitive filesystem the refusal of two names
+    that differ only in case is the safe side."""
+    if _folded(os.path.realpath(a)) == _folded(os.path.realpath(b)):
         return True
     try:
         return os.path.samefile(a, b)
@@ -194,9 +203,9 @@ def build_sheet_section(entries, assignments: Optional[Dict[str, dict]],
         return out.getvalue()
 
     csv_path = sheet_path.with_suffix(".csv")
-    # The CSV is replaced after the sheet. Where both names reach one file (a sheet named *.csv, or a symlink from one
-    # name to the other), the CSV's write put the CSV rendering over the committed sheet and the close reported
-    # success. That is refused here, before either write below, as is a hard link between them (replace_atomically
+    # The CSV is replaced after the sheet. Where both names reach one file (a sheet named *.csv, or *.CSV on a
+    # case-insensitive filesystem, or a symlink from one name to the other), the CSV's write put the CSV rendering over
+    # the committed sheet and the close reported success. That is refused here, before either write below, as is a hard link between them (replace_atomically
     # refuses that too, at its first write).
     if _one_file(sheet_path, csv_path):
         raise OSError(f"{sheet_path} and its CSV {csv_path} are one file: writing the CSV would replace the sheet, so "
