@@ -2235,10 +2235,10 @@ class GPTReview8734a32(GPTReview7e9564d):
         D = _load(DISPATCH, "grok_dispatch_gpt_873_c3")
         ledger = self.dir / "c3-ledger.txt"
         ledger.write_text("ab" * 32 + "\n")  # 65 bytes
-        with mock.patch.object(D, "LEDGER_MAX_BYTES", 130, create=True):
-            D._append_line(ledger, "cd" * 32)  # 130: at the bound
+        with mock.patch.object(D, "LEDGER_MAX_BYTES", 130, create=True), D._flocked(ledger) as fd:
+            D._append_line(ledger, "cd" * 32, fd)  # 130: at the bound
             with self.assertRaisesRegex(OSError, "c3-ledger.txt is full"):
-                D._append_line(ledger, "x")
+                D._append_line(ledger, "x", fd)
         self.assertEqual(ledger.stat().st_size, 130)
 
 
@@ -2297,8 +2297,8 @@ class GPTReviewEb817e9(GPTReview8734a32):
                 self.assertEqual((ledger.read_bytes(), auth.read_bytes()), before)
         tail = self.dir / "t1-append.txt"
         tail.write_bytes(b"ef" * 10)
-        with self.assertRaisesRegex(OSError, "ends without a newline"):  # every append, not only the reservation
-            D._append_line(tail, "cd" * 32)
+        with self.assertRaisesRegex(OSError, "ends without a newline"), D._flocked(tail) as fd:  # every append
+            D._append_line(tail, "cd" * 32, fd)
         self.assertEqual(tail.read_bytes(), b"ef" * 10)
 
     def test_k1_admissions_count_what_earlier_reservations_still_owe(self):
@@ -2726,6 +2726,36 @@ class OwnerDecisions46fa979(BreakTest46fa979):
                 self.assertNotIn(h, self.ledger.read_text() if self.ledger.exists() else "")
                 self.assertEqual(list(st.glob("dispatch-*")), [])
         self.assertEqual(self.mock.requests(), [])
+
+    def test_o8_a_ledger_renamed_while_locked_is_still_the_one_scanned_and_appended_to(self):
+        # GPT on 8a875d0 (F2): after the lock, the scan and the append reopened the ledger by name; a rotation in between
+        # put the reservation into the new file, unseen by the scan that admitted it
+        import os
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_8a8_o8")
+        ledger = self.dir / "o8-ledger.txt"
+        h_old, h = "a" * 64, "b" * 64
+        ledger.write_text(h_old + "\n")
+        os.chmod(ledger, 0o600)
+        rotated = self.dir / "o8-ledger.txt.1"
+        real_scan = D._ledger_scan
+
+        def scan(path, *a, **k):
+            if path == ledger and not rotated.exists():  # inside both locks: rotate, and start a new, empty ledger
+                os.rename(ledger, rotated)
+                fd = os.open(ledger, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                os.close(fd)
+            return real_scan(path, *a, **k)
+        with mock.patch.object(D, "_ledger_scan", scan):
+            self.assertFalse(D._reserve(ledger, h_old))  # the locked file still holds h_old: a replay is refused
+        self.assertEqual(rotated.read_text().split(), [h_old])
+        self.assertEqual(ledger.read_text(), "")  # nothing went into the file now at the path
+        os.unlink(ledger)
+        os.rename(rotated, ledger)
+        with mock.patch.object(D, "_ledger_scan", scan):
+            self.assertTrue(D._reserve(ledger, h))
+        self.assertEqual(rotated.read_text().split(), [h_old, h])  # appended to the locked (now renamed) file
+        self.assertEqual(ledger.read_text(), "")
 
     # end of OwnerDecisions46fa979
 

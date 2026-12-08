@@ -285,7 +285,7 @@ def _flocked(path: Path):
     # the same hash. After the flock the path must still name the locked file (it may have been rotated between
     # the open and the flock); otherwise the lock is dropped and taken again on the file the path now names.
     for _ in range(LOCK_ATTEMPTS):
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600)
         try:
             st = os.fstat(fd)
             prob = _ledger_file_problem(st, path)
@@ -298,7 +298,7 @@ def _flocked(path: Path):
                 now = None
             if now is not None and (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
                 try:
-                    yield
+                    yield fd  # the verified, locked file: scan and append through it, never by name (GPT on 8a875d0)
                 finally:
                     fcntl.flock(fd, fcntl.LOCK_UN)
                 return
@@ -329,18 +329,23 @@ def _ledger_entry(raw: bytes, path: Path) -> list[str]:
         raise OSError(f"ledger {path.name} is not valid UTF-8; refusing") from None
 
 
-def _ledger_scan(path: Path, visit=None, terminated: bool = False) -> int:
+def _ledger_scan(path: Path, visit=None, terminated: bool = False, fd: int | None = None) -> int:
     """Read the whole ledger in chunks and call visit(parts) for each non-blank entry; return its size in bytes
     (0 if it does not exist). Nothing is kept per line, so memory is bounded by the chunk and LEDGER_LINE_MAX, not
     by the ledger (GPT on 8734a32: blank lines were kept as empty entries). A regular file only (never through a
     symlink, O_NONBLOCK so a FIFO does not block the open), never past LEDGER_MAX_BYTES, no line over
     LEDGER_LINE_MAX, valid UTF-8 throughout. Anything else is an OSError, which every caller turns into a refusal.
     terminated=True also refuses a last line without its newline (GPT on eb817e9): an interrupted write leaves one,
-    and the next append would join it to the new record."""
-    try:
-        fd = os.open(path, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)  # never through a symlink (OSError)
-    except FileNotFoundError:
-        return 0
+    and the next append would join it to the new record.
+    fd: a descriptor _flocked() verified and holds; the scan then reads it (from offset 0, os.pread) instead of
+    opening the path, so it reads the locked file even if the path is renamed or replaced meanwhile (GPT on
+    8a875d0). Without fd (verify()'s advisory check, outside the lock) the path is opened and read."""
+    own = fd is None
+    if own:
+        try:
+            fd = os.open(path, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)  # never through a symlink (OSError)
+        except FileNotFoundError:
+            return 0
     pending, total = b"", 0
 
     def entry(raw: bytes) -> None:
@@ -352,7 +357,7 @@ def _ledger_scan(path: Path, visit=None, terminated: bool = False) -> int:
         if prob:
             raise OSError(prob)
         while True:
-            chunk = os.read(fd, 1 << 16)
+            chunk = os.read(fd, 1 << 16) if own else os.pread(fd, 1 << 16, total)
             if not chunk:
                 break
             total += len(chunk)
@@ -372,7 +377,8 @@ def _ledger_scan(path: Path, visit=None, terminated: bool = False) -> int:
             raise OSError(f"ledger {path.name} ends without a newline (an interrupted write?); refusing")
         entry(pending)
     finally:
-        os.close(fd)
+        if own:
+            os.close(fd)
     return total
 
 
@@ -382,29 +388,25 @@ def _ledger_has(path: Path, h: str) -> bool:
     return bool(found)
 
 
-def _append_line(path: Path, line: str) -> None:
-    """Append one line under the caller's lock. Never takes the ledger past LEDGER_MAX_BYTES (it is then refused, not
-    written), so a later read is never refused for an append this process made. A ledger whose last line has no
-    newline is refused, not appended to: the new record would be joined to it (GPT on eb817e9)."""
+def _append_line(path: Path, line: str, fd: int) -> None:
+    """Append one line through fd, the descriptor _flocked() verified and holds (opened O_APPEND), never by name: the
+    record goes to the locked file even if the path is renamed or replaced meanwhile (GPT on 8a875d0). Never takes
+    the ledger past LEDGER_MAX_BYTES (it is then refused, not written), so a later read is never refused for an
+    append this process made. A ledger whose last line has no newline is refused, not appended to: the new record
+    would be joined to it (GPT on eb817e9)."""
     data = (line + "\n").encode("utf-8")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600)
-    try:
-        st = os.fstat(fd)
-        prob = _ledger_file_problem(st, path)
-        if prob:
-            raise OSError(prob)
-        if not stat.S_ISREG(st.st_mode) or st.st_size + len(data) > LEDGER_MAX_BYTES:
-            raise OSError(f"ledger {path.name} is full or not a regular file ({st.st_size} bytes; the bound is "
-                          f"{LEDGER_MAX_BYTES}); refusing")
-        if st.st_size and os.pread(fd, 1, st.st_size - 1) != b"\n":
-            raise OSError(f"ledger {path.name} ends without a newline (an interrupted write?); refusing")
-    except BaseException:
-        os.close(fd)
-        raise
-    with os.fdopen(fd, "a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+    st = os.fstat(fd)
+    prob = _ledger_file_problem(st, path)
+    if prob:
+        raise OSError(prob)
+    if st.st_size + len(data) > LEDGER_MAX_BYTES:
+        raise OSError(f"ledger {path.name} is full ({st.st_size} bytes; the bound is {LEDGER_MAX_BYTES}); refusing")
+    if st.st_size and os.pread(fd, 1, st.st_size - 1) != b"\n":
+        raise OSError(f"ledger {path.name} ends without a newline (an interrupted write?); refusing")
+    view = memoryview(data)
+    while view:  # O_APPEND: each write goes to the end of the locked file
+        view = view[os.write(fd, view):]
+    os.fsync(fd)
 
 
 def _auth_ledger(ledger: Path) -> Path:
@@ -417,7 +419,7 @@ def _reserve(path: Path, h: str) -> bool:
     reservations still owe the auth ledger (see Capacity above) and refuses (OSError) before recording anything
     when this dispatch would not fit: a full ledger refuses here, never after the hash is reserved or the child
     started."""
-    with _flocked(path), _flocked(_auth_ledger(path)):
+    with _flocked(path) as ledger_fd, _flocked(_auth_ledger(path)) as auth_fd:
         # Read the auth ledger first: which decisions were issued (by nonce), and which nonces were consumed. Every
         # record must be one this dispatcher writes, in the order it writes them; anything else means the auth
         # ledger is not this ledger's, and the accounting below could not hold (break test of 46fa979: counts over
@@ -434,7 +436,7 @@ def _reserve(path: Path, h: str) -> bool:
             else:
                 raise OSError(f"auth ledger {_auth_ledger(path).name} has a record this dispatcher did not write "
                               f"(or wrote twice): {' '.join(parts)[:80]!r}; refusing")
-        auth_size = _ledger_scan(_auth_ledger(path), auth_entry, terminated=True)
+        auth_size = _ledger_scan(_auth_ledger(path), auth_entry, terminated=True, fd=auth_fd)
         issued_for = set(issued.values())
         found, matched, unissued = [], set(), [0]
 
@@ -445,7 +447,7 @@ def _reserve(path: Path, h: str) -> bool:
                 matched.add(parts[0])
             else:  # reserved, not issued yet (or a line that is not a reservation): it may still owe both lines
                 unissued[0] += 1
-        size = _ledger_scan(path, ledger_entry, terminated=True)
+        size = _ledger_scan(path, ledger_entry, terminated=True, fd=ledger_fd)
         if found:
             return False
         if matched != issued_for:
@@ -458,7 +460,7 @@ def _reserve(path: Path, h: str) -> bool:
             raise OSError(f"ledger {path.name} is full for new dispatches (ledger {size} bytes; auth ledger {auth_size} "
                           f"bytes plus {owed} owed to earlier reservations; the bound is {LEDGER_MAX_BYTES}): start "
                           f"a new ledger file")
-        _append_line(path, h)
+        _append_line(path, h, ledger_fd)
     return True
 
 
@@ -655,21 +657,22 @@ def issue(args, dec: dict, body: dict, price=None) -> Path:
     auth_bytes = _canon(doc)
     _write_private(priv / "auth.json", auth_bytes)
     auth_ledger = _auth_ledger(args.ledger)
-    with _flocked(auth_ledger):
-        _append_line(auth_ledger, f"issued {nonce} {dec['decision-sha256']} {_sha(auth_bytes)}")
+    with _flocked(auth_ledger) as auth_fd:
+        _append_line(auth_ledger, f"issued {nonce} {dec['decision-sha256']} {_sha(auth_bytes)}", auth_fd)
     return priv / "auth.json"
 
 
 def _consume(auth_ledger: Path, nonce: str, decision: str, auth_sha: str):
-    with _flocked(auth_ledger):
+    with _flocked(auth_ledger) as auth_fd:
         issued, consumed = ["issued", nonce, decision, auth_sha], ["consumed", nonce]
         seen = set()
-        _ledger_scan(auth_ledger, lambda parts: seen.add(tuple(parts)) if parts in (issued, consumed) else None)
+        _ledger_scan(auth_ledger, lambda parts: seen.add(tuple(parts)) if parts in (issued, consumed) else None,
+                     fd=auth_fd)
         if tuple(issued) not in seen:
             return "authorization was not issued by a dispatching parent"
         if tuple(consumed) in seen:
             return "authorization already used (single use)"
-        _append_line(auth_ledger, f"consumed {nonce}")
+        _append_line(auth_ledger, f"consumed {nonce}", auth_fd)
     return None
 
 
