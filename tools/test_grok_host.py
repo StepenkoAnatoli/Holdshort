@@ -2612,6 +2612,42 @@ class OwnerDecisions46fa979(BreakTest46fa979):
                 self.assertEqual(list(st.glob("dispatch-*")), [])  # nothing issued
         self.assertEqual(self.mock.requests(), [])
 
+    def test_o5_a_ledger_another_user_owns_or_can_write_is_refused(self):
+        # H5: another user who owned a 0666 ledger in a shared directory truncated it, and the same decision was sent
+        # again; ledgers now follow _read_private's rule (this user's own file, not writable by group or others)
+        import os
+        D = _load(DISPATCH, "grok_dispatch_owner_o5")
+        h1 = "a" * 64
+        cases = {  # label: (which file, owner uid, mode)
+            "ledger owned by another user": ("ledger", 65534, 0o600),
+            "ledger writable by group": ("ledger", os.getuid(), 0o620),
+            "ledger writable by others": ("ledger", os.getuid(), 0o606),
+            "auth ledger owned by another user": ("auth", 65534, 0o600),
+            "auth ledger writable by others": ("auth", os.getuid(), 0o666),
+        }
+        for label, (which, uid, mode) in cases.items():
+            with self.subTest(label):
+                ledger = self.dir / f"o5-{abs(hash(label))}.txt"
+                auth = ledger.with_name(ledger.name + ".auth")
+                ledger.write_text(h1 + "\n")
+                auth.write_text("")
+                for f in (ledger, auth):
+                    os.chmod(f, 0o600)
+                target = ledger if which == "ledger" else auth
+                os.chown(target, uid, uid)
+                os.chmod(target, mode)
+                before = (ledger.read_bytes(), auth.read_bytes())
+                with self.assertRaisesRegex(OSError, "is not this user's own file, or group or others can write it"):
+                    D._reserve(ledger, "c" * 64)
+                self.assertEqual((ledger.read_bytes(), auth.read_bytes()), before)
+                with self.assertRaisesRegex(OSError, "is not this user's own file"):  # the unlocked check in verify()
+                    D._ledger_has(target, h1)
+        ok = self.dir / "o5-ok.txt"  # control: this user's own 0644 ledger is used
+        ok.write_text(h1 + "\n")
+        os.chmod(ok, 0o644)
+        self.assertTrue(D._reserve(ok, "c" * 64))
+        self.assertTrue(D._ledger_has(ok, h1))
+
     # end of OwnerDecisions46fa979
 
 

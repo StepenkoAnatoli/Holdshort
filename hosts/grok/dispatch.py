@@ -288,8 +288,9 @@ def _flocked(path: Path):
         fd = os.open(path, os.O_RDWR | os.O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600)
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise OSError(f"ledger {path.name} is not a regular file; refusing")
+            prob = _ledger_file_problem(st, path)
+            if prob:
+                raise OSError(prob)
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
                 now = os.stat(path, follow_symlinks=False)
@@ -305,6 +306,18 @@ def _flocked(path: Path):
         finally:
             os.close(fd)
     raise OSError(f"ledger {path.name} kept being replaced while it was locked; refusing")
+
+
+def _ledger_file_problem(st, path: Path):
+    """Why a ledger (or auth ledger) file is not trusted, or None (break test of 46fa979, H5): it must be a regular
+    file of this user that group and others cannot write, the same rule _read_private applies to the hand-off
+    files. Another user who owns or can write it could truncate it (a replay) or plant records."""
+    if not stat.S_ISREG(st.st_mode):
+        return f"ledger {path.name} is not a regular file; refusing"
+    if (hasattr(os, "getuid") and st.st_uid != os.getuid()) or st.st_mode & 0o022:
+        return (f"ledger {path.name} is not this user's own file, or group or others can write it (owner uid "
+                f"{st.st_uid}, mode {stat.S_IMODE(st.st_mode):o}); refusing")
+    return None
 
 
 def _ledger_entry(raw: bytes, path: Path) -> list[str]:
@@ -335,8 +348,9 @@ def _ledger_scan(path: Path, visit=None, terminated: bool = False) -> int:
         if parts and visit is not None:
             visit(parts)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError(f"ledger {path.name} is not a regular file; refusing")
+        prob = _ledger_file_problem(os.fstat(fd), path)
+        if prob:
+            raise OSError(prob)
         while True:
             chunk = os.read(fd, 1 << 16)
             if not chunk:
@@ -376,6 +390,9 @@ def _append_line(path: Path, line: str) -> None:
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600)
     try:
         st = os.fstat(fd)
+        prob = _ledger_file_problem(st, path)
+        if prob:
+            raise OSError(prob)
         if not stat.S_ISREG(st.st_mode) or st.st_size + len(data) > LEDGER_MAX_BYTES:
             raise OSError(f"ledger {path.name} is full or not a regular file ({st.st_size} bytes; the bound is "
                           f"{LEDGER_MAX_BYTES}); refusing")
