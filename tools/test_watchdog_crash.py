@@ -1771,7 +1771,7 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 names = os.listdir("/proc")
             except OSError as e:
                 return [], f"/proc could not be listed ({e!r})"
-            found, unreadable, own = [], [], False
+            found, unreadable, own, first = [], [], False, None
             for name in names:
                 if name.isdigit():
                     try:
@@ -1848,14 +1848,18 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                             continue
                         session = int(fields[b"NSsid"].split()[0])
                         live = (session == sid or int(name) in seen) and (state != b"Z" or threads > 1)
-                    except (OSError, ValueError, IndexError, KeyError):  # refused, or no record: may be the session's
+                    # refused, or no record: may be the session's
+                    except (OSError, ValueError, IndexError, KeyError) as e:
                         unreadable.append(int(name))
+                        first = first or (str(e) if isinstance(e, ValueError) else repr(e))
                         continue
                     own = own or int(name) == sid
                     if live:
                         found.append(int(name))
-            if unreadable:
-                return found, f"/proc refused to show processes {unreadable[:10]}"
+            if unreadable:  # with what the first one gave: an open refused, a read failed once open, a record of X
+                # (a refusal was reported where /proc had opened the record and its read failed: the break test of
+                # 8462ad0, H2)
+                return found, f"/proc could not show processes {unreadable[:10]} (the first: {first})"
             # The child's own record is in every complete listing: it is not reaped until the scans are done. A
             # listing without it is short: an outer policy that answered getdents64 with 0 (SECCOMP_RET_ERRNO with 0)
             # made the listing empty without an error, the scan read as settled and empty, and B3 passed with a
