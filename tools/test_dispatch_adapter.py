@@ -433,6 +433,25 @@ class Adapter(unittest.TestCase):
         self.assertTrue(out.startswith(b"key: REFUSED - no ANTHROPIC_API_KEY found in "), out)
         self.assertIn(b" \\u2014 refusing live dispatch (row-4 key placement)\n", out)
 
+    def test_say_writes_a_surrogate_escaped_path_as_its_bytes_on_a_c_locale_console(self):
+        # Python's own stdout under the C locale is ASCII with errors="surrogateescape": a path the operating system
+        # delivered as surrogate escapes is written back as its original bytes, not as \udcxx escapes; a line that
+        # also holds a character no byte can carry (the em dash) is escaped whole
+        def say_on_c_console(text):
+            buf = io.BytesIO()
+            out = io.TextIOWrapper(buf, encoding="ascii", errors="surrogateescape", newline="\n")
+            old_out, sys.stdout = sys.stdout, out
+            try:
+                da._say(text)
+                out.flush()
+            finally:
+                sys.stdout = old_out
+            return buf.getvalue()
+
+        self.assertEqual(say_on_c_console("found in /r\udcc3\udca9po/.env"), b"found in /r\xc3\xa9po/.env\n")
+        self.assertEqual(say_on_c_console("in /r\udcc3\udca9po/.env \u2014 refusing"),
+                         b"in /r\\udcc3\\udca9po/.env \\u2014 refusing\n")
+
     def test_main_output_is_unchanged_on_a_utf8_console(self):
         rc, out = self._main_on(["--check", "mapping"], "utf-8")
         self.assertEqual(rc, 0)
