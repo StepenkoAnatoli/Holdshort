@@ -248,8 +248,8 @@ supervision. It does not call the xAI API and does not perform live routing.
   issuance and the child's consumption require the pair to still hold it,
   under both locks. A half pair (one file moved aside) or two files of
   different generations are refused: nothing is reserved, issued or sent.
-  When a ledger is full, move both files aside together and keep them: a new
-  pair does not know their hashes, and nothing reserved or issued in the old
+  When a ledger is full, follow "Legacy and full ledgers" below: a new pair
+  does not know the old hashes, and nothing reserved or issued in the old
   pair is issued or sent from the new one. A pair holding nothing but its
   generation records is flushed again, files and directory, before its first
   reservation, so a retry after a failed flush does not skip it. An
@@ -277,6 +277,35 @@ supervision. It does not call the xAI API and does not perform live routing.
   carry on. The supervisor (`host_watchdog.py`) still reports one repair
   remaining after such a failure; the dispatcher refuses it. Reusing a task id
   for a different job is refused the same way: give a new job a new task id.
+- What the ledger guarantees (owner decision 2026-12-08): at most one send
+  attempt per decision, and per task id, while the pair's reservation
+  history is intact. A crash after the consumption can mean no send at all,
+  and a lost response leaves the delivery unknown. Use one active ledger
+  pair for all dispatchers that must share replay protection. Its
+  reservation and consumption records must only grow. Backups are suitable
+  for inspection. Restoring either file at its active path can make a
+  previously used decision or authorization appear unused, even when the
+  generation matches. If a restore is known or suspected, stop dispatch,
+  wait for all sending processes to exit, and follow the fresh-pair
+  procedure below. Treat an interrupted send with no response as having an
+  unknown outcome.
+- Legacy and full ledgers (owner decision 2026-12-08: refused, not
+  migrated). A pair written before ledger generations (no `generation`
+  record; a ledger of bare hashes) is refused for every dispatch, with both
+  paths named, and neither file is changed; a full pair refuses new
+  dispatches. For a legacy or full ledger, stop all dispatchers using the
+  pair and wait for their children to exit. Move both files aside together
+  and retain them. A fresh pair rejects old handoffs, but a parent can
+  reserve a still-eligible old decision again. Before resuming, ensure that
+  all potentially attempted decisions have expired, or exclude them and any
+  queued work or inputs that can recreate them. If you cannot establish
+  either condition, keep dispatch paused and preserve the reservation
+  history. A decision stays eligible until the live gates block it (its
+  brief's deadline, its profile's expiry or its fingerprint's maximum age,
+  whichever comes first), not for a fixed time: waiting out the 10-minute
+  authorization lifetime is not enough. A pair that is
+  incomplete (a half pair), mixes generations or holds a record this
+  dispatcher does not write is refused as damaged, not as legacy.
 - `python3 tools/test_grok_host.py` — gate attribution per fixture brief,
   Gates 2–5 by policy variants, exactly one mock request for the general task,
   and no request and no process for blocked, tampered, substituted, replayed

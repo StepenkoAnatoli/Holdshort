@@ -3685,6 +3685,9 @@ sys.exit(d.main(sys.argv[1:]))
                 if when == "after":
                     self.assertEqual(p.returncode, 3, p.stdout)
                     self.assertIn("is used by a child that did not close it", p.stdout)
+                    retry, _ = self.dispatch(brief, first, policy=policy, state=f"q25-{when}-state")
+                    self.assertEqual(retry.returncode, 3, retry.stdout)  # the same decision: a replay
+                    self.assertIn("was already used (replay refused)", retry.stdout)
                 else:
                     self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 again = subprocess.run([sys.executable, str(DISPATCH), "--send-child", str(auth)], capture_output=True,
@@ -3695,6 +3698,177 @@ sys.exit(d.main(sys.argv[1:]))
     def test_q26_the_ledgers_task_id_is_the_decisions(self):
         D = _load(DISPATCH, "grok_dispatch_c55_q26")
         self.assertEqual(D.TASK_ID.pattern, BR.TASK_ID.pattern)
+
+    # The owner's decisions on GPT's F1 and F3 of c5e4566 (2026-12-08): at most one send attempt while the pair's
+    # history is intact, a documented recovery after a suspected restore, and legacy or full pairs refused, not
+    # migrated. Counts are the mock's own.
+
+    def test_q27_concurrent_parents_or_children_on_one_decision_send_once(self):
+        import subprocess
+        brief = self.fix / "brief-general.json"
+        dec = self.decision_for(brief)
+        base = [sys.executable, str(DISPATCH), "--brief", str(brief), "--policy", str(self.policy), "--decision",
+                str(dec), "--base-url", self.mock.url, "--ledger", str(self.ledger)]
+        procs = [subprocess.Popen(base + ["--state-dir", str(self.dir / f"q27-parent-{i}")], stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) for i in range(2)]
+        results = [p.communicate(timeout=120) + (p.returncode,) for p in procs]
+        self.assertEqual(sorted(r[2] for r in results), [0, 3], results)
+        self.assertEqual(len(self.mock.requests()), 1)
+        retry = subprocess.run(base + ["--state-dir", str(self.dir / "q27-retry")], capture_output=True, text=True,
+                               timeout=120)
+        self.assertEqual(retry.returncode, 3, retry.stdout)
+        self.assertEqual(len(self.mock.requests()), 1)  # a later retry adds nothing
+        # two children on one handoff, at once: one consumes and sends, the other is refused
+        self.ledger = self.dir / "q27-children-ledger.txt"
+        D, argv, auth, _ = self.captured_child("q27-children")
+        kids = [subprocess.Popen([sys.executable, str(DISPATCH), *argv], stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True) for _ in range(2)]
+        codes = sorted(k.wait(timeout=60) for k in kids)
+        self.assertEqual(codes, [0, 3])
+        self.assertEqual(len(self.mock.requests()), 2)
+        for _ in range(2):  # and again, later
+            self.assertEqual(subprocess.run([sys.executable, str(DISPATCH), *argv], capture_output=True,
+                                            timeout=60).returncode, 3)
+        self.assertEqual(len(self.mock.requests()), 2)
+
+    def test_q28_after_the_documented_cutover_an_old_handoff_sends_nothing(self):
+        # the recovery after a suspected restore: dispatch stopped, both files moved aside together, a new pair; an
+        # authorization of the old pair, still inside its 600 s, is refused by the new generation
+        import os
+        import subprocess
+        self.ledger = self.dir / "q28-ledger.txt"
+        D, argv, auth, _ = self.captured_child("q28-old")
+        doc = json.loads(auth.read_text())
+        self.assertLess(datetime.now(timezone.utc).timestamp() - doc["created-at"], 600)
+        aside = self.dir / "q28-aside"
+        aside.mkdir()
+        for f in (self.ledger, self.ledger.with_name(self.ledger.name + ".auth")):
+            os.rename(f, aside / f.name)
+        b3 = self.fix / "brief-read-only.json"  # dispatch resumes: a new pair, a new generation
+        p, _ = self.dispatch(b3, self.decision_for(b3), state="q28-new")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn(doc["ledger-generation"], self.ledger.read_text())
+        old = subprocess.run([sys.executable, str(DISPATCH), *argv], capture_output=True, text=True, timeout=60)
+        self.assertEqual(old.returncode, 3, old.stderr)
+        self.assertIn("another generation", old.stderr)
+        self.assertEqual([r["body"]["metadata"]["task-id"] for r in self.mock.requests()], ["read-only-task"])
+
+    def legacy_copy(self, name: str) -> Path:
+        import shutil
+        src = ROOT / "tests" / "fixtures" / "grok-legacy-ledgers" / name
+        dst = self.dir / f"legacy-{name}"
+        shutil.copytree(src, dst)
+        for f in dst.iterdir():
+            os.chmod(f, 0o600)
+        return dst / "ledger.txt"
+
+    def test_q29_a_legacy_pair_is_refused_and_left_intact(self):
+        brief = self.fix / "brief-general.json"
+        dec = self.decision_for(brief)
+        for name in ("reserved-only", "issued-consumed"):
+            with self.subTest(name):
+                self.ledger = self.legacy_copy(name)
+                auth = self.ledger.with_name(self.ledger.name + ".auth")
+                self.assertFalse(self.ledger.read_text().startswith("generation "))  # the format before generations
+                before = (self.ledger.read_bytes(), auth.read_bytes())
+                p, st = self.dispatch(brief, dec, state=f"q29-{name}")
+                self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+                self.assertIn(f"REFUSED: OSError: ledger pair {self.ledger} and {auth} is in the format written "
+                              "before ledger generations (legacy)", p.stdout)
+                self.assertIn('"Legacy and full ledgers" in hosts/grok/README.md (offline)', p.stdout)
+                self.assertIn("No request sent; no process started.", p.stdout)
+                self.assertEqual((self.ledger.read_bytes(), auth.read_bytes()), before)  # byte for byte
+                self.assertFalse((st / "watchdog-state.json").exists())
+                self.assertEqual(list(st.glob("dispatch-*")), [])
+        self.assertEqual(self.mock.requests(), [])
+        self.assertIn("Legacy and full ledgers", (GROK / "README.md").read_text(encoding="utf-8"))
+
+    def test_q30_a_damaged_or_incomplete_pair_is_not_taken_for_a_legacy_one(self):
+        brief = self.fix / "brief-general.json"
+        dec = self.decision_for(brief)
+        legacy_line = (ROOT / "tests" / "fixtures" / "grok-legacy-ledgers" / "reserved-only" / "ledger.txt").read_text()
+        cases = {  # label: (ledger, auth ledger, what the refusal says)
+            "a half pair": (GEN_LINE, "", "not a complete pair"),
+            "two generations": (GEN_LINE, "generation " + "e" * 32 + "\n", "not one pair (their generations differ)"),
+            "a legacy ledger with a generation-bound auth ledger": (legacy_line, GEN_LINE,
+                                                                    "does not begin with its pair's generation record"),
+            "a malformed record": (GEN_LINE + "not a reservation\n", GEN_LINE,
+                                   "has a record this dispatcher did not write"),
+        }
+        for n, (label, (led, auth_text, expect)) in enumerate(cases.items()):
+            with self.subTest(label):
+                self.ledger = self.dir / f"q30-{n}.txt"
+                auth = self.ledger.with_name(self.ledger.name + ".auth")
+                for f, text in ((self.ledger, led), (auth, auth_text)):
+                    f.write_text(text)
+                    os.chmod(f, 0o600)
+                before = (self.ledger.read_bytes(), auth.read_bytes())
+                p, st = self.dispatch(brief, dec, state=f"q30-{n}")
+                self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+                self.assertIn(expect, p.stdout)
+                self.assertNotIn("legacy", p.stdout)
+                self.assertIn("No request sent; no process started.", p.stdout)
+                self.assertEqual((self.ledger.read_bytes(), auth.read_bytes()), before)
+        self.assertEqual(self.mock.requests(), [])
+
+    def test_q31_a_decision_made_before_a_fresh_pair_sends_once_in_it(self):
+        brief = self.fix / "brief-general.json"
+        dec = self.decision_for(brief)  # decided first; the pair does not exist yet
+        self.ledger = self.dir / "q31-fresh.txt"
+        self.assertFalse(self.ledger.exists())
+        p, _ = self.dispatch(brief, dec, state="q31-a")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(self.ledger.read_text().startswith("generation "))
+        p, _ = self.dispatch(brief, dec, state="q31-b")  # resubmitted
+        self.assertEqual(p.returncode, 3, p.stdout)
+        self.assertEqual(len(self.mock.requests()), 1)
+
+    def test_q32_a_decision_stays_eligible_until_the_live_gates_block_it(self):
+        # recovery timing on a controlled clock: a decision still passes the live gates after 600 s (waiting out the
+        # authorization lifetime does not retire it); at its brief's deadline it is refused; and, in a fixture of its
+        # own, the expiry of the only eligible fingerprint refuses it too
+        from datetime import timedelta
+        from types import SimpleNamespace
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_c55_q32")
+
+        class Clock(datetime):
+            at = None
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.at
+
+        def check(brief, policy, dec, at):
+            Clock.at = at
+            args = SimpleNamespace(base_url=self.mock.url, brief=brief, policy=policy, decision=dec,
+                                   ledger=self.dir / "q32-unused-ledger.txt")
+            with mock.patch.object(D, "datetime", Clock):
+                return D.verify(args)[2]
+        brief = self.fix / "brief-general.json"
+        dec = self.decision_for(brief)
+        b = json.loads(brief.read_text())
+        now = datetime.fromisoformat(b["now"].replace("Z", "+00:00")) + timedelta(minutes=1)
+        deadline = datetime.fromisoformat(b["deadline"].replace("Z", "+00:00"))
+        self.assertIsNone(check(brief, self.policy, dec, now + timedelta(seconds=601)))
+        self.assertIsNone(check(brief, self.policy, dec, deadline - timedelta(seconds=1)))
+        why = check(brief, self.policy, dec, deadline)
+        self.assertIsNotNone(why)
+        self.assertIn("decide blocked", why)
+        # the only eligible fingerprint (the lead profile is the direct comparison, never dispatched) expires first
+        pol = json.loads(self.policy.read_text())
+        expires = (now + timedelta(days=1)).date()
+        (mock_profile,) = [pr for pr in pol["profiles"] if pr["id"] == "mock-grok-FAKE"]
+        mock_profile["expires"] = expires.isoformat()
+        policy = self.write("q32-policy.json", pol)
+        b["deadline"] = (now + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        brief2 = self.write("q32-brief.json", b)
+        dec2 = self.decision_for(brief2, policy)
+        at_expiry = datetime(expires.year, expires.month, expires.day, tzinfo=timezone.utc)
+        self.assertIsNone(check(brief2, policy, dec2, at_expiry - timedelta(seconds=1)))
+        why = check(brief2, policy, dec2, at_expiry)
+        self.assertIsNotNone(why)
+        self.assertIn("stale capability fingerprint", why)
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch

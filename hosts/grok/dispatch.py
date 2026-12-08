@@ -546,6 +546,11 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
                           f"{' '.join(parts)[:80]!r}; refusing")
         reserved.add(parts[0])
         jobs.setdefault(parts[1], []).append(parts[0])
+    if _legacy_pair(ledger_fd, auth_fd):
+        raise OSError(f"ledger pair {path} and {auth_path} is in the format written before ledger generations "
+                      "(legacy), which this dispatcher does not migrate: stop every dispatcher using it, then follow "
+                      "\"Legacy and full ledgers\" in hosts/grok/README.md (offline); nothing reserved, issued or "
+                      "sent; refusing")
     auth_size = _ledger_scan(auth_path, auth_entry, terminated=True, fd=auth_fd, exact=True)
     ledger_size = _ledger_scan(path, ledger_entry, terminated=True, fd=ledger_fd, exact=True)
     if not ledger_size and not auth_size:
@@ -581,6 +586,26 @@ def _job_problem(pair, job: str, path: Path):
                 "id is one job, and it is not dispatched again unless every earlier dispatch is known to have stopped "
                 "before its request (use a new task id for a new job; see hosts/grok/README.md)")
     return None
+
+
+def _legacy_pair(ledger_fd: int, auth_fd: int) -> bool:
+    """Whether the pair is one this dispatcher wrote before ledger generations (owner decision 2026-12-08: refused, not
+    migrated; hosts/grok/README.md): neither file begins with a generation record, the ledger is empty or begins with a
+    bare 64-hex decision hash, the auth ledger is empty or begins with an "issued" record of that format (its first
+    record is always one), and not both are empty. Anything else that is not a generation-bound pair is damaged or
+    incomplete, and refused as that by _read_pair."""
+    first = []
+    for fd in (ledger_fd, auth_fd):
+        head = os.pread(fd, LEDGER_LINE_MAX + 1, 0)
+        first.append(head.split(b"\n", 1)[0].decode("utf-8", "replace") if head else None)
+    led, auth = first
+    if led is None and auth is None:
+        return False
+    led_old = led is None or HEX64.fullmatch(led) is not None
+    parts = auth.split(" ") if auth is not None else None
+    auth_old = parts is None or (len(parts) == 4 and parts[0] == "issued" and HEX32.fullmatch(parts[1]) is not None
+                                 and HEX64.fullmatch(parts[2]) is not None and HEX64.fullmatch(parts[3]) is not None)
+    return led_old and auth_old
 
 
 def _reserve(path: Path, h: str, job: str):
