@@ -1808,14 +1808,28 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                         # read as gone, and B3 passed with it running (the break test of 3537c73, H3). A process that
                         # ends between the open and the read is not found by the next open. The open alone is in the
                         # handler that takes a record as gone: a close that failed with ENOENT after a successful read
-                        # reached it as well, and B3 passed with that process running (GPT's thirty-fifth review)
+                        # reached it as well, and B3 passed with that process running (GPT's thirty-fifth review).
+                        # And a failed open shows the process gone only when a fresh listing no longer holds its pid:
+                        # the first lookup of a live process's status can race an exec by one of its threads other
+                        # than the main one (here 72 of 197,145 fresh lookups of a process exec'ing so failed, with
+                        # ENOENT or ESRCH, while it lived), and a first open answered so made B3 pass with that
+                        # process running (the break test of 8462ad0, H4). Still listed, it is opened again, and one
+                        # that keeps failing is unreadable
                         last, gone = None, False
                         for _ in range(100):
                             try:
                                 f = open(f"/proc/{name}/status", "rb")
-                            except (FileNotFoundError, ProcessLookupError):  # its entry is gone: the process too
-                                gone = True
-                                break
+                            except (FileNotFoundError, ProcessLookupError) as e:
+                                try:
+                                    listed = name in os.listdir("/proc")
+                                except OSError as again:
+                                    last = f"could not be opened ({e!r}), nor /proc listed again ({again!r})"
+                                    continue
+                                if not listed:  # its entry is gone and its pid unlisted: the process too
+                                    gone = True
+                                    break
+                                last = f"could not be opened ({e!r}), though /proc still lists it"
+                                continue
                             try:
                                 with f:
                                     data = read_all(f)
