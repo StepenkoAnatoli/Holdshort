@@ -261,13 +261,18 @@ def _read_regular_text(path) -> str:
         return f.read()
 
 
+SIBLING_PREFIX, SIBLING_SUFFIX = ".hs-", ".tmp"  # _new_sibling's names: SIBLING_PREFIX + 16 hex + SIBLING_SUFFIX
+
+
 def _new_sibling(path: Path) -> tuple[int, Path]:
-    """A new, uniquely named file beside path, created exclusively (O_EXCL, never through a link) and opened for
-    writing: the descriptor and its name. No file that already exists, under any name, is opened (GPT on 1d5ac28, F1:
-    the fixed <state>.tmp was opened with truncation, so a hard link there made a save overwrite another file, or
-    the previous state in place before the rename). It is created owner-only (0600, narrowed further by the umask), so
-    what is written there is never readable by others, even before the rename (GPT on a723774, F1)."""
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{os.urandom(8).hex()}.tmp")
+    """A new file in path's directory, created exclusively (O_EXCL, never through a link) and opened for writing: the
+    descriptor and its name. No file that already exists, under any name, is opened (GPT on 1d5ac28, F1: the fixed
+    <state>.tmp was opened with truncation, so a hard link there made a save overwrite another file, or the previous
+    state in place before the rename). Its name is short and independent of path's (24 bytes), so it fits wherever
+    path's own name fits (GPT on a723774, F3: the pid and 16 hex appended to a 240-byte state name exceeded the 255-byte
+    limit of a name). It is created owner-only (0600, narrowed further by the umask), so what is written there is
+    never readable by others, even before the rename (GPT on a723774, F1)."""
+    tmp = path.with_name(f"{SIBLING_PREFIX}{os.urandom(8).hex()}{SIBLING_SUFFIX}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     return os.open(tmp, flags, 0o600), tmp
 

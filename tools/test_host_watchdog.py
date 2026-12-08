@@ -1070,6 +1070,26 @@ class SupervisorPreflight(unittest.TestCase):
         finally:
             os.umask(old_umask)
 
+    @unittest.skipIf(__import__("os").name == "nt", "Windows limits the whole path, not one name")
+    def test_a_state_or_report_name_near_the_component_limit_is_written(self):
+        # GPT on a723774, F3: the temporary name appended the pid and 16 hex to the whole state name, so a 240-byte
+        # state name (its lock and report fit in 255) failed with ENAMETOOLONG
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            s = d / ("s" * 235 + ".json")  # 240 bytes; the lock is 245 and the default report 248
+            self.assertIsNone(wd.state_write_problem(s))
+            wd.save_state(s, self.STATE)
+            self.assertEqual(json.loads(s.read_text(encoding="utf-8")), self.STATE)
+            fail = [sys.executable, "-c", "import sys; sys.exit(1)"]
+            r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", cmd=fail)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertTrue((d / ("s" * 235 + ".blocked.json")).is_file())
+            out = d / ("p" * 250 + ".json")  # an explicit report name of 255 bytes
+            r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", "--escalation-out", str(out), cmd=fail)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertTrue(out.is_file())
+            self.assertEqual(sorted(p.name for p in d.iterdir() if p.name.endswith(".tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
