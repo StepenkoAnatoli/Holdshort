@@ -478,6 +478,16 @@ After GPT's review of eac3c3f and its thirty-fifth review of #179 (test code onl
   - only a failed open takes a record as gone: a close that failed with ENOENT after the read reached the same
     handler, and B3 passed with a process left in the control's session
   - the comment on the runner and the case states the kernel's own access check and Yama's PR_SET_PTRACER exception
+
+After the break test of #179 at 8462ad0 (its contract probes on that delta; test code only):
+  - a read of a /proc file that returns nothing (None: EAGAIN) is an error, handled as the other read errors are:
+    an outer filter that answered reads of 8192 bytes so ended the case, and B3 failed with "1 != 0" (H3)
+  - a failed open of a status record shows the process gone only once a fresh listing no longer holds its pid: the
+    first lookup of a live process's status can race an exec by a thread other than its main one (72 of 197,145
+    fresh lookups failed so), and a first open answered so made B3 pass with that process running (H4)
+  - the skip says what the first unreadable record gave, not "refused" where its read failed once open (H2)
+  - a case without no_new_privs, or still dumpable, is unusable since GPT's review of eac3c3f (B3 skips, or fails
+    with HOLDSHORT_REQUIRE_SECCOMP=1), where the notes above say it failed B3; the runner's asserts say so (H1)
 """
 from __future__ import annotations
 
@@ -2584,6 +2594,10 @@ class GroupIdReuse(unittest.TestCase):
             if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
                 self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
             self.skipTest(why)
+        # The case refuses before its first child where any of the next three does not hold: it is then unusable,
+        # and B3 skips above, or fails with HOLDSHORT_REQUIRE_SECCOMP=1 (since GPT's review of eac3c3f; before it,
+        # such a case failed B3 here, as the notes of GPT's twenty-fifth review and the break test of 71dbfc5 say).
+        # The asserts check what the case reported once more.
         # B3's children cannot gain privileges (PR_SET_NO_NEW_PRIVS in force before the first): without it, a
         # setuid-root member left by the control hid a child from the group's scan (GPT's twenty-fifth review)
         self.assertIs(r.get("no_new_privs"), True, f"B3's children could gain privileges: {r}")
