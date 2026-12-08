@@ -555,6 +555,17 @@ After GPT's forty-third review of #179 (test code only):
     fake fork returned the parent's answer only, so the child's side was untested (finding 2)
   - a stdin the asking child cannot close does not stop it: stdin is not one of case()'s pipes, and a usable
     preflight skipped (finding 3)
+
+After GPT's forty-fourth review and the break test of #179 at e9c2101 (test code only):
+  - a refused fork of the asking child (EPERM, or ENOMEM as under strict overcommit), or a refused wait for it, is
+    reported: either ended the case, and B3 failed "1 != 0" where it had passed before the asker (H1)
+  - the asking child's 5 s are the case's own polling time, so a stop of the case is not counted, and a status reaped
+    after SIGKILL that shows a normal end counts as one: stopped for 6 s as the child started, B3 skipped (H3)
+  - run_bounded's docstring states that a policy that traps waitid matched by its number alone, or the fork of the
+    asking child, ends the case as one on kill(2) does: it said only kill(2) (H1, H2)
+  - a child not seen to end is said to be so: it was "ended with None" (H4)
+  - the child test refuses fstat with EPERM too, and a signal that ends the asking child is said to come during the
+    preflight, not from waitid, which it may not have reached (GPT's forty-fourth review, points 4 and 5)
 """
 from __future__ import annotations
 
