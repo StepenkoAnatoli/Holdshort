@@ -2764,7 +2764,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 
 class GPTReview7da420c(OwnerDecisions46fa979):
     """GPT's reviews of 7da420c (Convos #71: q1, q2), d081534 (Convos #73: q3, q4), 1d5ac28 (Convos #75:
-    q5-q7), a723774 (Convos #77: q8, q9) and 26570ad (Convos #79: q10-q12)."""
+    q5-q7), a723774 (Convos #77: q8, q9) and 26570ad (Convos #79: q10-q13)."""
 
     def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
         self.assertFalse(t.is_alive())
@@ -3113,6 +3113,31 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         for f in (ok, ok.with_name(ok.name + ".auth")):
             os.chmod(f, 0o600)
         self.assertTrue(D._reserve(ok, "2" * 64))
+
+    def test_q13_a_consuming_childs_refusal_is_recorded_even_when_its_stderr_fails(self):
+        # GPT on 26570ad, 8: the child printed its refusal before recording it; a stderr that raised on that write left
+        # a consumed authorization with neither a send nor a refusal record
+        import os
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_265_q13")
+        priv = self.dir / f"dispatch-{'f' * 32}"
+        os.mkdir(priv, 0o700)
+        os.chmod(priv, 0o700)
+
+        class Broken:
+            def write(self, s):
+                raise OSError(5, "Input/output error")
+
+            def flush(self):
+                raise OSError(5, "Input/output error")
+        refused = (None, None, None, None, "authorization expired", True)
+        with mock.patch.object(D, "child_verify", lambda p: refused), mock.patch.object(sys, "stderr", Broken()):
+            try:
+                rc = D.send_child(["--send-child", str(priv / "auth.json")])
+            except OSError:
+                rc = None
+        self.assertEqual(json.loads((priv / D.REFUSAL_FILE).read_text())["refused-in-child"], "authorization expired")
+        self.assertEqual(rc, D.REFUSED)
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch

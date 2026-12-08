@@ -914,9 +914,10 @@ def send_child(argv) -> int:
     auth_path = Path(argv[1])
     args, brief, dec, body, why, consumed = child_verify(auth_path)
     if why:
-        print(shown(f"REFUSED in child: {why}; nothing sent"), file=sys.stderr)
         if consumed:  # a child that did not consume this authorization cannot speak for the one that did
-            _report_refusal(auth_path.parent, why)
+            _report_refusal(auth_path.parent, why)  # first: the diagnostic below is best effort (GPT on 26570ad, 8)
+        with contextlib.suppress(OSError, ValueError):  # a stderr that fails or is closed must not lose the record
+            print(shown(f"REFUSED in child: {why}; nothing sent"), file=sys.stderr)
         return REFUSED
     response = auth_path.parent / "response.json"
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
