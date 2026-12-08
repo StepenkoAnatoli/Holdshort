@@ -56,7 +56,10 @@ opt-in OpenRouter real mode described below.
   partly written (every later read then refuses until it is repaired). A
   reservation that cannot be written refuses with a ledger error, nothing
   sent. A request log that is not a regular file (a FIFO, say) refuses at once
-  instead of blocking. A transport failure of any type settles the call at
+  instead of blocking. Before the decision is used, a spend ledger file or a
+  request log that is one of the supervisor's files in `--state-dir` (its
+  state, lock, escalation packages, or a name like its temporary files) is
+  refused, as #185 refuses it for the replay ledger. A transport failure of any type settles the call at
   its worst case. An abandoned log worker writes through its own duplicate of the
   log's descriptor, so a late line can only land in the request log. A single local ledger write or fsync
   that the kernel blocks cannot be interrupted from Python; the watchdog is the

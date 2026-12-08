@@ -4812,5 +4812,47 @@ class GPT24_ReviewOf6060cfb(Base):
                 self.assertGreater(OR.worst_case_micro(est, n + 1, price), budget)
 
 
+class Coord25_IntegrationOf26570ad(Base):
+    """The coordinator on the merge of #185's 26570ad: #185 keeps the replay ledger apart from the supervisor's files
+    (GPT on a723774, F2), but real mode has more files of its own: the spend ledger (with its head and lock) and the
+    request log, which the user names. A request log at the supervisor's state, lock, escalation package or temporary
+    name was appended to beside the watchdog's own writes."""
+
+    BODY = GPT14_ReviewOfC2554df.BODY
+
+    def _refused(self, log):
+        self.log = log
+        bp, pp, dp, dec = self.decided()
+        rc, rec, _, _ = self.dispatch(bp, pp, dp)
+        self.assertEqual((rc, rec.calls), (3, []), self.out)
+        self.assertIn("supervisor", self.out)
+        used = self.used.read_text() if self.used.exists() else ""
+        self.assertNotIn(dec["decision-sha256"], used, "the decision was burned")
+        self.assertFalse(os.path.lexists(log) and log.stat().st_size, "the request log was written")
+
+    def test_a_request_log_at_a_supervisor_file_is_refused_before_the_decision_is_used(self):
+        st = self.dir / "state"
+        for name in ("watchdog-state.json", "watchdog-state.json.lock", "watchdog-state.blocked.json",
+                     "watchdog-state.needs-human.json", ".hs-0123456789abcdef.tmp", "WATCHDOG-STATE.JSON"):
+            with self.subTest(name):
+                shutil.rmtree(st, ignore_errors=True)  # each case: a fresh state directory and replay-ledger pair
+                for f in (self.used, self.used.with_name(self.used.name + ".auth")):
+                    f.unlink(missing_ok=True)
+                self._refused(st / name)
+
+    def test_control_a_request_log_elsewhere_in_the_state_directory_is_used(self):
+        self.log = self.dir / "state" / "requests.jsonl"
+        bp, pp, dp, _ = self.decided()
+        rc, rec, _, _ = self.dispatch(bp, pp, dp)
+        self.assertEqual((rc, len(rec.calls)), (0, 1), self.out)
+
+    def test_the_spend_ledger_files_are_checked_too(self):
+        D = load("dispatch.py")
+        wd = D._load("host_watchdog", D.WATCHDOG_FILE)
+        st = self.dir / "state" / D.WATCHDOG_STATE
+        self.assertIsNone(D._real_files_clash(wd, st, [self.spend, self.log]))
+        self.assertIn("supervisor", D._real_files_clash(wd, st, [self.spend, st.with_name(st.name + ".lock")]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

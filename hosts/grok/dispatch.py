@@ -263,6 +263,7 @@ NEEDS["openrouter.py"] = {
     "content_of": ("a synchronous function of (reply)", _accepts(None)),
     "fixed_path_problem": ("a synchronous function of (given, canonical, what)", _accepts(None, None, None)),
     "has_key": ("a synchronous function of ()", _accepts()),
+    "ledger_files": ("a synchronous function of (ledger)", _accepts(None)),
     "live_price_problem": ("a synchronous function of (model, price)", _accepts(None, None)),
     "max_tokens_within": ("a synchronous function of (budget, prompt_est, price)", _accepts(None, None, None)),
     "own_file_problem": ("a synchronous function of (path)", _accepts(None)),
@@ -699,6 +700,34 @@ def _ledger_clash(wd, state: Path, ledger: Path):
             return (f"the ledger file {led} is named like the supervisor's temporary files in {state.parent}; keep the "
                     "ledger apart from the --state-dir's supervisor files")
     return None
+
+
+def _real_files_clash(wd, state: Path, paths):
+    """Why one of real mode's own files (the spend ledger, its head and lock, the request log) is one of the
+    supervisor's files for this state, or None: the same comparison _ledger_clash makes for the replay ledger (#185,
+    GPT on a723774, F2), applied to the files real mode writes beside it (the coordinator on the merge of 26570ad: a
+    request log named watchdog-state.json was appended to where the watchdog keeps its state)."""
+    prefix, suffix = _name_key(wd.SIBLING_PREFIX), _name_key(wd.SIBLING_SUFFIX)
+    for f in paths:
+        f = Path(f)
+        for own in wd.supervisor_paths(state):
+            if _one_place(f, own):
+                return (f"real mode's file {f} is the supervisor's {own.name} in {state.parent} (the same file or the "
+                        "same name); keep the spend ledger and the request log apart from the --state-dir's supervisor "
+                        "files")
+        key = _name_key(f.name)
+        if key.startswith(prefix) and key.endswith(suffix) and _same_dir(f.parent, state.parent):
+            return (f"real mode's file {f} is named like the supervisor's temporary files in {state.parent}; keep the "
+                    "spend ledger and the request log apart from the --state-dir's supervisor files")
+    return None
+
+
+def real_supervisor_problem(args):
+    """_real_files_clash for this real dispatch's spend ledger files and request log, before the decision is used."""
+    wd = _load("host_watchdog", WATCHDOG_FILE)
+    OR = _load("grok_openrouter", "openrouter.py")
+    return _real_files_clash(wd, args.state_dir / WATCHDOG_STATE,
+                             [*OR.ledger_files(Path(args.spend_ledger)), Path(args.request_log)])
 
 
 def supervisor_problem(state_dir: Path, task_id: str, timeout, ledger: Path | None = None):
@@ -1362,6 +1391,8 @@ def main(argv=None) -> int:
                 why = str(exc)
         if why is None:
             why = supervisor_problem(args.state_dir, dec["task-id"], args.timeout, ledger=args.ledger)
+        if why is None and args.real_openrouter:  # real mode's own files too (the coordinator on the merge of 26570ad)
+            why = real_supervisor_problem(args)
         if why is None and not _reserve(args.ledger, dec["decision-sha256"]):
             why = f"decision {dec['decision-sha256']} was already used (replay refused)"
         if why is None:  # after the reservation: a failure here refuses and the hash stays used
