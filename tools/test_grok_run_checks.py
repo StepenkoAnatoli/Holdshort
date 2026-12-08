@@ -45,6 +45,13 @@ def _load(path: Path, name: str):
 
 
 RC = _load(RUN_CHECKS, "grok_run_checks_test")
+# Runs run_checks.py as a program with TEST_QUARANTINE_ROOT set in its process: the quarantine namespace has no flag or
+# variable (one per user, GPT on d4af6e7); tests move it, as tests move openrouter.TEST_STATE_ROOT. argv: run_checks.py,
+# the test root, then run_checks.py's own arguments.
+QDRIVER = ("import importlib.util, sys\n"
+           "spec = importlib.util.spec_from_file_location('run_checks_qdriver', sys.argv[1])\n"
+           "rc = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(rc)\n"
+           "rc.TEST_QUARANTINE_ROOT = sys.argv[2]\nsys.argv = [sys.argv[1], *sys.argv[3:]]\nsys.exit(rc.main())\n")
 SANDBOX_OK = bool(RC._sandbox().sandbox_status()[0])
 
 PASSING = "import unittest\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1 + 1, 2)\n"
@@ -58,10 +65,19 @@ class Base(unittest.TestCase):
         self.ws = self.dir / "ws"
         (self.ws / "tests").mkdir(parents=True)
         self.state = self.dir / "state"
-        self.qdir = self.dir / "quarantine"  # never the user's real quarantine directory (hermetic tests)
+        # never the user's real quarantine directory (hermetic tests): the root stands for <home>/.local/state
+        self.qroot = self.dir / "state-root"
+        self.qroot.mkdir()
+        self.qdir = self.qroot / "holdshort" / "grok" / "quarantine"
+        self._qroot_before, RC.TEST_QUARANTINE_ROOT = RC.TEST_QUARANTINE_ROOT, str(self.qroot)
 
     def tearDown(self):
+        RC.TEST_QUARANTINE_ROOT = self._qroot_before
         self._td.cleanup()
+
+    def cmd(self, *args, root=None) -> list[str]:
+        """run_checks.py with this test's quarantine root (see QDRIVER)."""
+        return [sys.executable, "-c", QDRIVER, str(RUN_CHECKS), str(root or self.qroot), *args]
 
     def brief(self, *commands, test_body=PASSING):
         if test_body is not None:
@@ -74,9 +90,8 @@ class Base(unittest.TestCase):
 
     def run_checks(self, brief: Path, decision: Path | None = None, env=None, timeout=60):
         out = self.dir / "outcome.json"
-        cmd = [sys.executable, str(RUN_CHECKS), "--brief", str(brief), "--state-dir", str(self.state),
-               "--outcome-out", str(out), "--timeout", str(timeout), "--actual-spend", "0.0123",
-               "--quarantine-dir", str(self.qdir)]
+        cmd = self.cmd("--brief", str(brief), "--state-dir", str(self.state), "--outcome-out", str(out), "--timeout",
+                       str(timeout), "--actual-spend", "0.0123")
         if decision is not None:
             cmd += ["--decision", str(decision)]
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env)
@@ -332,8 +347,7 @@ class EvidenceBoundary(Base):
         for args in (["--state-dir", str(self.ws / ".state")],
                      ["--state-dir", str(self.state), "--outcome-out", str(self.ws / "outcome.json")]):
             with self.subTest(args=args):
-                cmd = [sys.executable, str(RUN_CHECKS), "--brief", str(brief), "--actual-spend", "0",
-                       "--quarantine-dir", str(self.qdir), *args]
+                cmd = self.cmd("--brief", str(brief), "--actual-spend", "0", *args)
                 if "--outcome-out" not in args:
                     cmd += ["--outcome-out", str(self.dir / "o.json")]
                 p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
@@ -359,9 +373,8 @@ class EvidenceBoundary(Base):
         out = self.dir / "o.json"
         for spend in (None, "-1", "nan"):
             with self.subTest(spend=spend):
-                cmd = [sys.executable, str(RUN_CHECKS), "--brief", str(brief), "--state-dir", str(self.state),
-                       "--outcome-out", str(out), "--quarantine-dir", str(self.qdir)] + (
-                           ["--actual-spend", spend] if spend else [])
+                cmd = self.cmd("--brief", str(brief), "--state-dir", str(self.state), "--outcome-out", str(out),
+                               *(["--actual-spend", spend] if spend else []))
                 p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
                 self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
                 self.assertFalse(out.exists())
@@ -422,8 +435,14 @@ class WatchdogExit(Base):
                   "    entry = {{'outcome': 'success' if RC == 0 else 'failed'}}\n"
                   "    if CLEANUP != 'absent':\n"
                   "        entry['exit_cleanup'] = CLEANUP\n"
-                  "    if CLEANUP != 'no-state':  # host_watchdog's per-run state, as it records the attempt\n"
+                  "    if CLEANUP == 'bad-utf8':\n"
+                  "        Path(state).write_bytes(b'{{\"history\": [\\xff]}}')\n"
+                  "    elif CLEANUP != 'no-state':  # host_watchdog's per-run state, as it records the attempt\n"
                   "        Path(state).write_text(json.dumps({{'history': [entry]}}))\n"
+                  "    if MODE == 'replace-quarantine':  # the quarantine directory's path is taken over mid-check\n"
+                  "        q = Path({qdir!r})\n"
+                  "        q.rename(q.with_name('quarantine-validated'))\n"
+                  "        q.mkdir(mode=0o700)\n"
                   "    if MODE == 'foreign':  # another invocation wrote the fixed name check-1.log; this run wrote nothing\n"
                   "        log, run = log.parent / 'check-1.log', None\n"
                   "    elif MODE == 'wrong-run':  # a log at this run's path whose header names another run\n"
@@ -439,12 +458,13 @@ class WatchdogExit(Base):
         fake = self.dir / f"fakehost-{watchdog_rc}-{mode}-{cleanup}-{len(list(self.dir.glob('fakehost-*')))}"
         fake.mkdir()  # one directory per run: a rewritten route.py could load a stale .pyc
         (fake / "route.py").write_text(self.FAKE_ROUTE.format(rc=watchdog_rc, mode=mode, cleanup=cleanup,
-                                                              evidence=RC.EVIDENCE), encoding="utf-8")
+                                                              evidence=RC.EVIDENCE, qdir=str(self.qdir)),
+                                       encoding="utf-8")
         (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n", encoding="utf-8")
         brief, out = self.brief("python3 -m unittest discover -s tests"), fake / "outcome.json"
         argv, here, cwd = sys.argv, RC.HERE, os.getcwd()
         sys.argv = ["run_checks.py", "--brief", str(brief), "--state-dir", str(self.state), "--outcome-out", str(out),
-                    "--actual-spend", "0", "--quarantine-dir", str(self.qdir), *extra]
+                    "--actual-spend", "0", *extra]
         RC.HERE = fake
         try:
             with contextlib.redirect_stdout(io.StringIO()):
@@ -554,13 +574,49 @@ class WatchdogExit(Base):
                  "quarantine directory inside the workspace": ["--state-dir", str(self.state)]}
         for case, args in cases.items():
             with self.subTest(case=case):
-                qdir = self.ws / ".q" if "inside the workspace" in case else self.qdir
-                p = subprocess.run([sys.executable, str(RUN_CHECKS), "--brief", str(brief), "--actual-spend", "0",
-                                    "--quarantine-dir", str(qdir), *args], capture_output=True, text=True, timeout=60)
+                root = self.ws / ".root" if "inside the workspace" in case else self.qroot
+                root.mkdir(exist_ok=True)
+                p = subprocess.run(self.cmd("--brief", str(brief), "--actual-spend", "0", *args, root=root),
+                                   capture_output=True, text=True, timeout=60)
                 self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
-                self.assertIn("refusing: --", p.stderr)
+                self.assertIn("refusing: ", p.stderr)
                 self.assertNotIn("check 1:", p.stdout)
                 self.assertFalse((self.qdir / name).exists())
+
+    def test_q7_the_quarantine_directory_is_opened_without_following_symlinks(self):
+        # GPT on d4af6e7, F1: the directory was resolved before the private-directory check, so a symlink at its path
+        # was followed and accepted
+        elsewhere = self.dir / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        self.qdir.parent.mkdir(parents=True)
+        self.qdir.symlink_to(elsewhere)
+        code, rec = self.run_main(0)
+        self.assertEqual((code, rec), (2, None))
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_q8_markers_stay_in_the_directory_that_was_validated(self):
+        # GPT on d4af6e7, F1: marker I/O by path could reach a directory that replaced the validated one
+        code, rec = self.run_main(0, mode="replace-quarantine", cleanup="not-verified")
+        st = os.stat(self.ws)
+        name = f"{st.st_dev}-{st.st_ino}.json"
+        self.assertTrue((self.qdir.with_name("quarantine-validated") / name).exists())
+        self.assertEqual(list(self.qdir.iterdir()), [])
+
+    def test_q9_one_quarantine_namespace_per_user(self):
+        # GPT on d4af6e7, F2: a caller-chosen --quarantine-dir gave the same workspace another namespace
+        brief = self.brief("python3 -m unittest discover -s tests")
+        p = subprocess.run(self.cmd("--brief", str(brief), "--state-dir", str(self.state), "--quarantine-dir",
+                                    str(self.dir / "other")), capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("unrecognized arguments: --quarantine-dir", p.stderr)
+        self.assertNotIn("check 1:", p.stdout)
+
+    def test_q10_a_state_that_is_not_utf8_is_unreadable_not_a_crash(self):
+        # GPT on d4af6e7, F3
+        code, rec = self.run_main(0, cleanup="bad-utf8")
+        check = rec["evidence"]["checks"][0]
+        self.assertEqual((code, check["status"], check["cleanup"]), (1, "cleanup-unverified", "unreadable"), check)
+        self.assertTrue(self.marker().exists())
 
     # Two invocations on the same workspace, each in its own process and with its own state directory. A readiness
     # barrier starts both main() calls together, and the fake supervise() of whichever check starts first waits until the
@@ -585,11 +641,12 @@ class WatchdogExit(Base):
               "spec = importlib.util.spec_from_file_location('rc_driver', sys.argv[1])\n"
               "rc = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(rc)\n"
               "rc.HERE, barrier, me = Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]\n"
+              "rc.TEST_QUARANTINE_ROOT = sys.argv[5]\n"
               "(barrier / ('ready-' + me)).write_text('')\n"
               "end = time.monotonic() + 30\n"
               "while len(list(barrier.glob('ready-*'))) < 2 and time.monotonic() < end:\n"
               "    time.sleep(0.01)\n"
-              "sys.argv = ['run_checks.py', *sys.argv[5:]]\n"
+              "sys.argv = ['run_checks.py', *sys.argv[6:]]\n"
               "code = rc.main()\n"
               "(barrier / ('done-' + me)).write_text(str(code))\n"
               "sys.exit(code)\n")
@@ -608,8 +665,7 @@ class WatchdogExit(Base):
         (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n", encoding="utf-8")
         brief = self.brief("python3 -m unittest discover -s tests")
         procs = [subprocess.Popen([sys.executable, "-c", self.DRIVER, str(RUN_CHECKS), str(fake), str(barrier), str(n),
-                                   "--brief", str(brief), "--state-dir", str(self.dir / f"state-{n}"),
-                                   "--quarantine-dir", str(self.qdir)],
+                                   str(self.qroot), "--brief", str(brief), "--state-dir", str(self.dir / f"state-{n}")],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for n in (1, 2)]
         results = [(p.wait(timeout=120), *p.communicate()) for p in procs]
         events = [line.split() for line in spans.read_text().splitlines()]
@@ -655,8 +711,7 @@ class WatchdogExit(Base):
             alias.symlink_to(other)  # a deployment switches the alias after the lock is taken
             return fd
         argv, here, cwd = sys.argv, RC.HERE, os.getcwd()
-        sys.argv = ["run_checks.py", "--brief", str(brief), "--state-dir", str(self.state), "--quarantine-dir",
-                    str(self.qdir)]
+        sys.argv = ["run_checks.py", "--brief", str(brief), "--state-dir", str(self.state)]
         RC.HERE, RC._lock_workspace = fake, lock_then_switch
         try:
             with contextlib.redirect_stdout(io.StringIO()):
@@ -854,8 +909,7 @@ class FrontEndDeath(Base):
         body = ("import os, time, unittest\n\nclass T(unittest.TestCase):\n    def test_slow(self):\n"
                 "        open('/work/started', 'w').close()\n        time.sleep(5)\n")
         brief = self.brief("python3 -m unittest discover -s tests", test_body=body)
-        cmd = [sys.executable, str(RUN_CHECKS), "--brief", str(brief), "--timeout", "60", "--quarantine-dir",
-               str(self.qdir)]
+        cmd = self.cmd("--brief", str(brief), "--timeout", "60")
         first = subprocess.Popen(cmd + ["--state-dir", str(self.dir / "s1")], stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE)
         end = time.monotonic() + 60

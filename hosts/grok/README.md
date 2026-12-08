@@ -269,7 +269,12 @@ opt-in OpenRouter real mode described below.
       keyed to the locked directory's identity (`<st_dev>-<st_ino>.json`),
       lives in this user's quarantine directory
       (`~/.local/state/holdshort/grok/quarantine`, private, home from the
-      password database; `--quarantine-dir` overrides it, for tests). So a
+      password database; there is no flag or variable for it, so every
+      invocation sees the same markers; tests move it in process, as they
+      move `openrouter.TEST_STATE_ROOT`). Below the home every component
+      is opened without following symlinks, and must be owned by this
+      user; the last must be private. Every marker read, write, replace
+      and unlink goes through that directory's descriptor. So a
       renamed or aliased workspace keeps its quarantine. The marker exists
       from before each check until that confirmation. If the cleanup is not
       confirmed (`not-verified`, `failed`, missing, no state), the check is

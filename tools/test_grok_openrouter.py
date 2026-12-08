@@ -570,7 +570,20 @@ class RealDispatch(Base):
         self.assertIn("deadline expired", json.loads((auth.parent / "child-refusal.json").read_text())["refused-in-child"])
 
 
+# run_checks.py with its quarantine root moved for the test (its namespace has no flag or variable; see
+# tools/test_grok_run_checks.py QDRIVER)
+QDRIVER = ("import importlib.util, sys\n"
+           "spec = importlib.util.spec_from_file_location('run_checks_qdriver', sys.argv[1])\n"
+           "rc = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(rc)\n"
+           "rc.TEST_QUARANTINE_ROOT = sys.argv[2]\nsys.argv = [sys.argv[1], *sys.argv[3:]]\nsys.exit(rc.main())\n")
+
+
 class Helpers(Base):
+    def quarantine_root(self) -> Path:
+        root = self.dir / "quarantine-root"
+        root.mkdir(exist_ok=True)
+        return root
+
     def test_q1_run_policy_refuses_the_repo_and_qualifies_only_measured_passes(self):
         G = load("grok_run_policy_t", "openrouter_run_policy.py")
         cal = self.dir / "cal"
@@ -786,8 +799,8 @@ class Helpers(Base):
             {"command": "bash -c true", "expect": "not run"}])
         bp = self.write("b.json", b)
         env = dict(os.environ, OPENROUTER_API_KEY=DUMMY)
-        p = subprocess.run([sys.executable, str(GROK / "run_checks.py"), "--brief", str(bp), "--state-dir", str(self.dir / "st"),
-                            "--quarantine-dir", str(self.dir / "quarantine")],
+        p = subprocess.run([sys.executable, "-c", QDRIVER, str(GROK / "run_checks.py"), str(self.quarantine_root()),
+                            "--brief", str(bp), "--state-dir", str(self.dir / "st")],
                            capture_output=True, text=True, timeout=120, env=env)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("check 2: NOT RUN", p.stdout)
@@ -809,8 +822,8 @@ class Helpers(Base):
             "except OSError:\n    pass\n"
             "open('probe-result.txt', 'w').write(','.join(bad))\nsys.exit(1 if bad else 0)\n", encoding="utf-8")
         bp = self.write("b.json", self.brief(acceptanceChecks=[{"command": "python3 probe.py", "expect": "exit 0"}]))
-        p = subprocess.run([sys.executable, str(GROK / "run_checks.py"), "--brief", str(bp), "--state-dir", str(self.dir / "st"),
-                            "--quarantine-dir", str(self.dir / "quarantine")],
+        p = subprocess.run([sys.executable, "-c", QDRIVER, str(GROK / "run_checks.py"), str(self.quarantine_root()),
+                            "--brief", str(bp), "--state-dir", str(self.dir / "st")],
                            capture_output=True, text=True, timeout=180)
         self.assertFalse(escaped.exists(), "a check wrote outside the workspace")
         if sandbox_ok():
