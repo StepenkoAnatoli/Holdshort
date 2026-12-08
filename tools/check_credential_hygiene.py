@@ -74,8 +74,10 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -574,7 +576,47 @@ def save_baseline(path: Path, entries: dict[str, str], note: str) -> None:
     }
     if note:
         doc["last_update_note"] = note
-    path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    # written beside the baseline and moved over it once complete: a failed write leaves the triage record as it was
+    text = json.dumps(doc, indent=2) + "\n"
+    _replace_atomically(path, lambda fh: fh.write(text))
+
+
+def _replace_atomically(path: Path, write, *, newline: str | None = None) -> None:
+    """Replace path whole or not at all. Through a symlink: the file replaced is the one path resolves to, the file
+    every reader of path sees (an in-place write followed the link too), and the link is left as it was. write(fh)
+    fills a temporary file in that file's directory (so os.replace is one rename on one filesystem); it is flushed and
+    fsynced, given the file's permission bits (a new file gets the umask's default, as open() would give it), and
+    only then moved over the file. On any failure the temporary file is removed and the file is left byte for byte as
+    it was, where writing in place had already truncated it. A file with more than one hard link is refused before
+    anything is written: replacing it would leave its other names with the old content. Text is UTF-8, and a lone
+    surrogate is written as its \\udcXX escape (backslashreplace). On Windows os.replace fails while another process
+    holds the file open without delete sharing; it is then left as it was and the error raised."""
+    target = Path(os.path.realpath(path))
+    try:
+        st = os.stat(target)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    else:
+        if st.st_nlink > 1:
+            raise OSError(f"{target} has {st.st_nlink} hard links: replacing it would leave the other names with the "
+                          "old content, so it is not written")
+        mode = stat.S_IMODE(st.st_mode)
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    try:
+        with open(fd, "w", encoding="utf-8", errors="backslashreplace", newline=newline) as fh:
+            write(fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------- run
@@ -635,6 +677,21 @@ def inspect(store_path: Path | None = None, gh_config_override: Path | None = No
             config, secret_names, secrets_desc)
 
 
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
+
+
 def run(args) -> int:
     try:
         (entries, store_desc, store_available, hosts, hosts_desc,
@@ -654,28 +711,28 @@ def run(args) -> int:
                                            else f"class={f.cls}")
                     added += 1
             save_baseline(args.baseline, baseline, args.note)
-            print(f"credential_hygiene: baseline updated — {added} entry(ies) recorded in "
-                  f"{args.baseline}")
+            _say(f"credential_hygiene: baseline updated — {added} entry(ies) recorded in "
+                 f"{args.baseline}")
             return 0
         if new:
-            print(f"credential_hygiene: {len(new)} NEW finding(s) — DO NOT COMMIT until "
-                  f"triaged (store: {store_desc}; gh config: {hosts_desc}):")
+            _say(f"credential_hygiene: {len(new)} NEW finding(s) — DO NOT COMMIT until "
+                 f"triaged (store: {store_desc}; gh config: {hosts_desc}):")
             for f in new:
                 for line in f.render():
-                    print(line)
-            print("  triage: delete/adopt the entry; if it is known and acceptable, run")
-            print("          python tools/check_credential_hygiene.py --update-baseline "
-                  "--note \"...\"")
+                    _say(line)
+            _say("  triage: delete/adopt the entry; if it is known and acceptable, run")
+            _say("          python tools/check_credential_hygiene.py --update-baseline "
+                 "--note \"...\"")
             return 1
         summary = (f"credential_hygiene: clean (0 new findings; {len(known)} baselined; "
                    f"store: {store_desc}; gh config: {hosts_desc}; secrets: {secrets_desc})")
-        print(summary)
+        _say(summary)
         for line in info:
-            print(f"  info: {line}")
+            _say(f"  info: {line}")
         if other:
             shown = ", ".join(other[:3]) + (" ..." if len(other) > 3 else "")
-            print(f"  info: {len(other)} other store entr(ies) not judged (not git:/gh: "
-                  f"targets): {shown}")
+            _say(f"  info: {len(other)} other store entr(ies) not judged (not git:/gh: "
+                 f"targets): {shown}")
         return 0
     except FailClosed as e:
         print(f"credential_hygiene: FAIL-CLOSED — {e}", file=sys.stderr)

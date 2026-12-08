@@ -82,9 +82,9 @@ class GuardLaunch(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def _run(self, *extra: str) -> subprocess.CompletedProcess:
+    def _run(self, *extra: str, env: dict | None = None) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, str(TOOL), *extra],
-                              capture_output=True, text=True, timeout=120, env=self.env)
+                              capture_output=True, text=True, timeout=120, env=env or self.env)
 
     def _base(self, d: Path, iso: str = "worktree+branch") -> list[str]:
         return ["--repo", str(self.repo), "--dir", str(d), "--isolation", iso]
@@ -168,6 +168,19 @@ class GuardLaunch(unittest.TestCase):
         r2 = self._run(*self._base(self.wt), "--task-id", "ZZZ",
                        "--branch", "sr/ZZZ/x")
         self.assertEqual(r2.returncode, 1)
+
+    # G9 ----------------------------------------------------------------------
+    # An ASCII console (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): the ALLOWED line's em dash raised
+    # UnicodeEncodeError out of print(), so every allowed launch exited 1, the REFUSED code, and `guard_launch ... &&
+    # launch-agent-here` never launched. PYTHONIOENCODING=ascii gives the child that console in any locale.
+    def test_g9_an_allowed_launch_is_allowed_on_an_ascii_console(self):
+        env = dict(self.env, PYTHONIOENCODING="ascii")
+        r = self._run(*self._base(self.wt), "--task-id", TASK, "--branch", BRANCH, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, f"guard_launch: ALLOWED \\u2014 {self.wt.resolve()}\n")
+        none = self._run(*self._base(self.repo, "none"), env=env)
+        self.assertEqual(none.returncode, 0, none.stdout + none.stderr)
+        self.assertIn("guard_launch: ALLOWED \\u2014 isolation 'none' launches in place by design", none.stdout)
 
 
 if __name__ == "__main__":

@@ -232,7 +232,7 @@ class Fixture:
         doc = json.loads(cm.MANIFEST_PATH.read_text(encoding="utf-8"))
         doc.update(status="draft", frozen_at=None, schedule_sha256=None, manifest_sha256=None)
         doc["profiles"] = profiles if profiles is not None else test_profiles()
-        doc["price_sheets"] = {name: {"revision": json.loads((self.root / name).read_text())["revision"],
+        doc["price_sheets"] = {name: {"revision": json.loads((self.root / name).read_text(encoding="utf-8"))["revision"],
                                       "sha256": cp.lf_sha256((self.root / name).read_bytes())}
                                for name in ("tools/prices-2.json", *sheets)}
         doc["run_limits"] = {**doc["run_limits"], "max_calls": len(doc["profiles"]) * 2 * doc["repeats"],
@@ -3116,9 +3116,12 @@ class KeyCharacters(Temp):
     """S3-2: a key holding whitespace, control or non-ASCII characters anywhere is a live blocker, never
     stripped and never sent."""
 
-    # (no NUL: an operating-system environment variable cannot hold one)
+    # (no NUL: an operating-system environment variable cannot hold one). The non-ASCII key is the UTF-8 bytes
+    # of "tést-arena" as the operating system hands them to Python: os.fsdecode gives "tést-arena" under a UTF-8
+    # locale and surrogate escapes under the C locale. Passed as a plain str there, no environment could hold
+    # it, and the runner's git subprocess would fail to encode it before the key check ran.
     BAD = ("test-arena\n", " test-arena", "test-arena ", "test arena", "test-arena\r", "test\x1barena",
-           "test-arena\t", "test-arena\x7f", "tést-arena")
+           "test-arena\t", "test-arena\x7f", os.fsdecode("tést-arena".encode("utf-8")))
 
     def test_a_malformed_arena_key_blocks_preflight_and_sends_nothing(self):
         for key in self.BAD:

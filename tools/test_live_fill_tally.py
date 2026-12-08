@@ -1,15 +1,72 @@
 """Local synthetic evidence validation and sampling tests; no provider calls."""
+import contextlib
 import copy
 import csv
+import errno
 import io
 import json
+import os
 from pathlib import Path
+import stat
 import tempfile
 import unittest
+from unittest import mock
 
 import gen_live_fill_sheet as gen
 import live_fill_tally as tally
 import pilot_report as report
+
+
+@contextlib.contextmanager
+def disk_full_on_write(nth: int = 1, keep: int = 64):
+    """Files open as usual, but the nth text-mode file opened for writing puts down only its first `keep` characters,
+    flushes them and raises ENOSPC: an offline stand-in for a disk that fills part-way through a write."""
+    real_open = io.open
+    opened = [0]
+
+    class Failing:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def write(self, text):
+            self._fh.write(text[:keep])
+            self._fh.flush()
+            raise OSError(errno.ENOSPC, "No space left on device (injected)")
+
+        def __getattr__(self, name):
+            return getattr(self._fh, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._fh.close()
+            return False
+
+    def failing_open(file, mode="r", *args, **kwargs):
+        fh = real_open(file, mode, *args, **kwargs)
+        if any(m in mode for m in "wax") and "b" not in mode:
+            opened[0] += 1
+            if opened[0] == nth:
+                return Failing(fh)
+        return fh
+
+    with mock.patch("builtins.open", failing_open), mock.patch("io.open", failing_open):
+        yield
+
+
+def _can_symlink() -> bool:
+    """Whether this host makes a file symlink: Windows needs a privilege (or Developer Mode) for one."""
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            os.symlink(os.path.join(d, "target"), os.path.join(d, "link"))
+        except (OSError, NotImplementedError):
+            return False
+        return os.path.islink(os.path.join(d, "link"))
+
+
+NEEDS_SYMLINKS = unittest.skipUnless(_can_symlink(), "this host cannot make a symlink (Windows without the privilege "
+                                                     "or Developer Mode)")
 
 
 PRICES = tally.load_prices()
@@ -288,6 +345,164 @@ class LiveFill(unittest.TestCase):
                 ledger.write_text(json.dumps(entry(cost_usd=999)) + "\n", encoding="utf-8")
                 mapping.write_text(json.dumps(self.assignments()), encoding="utf-8")
                 self.assertEqual(tally.main(["--sheet", str(sheet), "--import", str(ledger), "--assignments", str(mapping), "--mode", mode]), 1)
+
+    def _main_on_ascii_console(self, argv):
+        buf = io.BytesIO()
+        console = io.TextIOWrapper(buf, encoding="ascii", errors="strict", newline="\n")
+        with contextlib.redirect_stdout(console):
+            rc = tally.main(argv)
+            console.flush()
+        return rc, buf.getvalue()
+
+    # An ASCII console (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0; the gate runs this tool there as
+    # live_fill_sheet_integrity): the gate-mode PASS line's em dash and the tally's middle dot raised
+    # UnicodeEncodeError out of print(), so a missing sheet failed the gate and a tally never returned its code
+    def test_cli_prints_on_an_ascii_console(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            rc, out = self._main_on_ascii_console(["--sheet", str(root / "absent.json"), "--mode", "gate"])
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(out, b"live_fill_tally(gate): no sheet present \\u2014 no live session state to audit; PASS\n")
+            sheet = root / "sheet.json"
+            sheet.write_text(json.dumps(self.sheet()), encoding="utf-8")
+            rc, out = self._main_on_ascii_console(["--sheet", str(sheet)])
+            self.assertEqual(rc, 0, out)
+            self.assertIn(b"\ncells filled: 0/20 \\xb7 observations recorded: 0/80\n", out)
+
+    # GPT review of #203, same sink class: the sheet was written with ensure_ascii=False to strict UTF-8. A task id the
+    # dispatcher took from an ASCII locale's argv is a surrogate escape, stored in the ledger as the JSON escape \\udcXX;
+    # --import carried it into the sheet, and write_text raised after it had truncated the sheet to nothing. The str
+    # holds the escape directly (here \\udce9, a Latin-1 e-acute's byte), so this fails in any locale.
+    def test_cli_import_keeps_the_sheet_for_a_surrogate_escaped_task_id(self):
+        task = "t\udce9che-1"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder); sheet = root / "sheet.json"; ledger = root / "ledger.jsonl"; mapping = root / "map.json"
+            sheet.write_text(json.dumps(self.sheet(), ensure_ascii=False), encoding="utf-8")
+            ledger.write_text(json.dumps(entry(task)) + "\n", encoding="utf-8")
+            mapping.write_text(json.dumps({task: {"arm": "B", "cell": "T-01"}}), encoding="utf-8")
+            argv = ["--sheet", str(sheet), "--import", str(ledger), "--assignments", str(mapping)]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tally.main(argv), 0)
+            raw = sheet.read_bytes()
+            written = json.loads(raw.decode("utf-8"))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tally.main(argv), 0)          # a re-import finds the identical evidence
+            self.assertEqual(sheet.read_bytes(), raw)
+        recorded = [o for o in written["cells"]["B|T-01"]["observations"] if not tally.empty_observation(o)]
+        self.assertEqual([o["task_id"] for o in recorded], [task])
+        self.assertIn(b'"task_id": "t\\udce9che-1"', raw)      # the JSON escape: it reloads to the same str
+        self.assertIn("\u00a7".encode("utf-8"), raw)              # real Unicode stays UTF-8
+
+    # GPT review of #203, round 2: --import rewrote the sheet in place, so a write that failed part-way (a full disk)
+    # left a truncated, half-written sheet where the evidence had been. The write now goes beside the sheet and
+    # replaces it only once complete; the sheet keeps its permission bits.
+    def test_cli_import_failing_mid_write_leaves_the_sheet_as_it_was(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder); sheet = root / "sheet.json"; ledger = root / "ledger.jsonl"; mapping = root / "map.json"
+            sheet.write_text(json.dumps(self.sheet()), encoding="utf-8")
+            mapping.write_text(json.dumps(self.assignments()), encoding="utf-8")
+            argv = ["--sheet", str(sheet), "--import", str(ledger), "--assignments", str(mapping)]
+            ledger.write_text(json.dumps(entry()) + "\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tally.main(argv), 0)
+            if os.name == "posix":
+                os.chmod(sheet, 0o640)
+            before, listing = sheet.read_bytes(), sorted(p.name for p in root.iterdir())
+            ledger.write_text(json.dumps(entry()) + "\n" + json.dumps(entry(ts=101)) + "\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()), disk_full_on_write():
+                with self.assertRaises(OSError):
+                    tally.main(argv)
+            self.assertEqual(sheet.read_bytes(), before)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), listing)      # no temporary file left behind
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tally.main(argv), 0)                               # a write that completes replaces it
+            after = json.loads(sheet.read_text(encoding="utf-8"))
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(os.stat(sheet).st_mode), 0o640)
+        self.assertEqual(tally.tally_summary(after)["observations_recorded"], 2)
+
+    def _import_twice(self, sheet_arg: Path, root: Path):
+        """One import (a line) into the sheet named by sheet_arg, then a second (a further line)."""
+        ledger, mapping = root / "ledger.jsonl", root / "map.json"
+        mapping.write_text(json.dumps(self.assignments()), encoding="utf-8")
+        argv = ["--sheet", str(sheet_arg), "--import", str(ledger), "--assignments", str(mapping)]
+        for lines in ([entry()], [entry(), entry(ts=101)]):
+            ledger.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tally.main(argv), 0)
+
+    # GPT review of #203, round 3: replace_atomically read a symlinked sheet through the link but renamed the new
+    # sheet over the link itself, so the link became a separate file and every reader of the real sheet kept the old
+    # evidence while the import reported success. The replace now goes to the file the link resolves to, as the
+    # in-place write it replaced did, and the link is left as it was.
+    @NEEDS_SYMLINKS
+    def test_cli_import_through_a_symlinked_sheet_updates_the_real_sheet(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "real").mkdir()
+            target, alias = root / "real" / "sheet.json", root / "alias.json"
+            target.write_text(json.dumps(self.sheet()), encoding="utf-8")
+            alias.symlink_to(target)
+            link = os.readlink(alias)       # as the OS spells it (on Windows it may carry a \\?\ prefix)
+            self._import_twice(alias, root)
+            self.assertTrue(alias.is_symlink(), "the alias must still be a link")
+            self.assertEqual(os.readlink(alias), link)
+            self.assertTrue(os.path.samefile(alias, target))
+            self.assertEqual(alias.read_bytes(), target.read_bytes())
+            recorded = tally.tally_summary(json.loads(target.read_text(encoding="utf-8")))["observations_recorded"]
+            self.assertEqual(sorted(p.name for p in (root / "real").iterdir()), ["sheet.json"])  # no temporary file
+        self.assertEqual(recorded, 2)
+
+    # A hard-linked sheet has no one real file: a replace would give one name the new sheet and leave the other with
+    # the old one, which an in-place write never did. It is refused before anything is written.
+    def test_cli_import_refuses_a_hard_linked_sheet_and_leaves_both_names(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            sheet, other = root / "sheet.json", root / "other-name.json"
+            sheet.write_text(json.dumps(self.sheet()), encoding="utf-8")
+            os.link(sheet, other)
+            before = sheet.read_bytes()
+            ledger, mapping = root / "ledger.jsonl", root / "map.json"
+            ledger.write_text(json.dumps(entry()) + "\n", encoding="utf-8")
+            mapping.write_text(json.dumps(self.assignments()), encoding="utf-8")
+            listing = sorted(p.name for p in root.iterdir())
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(OSError, "2 hard links"):
+                tally.main(["--sheet", str(sheet), "--import", str(ledger), "--assignments", str(mapping)])
+            self.assertEqual((sheet.read_bytes(), other.read_bytes()), (before, before))
+            self.assertEqual(sorted(p.name for p in root.iterdir()), listing)
+
+    # GPT review of #203, round 4 (F2): csv_rows reads these keys of every observation, empty or recorded, and the
+    # tally took some observations without them, so pilot_close raised KeyError rendering the CSV of a sheet the tally
+    # had accepted. The tally now refuses an observation that lacks one. Observations holding only these keys render,
+    # so the list covers every key csv_rows reads of an observation.
+    def test_the_tally_requires_every_field_the_csv_renders(self):
+        sheet = self.sheet()
+        self.assertEqual(tally.import_from_ledger(sheet, [entry()], self.assignments()), [])
+        self.assertTrue(tally.tally_summary(sheet)["integrity_ok"])
+        stripped = copy.deepcopy(sheet)
+        for cell in stripped["cells"].values():
+            cell["observations"] = [{k: o[k] for k in gen.OBS_RENDERED_FIELDS} for o in cell["observations"]]
+        self.assertEqual(len(gen.csv_rows(stripped)), 80)
+        for field in gen.OBS_RENDERED_FIELDS:
+            for kind, cell_id in (("empty", "A|T-01"), ("recorded", "B|T-01")):
+                with self.subTest(field=field, observation=kind):
+                    broken = copy.deepcopy(sheet)
+                    del broken["cells"][cell_id]["observations"][0][field]
+                    self.assertIn(f"{cell_id}: observation lacks {field}, which its CSV row needs",
+                                  tally.check_integrity(broken, PRICES))
+
+    # The policy lives in four call sites through three copies (each secret check stays self-contained): they must
+    # stay one implementation.
+    def test_the_atomic_replace_copies_are_one_implementation(self):
+        import inspect
+        import check_app_db_secrets
+        import check_credential_hygiene
+        own = inspect.getsource(tally.replace_atomically)
+        for module in (check_app_db_secrets, check_credential_hygiene):
+            with self.subTest(module=module.__name__):
+                copy_ = inspect.getsource(module._replace_atomically).replace("def _replace_atomically(",
+                                                                              "def replace_atomically(", 1)
+                self.assertEqual(copy_, own)
 
 
 if __name__ == "__main__":

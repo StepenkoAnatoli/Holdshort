@@ -96,9 +96,9 @@ def write_fixture(tmp: Path, objects: list[dict], user: str = USER) -> Path:
     return p
 
 
-def run_cli(*args: str):
+def run_cli(*args: str, env: dict | None = None):
     return subprocess.run([sys.executable, str(TOOL), *args],
-                          capture_output=True, text=True, timeout=120)
+                          capture_output=True, text=True, timeout=120, env=env)
 
 
 class CustodyAcl(unittest.TestCase):
@@ -299,6 +299,29 @@ class CustodyAcl(unittest.TestCase):
                 self.assertIn("legacy custody folder", r.stderr)
             (secrets / "smart-router").rmdir()
             self.assertIsNone(cca.na_reason(root, platform="nt"))
+
+    # L16 ------------------------------------------------------------------
+    # An ASCII console (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): the violation header's em dash raised
+    # UnicodeEncodeError out of print(), so two bad objects exited 1 (the traceback's code, read as ONE bad object)
+    # with no object named, and a clean tree whose user name is not ASCII exited 1 too. PYTHONIOENCODING=ascii gives
+    # the child that console in any locale.
+    def test_l16_the_count_and_the_report_survive_an_ascii_console(self):
+        env = dict(os.environ, PYTHONIOENCODING="ascii")
+        objs = locked_objects()
+        objs[2] = file_obj(objs[2]["path"], aces=[])
+        objs[3] = file_obj(objs[3]["path"], owner="NT AUTHORITY\\SYSTEM")
+        user = "DESKTOP-B6JNGAJ\\Jos\u00e9"
+        mine = [dict(o, owner=user, aces=[dict(a, identity=user) for a in o["aces"]]) for o in locked_objects()]
+        with tempfile.TemporaryDirectory() as td:
+            two = run_cli("--acl-json", str(write_fixture(Path(td), objs)), env=env)
+        with tempfile.TemporaryDirectory() as td:
+            clean = run_cli("--acl-json", str(write_fixture(Path(td), mine, user=user)), env=env)
+        self.assertEqual(two.returncode, 2, two.stdout + two.stderr)
+        self.assertIn("custody_acl: 2 object(s) outside the lockdown \\u2014 DO NOT COMMIT until fixed:", two.stdout)
+        self.assertIn("f0.dat: EMPTY DACL", two.stdout)
+        self.assertIn("f1.dat: owner is", two.stdout)
+        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+        self.assertIn("custody_acl: clean (8 object(s): only DESKTOP-B6JNGAJ\\Jos\\xe9,", clean.stdout)
 
 
 if __name__ == "__main__":

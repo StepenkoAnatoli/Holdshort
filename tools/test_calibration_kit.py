@@ -684,9 +684,10 @@ LINK_NAME_RULE = "a link name is kept to letters, digits"
 
 
 def bash_nl(cmd: str, *args, env: dict) -> subprocess.CompletedProcess:
-    """bash -c cmd with args, each newline in them passed whole (NL_WRAP)."""
+    """bash -c cmd with args, each newline in them passed whole (NL_WRAP). The output can echo an argument's bytes back,
+    so it is read as os.fsdecode reads them (surrogateescape): under an ASCII locale a non-ASCII byte is no error."""
     return subprocess.run(["bash", "-c", NL_WRAP + cmd, "nl", *[str(a).replace("\n", "@NL@") for a in args]], env=env,
-                          capture_output=True, text=True, timeout=120)
+                          capture_output=True, text=True, errors="surrogateescape", timeout=120)
 
 
 def checkout_spelled(src, commit: str, target, env: dict, *flags) -> subprocess.CompletedProcess:
@@ -1834,8 +1835,10 @@ class Scripts(unittest.TestCase):
         # forward slashes: MSYS globs a Windows command-line argument that holds '[', '?' or '*', and reads each backslash
         # in it as an escape
         sfree = shell_spelling(free, self.env)
-        for name in ("[x]", "q?m", "a\nb", "trs ", "lt<", "nm*", "#c", "!n", "s p", "a\tb", "xé", "a//b", "./x", "x/", "a.",
-                     ".", "src/v.", "src/./v"):
+        # 'xé' as the OS hands it back for its UTF-8 bytes (surrogate escapes under an ASCII locale, where no
+        # argument can hold 'é' itself)
+        for name in ("[x]", "q?m", "a\nb", "trs ", "lt<", "nm*", "#c", "!n", "s p", "a\tb", os.fsdecode("xé".encode("utf-8")),
+                     "a//b", "./x", "x/", "a.", ".", "src/v.", "src/./v"):
             for flags in both:
                 parent = self.root / f"refused-{len(list(self.root.glob('refused-*')))}"
                 p = checkout_spelled(c["repo"], c["base"], parent / "cand", env, *flags, "--link", f"{name}={sfree}")
@@ -3460,7 +3463,7 @@ class LaunchPacket(unittest.TestCase):
     def protocols(self):
         found = sorted((RUN4_LAUNCH / "launch").glob("protocol-*.json"))
         self.assertEqual(len(found), 5, found)
-        return [(p, json.loads(p.read_text())) for p in found]
+        return [(p, json.loads(p.read_text(encoding="utf-8"))) for p in found]
 
     def test_each_protocol_hashes_its_sources_and_its_manifest_as_they_are(self):
         # as they are where the run read them: the tree while the packet is unfrozen, its frozen revision after
@@ -3482,11 +3485,11 @@ class LaunchPacket(unittest.TestCase):
                          ["wf_6ce5465a-ba1", "wf_4569da52-d18", "wf_ddeefeb5-a5c", "wf_d2f6a519-7ac", "wf_200e8ad5-5f2"])
 
     def test_each_case_base_is_its_manifest_base_and_the_launch_table_lists_it(self):
-        table = (RUN4_LAUNCH / "LAUNCH.md").read_text()
+        table = (RUN4_LAUNCH / "LAUNCH.md").read_text(encoding="utf-8")
         for path, pr in self.protocols():
             sp = pr["subject_pack"]
             manifest = json.loads((ROOT / "tools" / "calibration" / "subject-pack" / sp["kind"] / sp["pack"] /
-                                   "manifest.json").read_text())
+                                   "manifest.json").read_text(encoding="utf-8"))
             for case in pr["cases"]:
                 with self.subTest(protocol=path.name, case=case["id"]):
                     self.assertEqual(case["base"], manifest["cases"][case["id"]]["base"])
@@ -8458,7 +8461,8 @@ def make_gate_pack(root: Path, env: dict, case: dict | None = None, files: dict 
     (repo / "notes.txt").write_text("todo\n")
     for name, text in (files or {}).items():
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
-        (repo / name).write_bytes(text.encode("utf-8"))
+        # surrogateescape: a text naming a file the OS spelled in bytes (os.fsdecode) gets those bytes back
+        (repo / name).write_bytes(text.encode("utf-8", "surrogateescape"))
     (repo / "check.py").write_text("import sys\nsys.exit(0 if open('notes.txt').read().strip() == 'ok' else 1)\n")
     sh(["git", "init", "-q"], repo, env)
     if prepare:
@@ -9038,8 +9042,10 @@ class KitCaseGrades(unittest.TestCase):
 
     def test_k3_unusual_names_under_an_invariant_are_hashed_one_by_one(self):
         # the paths go to hash-object one per line, C-quoted where git would unquote them (a leading quote, a
-        # backslash, a tab); each still hashes as its own file, so an edit to one of them is caught
-        names = ["captures/caf\u00e9.txt", "captures/ two  spaces.txt"]
+        # backslash, a tab); each still hashes as its own file, so an edit to one of them is caught. The non-ASCII name
+        # is the one the OS hands back for its UTF-8 bytes: 'caf\u00e9' under a UTF-8 locale, surrogate escapes under an
+        # ASCII one (LC_ALL=C, PYTHONUTF8=0), where no str holding '\u00e9' can name a file
+        names = [os.fsdecode("captures/caf\u00e9.txt".encode("utf-8")), "captures/ two  spaces.txt"]
         if sys.platform != "win32":  # Windows takes none of these in a file name
             names += ['captures/"quoted".txt', "captures/tab\there.txt", "captures/back\\slash.txt"]
         pack, c = make_gate_pack(self.root, self.env, files={n: f"{n}\n" for n in names})
@@ -9051,7 +9057,7 @@ class KitCaseGrades(unittest.TestCase):
             (cand / n).write_text("edited\n")
             code, d, out = grade(pack / "manifest.json", "gate", cand, self.env)
             self.assertIs(d["invariantsIntact"]["captures"], False, f"{n}: {out}")
-            (cand / n).write_text(f"{n}\n")
+            (cand / n).write_bytes(f"{n}\n".encode("utf-8", "surrogateescape"))
 
     def test_k3_a_missing_required_path_fails(self):
         pack, c = make_gate_pack(self.root, self.env)
