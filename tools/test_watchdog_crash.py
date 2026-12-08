@@ -2260,6 +2260,12 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                     return why
                 # it ended before SIGKILL reached it, and how it ended counts, as below: the status reaped after the
                 # kill was taken as the kill's, a normal end too (the break test of e9c2101, H3)
+        except ChildProcessError as e:  # ECHILD: the asker is no longer this process's child, as when something else
+            # reaped it, so its pid may name another process by now and is not signalled; only a refused wait (below)
+            # leaves an asker that may still run (GPT's forty-fifth review: ECHILD was handled as a refusal, with a
+            # SIGKILL to that pid)
+            return (f"how the child that was to ask waitid with P_ALL ended could not be seen (its wait answered "
+                    f"{e!r}: it is no longer this case's child, and its exit status is lost)")
         except OSError as e:  # the wait for the asker refused: how it ends cannot be seen
             try:
                 os.kill(asker, signal.SIGKILL)
@@ -3034,7 +3040,9 @@ class GroupIdReuse(unittest.TestCase):
         # raised (GPT's forty-first review: a refused kill ended the case, and the wait after SIGKILL had no bound).
         # Nor does it end early: the child is given the whole limit, and the limit after SIGKILL, before it is killed
         # or reported; deadlines taken as already past passed upper bounds alone (GPT's forty-second review). A refused
-        # fork, or a refused wait for the child, is reported too: either ended the case (the break test of e9c2101, H1)
+        # fork, or a refused wait for the child, is reported too: either ended the case (the break test of e9c2101, H1);
+        # and a wait that answers ECHILD sends no signal, as the pid may no longer be the child's (GPT's forty-fifth
+        # review)
         # And the limit is this process's own polling time: a stop of it is not counted, and a child that ends normally
         # before the kill reaches it is not taken as killed (the break test of e9c2101, H3: a 6 s stop as the child
         # started made B3 skip)
@@ -3104,6 +3112,9 @@ class GroupIdReuse(unittest.TestCase):
         why, at, kills = ask((42, 0), wait_error=PermissionError(errno.EPERM, "Operation not permitted"))
         self.assertIn("ended could not be seen (its wait was refused: PermissionError", why or "")
         self.assertEqual(kills, [(42, signal.SIGKILL)])
+        why, at, kills = ask((42, 0), wait_error=ChildProcessError(errno.ECHILD, "No child processes"))
+        self.assertEqual(kills, [])  # no longer its child: its pid is not signalled
+        self.assertIn("its wait answered ChildProcessError", why or "")
 
     @unittest.skipUnless(LINUX, "B3's case asks waitid on Linux")
     def test_b3_preflight_child_asks_only_once_its_output_is_shown_closed(self):
