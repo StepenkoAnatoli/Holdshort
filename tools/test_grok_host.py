@@ -2764,7 +2764,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 
 class GPTReview7da420c(OwnerDecisions46fa979):
     """GPT's reviews of 7da420c (Convos #71: q1, q2), d081534 (Convos #73: q3, q4), 1d5ac28 (Convos #75:
-    q5-q7), a723774 (Convos #77: q8, q9) and 26570ad (Convos #79: q10, q11)."""
+    q5-q7), a723774 (Convos #77: q8, q9) and 26570ad (Convos #79: q10-q12)."""
 
     def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
         self.assertFalse(t.is_alive())
@@ -3082,6 +3082,37 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         self.assertFalse(any(th.is_alive() for th in threads), "two reservations deadlocked")
         # the pairs are inconsistent: whichever reserves first wins; the other finds a foreign auth record
         self.assertEqual(sorted(type(v).__name__ for v in box.values()), ["OSError", "bool"])
+
+    def test_q12_ledger_records_must_be_well_formed_and_unique(self):
+        # GPT on 26570ad, 7: a ledger line "<issued hash> <extra>" satisfied the match for that issuance, and a
+        # reservation recorded twice (or a line that is no hash) was counted as more debt; the dispatcher writes one
+        # hash per line and reserves each once
+        import os
+        D = _load(DISPATCH, "grok_dispatch_gpt_265_q12")
+        h1 = "1" * 64
+        auth_text = f"issued {'a' * 32} {h1} {'b' * 64}\n"
+        cases = {"an issued decision with an extra field": f"{h1} extra\n",
+                 "a reservation recorded twice": f"{h1}\n{h1}\n",
+                 "a line that is not a decision hash": f"{h1}\nnot-a-hash\n",
+                 "an upper-case hash": f"{h1}\n{'C' * 64}\n"}
+        for n, (label, primary) in enumerate(cases.items()):
+            with self.subTest(label):
+                ledger = self.dir / f"q12-{n}.txt"
+                auth = ledger.with_name(ledger.name + ".auth")
+                ledger.write_text(primary)
+                auth.write_text(auth_text)
+                for f in (ledger, auth):
+                    os.chmod(f, 0o600)
+                before = (ledger.read_bytes(), auth.read_bytes())
+                with self.assertRaisesRegex(OSError, "has a record this dispatcher did not write"):
+                    D._reserve(ledger, "2" * 64)
+                self.assertEqual((ledger.read_bytes(), auth.read_bytes()), before)
+        ok = self.dir / "q12-ok.txt"  # control: the well-formed pair is used
+        ok.write_text(f"{h1}\n")
+        ok.with_name(ok.name + ".auth").write_text(auth_text)
+        for f in (ok, ok.with_name(ok.name + ".auth")):
+            os.chmod(f, 0o600)
+        self.assertTrue(D._reserve(ok, "2" * 64))
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch

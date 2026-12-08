@@ -462,14 +462,22 @@ def _reserve(path: Path, h: str) -> bool:
                               f"(or wrote twice): {' '.join(parts)[:80]!r}; refusing")
         auth_size = _ledger_scan(_auth_ledger(path), auth_entry, terminated=True, fd=auth_fd)
         issued_for = set(issued.values())
-        found, matched, unissued = [], set(), [0]
+        found, matched, unissued, reserved = [], set(), [0], set()
 
         def ledger_entry(parts):
-            if parts[:1] == [h]:
+            # one decision hash per line, each reserved once: the only records this dispatcher writes here. Anything
+            # else is not evidence of a reservation (GPT on 26570ad, 7: "<issued hash> <extra>" matched an issuance,
+            # and a hash recorded twice counted as more debt). Memory: one set entry per 65-byte line of the 16 MiB
+            # ledger at most.
+            if len(parts) != 1 or not HEX64.fullmatch(parts[0]) or parts[0] in reserved:
+                raise OSError(f"ledger {path.name} has a record this dispatcher did not write (or wrote twice): "
+                              f"{' '.join(parts)[:80]!r}; refusing")
+            reserved.add(parts[0])
+            if parts[0] == h:
                 found.append(True)
-            if parts[0] in issued_for and parts[0] not in matched:
+            if parts[0] in issued_for:
                 matched.add(parts[0])
-            else:  # reserved, not issued yet (or a line that is not a reservation): it may still owe both lines
+            else:  # reserved, not issued yet: it may still owe both lines
                 unissued[0] += 1
         size = _ledger_scan(path, ledger_entry, terminated=True, fd=ledger_fd)
         if found:
