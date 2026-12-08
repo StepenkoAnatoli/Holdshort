@@ -1767,6 +1767,12 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
             "\nimport functools\n\n\nclass _AsyncPartial(functools.partial):\n    async def __call__(self, *args, **kwargs):\n"
             "        return None, 'x'\n\n\nload_host_policy = _AsyncPartial(lambda path: (None, 'x'))\n"),
             "load_host_policy is not a synchronous function of"),
+        # GPT on 6067c87 (P2): an async function behind a partialmethod __call__ (passed on 3.10 and 3.11)
+        "supervise-async-partialmethod-call": ("route.py", lambda t: t + (
+            "\nimport functools\n\n\nclass _PartialmethodSupervisor:\n"
+            "    async def _run(self, command, task_id, state, timeout=30):\n        return 0\n\n"
+            "    __call__ = functools.partialmethod(_run)\n\n\nsupervise = _PartialmethodSupervisor()\n"),
+            "supervise is not a synchronous function of"),
         "decide-generator": ("brief_route.py", lambda t: t + "\ndef decide(brief, policy, now=None):\n    yield {}\n",
                              "decide is not a synchronous function of"),
         "load_brief-async-generator": ("brief_route.py", lambda t: t + "\nasync def load_brief(path):\n    yield {}\n",
@@ -2373,6 +2379,61 @@ class GPTReviewBde1039(GPTReviewEb817e9):
         self.assertNotIn(type(sync).__call__, D._call_layers(sync))  # builtin slots are not walked as layers
 
 
+class GPTReview6067c87(GPTReviewBde1039):
+    """GPT's review of 6067c87 (Convos #41): a partialmethod is followed to the function it invokes, on every Python."""
+
+    def test_p1_partialmethod_backed_helpers_are_judged_by_their_function(self):
+        import functools
+        D = _load(DISPATCH, "grok_dispatch_gpt_606_p1")
+
+        async def a(self, path):
+            return path
+
+        def g(self, path):
+            yield path
+
+        def f(self, path):
+            return path
+
+        class AsyncCall:
+            __call__ = functools.partialmethod(a)
+
+        class GeneratorCall:
+            __call__ = functools.partialmethod(g)
+
+        class SyncCall:
+            __call__ = functools.partialmethod(f)
+
+        class Methods:
+            am = functools.partialmethod(a)
+            gm = functools.partialmethod(g)
+            sm = functools.partialmethod(f)
+            nested = functools.partialmethod(functools.partialmethod(a))
+
+        refused = {  # label: (value, the arguments it is called with)
+            "__call__ = partialmethod(async)": (AsyncCall(), (None,)),
+            "__call__ = partialmethod(generator)": (GeneratorCall(), (None,)),
+            "unbound partialmethod(async)": (Methods.am, (None, None)),
+            "unbound partialmethod(generator)": (Methods.gm, (None, None)),
+            "bound partialmethod(async)": (Methods().am, (None,)),
+            "partial(object with __call__ = partialmethod(async))": (functools.partial(AsyncCall()), (None,)),
+        }
+        accepted = {
+            "__call__ = partialmethod(sync)": (SyncCall(), (None,)),
+            "unbound partialmethod(sync)": (Methods.sm, (None, None)),
+            "bound partialmethod(sync)": (Methods().sm, (None,)),
+        }
+        for label, (value, args) in refused.items():
+            with self.subTest(label):
+                self.assertFalse(D._accepts(*args)(value))
+        for label, (value, args) in accepted.items():
+            with self.subTest(label):
+                self.assertTrue(D._accepts(*args)(value))
+        # every async layer is found whatever this Python's inspect knows about partialmethod
+        self.assertIn(a, D._call_layers(AsyncCall()))
+        self.assertIn(a, D._call_layers(Methods.am))
+
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
@@ -2396,6 +2457,10 @@ for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPT
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32, GPTReviewEb817e9):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
         setattr(GPTReviewBde1039, _name, None)
+for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32, GPTReviewEb817e9,
+             GPTReviewBde1039):
+    for _name in [n for n in vars(_cls) if n.startswith("test_")]:
+        setattr(GPTReview6067c87, _name, None)
 
 
 if __name__ == "__main__":

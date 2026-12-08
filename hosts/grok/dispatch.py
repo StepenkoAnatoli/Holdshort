@@ -86,7 +86,8 @@ CALL_LAYERS_MAX = 64
 
 def _call_layers(value):
     """Every object calling value goes through: value, then (in any order and nesting) a functools.partial's func,
-    a __wrapped__ (functools.wraps), a bound method's __func__, and the __call__ its type defines in Python for any
+    a __wrapped__ (functools.wraps), a bound method's __func__, a functools.partialmethod's func (also reached from
+    the unbound method it creates, and from a __call__ that is one), and the __call__ its type defines in Python for any
     object that is not a class (a functools.partial subclass included: GPT on bde1039). A class is a layer but is
     not walked into. None for a cycle or more than CALL_LAYERS_MAX layers (GPT on 8734a32)."""
     # Depth-first with "active" (on the current path) and "done" (fully walked) sets (GPT on eb817e9): a layer
@@ -103,10 +104,20 @@ def _call_layers(value):
             found.append(v.__func__)
         if inspect.getattr_static(v, "__wrapped__", None) is not None:
             found.append(getattr(v, "__wrapped__"))
+        if isinstance(v, functools.partialmethod):
+            found.append(v.func)
+        # the unbound method functools makes for a partialmethod points back to it (named _partialmethod before 3.13,
+        # __partialmethod__ from 3.13); before 3.13, inspect does not see through it (GPT on 6067c87)
+        for marker in ("__partialmethod__", "_partialmethod"):
+            pm = inspect.getattr_static(v, marker, None)
+            if isinstance(pm, functools.partialmethod):
+                found.append(pm.func)
         if not isinstance(v, type):
             call = inspect.getattr_static(type(v), "__call__", None)
             # a __call__ written in Python (or a class assigned as __call__); not a builtin slot such as
             # function.__call__ or functools.partial.__call__ (read statically, these are wrapper descriptors)
+            if isinstance(call, functools.partialmethod):  # walk the function it invokes, not only its wrapper
+                found.append(call.func)
             if call is not None and not isinstance(call, (types.WrapperDescriptorType, types.MethodWrapperType)):
                 found.append(getattr(type(v), "__call__"))
         return [x for x in found if x is not None]
