@@ -3261,6 +3261,55 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             self.assertTrue(D._reserve(ledger, "b" * 64))
         self.assertEqual(events, ["file"])  # an existing pair: no new names to publish
 
+        # GPT on c5e4566, F2: after a failed directory flush the generation records were already there, so a retry
+        # took the pair as published and reserved without ever flushing the directory
+        def no_dir_flush(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                events.append("dir failed")
+                raise OSError(5, "Input/output error")
+            events.append("file")
+            return real(fd)
+        unflushed = sub / "q16-unflushed.txt"
+        for attempt in range(3):  # a directory that never flushes: every attempt refuses, nothing is reserved
+            with self.subTest(attempt=attempt):
+                events.clear()
+                with mock.patch.object(os, "fsync", no_dir_flush):
+                    with self.assertRaisesRegex(OSError, "Input/output error"):
+                        D._reserve(unflushed, "c" * 64)
+                self.assertEqual(events, ["file", "file", "dir failed"])  # both records, then the directory again
+                self.assertEqual(reservations(unflushed), [])
+        events.clear()
+        with mock.patch.object(os, "fsync", fsync):  # the directory flushes again: the first reservation goes in
+            self.assertTrue(D._reserve(unflushed, "c" * 64))
+        self.assertEqual(events, ["file", "file", "dir", "file"])
+        self.assertEqual(reservations(unflushed), ["c" * 64])
+
+        # a start interrupted between the two generation records leaves a half pair, which stays refused; neither file
+        # holds a record, and hosts/grok/README.md says how to recover (both removed, nothing lost)
+        half = sub / "q16-half.txt"
+        real_append = D._append_line
+
+        def append(path, line, fd):
+            if path == half:
+                raise OSError(28, "No space left on device")
+            return real_append(path, line, fd)
+        with mock.patch.object(D, "_append_line", append):
+            with self.assertRaisesRegex(OSError, "No space left"):
+                D._reserve(half, "d" * 64)
+        half_auth = half.with_name(half.name + ".auth")
+        self.assertEqual(half.read_bytes(), b"")
+        self.assertRegex(half_auth.read_text(), r"\Ageneration [0-9a-f]{32}\n\Z")
+        for attempt in range(2):
+            with self.assertRaisesRegex(OSError, "not a complete pair.*interrupted start.*hosts/grok/README.md"):
+                D._reserve(half, "d" * 64)
+        self.assertEqual(half.read_bytes(), b"")
+        readme = (GROK / "README.md").read_text(encoding="utf-8")
+        self.assertIn("interrupted start", readme)
+        half.unlink()  # the README's recovery
+        half_auth.unlink()
+        self.assertTrue(D._reserve(half, "d" * 64))
+        self.assertEqual(reservations(half), ["d" * 64])
+
     def test_q17_a_recorded_consumption_survives_a_failing_lock_release(self):
         # GPT on cf46401, 5: with the consumed line written and flushed, an error releasing the lock made _consume raise
         # before the child knew it had consumed; it refused without its record, and the parent knew only "rc=3"
@@ -3297,7 +3346,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         from unittest import mock
         D = _load(DISPATCH, "grok_dispatch_gpt_cf4_q18")
         ledger = self.dir / "q18-ledger.txt"
-        write_pair(ledger, "", "")
+        write_pair(ledger, "1" * 64 + "\n", "")  # a reservation already in: no directory flush, so two closes only
         closed, failed = [], []
         real = os.close
 

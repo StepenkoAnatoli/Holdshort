@@ -248,7 +248,14 @@ supervision. It does not call the xAI API and does not perform live routing.
   different generations are refused: nothing is reserved, issued or sent.
   When a ledger is full, move both files aside together and keep them: a new
   pair does not know their hashes, and nothing reserved or issued in the old
-  pair is issued or sent from the new one.
+  pair is issued or sent from the new one. A pair holding nothing but its
+  generation records is flushed again, files and directory, before its first
+  reservation, so a retry after a failed flush does not skip it. An
+  interrupted start of a new pair (the auth ledger written, the ledger not)
+  leaves `<ledger>.auth` holding only its generation record and `--ledger`
+  empty; this is refused as a half pair. If no file of the pair was moved
+  aside, neither holds a record: remove both and dispatch again. If one was
+  moved aside, put it back instead.
 - `python3 tools/test_grok_host.py` — gate attribution per fixture brief,
   Gates 2–5 by policy variants, exactly one mock request for the general task,
   and no request and no process for blocked, tampered, substituted, replayed

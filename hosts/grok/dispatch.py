@@ -523,8 +523,12 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
     if not ledger_size and not auth_size:
         return None
     if not lgen or not agen:
+        lone = (agen and not ledger_size and auth_size == GENERATION_LINE_BYTES) or \
+               (lgen and not auth_size and ledger_size == GENERATION_LINE_BYTES)
         raise OSError(f"ledger {path.name} and {auth_path.name} are not a complete pair (one has no generation "
-                      "record): the two files are created, kept and moved aside together; refusing")
+                      "record): the two files are created, kept and moved aside together"
+                      + ("; one holds nothing but its generation record and the other is empty, which an interrupted "
+                         "start of a new pair also leaves (see hosts/grok/README.md)" if lone else "") + "; refusing")
     if lgen[0] != agen[0]:
         raise OSError(f"ledger {path.name} and {auth_path.name} are not one pair (their generations differ): the two "
                       "files are created, kept and moved aside together; refusing")
@@ -539,7 +543,9 @@ def _reserve(path: Path, h: str):
     """Atomically check and record the decision hash: the pair's generation (a str), or None when the decision was
     already used. Under both writer locks (taken together by _flocked, in (device, inode) order) it reads the pair
     (_read_pair; a new pair is created: both files begin with one new generation record, flushed with their
-    directory, GPT on cf46401, 4), counts what earlier reservations still owe the auth ledger (see Capacity) and
+    directory, GPT on cf46401, 4; a pair holding nothing but those records is flushed again, files and directory,
+    before its first reservation, so a retry after a failed flush never skips it, GPT on c5e4566, F2), counts what
+    earlier reservations still owe the auth ledger (see Capacity) and
     refuses (OSError) before recording anything when this dispatch would not fit: a full ledger refuses here, never
     after the hash is reserved or the child started. The generation returned is the one the issuance must find."""
     auth_path = _auth_ledger(path)
@@ -547,11 +553,15 @@ def _reserve(path: Path, h: str):
         pair = _read_pair(path, ledger_fd, auth_fd)
         if pair is None:
             gen = secrets.token_hex(16)
-            _append_line(auth_path, f"generation {gen}", auth_fd)
+            _append_line(auth_path, f"generation {gen}", auth_fd)  # each flushed as it is written
             _append_line(path, f"generation {gen}", ledger_fd)
             _sync_dir(path.parent)
             pair = types.SimpleNamespace(generation=gen, reserved=set(), issued={}, consumed=set(),
                                          ledger_size=GENERATION_LINE_BYTES, auth_size=GENERATION_LINE_BYTES)
+        elif not pair.reserved:  # only the generation records: their flush may have failed (GPT on c5e4566, F2)
+            os.fsync(auth_fd)
+            os.fsync(ledger_fd)
+            _sync_dir(path.parent)
         if h in pair.reserved:
             return None
         unissued = len(pair.reserved - {d for d, _ in pair.issued.values()})
