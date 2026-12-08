@@ -3099,23 +3099,29 @@ class GroupIdReuse(unittest.TestCase):
         # stderr, case()'s pipes, are closed and shown closed, and ends with status 3 without asking otherwise; a
         # stdin it cannot close does not stop it. Here its closes, fstat, waitid and exit are the test's own, and a
         # close can be refused, answered with a made-up EBADF, or answered as made while the descriptor stays open
-        # (GPT's forty-third review: the fake fork returned the parent's answer only, so the child's side was untested)
+        # (GPT's forty-third review: the fake fork returned the parent's answer only, so the child's side was untested),
+        # and fstat can be refused with an error other than EBADF, which does not show the descriptor closed (GPT's
+        # forty-fourth review: a child that took any error of fstat for EBADF passed)
         import types
 
         class Exited(Exception):
             pass
 
         def child(how):  # (exit status, the descriptors open at each waitid); HOW: fd -> how its close is answered
-            open_fds, asked = {0, 1, 2}, []
+            open_fds, asked, fstat_refused = {0, 1, 2}, [], set()
 
             def close(fd):
                 answer = how.get(fd, "closed")
-                if answer == "closed":
+                if answer in ("closed", "closed, fstat refused"):
                     open_fds.discard(fd)
+                    if answer != "closed":
+                        fstat_refused.add(fd)
                 elif answer != "left open":  # an errno, the descriptor left open
                     raise OSError(answer, os.strerror(answer))
 
             def fstat(fd):
+                if fd in fstat_refused:
+                    raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
                 if fd not in open_fds:
                     raise OSError(errno.EBADF, os.strerror(errno.EBADF))
                 return None  # open; what fstat says of it is not read
@@ -3135,7 +3141,8 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual(child({}), (0, [(os.P_ALL, flags, [])]))  # all three closed: it asks, and ends 0
         self.assertEqual(child({0: errno.EPERM}), (0, [(os.P_ALL, flags, [0])]))  # stdin held: it still asks
         for fd in (1, 2):
-            for answer in (errno.EPERM, errno.EBADF, "left open"):  # refused, a made-up EBADF, a made-up success
+            for answer in (errno.EPERM, errno.EBADF, "left open", "closed, fstat refused"):  # refused, a made-up
+                # EBADF, a made-up success, or closed and then fstat refused (EPERM)
                 self.assertEqual(child({fd: answer}), (3, []), (fd, answer))
 
     @unittest.skipUnless(LINUX, "B3's case asks waitid on Linux")
