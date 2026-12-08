@@ -2230,10 +2230,13 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 os._exit(code)
 
         def ended_by(seconds):  # the asker's wait status once it has ended (it is then reaped), or None after SECONDS
-            # SECONDS of this process's own polling: a gap of more than 0.1 s between two polls is time this process
-            # did not run (stopped, frozen, in a paused VM) and counts as 0.1 s. Stopped with the asker for 6 s as the
-            # asker started, the case polled first on SIGCONT, took the 5 s as gone, and killed a healthy asker: B3
-            # skipped, 10 of 10 (the break test of e9c2101, H3)
+            # SECONDS of this process's own polling, a heuristic and not a bound in wall time: a gap of more than 0.1 s
+            # between two polls counts as 0.1 s, as time this process may not have run (stopped, frozen, in a paused
+            # VM). Stopped with the asker for 6 s as the asker started, the case polled first on SIGCONT, took the 5 s
+            # as gone, and killed a healthy asker: B3 skipped, 10 of 10 (the break test of e9c2101, H3). Ordinary late
+            # polls are discounted alike: with every poll 0.3 s late, the 5 s take about 16 s of wall time (GPT's
+            # forty-fifth review). Each poll counts at least its own sleep, so the wait ends within about 500 polls,
+            # and case()'s 120 s timeout bounds B3 in wall time
             waited, last = 0.0, time.monotonic()
             while True:
                 pid, status = os.waitpid(asker, os.WNOHANG)
@@ -3049,7 +3052,7 @@ class GroupIdReuse(unittest.TestCase):
         import types
 
         def ask(answer, kill_refused=False, dies=True, answer_at=0, fork_error=None, wait_error=None, stall=0,
-                after_kill=None):  # (why, the clock at the end, the kills sent)
+                after_kill=None, slow=0):  # (why, the clock at the end, the kills sent)
             now, kills, polls = [0.0], [], []
 
             def fork():
@@ -3063,6 +3066,7 @@ class GroupIdReuse(unittest.TestCase):
                     raise wait_error
                 if not polls:  # STALL s pass before the first poll: this process was stopped with the child
                     now[0] += stall
+                now[0] += slow  # each poll SLOW s late
                 polls.append(now[0])
                 if kills:
                     return after_kill or ((42, signal.SIGKILL) if dies else (0, 0))
@@ -3105,6 +3109,10 @@ class GroupIdReuse(unittest.TestCase):
         why, at, kills = ask((42, 0), stall=6, answer_at=6.5)  # 6 s stopped, then it answers: not killed
         self.assertEqual((why, kills), (None, []))
         self.assertTrue(6.5 <= at < 6.6, at)
+        why, at, kills = ask((0, 0), slow=0.3)  # every poll 0.3 s late: 0.1 s each counted, so about 16 s of wall time
+        self.assertIn("did not return in 5 s", why)
+        self.assertEqual(kills, [(42, signal.SIGKILL)])
+        self.assertTrue(15 <= at < 17, at)  # a heuristic, not a bound in wall time; case()'s 120 s timeout is that
         why, at, kills = ask((0, 0), after_kill=(42, 0))  # it ended normally before SIGKILL reached it
         self.assertEqual((why, kills), (None, [(42, signal.SIGKILL)]))
         why, _, _ = ask((0, 0), after_kill=(42, 3 << 8))  # it ended with status 3 before SIGKILL reached it
