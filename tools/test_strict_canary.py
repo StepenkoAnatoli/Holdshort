@@ -1174,22 +1174,46 @@ class HttpClient(unittest.TestCase):
 
     def test_a_real_server_that_never_answers_is_a_transport_error(self):
         # The real urllib stack against a loopback socket that accepts the
-        # connection and never answers: the read times out.
+        # connection and never answers: the read times out. The client uses a
+        # proxy-free opener, so an http_proxy in the environment cannot route
+        # the request elsewhere and let the test pass without a local
+        # connection (GPT review of #202 at 9d877ee, F1); the environment here
+        # names an unreachable proxy with no bypass to prove it.
+        import os
         import socket
         import threading
+        import urllib.request
+        from unittest import mock
 
         server = socket.socket()
         self.addCleanup(server.close)
         server.bind(("127.0.0.1", 0))
         server.listen(1)
-        held = []
-        accepter = threading.Thread(target=lambda: held.append(server.accept()[0]), daemon=True)
+        server.settimeout(5.0)  # the accept thread ends even if nothing connects
+        accepted = []
+
+        def accept():
+            try:
+                accepted.append(server.accept()[0])
+            except OSError:
+                pass
+
+        accepter = threading.Thread(target=accept, daemon=True)
         accepter.start()
-        self.addCleanup(lambda: [conn.close() for conn in held])
-        client = sc.GitHub("tok", api_root=f"http://127.0.0.1:{server.getsockname()[1]}", timeout=0.3)
-        with self.assertRaises(sc.TransportError):
-            client.call("GET", "/x")
-        accepter.join(5)
+        self.addCleanup(lambda: [conn.close() for conn in accepted])
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+        client = sc.GitHub("tok", api_root=f"http://127.0.0.1:{server.getsockname()[1]}",
+                           timeout=0.3, opener=opener)
+        unreachable_proxy = {"http_proxy": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9",
+                             "no_proxy": "", "NO_PROXY": ""}
+        with mock.patch.dict(os.environ, unreachable_proxy):
+            with self.assertRaises(sc.TransportError) as caught:
+                client.call("GET", "/x")
+        accepter.join(6.0)
+        self.assertFalse(accepter.is_alive(), "the accept thread ended")
+        self.assertEqual(len(accepted), 1, "the client connected to the local listener")
+        self.assertIsInstance(caught.exception.__cause__, TimeoutError,
+                              "the failure was the response timing out, not a refused connection")
 
     def test_cleanup_still_deletes_the_branch_when_closing_the_pr_fails_in_transit(self):
         class CloseTimesOut(FakeApi):
