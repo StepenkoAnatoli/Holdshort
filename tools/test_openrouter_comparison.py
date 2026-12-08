@@ -39,6 +39,7 @@ import shutil
 import math
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -813,6 +814,8 @@ class OpenRouterRun(Temp):
                 spoil(fx)
                 fx.runner(run_id="mc-run-b").run()
                 self.assertFalse([e for e in self.ledger_events(fx) if e.get("nonce") == nonce and e["event"] != "reserve"])
+                # recovery unavailable: the unsettled reservation holds the allowance at once (round 10, P2)
+                self.assertTrue(all(c["reason_code"] == "authorization-hold" for c in fx.cells()), fx.cells()[0])
 
     def test_an_unresolved_cost_holds_the_shared_allowance_for_every_run(self):
         """An unknown or over-list cost puts a hold line in the authorization's ledger; every later reservation, from
@@ -899,8 +902,51 @@ class OpenRouterRun(Temp):
                         fx.runner(run_id="mc-run-a").run()
                 nonce = self.ledger_events(fx)[0]["nonce"]
                 spoil(fx)
-                fx.runner(run_id="mc-run-b").run()
+                # under a deadline: a reader that waited on the FIFO would hang the suite, not fail it (round 10, P3)
+                done = threading.Event()
+                errors = []
+
+                def run_b():
+                    try:
+                        fx.runner(run_id="mc-run-b").run()
+                    except BaseException as error:  # noqa: BLE001 - re-raised below in the test thread
+                        errors.append(error)
+                    finally:
+                        done.set()
+                threading.Thread(target=run_b, daemon=True).start()
+                self.assertTrue(done.wait(30), "the recovery read blocked on the journal")
+                if errors:
+                    raise errors[0]
                 self.assertFalse([e for e in self.ledger_events(fx) if e.get("nonce") == nonce and e["event"] != "reserve"])
+                self.assertTrue(all(c["reason_code"] == "authorization-hold" for c in fx.cells()), fx.cells()[0])
+
+    def test_an_unreadable_journal_holds_the_allowance_at_once(self):
+        """Recovery unavailable is not "no end recorded": when another run's journal cannot be read (descriptor-relative
+        opens unsupported, as on Windows, or an untrustworthy journal), its unsettled reservation holds admission at
+        once, not only after it ages out, since that run may have journaled an unknown or over-list cost (GPT round
+        10 of #195, P2)."""
+        def no_cost(body):
+            doc = or_doc(model=body["model"])
+            del doc["usage"]["cost"]
+            return doc
+        real_open = os.open
+
+        def no_dir_fd(path, flags, *args, dir_fd=None, **kwargs):
+            if dir_fd is not None:
+                raise NotImplementedError("dir_fd unavailable on this platform")
+            return real_open(path, flags, *args, **kwargs)
+        fx = build(self, profiles=[or_profile()], respond=no_cost)
+        with mock.patch.object(rn.AuthorizationLedger, "settle", side_effect=SystemExit("killed")):
+            with self.assertRaises(SystemExit):
+                fx.runner(run_id="mc-run-a").run()  # run a journaled an unknown cost, then stopped before settling
+        fx.http["openrouter"].respond = lambda body: or_doc(model=body["model"])
+        sent = len(fx.http["openrouter"].requests)
+        with mock.patch.object(rn.os, "open", no_dir_fd):
+            fx.runner(run_id="mc-run-b").run()  # at once: the reserve is young
+        cells = fx.cells()
+        self.assertEqual(len(fx.http["openrouter"].requests), sent)
+        self.assertTrue(all(c["reason_code"] == "authorization-hold" for c in cells), cells[0])
+        self.assertIn("could not be read", cells[0]["reason"])
 
     def test_a_journaled_number_beyond_float_range_is_malformed(self):
         """math.isfinite raises OverflowError on a huge integer; the validator calls such an end malformed (GPT round 9

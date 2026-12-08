@@ -290,7 +290,11 @@ through descriptors: the guarded private root, the run directory beneath it and
 the journal beneath that, none followed through a symlink; it must be a regular
 file of at most 64 MiB (opened non-blocking, so a FIFO is refused), and only a
 well-formed end counts (a number beyond float range is malformed). Anything else
-leaves the reservation charged in full.
+leaves the reservation charged in full. A journal that cannot be read or trusted
+(including on Windows, which lacks the descriptor-relative opens) is "recovery
+unavailable", not "no end recorded": that run may have journaled an unknown or
+over-list cost, so its unsettled reservation holds the OpenRouter allowance at
+once rather than after the stale window.
 
 The residual risk is an auxiliary charge the reservation does not model (a
 plugin that ran despite the statement, say). Nothing bounds it before the call:

@@ -143,6 +143,10 @@ ROUTER_COST_STOPS = {"unknown": "provider-cost-unknown", "over-ceiling": "provid
 # (unknown) or shows a charge the row does not bound (over-list), and every profile of the provider shares the key and
 # the allowance. A router's cost stops stay profile-scoped: its reservation is its declared per-call ceiling.
 SHARED_ALLOWANCE_STOPS = ("unknown", "over-list")
+# What journal_end returns when another run's journal cannot be read or trusted (an unsupported descriptor-relative
+# open, a symlink, a FIFO, an oversized or corrupt file, a malformed end): unlike "no end recorded", it holds the
+# allowance at once against that run's unsettled reservation (GPT round 10 of #195, P2)
+RECOVERY_UNAVAILABLE = object()
 # Another run's journal is read for recovery only up to this size; a larger one counts as untrustworthy
 MAX_JOURNAL_BYTES = 64 * 1024 * 1024
 # A priced OpenRouter cell whose reported usage.cost exceeds its list-rate charge by more than this (absolute USD plus a
@@ -604,10 +608,11 @@ class AuthorizationLedger:
         with self._open() as handle:
             _lock(handle)
             events = self._read(handle)
+            unavailable: set = set()
             if journal_end is not None:
-                events += self._reconcile(handle, events, journal_end)
+                events += self._reconcile(handle, events, journal_end, unavailable)
             if stale_after is not None:
-                hold = self._hold(events, now, stale_after)
+                hold = self._hold(events, now, stale_after, unavailable)
                 if hold is not None:
                     return None, {**self.totals(events), "hold": hold}
             totals = self.totals(events)
@@ -629,7 +634,8 @@ class AuthorizationLedger:
         return {"nonce": nonce, **self.identity}
 
     @staticmethod
-    def _hold(events: list, now: Optional[datetime], stale_after: timedelta) -> Optional[str]:
+    def _hold(events: list, now: Optional[datetime], stale_after: timedelta,
+              unavailable: frozenset = frozenset()) -> Optional[str]:
         """Why the allowance is held, or None: a hold line, or a stale reserve with no settlement."""
         for event in events:
             if event["event"] == "hold" or (event["event"] == "settle" and event.get("hold") is not None):
@@ -639,6 +645,10 @@ class AuthorizationLedger:
         for event in events:
             if event["event"] != "reserve" or (event.get("nonce") and event["nonce"] in settled):
                 continue
+            if event.get("nonce") in unavailable:
+                return (f"run {event.get('run_id')} cell {event.get('cell_id')} is unsettled and its run's journal "
+                        "could not be read or trusted, so whether it journaled an unknown or over-list cost is not "
+                        "known")
             try:
                 made = datetime.fromisoformat(event["reserved_at"])
             except (KeyError, TypeError, ValueError):
@@ -648,7 +658,7 @@ class AuthorizationLedger:
                         "end: its run stopped mid-call and what it cost is unknown")
         return None
 
-    def _reconcile(self, handle, events: list, journal_end: Callable) -> list:
+    def _reconcile(self, handle, events: list, journal_end: Callable, unavailable: Optional[set] = None) -> list:
         settled = {e["nonce"] for e in events if e["event"] == "settle" and e.get("nonce")}
         written = []
         for event in events:
@@ -656,8 +666,12 @@ class AuthorizationLedger:
             if event["event"] != "reserve" or not nonce or nonce in settled:
                 continue
             end = journal_end(event.get("run_id"), event.get("cell_id"), self.charge(nonce))
+            if end is RECOVERY_UNAVAILABLE:
+                if unavailable is not None:
+                    unavailable.add(nonce)  # charged in full, and it holds the allowance (OpenRouter)
+                continue
             if end is None:
-                continue  # no matching, trustworthy end: the reservation stays charged in full
+                continue  # no matching end recorded: the reservation stays charged in full
             spent = _settled(end)
             line = {"event": "settle", "run_id": event.get("run_id"), "cell_id": event.get("cell_id"),
                     "nonce": nonce, "calls": spent["calls"], "usd": spent["usd"], "reconciled": True}
@@ -1300,24 +1314,23 @@ class Runner:
             raise
         return self.export()
 
-    def _journal_end(self, run_id, cell_id, charge: dict) -> Optional[dict]:
-        """The end a reservation's run journaled for its cell, or None. It must follow the journaled start that
-        carries `charge` (the reserve's nonce and the ledger's identity), so another incarnation of the run id never
-        settles it, and it must be a well-formed end. Another run's journal is read only through its guarded run
-        directory, which must be a real directory directly in the private root, from a file opened without
-        following a symlink; anything unreadable, corrupt or malformed counts as no end, so the reservation stays
-        charged in full (GPT round 8 of #195, F1, F2)."""
+    def _journal_end(self, run_id, cell_id, charge: dict):
+        """The end a reservation's run journaled for its cell; None when that journal records no end after the start
+        carrying `charge` (the reserve's nonce and the ledger's identity), so another incarnation of the run id never
+        settles it; RECOVERY_UNAVAILABLE when the journal cannot be read or trusted (see _read_other_journal) or the
+        end is malformed. Either way the reservation stays charged in full; an unavailable recovery also holds an
+        OpenRouter allowance at once (GPT round 8 of #195, F1, F2; round 10, P2)."""
         if type(run_id) is not str or type(cell_id) is not str:
-            return None
+            return RECOVERY_UNAVAILABLE
         if run_id == self.run_id:
             events = self.journal.events
         else:
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,79}", run_id):
-                return None
+                return RECOVERY_UNAVAILABLE
             try:
                 events = self._read_other_journal(run_id)
-            except Exception:  # noqa: BLE001 - an untrustworthy journal settles nothing
-                return None
+            except Exception:  # noqa: BLE001 - an unreadable or untrustworthy journal settles nothing, and holds
+                return RECOVERY_UNAVAILABLE
         started = False
         for event in events:
             if not isinstance(event, dict) or event.get("cell_id") != cell_id:
@@ -1325,7 +1338,7 @@ class Runner:
             if event.get("event") == "start":
                 started = event.get("charge") == charge
             elif event.get("event") == "end" and started:
-                return event if _well_formed_end(event) else None
+                return event if _well_formed_end(event) else RECOVERY_UNAVAILABLE
         return None
 
     def _read_other_journal(self, run_id: str) -> list:
