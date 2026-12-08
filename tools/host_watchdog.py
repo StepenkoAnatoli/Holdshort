@@ -262,6 +262,7 @@ def _read_regular_text(path) -> str:
 
 
 SIBLING_PREFIX, SIBLING_SUFFIX = ".hs-", ".tmp"  # _new_sibling's names: SIBLING_PREFIX + 16 hex + SIBLING_SUFFIX
+NAME_MAX = 255  # bytes in one file name (ext4, APFS; NTFS allows 255 UTF-16 units, which 255 bytes never exceed)
 
 
 def _new_sibling(path: Path) -> tuple[int, Path]:
@@ -724,15 +725,25 @@ def _run_locked(args, cmd: list[str]) -> int:
 
 
 def package_path(state: Path, status: str) -> Path:
-    """Where the escalation package goes without --escalation-out: beside the state, named for its stem and status."""
-    return state.with_name(f"{state.stem}.{status}.json")
+    """Where the escalation package goes without --escalation-out: beside the state, named for its stem and status.
+    A name over NAME_MAX bytes keeps as much of the stem as fits and adds 16 hex of the stem's sha256, so it stays
+    deterministic, distinct per state and within the limit (GPT on 26570ad, 6: a 249-byte state name, whose lock fits,
+    gave a 257-byte report name, and the report failed after the task had run)."""
+    name = f"{state.stem}.{status}.json"
+    if len(os.fsencode(name)) <= NAME_MAX:
+        return state.with_name(name)
+    tail = f"~{hashlib.sha256(os.fsencode(state.stem)).hexdigest()[:16]}.{status}.json"
+    stem = state.stem
+    while stem and len(os.fsencode(stem + tail)) > NAME_MAX:
+        stem = stem[:-1]
+    return state.with_name(stem + tail)
 
 
 def supervisor_paths(state: Path) -> list[Path]:
     """The fixed paths the supervisor creates or replaces for this state: the state, its lock and the default
-    escalation packages (status "blocked" or "needs-human"). Its other files are new siblings named SIBLING_PREFIX +
-    16 hex + SIBLING_SUFFIX in the state's directory, created exclusively. For a dispatcher that must keep its own
-    files apart from these (hosts/grok/dispatch.py supervisor_problem; GPT on a723774, F2)."""
+    escalation packages (status "blocked" or "needs-human", named by package_path). Its other files are new siblings
+    named SIBLING_PREFIX + 16 hex + SIBLING_SUFFIX in the state's directory, created exclusively. For a dispatcher
+    that must keep its own files apart from these (hosts/grok/dispatch.py supervisor_problem; GPT on a723774, F2)."""
     return [state, _TaskLock(state).path, package_path(state, "blocked"), package_path(state, "needs-human")]
 
 

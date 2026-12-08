@@ -1132,6 +1132,28 @@ class SupervisorPreflight(unittest.TestCase):
             self.assertIsNone(wd.state_write_problem(s))  # control: the same file, fchmod allowed
             self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["state.json"])  # no sibling left
 
+    @unittest.skipIf(__import__("os").name == "nt", "Windows limits the whole path, not one name")
+    def test_the_default_report_of_a_long_state_name_is_published(self):
+        # GPT on 26570ad, 6: a 249-byte state name (its lock is 254 bytes) gave a 257-byte default report name, and the
+        # report failed with ENAMETOOLONG after the task had run
+        import os
+        fail = [sys.executable, "-c", "import sys; sys.exit(1)"]
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / ("s" * 244 + ".json")
+            for status, extra in (("blocked", ()), ("needs-human", ("--human-requested",))):
+                with self.subTest(status):
+                    if s.exists():
+                        s.unlink()
+                    r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", *extra, cmd=fail)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    out = wd.package_path(s, status)
+                    self.assertLessEqual(len(os.fsencode(out.name)), 255)
+                    self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["status"], status)
+                    self.assertIn(out, wd.supervisor_paths(s))
+                    self.assertEqual(wd.package_path(s, status), out)  # deterministic
+            short = Path(td) / "state.json"  # a name that fits keeps its plain form
+            self.assertEqual(wd.package_path(short, "blocked").name, "state.blocked.json")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
