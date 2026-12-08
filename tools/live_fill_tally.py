@@ -538,8 +538,11 @@ def main(argv=None) -> int:
         amap = json.loads(Path(args.assignments).read_text(encoding="utf-8"))
         findings = import_from_ledger(sheet, entries, amap)
         import_findings = findings
+        # backslashreplace: a lone surrogate (a task id the dispatcher took from an ASCII locale's argv arrives in the
+        # ledger as a \udcXX JSON escape) is written as that same JSON escape, so the sheet reloads to the identical
+        # value; real Unicode stays UTF-8. Strict UTF-8 raised after write_text had truncated the sheet to nothing.
         sheet_p.write_text(json.dumps(sheet, indent=2, ensure_ascii=False, sort_keys=True) + chr(10),
-                           encoding="utf-8", newline=chr(10))
+                           encoding="utf-8", errors="backslashreplace", newline=chr(10))
         if findings:
             print("live_fill_tally --import: FINDINGS (re-derivable, nothing silently dropped):",
                   file=__import__("sys").stderr)

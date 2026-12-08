@@ -313,6 +313,30 @@ class LiveFill(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             self.assertIn(b"\ncells filled: 0/20 \\xb7 observations recorded: 0/80\n", out)
 
+    # GPT review of #203, same sink class: the sheet was written with ensure_ascii=False to strict UTF-8. A task id the
+    # dispatcher took from an ASCII locale's argv is a surrogate escape, stored in the ledger as the JSON escape \\udcXX;
+    # --import carried it into the sheet, and write_text raised after it had truncated the sheet to nothing. The str
+    # holds the escape directly (here \\udce9, a Latin-1 e-acute's byte), so this fails in any locale.
+    def test_cli_import_keeps_the_sheet_for_a_surrogate_escaped_task_id(self):
+        task = "t\udce9che-1"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder); sheet = root / "sheet.json"; ledger = root / "ledger.jsonl"; mapping = root / "map.json"
+            sheet.write_text(json.dumps(self.sheet(), ensure_ascii=False), encoding="utf-8")
+            ledger.write_text(json.dumps(entry(task)) + "\n", encoding="utf-8")
+            mapping.write_text(json.dumps({task: {"arm": "B", "cell": "T-01"}}), encoding="utf-8")
+            argv = ["--sheet", str(sheet), "--import", str(ledger), "--assignments", str(mapping)]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tally.main(argv), 0)
+            raw = sheet.read_bytes()
+            written = json.loads(raw.decode("utf-8"))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tally.main(argv), 0)          # a re-import finds the identical evidence
+            self.assertEqual(sheet.read_bytes(), raw)
+        recorded = [o for o in written["cells"]["B|T-01"]["observations"] if not tally.empty_observation(o)]
+        self.assertEqual([o["task_id"] for o in recorded], [task])
+        self.assertIn(b'"task_id": "t\\udce9che-1"', raw)      # the JSON escape: it reloads to the same str
+        self.assertIn("\u00a7".encode("utf-8"), raw)              # real Unicode stays UTF-8
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

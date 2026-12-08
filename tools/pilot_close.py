@@ -167,11 +167,14 @@ def build_sheet_section(entries, assignments: Optional[Dict[str, dict]],
 
     if action == "generated-skeleton" or filled_lines:
         sheet_path.parent.mkdir(parents=True, exist_ok=True)
+        # backslashreplace, as live_fill_tally writes the sheet: a lone surrogate from the ledger is written as its
+        # \udcXX JSON escape (the sheet reloads to the identical value; a CSV cell shows the escape), real Unicode
+        # stays UTF-8. Strict UTF-8 raised after write_text had truncated the sheet to nothing.
         sheet_path.write_text(json.dumps(sheet, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
-                              encoding="utf-8")
+                              encoding="utf-8", errors="backslashreplace")
         csv_path = sheet_path.with_suffix(".csv")
         import csv as _csv
-        with csv_path.open("w", encoding="utf-8", newline="") as fh:
+        with csv_path.open("w", encoding="utf-8", errors="backslashreplace", newline="") as fh:
             w = _csv.DictWriter(fh, fieldnames=gf.CSV_FIELDS)
             w.writeheader()
             w.writerows(gf.csv_rows(sheet))
@@ -203,6 +206,21 @@ def embed_sheet_markdown(summary: dict) -> str:
         for v in summary["problems"]:
             lines.append(f"- {v.get('detail', str(v)) if isinstance(v, dict) else v}")
     return "\n".join(lines)
+
+
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
 
 
 def main(argv=None) -> int:
@@ -240,11 +258,11 @@ def main(argv=None) -> int:
             sheet_violations = len(sheet_summary["problems"])
         sheet_violations += len(sheet_summary["ledger_lines_unplaced"])
     if args.markdown:
-        print(markdown(closure))
+        _say(markdown(closure))
         if sheet_summary is not None:
-            print(embed_sheet_markdown(sheet_summary))
+            _say(embed_sheet_markdown(sheet_summary))
     else:
-        print(json.dumps(closure, indent=2, sort_keys=True))
+        _say(json.dumps(closure, indent=2, sort_keys=True))
 
     base_ok = closure["pilot_totals"]["accounting_status"] == "intact"
     sheet_ok = args.with_sheet and sheet_violations == 0

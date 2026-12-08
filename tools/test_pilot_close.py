@@ -85,6 +85,45 @@ class PilotCloseSheetMode(unittest.TestCase):
         rc=pc.main(["--ledger",str(root/"led.jsonl"),"--with-sheet","--sheet",str(root/"unplaced.json"),"--assignments",str(mapping)])
         self.assertEqual(rc,1)
 
+    # GPT review of #203, same sink class as live_fill_tally: the sheet and its CSV were written to strict UTF-8. A task
+    # id the dispatcher took from an ASCII locale's argv is a surrogate escape (\\udcXX in the ledger), the import
+    # carried it into the sheet, and write_text raised after it had truncated the sheet. The str holds the escape
+    # directly, so this fails in any locale.
+    def test_with_sheet_keeps_a_surrogate_escaped_task_id(self):
+        task = "t\udce9che-1"
+        sheet = Path(self.td.name) / "surrogate.json"
+        entries = [e(task, "cloud-C", "dispatched", 10_000, 1_000, 0.0015)]
+        summary = pc.build_sheet_section(entries, {task: {"arm": "B", "cell": "T-01"}}, sheet)
+        self.assertEqual(summary["ledger_lines_placed"], 1, summary)
+        raw = sheet.read_bytes()
+        cells = json.loads(raw.decode("utf-8"))["cells"]
+        self.assertEqual([o["task_id"] for o in cells["B|T-01"]["observations"] if o.get("task_id")], [task])
+        self.assertIn(b'"task_id": "t\\udce9che-1"', raw)
+        self.assertIn("\u00a7".encode("utf-8"), raw)
+        self.assertIn("t\\udce9che-1", sheet.with_suffix(".csv").read_bytes().decode("utf-8"))
+
+    # The --markdown report on stdout: on an ASCII console (LC_ALL=C with PYTHONUTF8=0) its section sign and em dash
+    # raised UnicodeEncodeError, and on a strict UTF-8 console so did a surrogate-escaped task id in the table
+    def test_markdown_with_sheet_prints_on_ascii_and_utf8_consoles(self):
+        task = "t\udce9che-1"
+        root = Path(self.td.name)
+        ledger, mapping = root / "surrogate.jsonl", root / "map.json"
+        ledger.write_text(json.dumps(e(task, "cloud-C", "dispatched", 10_000, 1_000, 0.0015)) + "\n", encoding="utf-8")
+        mapping.write_text(json.dumps({task: {"arm": "B", "cell": "T-01"}}), encoding="utf-8")
+        for encoding in ("ascii", "utf-8"):
+            with self.subTest(console=encoding):
+                buf = io.BytesIO()
+                console = io.TextIOWrapper(buf, encoding=encoding, errors="strict", newline="\n")
+                with redirect_stdout(console), redirect_stderr(io.StringIO()):
+                    rc = pc.main(["--ledger", str(ledger), "--markdown", "--with-sheet", "--sheet",
+                                  str(root / f"md-{encoding}.json"), "--assignments", str(mapping)])
+                    console.flush()
+                out = buf.getvalue()
+                self.assertEqual(rc, 0, out)
+                self.assertIn(b"| t\\udce9che-1 | 1 |", out)
+                heading = "**Live-fill sheet (\u00a78)** \u2014 0/20 cells filled, 1/80 observations recorded"
+                self.assertIn(heading.encode(encoding, "backslashreplace"), out)
+
     def setUp(self):
         import tempfile
         self.td = tempfile.TemporaryDirectory()
