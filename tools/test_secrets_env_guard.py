@@ -12,11 +12,17 @@ Verifies the exact invariants the secrets scan relies on:
       .env is out of the scan corpus even if formatted like a tracked file
   E5. .gitignore rules match precisely: `.env`, `.env.*` ignored; `.env.example`
       explicitly negated `!.env.example`
+  N1-N3. a tracked file is scanned whatever bytes its name is, and the hit
+      report prints on an ASCII console and on a strict UTF-8 one
 Run as part of the regression gate (folded into tools/run_regression.py).
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
+import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -226,6 +232,83 @@ class DecodePolicy(unittest.TestCase):
             p.write_bytes(self.KEY.encode("utf-16-le"))
             text = cs.decode_text(p)
         self.assertIn("sk-ant-", text)  # the leak is still in the scanned text
+
+
+class TrackedNames(unittest.TestCase):
+    """A tracked file is scanned whatever bytes its name is.
+
+    git writes a tracked name as raw bytes (`ls-files -z` never quotes). tracked_files decoded them as UTF-8 with
+    "replace", which is not how the filesystem names the file: a name that is not UTF-8 (b"k\xe9y.txt", a Latin-1
+    e-acute) became "k\ufffdy.txt", a file that does not exist, and under an ASCII locale (LC_ALL=C with
+    PYTHONUTF8=0) every non-ASCII name became a str the filesystem encoding cannot encode. Either way is_file()
+    answered False and scan() SKIPPED the file without a word: a committed key under such a name passed the gate
+    (fail-open).
+    """
+
+    KEY = DecodePolicy.KEY
+
+    def _repo_tracking(self, td: str, raw_name: bytes) -> tuple[Path, str]:
+        root = Path(td) / "repo"
+        root.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        try:
+            name = os.fsdecode(raw_name)
+            (root / name).write_text(self.KEY, encoding="utf-8")
+        except (UnicodeError, OSError) as e:  # APFS refuses bytes that are not UTF-8; Windows cannot name them
+            self.skipTest(f"this platform cannot name a file {raw_name!r} ({e!r})")
+        subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+        return root, name
+
+    def test_n1_a_tracked_name_that_is_not_utf8_is_scanned(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, name = self._repo_tracking(td, b"k\xe9y.txt")
+            with mock.patch.object(cs, "ROOT", root):
+                hits = cs.scan()
+        self.assertTrue(any(h.startswith(f"{name}:1: anthropic-key: ") for h in hits), hits)
+
+    # An ASCII locale (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): an ordinary UTF-8 name such as
+    # "kéy.txt" is not ASCII. The child runs in that locale whatever this one is.
+    def test_n2_a_non_ascii_tracked_name_is_scanned_in_an_ascii_locale(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, _ = self._repo_tracking(td, "k\u00e9y.txt".encode("utf-8"))
+            child = ("import importlib.util, json, sys; from pathlib import Path; "
+                     "spec = importlib.util.spec_from_file_location('cs_c', sys.argv[1]); "
+                     "cs = importlib.util.module_from_spec(spec); spec.loader.exec_module(cs); "
+                     "cs.ROOT = Path(sys.argv[2]); print(json.dumps(cs.scan()))")
+            env = dict(os.environ, LC_ALL="C", LANG="C", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0")
+            env.pop("PYTHONIOENCODING", None)
+            r = subprocess.run([sys.executable, "-c", child, str(REPO / "tools" / "check_secrets.py"), str(root)],
+                               capture_output=True, timeout=60, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        hits = json.loads(r.stdout)
+        self.assertTrue(any(":1: anthropic-key: " in h for h in hits), hits)
+
+    # The hit report: its header's em dash raised UnicodeEncodeError on an ASCII console (LC_ALL=C), and a hit in a
+    # file whose name is not UTF-8 names it with the surrogate escape \udce9, which a strict UTF-8 console (macOS)
+    # cannot encode. Either way the commit was refused (exit 1) by a traceback that named no file.
+    def _report(self, root: Path, encoding: str) -> tuple[int, bytes]:
+        buf = io.BytesIO()
+        console = io.TextIOWrapper(buf, encoding=encoding, errors="strict", newline="\n")
+        with mock.patch.object(cs, "ROOT", root), contextlib.redirect_stdout(console):
+            rc = cs.main()
+            console.flush()
+        return rc, buf.getvalue()
+
+    def test_n3_the_hit_report_prints_on_an_ascii_console(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, _ = self._repo_tracking(td, b"key.txt")
+            rc, out = self._report(root, "ascii")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(b" hit(s) \\u2014 DO NOT COMMIT; remove the credential:\n", out)
+        self.assertIn(b"  key.txt:1: anthropic-key: ", out)
+
+    def test_n3_the_hit_report_names_a_file_that_is_not_utf8_on_a_strict_utf8_console(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, _ = self._repo_tracking(td, b"k\xe9y.txt")
+            rc, out = self._report(root, "utf-8")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(b" hit(s) \xe2\x80\x94 DO NOT COMMIT; remove the credential:\n", out)
+        self.assertIn(b"  k\\udce9y.txt:1: anthropic-key: ", out)
 
 
 if __name__ == "__main__":

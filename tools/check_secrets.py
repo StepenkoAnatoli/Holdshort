@@ -29,6 +29,7 @@ Designed as a stop-the-line check, not advisory output.
 """
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -77,8 +78,11 @@ def tracked_files() -> list[str]:
         print(f"check_secrets: git ls-files failed: {out.stderr.decode(errors='replace')}",
               file=sys.stderr)
         raise SystemExit(2)
-    return [f.decode("utf-8", errors="replace")
-            for f in out.stdout.split(b"\x00") if f.strip()]
+    # `ls-files -z` writes each name as the raw bytes the filesystem holds. os.fsdecode is how Python itself names
+    # that file. Decoding as UTF-8 with "replace" named a file that does not exist whenever the bytes were not UTF-8,
+    # and under an ASCII locale (LC_ALL=C with PYTHONUTF8=0) gave a non-ASCII name the filesystem encoding cannot
+    # encode; is_file() then answered False and scan() skipped the file unscanned (fail-open).
+    return [os.fsdecode(f) for f in out.stdout.split(b"\x00") if f.strip()]
 
 
 def _utf16_order_by_nul_parity(raw: bytes) -> str:
@@ -174,6 +178,21 @@ def scan() -> list[str]:
     return hits
 
 
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
+
+
 def main() -> int:
     try:
         hits = scan()
@@ -181,11 +200,11 @@ def main() -> int:
         print(f"check_secrets: FAIL-CLOSED — {e}", file=sys.stderr)
         return 2
     if hits:
-        print(f"check_secrets: {len(hits)} hit(s) — DO NOT COMMIT; remove the credential:")
+        _say(f"check_secrets: {len(hits)} hit(s) — DO NOT COMMIT; remove the credential:")
         for h in hits:
-            print("  " + h)
+            _say("  " + h)
         return 1
-    print("check_secrets: clean (0 hits)")
+    _say("check_secrets: clean (0 hits)")
     return 0
 
 
