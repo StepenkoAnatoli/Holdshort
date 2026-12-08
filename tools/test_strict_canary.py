@@ -23,8 +23,11 @@ Pinned contracts:
   * every wait is bounded: poll_timeout and poll_interval must be finite and
     positive (refused before any call; the CLI exits 2), and no sleep runs past
     the deadline;
-  * the throwaway branch ref is seen to name the marker commit before the
-    compare, which names that commit; malformed listing entries never raise;
+  * the new branch ref is seen at its base before the marker is written on it
+    (the write is never retried), and seen to name the marker commit before
+    the compare, which names that commit; malformed listing entries never raise;
+  * the read-back pages through the head's runs of that name, so the probe's
+    run is found past the first page, and paging is bounded;
   * a step the probe needs being refused for configuration reasons (token scopes,
     or a repository policy blocking Actions-created pull requests) exits 3 as
     "cannot probe" — neither a pass nor a protection verdict;
@@ -95,6 +98,8 @@ class FakeApi:
         check_run_post_body: dict | None = None,
         ref_lag: int | None = 0,
         ref_lag_status: int = 200,
+        branch_lag: int | None = 0,
+        listing_filler: int = 0,
     ):
         self.calls: list[tuple[str, str, dict | None]] = []
         self.merge_status = merge_status
@@ -128,7 +133,18 @@ class FakeApi:
         # with the base sha, or 404 for a ref not visible yet.
         self.ref_lag = ref_lag
         self.ref_lag_status = ref_lag_status
-        self.ref_gets = 0
+        self.ref_gets = 0  # every read of the branch ref
+        self.marker_ref_gets = 0  # the reads after the marker commit
+        # How many reads of the branch ref answer 404 after it was created (None:
+        # it never shows). While it is not visible the contents PUT that writes
+        # the marker on it answers 404 too, as GitHub does for a missing branch.
+        self.branch_lag = branch_lag
+        self.branch_ref_gets = 0  # the reads before the marker commit
+        self.marker_written = False
+        self.marker_puts = 0
+        # Other green runs of the same name listed before the probe's own, so
+        # that a large filler pushes the probe's run past the first page.
+        self.listing_filler = listing_filler
         self.created_runs: list[dict] = []
         self.refreshed = False
         self._refresh_countdown: int | None = None
@@ -136,6 +152,11 @@ class FakeApi:
         self._consumed_state = "unknown"
 
     # --- helpers -----------------------------------------------------------
+
+    def _branch_hidden(self) -> bool:
+        if self.branch_lag is None:
+            return True
+        return self.branch_lag > 0 and self.branch_ref_gets <= self.branch_lag
 
     def calls_matching(self, method: str, needle: str) -> list[tuple[str, str, dict | None]]:
         return [c for c in self.calls if c[0] == method and needle in c[1]]
@@ -156,11 +177,21 @@ class FakeApi:
             return self.create_ref_status, {"ref": (body or {}).get("ref", "")}
 
         if method == "PUT" and path.startswith(f"{repo_prefix}/contents/"):
+            self.marker_puts += 1
+            if self._branch_hidden():
+                return 404, {"message": f"Branch {(body or {}).get('branch')} not found"}
+            self.marker_written = True
             return 201, {"commit": {"sha": HEAD1}}
 
         if method == "GET" and path.startswith(f"{repo_prefix}/git/ref/heads/"):
             self.ref_gets += 1
-            if self.ref_lag is None or self.ref_gets <= self.ref_lag:
+            if not self.marker_written:
+                self.branch_ref_gets += 1
+                if self._branch_hidden():
+                    return 404, {"message": "Not Found"}
+                return 200, {"ref": "refs/heads/x", "object": {"sha": BASE}}
+            self.marker_ref_gets += 1
+            if self.ref_lag is None or self.marker_ref_gets <= self.ref_lag:
                 if self.ref_lag_status != 200:
                     return self.ref_lag_status, {"message": "Not Found"}
                 return 200, {"ref": "refs/heads/x", "object": {"sha": BASE}}
@@ -187,12 +218,22 @@ class FakeApi:
                 return self.check_runs_status, self.check_run_post_body
             return self.check_runs_status, dict(run)
 
-        if method == "GET" and path.endswith("/check-runs"):
+        if method == "GET" and path.split("?")[0].endswith("/check-runs"):
             if not self.check_runs_green:
                 return 200, {"check_runs": []}
-            head = path.split("/commits/")[1].split("/check-runs")[0]
-            self.check_runs_gets[head] = self.check_runs_gets.get(head, 0) + 1
+            bare, _, query = path.partition("?")
+            params = dict(part.split("=", 1) for part in query.split("&") if "=" in part)
+            page = int(params.get("page", 1))
+            per_page = int(params.get("per_page", 30))
+            head = bare.split("/commits/")[1].split("/check-runs")[0]
+            if page == 1:
+                self.check_runs_gets[head] = self.check_runs_gets.get(head, 0) + 1
             listed = list(self.listing_junk)
+            listed.extend(
+                {"id": 50 + i, "name": sc.CHECK_NAME, "status": "completed",
+                 "conclusion": "success", "head_sha": head}
+                for i in range(self.listing_filler)
+            )
             if head in self.foreign_green_runs:
                 listed.append({"id": 7, "name": sc.CHECK_NAME, "status": "completed",
                                "conclusion": "success", "head_sha": head})
@@ -202,7 +243,8 @@ class FakeApi:
                 hidden = lag is None or self.check_runs_gets[head] <= lag
             if not hidden:
                 listed.extend(dict(run) for run in self.created_runs if run["head_sha"] == head)
-            return 200, {"check_runs": listed}
+            start = (page - 1) * per_page
+            return 200, {"total_count": len(listed), "check_runs": listed[start:start + per_page]}
 
         if method == "POST" and path == f"{repo_prefix}/pulls":
             if self.pulls_status >= 300:
@@ -459,7 +501,7 @@ def readback_gets(api: FakeApi, head: str) -> int:
     assert len(posts) == 1, f"expected one synthetic run on {head[:7]}, saw {len(posts)}"
     count = 0
     for method, path, _ in api.calls[posts[0] + 1:]:
-        if method == "GET" and path.endswith(f"/commits/{head}/check-runs"):
+        if method == "GET" and path.split("?")[0].endswith(f"/commits/{head}/check-runs"):
             count += 1
         else:
             break
@@ -544,7 +586,7 @@ class CheckRunReadBack(unittest.TestCase):
     def test_non_200_read_back_still_fails_at_once(self):
         class FailingList(FakeApi):
             def call(self, method, path, body=None):
-                if method == "GET" and path.endswith(f"/commits/{HEAD1}/check-runs"):
+                if method == "GET" and path.split("?")[0].endswith(f"/commits/{HEAD1}/check-runs"):
                     self.calls.append((method, path, body))
                     return 502, {}
                 return super().call(method, path, body)
@@ -588,7 +630,7 @@ class ReviewRound1(unittest.TestCase):
         class Rewritten(FakeApi):
             def call(self, method, path, body=None):
                 status, payload = super().call(method, path, body)
-                if method == "GET" and path.endswith(f"/commits/{HEAD1}/check-runs"):
+                if method == "GET" and path.split("?")[0].endswith(f"/commits/{HEAD1}/check-runs"):
                     for run in payload["check_runs"]:
                         if isinstance(run, dict) and run.get("id") == 1001:
                             run["conclusion"] = "failure"
@@ -665,14 +707,14 @@ class ReviewRound1(unittest.TestCase):
         api = FakeApi(ref_lag=2)
         canary, code, clock = run_probe_clocked(api)
         self.assertEqual(code, 0, canary.failure)
-        self.assertEqual(api.ref_gets, 3)
+        self.assertEqual(api.marker_ref_gets, 3)
         self.assertIn("marker-on-branch", " | ".join(canary.steps))
 
     def test_f3_branch_ref_that_404s_while_not_visible_is_waited_for(self):
         api = FakeApi(ref_lag=1, ref_lag_status=404)
         canary, code, _ = run_probe_clocked(api)
         self.assertEqual(code, 0, canary.failure)
-        self.assertEqual(api.ref_gets, 2)
+        self.assertEqual(api.marker_ref_gets, 2)
 
     def test_f3_branch_ref_that_never_shows_the_marker_fails_before_any_pr(self):
         api = FakeApi(ref_lag=None)
@@ -690,7 +732,7 @@ class ReviewRound1(unittest.TestCase):
         canary, code, clock = run_probe_clocked(api)
         self.assertEqual(code, 1)
         self.assertIn("HTTP 500", canary.failure)
-        self.assertEqual(api.ref_gets, 1)
+        self.assertEqual(api.marker_ref_gets, 1)
         self.assertEqual(clock.sleeps, [])
 
     def test_f3_compare_names_the_marker_commit_not_the_branch(self):
@@ -714,7 +756,7 @@ class ReviewRound1(unittest.TestCase):
         class OddListing(FakeApi):
             def call(self, method, path, body=None):
                 status, payload = super().call(method, path, body)
-                if method == "GET" and path.endswith(f"/commits/{HEAD1}/check-runs"):
+                if method == "GET" and path.split("?")[0].endswith(f"/commits/{HEAD1}/check-runs"):
                     return status, {"check_runs": 5}
                 return status, payload
 
@@ -735,6 +777,85 @@ class ReviewRound1(unittest.TestCase):
         canary, code, _ = run_probe_clocked(api)
         self.assertEqual(code, 1)
         self.assertIn("not stale-with-a-commit", canary.failure)
+
+
+class ReviewRound2(unittest.TestCase):
+    """GPT review of #202 at 8b4b056: the branch ref must be seen at the base
+    before the marker PUT writes on it (the PUT itself resolves the branch), and
+    the read-back must find the probe's run past the first page of the listing."""
+
+    def test_branch_not_yet_visible_is_waited_for_before_the_marker_write(self):
+        api = FakeApi(branch_lag=2)
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(api.branch_ref_gets, 3)
+        self.assertEqual(api.marker_puts, 1, "the write is not retried blindly")
+        self.assertIn("branch-visible", " | ".join(canary.steps))
+        reads = [i for i, c in enumerate(api.calls) if c[0] == "GET" and "/git/ref/heads/" in c[1]]
+        put = next(i for i, c in enumerate(api.calls) if c[0] == "PUT" and "/contents/" in c[1])
+        self.assertLess(reads[2], put, "the third read, which sees the branch, precedes the write")
+
+    def test_branch_never_visible_fails_before_any_write(self):
+        api = FakeApi(branch_lag=None)
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn("never resolved to the base", canary.failure)
+        self.assertEqual(api.marker_puts, 0)
+        self.assertEqual(clock.sleeps, [1.0] * 6)
+        self.assertEqual(api.calls_matching("POST", "/pulls"), [])
+        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1,
+                         "the ref was created, so cleanup deletes it")
+
+    def test_branch_read_error_other_than_404_fails_before_any_write(self):
+        class Broken(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "GET" and "/git/ref/heads/" in path and not self.marker_written:
+                    self.calls.append((method, path, body))
+                    return 502, {}
+                return super().call(method, path, body)
+
+        api = Broken()
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn("HTTP 502", canary.failure)
+        self.assertEqual(api.marker_puts, 0)
+        self.assertEqual(clock.sleeps, [])
+
+    def test_created_run_on_the_second_page_is_found(self):
+        # 100 other green runs of the same name fill the first page of 100.
+        api = FakeApi(listing_filler=100)
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertIn(f"check run {api.created_runs[0]['id']}", " | ".join(canary.steps))
+        pages = [c[1] for c in api.calls_matching("GET", f"/commits/{HEAD1}/check-runs")]
+        self.assertTrue(any("page=2" in path for path in pages), pages)
+        self.assertEqual(clock.sleeps.count(1.0), 1, "found in the first poll; only _wait_state slept")
+
+    def test_read_back_asks_for_the_check_by_name(self):
+        api = FakeApi()
+        run_probe_clocked(api)
+        first = api.calls_matching("GET", f"/commits/{HEAD1}/check-runs")[0][1]
+        self.assertIn(f"check_name={sc.CHECK_NAME}", first)
+        self.assertIn("filter=all", first)
+        self.assertIn("per_page=100", first)
+
+    def test_paging_is_bounded_when_every_page_is_full(self):
+        class Endless(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "GET" and path.split("?")[0].endswith(f"/commits/{HEAD1}/check-runs"):
+                    self.calls.append((method, path, body))
+                    return 200, {"check_runs": [
+                        {"id": 1, "name": sc.CHECK_NAME, "status": "completed",
+                         "conclusion": "success", "head_sha": HEAD1}
+                    ] * 100}
+                return super().call(method, path, body)
+
+        api = Endless()
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn("after creating one", canary.failure)
+        gets = len(api.calls_matching("GET", f"/commits/{HEAD1}/check-runs"))
+        self.assertEqual(gets, 7 * sc.CHECK_RUN_MAX_PAGES)
 
 
 class DisposableArtifacts(unittest.TestCase):

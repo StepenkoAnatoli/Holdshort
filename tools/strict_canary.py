@@ -22,16 +22,18 @@ the end, on every path:
    head is then *behind* `main` while still carrying a commit `main` lacks — a
    plain ancestor head cannot be used, because GitHub refuses to open a pull
    request with no commits between base and head.
-   The branch ref is read back until it names the marker commit, and the
-   compare below names that commit rather than the branch.
+   The new branch ref is read until it is seen at the base before the marker
+   is written on it, and again until it names the marker commit; the compare
+   below names that commit rather than the branch.
 2. Put a green `regression-gate` check run on that head SHA. This precondition
    is what makes the probe mean anything: the refusal must not be explainable as
    "the required check never reported". The check run is created through the API
    by this tool rather than by CI — events authored by `GITHUB_TOKEN` do not
    start workflow runs, so CI cannot be relied on here — and its output text says
    plainly that it is synthetic and not gate evidence. The read-back polls the
-   commit's check-runs list until the run with the id the POST returned is
-   listed green on that head; another green run of the same name does not count.
+   commit's `regression-gate` runs (every page, filter=all) until the run with
+   the id the POST returned is listed green on that head; another green run of
+   the same name does not count.
 3. Assert the head really is behind `main` (compare API) and that GitHub reports
    the pull request as `behind` (the stale state itself).
 4. Attempt the merge. Strict mode must refuse it — HTTP 405, the status the
@@ -86,6 +88,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 API_ROOT = "https://api.github.com"
@@ -119,6 +122,13 @@ STATE_MERGEABLE = (STATE_CLEAN, STATE_UNSTABLE)
 #: token cannot merge at all, which makes any refusal meaningless — an
 #: inconclusive probe, not a pass.
 MERGE_REFUSED_STATUS = 405
+
+#: The read-back lists the head's `regression-gate` runs page by page to find the
+#: one the probe created (filter=all: not only the latest run of the name). A
+#: head carries a handful at most; the page cap only bounds a listing that never
+#: ends.
+CHECK_RUN_PAGE_SIZE = 100
+CHECK_RUN_MAX_PAGES = 10
 
 SYNTHETIC_DISCLOSURE = (
     "Synthetic check run created by tools/strict_canary.py. It is NOT gate "
@@ -340,6 +350,7 @@ class StrictCanary:
     def _probe(self) -> None:
         tip, base = self._pick_base()
         self._create_branch(base)
+        self._wait_branch_visible(base)
         self._create_marker_commit()
         self._wait_marker_on_branch()
         self._assert_behind(tip)
@@ -434,22 +445,40 @@ class StrictCanary:
         self.head = sha
         self._step("marker-commit", f"{MARKER_PATH} at {sha[:7]}")
 
-    def _wait_marker_on_branch(self) -> None:
-        """Wait until the throwaway branch ref names the marker commit. The
-        contents PUT answers with the commit, which proves the commit, not what
-        the next read of the ref sees; the pull request is opened from the ref,
-        so it must be seen to point there. A 404 means the ref is not visible
-        yet and is waited for; any other non-200 fails at once."""
+    def _wait_ref(self, expected: str) -> object:
+        """Read the throwaway branch ref until it names `expected`, within
+        poll_timeout, and return the last sha seen (None for no ref). A 404
+        means the ref is not visible yet and is waited for; any other non-200
+        fails at once. Only reads: a write is never retried."""
         path = f"/repos/{self.repo}/git/ref/heads/{self.branch}"
         deadline = self._monotonic() + self.poll_timeout
-        seen = None
         while True:
             status, ref = self.api.call("GET", path)
             self._require(status in (200, 404), f"GET git/ref/heads/{self.branch} -> HTTP {status}")
             seen = _field(_field(ref, "object", {}) or {}, "sha") if status == 200 else None
-            if seen == self.head or self._monotonic() >= deadline:
-                break
+            if seen == expected or self._monotonic() >= deadline:
+                return seen
             self._pause(deadline)
+
+    def _wait_branch_visible(self, base: str) -> None:
+        """The marker PUT resolves the branch by name, so a ref that was created
+        but is not visible yet would fail that write. Wait for the ref to be
+        seen at the base it was created from before writing on it."""
+        seen = self._wait_ref(base)
+        self._require(
+            seen == base,
+            f"branch {self.branch} never resolved to the base {base[:7]} within "
+            f"{self.poll_timeout:g}s after it was created (last seen "
+            f"{str(seen)[:7] if seen else 'no ref'}); the marker was not written",
+        )
+        self._step("branch-visible", f"{self.branch} -> {base[:7]}")
+
+    def _wait_marker_on_branch(self) -> None:
+        """Wait until the throwaway branch ref names the marker commit. The
+        contents PUT answers with the commit, which proves the commit, not what
+        the next read of the ref sees; the pull request is opened from the ref,
+        so it must be seen to point there."""
+        seen = self._wait_ref(self.head)
         self._require(
             seen == self.head,
             f"branch {self.branch} never pointed at the marker commit {self.head[:7]} within "
@@ -513,20 +542,7 @@ class StrictCanary:
         # _wait_state does, and give up only once poll_timeout has passed.
         deadline = self._monotonic() + self.poll_timeout
         while True:
-            status, runs = self.api.call("GET", f"/repos/{self.repo}/commits/{head}/check-runs")
-            self._require(status == 200, f"GET commits/{head[:7]}/check-runs -> HTTP {status}")
-            # Only the run this probe created counts: another green run of the
-            # same name on the head (a stale one, another workflow's) proves
-            # nothing about this POST.
-            green = [
-                run
-                for run in _check_runs(runs)
-                if run.get("id") == run_id
-                and run.get("name") == CHECK_NAME
-                and run.get("head_sha") == head
-                and run.get("status") == "completed"
-                and run.get("conclusion") == "success"
-            ]
+            green = self._find_created_run(head, run_id)
             if green or self._monotonic() >= deadline:
                 break
             self._pause(deadline)
@@ -536,6 +552,36 @@ class StrictCanary:
             "would not be able to tell a stale refusal from a missing check",
         )
         self._step(f"green-check({label})", f"check run {run_id} {CHECK_NAME}=success on {head[:7]}")
+
+    def _find_created_run(self, head: str, run_id: int) -> list[dict]:
+        """One pass over the head's `regression-gate` runs, page by page, for
+        the run this probe created. Only that run counts: another green run of
+        the same name on the head (a stale one, another workflow's) proves
+        nothing about this POST. A short page ends the listing; at most
+        CHECK_RUN_MAX_PAGES are read. A non-200 page fails at once."""
+        name = urllib.parse.quote(CHECK_NAME, safe="")
+        for page in range(1, CHECK_RUN_MAX_PAGES + 1):
+            status, runs = self.api.call(
+                "GET",
+                f"/repos/{self.repo}/commits/{head}/check-runs?check_name={name}"
+                f"&filter=all&per_page={CHECK_RUN_PAGE_SIZE}&page={page}",
+            )
+            self._require(status == 200, f"GET commits/{head[:7]}/check-runs -> HTTP {status}")
+            green = [
+                run
+                for run in _check_runs(runs)
+                if run.get("id") == run_id
+                and run.get("name") == CHECK_NAME
+                and run.get("head_sha") == head
+                and run.get("status") == "completed"
+                and run.get("conclusion") == "success"
+            ]
+            if green:
+                return green
+            listed = _field(runs, "check_runs")
+            if not isinstance(listed, list) or len(listed) < CHECK_RUN_PAGE_SIZE:
+                return []
+        return []
 
     def _open_pr(self, base: str) -> None:
         status, payload = self.api.call(
