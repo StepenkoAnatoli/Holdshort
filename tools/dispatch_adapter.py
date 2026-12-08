@@ -348,6 +348,14 @@ def _http_complete(payload: dict, model: str, key: str,
     return doc
 
 
+def _say(line: str) -> None:
+    """Print one diagnostic line of main(). A character the console's encoding cannot hold (an ASCII
+    locale with Python's UTF-8 mode off) is written as a backslash escape, so a refusal still prints
+    and main() returns its code instead of raising UnicodeEncodeError."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(line.encode(encoding, "backslashreplace").decode(encoding))
+
+
 def main(argv=None) -> int:
     """Standalone smoke: refuse-without-key / refuse-unapproved-endpoint / consent-only."""
     import argparse
@@ -361,9 +369,9 @@ def main(argv=None) -> int:
         try:
             load_api_key(env_path=REPO_ROOT / ".env")
         except DispatchRefused as e:
-            print(f"key: REFUSED - {e}")
+            _say(f"key: REFUSED - {e}")
             return 2
-        print("key: present (value not echoed)")
+        _say("key: present (value not echoed)")
         return 0
     if args.check == "endpoint":
         try:
@@ -371,12 +379,12 @@ def main(argv=None) -> int:
             build_dispatch_fn(endpoint=args.endpoint, api_key="check",
                               transport=lambda *_: (0, 0))
         except DispatchRefused as e:
-            print(f"endpoint: REFUSED - {e}")
+            _say(f"endpoint: REFUSED - {e}")
             return 2
-        print("endpoint: approved")
+        _say("endpoint: approved")
         return 0
     if args.check == "mapping":
-        print(f"profile→model mapping: {MODEL_FOR_PROFILE}")
+        _say(f"profile→model mapping: {MODEL_FOR_PROFILE}")
         return 0
     return 2
 
