@@ -2764,7 +2764,8 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 
 class GPTReview7da420c(OwnerDecisions46fa979):
     """GPT's reviews of 7da420c (Convos #71: q1, q2), d081534 (Convos #73: q3, q4), 1d5ac28 (Convos #75:
-    q5-q7), a723774 (Convos #77: q8, q9) and 26570ad (Convos #79: q10-q14)."""
+    q5-q7), a723774 (Convos #77: q8, q9) and 26570ad (Convos #79: q10-q14;
+    q15 pins the owner's decision on its Windows findings)."""
 
     def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
         self.assertFalse(t.is_alive())
@@ -3149,6 +3150,32 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                                      + ["--state-dir", str(st), "--ledger", str(st / ".hs-ledger.tmp")])
         self.assertEqual(rc, 0, out)
         self.assertEqual(len(self.mock.requests()), 1)
+
+    def test_q15_without_fcntl_the_dispatch_refuses_before_the_supervisor_runs(self):
+        # owner decision on GPT's Windows findings (26570ad, 2 and 5): documented as known limits of the supervisor on
+        # Windows, because this host is not exposed there. Pinned here: with no fcntl for this module (as on Windows;
+        # the supervisor's own lock still works), the dispatch refuses at its ledger lock, before the supervisor runs,
+        # and writes no state, no report and no reservation.
+        import builtins
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_265_q15")
+        real_import = builtins.__import__
+
+        def no_fcntl_here(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "fcntl" and (globals or {}).get("__name__") == D.__name__:
+                raise ImportError("No module named 'fcntl'")
+            return real_import(name, globals, locals, fromlist, level)
+        st = self.dir / "q15-st"
+        t, rc, out = self.run_parent(D, self.dispatch_args(self.own_brief("q15")) + ["--state-dir", str(st)],
+                                     patches=[mock.patch.object(builtins, "__import__", no_fcntl_here)])
+        self.assertFalse(t.is_alive())
+        self.assertEqual(rc, 3, out)
+        self.assertIn("cross-process locking (fcntl.flock) is unavailable", out)
+        self.assertIn("No request sent; no process started.", out)
+        self.assertFalse((st / "watchdog-state.json").exists())
+        self.assertEqual(sorted(p.name for p in st.iterdir()), ["watchdog-state.json.lock"])  # the preflight's lock only
+        self.assertFalse(self.ledger.exists())
+        self.assertEqual(self.mock.requests(), [])
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch

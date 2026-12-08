@@ -301,7 +301,11 @@ def _write_replacing(path: Path, text: str, *, durable: bool) -> None:
     after it. The new file is owner-only (0600 at most) and no more open than the regular file it replaces (GPT on
     a723774, F1: an owner-only report became 0644 under umask 022); before, a save kept whatever mode the fixed
     temporary file was created with (the umask's), and the report kept its own. The sibling is removed if anything
-    before the rename fails."""
+    before the rename fails.
+    Known limit on Windows (owner decision, 2026-12-08; a follow-up fixes it): Windows has no POSIX modes, and the new
+    file takes the directory's inherited access-control list, so a replaced report that had a narrower one can become
+    as readable as the directory. The Grok dispatch host never reaches this on Windows: its ledger lock needs
+    fcntl.flock (hosts/grok/dispatch.py _flocked), so it refuses before the supervisor runs."""
     fd, tmp = _new_sibling(path)
     try:
         f = os.fdopen(fd, "w", encoding="utf-8")
@@ -464,7 +468,10 @@ class _TaskLock:
             # or a dispatcher's preflight (GPT on 1d5ac28, F3). Never through a link (GPT on a723774, F4: O_CREAT
             # through a dangling symbolic link created its target): O_NOFOLLOW where the platform has it, and an lstat
             # first everywhere, which is the only check on Windows (no O_NOFOLLOW there), refusing a symbolic link or
-            # any reparse point. On Windows a link made between that lstat and the open is still followed.
+            # any reparse point. On Windows a link made between that lstat and the open is still followed: a known limit
+            # (owner decision, 2026-12-08; a follow-up opens the lock with FILE_FLAG_OPEN_REPARSE_POINT and checks the
+            # handle). The Grok dispatch host takes this lock in its preflight on Windows too, then refuses at its
+            # ledger lock (fcntl.flock, hosts/grok/dispatch.py _flocked) before the supervisor runs.
             try:
                 st = os.lstat(self.path)
             except FileNotFoundError:

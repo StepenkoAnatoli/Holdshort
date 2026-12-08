@@ -289,8 +289,10 @@ def _flocked(*paths: Path):
     of paths). Scan and append through it, never by name (GPT on 8a875d0)."""
     try:
         import fcntl
-    except ImportError as exc:
+    except ImportError as exc:  # Windows: refused here, before the reservation and before the supervisor runs
         raise OSError("cross-process locking (fcntl.flock) is unavailable; refusing") from exc
+    # So on Windows this dispatcher never reaches the supervisor's report or state writes; its preflight only takes
+    # and releases the supervisor's lock (README, "Known limits on Windows"; owner decision, 2026-12-08).
     # The lock is on the ledger file itself, not on a separate "<ledger>.lock" (break test of 46fa979): a lock file
     # holds no data, so removing a "stale" one while it is held let a second dispatch lock a new file and reserve
     # the same hash. After the locks each path must still name its locked file (it may have been rotated between
