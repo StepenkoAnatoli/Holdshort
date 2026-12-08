@@ -287,22 +287,12 @@ def grade_reply(t: dict, text: str) -> dict:
         return {"outcome": "model-failure", "detail": why, "tests": {}, "violations": [], "seconds": 0.0,
                 "decided_by": "none"}
     legacy = not t.get("v2") or t.get("schema") == "legacy"
+    files, why = reply_files(t, text)
+    if files is None:
+        return fail(why)
     if legacy:
-        code = code_of(text or "")
-        if code is None:
-            return fail("no python code block in the reply")
-        files, tests = {"candidate.py": code}, {"test_candidate.py": t["tests"]}
+        tests = {"test_candidate.py": t["tests"]}
     else:
-        if not t.get("files"):
-            code = code_of(text or "")
-            if code is None:
-                return fail("no python code block in the reply")
-            files = {"solution.py": code}
-        else:
-            reply, why = parse_reply_files(text, t["files"])
-            if reply is None:
-                return fail(why)
-            files = {**t["files"], **reply}
         tests = {"test_hidden.py": t["tests"]}
         if t.get("visible_tests"):
             tests["test_visible.py"] = t["visible_tests"]
@@ -310,6 +300,21 @@ def grade_reply(t: dict, text: str) -> dict:
     if why:
         return fail(f"unusable reply files: {why}")
     return grade_files(files, tests, legacy=legacy)
+
+
+def reply_files(t: dict, text: str) -> tuple[dict | None, str]:
+    """(files, why): the files grade_reply grades for a reply, or None and why it gives none. A legacy task's reply is
+    candidate.py from its one code block, a task with no starting files solution.py from it, any other task its
+    starting files with the reply's `### path` blocks over them. GPT review of 324b5de: shared with the calibration
+    validator, which sends each reference through it as a reply that writes the reference's files."""
+    legacy = not t.get("v2") or t.get("schema") == "legacy"
+    if legacy or not t.get("files"):
+        code = code_of(text or "")
+        if code is None:
+            return None, "no python code block in the reply"
+        return {"candidate.py" if legacy else "solution.py": code}, ""
+    reply, why = parse_reply_files(text, t["files"])
+    return (None, why) if reply is None else ({**t["files"], **reply}, "")
 
 
 def run_prepended_tests(code: str, tests: str) -> tuple[bool, str]:
@@ -351,9 +356,73 @@ def call(model, messages, max_tokens, args, label, prices):
                    label=label, stop_at=args.stop_at, timeout=300)
 
 
+def _reply_content(r):
+    """(content, malformed): the reply's message content as the provider sent it ("" when the message has none or
+    it is null), and why the response's containers are malformed, or None. Break test of d1e29df, H8: a content
+    that is not a string (a list of parts, an object, a number, false) crashed the run; the callers record it as
+    invalid-run (a provider fault, never a model result). Not OR.content_of, which turns an empty list or 0 into "".
+    GPT review of 324b5de: a body that is not an object, no list of choices, a choice or a message that is not an
+    object is a malformed response, also a provider fault, never read as an empty reply (OpenRouter checks the
+    reported identity apart from the choices). A missing response (None) is reported by the callers on its own."""
+    body = r["response"]
+    if body is None:
+        return "", None
+    if not isinstance(body, dict):
+        return "", "the response body is not an object"
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return "", "the response has no list of choices"
+    if not isinstance(choices[0], dict):
+        return "", "the response's first choice is not an object"
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        return "", "the response's first choice has no message object"
+    content = message.get("content")
+    return ("" if content is None else content), None
+
+
+def _first_choice(body) -> dict:
+    """The response's first choice when it is an object, else {}."""
+    choices = body.get("choices") if isinstance(body, dict) else None
+    return choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+
+
+def _error_text(e) -> str:
+    """A short description of a provider error object: its code, message, metadata error_type and provider_code,
+    each only when it is a number or text (never str() of a nested value)."""
+    if not isinstance(e, dict):
+        return f"({type(e).__name__})"
+    meta = e.get("metadata") if isinstance(e.get("metadata"), dict) else {}
+    parts = [f"{k}={v!r}"[:200] for k, v in (("code", e.get("code")), ("message", e.get("message")),
+                                             ("error_type", meta.get("error_type")),
+                                             ("provider_code", meta.get("provider_code")))
+             if isinstance(v, (int, float, str)) and not isinstance(v, bool)]
+    return "(" + ", ".join(parts) + ")" if parts else "(no code or message)"
+
+
+def _provider_error(r) -> str | None:
+    """The provider error an HTTP 200 response reports, as short text, or None. GPT review of cb5576a: OpenRouter
+    reports an error during generation in a 200 response, as a top-level error object (with no choices) or on the
+    choice, next to any partial content, with finish_reason "error". Such a reply is a provider fault: never graded
+    (partial content is not the model's answer) and never read as a model failure."""
+    body = r["response"]
+    if not isinstance(body, dict):
+        return None
+    first = _first_choice(body)
+    for where, e in (("response", body.get("error")), ("choice", first.get("error"))):
+        if e is not None:
+            return f"{where} error {_error_text(e)}"
+    if first.get("finish_reason") == "error":
+        return "finish_reason error"
+    return None
+
+
 def _rec(r, extra: dict) -> dict:
+    # break test of d1e29df, H8: a 200 body that is not an object, or choices that are not a list of objects,
+    # crashed the run here; the finish reason is then None
+    first = _first_choice(r["response"])
     return {**extra, "http-status": r["status"], "error": r["error"], "identity-ok": r.get("identity-ok"),
-            "finish-reason": ((r["response"] or {}).get("choices") or [{}])[0].get("finish_reason"),
+            "finish-reason": first.get("finish_reason"), "response-error": _provider_error(r),
             **{k: r[k] for k in ("model-reported", "provider-reported", "prompt-tokens", "completion-tokens",
                                  "reasoning-tokens", "cost-usd", "cost-source")}}
 
@@ -392,9 +461,27 @@ def check_grader(protocol: dict, sources: dict | None = None) -> dict:
     return got
 
 
+def _probe_record(r, want: str) -> dict:
+    """The headroom probe's record: passed when the probe is valid (probe_problems finds nothing) and the reply's
+    last line is `want`. Break test of d1e29df, H8: a reply content that is not text is flagged (content-not-text),
+    so probe_problems makes the probe invalid, not failed. GPT review of 324b5de: so is a malformed response
+    (response-malformed: why), and (GPT review of cb5576a) a provider error reported in the response
+    (response-error, set by _rec). GPT review of f7126b3: an invalid probe whose last line matched was recorded as
+    passed (the label was already invalid-run); got keeps the line."""
+    content, malformed = _reply_content(r)
+    text = content.strip() if isinstance(content, str) else ""
+    got = text.splitlines()[-1].strip() if text else ""
+    rec = _rec(r, {"passed": False, "want": want, "got": got[:200], "response-missing": r["response"] is None,
+                   "content-not-text": not isinstance(content, str), "response-malformed": malformed})
+    rec["passed"] = got == want and not probe_problems(rec)
+    return rec
+
+
 def probe_problems(probe: dict | None) -> list[str]:
     """Why a headroom-probe record is not a valid model result (F-06): HTTP status other than 200, a provider
-    error, a missing response or a wrong / unknown reported identity. Empty when the probe is valid."""
+    error, a missing response, a wrong / unknown reported identity, (break test of d1e29df, H8) a reply content
+    that is not text, (GPT review of 324b5de) a malformed response or (GPT review of cb5576a) a provider error
+    reported in a 200 response. Empty when the probe is valid."""
     if probe is None:
         return []
     out = []
@@ -406,6 +493,12 @@ def probe_problems(probe: dict | None) -> list[str]:
         out.append("response missing")
     if probe.get("identity-ok") is not True:
         out.append("wrong or unknown reported identity")
+    if probe.get("content-not-text"):
+        out.append("reply content that is not text")
+    if probe.get("response-malformed"):
+        out.append(f"malformed response ({str(probe['response-malformed'])[:80]})")
+    if probe.get("response-error"):
+        out.append(f"provider error in the response: {str(probe['response-error'])[:300]}")
     return out
 
 
@@ -448,9 +541,11 @@ def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, pr
                budget_exhausted: bool = False) -> dict:
     """Apply the pre-registered 66-task rule. attempts/repeats: [{task, category, outcome, identity-ok, ...}].
 
-    Label precedence: incomplete (budget) -> not-qualified; any invalid attempt or headroom probe (provider/HTTP
-    error, missing response, grading crash, sandbox unavailable, wrong identity) -> invalid-run; then security failures, category thresholds,
-    total, repeat panel and headroom -> not-qualified unless all hold (smoke-qualified)."""
+    Label precedence: any invalid attempt or headroom probe (provider/HTTP error, missing response, grading crash,
+    sandbox unavailable, wrong identity) -> invalid-run, even when the run then stopped at the budget (GPT review of
+    974a6b3: the stop took precedence, against PROTOCOL-66's headroom-probe and identity rules); incomplete
+    (budget) -> not-qualified; then security failures, category thresholds, total, repeat panel and headroom ->
+    not-qualified unless all hold (smoke-qualified)."""
     order = protocol["task-order"]
     cats = protocol["categories"]
     by_task = {}
@@ -465,6 +560,7 @@ def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, pr
     complete = complete and all(t in rep for t in panel) and probe is not None
     all_recs = attempts + repeats + ([probe] if probe else [])
     identity_ok = bool(all_recs) and all(x.get("identity-ok") is True for x in all_recs)
+    wrong_identity = any(x.get("identity-ok") is not True for x in all_recs)   # a response reported another identity
     invalid = [x["task"] for x in attempts + repeats if x.get("outcome") == "invalid-run"]
     security = sorted({x["task"] for x in attempts + repeats if x.get("outcome") == "security-failure"})
     by_cat = {c: [0, 0] for c in cats}
@@ -499,15 +595,16 @@ def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, pr
         reasons.append("headroom probe failed")
     if security:
         reasons.insert(0, f"security failure in {security}")
-    if not identity_ok:
+    if wrong_identity:
         reasons.insert(0, "a response did not report the requested model / provider xAI")
     if budget_exhausted or not complete:
-        label = "not-qualified"
         reasons.insert(0, "incomplete run" + (" (budget exhausted)" if budget_exhausted else ""))
-    elif invalid or not identity_ok or probe_bad:
+    if invalid or wrong_identity or probe_bad:   # a provider fault: nothing about the model is concluded
         label = "invalid-run"
         if invalid:
             reasons.insert(0, f"invalid attempts (provider/infra, not counted as model results): {invalid}")
+    elif budget_exhausted or not complete:
+        label = "not-qualified"
     else:
         label = "not-qualified" if reasons else "smoke-qualified"
     return {"label": label, "passed": passed, "total": len(order), "by-category": by_cat, "repeat-matching": matching,
@@ -518,17 +615,34 @@ def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, pr
 def _attempt(model, t, args, prices, label, out_dir):
     r = call(model, [{"role": "system", "content": system_for(t)}, {"role": "user", "content": user_message(t)}],
              args.max_tokens, args, label, prices)
-    text = OR.content_of(r["response"]) if r["response"] else ""
+    content, malformed = _reply_content(r)
+    perr = _provider_error(r)
+    text = content if isinstance(content, str) else ""
     reply_path = out_dir / "replies" / model.replace("/", "_") / (label.split(":", 1)[1].replace(":", "_") + ".txt")
     reply_path.parent.mkdir(parents=True, exist_ok=True)
     # break test of b4ac1f2, B3: a reply holding a lone surrogate (it came as a \ud800 escape in the response JSON)
-    # is saved and hashed as it came instead of crashing the run before grading; grade_reply refuses it
-    raw = (text or "").encode("utf-8", "surrogatepass")
+    # is saved and hashed as it came instead of crashing the run before grading; grade_reply refuses it. Break test
+    # of d1e29df, H8: a content that is not a string is saved as its JSON (ASCII) and graded invalid-run below;
+    # GPT review of 324b5de: so is the body of a malformed response, and (GPT review of cb5576a) the body of a
+    # response that reports a provider error (the error and any partial content kept for diagnosis).
+    if malformed or perr or not isinstance(content, str):
+        saved = r["response"] if malformed or perr else content
+        raw = json.dumps(saved, sort_keys=True).encode("utf-8", "surrogatepass")
+    else:
+        raw = text.encode("utf-8", "surrogatepass")
     reply_path.write_bytes(raw)
     if r["status"] != 200 or r["error"] or r["response"] is None:
         g = {"outcome": "invalid-run", "detail": f"provider/HTTP error: status {r['status']} {str(r['error'])[:200]}"}
+    elif perr:
+        g = {"outcome": "invalid-run",
+             "detail": f"the provider reported an error in the response: {perr} (a provider fault)"}
     elif not r.get("identity-ok"):
         g = {"outcome": "invalid-run", "detail": "response did not report the requested model / provider xAI"}
+    elif malformed:
+        g = {"outcome": "invalid-run", "detail": f"{malformed} (a provider fault)"}
+    elif not isinstance(content, str):
+        g = {"outcome": "invalid-run",
+             "detail": f"the provider's reply content is {type(content).__name__}, not text (a provider fault)"}
     else:
         try:
             g = grade_reply(t, text)
@@ -541,7 +655,15 @@ def _attempt(model, t, args, prices, label, out_dir):
 
 
 def _usable_usd(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0
+    """A positive finite amount (GPT review of f7126b3: an int too large for a float raised OverflowError here). Checked
+    here, not with a private helper of openrouter.py (the merge of #187 gave that name another signature)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        f = float(v)
+    except OverflowError:
+        return False
+    return math.isfinite(f) and f > 0
 
 
 def provider_limit_problem(key_status) -> str | None:
@@ -648,10 +770,7 @@ def main(argv=None, launch: dict | None = None) -> int:
             # review 6 G-03: the mandatory headroom probe runs FIRST, before any task attempt, so the panel
             # cannot spend the budget it needs
             r = call(model, [{"role": "user", "content": probe_prompt}], 2000, args, f"{model}:headroom", prices)
-            text = OR.content_of(r["response"]).strip() if r["response"] else ""
-            got = text.splitlines()[-1].strip() if text else ""
-            probe = _rec(r, {"passed": got == probe_want, "want": probe_want, "got": got[:200],
-                             "response-missing": r["response"] is None})
+            probe = _probe_record(r, probe_want)
             for t in protocol["task-order"]:
                 rec = _attempt(model, tasks[t["id"]], args, prices, f"{model}:{t['id']}", args.out)
                 attempts.append(rec)

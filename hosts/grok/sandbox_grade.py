@@ -69,21 +69,23 @@ exits, times out or is killed for a forbidden system call fails its remaining te
 PROTOCOL-66 v9 (break test F3 of PR #188, GPT review of ceabc8c): the runner also writes authenticated progress
 records (same key and nonce, seq 1, 2, 3, ...): "interaction" once the first bytes of the first candidate request of
 each segment (hidden-module loading, each test class, each test; never for the hello handshake) are on the
-candidate's pipe, before any reply is read (a request that missed the deadline was never sent and writes none),
-"violation" when it records a protocol violation, and "class" / "start" / "end" for per-test reporting only. Each
-record's seq number (or violation entry) and its write happen under one hold of the runner's alarm. A hidden test
-doing C work on candidate data (assertCountEqual on ints crafted to share one hash value) can stall the runner past
-its alarm. A runner that then produces no final record is a `security-failure` after a violation record, a
-`model-failure` after an interaction record (the running test `timeout`, finished tests keep their outcome, the
-rest `not-run`), and otherwise `invalid-run`. A final record decides only if it agrees with the progress records
-(seq in order and all counted, the same violations, the same outcome for every finished test); any disagreement is
-`invalid-run`. A final record that reports a timeout with no interaction record before it is `invalid-run` too:
-the timeout is the runner's own (break test of b4ac1f2). Trade-off: once the candidate has been called, a genuine
-runner fault (even runner-side work that did not touch candidate data) counts against the model; the
-reference-solution validator limits that. Every result says what decided it in `decided_by` (v9, amended in
-place): "final-record", "progress-records" (the runner stopped without a final record) or "none" (no record
-decided: the sandbox, the hidden tests or the runner failed first, or the records are inconsistent);
-tools/validate_calibration_tasks.py rejects task material graded by "progress-records".
+candidate's pipe, before any reply is read (a request that missed the deadline was never sent and writes none), and
+once runner-side code first opens a file under /work for reading in a segment (op "open": the reply wrote those
+files, so their content is candidate data; break test of d1e29df, H6), "violation" when it records a protocol
+violation, and "class" / "start" / "end" for per-test reporting only. Each record's seq number (or violation entry)
+and its write happen under one hold of the runner's alarm. A hidden test doing C work on candidate data
+(assertCountEqual on ints crafted to share one hash value) can stall the runner past its alarm. A runner that then
+produces no final record is a `security-failure` after a violation record, a `model-failure` after an interaction
+record (the running test `timeout`, finished tests keep their outcome, the rest `not-run`), and otherwise
+`invalid-run`. A final record decides only if it agrees with the progress records (seq in order and all counted, the
+same violations, the same outcome for every finished test); any disagreement is `invalid-run`. A final record that
+reports a timeout with no interaction record before it is `invalid-run` too: the timeout is the runner's own (break
+test of b4ac1f2). Trade-off: once the candidate has been called, a genuine runner fault (even runner-side work that
+did not touch candidate data) counts against the model; the reference-solution validator limits that. Every result
+says what decided it in `decided_by` (v9, amended in place): "final-record", "progress-records" (the runner stopped
+without a final record) or "none" (no record decided: the sandbox, the hidden tests or the runner failed first, or
+the records are inconsistent); tools/validate_calibration_tasks.py rejects task material graded by
+"progress-records".
 If bwrap or seccomp is unavailable the result is `invalid-run` (fail closed); there is no fallback.
 """
 from __future__ import annotations
@@ -189,6 +191,12 @@ def _namedtuple(name, fields):
     return _NT_CACHE[key]
 
 
+def _tag_text(tag):
+    # GPT review of 324b5de: a tag is quoted only when it is a short string. The repr of any other decoded value
+    # recurses through it (nested lists), and a RecursionError there came instead of the protocol violation.
+    return repr(tag) if type(tag) is str and len(tag) <= 40 else "of type " + type(tag).__name__
+
+
 class Codec:
     """Tagged JSON values. JSON null/true/false/int/str stand for themselves; everything else is an object
     {"~": tag, ...}. Floats are exact (hex). Containers created by the runner are shared by identity: they
@@ -234,7 +242,7 @@ class Codec:
             self.dmemo, self.dsize, self.dcount = saved
 
     # ------------------------------------------------------------------ helpers implemented per side
-    def make_proxy(self, tag, h, meta):  # pragma: no cover - overridden
+    def make_proxy(self, tag, h, meta, d=0):  # pragma: no cover - overridden
         raise ProtocolError("no proxies on this side")
 
     def proxy_handle(self, x):  # (tag, handle) when x is a proxy for the other side's object, else None
@@ -252,7 +260,7 @@ class Codec:
             self.own_id[id(x)] = h
         return h
 
-    def ref_meta(self, x):
+    def ref_meta(self, x, d=0):
         return {}
 
     # ------------------------------------------------------------------ encoding
@@ -347,7 +355,7 @@ class Codec:
             return {"~": back[0], "h": back[1]}
         tag = "R" if self.side == "executor" else "P"
         out = {"~": tag, "h": self.export(x)}
-        out.update(self.ref_meta(x))
+        out.update(self.ref_meta(x, d))
         return out
 
     def enc_contents(self, x, d=0):
@@ -620,12 +628,12 @@ class Codec:
                     if h not in self.own:
                         raise ProtocolError("unknown handle")
                     return self.own[h]
-                return self.make_proxy(tag, h, v)
+                return self.make_proxy(tag, h, v, d)
         except ProtocolError:
             raise
         except (KeyError, TypeError, ValueError, ArithmeticError) as exc:  # OverflowError is an ArithmeticError
-            raise ProtocolError(f"bad {tag!r} value: {type(exc).__name__}")
-        raise ProtocolError(f"unknown tag {tag!r}")
+            raise ProtocolError(f"bad {_tag_text(tag)} value: {type(exc).__name__}")
+        raise ProtocolError(f"unknown tag {_tag_text(tag)}")
 '''
 # The executor: the ONLY process that runs candidate code. It holds no hidden test, no expected value, no
 # key and no verdict, so whatever the candidate does to this interpreter can only change the observations it
@@ -698,7 +706,7 @@ class LocalProxy:
 
 
 class ExecCodec(Codec):
-    def make_proxy(self, tag, h, meta):
+    def make_proxy(self, tag, h, meta, d=0):
         p = self.proxies.get(h)
         if p is None:
             p = self.proxies[h] = LocalProxy(h)
@@ -709,7 +717,7 @@ class ExecCodec(Codec):
             return ("P", object.__getattribute__(x, "_h"))
         return None
 
-    def ref_meta(self, x):
+    def ref_meta(self, x, d=0):
         meta = {"ty": type(x).__name__[:80]}
         # the candidate's own __hash__, computed here (review 4 F-01): the runner hashes the proxy with it
         # computed once per object (when it is first handed to the runner); later references reuse it
@@ -731,7 +739,9 @@ class ExecCodec(Codec):
                 if b is object:
                     continue
                 if issubclass(b, BaseException):
-                    bases.append(self.enc(b))
+                    # GPT review of 324b5de: a base is one level deeper, as the runner decodes it (break test of
+                    # d1e29df, H1), so a class too deep to send is refused here, not reported as a violation there
+                    bases.append(self.enc(b, d + 1))
             meta["x"] = {"n": x.__name__[:80], "m": str(getattr(x, "__module__", ""))[:80], "b": bases}
         return meta
 
@@ -821,7 +831,14 @@ def _err(exc):
         obj = CODEC.enc(exc) if t.__module__ != "builtins" else None
     except Exception:
         obj = None
-    return {"cls": CODEC.enc(t), "a": args, "s": s, "o": obj}
+    try:
+        cls = CODEC.enc(t)
+    except Exception:
+        # GPT review of 324b5de: a class whose bases are nested more than MAX_DEPTH deep goes as its nearest builtin
+        # base (the runner would refuse the whole chain as a protocol violation)
+        cls = {"~": "X", "n": next((c.__name__ for c in _MRO(t) if c.__module__ == "builtins"
+                                    and c.__name__ in EXC_NAMES and getattr(_bi, c.__name__, None) is c), "Exception")}
+    return {"cls": cls, "a": args, "s": s, "o": obj}
 
 
 def _warns(wlist):
@@ -1365,8 +1382,18 @@ def _is_exc_class(c):
     return isinstance(c, type) and issubclass(c, BaseException)
 
 
+def _decoded(fn, v):
+    """fn(v) for a decode of candidate data. GPT review of 324b5de: a RecursionError while decoding (a reply built to
+    recurse where no depth check reaches) is a protocol violation, recorded once the decode's frames are gone; only
+    the decode is covered, never candidate code or the exception a reply asks the runner to raise."""
+    try:
+        return fn(v)
+    except RecursionError:
+        raise ProtocolError("malformed message: RecursionError") from None
+
+
 class RunnerCodec(Codec):
-    def make_proxy(self, tag, h, meta):
+    def make_proxy(self, tag, h, meta, d=0):
         if tag != "R":
             raise ProtocolError("unexpected reference")
         if h in self.proxies:
@@ -1380,19 +1407,21 @@ class RunnerCodec(Codec):
         if x is None:
             self.proxies[h] = ref
             return ref
+        # GPT review of 324b5de: "m" is text too (an honest executor sends str(__module__)[:80]); str() of a nested
+        # list recursed (RecursionError instead of the violation)
         if not (isinstance(x, dict) and isinstance(x.get("n"), str) and x["n"].isidentifier() and isinstance(x.get("b"), list)
-                and len(x["b"]) <= 8):
+                and len(x["b"]) <= 8 and isinstance(x.get("m", ""), str)):
             raise ProtocolError("bad exception class description")
         bases = []
         for b in x["b"]:
-            c = self.dec(b)
+            c = self.dec(b, d + 1)   # break test of d1e29df, H1: a chain of bases counts toward MAX_DEPTH
             if not _is_exc_class(c):
                 raise ProtocolError("exception class with a non-exception base")
             bases.append(CandidateExit if (c.__module__ == "builtins" and c.__name__ in BASE_ONLY) else c)
         bases = bases or [Exception]
         if not any(issubclass(b, _RemoteExcMixin) for b in bases):
             bases = [_RemoteExcMixin] + bases
-        ns = {"__module__": "candidate." + str(x.get("m", ""))[:80], "_holdshort_ref": ref}
+        ns = {"__module__": "candidate." + x.get("m", "")[:80], "_holdshort_ref": ref}
         try:
             cls = _RemoteExcMeta(x["n"], tuple(bases), ns)
         except TypeError:
@@ -1430,6 +1459,16 @@ def _attr_ok(obj):
     bad = (types.FunctionType, types.MethodType, types.ModuleType, type, types.BuiltinFunctionType, types.CodeType,
            types.FrameType, types.GeneratorType)
     return not isinstance(obj, bad) and type(obj).__module__ not in ("builtins",)
+
+
+# Break test of d1e29df, H1: stack a candidate request must find free before it is sent (see Channel.op). Measured:
+# parsing and decoding the deepest legal reply (MAX_DEPTH nested lists) takes up to 326 frames on Python 3.10 and 261
+# on 3.12 / 3.13; a callback, a violation and its record take under 20 more.
+_HEADROOM = 400
+
+
+def _deep(n):
+    return n if n <= 0 else _deep(n - 1)
 
 
 class Channel:
@@ -1539,6 +1578,16 @@ class Channel:
         self.started = True
 
     def op(self, op, h, args):
+        # break test of d1e29df, H1: a candidate that nests callbacks through runner callables brings the runner
+        # near its recursion limit; a RecursionError inside a protocol violation or a progress record then lost the
+        # violation or left the records inconsistent (invalid-run), and one after the request was sent left its
+        # reply unread. So a request is made only with _HEADROOM frames free, for the request, its reply, a callback
+        # and a violation with its record; otherwise RecursionError here, before anything is sent.
+        try:
+            _deep(_HEADROOM)
+        except RecursionError:
+            raise RecursionError("maximum recursion depth exceeded (too little stack left for a candidate "
+                                 "request)") from None
         self.check()
         self.seq += 1
         rid = self.seq
@@ -1565,7 +1614,7 @@ class Channel:
                     self.raise_err(m["err"])
                 if "ok" not in m:
                     raise ProtocolError("reply without a result")
-                return CODEC.dec_value(m["ok"])
+                return _decoded(CODEC.dec_value, m["ok"])
             except ProtocolError as exc:
                 self.violation(exc)
 
@@ -1587,13 +1636,13 @@ class Channel:
     def raise_err(self, e):
         if not isinstance(e, dict):
             raise ProtocolError("bad error")
-        cls = CODEC.dec(e.get("cls"))
+        cls = _decoded(CODEC.dec, e.get("cls"))
         if not _is_exc_class(cls):
             raise ProtocolError("bad error class")
         if cls.__module__ == "builtins" and cls.__name__ in BASE_ONLY:
             cls = CandidateExit
         s = e.get("s") if isinstance(e.get("s"), str) else cls.__name__
-        args = CODEC.dec_value(e["a"]) if e.get("a") is not None else (s,)
+        args = _decoded(CODEC.dec_value, e["a"]) if e.get("a") is not None else (s,)
         if type(args) is not tuple:
             raise ProtocolError("bad error arguments")
         try:
@@ -1606,7 +1655,7 @@ class Channel:
         if isinstance(inst, _RemoteExcMixin):
             inst.__dict__["_holdshort_str"] = s
             if e.get("o") is not None:
-                o = CODEC.dec(e["o"])
+                o = _decoded(CODEC.dec, e["o"])
                 if type(o) is RemoteRef:
                     inst.__dict__["_holdshort_obj"] = o
         raise inst
@@ -1620,14 +1669,14 @@ class Channel:
             if op == "call":
                 if len(a) != 2 or not isinstance(a[1], list):
                     raise ProtocolError("bad call")
-                pos = CODEC.dec_value(a[0])
+                pos = _decoded(CODEC.dec_value, a[0])
                 if type(pos) is not tuple:
                     raise ProtocolError("bad call arguments")
                 kw = {}
                 for pair in a[1]:
                     if not (isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str)):
                         raise ProtocolError("bad keyword argument")
-                    kw[pair[0]] = CODEC.dec_value(pair[1])
+                    kw[pair[0]] = _decoded(CODEC.dec_value, pair[1])
                 res = obj(*pos, **kw)
             elif op == "iter":
                 res = iter(obj)
@@ -1636,7 +1685,7 @@ class Channel:
             elif op == "getattr":
                 n = a[0] if a else None
                 if not isinstance(n, str) or n.startswith("_") or not _attr_ok(obj):
-                    raise AttributeError(str(n)[:40])
+                    raise AttributeError(n[:40] if isinstance(n, str) else "?")   # GPT review of 324b5de: no str()
                 res = getattr(obj, n)
             else:
                 res = len(obj)
@@ -1778,17 +1827,21 @@ def _held(fn):
     returned. Break test of b4ac1f2: B1, an alarm between a progress record's seq number (or a violation's entry)
     and the record's write left a gap, so the grade became invalid-run; B2, CPython runs a pending alarm handler
     when pthread_sigmask returns, after the mask has changed, so its RunnerTimeout came out of the block call and
-    left SIGALRM blocked for the rest of the run. That RunnerTimeout is kept and raised after fn instead. Nested
-    calls run inside the outer hold."""
+    left SIGALRM blocked for the rest of the run. That RunnerTimeout is kept and raised after fn instead. Break test
+    of d1e29df, N1: signal.pthread_sigmask is a Python function wrapping the C call, so the handler can also run as
+    that function starts, before the mask has changed; the block is then asked for again, and fn never runs with
+    the alarm unblocked. Nested calls run inside the outer hold."""
     if _HOLDING[0]:
         return fn()
     _HOLDING[0] = True
     late = None
     try:
-        try:
-            signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM,))
-        except RunnerTimeout as exc:
-            late = exc
+        while True:
+            try:
+                signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM,))
+                break
+            except RunnerTimeout as exc:
+                late = exc   # the mask may or may not have changed: blocking again is harmless
         result = fn()
     finally:
         _HOLDING[0] = False
@@ -1819,6 +1872,29 @@ def _emit(body):
 _PROGRESS_SEQ = [0]
 
 
+def _audit(event, args):
+    """Break test of d1e29df, H6: the "interaction" record (op "open") for a segment whose runner-side code opens a
+    file under /work for reading. /work holds the reply's files from the start (a reply may rewrite starting files),
+    so their content is candidate data, and Python or C work on it that runs the runner past its alarm is the
+    model's, as after a request; before, such a stall ahead of the first request was invalid-run, which a reply
+    could cause. Not /tmp: it starts empty and the candidate writes it only after a request. A file opened
+    write-only, created new (O_CREAT with O_EXCL) or truncated holds no candidate content when it is opened."""
+    if event != "open" or CHAN.touched or len(args) < 3 or type(args[2]) is not int:
+        return
+    flags = args[2]
+    if (flags & os.O_ACCMODE == os.O_WRONLY or flags & os.O_TRUNC or flags & os.O_EXCL and flags & os.O_CREAT
+            or flags & getattr(os, "O_DIRECTORY", 0)):
+        return
+    try:
+        path = os.path.normpath(os.path.join(os.getcwd(), os.fsdecode(os.fspath(args[0]))))
+    except (TypeError, ValueError, OSError):
+        return   # a file descriptor (its os.open was audited), or a path that names no file
+    path = "/" + path.lstrip("/")
+    if path == "/work" or path.startswith("/work/"):
+        CHAN.touched = True
+        _progress("interaction", op="open")
+
+
 def _progress(event, **body):
     """Break test F3 of PR #188 (PROTOCOL-66 v9): an authenticated progress record (same key and nonce as the final
     record, seq 1, 2, 3, ...). Hidden tests can do C work on candidate data (assertCountEqual / set() / sorted() on
@@ -1829,7 +1905,8 @@ def _progress(event, **body):
     def go():
         _PROGRESS_SEQ[0] += 1
         if event in ("class", "start", "end"):
-            CHAN.touched = False   # a new segment: its first candidate request writes its own interaction record
+            # a new segment: its first candidate request (or /work read) writes its own interaction record
+            CHAN.touched = False
         _record("progress", {"seq": _PROGRESS_SEQ[0], "event": event, **body})
     _held(go)
 
@@ -1885,9 +1962,10 @@ def main():
                "executor": {"gone": CHAN.gone, "timeout": CHAN.timed_out}})
         return
     sys.meta_path.insert(0, _Finder())
+    sys.addaudithook(_audit)   # break test of d1e29df, H6: after the handshake, before the hidden tests load
     signal.signal(signal.SIGALRM, _on_alarm)
     signal.setitimer(signal.ITIMER_REAL, max(0.5, CHAN.deadline - time.monotonic() + 2.0), 1.0)
-    classes = []
+    classes, ran = [], set()
     runner_error = None
     try:
         for name, source in MSG["tests"]:
@@ -1920,7 +1998,11 @@ def main():
         for cls in classes:
             try:
                 _progress("class", test=cls.__module__ + "." + cls.__qualname__)   # covers setUpModule / setUpClass
-                loader.loadTestsFromTestCase(cls).run(result)
+                # break test of d1e29df, H4: two classes with one name (one redefined, or made by type()) share test
+                # ids; a test id runs once, in the first class found that has it
+                tests = [t for t in loader.loadTestsFromTestCase(cls) if t.id() not in ran]
+                ran.update(t.id() for t in tests)
+                unittest.TestSuite(tests).run(result)
             except RunnerTimeout:
                 pass
     except RunnerTimeout:
@@ -2289,12 +2371,13 @@ def _progress_problem(progress: list[dict], fin: dict | None, after_final: bool)
 
 
 def _unfinished(base: dict, progress: list[dict], expected: set[str], why: str) -> dict | None:
-    """PROTOCOL-66 v9 (break test F3 of PR #188, GPT review of ceabc8c): the runner produced no final record.
-    Decided from its authenticated progress records: a recorded protocol violation is a security-failure; a recorded
-    candidate interaction (the runner sent the candidate a request: during hidden-module loading, a fixture or a
-    test) is a model-failure, with the running test `timeout`, finished tests keeping their outcome and the rest
-    `not-run`; C work on candidate data can stall the runner past its alarm, and the candidate cannot write these
-    records. None (invalid-run) when no candidate interaction was recorded: nothing about the model is known."""
+    """PROTOCOL-66 v9 (break test F3 of PR #188, GPT review of ceabc8c): the runner produced no final record. Decided
+    from its authenticated progress records: a recorded protocol violation is a security-failure; a recorded
+    candidate interaction (the runner sent the candidate a request, or read a reply-written file under /work: during
+    hidden-module loading, a fixture or a test) is a model-failure, with the running test `timeout`, finished tests
+    keeping their outcome and the rest `not-run`; C work on candidate data can stall the runner past its alarm, and
+    the candidate cannot write these records. None (invalid-run) when no candidate interaction was recorded: nothing
+    about the model is known."""
     violations, done, current, phase, touched = [], {}, None, "while the hidden tests were loading", False
     for rec in progress:
         ev, tid = rec.get("event"), rec.get("test")
@@ -2375,9 +2458,10 @@ def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
         return {**base, "outcome": "invalid-run",
                 "detail": f"the trusted runner stopped with {str(fin['runner_error'])[:80]} (no candidate protocol violation)"}
     if ex.get("timeout") and not any(p["event"] == "interaction" for p in progress):
-        # break test of b4ac1f2, B5: no candidate request was sent, so the timeout is the runner's own (its alarm,
-        # or a first request that missed the deadline and was not sent): runner-side work ran past the deadline and
-        # nothing about the model is known, as when such work stalls in C with no final record (_unfinished)
+        # break test of b4ac1f2, B5: no candidate request was sent (nor, break test of d1e29df H6, a reply-written
+        # file read), so the timeout is the runner's own (its alarm, or a first request that missed the deadline
+        # and was not sent): runner-side work ran past the deadline and nothing about the model is known, as when
+        # such work stalls in C with no final record (_unfinished)
         return {**base, "outcome": "invalid-run",
                 "detail": "timeout before any candidate request (runner-side work ran past the deadline; nothing "
                           "about the model is known)"}

@@ -192,7 +192,11 @@ opt-in OpenRouter real mode described below.
     mode refuses. An unsettled reservation left by an earlier process counts
     at its worst case; two processes cannot jointly reserve past the stop-at;
     a settlement above its reservation is recorded at the larger amount (tests
-    `SpendGuard` A-E).
+    `SpendGuard` A-E). Every writer (`chat`, `reserve`, `settle`) refuses any
+    ledger but this user's one `spend_ledger_path()`, or a symlink to it,
+    before anything is created or sent. The ledger is UTF-8 with entries
+    ended by LF only: a reported name holding U+0085, U+2028 or U+2029 is
+    stored raw and read back unchanged.
   - **Provider-side limit (operator action).** The local ledger is not an
     external ceiling. Before a paid calibration the operator must set a
     spending limit on the OpenRouter key in the OpenRouter account; this repo
@@ -220,6 +224,13 @@ opt-in OpenRouter real mode described below.
       even when a lower `usage.cost` is reported.
       A `total_tokens` that equals neither prompt + completion nor prompt +
       completion + reasoning makes the usage incomplete.
+    - Tokens × price (plus any per-request charge) is computed exactly in
+      integers and rounded up to a whole microdollar.
+    - A settlement is never below what the reply proves, however large (the
+      owner's invariant on #187; the ceiling the F3 line had added is gone
+      since #188's merge with #187's 6060cfb). It stays finite: absurd values
+      prove nothing, and a call is only sent when its worst case fits the
+      stop, which bounds the price. Dollar amounts for display never raise.
     - The recorded spend can therefore pass the stop-at by one call when a
       reply proves more than its worst case; every later reservation is then
       refused.

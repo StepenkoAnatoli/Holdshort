@@ -254,6 +254,66 @@ def _files_for(t: dict, overlay: dict | None) -> dict:
     return {**(t.get("files") or {}), **(overlay or {})}
 
 
+def _one_block(t: dict) -> bool:
+    """True when a reply to t is one code block (code_of): a legacy task or a task with no starting files."""
+    return t.get("schema") == "legacy" or not t.get("files")
+
+
+def reference_reply(t: dict) -> str:
+    """The reply a model would send to give the task's reference, as exactly as the reply grammar allows: one code
+    block for a legacy task or a task with no starting files (closed right after the code, so a reference with no
+    final newline is given as it is; a newline first when it ends in a backtick, which would close the fence early),
+    else a `### path` block for each file a reply must send (changed_files; one of its files when it changes none).
+    GPT review of 324b5de: run_task sends it through grade_reply's own reply parser."""
+    files, ref = t.get("files") or {}, t["reference"]
+    if _one_block(t):
+        (code,) = ref.values()
+        return "```python\n" + code + ("\n" if code.endswith("`") else "") + "```\n"
+    sent = {n: ref[n] for n in changed_files(files, ref)} or dict(list(ref.items())[:1])
+    return "\n".join(f"### {n}\n```python\n{c.rstrip(chr(10))}\n```\n" for n, c in sent.items())
+
+
+_FIRST_BLANK_LINES = re.compile(r"\A\s*\n")   # code_of's `\s*\n` after the opening fence drops these
+
+
+def _block_text(c: str) -> str:
+    """What a `### path` block that writes c gives (parse_reply_files): c as written but for its final newlines,
+    exactly one. Leading blank lines and trailing spaces are kept."""
+    return c.rstrip("\n") + "\n"
+
+
+def _code_block_text(c: str) -> str:
+    """What reference_reply's one code block that writes c gives (code_of): c without its first blank lines, with a
+    newline added when c ends in a backtick."""
+    return _FIRST_BLANK_LINES.sub("", c + "\n" if c.endswith("`") else c)
+
+
+def changed_files(files: dict, ref: dict) -> list:
+    """The files a `### path` reply must send to give the reference: its new files and the starting files whose text
+    is neither the reference's nor what a block that writes the reference gives (_block_text). GPT review of
+    cb5576a: the reply sent for the reference (and so its 30-file limit), the round-trip check and the changed-file
+    counts all use this one rule. GPT review of f7126b3: only the parser's own normalization is no change; a block
+    keeps leading blank lines and trailing spaces, so a reply can change them and must send the file."""
+    return [n for n, c in ref.items() if n not in files or files[n] not in (c, _block_text(c))]
+
+
+def reference_files(t: dict) -> tuple[dict | None, str]:
+    """(files, ""): the files a paid run grades for the reply that gives the task's reference (reference_reply, read
+    with grade_reply's own parser, reply_files); (None, why) when no reply can give it: the parser refuses that
+    reply, or it gives any file other than as the reference has it or as the grammar must normalize it
+    (_code_block_text for one code block, _block_text for `### path` blocks). GPT review of f7126b3: exact, not
+    "equal but for white space at the ends"."""
+    final, why = C.reply_files({**t, "v2": True}, reference_reply(t))
+    if final is None:
+        return None, f"the reply that writes it is refused ({why})"
+    want = _files_for(t, t["reference"])
+    norm = _code_block_text if _one_block(t) else _block_text
+    lost = sorted(n for n in {*final, *want} if n not in final or n not in want or final[n] not in (want[n], norm(want[n])))
+    if lost:
+        return None, f"the reply that writes it gives other files ({', '.join(lost)[:200]})"
+    return final, ""
+
+
 def _tests_for(t: dict, visible: bool = False) -> dict:
     name = "test_candidate.py" if t.get("schema") == "legacy" else "test_hidden.py"
     return {"test_visible.py": t["visible_tests"]} if visible else {name: t["tests"]}
@@ -305,6 +365,34 @@ def run_task(t: dict, repeat: int = 3) -> dict:
     except SystemExit as exc:
         bad(str(exc))
         return rec
+    if schema == "files":
+        # break test of d1e29df, H9: the reference passed while no reply could reproduce it, because a paid run takes
+        # a reply's files through grade_reply's rules: one code block (solution.py) when the task has no starting
+        # files, else starting files plus new .py modules that are not test, conftest, stdlib or harness names
+        if not files and set(ref) != {"solution.py"}:
+            bad("a task with no starting files is answered with one code block (solution.py), so its reference must "
+                "be reference['solution.py'] alone")
+            return rec
+        why = [C._reply_path_problem(name, files) for name in ref] if files else []
+        why = [f"no reply may write the reference's {w}" for w in why if w]
+        unusable = C.unwritable({**files, **ref})
+        if unusable:
+            why.append(f"the reference's files cannot be written: {unusable}")
+        if why:
+            rec["problems"].extend(why)
+            return rec
+    # GPT review of 324b5de: a reference the reply grammar cannot express (a path with a space, more than 30 changed
+    # files, a line that ends in a code fence) passed, because it was graded as written. It is sent through
+    # grade_reply's own reply parser as the reply a model would write, and refused unless that gives its files back;
+    # what is graded is what the parser gives
+    final, why = reference_files(t)
+    if final is None:
+        bad(f"no reply can give the reference: {why}")
+        return rec
+    unusable = C.unwritable(final)
+    if unusable:
+        bad(f"the reference's files cannot be written: {unusable}")
+        return rec
     try:
         n_assert = count_assertions(t["tests"])
     except SyntaxError as exc:
@@ -328,7 +416,6 @@ def run_task(t: dict, repeat: int = 3) -> dict:
     if t["tests"].strip() and t["tests"].strip() in "".join(files.values()):
         bad("hidden tests appear in the starting files")
     tests = _tests_for(t)
-    final = _files_for(t, ref)
     outcomes, worst, stalled = [], 0.0, []
     for i in range(max(1, repeat)):
         g = _grade(t, final, tests, seed=str(i))
@@ -401,7 +488,7 @@ def run_task(t: dict, repeat: int = 3) -> dict:
     elif vis:
         bad("visible_tests only belong to regression tasks")
     if schema == "files":
-        changed = [n for n, v in ref.items() if files.get(n) != v]
+        changed = changed_files(files, ref)
         rec["changed-files"] = len(changed)
         if cat == "multi-file":
             if len(changed) < 2:

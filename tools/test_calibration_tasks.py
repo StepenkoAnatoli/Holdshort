@@ -19,6 +19,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -409,6 +410,37 @@ class T5_Protocol66(unittest.TestCase):
         self.assertEqual(c["label"], "not-qualified")
         c = C.classify66(att, rep, None, self.p)
         self.assertEqual(c["label"], "not-qualified")
+
+    def test_g6_a_provider_fault_wins_over_a_budget_stop(self):
+        """GPT review of 974a6b3 (P3): the protocol makes a run with an invalid attempt, an invalid headroom probe or
+        a wrong reported identity invalid-run, but a later budget stop took precedence (not-qualified). A provider
+        fault now wins (nothing about the model is concluded); the run is still reported incomplete. A budget stop
+        with no provider fault, including one before any request, stays not-qualified."""
+        first = self.p["task-order"][0]["id"]
+        att, rep, probe = fixture(self.p, fail=[first], outcome="invalid-run")
+        cut = att[:5]   # the budget stopped the panel after five attempts, the first one invalid
+        cases = {
+            "an invalid attempt": (cut, [], probe),
+            "an invalid headroom probe": (fixture(self.p)[0][:5], [], {**probe, "passed": False, "http-status": 500}),
+            "a wrong reported identity": (fixture(self.p, identity=False)[0][:5], [], probe),
+            "an invalid probe, then nothing": ([], [], {**probe, "passed": False, "response-error": "code 502"}),
+        }
+        for name, (a, r, pr) in cases.items():
+            with self.subTest(case=name):
+                c = C.classify66(a, r, pr, self.p, budget_exhausted=True)
+                self.assertEqual((c["label"], c["complete"]), ("invalid-run", False))
+                self.assertIn("incomplete run (budget exhausted)", c["reasons"])
+        c = C.classify66(cut, [], probe, self.p, budget_exhausted=True)
+        self.assertTrue(c["reasons"][0].startswith("invalid attempts (provider/infra"), c["reasons"])
+        for name, (a, r, pr) in {"valid records": (fixture(self.p)[0][:5], [], probe),
+                                 "before any request": ([], [], None)}.items():
+            with self.subTest(case=name):
+                c = C.classify66(a, r, pr, self.p, budget_exhausted=True)
+                self.assertEqual(c["label"], "not-qualified")
+                self.assertEqual(c["reasons"][0], "incomplete run (budget exhausted)")
+                self.assertNotIn("a response did not report the requested model / provider xAI", c["reasons"])
+        # a complete run is unchanged: a provider fault is invalid-run, a budget stop never happens
+        self.assertEqual(C.classify66(att, rep, probe, self.p)["label"], "invalid-run")
 
     def test_real_run_refused_without_the_pinned_protocol(self):
         calls = []
@@ -1261,6 +1293,766 @@ class T17_BreakTestOfB4ac1f2(unittest.TestCase):
         self.assertEqual(len(out.splitlines()), len(files), out)
         for line in out.splitlines():
             self.assertTrue(line.endswith(": eol: lf"), line)
+
+
+class T18_ReplyContentThatIsNotText(unittest.TestCase):
+    """Break test of d1e29df (#188 head), H8: a provider reply whose message content is not a string (a list of
+    parts, an object, a number), or a 200 body that is not an object, crashed the paid run (AttributeError) instead
+    of being recorded. It is an invalid-run attempt (a provider fault, never a model result), saved as its JSON.
+    GPT review of 324b5de: so is a malformed response with the right identity (it was read as an empty reply).
+    GPT review of cb5576a: so is a 200 response that reports a provider error (OpenRouter's documented shapes: a
+    top-level error and no choices, or an error on the choice next to partial content, finish_reason "error")."""
+
+    def _attempt(self, response, identity_ok=True):
+        resp = {"status": 200, "error": None, "identity-ok": identity_ok, "model-reported": "m",
+                "provider-reported": "p", "response": response, "prompt-tokens": 1, "completion-tokens": 1,
+                "reasoning-tokens": 0, "cost-usd": 0.0, "cost-source": "stub"}
+        t = {"id": "probe_one", "category": "basic", "v2": True, "tests": TESTS6, "prompt": "p"}
+        with tempfile.TemporaryDirectory() as out, mock.patch.object(C, "call", return_value=resp), \
+                mock.patch.object(C, "grade_files", side_effect=AssertionError("graded")):
+            rec = C._attempt("m/x", t, mock.Mock(max_tokens=100), {}, "m/x:probe_one", Path(out))
+            saved = (Path(out) / "replies" / "m_x" / "probe_one.txt").read_bytes()
+        return rec, saved
+
+    def test_h8_reply_content_that_is_not_text_is_an_invalid_attempt(self):
+        for content in ([{"type": "text", "text": "```python\nx = 1\n```"}], {"text": "x"}, 7, [], {}, 0, False):
+            with self.subTest(content=type(content).__name__):
+                rec, saved = self._attempt({"choices": [{"message": {"content": content}, "finish_reason": "stop"}]})
+                self.assertEqual((rec["outcome"], rec["decided-by"], rec["finish-reason"]), ("invalid-run", None, "stop"))
+                self.assertIn("not text", rec["detail"])
+                self.assertEqual(saved, json.dumps(content, sort_keys=True).encode())
+                self.assertEqual(rec["reply-sha256"], hashlib.sha256(saved).hexdigest())
+        for body in ([1, 2], {"choices": "x"}, {"choices": [7]}):
+            with self.subTest(body=body):
+                rec, saved = self._attempt(body, identity_ok=False)
+                self.assertEqual((rec["outcome"], rec["finish-reason"], saved),
+                                 ("invalid-run", None, json.dumps(body, sort_keys=True).encode()), rec)
+
+    # GPT review of 324b5de, P2: with the requested model and provider reported (OpenRouter checks the identity apart
+    # from the choices), a malformed container was read as an empty reply: model-failure, and a failed headroom probe
+    MALFORMED = ([1, 2], "x", {}, {"choices": "x"}, {"choices": []}, {"choices": [7]}, {"choices": [{}]},
+                 {"choices": [{"message": 7}]}, {"choices": [{"message": "x"}]}, {"choices": [{"message": None}]})
+
+    def test_p2_a_malformed_response_with_the_right_identity_is_an_invalid_attempt(self):
+        for body in self.MALFORMED:
+            with self.subTest(body=body):
+                rec, saved = self._attempt(body)
+                self.assertEqual((rec["outcome"], rec["decided-by"]), ("invalid-run", None), rec)
+                self.assertIn("(a provider fault)", rec["detail"])
+                self.assertEqual(saved, json.dumps(body, sort_keys=True).encode())
+        # unchanged: a well-formed message whose content is null, empty or absent is graded as an empty reply
+        for message in ({"content": None}, {"content": ""}, {}):
+            with self.subTest(message=message):
+                rec, saved = self._attempt({"choices": [{"message": message, "finish_reason": "stop"}]})
+                self.assertEqual((rec["outcome"], rec["decided-by"], saved), ("model-failure", "none", b""), rec)
+
+    def test_p2_a_malformed_headroom_probe_with_the_right_identity_is_invalid_not_failed(self):
+        def r(body):
+            return {"status": 200, "error": None, "identity-ok": True, "model-reported": "m", "provider-reported": "p",
+                    "response": body, "prompt-tokens": 1, "completion-tokens": 1, "reasoning-tokens": 0,
+                    "cost-usd": 0.0, "cost-source": "stub"}
+        for body in self.MALFORMED:
+            with self.subTest(body=body):
+                bad = C._probe_record(r(body), "ANSWER=1")
+                problems = C.probe_problems(bad)
+                self.assertEqual((bad["passed"], len(problems)), (False, 1), problems)
+                self.assertTrue(problems[0].startswith("malformed response ("), problems)
+        for message in ({"content": None}, {"content": ""}, {}):
+            with self.subTest(message=message):
+                empty = C._probe_record(r({"choices": [{"message": message}]}), "ANSWER=1")
+                self.assertEqual((empty["passed"], C.probe_problems(empty)), (False, []))
+
+    # GPT review of cb5576a, F1: OpenRouter reports an error during generation in a 200 response; the partial content
+    # beside it was graded (a pass or a model failure) and a probe with it could pass. The error shape is OpenRouter's
+    # documented ErrorResponse ({code, message, metadata}); the choice-level body is its documented example.
+    ERR = {"code": 502, "message": "Provider disconnected mid-stream",
+           "metadata": {"error_type": "provider_unavailable"}}
+    GOOD = "```python\ndef add(a, b):\n    return a + b\n```"
+    PROVIDER_ERRORS = {
+        "top-level error, no choices": {"id": "gen-1", "error": ERR},
+        "choice error, finish_reason error": {"choices": [{"message": {"role": "assistant", "content": GOOD},
+                                                           "finish_reason": "error", "error": ERR}]},
+        "finish_reason error alone": {"choices": [{"message": {"content": GOOD}, "finish_reason": "error"}]},
+        "choice error, finish_reason stop": {"choices": [{"message": {"content": GOOD}, "finish_reason": "stop",
+                                                          "error": ERR}]},
+        "top-level error beside choices": {"error": ERR, "choices": [{"message": {"content": GOOD},
+                                                                       "finish_reason": "stop"}]},
+        "an error that is not an object": {"error": "boom", "choices": [{"message": {"content": GOOD},
+                                                                         "finish_reason": "stop"}]},
+    }
+
+    def test_f1_a_provider_error_in_a_200_response_is_an_invalid_attempt(self):
+        for name, body in self.PROVIDER_ERRORS.items():
+            with self.subTest(body=name):
+                rec, saved = self._attempt(body)   # grade_files raises: nothing may be graded
+                self.assertEqual((rec["outcome"], rec["decided-by"]), ("invalid-run", None), rec)
+                self.assertIn("the provider reported an error in the response", rec["detail"])
+                self.assertIn("(a provider fault)", rec["detail"])
+                self.assertTrue(rec["response-error"], rec)
+                if "error" in body and isinstance(body["error"], dict) or "choice error" in name:
+                    self.assertIn("Provider disconnected mid-stream", rec["detail"])
+                self.assertEqual(saved, json.dumps(body, sort_keys=True).encode())   # error and partial content kept
+        # unchanged: a reply cut at max_tokens is the model's (an empty reply is never graded), and "error": null is
+        # no error
+        for body in ({"choices": [{"message": {"content": ""}, "finish_reason": "length"}]},
+                     {"error": None, "choices": [{"message": {"content": None}, "finish_reason": "stop",
+                                                  "error": None}]}):
+            with self.subTest(body=body):
+                rec, saved = self._attempt(body)
+                self.assertEqual((rec["outcome"], rec["decided-by"], rec["response-error"], saved),
+                                 ("model-failure", "none", None, b""), rec)
+
+    def test_f1_a_headroom_probe_with_a_provider_error_is_invalid_even_if_its_text_matches(self):
+        def r(body):
+            return {"status": 200, "error": None, "identity-ok": True, "model-reported": "m", "provider-reported": "p",
+                    "response": body, "prompt-tokens": 1, "completion-tokens": 1, "reasoning-tokens": 0,
+                    "cost-usd": 0.0, "cost-source": "stub"}
+        for name, body in self.PROVIDER_ERRORS.items():
+            body = json.loads(json.dumps(body).replace(json.dumps(self.GOOD)[1:-1], "ANSWER=1"))
+            with self.subTest(body=name):
+                probe = C._probe_record(r(body), "ANSWER=1")
+                problems = C.probe_problems(probe)
+                self.assertTrue(any(p.startswith("provider error in the response: ") for p in problems), problems)
+        ok = C._probe_record(r({"error": None, "choices": [{"message": {"content": "ANSWER=1"},
+                                                            "finish_reason": "stop"}]}), "ANSWER=1")
+        self.assertEqual((ok["passed"], C.probe_problems(ok)), (True, []))
+
+    def test_g5_an_invalid_headroom_probe_is_never_passed(self):
+        """GPT review of f7126b3 (P3): a probe whose last line matched was recorded as passed even when it was invalid
+        (a provider error in the response, another HTTP status, a provider error, the wrong identity); probe_problems
+        made the run invalid-run, but the saved record said passed. passed now needs a valid probe."""
+        def r(body, **kw):
+            return {"status": 200, "error": None, "identity-ok": True, "model-reported": "m", "provider-reported": "p",
+                    "response": body, "prompt-tokens": 1, "completion-tokens": 1, "reasoning-tokens": 0,
+                    "cost-usd": 0.0, "cost-source": "stub", **kw}
+        matching = {"choices": [{"message": {"content": "work\nANSWER=1"}, "finish_reason": "stop"}]}
+        cases = {name: r(json.loads(json.dumps(body).replace(json.dumps(self.GOOD)[1:-1], "ANSWER=1")))
+                 for name, body in self.PROVIDER_ERRORS.items()}
+        cases.update({"HTTP status 500": r(matching, status=500), "a provider error": r(matching, error="timeout"),
+                      "the wrong identity": r(matching, **{"identity-ok": False})})
+        for name, resp in cases.items():
+            with self.subTest(case=name):
+                probe = C._probe_record(resp, "ANSWER=1")
+                self.assertTrue(C.probe_problems(probe), probe)
+                self.assertIs(probe["passed"], False, probe)
+                if "choices" in resp["response"]:
+                    self.assertEqual(probe["got"], "ANSWER=1")   # the text did match; the record keeps it
+                c = C.classify66([], [], probe, {"categories": {}, "task-order": [], "repeat-panel": {"tasks": [], "min-matching": 0},
+                                                 "total-min-pass": 0})
+                self.assertEqual(c["label"], "invalid-run")
+                self.assertNotIn("headroom probe failed", c["reasons"])
+        ok = C._probe_record(r(matching), "ANSWER=1")
+        self.assertEqual((ok["passed"], C.probe_problems(ok)), (True, []))
+        wrong = C._probe_record(r({"choices": [{"message": {"content": "ANSWER=2"}}]}), "ANSWER=1")
+        self.assertEqual((wrong["passed"], C.probe_problems(wrong)), (False, []))
+
+    def test_f1_through_the_real_transport_with_an_offline_provider_stub(self):
+        """The whole attempt path offline: openrouter.chat() parses the documented 200 body from a stub transport
+        (no network; a dummy key value; the spend ledger under a temporary state root), and the attempt is invalid."""
+        D = load("cal_provider_error_t18", GROK / "openrouter_calibrate.py")
+        body = {"id": "gen-1", "model": "x-ai/grok-test", "provider": "xAI",
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.0001},
+                "choices": [{"message": {"role": "assistant", "content": self.GOOD}, "finish_reason": "error",
+                             "error": self.ERR}]}
+        sent = []
+
+        class Response:
+            status = 200
+
+            def read(self, n=-1):
+                return json.dumps(body).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        class Transport:
+            def open(self, req, timeout=None):
+                sent.append(req.full_url)
+                return Response()
+        with tempfile.TemporaryDirectory() as td:
+            D.OR.TEST_STATE_ROOT = Path(td) / "state-root"
+            D.OR.OPENER_FACTORY = Transport
+            args = mock.Mock(max_tokens=100, ledger=D.OR.spend_ledger_path(), request_log=Path(td) / "requests.jsonl",
+                             stop_at=1.0)
+            t = {"id": "probe_one", "category": "basic", "v2": True, "tests": TESTS6, "prompt": "p"}
+            with mock.patch.dict(os.environ, {D.OR.KEY_ENV: "test-dummy-value-not-a-credential"}), \
+                    mock.patch.object(D, "grade_files", side_effect=AssertionError("graded")):
+                rec = D._attempt("x-ai/grok-test", t, args, {"x-ai/grok-test": {"input-per-mtok": 1.0,
+                                                                               "output-per-mtok": 1.0}},
+                                 "x-ai/grok-test:probe_one", Path(td) / "out")
+        self.assertEqual(sent, [D.OR.OPENROUTER_BASE + "/chat/completions"])
+        self.assertEqual((rec["outcome"], rec["identity-ok"], rec["finish-reason"]), ("invalid-run", True, "error"))
+        self.assertIn("Provider disconnected mid-stream", rec["detail"])
+
+    def test_h8_a_headroom_probe_whose_content_is_not_text_is_invalid_not_failed(self):
+        def r(content):
+            return {"status": 200, "error": None, "identity-ok": True, "model-reported": "m", "provider-reported": "p",
+                    "response": {"choices": [{"message": {"content": content}, "finish_reason": "stop"}]},
+                    "prompt-tokens": 1, "completion-tokens": 1, "reasoning-tokens": 0, "cost-usd": 0.0,
+                    "cost-source": "stub"}
+        good = C._probe_record(r("working\nANSWER=1"), "ANSWER=1")
+        self.assertEqual((good["passed"], C.probe_problems(good)), (True, []))
+        wrong = C._probe_record(r("ANSWER=2"), "ANSWER=1")   # a wrong text answer stays a model result
+        self.assertEqual((wrong["passed"], C.probe_problems(wrong)), (False, []))
+        for content in (["ANSWER=1"], {"text": "ANSWER=1"}, 0, []):
+            with self.subTest(content=content):
+                bad = C._probe_record(r(content), "ANSWER=1")
+                self.assertEqual((bad["passed"], C.probe_problems(bad)), (False, ["reply content that is not text"]))
+
+
+
+class T19_ReferenceAReplyCanReproduce(unittest.TestCase):
+    """Break test of d1e29df (#188 head), H9: the validator passed a reference that no reply could reproduce.
+    grade_reply refuses a reply that adds a test module, a non-.py file or a standard-library name, and a task with
+    no starting files is answered with one code block (solution.py). GPT review of 324b5de: the reply grammar itself
+    (a path with no white space, at most 30 files, a block that ends at the first line ending in a fence) also
+    refused replies the validator passed, so the reference now goes through grade_reply's own reply parser.
+    GPT review of cb5576a: a starting file the reference changes only as the parser normalizes is not sent (it
+    counted toward the 30-file limit) and is not counted as a change. GPT review of f7126b3: only the parser's own
+    normalization counts (a `### path` block keeps leading blank lines and trailing spaces, and ends in exactly one
+    newline), so a change a reply can make is sent, graded and counted."""
+    START = {"solution.py": "def add(a, b):\n    return 0\n"}
+    OK = "def add(a, b):\n    return a + b\n"
+
+    def test_h9_the_validator_refuses_a_reference_no_reply_can_reproduce(self):
+        ok = "def add(a, b):\n    return a + b\n"
+        cases = {
+            "a test module": ({"solution.py": "from testkit import add\n", "testkit.py": ok}, self.START,
+                              "a reply may not add test or conftest modules"),
+            "a non-.py file": ({"solution.py": ok, "NOTE.txt": "ok\n"}, self.START, "only .py files may be added"),
+            "a standard-library name": ({"solution.py": "from graphlib import add\n", "graphlib.py": ok}, self.START,
+                                        "shadows a standard-library or harness module"),
+            "no starting files, two files": ({"solution.py": "from helpers import add\n", "helpers.py": ok}, {},
+                                             "answered with one code block (solution.py)"),
+        }
+        for name, (ref, start, why) in cases.items():
+            with self.subTest(case=name), mock.patch.object(C, "grade_files", side_effect=AssertionError("graded")):
+                t = synth(files=start, reference=ref)
+                self.assertIn(why, " | ".join(V.run_task(t, 1)["problems"]))
+                if start:   # what a paid run does with a reply equal to that reference
+                    reply = "".join(f"### {n}\n```\n{v.rstrip(chr(10))}\n```\n" for n, v in ref.items())
+                    self.assertEqual(C.grade_reply({**t, "v2": True}, reply)["outcome"], "model-failure")
+
+    @need_sandbox
+    def test_h9_a_reference_a_reply_can_write_still_validates(self):
+        ref = {"solution.py": "from helpers import add\n", "helpers.py": "def add(a, b):\n    return a + b\n"}
+        self.assertEqual(V.run_task(synth(files=self.START, reference=ref), 1)["problems"], [])
+        self.assertEqual(V.run_task(synth(files={}), 1)["problems"], [])
+
+    def test_p2_the_validator_refuses_a_reference_the_reply_grammar_cannot_express(self):
+        fenced = "def add(a, b):\n    # as in ```\n    return a + b\n"
+        many = {"solution.py": "from helper_0 import add\n", **{f"helper_{i}.py": self.OK for i in range(30)}}
+        cases = {   # name: (starting files, reference, refused because, a reply equal to the reference)
+            "a path with a space": ({**self.START, "input data.py": "N = 1\n"}, {"input data.py": "N = 2\n"},
+                                    "no `### path` file blocks in the reply", "model-failure"),
+            "a path with a space beside another file": ({**self.START, "input data.py": "N = 1\n"},
+                                                        {"input data.py": "N = 2\n", "solution.py": self.OK},
+                                                        "gives other files (input data.py)", "input data.py"),
+            "31 changed or new files": (self.START, many, "too many files in the reply", "model-failure"),
+            "a line that ends in a fence": (self.START, {"solution.py": fenced},
+                                            "gives other files (solution.py)", "solution.py"),
+            "a fence in a task with no starting files": ({}, {"solution.py": fenced.replace("```", "```x")},
+                                                         "gives other files (solution.py)", "solution.py"),
+            "a fence in a legacy task": (None, {"candidate.py": fenced.replace("```", "```x")},
+                                         "gives other files (candidate.py)", "candidate.py"),
+        }
+        for name, (start, ref, why, reply_gives) in cases.items():
+            with self.subTest(case=name), mock.patch.object(C, "grade_files", side_effect=AssertionError("graded")):
+                t = legacy(reference=ref) if start is None else synth(files=start, reference=ref)
+                self.assertIn(why, " | ".join(V.run_task(t, 1)["problems"]))
+                # what a paid run does with a reply that writes that reference
+                if start is None or not start:
+                    (code,) = ref.values()
+                    self.assertNotEqual(C.code_of("```python\n" + code + "```\n"), code)
+                    continue
+                reply = "".join(f"### {n}\n```python\n{v.rstrip(chr(10))}\n```\n" for n, v in ref.items()
+                                if start.get(n) != v)
+                if reply_gives == "model-failure":
+                    self.assertEqual(C.grade_reply({**t, "v2": True}, reply)["outcome"], "model-failure")
+                else:
+                    self.assertNotEqual(C.parse_reply_files(reply, start)[0].get(reply_gives), ref[reply_gives])
+
+    def test_p2_what_is_graded_is_what_the_reply_parser_gives(self):
+        """Unchanged starting files are not sent (31 starting files, one changed), and the parser's white-space
+        normalization is no refusal: the reference graded is the one the parser gives back."""
+        start = {**self.START, **{f"helper_{i}.py": f"X = {i}\n" for i in range(30)}}
+        graded = []
+
+        def grade_files(files, tests, legacy=False, hashseed="0"):
+            graded.append(dict(files))
+            ok = files.get("solution.py", files.get("candidate.py")).rstrip("\n") == self.OK.rstrip("\n")
+            return {"outcome": "pass" if ok else "model-failure", "detail": "", "tests": {}, "violations": [],
+                    "seconds": 0.0, "decided_by": "final-record"}
+        cases = {
+            "31 starting files, one changed": (synth(files=start, reference={**start, "solution.py": self.OK}),
+                                               {**start, "solution.py": self.OK}),
+            "no newline at the end": (synth(files=self.START, reference={"solution.py": self.OK.rstrip("\n")}),
+                                      {"solution.py": self.OK}),
+            "no starting files, blank lines first": (synth(reference={"solution.py": "\n\n" + self.OK}),
+                                                     {"solution.py": self.OK}),
+            # GPT review of f7126b3: a one-block reply can end without a newline (code_of reads up to the fence)
+            "legacy, no newline at the end": (legacy(reference={"candidate.py": self.OK.rstrip("\n")}),
+                                              {"candidate.py": self.OK.rstrip("\n")}),
+        }
+        for name, (t, want) in cases.items():
+            with self.subTest(case=name), mock.patch.object(C, "grade_files", side_effect=grade_files):
+                graded.clear()
+                self.assertEqual(V.run_task(t, 1)["problems"], [])
+                self.assertEqual(graded[0], want)
+
+    def test_f2_a_file_changed_only_as_the_parser_normalizes_is_not_sent_or_counted(self):
+        def grade_files(files, tests, legacy=False, hashseed="0"):
+            ok = files.get("solution.py") == self.OK
+            return {"outcome": "pass" if ok else "model-failure", "detail": "", "tests": {}, "violations": [],
+                    "seconds": 0.0, "decided_by": "final-record"}
+        # 30 starting files the reference rewrites with other final newlines (none, or several: a `### path` block
+        # ends in exactly one), and one real change: a reply sends solution.py alone, so the reference validates
+        # (it was refused: 31 files). GPT review of f7126b3: leading blank lines and trailing spaces are not in this
+        # fixture any more, since a block keeps them (test_g5_*)
+        start = {**self.START, **{f"helper_{i}.py": f"X = {i}\n" for i in range(30)}}
+        ref = {**{f"helper_{i}.py": f"X = {i}" + ("" if i % 2 else "\n\n\n") for i in range(30)},
+               "solution.py": self.OK}
+        with self.subTest(case="30 files changed in white space, one for real"), \
+                mock.patch.object(C, "grade_files", side_effect=grade_files):
+            rec = V.run_task(synth(files=start, reference=ref), 1)
+            self.assertEqual((rec["problems"], rec["changed-files"]), ([], 1))
+        # a multi-file reference must change two files for real: white space at a file's ends is no change
+        helper = {"helper.py": "H = 1\n"}
+        multi = synth(category="multi-file", files={**self.START, **helper},
+                      reference={"solution.py": self.OK, "helper.py": "H = 1"})
+        with self.subTest(case="multi-file, one change for real"), \
+                mock.patch.object(C, "grade_files", side_effect=grade_files):
+            rec = V.run_task(multi, 1)
+            self.assertEqual(rec["problems"], ["a multi-file reference must change or add >= 2 files (changes 1)"])
+
+    # GPT review of f7126b3 (P2): changed_files took _same_text (blank lines at the start and white space at the end
+    # ignored) for the parser's normalization, but a `### path` block keeps leading blank lines and trailing spaces
+    # and only ends in exactly one newline (parse_reply_files: rstrip("\n") + "\n"). A starting file the reference
+    # changed in a way a reply can write was not sent, graded as the starting file and not counted.
+    def _graded(self, graded, need=None):
+        def grade_files(files, tests, legacy=False, hashseed="0"):
+            graded.append(dict(files))
+            ok = files.get("solution.py") == self.OK and all(files.get(n) == c for n, c in (need or {}).items())
+            return {"outcome": "pass" if ok else "model-failure", "detail": "", "tests": {}, "violations": [],
+                    "seconds": 0.0, "decided_by": "final-record"}
+        return grade_files
+
+    def test_g5_a_starting_file_is_unchanged_only_when_no_reply_needs_to_send_it(self):
+        cases = [   # starting text, reference text, must a reply send it
+            ("alpha\n", "alpha \n", True),          # a block keeps a trailing space
+            ("x = 1\n", "\n\nx = 1\n", True),      # and leading blank lines
+            ("x = 1\n", "x = 1\n  ", True),        # and spaces after the last newline
+            ("x = 1", "x = 1\n", True),             # a block gives the reference; the starting file has no newline
+            ("x = 1\n\n", "x = 1\n", True),
+            ("", "\n", True),
+            ("x = 1\n", "x = 1", False),            # a block gives "x = 1\n": the starting file already
+            ("x = 1\n", "x = 1\n\n\n", False),
+            ("x = 1", "x = 1", False),
+            ("x = 1\n\n", "x = 1\n\n", False),
+        ]
+        for start, ref, send in cases:
+            with self.subTest(start=start, ref=ref):
+                self.assertEqual(V.changed_files({"a.py": start}, {"a.py": ref}), ["a.py"] if send else [])
+        self.assertEqual(V.changed_files({}, {"new.py": "x = 1\n"}), ["new.py"])
+
+    def test_g5_what_is_graded_is_the_reference_whenever_a_reply_can_give_it(self):
+        """Every pair of a starting text and a reference text for a starting data file: what the validator grades is
+        the reference when some reply gives it (the file not sent, or one block that writes it), else what the
+        parser makes of the block that writes it. The parser is the oracle here, not the validator's own rule."""
+        texts = ["x", "x\n", "x\n\n", "x \n", "x\t\n", " x\n", "\nx\n", "\n\nx", "x\n  ", "", "\n", "x\r\n"]
+        start = {"solution.py": "def add(a, b):\n    return 0\n"}
+        graded = []
+        for s in texts:
+            for r in texts:
+                block = C.parse_reply_files(f"### payload.txt\n```\n{r}```\n", {"payload.txt": s})[0]["payload.txt"]
+                want = r if r in (s, block) else block
+                t = synth(files={**start, "payload.txt": s}, reference={"solution.py": self.OK, "payload.txt": r})
+                with self.subTest(start=s, ref=r), mock.patch.object(C, "grade_files", side_effect=self._graded(graded)):
+                    graded.clear()
+                    rec = V.run_task(t, 1)
+                    self.assertEqual(rec["problems"], [])
+                    self.assertEqual(graded[0], {"solution.py": self.OK, "payload.txt": want})
+                    self.assertEqual(rec["changed-files"], 1 if s == want else 2)
+
+    def test_g5_a_trailing_space_the_hidden_tests_need_is_sent_and_graded(self):
+        """GPT's reproduction: the hidden tests need add() and the trailing space in payload.txt."""
+        t = synth(files={"solution.py": "def add(a, b):\n    return 0\n", "payload.txt": "alpha\n"},
+                  reference={"solution.py": self.OK, "payload.txt": "alpha \n"})
+        graded = []
+        with mock.patch.object(C, "grade_files", side_effect=self._graded(graded, {"payload.txt": "alpha \n"})):
+            rec = V.run_task(t, 1)
+        self.assertEqual((rec["problems"], rec["changed-files"], rec["ref"]["outcomes"]), ([], 2, ["pass"]))
+        self.assertEqual(graded[0]["payload.txt"], "alpha \n")
+        self.assertEqual(C.reply_files({**t, "v2": True}, V.reference_reply(t))[0], {**t["files"], **t["reference"]})
+
+    def test_g5_trailing_spaces_in_30_files_are_30_files_a_reply_must_send(self):
+        start = {**self.START, **{f"helper_{i}.py": f"X = {i}\n" for i in range(30)}}
+        ref = {**{f"helper_{i}.py": f"X = {i} \n" for i in range(30)}, "solution.py": self.OK}
+        with mock.patch.object(C, "grade_files", side_effect=AssertionError("graded")):
+            problems = V.run_task(synth(files=start, reference=ref), 1)["problems"]
+        self.assertEqual(problems, ["no reply can give the reference: the reply that writes it is refused (too many "
+                                    "files in the reply)"])
+
+    def test_g5_a_one_block_reply_gives_the_reference_as_written_where_it_can(self):
+        """A legacy task or a task with no starting files is answered with one code block (code_of): it drops blank
+        lines at the start and reads up to the first fence, so a reference with no final newline is given as it is;
+        one that ends in a backtick needs a newline before the fence."""
+        cases = [   # reference, what a reply gives (and the validator grades)
+            ("x = 1", "x = 1"),
+            ("x = 1  ", "x = 1  "),
+            ("x = 1\n\n", "x = 1\n\n"),
+            ("\nx = 1\n", "x = 1\n"),
+            ("  \n\t\nx = 1", "x = 1"),
+            ("x = 1  # `", "x = 1  # `\n"),
+            ("x = 1  # ``", "x = 1  # ``\n"),
+        ]
+        for ref, want in cases:
+            for name, t in (("no starting files", synth(reference={"solution.py": ref})),
+                            ("legacy", legacy(reference={"candidate.py": ref}))):
+                (path,) = t["reference"]
+                graded = []
+
+                def grade_files(files, tests, legacy=False, hashseed="0"):
+                    graded.append(dict(files))
+                    return {"outcome": "pass", "detail": "", "tests": {}, "violations": [], "seconds": 0.0,
+                            "decided_by": "final-record"}
+                with self.subTest(case=name, ref=ref), mock.patch.object(C, "grade_files", side_effect=grade_files):
+                    self.assertEqual(V.run_task(t, 1)["problems"], [])
+                    self.assertEqual(graded[0], {path: want})
+                    if want == ref:   # a reply gives it exactly
+                        self.assertEqual(C.code_of("```python\n" + ref + "```"), ref)
+
+
+class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
+    """GPT review of f7126b3 (F1, relayed by the coordinator): values a provider sends reached the spend ledger and the
+    run's totals unchecked. A usage counter that is not a non-negative integer stopped main() before results.json
+    (TypeError in the token total) or skewed the totals (negative, float, bool); a lone surrogate in a reported name
+    or counter stopped it in the UTF-8 spend ledger; a usage.cost too large for a float (OverflowError) and a body
+    nested too deep to parse (RecursionError) stopped it inside openrouter.chat(). Each run is offline: main() in
+    process with a verified-launch stub, the checks before the first request stubbed, a stub transport (no network),
+    a dummy key value and a temporary state root; two tasks, one repeat, so four requests."""
+    M = "x-ai/grok-test"
+    ERR = {"code": 502, "message": "Provider disconnected mid-stream"}
+
+    def body(self, usage=None, **top):
+        b = {"id": "gen-1", "model": self.M, "provider": "xAI",
+             "choices": [{"message": {"content": "ANSWER=1"}, "finish_reason": "error", "error": self.ERR}]}
+        if usage is not None:
+            b["usage"] = usage
+        b.update(top)
+        return b
+
+    def publish(self, payload, state_root=None):
+        """Run main() offline on one response (a body, or raw bytes) for every request. Returns (exit code, the
+        model's published results or None, the request log's response entries, the ledger's settle entries); the
+        whole results.json is kept in self.results. state_root: a state root to share between runs (one spend
+        ledger), else a fresh one."""
+        C = load("cal_publish_t20", GROK / "openrouter_calibrate.py")
+        C._VERIFIED = {"ok": True}
+        proto = json.loads((TASKS / "PROTOCOL-66.json").read_text())
+        proto["task-order"] = proto["task-order"][:2]
+        proto["repeat-panel"] = {**proto["repeat-panel"], "tasks": [proto["task-order"][0]["id"]]}
+        tasks = [{"id": t["id"], "category": t["category"], "prompt": "p", "v2": True, "tests": TESTS6, "files": {}}
+                 for t in proto["task-order"]]
+        raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+
+        class Response:
+            status = 200
+
+            def read(self, n=-1):
+                return raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        class Transport:
+            def open(self, req, timeout=None):
+                return Response()
+        with tempfile.TemporaryDirectory() as td:
+            C.OR.TEST_STATE_ROOT = Path(state_root or Path(td) / "state-root")
+            C.OR.OPENER_FACTORY = Transport
+            out, log = Path(td) / "o", Path(td) / "requests.jsonl"
+            argv = ["--models", self.M, "--out", str(out), "--request-log", str(log)]
+            with mock.patch.object(C, "load_protocol", return_value=(proto, "0" * 64)), \
+                    mock.patch.object(C, "check_grader", return_value={}), \
+                    mock.patch.object(C, "load_tasks", return_value=tasks), \
+                    mock.patch.object(C.SG, "sandbox_status", return_value=(True, "")), \
+                    mock.patch.object(C, "provider_limit_problem", return_value=None), \
+                    mock.patch.object(C.OR, "live_prices", return_value={
+                        self.M: {"input-per-mtok": 1.0, "output-per-mtok": 1.0}}), \
+                    mock.patch.object(C, "grade_files", side_effect=AssertionError("graded")), \
+                    mock.patch.dict(os.environ, {C.OR.KEY_ENV: "test-dummy-value-not-a-credential"}), \
+                    mock.patch("builtins.print"):
+                rc = C.main(argv, launch={"protocol-sha256": "0" * 64, "sources": {}})
+            res = out / "results.json"
+            self.results = json.loads(res.read_text()) if res.exists() else None
+            published = self.results["models"].get(self.M) if self.results else None
+            lines = log.read_text().splitlines() if log.exists() else []   # no request: no log
+            responses = [e for e in map(json.loads, lines) if "response-status" in e]
+            ledger = C.OR.spend_ledger_path()
+            C.OR.spent_usd(ledger)   # the ledger still verifies
+            # the ledger ends an entry with LF only (it writes U+0085, U+2028 and U+2029 raw): never splitlines()
+            settled = [e for e in map(json.loads, ledger.read_text().split("\n")[:-1]) if e["entry"] == "settle"]
+        return rc, published, responses, settled
+
+    def records(self, published):
+        return [published["headroom"], *published["attempts"], *published["repeats"]]
+
+    def test_g5_malformed_usage_counters_are_published_as_unknown(self):
+        cases = {   # name: (usage as sent, the prompt / completion / reasoning counts recorded)
+            "valid": ({"prompt_tokens": 10, "completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": 2}},
+                      (10, 5, 2)),
+            "a string": ({"prompt_tokens": "10", "completion_tokens": 5}, (None, 5, None)),
+            "negative": ({"prompt_tokens": -10, "completion_tokens": -5}, (None, None, None)),
+            "a float": ({"prompt_tokens": 10.0, "completion_tokens": 5.5}, (None, None, None)),
+            "a bool": ({"prompt_tokens": True, "completion_tokens": False}, (None, None, None)),
+            "a list and an object": ({"prompt_tokens": [10], "completion_tokens": {"n": 5},
+                                      "completion_tokens_details": {"reasoning_tokens": "2"}}, (None, None, None)),
+            "huge": ({"prompt_tokens": 2 ** 53, "completion_tokens": 10 ** 30}, (None, None, None)),
+            "the largest kept": ({"prompt_tokens": 10 ** 12, "completion_tokens": 0}, (10 ** 12, 0, None)),
+            "just above it": ({"prompt_tokens": 10 ** 12 + 1, "completion_tokens": 0}, (None, 0, None)),
+            "missing": (None, (None, None, None)),
+            "not an object": ("lots", (None, None, None)),
+            "a lone surrogate": ({"prompt_tokens": "\ud800", "completion_tokens": 5}, (None, None, None)),
+        }
+        for name, (usage, want) in cases.items():
+            with self.subTest(usage=name):
+                rc, published, responses, settled = self.publish(self.body(usage))
+                self.assertIsNotNone(published, "results.json was not written")
+                recs = self.records(published)
+                if name == "the largest kept":
+                    # settlement charges the reported tokens (never below them), so the budget stops the run after the
+                    # probe; the stopped run is still published. GPT review of 974a6b3 (P3): the invalid probe (a
+                    # provider error) makes it invalid-run, not the later budget stop. A count above 10**12 (#187's
+                    # MAX_TOKEN_COUNT) is not a measurement: it proves nothing and settles at the worst case
+                    self.assertEqual((rc, published["label"], len(recs)), (2, "invalid-run", 1))
+                    self.assertIn("incomplete run (budget exhausted)", published["reasons"])
+                else:
+                    self.assertEqual((rc, published["label"], len(recs)), (0, "invalid-run", 4))
+                for rec in recs:
+                    self.assertEqual((rec["prompt-tokens"], rec["completion-tokens"], rec["reasoning-tokens"]), want)
+                self.assertEqual(published["tokens"], len(recs) * ((want[0] or 0) + (want[1] or 0)))
+                for e in settled:   # the ledger keeps the checked counts
+                    self.assertEqual((e["prompt-tokens"], e["completion-tokens"], e["reasoning-tokens"]), want)
+                for e in responses:   # the private request log keeps them as sent; a reply that cannot be written
+                    # as UTF-8 (a lone surrogate) is not kept at all (#187, break test of bfc09fa H1)
+                    self.assertEqual(e["response-meta"].get("usage"), None if name == "a lone surrogate" else usage)
+        # any reply, not only a provider error: a text reply with a string counter is graded and published
+        good = self.body({"prompt_tokens": "10", "completion_tokens": 5})
+        good["choices"] = [{"message": {"content": "no code here"}, "finish_reason": "stop"}]
+        with self.subTest(usage="a string, beside a text reply"):
+            rc, published, _r, _s = self.publish(good)
+            self.assertEqual((rc, published["label"], published["tokens"]), (0, "not-qualified", 20))
+            self.assertEqual({r["outcome"] for r in published["attempts"]}, {"model-failure"})
+
+    def test_g5_reported_names_are_published_as_text(self):
+        cases = {   # name: (top-level fields as sent, model-reported and provider-reported recorded)
+            "a lone surrogate": ({"model": self.M + "\ud800", "provider": "xAI\udfff"}, (None, None)),
+            "not text": ({"model": 7, "provider": ["xAI"]}, (None, None)),
+            "too long": ({"model": "m" * 1000}, ("m" * 200, "xAI")),
+        }
+        for name, (top, want) in cases.items():
+            with self.subTest(case=name):
+                rc, published, responses, settled = self.publish(self.body({"prompt_tokens": 1,
+                                                                            "completion_tokens": 1}, **top))
+                self.assertEqual((rc, published["label"], published["identity-ok"]), (0, "invalid-run", False))
+                for rec in self.records(published):
+                    self.assertEqual((rec["model-reported"], rec["provider-reported"]), want)
+                for e in settled:
+                    self.assertEqual((e["model-reported"], e["provider-reported"]), want)
+                for e in responses:   # as sent; a reply that cannot be written as UTF-8 is not kept (#187)
+                    for k, v in top.items():
+                        self.assertEqual(e["response-meta"].get(k), None if name == "a lone surrogate" else v)
+
+    def test_g5_a_cost_too_large_for_a_float_settles_at_the_worst_case(self):
+        rc, published, _r, settled = self.publish(self.body({"prompt_tokens": 10, "completion_tokens": 5,
+                                                             "cost": 10 ** 400}))
+        self.assertEqual((rc, published["label"]), (0, "invalid-run"))
+        self.assertEqual({e["cost-source"] for e in settled},
+                         {"tokens x bound price (usage.cost invalid): kept at worst case"})
+        self.assertEqual([e["cost-micro"] for e in settled], [e["worst-case-micro"] for e in settled])
+
+    def test_g5_a_key_limit_too_large_for_a_float_is_refused_cleanly(self):
+        """Before any request: GET /key's limit as an int too large for a float raised OverflowError (a traceback, not
+        the refusal); it is no usable limit."""
+        for limit in (10 ** 400, 10 ** 30, 5):
+            with self.subTest(limit=str(limit)[:8]):
+                why = C.provider_limit_problem(lambda: {"limit": limit, "limit_remaining": 5})
+                self.assertEqual(why, None if limit != 10 ** 400 else
+                                 "GET /key does not report a usable spending limit on the OpenRouter key")
+
+    def test_g5_a_body_too_deep_to_parse_is_an_invalid_attempt(self):
+        rc, published, responses, settled = self.publish(b"[" * 200000 + b"]" * 200000)
+        self.assertEqual((rc, published["label"]), (0, "invalid-run"))
+        for rec in published["attempts"] + published["repeats"]:
+            self.assertEqual(rec["outcome"], "invalid-run")
+            self.assertIn("RecursionError", rec["detail"])
+        self.assertIn("provider error", C.probe_problems(published["headroom"]))
+        self.assertTrue(all(e["cost-source"].startswith("HTTP 200 or unreadable reply") for e in settled))
+
+    HUGE = {   # GPT review of 974a6b3 (P2): usage values that made a settlement out of a float's dollar range, or
+        # with more digits than json writes (4300 on Python 3.11 and later). Since the merge of #187 a count above
+        # 10**12 or a usage.cost above $1e6 is not a measurement: it proves nothing
+        "prompt tokens 10**400": {"prompt_tokens": 10 ** 400, "completion_tokens": 1},
+        "4300-digit counts": {"prompt_tokens": 9 * 10 ** 4299, "completion_tokens": 9 * 10 ** 4299},
+        "usage.cost near the float limit": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 1.7e308},
+    }
+
+    def test_g6_absurd_usage_values_settle_at_the_worst_case_and_are_published(self):
+        """GPT review of 974a6b3 (P2): a settlement charged absurd reported usage however large, and one beyond a
+        float's dollar range (or json's digit limit) stopped the run before results.json. Since the merge of #187 such
+        values prove nothing: each request settles at its worst case, the run goes on and is published."""
+        for name, usage in self.HUGE.items():
+            with self.subTest(usage=name):
+                rc, published, _r, settled = self.publish(self.body(usage))
+                self.assertIsNotNone(published, "results.json was not written")
+                self.assertEqual((rc, published["label"], len(self.records(published))), (0, "invalid-run", 4))
+                self.assertEqual([e["cost-micro"] for e in settled], [e["worst-case-micro"] for e in settled])
+                self.assertTrue(all("kept at worst case" in e["cost-source"] for e in settled))
+                self.assertTrue(math.isfinite(self.results["spent-total-usd"]))
+                self.assertLessEqual(self.results["spent-total-usd"], 4.5)   # the stop
+
+    def test_g6_settlement_is_exact_and_never_below_the_proof(self):
+        """At #188's merge with #187's 6060cfb the settlement ceiling (2**53 - 1) is removed: the owner's invariant on
+        #187 is that a settlement is never below what the reply proves. #187's bounds keep it finite (counts prove
+        nothing above 10**12 and a usage.cost nothing above $1e6), so only an absurd price proves more than the old
+        ceiling, and that proof is now settled exactly."""
+        OR = load("or_ceiling", GROK / "openrouter.py")
+        price = {"input-per-mtok": 2.0, "output-per-mtok": 3.0}
+
+        def settle(usage, p=price, identity_ok=True):
+            return OR.settlement(200, {"usage": usage}, p, 77, 10, identity_ok)
+        old_ceiling = 2 ** 53 - 1
+        self.assertFalse(hasattr(OR, "SETTLE_CEILING_MICRO"))
+        self.assertEqual(settle({"prompt_tokens": 10, "completion_tokens": 5}), (35, "tokens x bound price (no usage.cost)"))
+        self.assertEqual(settle({"prompt_tokens": 10, "completion_tokens": 5, "cost": 1.0}), (10 ** 6, "usage.cost"))
+        dear = {"input-per-mtok": 441650591.0, "output-per-mtok": 1.0}
+        self.assertEqual(settle({"prompt_tokens": 20394401, "completion_tokens": 0}, dear),
+                         (old_ceiling, "tokens x bound price (no usage.cost)"))   # 20394401 x 441650591, exactly
+        huge_price = {"input-per-mtok": 1.7e308, "output-per-mtok": 1.7e308, "request-usd": 1e300}
+        for usage, p, identity_ok in (
+                ({"prompt_tokens": 20394402, "completion_tokens": 0}, dear, True),
+                ({"prompt_tokens": 10 ** 12, "completion_tokens": 10 ** 12,
+                  "completion_tokens_details": {"reasoning_tokens": 10 ** 12}}, huge_price, True),
+                ({"prompt_tokens": 10 ** 12, "completion_tokens": "x"}, dear, True),   # partly readable: still proof
+                ({"prompt_tokens": 1, "completion_tokens": 1}, huge_price, False)):     # another identity
+            with self.subTest(usage=str(usage)[:60], identity_ok=identity_ok):
+                cost, source = settle(usage, p, identity_ok)
+                proof = OR._proven_cost({"usage": usage}, p)[0]
+                self.assertEqual(cost, max(proof, 77))     # never below the proof, nor below the worst case
+                self.assertGreater(cost, old_ceiling)       # above the old ceiling: no longer capped
+                self.assertNotIn("ceiling", source)
+        # absurd values prove nothing: the worst case, however many digits (a million: Python's int digit limit off)
+        for name, usage in [*self.HUGE.items(), ("a million-digit count", {"prompt_tokens": 10 ** 1000000,
+                                                                             "completion_tokens": 1}),
+                            ("a million-digit reasoning count", {"prompt_tokens": 1, "completion_tokens": 1,
+                             "completion_tokens_details": {"reasoning_tokens": 10 ** 1000000}}),
+                            ("usage.cost 10**400", {"prompt_tokens": 1, "completion_tokens": 1, "cost": 10 ** 400})]:
+            with self.subTest(usage=name):
+                self.assertEqual(settle(usage)[0], 77)
+        # tokens x price (plus the per-request charge) is the exact ceiling of the exact sum. The last two prices are
+        # absurd on purpose: in Decimal's default 28-digit context the sum rounded down past a whole microdollar
+        # (10**12 at $1/MTok plus 1 token at $1e-16/MTok gave 10**12, not 10**12 + 1)
+        from fractions import Fraction
+        for pin, pout, req in ((2.0, 3.0, 0), (0.2, 1.5, 0), (3.0, 15.0, 0), (1.25, 10.0, 0.005), (0.05, 0.4, 0),
+                               (7e-05, 123.456, 1e-06), (1.0, 1e-16, 0), (1.0, 1.0, 1e-22)):
+            for pt, ct, rt in ((0, 0, None), (1, 1, None), (700, 900, 5100), (123457, 98765, 1), (10 ** 12, 3 ** 20, None),
+                               (10 ** 12, 1, None), (10 ** 12, 0, None)):
+                with self.subTest(price=(pin, pout, req), tokens=(pt, ct, rt)):
+                    usage = {"prompt_tokens": pt, "completion_tokens": ct,
+                             "completion_tokens_details": {"reasoning_tokens": rt}}
+                    out = ct + (rt or 0)   # no total_tokens: reasoning is counted on top (#187, GPT on aa4e45d F3)
+                    exact = Fraction(pt) * Fraction(str(pin)) + Fraction(out) * Fraction(str(pout)) + Fraction(str(req)) * OR.MICRO
+                    want = math.ceil(exact)
+                    got = settle(usage, {"input-per-mtok": pin, "output-per-mtok": pout, "request-usd": req})
+                    self.assertEqual(got[0], want)
+
+    def test_g6_a_worst_case_beyond_a_float_is_refused_as_over_budget(self):
+        """The refusal's text renders the worst case in dollars: one beyond a float (an absurd --max-tokens) raised
+        OverflowError instead of BudgetError, before anything was reserved."""
+        OR = load("or_ceiling", GROK / "openrouter.py")
+        self.assertEqual((OR.micro_to_usd(10 ** 400), OR.micro_to_usd(2 ** 53 - 1)), (math.inf, (2 ** 53 - 1) / OR.MICRO))
+        with tempfile.TemporaryDirectory() as td:
+            OR.TEST_STATE_ROOT = Path(td) / "state-root"
+            led = OR.spend_ledger_path()
+            self.assertIn("worst case $inf", OR.budget_problem(led, 10 ** 400))
+            with self.assertRaisesRegex(OR.BudgetError, r"worst case \$inf"):
+                OR.reserve(led, 10 ** 400, OR.STOP_AT_USD, {"kind": "t"})
+            self.assertEqual(OR.read_ledger(led), [])
+
+    def test_g6_a_ledger_holding_a_huge_settlement_still_publishes_later_runs(self):
+        """GPT review of 974a6b3 (P2): a ledger holding a settlement beyond a float stopped every later run at start
+        (OverflowError in spent_usd) before results.json. A settlement far above the stop (here 2**53 - 1, the old
+        ceiling) leaves a later run refused at its first reservation (the budget is spent) and published as an
+        incomplete run with no records."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "shared-state-root"
+            OR = load("or_ceiling_ledger", GROK / "openrouter.py")
+            OR.TEST_STATE_ROOT = root
+            led = OR.spend_ledger_path()
+            OR.settle(led, OR.reserve(led, 1000, OR.STOP_AT_USD, {"kind": "t"}), 2 ** 53 - 1, {"kind": "t"})
+            good = self.body({"prompt_tokens": 1, "completion_tokens": 1})
+            good["choices"] = [{"message": {"content": "work\nANSWER=1"}, "finish_reason": "stop"}]
+            rc, published, _r, settled = self.publish(good, state_root=root)
+            self.assertIsNotNone(published, "results.json was not written")
+            self.assertEqual((rc, published["label"], published["headroom"]), (2, "not-qualified", None))
+            self.assertEqual(published["attempts"] + published["repeats"], [])
+            self.assertEqual(published["reasons"][0], "incomplete run (budget exhausted)")
+            self.assertNotIn("a response did not report the requested model / provider xAI", published["reasons"])
+            self.assertEqual(len(settled), 1)
+            self.assertEqual(self.results["spent-total-usd"], (2 ** 53 - 1) / OR.MICRO)
+
+    def test_g7_line_separators_in_reported_names_keep_the_ledger_readable(self):
+        """GPT review of 58159a4 (F1): the ledger is UTF-8 (ensure_ascii=False), so a reported name holding U+0085,
+        U+2028 or U+2029 is written raw, and an entry ends with LF. The reader split on every line boundary
+        (str.splitlines), so such a name broke the chain: the next reservation was refused (the run stopped after one
+        request) and every later read of the ledger failed. The reader splits on LF only (#187's framing)."""
+        for sep in ("\u2028", "\u2029", "\x85"):
+            for field, top in (("generation id", {"id": "gen" + sep + "1"}), ("model", {"model": self.M + sep}),
+                               ("provider", {"provider": "xAI" + sep})):
+                with self.subTest(sep=hex(ord(sep)), field=field):
+                    rc, published, _r, settled = self.publish(self.body({"prompt_tokens": 1, "completion_tokens": 1},
+                                                                        **top))
+                    self.assertIsNotNone(published, "results.json was not written")
+                    self.assertEqual((rc, published["label"], len(self.records(published))), (0, "invalid-run", 4))
+                    want = (top.get("model", self.M), top.get("provider", "xAI"))
+                    for rec in self.records(published):
+                        self.assertEqual((rec["model-reported"], rec["provider-reported"]), want)
+                    self.assertEqual(len(settled), 4)
+                    for e in settled:   # the names round-trip through the ledger unchanged
+                        self.assertEqual((e["model-reported"], e["provider-reported"], e["generation-id"]),
+                                         (*want, top.get("id", "gen-1")))
+
+    def test_g7_a_usable_cost_without_usable_token_counts_is_never_booked_below_it(self):
+        """GPT review of 58159a4 (F2): with the token counts missing or malformed, settlement returned the reservation
+        before it looked at usage.cost, so a higher reported charge was booked low. A usage that is not complete
+        settles at the larger of the reservation and what its readable fields prove (#187's _proven_cost)."""
+        OR = load("or_settle_g7", GROK / "openrouter.py")
+        price, worst = {"input-per-mtok": 2.0, "output-per-mtok": 3.0}, 77
+        unusable = ({}, {"prompt_tokens": "10", "completion_tokens": 5}, {"prompt_tokens": None, "completion_tokens": None},
+                    {"prompt_tokens": -1, "completion_tokens": 1.5}, {"prompt_tokens": True, "completion_tokens": [1]},
+                    {"completion_tokens": 5})
+        for counts in unusable:
+            for status, identity_ok in ((200, True), (200, False), (500, False)):
+                for cost, want in ((0.5, 500000), (1e-05, worst), (0, worst)):
+                    with self.subTest(counts=counts, status=status, identity_ok=identity_ok, cost=cost):
+                        got, _source = OR.settlement(status, {"usage": {**counts, "cost": cost}}, price, worst, 10,
+                                                     identity_ok)
+                        self.assertEqual(got, want)
+        # through main(): every request reports a charge of $0.25 (above each reservation) and no token counts; each
+        # is booked at $0.25 (the run's budget is $1.50)
+        rc, published, _r, settled = self.publish(self.body({"cost": 0.25}))
+        self.assertIsNotNone(published, "results.json was not written")
+        self.assertEqual((rc, published["label"], len(self.records(published))), (0, "invalid-run", 4))
+        self.assertTrue(all(e["worst-case-micro"] < 250000 for e in settled))
+        self.assertEqual([e["cost-micro"] for e in settled], [250000] * 4)
+        self.assertEqual(self.results["spent-total-usd"], 1.0)
 
 
 if __name__ == "__main__":
