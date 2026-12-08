@@ -2256,9 +2256,10 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 pass
             return (f"how the child that was to ask waitid with P_ALL ended could not be seen (its wait was refused: "
                     f"{e!r}): it may run on")
-        if os.WIFSIGNALED(status):
-            return ("waitid with P_ALL, whose answer the cleanup rests on, ended the child that asked it by signal "
-                    f"{os.WTERMSIG(status)}")
+        if os.WIFSIGNALED(status):  # at a call of its own: its closes, its fstat or waitid (it does not say which:
+            # "waitid ... ended the child" named one it may not have reached, GPT's forty-fourth review)
+            return ("the child that was to ask waitid with P_ALL, whose answer the cleanup rests on, was ended by "
+                    f"signal {os.WTERMSIG(status)} during the preflight (at its closes, its fstat or that call)")
         if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 3:
             return ("the child that was to ask waitid with P_ALL was not shown to have closed its copies of case()'s "
                     "stdout and stderr, so it did not ask")
@@ -3063,7 +3064,7 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual((why, kills), (None, []))
         self.assertTrue(3 <= at < 3.1, at)
         why, _, _ = ask((42, int(signal.SIGSYS)))  # ended by SIGSYS (a policy that traps the call)
-        self.assertIn(f"ended the child that asked it by signal {int(signal.SIGSYS)}", why)
+        self.assertIn(f"was ended by signal {int(signal.SIGSYS)} during the preflight", why)
         why, _, kills = ask((42, 3 << 8))  # its stdout or stderr not shown closed, so it did not ask (status 3)
         self.assertIn("was not shown to have closed its copies of case()'s stdout and stderr", why or "")
         self.assertEqual(kills, [])
