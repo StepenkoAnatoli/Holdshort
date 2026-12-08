@@ -56,6 +56,7 @@ import urllib.error
 import urllib.request
 import uuid
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from fractions import Fraction
 from pathlib import Path
 
 OPENROUTER_BASE = "https://openrouter.ai/api/v1"
@@ -434,25 +435,30 @@ def _ceil(d: Decimal) -> int:
     return int(d.to_integral_value(rounding=ROUND_CEILING))
 
 
-def _request_micro(price: dict) -> Decimal:
-    """The fixed per-request charge in microdollars ("request-usd"; absent means 0, never a bool or a string)."""
+def _request_micro(price: dict) -> Fraction:
+    """The fixed per-request charge in microdollars ("request-usd"; absent means 0, never a bool or a string), exact:
+    the fee's own decimal value as a Fraction, scaled in integers. Decimal arithmetic rounds to 28 digits, so a fee of
+    10**28 + 1 lost its low digit (GPT round 23, F3)."""
     v = price.get("request-usd", 0) if isinstance(price, dict) else None
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
         raise BudgetError("price request-usd unknown or negative")
-    return Decimal(str(v)) * MICRO
+    return Fraction(Decimal(str(v))) * MICRO
 
 
 def worst_case_micro(prompt_est: int, max_tokens: int, price: dict) -> int:
-    return _ceil((Decimal(prompt_est) * _rate(price, "input-per-mtok") + Decimal(max_tokens) * _rate(price, "output-per-mtok")
-                  + _request_micro(price)) * PRICE_MARGIN)
+    """The reservation, exactly: every product and sum in Fractions (a Decimal context rounds past 28 digits, GPT
+    round 23, F3), rounded up once at the end."""
+    return math.ceil((prompt_est * Fraction(_rate(price, "input-per-mtok"))
+                      + max_tokens * Fraction(_rate(price, "output-per-mtok")) + _request_micro(price))
+                     * Fraction(PRICE_MARGIN))
 
 
 def max_tokens_within(budget_micro: int, prompt_est: int, price: dict) -> int:
-    left = Decimal(budget_micro) - Decimal(_ceil((Decimal(prompt_est) * _rate(price, "input-per-mtok") + _request_micro(price))
-                                                 * PRICE_MARGIN))
+    left = budget_micro - math.ceil((prompt_est * Fraction(_rate(price, "input-per-mtok")) + _request_micro(price))
+                                    * Fraction(PRICE_MARGIN))
     if left <= 0:
         return 0
-    n = int((left / (_rate(price, "output-per-mtok") * PRICE_MARGIN)).to_integral_value(rounding=ROUND_FLOOR))
+    n = math.floor(left / (Fraction(_rate(price, "output-per-mtok")) * Fraction(PRICE_MARGIN)))
     while n > 0 and worst_case_micro(prompt_est, n, price) > budget_micro:
         n -= 1
     return n
@@ -571,7 +577,7 @@ def ensure_state_dir() -> Path:
             if prob:
                 raise LedgerError(f"per-user state directory unusable: {prob}; real mode fails closed")
     except OSError as exc:
-        raise LedgerError(f"per-user state directory {d} unusable: {exc}; real mode fails closed") from exc
+        raise LedgerError(_diag(f"per-user state directory {d} unusable: {exc}; real mode fails closed")) from exc
     return d
 
 
@@ -634,7 +640,7 @@ def _read_nofollow(path: Path) -> str | None:
     except FileNotFoundError:
         return None
     except OSError as exc:
-        raise LedgerError(f"{path} cannot be opened without following a symlink ({exc.strerror})") from exc
+        raise LedgerError(_diag(f"{path} cannot be opened without following a symlink ({exc.strerror})")) from exc
     with os.fdopen(fd, "rb") as fh:
         data = fh.read()
     try:
@@ -977,7 +983,7 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     try:
         est = prompt_tokens_estimate(body)
     except ValueError as exc:
-        raise BudgetError(f"unsupported request: {exc}") from exc
+        raise BudgetError(_diag(f"unsupported request: {exc}")) from exc
     worst = worst_case_micro(est, mt, price)
     if time.monotonic() >= deadline_at:  # and again before the log or the budget is looked at (R16-2)
         raise RecheckRefused("the call's deadline had passed before preparing; nothing reserved or sent")
@@ -991,7 +997,7 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
             raise LedgerError(prob)
         log_fd = _open_log(request_log, protected)
     except OSError as exc:
-        raise BudgetError(f"request log {request_log} unusable ({type(exc).__name__}: {exc}); nothing sent") from exc
+        raise BudgetError(_diag(f"request log {request_log} unusable ({_exc_text(exc)}); nothing sent")) from exc
     try:
         return _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, expected_provider, est, mt, worst,
                             deadline_at, recheck)
@@ -1034,6 +1040,13 @@ class _Refusal(Exception):
 
 
 DIAG_KEEP_CHARS = 4096
+
+
+def _diag_join(head, tail) -> str:
+    """head + tail as one diagnostic within DIAG_KEEP_CHARS, the tail (what stays charged) kept: the tail is bounded
+    to half the limit and the head cut to the rest (GPT round 23, F2)."""
+    t = _diag(tail)[:DIAG_KEEP_CHARS // 2]
+    return _diag(head)[:DIAG_KEEP_CHARS - len(t)] + t
 
 
 def _diag(text) -> str:
@@ -1087,9 +1100,11 @@ def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, exp
                         refusal.why if refusal is not None else "preparing the request failed", deadline_at, worst)
         if not issubclass(kind_of, Exception):
             raise
+        # the whole outward message is normalised after assembly; the recheck's own reason is part of it (GPT round 23,
+        # F2)
         if refusal is not None:
-            raise refusal.cls(refusal.message + left) from exc
-        raise RecheckRefused(f"preparing the request failed ({_exc_text(exc)}); nothing sent" + left) from exc
+            raise refusal.cls(_diag_join(refusal.message, left)) from exc
+        raise RecheckRefused(_diag_join(f"preparing the request failed ({_exc_text(exc)}); nothing sent", left)) from exc
     return _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, est, mt, worst, call_id,
                  req, call, timer)
 
@@ -1209,8 +1224,10 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
             parsed = candidate
     except urllib.error.HTTPError as exc:
         status = exc.code
+        # through the same partial-read helper as a reply: an error body cut short (IncompleteRead) or failing after
+        # some bytes keeps what arrived, so its billing evidence still counts (GPT round 23, F1)
         try:
-            raw = exc.read(ERROR_READ_BYTES)
+            raw, _ = _read_body(exc, ERROR_READ_BYTES)
         except Exception:  # noqa: BLE001
             raw = b""
         try:
@@ -1277,8 +1294,10 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
         # repaired by hand; otherwise the reservation stays at its worst case (break test of 5f57d23, H3)
         settled = False
         error = f"{error}; " if error else ""
-        error += ("settlement failed after the call (the reservation stays at its worst case; the ledger may be "
-                  f"inconsistent and then fails closed): {exc}")
+        # the settlement's own message joins the call's error last, so the response error is normalised again whole,
+        # the settlement notice kept (GPT round 23, F2)
+        error = _diag_join(_redact(error), "settlement failed after the call (the reservation stays at its worst case; "
+                           f"the ledger may be inconsistent and then fails closed): {_redact(_exc_text(exc))}")
     try:  # best effort: a failing log line must not lose the paid reply (break tests of 4addb7d H20 and 5f57d23 H1)
         _write_log(log_fd, {"ts": now_iso(), "call-id": call_id, "response-status": status, "identity-ok": identity_ok,
                             "model-reported": meta["model-reported"], "provider-reported": meta["provider-reported"],

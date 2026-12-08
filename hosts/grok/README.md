@@ -136,8 +136,10 @@ opt-in OpenRouter real mode described below.
     than 200 is never a success, but its readable usage still counts, and so
     does the usage in an HTTP error body (its first 12 KiB). Bytes already read
     are kept for this whatever error ends the read. Every diagnostic is stored
-    as valid UTF-8, at most 4096 characters. Token costs are computed exactly in
-    integers and rounded up; only a short string `id`, `model` and
+    as valid UTF-8, at most 4096 characters, including the whole refusal and
+    response error messages. An HTTP error body cut short keeps its billing
+    evidence too. Token costs, the per-request fee and the worst-case
+    reservation are computed exactly (integers and fractions) and rounded up; only a short string `id`, `model` and
     `provider` from the reply go into the ledger. The mock keeps a caller-chosen `--ledger` (required
     there); it spends nothing.
   - `openrouter_run_policy.py` reads the same spend ledger for the allowance

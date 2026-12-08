@@ -29,6 +29,7 @@ import http.client
 import importlib.util
 import io
 import json
+import math
 import multiprocessing
 import os
 import stat
@@ -40,6 +41,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+import urllib.error
 import urllib.request
 import urllib.response
 from pathlib import Path
@@ -4318,6 +4320,213 @@ class GPT22_ReviewOf61861f1(Base):
         self.assertFalse(r["identity-ok"])
         self.assertGreaterEqual(r["cost-micro"], 7_000_000, "the error body's $7 charge was not counted")
         self._settled_once(OR)
+
+
+class GPT23_ReviewOf9dbc439(Base):
+    """GPT round 23 on 9dbc439: the HTTP error branch dropped a partial body's billing evidence (F1); a refusal and a
+    settlement failure exposed diagnostics without the final normalisation (F2); a request fee beyond Decimal's 28
+    digits lost its low digits (F3)."""
+
+    BODY = GPT14_ReviewOfC2554df.BODY
+    PRICE5 = GPT14_ReviewOfC2554df.PRICE5
+    _chat = GPT18_ReviewOfBccc39a._chat
+    BAD = "bad \ud800 " + "x" * 10000
+
+    def _safe(self, OR, text):
+        text.encode("utf-8")  # strict
+        self.assertLessEqual(len(text), OR.DIAG_KEEP_CHARS)
+
+    def test_f1_an_http_error_body_cut_short_keeps_its_billing_evidence(self):
+        import email.message
+        prefix = (b'{"error":{"code":502},"usage":{"prompt_tokens":1,"completion_tokens":1,"cost":7.0},'
+                  b'"choices":[{"message":{"content":"part')
+
+        class Cut:
+            def read(self, n=-1):
+                raise http.client.IncompleteRead(prefix)
+
+            def close(self):
+                pass
+
+        class Opener:
+            def open(self, req, timeout=None):
+                raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", email.message.Message(), Cut())
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Opener
+        r = self._chat(OR)
+        self.assertEqual((r["status"], r["response"], r["identity-ok"]), (502, None, False))
+        self.assertGreaterEqual(r["cost-micro"], 7_000_000, "the cut error body's $7 charge was not counted")
+
+    def test_f2_a_refusal_message_is_normalised_whole(self):
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        with self.assertRaises(OR.RecheckRefused) as cm:
+            self._chat(OR, deadline_at=time.monotonic() + 60, recheck=lambda: self.BAD)
+        self._safe(OR, str(cm.exception))
+        self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
+
+    def test_f2_a_refusal_that_stays_charged_still_says_so_within_the_limit(self):
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Recorder(payload=reply()).factory
+        real = OR.settle
+        OR.settle = lambda *a, **k: (_ for _ in ()).throw(OSError(5, "io \udfff " + "y" * 10000))
+        try:
+            with self.assertRaises(OR.RecheckRefused) as cm:
+                self._chat(OR, deadline_at=time.monotonic() + 60, recheck=lambda: self.BAD)
+        finally:
+            OR.settle = real
+        self._safe(OR, str(cm.exception))
+        self.assertIn("stays charged", str(cm.exception))
+
+    def test_f2_a_settlement_failure_in_the_response_error_is_normalised(self):
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Recorder(payload=reply()).factory
+        real = OR.settle
+        OR.settle = lambda *a, **k: (_ for _ in ()).throw(OSError(28, "full \ud800 " + "z" * 10000))
+        try:
+            r = self._chat(OR)
+        finally:
+            OR.settle = real
+        self.assertFalse(r["settled"])
+        self._safe(OR, r["error"])
+        self.assertIn("settlement failed", r["error"])
+
+    def test_f2_an_unusable_request_log_refusal_is_normalised(self):
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Recorder(payload=reply()).factory
+        OR._open_log = lambda *a, **k: (_ for _ in ()).throw(OSError(13, "denied \ud800 " + "w" * 10000))
+        with self.assertRaises(OR.BudgetError) as cm:
+            self._chat(OR)
+        self._safe(OR, str(cm.exception))
+
+    def test_f3_a_request_fee_beyond_decimal_precision_is_exact(self):
+        from fractions import Fraction
+        OR = load("openrouter.py")
+        fee = 10**28 + 1
+        price = {"input-per-mtok": 1.0, "output-per-mtok": 1.0, "request-usd": fee}
+        proven, _, _ = OR._proven_cost({"usage": {"prompt_tokens": 0, "completion_tokens": 0}}, price)
+        self.assertEqual(proven, fee * 10**6)
+        want = math.ceil((Fraction(fee * 10**6) + Fraction(7)) * Fraction(5, 4))
+        self.assertEqual(OR.worst_case_micro(0, 7, price), want)
+        big = {"input-per-mtok": 0.1, "output-per-mtok": 0.3, "request-usd": 0}
+        self.assertEqual(OR.worst_case_micro(10**25 + 1, 10**25 + 3, big),
+                         math.ceil((Fraction(10**25 + 1) * Fraction(1, 10) + Fraction(10**25 + 3) * Fraction(3, 10))
+                                   * Fraction(5, 4)))
+
+
+class Invariant_NoFailedReplyIsSuccessOrUnderbilled(Base):
+    """The owner's invariant (via the coordinator, on 9dbc439): an incomplete or error response is never a success and
+    never settles below the floor: at least the worst case, and at least what its readable usage proves. Table-driven
+    over the shapes the transport can produce."""
+
+    BODY = GPT14_ReviewOfC2554df.BODY
+    PRICE5 = GPT14_ReviewOfC2554df.PRICE5
+    _chat = GPT18_ReviewOfBccc39a._chat
+    USAGE = {"none": None,
+             "low": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.001},     # proves $0.001, below the worst
+             "high": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 7.0}}      # proves $7, above the worst
+    PROOF = {"none": 0, "low": 1_000, "high": 7_000_000}
+
+    @staticmethod
+    def _doc(usage):
+        d = {"id": "g", "model": MODEL, "provider": "xAI",
+             "choices": [{"message": {"content": "partial content"}, "finish_reason": "stop"}]}
+        if usage is not None:
+            d = {"usage": usage, **d}  # usage first, so a cut after it leaves it complete
+        return json.dumps(d).encode()
+
+    def _opener(self, status, pieces, end_error, open_error):
+        class Resp:
+            def __init__(self):
+                self.status, self.length, self._p = status, None, list(pieces)
+
+            def read1(self, n):
+                if self._p:
+                    return self._p.pop(0)
+                if end_error is not None:
+                    raise end_error
+                return b""
+
+            def read(self, n=-1):
+                raise AssertionError("read1 is used")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class Opener:
+            def open(self, req, timeout=None):
+                if open_error is not None:
+                    raise open_error() if callable(open_error) else open_error
+                return Resp()
+        return Opener
+
+    def _http_error(self, code, body, cut):
+        import email.message
+
+        class Fp:
+            def __init__(self):
+                self.done = False
+
+            def read(self, n=-1):
+                if cut is not None:
+                    raise cut(body)
+                if self.done:
+                    return b""
+                self.done = True
+                return body
+
+            def close(self):
+                pass
+        return lambda: urllib.error.HTTPError("https://x", code, "err", email.message.Message(), Fp())
+
+    def _cases(self):
+        IR = http.client.IncompleteRead
+        for u in ("none", "low", "high"):
+            doc = self._doc(self.USAGE[u])
+            cut_after_usage = doc[:doc.index(b'"id"')] if u != "none" else doc[:10]
+            cut_inside_usage = doc[:20]
+            yield f"200 truncated json, usage {u}", 200, [doc[:-5]], None, None, u
+            yield f"200 invalid json after usage, usage {u}", 200, [cut_after_usage + b'nonsense}'], None, None, u
+            yield f"200 IncompleteRead after usage, usage {u}", 200, [cut_after_usage], IR(b""), None, u
+            yield f"200 IncompleteRead inside usage, usage {u}", 200, [cut_inside_usage], IR(b""), None, "none"
+            yield f"200 ValueError while reading, usage {u}", 200, [cut_after_usage], ValueError("x"), None, u
+            yield f"200 OSError while reading, usage {u}", 200, [cut_after_usage], OSError(104, "reset"), None, u
+            yield f"200 timeout while reading, usage {u}", 200, [cut_after_usage], TimeoutError("t"), None, u
+            yield f"203 complete reply, usage {u}", 203, [doc], None, None, u
+            for code in (400, 402, 429, 500, 502):
+                yield f"HTTP {code} with body, usage {u}", None, None, None, self._http_error(code, doc, None), u
+            yield f"HTTP 502 body cut after usage, usage {u}", None, None, None, \
+                self._http_error(502, cut_after_usage, lambda b: IR(b)), u
+        yield "HTTP 500 without a body", None, None, None, self._http_error(500, b"", None), "none"
+        yield "HTTP 502 body read fails at once", None, None, None, \
+            self._http_error(502, b"", lambda b: ValueError("x")), "none"
+        yield "IncompleteRead at the status line", None, None, None, lambda: IR(b""), "none"
+        yield "bad status line", None, None, None, lambda: http.client.BadStatusLine("HTTP/9"), "none"
+        yield "disconnected in the headers", None, None, None, \
+            lambda: http.client.RemoteDisconnected("closed"), "none"
+        yield "reset before the reply", None, None, None, lambda: ConnectionResetError(104, "reset"), "none"
+        yield "an unexpected exception in the transport", None, None, None, lambda: RuntimeError("x"), "none"
+
+    def test_no_incomplete_or_error_reply_is_success_or_settles_below_the_floor(self):
+        n = 0
+        for i, (name, status, pieces, end_error, open_error, proof) in enumerate(self._cases()):
+            with self.subTest(name):
+                self.use_state_root(self.dir / f"inv-{i}")
+                OR = load("openrouter.py")
+                OR.OPENER_FACTORY = self._opener(status, pieces or [], end_error, open_error)
+                r = self._chat(OR)
+                n += 1
+                self.assertFalse(r["identity-ok"], "an incomplete or error reply counted as success")
+                self.assertTrue(r["status"] != 200 or r["response"] is None, "a 200 non-reply was kept")
+                self.assertTrue(r["settled"])
+                self.assertGreaterEqual(r["cost-micro"], r["worst-case-micro"], "settled below the worst case")
+                self.assertGreaterEqual(r["cost-micro"], self.PROOF[proof], "settled below its proven usage")
+                self.assertEqual(r["cost-micro"], OR.spent_micro(self.spend))
+        self.assertEqual(n, 49)  # every shape above ran
 
 
 if __name__ == "__main__":
