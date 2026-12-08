@@ -4482,6 +4482,10 @@ class Invariant_NoFailedReplyIsSuccessOrUnderbilled(Base):
             d["error"] = {"code": 502, "message": "upstream provider error"}
         elif error_at == "choice":
             d["choices"][0]["error"] = {"code": 502, "message": "upstream provider error"}
+        elif error_at == "finish-first":  # OpenRouter's normalised finish_reason "error", no error object (#188 on 2bae03c)
+            d["choices"][0]["finish_reason"] = "error"
+        elif error_at == "finish-later":
+            d["choices"].append({"message": {"content": "partial"}, "finish_reason": "error"})
         if usage is not None:
             d = {"usage": usage, **d}  # usage first, so a cut after it leaves it complete
         return json.dumps(d).encode()
@@ -4567,6 +4571,10 @@ class Invariant_NoFailedReplyIsSuccessOrUnderbilled(Base):
                 yield f"200 provider error on {where}, usage {u}", 200, [self._doc(self.USAGE[u], where)], None, None, u
             yield f"200 provider error on {where}, another model, usage low", 200, \
                 [self._doc(self.USAGE["low"], where, model="other-model")], None, None, "low"
+        # finish_reason "error" without an error object, on the first choice or a later one (#188 on 2bae03c)
+        for where in ("finish-first", "finish-later"):
+            for u in ("low", "exact", "high"):
+                yield f"200 provider error as {where}, usage {u}", 200, [self._doc(self.USAGE[u], where)], None, None, u
 
     record = GPT11_ReviewOf7d7e519.record
     attempt = GPT11_ReviewOf7d7e519.attempt
@@ -4615,7 +4623,7 @@ class Invariant_NoFailedReplyIsSuccessOrUnderbilled(Base):
                 rc, published, out = self._verdict(i, r)
                 self.assertNotEqual(rc, 0, f"dispatch reported a success: {out}")
                 self.assertFalse(published, f"a content file was published: {out}")
-        self.assertEqual(n, 57)  # every shape above ran
+        self.assertEqual(n, 63)  # every shape above ran
 
 
 class Coord24_IntegrationOf49553a3(Base):
@@ -4714,6 +4722,23 @@ class GPT24_ReviewOf6060cfb(Base):
                 self.assertIs(D.reply_error(shape), OR.provider_error(shape))
         self.assertTrue(OR.provider_error(dict(ok, error={})))
         self.assertFalse(OR.provider_error(ok))
+
+    def test_f1_finish_reason_error_is_a_provider_error_and_other_finishes_are_not(self):
+        # #188 on 2bae03c: finish_reason "error" (OpenRouter's normalised value) with no error object settled at its
+        # usage (70 against 12,750); content_filter and length stay not-a-success, settled by usage
+        OR = load("openrouter.py")
+        one = lambda f: {"choices": [{"message": {"content": "x"}, "finish_reason": f}]}
+        self.assertTrue(OR.provider_error(one("error")))
+        self.assertTrue(OR.choice_error({"choices": [one("stop")["choices"][0], one("error")["choices"][0]]}))
+        for f in ("stop", "length", "content_filter", "tool_calls", None):
+            self.assertFalse(OR.provider_error(one(f)), f)
+        self.use_state_root(self.dir / "f1-finish")
+        doc = reply(usage={"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.00007})
+        doc["choices"][0]["finish_reason"] = "error"
+        OR.OPENER_FACTORY = Recorder(payload=doc).factory
+        r = self._chat(OR)
+        self.assertTrue(r["identity-ok"])
+        self.assertEqual(r["cost-micro"], r["worst-case-micro"], "settled at the low usage")
 
     def test_f1_a_provider_error_with_low_complete_usage_settles_at_the_worst_case(self):
         for where in ("top", "choice"):

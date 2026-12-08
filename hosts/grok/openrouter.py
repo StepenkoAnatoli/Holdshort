@@ -933,11 +933,19 @@ def _proven_cost(parsed: dict, price: dict):
     return computed, "tokens x bound price (usage.cost was lower)", complete
 
 
+PROVIDER_ERROR_FINISH = "error"  # OpenRouter's normalised finish_reason for a provider failure
+
+
 def choice_error(reply) -> bool:
-    """True when any choice of the reply carries an "error" that is not null, even an empty one. OpenRouter reports a
-    provider failure inside a 200 reply this way, next to partial content (the coordinator on 5ae13ae)."""
+    """True when any choice of the reply carries an "error" that is not null, even an empty one, or finishes with
+    finish_reason "error" (OpenRouter's normalised value for a provider failure, with or without an error object;
+    #188 on 2bae03c). OpenRouter reports a provider failure inside a 200 reply this way, next to partial content (the
+    coordinator on 5ae13ae). Other finishes that are not "stop" ("length", "content_filter") are not provider errors:
+    never a success, but settled by their usage."""
     choices = reply.get("choices") if isinstance(reply, dict) else None
-    return isinstance(choices, list) and any(isinstance(c, dict) and c.get("error") is not None for c in choices)
+    return isinstance(choices, list) and any(
+        isinstance(c, dict) and (c.get("error") is not None or c.get("finish_reason") == PROVIDER_ERROR_FINISH)
+        for c in choices)
 
 
 def provider_error(reply) -> bool:

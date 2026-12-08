@@ -144,9 +144,12 @@ opt-in OpenRouter real mode described below.
     `RecheckRefused`) leaves the transport's public functions through one
     boundary that normalises its whole message, keeping both ends. An HTTP
     error body cut short keeps its billing evidence too. A 200 reply that
-    carries a provider error (at the top level or on a choice) settles at no
-    less than the worst case, whatever its usage says: settlement and the
-    dispatch verdict use the same predicate (`provider_error()`). Token costs,
+    carries a provider error (an error object at the top level or on a
+    choice, or a choice with `finish_reason: "error"`) settles at no less than
+    the worst case, whatever its usage says: settlement and the dispatch
+    verdict use the same predicate (`provider_error()`). Other finishes that
+    are not `"stop"` (`"length"`, `"content_filter"`) are not provider errors:
+    never a success, settled by their usage. Token costs,
     the per-request fee and the worst-case reservation are computed exactly
     (integers and fractions) and rounded up, and `max_tokens_within()` returns
     exactly the largest `max_tokens` whose worst case fits; only a short string `id`, `model` and
