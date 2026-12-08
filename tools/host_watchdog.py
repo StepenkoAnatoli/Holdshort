@@ -335,10 +335,12 @@ def state_write_problem(path: Path) -> str | None:
     check before they commit to a run (hosts/grok/dispatch.py supervisor_problem): the supervisor saves its state (the
     in_flight mark) before every launch, so a failure there comes after whatever the dispatcher committed.
 
-    save_state creates a new sibling (_new_sibling), writes and flushes it, renames it over the state and, on POSIX,
-    flushes the directory. Checked here, with the same function where one exists: the directory exists; the state is
-    not a directory (the rename would fail); in a sticky directory (POSIX, not root) the caller owns the directory or
-    the state (the rename needs one of them); a new sibling is created as save_state creates it, flushed and removed;
+    save_state creates a new sibling (_new_sibling), writes it, narrows its mode to the state's (_narrow_to), flushes
+    it, renames it over the state and, on POSIX, flushes the directory. Checked here, with the same function where one
+    exists: the directory exists; the state is not a directory (the rename would fail); in a sticky directory (POSIX,
+    not root) the caller owns the directory or the state (the rename needs one of them); a new sibling is created as
+    save_state creates it, narrowed as save_state narrows it (GPT on 26570ad, 4: fchmod can be denied), flushed and
+    removed;
     and, on POSIX, the directory is opened and flushed (GPT on d081534, F2: a filesystem can refuse a directory
     fsync although the directory opens; an fsync changes no content). Like save_state, the check opens no file that
     already exists, so nothing at any path can block it or be written through. Not checked: the rename itself
@@ -363,9 +365,14 @@ def state_write_problem(path: Path) -> str | None:
         return f"a new file cannot be created beside {path} ({e.strerror or e})"
     unflushed = None
     try:
-        os.fsync(fd)
+        _narrow_to(fd, path)  # as save_state narrows its sibling to the state's mode (GPT on 26570ad, 4)
     except OSError as e:
-        unflushed = f"a new file beside {path} cannot be flushed ({e.strerror or e})"
+        unflushed = f"a new file beside {path} cannot be given the state's mode ({e.strerror or e})"
+    else:
+        try:
+            os.fsync(fd)
+        except OSError as e:
+            unflushed = f"a new file beside {path} cannot be flushed ({e.strerror or e})"
     finally:
         os.close(fd)
     try:

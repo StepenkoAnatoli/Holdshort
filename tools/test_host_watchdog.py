@@ -1111,5 +1111,27 @@ class SupervisorPreflight(unittest.TestCase):
             self.assertEqual(wd._TaskLock(s).acquire(), wd._TaskLock.FAILED)
 
 
+    @unittest.skipIf(__import__("os").name == "nt", "POSIX modes")
+    def test_state_write_problem_narrows_its_sibling_as_save_state_does(self):
+        # GPT on 26570ad, 4: a 0400 state needs fchmod on the new sibling (the save keeps the mode); where fchmod is
+        # denied the preflight passed and the real save failed, after the dispatch had reserved the decision
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            wd.save_state(s, self.STATE)
+            os.chmod(s, 0o400)
+
+            def deny(fd, mode):
+                raise PermissionError(1, "Operation not permitted")
+            with patch.object(wd.os, "fchmod", deny):
+                problem = wd.state_write_problem(s)
+                with self.assertRaises(OSError):
+                    wd.save_state(s, self.STATE)
+            self.assertIsNotNone(problem)
+            self.assertIn("mode", problem)
+            self.assertIsNone(wd.state_write_problem(s))  # control: the same file, fchmod allowed
+            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["state.json"])  # no sibling left
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
