@@ -2945,17 +2945,19 @@ class GroupIdReuse(unittest.TestCase):
         # B3's case asks waitid with P_ALL first in a child (ask_in_child). Here its fork, waits and kill are the
         # test's own, and its clock is moved by its sleeps: no process is made. Every outcome ends within the limit
         # and the limit after SIGKILL, no wait blocks, and a refused kill or a child not seen to end is reported, not
-        # raised (GPT's forty-first review: a refused kill ended the case, and the wait after SIGKILL had no bound)
+        # raised (GPT's forty-first review: a refused kill ended the case, and the wait after SIGKILL had no bound).
+        # Nor does it end early: the child is given the whole limit, and the limit after SIGKILL, before it is killed
+        # or reported; deadlines taken as already past passed upper bounds alone (GPT's forty-second review)
         import types
 
-        def ask(answer, kill_refused=False, dies=True):  # (why, the clock at the end, the kills sent)
+        def ask(answer, kill_refused=False, dies=True, answer_at=0):  # (why, the clock at the end, the kills sent)
             now, kills = [0.0], []
 
             def waitpid(pid, flags):
                 self.assertEqual((pid, flags), (42, os.WNOHANG), "a wait that blocks, or not the asker's")
                 if kills:
                     return (42, signal.SIGKILL) if dies else (0, 0)
-                return answer
+                return answer if now[0] >= answer_at else (0, 0)
 
             def kill(pid, sig):
                 if kill_refused:
@@ -2968,6 +2970,9 @@ class GroupIdReuse(unittest.TestCase):
             why = self.reuse_def("ask_in_child", {"os": fake_os, "time": clock, "signal": signal})()
             return why, now[0], kills
         self.assertEqual(ask((42, 0)), (None, 0.0, []))  # returned at once, as a real kernel's answer does
+        why, at, kills = ask((42, 0), answer_at=3)  # returned after 3 s: within the limit, so not killed
+        self.assertEqual((why, kills), (None, []))
+        self.assertTrue(3 <= at < 3.1, at)
         why, _, _ = ask((42, int(signal.SIGSYS)))  # ended by SIGSYS (a policy that traps the call)
         self.assertIn(f"ended the child that asked it by signal {int(signal.SIGSYS)}", why)
         why, _, kills = ask((42, 3 << 8))  # it could not close a standard descriptor, so it did not ask (status 3)
@@ -2977,13 +2982,13 @@ class GroupIdReuse(unittest.TestCase):
         self.assertIn("did not return in 5 s", why)
         self.assertNotIn("may run on", why)
         self.assertEqual(kills, [(42, signal.SIGKILL)])
-        self.assertLess(at, 10.1)
+        self.assertTrue(5 <= at < 5.1, at)  # killed at the limit, and seen to end at once
         why, at, kills = ask((0, 0), kill_refused=True)
         self.assertIn("and the kill of that child was refused (PermissionError", why)
-        self.assertLess(at, 5.1)
+        self.assertTrue(5 <= at < 5.1, at)
         why, at, kills = ask((0, 0), dies=False)  # SIGKILL sent, the child not seen to end
         self.assertIn("not seen to end within 5 s of SIGKILL: it may run on", why)
-        self.assertLess(at, 10.1)
+        self.assertTrue(10 <= at < 10.1, at)
 
     @unittest.skipUnless(LINUX, "B3's case asks waitid on Linux")
     def test_b3_preflight_reaps_up_to_100_ended_children(self):
