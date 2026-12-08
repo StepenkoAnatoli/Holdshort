@@ -503,6 +503,16 @@ After the break test of #179 at 652c581 (its contract probes on that delta; test
     paths (2.3 MB of mountinfo) stopped it with "no end of file within 64 MiB" (H2; GPT's thirty-eighth review)
   - read_all and live_members have focused tests of their own: to a read of 0 bytes, with a bound in bytes; no
     retry past the scans' deadline (GPT's thirty-eighth review)
+
+After the break test of #179 at 29e724b (its contract probes on that delta; test code only):
+  - B3's case also requires the kernel's answer that it has no child (waitid with P_ALL) before the cleanup it
+    checks, which shows an empty tree only on that answer: an outer policy that refused waitid with P_ALL ended the
+    case with _has_children's PermissionError, and B3 failed "1 != 0"; one that answered it with 0 made the cleanup
+    report "failed" (H2). Without a subreaper, the skip quotes host_execution's own reason as its (H4)
+  - the focused tests also check read_all's bound (64 MiB read whole, one byte more EFBIG) and a first open that
+    fails past the deadline (no second listing): a bound in reads, none or a larger one, and that branch deleted or
+    made to take the record as gone, all passed them (H1, H3; GPT's thirty-ninth review)
+  - the docstring of run_bounded counts a subreaper made before the child among what bounds the setsid limit (H5)
 """
 from __future__ import annotations
 
