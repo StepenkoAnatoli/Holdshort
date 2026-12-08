@@ -105,6 +105,13 @@ def live_profile_dates(policy: dict, today: datetime.date) -> None:
                    "expires": (today + datetime.timedelta(days=20)).isoformat()})
 
 
+def write_record(path, text: str, **kw) -> None:
+    """A real-mode record as the sending child writes it: a private regular file (0600), which report_real reads
+    within its bound (the coordinator on 49553a3)."""
+    Path(path).write_text(text, **kw)
+    os.chmod(path, 0o600)
+
+
 class FakeResp:
     def __init__(self, status, payload):
         self.status, self._data = status, json.dumps(payload).encode()
@@ -666,7 +673,7 @@ class F12_IncompleteReply(Base):
                     doc = reply()
                     doc["choices"][0]["finish_reason"] = finish
                     resp = st / f"r-{finish}-{rc}.json"
-                    resp.write_text(json.dumps(dict(base, response=doc)))
+                    write_record(resp, json.dumps(dict(base, response=doc)))
                     buf = io.StringIO()
                     with contextlib.redirect_stdout(buf):
                         got = D.report_real(SimpleNamespace(state_dir=st), rc, resp)
@@ -696,7 +703,7 @@ class F12_IncompleteReply(Base):
                 for f in st.glob("response-content*"):
                     f.unlink()
                 resp = st / "r.json"
-                resp.write_text(json.dumps(dict(base, response={"choices": choices})))
+                write_record(resp, json.dumps(dict(base, response={"choices": choices})))
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
                     got = D.report_real(SimpleNamespace(state_dir=st), 0, resp)
@@ -704,7 +711,7 @@ class F12_IncompleteReply(Base):
                 self.assertFalse((st / "response-content.txt").exists())
                 self.assertTrue((st / "response-content.UNVERIFIED.txt").exists())
         resp = st / "r.json"
-        resp.write_text(json.dumps(dict(base, response={"choices": [{"finish_reason": "stop",
+        write_record(resp, json.dumps(dict(base, response={"choices": [{"finish_reason": "stop",
                                                                       "message": {"content": ""}}]})))
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(D.report_real(SimpleNamespace(state_dir=st), 0, resp), 0, "control: an empty string is content")
@@ -727,7 +734,7 @@ class F12_IncompleteReply(Base):
                 for f in st.glob("response-content*"):
                     f.unlink()
                 resp = st / "r.json"
-                resp.write_text(json.dumps(dict(base, response=shape)))
+                write_record(resp, json.dumps(dict(base, response=shape)))
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
                     got = D.report_real(SimpleNamespace(state_dir=st), 0, resp)
@@ -1339,7 +1346,7 @@ class BT187_BreakTestOf4addb7d(Base):
         state.mkdir()
         (state / "response-content.txt").symlink_to(target)
         resp = self.dir / "response.json"
-        resp.write_text(json.dumps({"status": 200, "identity-ok": True, "response": reply(), "model-reported": MODEL,
+        write_record(resp, json.dumps({"status": 200, "identity-ok": True, "response": reply(), "model-reported": MODEL,
                                     "provider-reported": "xAI", "prompt-tokens": 1, "completion-tokens": 1,
                                     "reasoning-tokens": None, "cost-usd": 0.0, "cost-source": "t", "settled": True}),
                                    encoding="utf-8")
@@ -1564,7 +1571,7 @@ class BT187_BreakTestOfBfc09fa(Base):
         state.mkdir()
         resp = self.dir / "response.json"
         doc = reply(content="x\ud800y")
-        resp.write_text(json.dumps({"status": 200, "identity-ok": True, "response": doc, "model-reported": MODEL,
+        write_record(resp, json.dumps({"status": 200, "identity-ok": True, "response": doc, "model-reported": MODEL,
                                     "provider-reported": "xAI", "prompt-tokens": 1, "completion-tokens": 1,
                                     "reasoning-tokens": None, "cost-usd": 0.0, "cost-source": "t", "settled": True}),
                                    encoding="utf-8")
@@ -1619,7 +1626,7 @@ class BT_BreakTestOf3d215f8(Base):
         for finish, want in (("length", 7), ("stop", 0)):
             with self.subTest(finish=finish):
                 resp = st / f"r-{finish}.json"
-                resp.write_text(json.dumps(dict(self.RECORD, response={"choices": [
+                write_record(resp, json.dumps(dict(self.RECORD, response={"choices": [
                     {"finish_reason": finish, "message": {"content": "cut \ud800"}}]})))
                 with contextlib.redirect_stdout(io.StringIO()) as buf:
                     self.assertEqual(D.report_real(SimpleNamespace(state_dir=st), 0, resp), want)
@@ -1961,7 +1968,7 @@ class GPT8_ReviewOf2dcf97f(Base):
         for name, rec in cases.items():
             with self.subTest(name):
                 resp = st / "r.json"
-                resp.write_text(json.dumps(rec))
+                write_record(resp, json.dumps(rec))
                 with contextlib.redirect_stdout(io.StringIO()) as buf:
                     got = D.report_real(SimpleNamespace(state_dir=st), 0, resp)
                 self.assertEqual(got, D.NO_RECORD_RC, buf.getvalue())
@@ -1971,7 +1978,7 @@ class GPT8_ReviewOf2dcf97f(Base):
         for name, rec in (("full", self.FULL), ("transport error", dict(self.FULL, status=None, response=None,
                                                                          error="URLError: x", **{"identity-ok": False}))):
             with self.subTest(control=name):
-                resp.write_text(json.dumps(rec))
+                write_record(resp, json.dumps(rec))
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(D.report_real(SimpleNamespace(state_dir=st), 0, resp), 0 if name == "full" else 5)
 
@@ -2074,7 +2081,7 @@ class GPT9_ReviewOfF99624a(Base):
         st = self.dir / "strec"
         st.mkdir(exist_ok=True)
         resp = st / "r.json"
-        resp.write_text(json.dumps(rec, allow_nan=True))
+        write_record(resp, json.dumps(rec, allow_nan=True))
         with contextlib.redirect_stdout(io.StringIO()) as buf:
             got = D.report_real(SimpleNamespace(state_dir=st), 0, resp)
         return got, buf.getvalue(), (st / "response-content.txt").exists(), D
@@ -2102,7 +2109,7 @@ class GPT9_ReviewOfF99624a(Base):
         st = self.dir / "deep"
         st.mkdir()
         resp = st / "r.json"
-        resp.write_text("[" * 100000 + "]" * 100000)
+        write_record(resp, "[" * 100000 + "]" * 100000)
         with contextlib.redirect_stdout(io.StringIO()) as buf:
             self.assertEqual(D.report_real(SimpleNamespace(state_dir=st), 0, resp), D.NO_RECORD_RC)
         self.assertNotIn("Traceback", buf.getvalue())
@@ -2457,7 +2464,7 @@ class GPT11_ReviewOf7d7e519(Base):
     def attempt(self, st, name, rec):
         priv = st / f"dispatch-{name * 32}"
         priv.mkdir(mode=0o700, parents=True)
-        (priv / "response.json").write_text(json.dumps(rec))
+        write_record(priv / "response.json", json.dumps(rec))
         (priv / "auth.json").write_text(json.dumps({"nonce": name * 32, "decision-sha256": name * 64}))
         return priv / "response.json"
 
@@ -3141,7 +3148,7 @@ class GPT13_ReviewOf849d164(Base):
 
     def _resp_file(self, doc):
         resp = self.dir / "response.json"
-        resp.write_text(json.dumps({"status": 200, "identity-ok": True, "settled": True, "response": doc,
+        write_record(resp, json.dumps({"status": 200, "identity-ok": True, "settled": True, "response": doc,
                                     "model-reported": MODEL, "provider-reported": "xAI", "prompt-tokens": 1,
                                     "completion-tokens": 1, "reasoning-tokens": None, "cost-usd": 0.0,
                                     "cost-source": "t"}), encoding="utf-8")
@@ -3265,7 +3272,7 @@ class GPT13_ReviewOf849d164(Base):
                 priv.mkdir(mode=0o700, parents=True)
                 (priv / "auth.json").write_text("{}")
                 resp = priv / "response.json"
-                resp.write_text(self._resp_file(reply()).read_text())
+                write_record(resp, self._resp_file(reply()).read_text())
                 setattr(fake_os, attr, value)
                 D.os = fake_os
                 buf = io.StringIO()
@@ -4532,6 +4539,78 @@ class Invariant_NoFailedReplyIsSuccessOrUnderbilled(Base):
                 self.assertGreaterEqual(r["cost-micro"], self.PROOF[proof], "settled below its proven usage")
                 self.assertEqual(r["cost-micro"], OR.spent_micro(self.spend))
         self.assertEqual(n, 49)  # every shape above ran
+
+
+class Coord24_IntegrationOf49553a3(Base):
+    """The coordinator on 49553a3: the merge of #185's d081534 left issue() running twice (one authorization per
+    dispatch is now pinned by a test); the real-mode record was read without a bound."""
+
+    BODY = GPT14_ReviewOfC2554df.BODY
+    record = GPT11_ReviewOf7d7e519.record
+    attempt = GPT11_ReviewOf7d7e519.attempt
+    brief_file = GPT11_ReviewOf7d7e519.brief_file
+    dec = GPT11_ReviewOf7d7e519.dec
+
+    def test_one_dispatch_issues_exactly_one_authorization(self):
+        bp, pp, dp, _ = self.decided()
+        rc, rec, _, _ = self.dispatch(bp, pp, dp)
+        self.assertEqual((rc, len(rec.calls)), (0, 1), self.out)
+        lines = self.used.with_name(self.used.name + ".auth").read_text().split("\n")
+        self.assertEqual(sum(1 for line in lines if line.startswith("issued ")), 1, "issue() ran more than once")
+        self.assertEqual(sum(1 for line in lines if line.startswith("consumed ")), 1)
+        self.assertEqual(len(list((self.dir / "state").glob("dispatch-*"))), 1, "more than one hand-off directory")
+
+    def test_a_real_record_over_its_bound_is_no_record_not_read(self):
+        D = load("dispatch.py")
+        D.REAL_RECORD_MAX_BYTES = 4096
+        st = self.dir / "big"
+        resp = self.attempt(st, "b", self.record("=== FILE: txncli/a.py ===\na = 1\n=== END FILE ==="))
+        resp.write_bytes(resp.read_bytes() + b" " * 8192)  # valid JSON, over the bound
+        dec, _ = self.dec("b")
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+        self.assertEqual(rc, D.NO_RECORD_RC, buf.getvalue())
+        self.assertIn("see the spend ledger", buf.getvalue())
+        self.assertFalse((resp.parent / "reply.txt").exists())
+
+    def test_a_real_record_that_is_not_a_private_regular_file_is_no_record(self):
+        D = load("dispatch.py")
+        st = self.dir / "fifo"
+        resp = self.attempt(st, "c", self.record("x"))
+        resp.unlink()
+        os.mkfifo(resp, 0o600)
+        dec, _ = self.dec("c")
+        out = {}
+
+        def run():
+            with contextlib.redirect_stdout(io.StringIO()):
+                out["rc"] = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        th.join(5)
+        if th.is_alive():
+            fd = os.open(resp, os.O_WRONLY | os.O_NONBLOCK)
+            os.close(fd)
+            th.join(5)
+            self.fail("report_real blocked reading a FIFO record")
+        self.assertEqual(out["rc"], D.NO_RECORD_RC)
+
+    def test_the_child_never_writes_a_record_over_the_bound(self):
+        D = load("dispatch.py")
+        D.REAL_RECORD_MAX_BYTES = 4096
+        r = dict(self.record("y" * 20000), error=None)
+        data = D._real_record_bytes(r)
+        self.assertLessEqual(len(data), 4096)
+        kept = json.loads(data)
+        self.assertIsNone(kept["response"])  # the reply is dropped, never cut
+        self.assertIn("too large", kept["error"])
+        self.assertEqual((kept["cost-micro"], kept["settled"]), (r["cost-micro"], r["settled"]))
+        small = dict(self.record("z"), error=None)
+        self.assertEqual(json.loads(D._real_record_bytes(small)), small)  # a record within the bound is unchanged
+
+    def test_the_bound_holds_any_reply_the_transport_keeps(self):
+        D, OR = load("dispatch.py"), load("openrouter.py")
+        self.assertGreaterEqual(D.REAL_RECORD_MAX_BYTES, 6 * OR.MAX_REPLY_BYTES)
 
 
 if __name__ == "__main__":

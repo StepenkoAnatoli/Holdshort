@@ -110,6 +110,11 @@ HEX64 = re.compile(r"[0-9a-f]{64}")
 ISSUED_LINE_BYTES = len("issued ") + 32 + 1 + 64 + 1 + 64 + 1  # nonce, decision hash, auth hash, newline
 CONSUMED_LINE_BYTES = len("consumed ") + 32 + 1
 RESPONSE_MAX_BYTES = 1024 * 1024
+# A real-mode record holds a reply of up to openrouter.MAX_REPLY_BYTES (16 MiB) re-encoded with ensure_ascii: a raw
+# non-ASCII character at most triples (UTF-8 2-4 bytes to a 6- or 12-byte escape) and a number such as 1e15 at most
+# grows 4.5 times ("1000000000000000.0"); 6 times plus 1 MiB of record fields holds any reply the transport keeps. The
+# child never writes more (_real_record_bytes) and the parent never reads more (the coordinator on 49553a3)
+REAL_RECORD_MAX_BYTES = 6 * 16 * 1024 * 1024 + 1024 * 1024
 REFUSAL_REASON_MAX = 4096
 REFUSAL_MAX_BYTES = 64 * 1024
 
@@ -1134,7 +1139,7 @@ def send_child(argv) -> int:
         except OR.BudgetError as exc:
             _write_private(response, json.dumps({"refused": str(exc)}).encode())
             return 0  # recorded: the parent reports the budget refusal
-        _write_private(response, json.dumps(r).encode())
+        _write_private(response, _real_record_bytes(r))
         return 0  # recorded: the parent judges the reply (identity, finish, settlement) from the record
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
@@ -1151,6 +1156,17 @@ def send_child(argv) -> int:
         return 0
     _write_private(response, data)
     return 0  # recorded: the parent judges the reply (model, finish, mock flag) from the record
+
+
+def _real_record_bytes(r: dict) -> bytes:
+    """The child's real-mode record, within REAL_RECORD_MAX_BYTES: a record that would be larger keeps every field
+    but the reply, which is dropped whole (never cut) and named in the error, so the parent reports the settled call
+    as not a success instead of reading an unbounded file (the coordinator on 49553a3)."""
+    data = json.dumps(r).encode()
+    if len(data) <= REAL_RECORD_MAX_BYTES:
+        return data
+    note = f"the reply was too large to record ({len(data)} bytes over the {REAL_RECORD_MAX_BYTES}-byte bound)"
+    return json.dumps({**r, "response": None, "error": f"{r['error']}; {note}" if r.get("error") else note}).encode()
 
 
 def _console_safe() -> None:
@@ -1502,7 +1518,9 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None) -> int:
     if stuck:
         print(shown(stuck))
     try:
-        r = json.loads(response.read_text(encoding="utf-8"))
+        # bounded, a private regular file only, never blocking: a record over the bound is no record, and the call it
+        # describes stays as the spend ledger settled it (the coordinator on 49553a3)
+        r = json.loads(_read_private(response, REAL_RECORD_MAX_BYTES).decode("utf-8"))
         if not isinstance(r, dict):
             raise ValueError("response file is not a JSON object")
     except (OSError, ValueError, RecursionError) as exc:  # RecursionError: nested too deep to decode
