@@ -508,7 +508,7 @@ After the break test of #179 at 29e724b (its contract probes on that delta; test
   - B3's case also requires the kernel's answer that it has no child (waitid with P_ALL) before the cleanup it
     checks, which shows an empty tree only on that answer: an outer policy that refused waitid with P_ALL ended the
     case with _has_children's PermissionError, and B3 failed "1 != 0"; one that answered it with 0 made the cleanup
-    report "failed" (H2). Without a subreaper, the skip quotes host_execution's own reason as its (H4)
+    report "failed" (H2). Without a subreaper, the skip includes host_execution's reason (H4)
   - the focused tests also check read_all's bound (64 MiB read whole, one byte more EFBIG) and a first open that
     fails past the deadline (no second listing): a bound in reads, none or a larger one, and that branch deleted or
     made to take the record as gone, all passed them (H1, H3; GPT's thirty-ninth review)
@@ -1679,9 +1679,12 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         the next scan was empty (the break test of 71dbfc5, H2). If its pid is freed and taken by a new process
         meanwhile, that one counts too, which only keeps the session from being shown empty (fail closed).
         A descendant that left the session (setsid), which it cannot come back into, is neither reached nor seen. A PID
-        namespace or a cgroup bounds that, as would a subreaper made before the child (a descendant whose parent ends is
-        handed to it); this case becomes a subreaper only for the cleanup it checks, once its own children are reaped
-        (the break test of 29e724b, H5: it said "only a PID namespace or a cgroup").
+        namespace or a cgroup bounds that, as would a subreaper made before the child (an orphan is handed to its
+        nearest living ancestor that is a subreaper); this case becomes a subreaper only for the cleanup it checks, once
+        its own children are reaped (the break test of 29e724b, H5: it said "only a PID namespace or a cgroup").
+        A policy that answers a call CPython retries with a made-up EINTR (waitid, read: PEP 475) makes that call spin:
+        the case then ends at case()'s 120 s timeout, and B3 with an error, never a pass (the break test of 360fb6d,
+        H3). Only the cleanup's waitid with P_ALL is asked first in a child given 5 s, so there it is a skip.
 
         An empty listing shows an empty session only where /proc shows every process of this case's PID namespace:
         /proc's NSpid for this process is its own pid alone (not another namespace's /proc), the proc mount on /proc
