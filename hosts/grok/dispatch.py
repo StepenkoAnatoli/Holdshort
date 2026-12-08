@@ -376,7 +376,7 @@ def _ledger_entry(raw: bytes, path: Path) -> list[str]:
         raise OSError(f"ledger {path.name} is not valid UTF-8; refusing") from None
 
 
-def _ledger_scan(path: Path, visit=None, terminated: bool = False, fd: int | None = None) -> int:
+def _ledger_scan(path: Path, visit=None, terminated: bool = False, fd: int | None = None, exact: bool = False) -> int:
     """Read the whole ledger in chunks and call visit(parts) for each non-blank entry; return its size in bytes
     (0 if it does not exist). Nothing is kept per line, so memory is bounded by the chunk and LEDGER_LINE_MAX, not
     by the ledger (GPT on 8734a32: blank lines were kept as empty entries). A regular file only (never through a
@@ -386,7 +386,10 @@ def _ledger_scan(path: Path, visit=None, terminated: bool = False, fd: int | Non
     and the next append would join it to the new record.
     fd: a descriptor _flocked() verified and holds; the scan then reads it (from offset 0, os.pread) instead of
     opening the path, so it reads the locked file even if the path is renamed or replaced meanwhile (GPT on
-    8a875d0). Without fd (verify()'s advisory check, outside the lock) the path is opened and read."""
+    8a875d0). Without fd (verify()'s advisory check, outside the lock) the path is opened and read.
+    exact=True (the pair's strict read, _read_pair) also refuses any line that is not exactly a record as this
+    dispatcher writes it, its fields joined by single spaces: a blank line, spaces around or inside, a carriage return
+    (GPT on cf46401, 8: blank lines were skipped before the validators saw them, so an extra one was admitted)."""
     own = fd is None
     if own:
         try:
@@ -397,6 +400,8 @@ def _ledger_scan(path: Path, visit=None, terminated: bool = False, fd: int | Non
 
     def entry(raw: bytes) -> None:
         parts = _ledger_entry(raw, path)
+        if exact and (not parts or raw != " ".join(parts).encode("utf-8")):
+            raise OSError(f"ledger {path.name} has a line this dispatcher did not write: {raw[:80]!r}; refusing")
         if parts and visit is not None:
             visit(parts)
     try:
@@ -422,7 +427,8 @@ def _ledger_scan(path: Path, visit=None, terminated: bool = False, fd: int | Non
                 raise OSError(f"ledger {path.name} has a line longer than {LEDGER_LINE_MAX} bytes; refusing")
         if terminated and pending:
             raise OSError(f"ledger {path.name} ends without a newline (an interrupted write?); refusing")
-        entry(pending)
+        if pending:  # the end of the file is not a line of its own
+            entry(pending)
     finally:
         if own:
             os.close(fd)
@@ -512,8 +518,8 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
             raise OSError(f"ledger {path.name} has a record this dispatcher did not write (or wrote twice): "
                           f"{' '.join(parts)[:80]!r}; refusing")
         reserved.add(parts[0])
-    auth_size = _ledger_scan(auth_path, auth_entry, terminated=True, fd=auth_fd)
-    ledger_size = _ledger_scan(path, ledger_entry, terminated=True, fd=ledger_fd)
+    auth_size = _ledger_scan(auth_path, auth_entry, terminated=True, fd=auth_fd, exact=True)
+    ledger_size = _ledger_scan(path, ledger_entry, terminated=True, fd=ledger_fd, exact=True)
     if not ledger_size and not auth_size:
         return None
     if not lgen or not agen:

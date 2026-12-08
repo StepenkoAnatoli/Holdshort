@@ -2774,7 +2774,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 class GPTReview7da420c(OwnerDecisions46fa979):
     """GPT's reviews of 7da420c (Convos #71: q1, q2), d081534 (Convos #73: q3, q4), 1d5ac28 (Convos #75:
     q5-q7), a723774 (Convos #77: q8, q9), 26570ad (Convos #79: q10-q14;
-    q15 pins the owner's decision on its Windows findings) and cf46401 (Convos #84: q10 restated, q16-q18)."""
+    q15 pins the owner's decision on its Windows findings) and cf46401 (Convos #84: q10 restated, q16-q19)."""
 
     def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
         self.assertFalse(t.is_alive())
@@ -3311,6 +3311,34 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             with self.assertRaisesRegex(OSError, "Input/output error"):
                 D._reserve(ledger, "a" * 64)
         self.assertEqual(len(closed), 2)  # both descriptors closed, and the failed one never again
+
+    def test_q19_ledger_lines_are_exactly_the_records_written(self):
+        # GPT on cf46401, 8: the scanner skipped blank lines before the strict validators saw them, so an extra blank
+        # line was admitted; the dispatcher writes one record per line, exactly, and never a blank one
+        import os
+        D = _load(DISPATCH, "grok_dispatch_gpt_cf4_q19")
+        h1 = "1" * 64
+        auth_ok = f"issued {'a' * 32} {h1} {'b' * 64}\n"
+        cases = {  # label: (ledger after its generation record, auth ledger after its generation record, file refused)
+            "a blank line in the ledger": (f"{h1}\n\n", auth_ok, "ledger"),
+            "a blank line in the auth ledger": (f"{h1}\n", "\n" + auth_ok, "auth"),
+            "a line of spaces": (f"{h1}\n   \n", auth_ok, "ledger"),
+            "a carriage return": (f"{h1}\r\n", auth_ok, "ledger"),
+            "two spaces inside a record": (f"{h1}\n", auth_ok.replace(" ", "  ", 1), "auth"),
+            "a leading space": (f" {h1}\n", auth_ok, "ledger"),
+        }
+        for n, (label, (primary, auth_text, which)) in enumerate(cases.items()):
+            with self.subTest(label):
+                ledger = self.dir / f"q19-{n}.txt"
+                auth = write_pair(ledger, primary, auth_text)
+                before = (ledger.read_bytes(), auth.read_bytes())
+                name = (ledger if which == "ledger" else auth).name
+                with self.assertRaisesRegex(OSError, f"ledger {name} has a line this dispatcher did not write"):
+                    D._reserve(ledger, "2" * 64)
+                self.assertEqual((ledger.read_bytes(), auth.read_bytes()), before)
+        ok = self.dir / "q19-ok.txt"  # control: the same records, exactly as written, are used
+        write_pair(ok, f"{h1}\n", auth_ok)
+        self.assertTrue(D._reserve(ok, "2" * 64))
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
