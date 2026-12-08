@@ -234,6 +234,9 @@ opt-in OpenRouter real mode described below.
         `incomplete`, indeterminate; a `-f` stop after a failure is
         `failed`;
       - a sandbox that cannot start: `not-run`;
+      - unittest in any spelling but `python3 -m unittest …` (for example
+        `-munittest`, `-I -m unittest`, `-m unittest.__main__`): `not-run`,
+        never a plain script judged on its exit code;
       - a passing log whose `host_watchdog` run did not exit 0 (an outer
         timeout, an outcome it could not establish, an escalation):
         `watchdog-failed`. The record keeps both `watchdog-exit` and

@@ -9,7 +9,8 @@ The checks run model-written code, so each runs inside the grader's bubblewrap s
 folder, the environment is cleared (no API keys or proxies), and rlimits apply. Without a
 working sandbox no check runs (each is reported NOT RUN and the exit is 1); there is no
 unsandboxed fallback (review of PR #186, finding 2).
-Only commands starting with python3 are run; anything else is reported as not run.
+Only commands starting with python3 are run; anything else is reported as not run, as is unittest in any spelling
+but `python3 -m unittest ...` (it would skip the host runner).
 
 Post-run check (gates.md Gate 3: after execution, missing or indeterminate evidence is unverified, an
 observed violation is failed; fixture S10: a worker's "tests passed" is never evidence). A PASS IS ADVISORY,
@@ -214,6 +215,35 @@ def _write_new(path: Path, text: str) -> None:
 
 def _is_unittest(argv: list[str]) -> bool:
     return argv[1:3] == ["-m", "unittest"]
+
+
+def _module_of(argv: list[str]) -> str | None:
+    """The module a python3 command line runs with -m, read as the interpreter reads its options (-munittest, -Bm
+    unittest, -I -m unittest), or None (a script, -c code, or no module)."""
+    rest = list(argv[1:])
+    while rest:
+        tok = rest.pop(0)
+        if tok == "--" or not tok.startswith("-") or tok == "-":
+            return None
+        if tok.startswith("--"):
+            continue
+        flags = tok[1:]
+        for j, ch in enumerate(flags):
+            if ch == "c":
+                return None
+            if ch in "mXW":
+                value = flags[j + 1:] or (rest.pop(0) if rest else "")
+                if ch == "m":
+                    return value
+                break
+    return None
+
+
+def _unittest_elsewise(argv: list[str]) -> bool:
+    """unittest run in any spelling but `python3 -m unittest ...`: never run as a plain script judged on its exit code,
+    which would skip the host runner (and on Python 3.10 zero tests exit 0) (break test of 1e4bd27)."""
+    module = _module_of(argv)
+    return module is not None and (module == "unittest" or module.startswith("unittest.")) and not _is_unittest(argv)
 
 
 def child(argv) -> int:
@@ -598,6 +628,10 @@ def _run(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock: int
             argv = []
         if argv[:1] != ["python3"]:
             print(f"check {i}: NOT RUN (only python3 commands are run): {c['command']}")
+            checks.append(_not_run(c))
+            continue
+        if _unittest_elsewise(argv):
+            print(f"check {i}: NOT RUN (unittest runs only as `python3 -m unittest ...`): {c['command']}")
             checks.append(_not_run(c))
             continue
         log = a.state_dir / f"check-{i}-{run_id}.log"

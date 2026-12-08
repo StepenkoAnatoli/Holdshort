@@ -27,10 +27,15 @@ import importlib.util
 import io
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -814,6 +819,54 @@ class WatchdogExit(Base):
             sys.argv, RC.HERE, RC._lock_workspace = argv, here, real_lock
             os.chdir(cwd)
         self.assertEqual(Path(seen.read_text()).resolve(), self.ws.resolve())
+
+
+class BreakTest1e4bd27(Base):
+    """Break test of 1e4bd27 (contract probes from a fresh reader): each test forces one claim's counterexample."""
+
+    PLAIN_ROUTE = ("import json, sys\nfrom pathlib import Path\nCALLS = Path({calls!r})\n"
+                   "def supervise(command, task_id, state, timeout=30, hold_fd=None):\n"
+                   "    with open(CALLS, 'a') as fh:\n"
+                   "        fh.write(json.dumps({{'hold_fd': hold_fd}}) + '\\n')\n"
+                   "    log, run = Path(command[3]), command[5]\n"
+                   "    log.write_text('$ x  (sandboxed; /work is the workspace)\\nrun: ' + run + '\\nexit 0\\n'\n"
+                   "                   'timed-out: no\\nunittest: not-applicable\\nevidence: {evidence}\\n--- stdout\\n\\n'\n"
+                   "                   '--- stderr\\n')\n"
+                   "    Path(state).write_text(json.dumps({{'history': [{{'outcome': 'success', 'exit_cleanup': 'none-left'}}]}}))\n"
+                   "    return 0\n")
+
+    def fake_host(self) -> tuple[Path, Path]:
+        fake = self.dir / f"fakehost-bt-{len(list(self.dir.glob('fakehost-bt-*')))}"
+        fake.mkdir()
+        calls = fake / "calls.jsonl"
+        (fake / "route.py").write_text(self.PLAIN_ROUTE.format(calls=str(calls), evidence=RC.EVIDENCE), encoding="utf-8")
+        (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n", encoding="utf-8")
+        return fake, calls
+
+    def main_with(self, fake: Path, *args) -> int:
+        argv, here, cwd = sys.argv, RC.HERE, os.getcwd()
+        sys.argv = ["run_checks.py", *args]
+        RC.HERE = fake
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return RC.main()
+        finally:
+            sys.argv, RC.HERE = argv, here
+            os.chdir(cwd)
+
+    def test_b1_a_unittest_spelled_another_way_is_not_run_as_a_plain_script(self):
+        # H3: only `python3 -m unittest` went through the host runner; `-munittest` and the like ran as plain scripts
+        # judged on exit 0 (and on Python 3.10, zero tests exit 0)
+        for command in ("python3 -munittest discover -s tests", "python3 -I -m unittest discover -s tests",
+                        "python3 -m unittest.__main__ discover -s tests", "python3 -Bm unittest", "python3 -Bmunittest"):
+            with self.subTest(command=command):
+                fake, calls = self.fake_host()
+                out = fake / "outcome.json"
+                code = self.main_with(fake, "--brief", str(self.brief(command)), "--state-dir", str(self.state),
+                                      "--outcome-out", str(out), "--actual-spend", "0")
+                check = json.loads(out.read_text())["evidence"]["checks"][0]
+                self.assertEqual((code, check["status"]), (1, "not-run"), check)
+                self.assertFalse(calls.exists(), "the check was launched")
 
 
 class SymlinkedTempDir(unittest.TestCase):
