@@ -45,7 +45,13 @@ the end, on every path:
    obstacle). That separates "staleness was refused" from "this token cannot
    merge anything", which is the failure mode that would make a refusal
    meaningless.
-6. Close the pull request and delete the branch.
+6. Close the pull request and delete the branch. When a create's response was
+   lost (a transport failure, or a 5xx), the object is looked up instead of
+   created again: the branch by its exact ref, deleted only while it points at
+   the base this run created it from; the pull request by head, closed only
+   when its head, base and title are this run's. Anything else at those names
+   is left in place and reported. Synthetic check runs cannot be deleted; they
+   stay on the throwaway commits, which no branch reaches once it is deleted.
 
 The probe never merges on purpose: every path stops at the merge being
 *attempted*. A 2xx from that attempt is treated as a protection regression — the
@@ -306,6 +312,10 @@ class StrictCanary:
         self.pr_url: str | None = None
         self.head: str | None = None
         self.branch_created = False
+        # Set when a create's outcome is unknown (its response was lost in
+        # transit, or a 5xx came back): cleanup then looks the object up.
+        self.branch_create_unknown: str | None = None  # the base it was created from
+        self.pr_create_unknown = False
         self.blocked = False
 
     # ---------------------------------------------------------------- plumbing
@@ -427,11 +437,18 @@ class StrictCanary:
         return tip, base
 
     def _create_branch(self, base: str) -> None:
-        status, payload = self.api.call(
-            "POST",
-            f"/repos/{self.repo}/git/refs",
-            {"ref": f"refs/heads/{self.branch}", "sha": base},
-        )
+        try:
+            status, payload = self.api.call(
+                "POST",
+                f"/repos/{self.repo}/git/refs",
+                {"ref": f"refs/heads/{self.branch}", "sha": base},
+            )
+        except TransportError:
+            # The branch may exist although no answer came back.
+            self.branch_create_unknown = base
+            raise
+        if status >= 500:
+            self.branch_create_unknown = base
         if status in (401, 403):
             raise EnvironmentBlocked(
                 f"cannot create the throwaway branch (HTTP {status}): the token needs "
@@ -606,16 +623,23 @@ class StrictCanary:
         return []
 
     def _open_pr(self, base: str) -> None:
-        status, payload = self.api.call(
-            "POST",
-            f"/repos/{self.repo}/pulls",
-            {
-                "title": pr_title(self.run_id),
-                "head": self.branch,
-                "base": "main",
-                "body": pr_body(self.run_id, self.branch, self.head, base),
-            },
-        )
+        try:
+            status, payload = self.api.call(
+                "POST",
+                f"/repos/{self.repo}/pulls",
+                {
+                    "title": pr_title(self.run_id),
+                    "head": self.branch,
+                    "base": "main",
+                    "body": pr_body(self.run_id, self.branch, self.head, base),
+                },
+            )
+        except TransportError:
+            # The pull request may be open although no answer came back.
+            self.pr_create_unknown = True
+            raise
+        if status >= 500:
+            self.pr_create_unknown = True
         if status in (401, 403):
             raise EnvironmentBlocked(
                 f"cannot open the throwaway pull request (HTTP {status}): either the token lacks "
@@ -699,7 +723,58 @@ class StrictCanary:
         self.head = new_head
         return new_head
 
+    def _reconcile_lost_creates(self) -> None:
+        """Find what a create whose response was lost may have made. Nothing is
+        created again. The branch name is unique to this run, so the branch is
+        taken as this run's only while it still points at the base it was
+        created from (the marker is written only after a successful create);
+        the pull request only when it is open with this run's head, base and
+        title. Anything else at those names is left in place and reported."""
+        if self.branch_create_unknown and not self.branch_created:
+            status, ref = self._quiet("GET", f"/repos/{self.repo}/git/ref/heads/{self.branch}")
+            seen = _field(_field(ref, "object", {}) or {}, "sha") if status == 200 else None
+            if status == 200 and seen == self.branch_create_unknown:
+                self.branch_created = True
+                self.cleanup.append(f"branch {self.branch} found after its create response was lost")
+            elif status == 404:
+                self.cleanup.append(f"branch {self.branch} not found after its create response was lost")
+            else:
+                self.cleanup_failed = True
+                self._fail(
+                    f"cleanup failed: {self.branch} could not be attributed after its create "
+                    f"response was lost (HTTP {status}, at {str(seen)[:7] if seen else 'unknown'}, "
+                    f"created from {self.branch_create_unknown[:7]}); left in place — delete it "
+                    "by hand if it is a canary branch"
+                )
+        if self.pr_create_unknown and self.pr is None:
+            owner = self.repo.split("/", 1)[0]
+            head = urllib.parse.quote(f"{owner}:{self.branch}", safe=":/")
+            status, pulls = self._quiet("GET", f"/repos/{self.repo}/pulls?head={head}&state=open&per_page=100")
+            ours = [
+                pull for pull in (pulls if status == 200 and isinstance(pulls, list) else [])
+                if isinstance(pull, dict)
+                and _field(_field(pull, "head", {}) or {}, "ref") == self.branch
+                and _field(_field(pull, "base", {}) or {}, "ref") == "main"
+                and _field(pull, "title") == pr_title(self.run_id)
+                and isinstance(_field(pull, "number"), int)
+            ]
+            if len(ours) == 1:
+                self.pr = ours[0]["number"]
+                self.cleanup.append(f"PR #{self.pr} found after its create response was lost")
+            elif status == 200:
+                self.cleanup.append(
+                    f"no pull request of this run found after its create response was lost "
+                    f"({len(ours)} matching)"
+                )
+            else:
+                self.cleanup_failed = True
+                self._fail(
+                    f"cleanup failed: looking up the pull request after its create response was "
+                    f"lost -> HTTP {status}; deleting the branch closes any pull request it heads"
+                )
+
     def _cleanup(self) -> None:
+        self._reconcile_lost_creates()
         if self.pr is not None:
             status, payload = self._quiet("PATCH", f"/repos/{self.repo}/pulls/{self.pr}", {"state": "closed"})
             self.cleanup.append(f"close PR #{self.pr}: HTTP {status}")

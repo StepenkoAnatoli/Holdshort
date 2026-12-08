@@ -101,6 +101,7 @@ class FakeApi:
         ref_lag_status: int = 200,
         branch_lag: int | None = 0,
         listing_filler: int = 0,
+        lose_response: dict | None = None,
     ):
         self.calls: list[tuple[str, str, dict | None]] = []
         self.merge_status = merge_status
@@ -147,6 +148,16 @@ class FakeApi:
         # that a large filler pushes the probe's run past the first page.
         self.listing_filler = listing_filler
         self.created_runs: list[dict] = []
+        # Creates whose response is lost: {"refs" | "pulls": mode}. "transport"
+        # creates the object and then raises TransportError; an int status
+        # creates it and answers that status (a 5xx after the fact); "before"
+        # raises TransportError without creating anything.
+        self.lose_response = dict(lose_response or {})
+        self.ref_exists = False
+        self.ref_sha_override: str | None = None  # what an existing ref points at, if not BASE
+        self.pr_opened = False
+        self.pr_title_override: str | None = None
+        self.pr_head_override: str | None = None
         self.refreshed = False
         self._refresh_countdown: int | None = None
         self.check_run_heads: list[str] = []
@@ -173,8 +184,16 @@ class FakeApi:
             return 200, [{"sha": TIP}, {"sha": "f" * 40}, {"sha": BASE}]
 
         if method == "POST" and path == f"{repo_prefix}/git/refs":
+            lost = self.lose_response.get("refs")
+            if lost == "before":
+                raise sc.TransportError("POST git/refs: TimeoutError: timed out")
             if self.create_ref_status >= 300:
                 return self.create_ref_status, {"message": "Resource not accessible by integration"}
+            self.ref_exists = True
+            if lost == "transport":
+                raise sc.TransportError("POST git/refs: TimeoutError: timed out")
+            if isinstance(lost, int):
+                return lost, {"message": "Server Error"}
             return self.create_ref_status, {"ref": (body or {}).get("ref", "")}
 
         if method == "PUT" and path.startswith(f"{repo_prefix}/contents/"):
@@ -188,9 +207,9 @@ class FakeApi:
             self.ref_gets += 1
             if not self.marker_written:
                 self.branch_ref_gets += 1
-                if self._branch_hidden():
+                if self._branch_hidden() or not self.ref_exists:
                     return 404, {"message": "Not Found"}
-                return 200, {"ref": "refs/heads/x", "object": {"sha": BASE}}
+                return 200, {"ref": "refs/heads/x", "object": {"sha": self.ref_sha_override or BASE}}
             self.marker_ref_gets += 1
             if self.ref_lag is None or self.marker_ref_gets <= self.ref_lag:
                 if self.ref_lag_status != 200:
@@ -249,11 +268,31 @@ class FakeApi:
             return 200, {"total_count": len(listed), "check_runs": listed[start:start + per_page]}
 
         if method == "POST" and path == f"{repo_prefix}/pulls":
+            lost = self.lose_response.get("pulls")
+            if lost == "before":
+                raise sc.TransportError("POST pulls: TimeoutError: timed out")
             if self.pulls_status >= 300:
                 return self.pulls_status, {
                     "message": "GitHub Actions is not permitted to create or approve pull requests."
                 }
+            self.pr_opened = True
+            self.pr_title = (body or {}).get("title")
+            if lost == "transport":
+                raise sc.TransportError("POST pulls: TimeoutError: timed out")
+            if isinstance(lost, int):
+                return lost, {"message": "Server Error"}
             return self.pulls_status, {"number": 99, "html_url": "https://example.invalid/pull/99"}
+
+        if method == "GET" and path.startswith(f"{repo_prefix}/pulls?"):
+            if not self.pr_opened:
+                return 200, []
+            import urllib.parse
+            branch = urllib.parse.unquote(path.split("head=")[1].split("&")[0]).split(":", 1)[1]
+            return 200, [{
+                "number": 99, "state": "open",
+                "title": self.pr_title_override or self.pr_title,
+                "head": {"ref": self.pr_head_override or branch, "sha": HEAD1}, "base": {"ref": "main"},
+            }]
 
         if method == "PATCH" and path == f"{repo_prefix}/pulls/99":
             return self.close_status, {}
@@ -997,6 +1036,90 @@ class GuardsPinned(unittest.TestCase):
         self.assertIn("never resolved to the base", canary.failure)
         self.assertEqual(api.marker_puts, 0)
         self.assertEqual(clock.sleeps, [1.0] * 6)
+
+
+class LostCreateResponse(unittest.TestCase):
+    """GPT review of #202 at 9d877ee, F2: a create that succeeded but whose
+    response was lost (a transport failure, or a 5xx after the fact) left the
+    probe without the branch flag or the PR number, so cleanup could not remove
+    them. Cleanup now looks them up: the branch by its exact ref, deleted only
+    while it still points at the base this run created it from; the PR by head,
+    closed only when its head, base and title are this run's. A create is never
+    retried."""
+
+    def test_branch_whose_create_response_was_lost_is_deleted(self):
+        for mode in ("transport", 502):
+            with self.subTest(mode=mode):
+                api = FakeApi(lose_response={"refs": mode})
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertEqual(len(api.calls_matching("POST", "/git/refs")), 1, "never retried")
+                self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+                self.assertIn("found after its create response was lost", " | ".join(canary.cleanup))
+
+    def test_branch_that_was_never_created_is_not_deleted(self):
+        api = FakeApi(lose_response={"refs": "before"})
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertIn("not found", " | ".join(canary.cleanup))
+        self.assertFalse(canary.cleanup_failed)
+
+    def test_ref_at_another_commit_is_not_taken_as_ours(self):
+        api = FakeApi(lose_response={"refs": "transport"})
+        api.ref_sha_override = "9" * 40
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertTrue(canary.cleanup_failed)
+        self.assertIn("left in place", canary.failure)
+
+    def test_pr_whose_create_response_was_lost_is_closed(self):
+        for mode in ("transport", 502):
+            with self.subTest(mode=mode):
+                api = FakeApi(lose_response={"pulls": mode})
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertEqual(len(api.calls_matching("POST", "/pulls")), 1, "never retried")
+                self.assertEqual(len(api.calls_matching("PATCH", "/pulls/99")), 1)
+                self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+                lookup = [c[1] for c in api.calls_matching("GET", "/pulls?")]
+                self.assertEqual(len(lookup), 1)
+                self.assertIn("head=o:canary/strict-probe-test-run", lookup[0])
+                self.assertIn("found after its create response was lost", " | ".join(canary.cleanup))
+
+    def test_pr_that_was_never_opened_is_not_closed(self):
+        api = FakeApi(lose_response={"pulls": "before"})
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
+        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+        self.assertFalse(canary.cleanup_failed)
+
+    def test_pr_with_another_title_is_not_taken_as_ours(self):
+        api = FakeApi(lose_response={"pulls": "transport"})
+        api.pr_title_override = "someone else's pull request"
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
+        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+
+    def test_pr_with_another_head_is_not_taken_as_ours(self):
+        api = FakeApi(lose_response={"pulls": "transport"})
+        api.pr_head_override = "someone-elses-branch"
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
+        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+
+    def test_a_definite_refusal_is_not_reconciled(self):
+        # 422 is an answer, not a lost one: nothing was created by this request,
+        # so cleanup looks nothing up and deletes nothing.
+        api = FakeApi(create_ref_status=422)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.calls_matching("GET", "/git/ref/heads/"), [])
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
 
 
 class DisposableArtifacts(unittest.TestCase):
