@@ -2763,7 +2763,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 
 
 class GPTReview7da420c(OwnerDecisions46fa979):
-    """GPT's review of 7da420c (Convos #71)."""
+    """GPT's review of 7da420c (Convos #71): F1 (P2), F2 (P3)."""
 
     def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
         self.assertFalse(t.is_alive())
@@ -2775,6 +2775,49 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         self.assertNotIn("Traceback", out)
         self.assertNotIn(h, self.ledger.read_text() if self.ledger.exists() else "")
         self.assertEqual(list(st.glob("dispatch-*")), [])
+
+    def test_q1_the_paths_the_watchdog_writes_before_the_launch_are_checked_before_the_reservation(self):
+        # F1: the preflight probed a random sibling; the watchdog writes watchdog-state.json.tmp (and renames it over the
+        # state) before it launches. A directory there passed the preflight, and the watchdog then failed after the
+        # reservation and the issued authorization; a symbolic link there was written through.
+        import os
+        D = _load(DISPATCH, "grok_dispatch_gpt_7da_q1")
+        st = self.dir / "st"
+        tmp = st / "watchdog-state.json.tmp"
+        target = self.dir / "q1-elsewhere"
+
+        def as_directory():
+            tmp.mkdir()
+
+        def as_symlink():
+            target.write_text("keep")
+            os.symlink(target, tmp)
+        cases = {"a directory at watchdog-state.json.tmp": as_directory}
+        if os.name != "nt":
+            cases["a symbolic link at watchdog-state.json.tmp"] = as_symlink
+        for label, prepare in cases.items():
+            with self.subTest(label):
+                brief = self.own_brief(f"q1-{abs(hash(label))}")
+                h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
+                st.mkdir(exist_ok=True)
+                prepare()
+                try:
+                    t, rc, out = self.run_parent(D, self.dispatch_args(brief))
+                    self.assert_refused_before_reservation(out, rc, t, h, st, "watchdog-state.json.tmp")
+                    self.assertFalse((st / "watchdog-state.json").exists(), "the watchdog ran")
+                finally:
+                    if tmp.is_symlink():
+                        tmp.unlink()
+                    elif tmp.is_dir():
+                        tmp.rmdir()
+                if target.exists():
+                    self.assertEqual(target.read_text(), "keep")
+        self.assertEqual(self.mock.requests(), [])
+        # control: with the path clear, the same dispatcher sends
+        brief = self.own_brief("q1-control")
+        t, rc, out = self.run_parent(D, self.dispatch_args(brief))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(self.mock.requests()), 1)
 
     def test_q2_a_timeout_outside_float_range_is_a_clean_refusal(self):
         # F2: an int --timeout outside float range raised OverflowError in the timeout predicate (a traceback, after

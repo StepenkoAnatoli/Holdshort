@@ -475,6 +475,7 @@ NEEDS[WATCHDOG_FILE] = {
     "_TaskLock": ("a class", lambda v: isinstance(v, type)),
     "load_state": ("a synchronous function of (path, task_id)", _accepts(None, None)),
     "timeout_problem": ("a synchronous function of (timeout)", _accepts(None)),
+    "state_write_problem": ("a synchronous function of (path)", _accepts(None)),
     "repair_exhausted": ("a synchronous function of (state, allowance)", _accepts(None, None)),
     "REPAIR_ALLOWANCE_DEFAULT": ("an int", lambda v: type(v) is int and v >= 0),
 }
@@ -492,9 +493,28 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout):
     and a spent repair allowance with no repair pending (repair_exhausted, at the default allowance route.supervise
     uses). Its remaining ones cannot arise from what route.supervise passes: an empty --task-id (always
     "grok-dispatch-<task>"), --allowance, call or cash limits, gate/non-goal/high-risk flags (none passed), no
-    command (always the child). The lock is released before the reservation: a dispatch that takes it in between
-    still makes this one's watchdog stop, after the reservation. That race remains, as #187's supervisor_problem()
-    states for the same check."""
+    command (always the child).
+
+    The paths the watchdog creates or replaces before it launches, each checked here (GPT on 7da420c, F1: a random
+    sibling was probed while the watchdog writes a fixed one):
+    - the state directory: created (parents too), as the lock and save_state would create it, and probed with an
+      exclusively created, uniquely named file that is removed (this dispatcher's dispatch-<nonce> directories go
+      there too);
+    - <state>.lock: taken and released with the watchdog's own _TaskLock, which creates it if absent; it stays, empty,
+      as the watchdog leaves it;
+    - <state>: read with the watchdog's load_state; replaced by save_state's rename (checked by state_write_problem:
+      not a directory; in a sticky directory, owned as rename requires);
+    - <state>.tmp: save_state's temporary file, by state_write_problem: a regular file or absent (never followed,
+      never opened if it is a FIFO or device), opened for writing as save_state opens it but not truncated, and when
+      absent created exclusively and removed;
+    - the directory opened read-only, as save_state flushes it on POSIX (state_write_problem).
+    state_write_problem runs under the lock, as the watchdog saves under it. Not checked, and why: the rename itself
+    (performing it would replace the state); the space a write needs (a full disk can still fail the watchdog's
+    save); the escalation package <state stem>.<status>.json, which the watchdog writes only when it stops a task (the
+    stops it would make before a launch are refused above, and after a launch the send has happened).
+    The lock is released before the reservation: a dispatch that takes it in between still makes this one's watchdog
+    stop, after the reservation, and the paths can change in between. That race remains, as #187's
+    supervisor_problem() states for the same check."""
     if os.path.lexists(state_dir) and not state_dir.is_dir():
         return f"--state-dir {state_dir} exists and is not a directory"
     tools = str(HERE.parents[1] / "tools")
@@ -527,10 +547,13 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout):
                 if got == lock.BUSY else f"the supervisor lock in {state_dir} cannot be taken ({lock.error})")
     try:
         state = wd.load_state(state_dir / WATCHDOG_STATE, f"grok-dispatch-{task_id}")
+        cannot_save = wd.state_write_problem(state_dir / WATCHDOG_STATE)  # under the lock, as the watchdog saves
     except SystemExit as exc:
         return f"{exc} (use a separate --state-dir for each task)"
     finally:
         lock.release()
+    if cannot_save:
+        return f"the supervisor could not save its state before it starts the child: {cannot_save}"
     if state.get("terminal_reason"):
         return (f"the supervisor has stopped task {task_id} in {state_dir} ({state['terminal_reason']}); "
                 "use a new --state-dir")

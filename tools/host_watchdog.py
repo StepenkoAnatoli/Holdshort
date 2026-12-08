@@ -28,6 +28,7 @@ import hashlib
 import json
 import math
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -239,12 +240,66 @@ def load_state(path: Path, task_id: str) -> dict[str, Any]:
     return doc
 
 
+def _state_tmp(path: Path) -> Path:
+    """The temporary file save_state writes and renames over the state: one name for save_state and
+    state_write_problem."""
+    return path.with_suffix(path.suffix + ".tmp")
+
+
+def state_write_problem(path: Path) -> str | None:
+    """Why save_state(path, ...) would fail, or None, checked without writing the state. Shared with dispatchers that
+    check before they commit to a run (hosts/grok/dispatch.py supervisor_problem): the supervisor saves its state (the
+    in_flight mark) before every launch, so a failure there comes after whatever the dispatcher committed.
+
+    What save_state needs, each checked here: the directory, which must exist (save_state would create it; a
+    dispatcher creates it first); <state>.tmp, opened for writing with creation as open(tmp, "w") opens it, but not
+    truncated, and when absent created only exclusively and removed again; the rename of <state>.tmp over the state:
+    the state must not be a directory, and in a sticky directory (POSIX, not root) the caller must own the directory or
+    both the file it renames and the file it replaces; and, on POSIX, the directory opened read-only to flush it.
+    Stricter than save_state in one case: a <state>.tmp that is not a regular file (a symbolic link save_state would
+    write through, a FIFO its open would block on, a directory, a device) is refused without being opened. Not checked:
+    the rename itself (performing it would replace the state), and the space the write needs (a full disk or quota
+    still fails save_state)."""
+    tmp = _state_tmp(path)
+    parent = path.parent
+    try:
+        st_dir = os.stat(parent)
+        st_path = os.lstat(path) if os.path.lexists(path) else None
+        st_tmp = os.lstat(tmp) if os.path.lexists(tmp) else None
+    except OSError as e:
+        return f"cannot inspect {parent} ({e.strerror or e})"
+    if not stat.S_ISDIR(st_dir.st_mode):
+        return f"{parent} is not a directory"
+    if st_path is not None and stat.S_ISDIR(st_path.st_mode):
+        return f"state file {path} is a directory; {tmp} cannot be renamed over it"
+    if st_tmp is not None and not stat.S_ISREG(st_tmp.st_mode):
+        return f"{tmp} is not a regular file; the state cannot be written through it"
+    if os.name != "nt" and os.geteuid() != 0 and st_dir.st_mode & stat.S_ISVTX and st_dir.st_uid != os.geteuid():
+        for name, st in ((tmp, st_tmp), (path, st_path)):
+            if st is not None and st.st_uid != os.geteuid():
+                return f"{name} belongs to another user in the sticky directory {parent}; it cannot be renamed or replaced"
+    flags = (os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+             | getattr(os, "O_BINARY", 0) | (os.O_EXCL if st_tmp is None else 0))
+    try:
+        os.close(os.open(tmp, flags, 0o666))
+        if st_tmp is None:
+            os.unlink(tmp)
+    except OSError as e:
+        return f"{tmp} cannot be opened for writing ({e.strerror or e})"
+    if os.name != "nt":
+        try:
+            os.close(os.open(parent, os.O_RDONLY))
+        except OSError as e:
+            return f"{parent} cannot be opened to flush the state ({e.strerror or e})"
+    return None
+
+
 def save_state(path: Path, doc: dict) -> None:
     """Write the state atomically and durably: the temporary file is flushed to disk before it replaces the state, and
     on POSIX the directory too after the rename, so a mark such as `in_flight` survives a lost machine, not only a
     killed process (ADR-0005). Windows cannot open a directory to flush it; there NTFS's journal keeps the rename."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = _state_tmp(path)
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(json.dumps(sanitize(doc), indent=2) + "\n")
         f.flush()
