@@ -12,7 +12,9 @@ on 127.0.0.1; nothing here can reach xAI or any other real endpoint.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -1343,6 +1345,117 @@ class GptRound2(Dispatch):
         self.assertEqual(len(self.mock.requests()), 1)
 
 
+class IncompleteMock(Dispatch):
+    """Owner decision: a reply with finish_reason "length" is INCOMPLETE in mock mode too (exit 7)."""
+
+    def serve(self, finish, model=None, choice=None, extra=None):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                one = choice if choice is not None else {"finish_reason": finish, "message": {"content": "MOCK cut"}}
+                body = json.dumps({"mock": True, "model": model if model is not None else req.get("model"),
+                                   "choices": [one], **(extra or {})}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def test_i1_a_length_cut_mock_reply_is_incomplete(self):
+        brief = self.fix / "brief-general.json"
+        p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve("length"))
+        self.assertEqual(p.returncode, 7, p.stdout + p.stderr)
+        self.assertIn("INCOMPLETE: ", p.stdout)
+        self.assertNotIn("Response (MOCK)", p.stdout)
+
+    def test_i2_an_unknown_or_missing_mock_finish_reason_is_not_a_success(self):
+        brief = self.fix / "brief-general.json"
+        for finish in (None, "content_filter", 1):
+            with self.subTest(finish=finish):
+                self.ledger.unlink(missing_ok=True)
+                self.ledger.with_name(self.ledger.name + ".auth").unlink(missing_ok=True)  # #185: the pair
+                p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve(finish), state=f"s{finish}")
+                self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertNotIn("Response (MOCK)", p.stdout)
+                self.assertIn("NOT a successful dispatch", p.stdout)
+
+    def watchdog_state(self, state_dir: Path) -> dict:
+        return json.loads((state_dir / "watchdog-state.json").read_text(encoding="utf-8"))
+
+    def test_i3_an_unverified_or_incomplete_reply_spends_no_watchdog_repair(self):
+        # GPT on 14e2e7f (P2): the child exited 5 or 7, the watchdog counted a failed attempt and spent a repair, and
+        # the parent's exit code came from the watchdog. Now the child records the reply and exits 0; the parent maps
+        # the record to its own exit code
+        brief = self.fix / "brief-general.json"
+        for finish, want in (("content_filter", 5), ("length", 7), ("stop", 0)):
+            with self.subTest(finish=finish):
+                self.ledger.unlink(missing_ok=True)
+                self.ledger.with_name(self.ledger.name + ".auth").unlink(missing_ok=True)  # #185: the pair
+                p, st = self.dispatch(brief, self.decision_for(brief), url=self.serve(finish), state=f"w-{finish}")
+                self.assertEqual(p.returncode, want, p.stdout + p.stderr)
+                ws = self.watchdog_state(st)
+                self.assertEqual(ws["repairs_used"], 0, ws)
+                self.assertEqual(ws["history"][-1]["outcome"], "success", ws)
+
+    def test_i4_a_mock_reply_from_another_model_is_not_a_success(self):
+        # GPT on 14e2e7f (P2): mock mode did not check the reply's model
+        brief = self.fix / "brief-general.json"
+        for model in ("different-model", ""):
+            with self.subTest(model=model):
+                self.ledger.unlink(missing_ok=True)
+                self.ledger.with_name(self.ledger.name + ".auth").unlink(missing_ok=True)  # #185: the pair
+                p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve("stop", model=model), state=f"m{model}")
+                self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+                self.assertNotIn("Response (MOCK)", p.stdout)
+                self.assertIn("NOT a successful dispatch", p.stdout)
+
+    def test_i5_a_malformed_stop_mock_reply_is_not_a_success(self):
+        # GPT on 7316871 (P2), mock side: a "stop" choice without a message object and string content
+        brief = self.fix / "brief-general.json"
+        for name, choice in (("no message", {"finish_reason": "stop"}),
+                             ("content null", {"finish_reason": "stop", "message": {"content": None}})):
+            with self.subTest(case=name):
+                self.ledger.unlink(missing_ok=True)
+                self.ledger.with_name(self.ledger.name + ".auth").unlink(missing_ok=True)  # #185: the pair
+                p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve("stop", choice=choice),
+                                     state=f"mal-{name}")
+                self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+                self.assertNotIn("Response (MOCK)", p.stdout)
+
+    def test_i6_a_transport_error_is_recorded_spends_no_repair_and_exits_5(self):
+        # GPT on 7316871 (test gap): the child records the transport error and exits 0; the watchdog spends no
+        # repair; the parent returns 5 from the record
+        import socket
+        with socket.socket() as sock:  # a loopback port with nothing listening
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        brief = self.fix / "brief-general.json"
+        p, st = self.dispatch(brief, self.decision_for(brief), url=f"http://127.0.0.1:{port}", state="transport")
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        self.assertIn("NOT a successful dispatch", p.stdout)
+        ws = self.watchdog_state(st)
+        self.assertEqual((ws["repairs_used"], ws["history"][-1]["outcome"]), (0, "success"), ws)
+        recs = [json.loads(f.read_text()) for f in st.glob("dispatch-*/response.json")]
+        self.assertEqual(len(recs), 1)
+        self.assertIn("transport-error", recs[0])
+
+    def test_i1_control_a_stop_mock_reply_is_a_success(self):
+        brief = self.fix / "brief-general.json"
+        p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve("stop"))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Response (MOCK): MOCK cut", p.stdout)
+
+
 class OutputForgingDispatch(Dispatch):
     """dispatch.py output: REFUSED reasons, child refusals and the mock's reply are escaped."""
 
@@ -2512,8 +2625,10 @@ class BreakTest46fa979(GPTReview6067c87):
         self.assertEqual(seen["second"][0], 3)
         self.assertIn("already used", seen["second"][1])
         self.assertFalse((seen["auth"].parent / "child-refusal.json").exists())
-        self.assertEqual(rc, 2, out)
-        self.assertIn("Supervised send failed: rc=2", out)
+        # #187 reports a child that left no record as exit 8, naming the watchdog's code (GPT on 14e2e7f), where #185
+        # passed the watchdog's code through
+        self.assertEqual(rc, 8, out)
+        self.assertIn("the child left no record (watchdog rc=2)", out)
         self.assertNotIn("No request sent", out)
 
     def test_b2_removing_lock_files_while_a_reservation_is_held_does_not_allow_a_second(self):
@@ -3190,7 +3305,9 @@ class GPTReview7da420c(OwnerDecisions46fa979):
 
             def flush(self):
                 raise OSError(5, "Input/output error")
-        refused = (None, None, None, None, "authorization expired", True)
+        # #187's child_verify also returns the price planned with the body: (args, brief, dec, body, price, why,
+        # consumed)
+        refused = (None, None, None, None, None, "authorization expired", True)
         with mock.patch.object(D, "child_verify", lambda p: refused), mock.patch.object(sys, "stderr", Broken()):
             try:
                 rc = D.send_child(["--send-child", str(priv / "auth.json")])
@@ -3340,6 +3457,292 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         write_pair(ok, f"{h1}\n", auth_ok)
         self.assertTrue(D._reserve(ok, "2" * 64))
 
+
+class BreakTest3d215f8(IncompleteMock):
+    """Break test of 3d215f8 (fresh-reader contract probes), mock side and route.py."""
+
+    def raw(self, payload: bytes) -> str:
+        """A loopback server answering any request with these raw bytes (a malformed HTTP reply)."""
+        import socket
+        import threading
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        stop = threading.Event()
+
+        def run():
+            srv.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    continue
+                with c:
+                    try:
+                        c.settimeout(5)
+                        c.recv(65536)
+                        c.sendall(payload)
+                    except OSError:
+                        pass
+        threading.Thread(target=run, daemon=True).start()
+        self.addCleanup(lambda: (stop.set(), srv.close()))
+        return f"http://127.0.0.1:{srv.getsockname()[1]}"
+
+    def test_h1_a_malformed_http_reply_is_recorded_spends_no_repair_and_exits_5(self):
+        # the mock child caught only OSError: BadStatusLine (HTTPException) or a bad chunk size (ValueError) killed it
+        # with no record; the watchdog spent its repair and the parent exited 8
+        brief = self.fix / "brief-general.json"
+        for name, raw in (("bad status line", b"FOO 200 OK\r\n\r\n"),
+                          ("non-numeric status", b"HTTP/1.1 abc OK\r\n\r\n"),
+                          ("bad chunk size", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nab\r\n0\r\n\r\n"),
+                          ("control: HTTP 500", b"HTTP/1.1 500 Internal\r\nContent-Length: 0\r\n\r\n")):
+            with self.subTest(name):
+                self.ledger.unlink(missing_ok=True)
+                self.ledger.with_name(self.ledger.name + ".auth").unlink(missing_ok=True)  # #185: the pair
+                p, st = self.dispatch(brief, self.decision_for(brief), url=self.raw(raw), state=f"h1-{name[:5]}")
+                ws = self.watchdog_state(st)
+                self.assertEqual((p.returncode, ws["repairs_used"], ws["history"][-1]["outcome"]), (5, 0, "success"),
+                                 p.stdout + p.stderr)
+                self.assertIn("NOT a successful dispatch", p.stdout)
+
+    def workspace_with(self, text: str):
+        ws = self.dir / "wsp"
+        (ws / "fixtures").mkdir(parents=True, exist_ok=True)
+        (ws / "fixtures" / "transactions.csv").write_text(text, encoding="utf-8")
+        b = json.loads((self.fix / "brief-general.json").read_text(encoding="utf-8"))
+        b["workspace"] = str(ws)
+        bp = self.write("brief-ws.json", b)
+        pol = self.fix / "policy-ws.json"  # Gate 1: the workspace must be authorized
+        pol.write_text(self.policy.read_text(encoding="utf-8").replace("/tmp/holdshort-grok-FAKE-workspace", str(ws)),
+                       encoding="utf-8")
+        return bp, pol
+
+    def test_h4_a_secret_shaped_source_is_refused_before_the_decision_is_used(self):
+        # mock mode built the payload after reserving the decision and outside the refusal handler: a traceback,
+        # exit 1, and the decision burned
+        bp, pol = self.workspace_with("api_" + "key = " + "Zq" * 10 + "\n")
+        dp = self.decision_for(bp, policy=pol)
+        p, _ = self.dispatch(bp, dp, policy=pol, state="h4")
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertIn("REFUSED: source fixtures/transactions.csv holds a secret-shaped value", p.stdout)
+        self.assertNotIn(json.loads(dp.read_text())["decision-sha256"],
+                         self.ledger.read_text() if self.ledger.exists() else "", "the decision was burned")
+
+    def test_h4_control_a_clean_source_is_sent(self):
+        bp, pol = self.workspace_with("a,b\n1,2\n")
+        p, _ = self.dispatch(bp, self.decision_for(bp, policy=pol), policy=pol, state="h4c")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_h5_a_state_dir_of_another_task_is_refused_before_the_decision_is_used(self):
+        # the watchdog refuses a state of another task without launching; the decision was burned and reported as
+        # "the child left no record" (exit 8)
+        b1 = self.fix / "brief-general.json"
+        p1, _ = self.dispatch(b1, self.decision_for(b1), state="shared")
+        self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+        b2 = self.fix / "brief-read-only.json"
+        d2 = self.decision_for(b2)
+        p2, _ = self.dispatch(b2, d2, state="shared")
+        self.assertEqual(p2.returncode, 3, p2.stdout + p2.stderr)
+        self.assertIn("REFUSED: ", p2.stdout)
+        self.assertIn("state", p2.stdout)
+        p3, _ = self.dispatch(b2, d2, state="own")  # the decision was not used: it dispatches from its own state dir
+        self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
+
+    def test_h5_a_stopped_task_state_is_refused_before_the_decision_is_used(self):
+        b = self.fix / "brief-general.json"
+        st = self.dir / "stopped"
+        st.mkdir()
+        (st / "watchdog-state.json").write_text(json.dumps(
+            {"task_id": "grok-dispatch-general-task", "attempts": 1, "repairs_used": 0, "terminal_reason": "probe",
+             "history": [{"outcome": "timeout", "ts": 1.0, "elapsed_s": 1.0, "log_tail": ""}]}), encoding="utf-8")
+        d = self.decision_for(b)
+        p, _ = self.dispatch(b, d, state="stopped")
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertNotIn(json.loads(d.read_text())["decision-sha256"],
+                         self.ledger.read_text() if self.ledger.exists() else "", "the decision was burned")
+
+    def test_h6_a_cut_off_reply_from_another_model_is_not_verified(self):
+        # the length check ran before the model check: a wrong-model cut-off was INCOMPLETE (7), not 5
+        brief = self.fix / "brief-general.json"
+        p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve("length", model="other-model"), state="h6")
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        self.assertNotIn("INCOMPLETE", p.stdout)
+
+    def test_h7_after_two_child_refusals_the_next_decision_is_refused_unused_not_burned(self):
+        # a refusal in the child exits 3 (by design: it is not a reply) and spends the watchdog's repair; the second
+        # made the task terminal, and the next valid dispatch for it in that state dir burned its decision and exited 8
+        # ("the child left no record"). Now it is refused before the reservation and its decision stays usable
+        D = TGH_load_dispatch()
+        route = D._load("grok_route", "route.py")
+        orig, pol = route.supervise, self.policy
+        good = pol.read_bytes()
+        refuse = {"on": True}
+
+        def wrapped(cmd, task_id, state, timeout=30):
+            if refuse["on"]:
+                pol.write_bytes(good + b"\n ")  # the child's file check fails: it refuses before sending
+            try:
+                return orig(cmd, task_id, state, timeout)
+            finally:
+                pol.write_bytes(good)
+        route.supervise = wrapped
+        st = self.dir / "st7"
+        got = []
+        for i, on in enumerate((True, True, False)):
+            refuse["on"] = on
+            b = json.loads((self.fix / "brief-general.json").read_text(encoding="utf-8"))
+            b["estimatedTokens"] = 1000 + i  # a fresh decision each time
+            bp = self.write(f"brief-h7-{i}.json", b)
+            dp = self.decision_for(bp)
+            argv = ["--brief", str(bp), "--policy", str(pol), "--decision", str(dp), "--base-url", self.mock.url,
+                    "--ledger", str(self.ledger), "--state-dir", str(st)]
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                rc = D.main(argv)
+            got.append((rc, bool(self.watchdog_state(st).get("terminal_reason"))))
+        self.assertEqual(got, [(3, False), (3, True), (3, True)], buf.getvalue())
+        self.assertIn("REFUSED: the supervisor has stopped task general-task", buf.getvalue())
+        p, _ = self.dispatch(bp, dp, state="st7-new")  # the third decision was never used
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_gpt15_n5_a_length_cut_mock_reply_needs_a_message_and_the_mock_marker(self):
+        # GPT round 15 on 30c998f, N5: "length" returned 7 before the message and MOCK-marker checks
+        brief = self.fix / "brief-general.json"
+        for name, kw, want in (("no message", {"choice": {"finish_reason": "length"}}, 5),
+                               ("not marked MOCK", {"extra": {"mock": False}}, 4)):
+            with self.subTest(name):
+                self.ledger.unlink(missing_ok=True)
+                self.ledger.with_name(self.ledger.name + ".auth").unlink(missing_ok=True)  # #185: the pair
+                p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve("length", **kw),
+                                     state=f"n5-{name.replace(' ', '-')}")
+                self.assertEqual(p.returncode, want, p.stdout + p.stderr)
+                self.assertNotIn("INCOMPLETE", p.stdout)
+
+    def test_gpt15_an_empty_error_object_in_a_mock_reply_is_an_error(self):
+        # GPT on 9d61661: the mock side of 9d61661's P2 fix had no regression test
+        brief = self.fix / "brief-general.json"
+        for finish in ("stop", "length"):
+            with self.subTest(finish=finish):
+                self.ledger.unlink(missing_ok=True)
+                self.ledger.with_name(self.ledger.name + ".auth").unlink(missing_ok=True)  # #185: the pair
+                p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve(finish, extra={"error": {}}),
+                                     state=f"err-{finish}")
+                self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+                self.assertNotIn("INCOMPLETE", p.stdout)
+                self.assertNotIn("Response (MOCK)", p.stdout)
+
+    def test_gpt20_an_error_on_the_mock_reply_choice_is_an_error(self):
+        # the coordinator on 5ae13ae: an "error" next to the choice's content was a success ("stop") or INCOMPLETE
+        brief = self.fix / "brief-general.json"
+        for finish in ("stop", "length"):
+            with self.subTest(finish=finish):
+                self.ledger.unlink(missing_ok=True)
+                self.ledger.with_name(self.ledger.name + ".auth").unlink(missing_ok=True)  # #185: the pair
+                one = {"finish_reason": finish, "message": {"content": "MOCK partial"}, "error": {"code": 502}}
+                p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve(finish, choice=one),
+                                     state=f"cerr-{finish}")
+                self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+                self.assertNotIn("INCOMPLETE", p.stdout)
+                self.assertNotIn("Response (MOCK)", p.stdout)
+
+    def test_h9_an_unusable_brief_path_is_a_blocked_decision_not_a_traceback(self):
+        # is_file() re-raises ENAMETOOLONG: route.py --brief crashed instead of blocking at Gate 1
+        p = self.route(Path("/tmp/" + "a" * 300), policy=self.policy)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertIn("brief unreadable", p.stdout)
+
+
+class GPT8StateDir(Dispatch):
+    """GPT review of 2dcf97f (P2b): a state directory the watchdog cannot use must be refused before the decision is
+    used. load_state() accepted it (no state file yet), the decision was reserved, and the watchdog could not start."""
+
+    def check(self, state: str):
+        brief = self.fix / "brief-general.json"
+        d = self.decision_for(brief)
+        p, _ = self.dispatch(brief, d, state=state)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn("REFUSED: ", p.stdout)
+        self.assertNotIn(json.loads(d.read_text())["decision-sha256"],
+                         self.ledger.read_text() if self.ledger.exists() else "", "the decision was burned")
+        p2, _ = self.dispatch(brief, d, state=state + "-ok")  # still usable from a working state directory
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+
+    def test_p2b_a_lock_the_watchdog_cannot_create_is_refused(self):
+        st = self.dir / "lockdir"
+        (st / "watchdog-state.json.lock").mkdir(parents=True)  # opening it O_CREAT fails (EISDIR), as root too
+        self.check("lockdir")
+
+    def test_p2b_a_lock_held_by_another_supervisor_is_refused(self):
+        import fcntl
+        st = self.dir / "busy"
+        st.mkdir()
+        fd = os.open(st / "watchdog-state.json.lock", os.O_RDONLY | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.check("busy")
+
+    def test_p2b_a_symlinked_watchdog_temp_file_is_never_written_through(self):
+        # GPT on f99624a: host_watchdog.save_state() wrote <state>.tmp with open(), which follows a symlink, so a
+        # symlink there was refused. Since #185's a723774 and 26570ad lines (GPT on 1d5ac28 F1 and on a723774 F3)
+        # save_state writes a new sibling named .hs-<16 hex>.tmp, created exclusively, and never opens the fixed
+        # name; the link refusal of 26570ad covers the lock, not this name. The symlink is inert: the dispatch runs,
+        # its target is never written, and it is neither followed nor removed
+        st = self.dir / "tmplink"
+        st.mkdir()
+        target = self.dir / "elsewhere.txt"
+        target.write_text("not the watchdog's")
+        os.symlink(target, st / "watchdog-state.json.tmp")
+        brief = self.fix / "brief-general.json"
+        p, _ = self.dispatch(brief, self.decision_for(brief), state="tmplink")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(target.read_text(), "not the watchdog's")
+        self.assertTrue((st / "watchdog-state.json.tmp").is_symlink())
+        self.assertEqual(sorted(x.name for x in st.iterdir() if x.name.endswith(".tmp")), ["watchdog-state.json.tmp"],
+                         "a temporary sibling was left behind")
+
+    @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "permission bits do not bind root")
+    def test_p2b_an_unwritable_state_directory_is_refused(self):
+        st = self.dir / "ro"
+        st.mkdir()
+        os.chmod(st, 0o555)
+        try:  # restored before tearDown removes the tree (GPT on ee8183b)
+            self.check("ro")
+        finally:
+            os.chmod(st, 0o755)
+
+    def test_p2b_a_stale_watchdog_temp_file_is_removed_under_the_lock(self):
+        # GPT on ee8183b: a regular watchdog-state.json.tmp the user cannot write (0400) passed the check, and the
+        # watchdog's first save raised PermissionError after the decision was used. A temp file is only ever left by an
+        # interrupted save, so it is removed while the watchdog's lock is held
+        D = TGH_load_dispatch()
+        st = self.dir / "staletmp"
+        st.mkdir()
+        tmp = st / "watchdog-state.json.tmp"
+        tmp.write_text("{}")
+        os.chmod(tmp, 0o400)
+        self.assertIsNone(D.supervisor_problem(st, "general-task", 30))
+        self.assertFalse(os.path.lexists(tmp))
+
+    @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "permission bits do not bind root")
+    def test_p2b_a_read_only_stale_watchdog_temp_file_does_not_stop_the_dispatch(self):
+        st = self.dir / "ro-tmp"
+        st.mkdir()
+        tmp = st / "watchdog-state.json.tmp"
+        tmp.write_text("{}")
+        os.chmod(tmp, 0o400)
+        brief = self.fix / "brief-general.json"
+        p, _ = self.dispatch(brief, self.decision_for(brief), state="ro-tmp")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+
+def TGH_load_dispatch():
+    spec = importlib.util.spec_from_file_location(f"grok_dispatch_bt_{time.monotonic_ns()}", DISPATCH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
@@ -3349,6 +3752,11 @@ for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest742, _name, None)
     setattr(GPTReviewBfd78ba, _name, None)
     setattr(GPTReview9d89e01, _name, None)
+    setattr(IncompleteMock, _name, None)
+    setattr(BreakTest3d215f8, _name, None)
+    setattr(GPT8StateDir, _name, None)
+for _name in [n for n in vars(IncompleteMock) if n.startswith("test_")]:
+    setattr(BreakTest3d215f8, _name, None)  # IncompleteMock's own tests run once, in IncompleteMock
 for _name in [n for n in vars(GPTReviewBfd78ba) if n.startswith("test_")]:
     setattr(GPTReview9d89e01, _name, None)
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01):
