@@ -328,6 +328,34 @@ class PilotCloseSheetMode(unittest.TestCase):
                 os.link(sheet, sheet.with_suffix(".csv"))
                 self._assert_refused_unchanged(sheet, lines, assign, refusal="are one file|hard links")
 
+    # The same on a filesystem that really folds case (GPT on d2ea8e0, and the owner: a real case-insensitive
+    # filesystem, not only folded names). Where the temporary directory folds case (macOS's APFS by default), "fold.CSV"
+    # and its CSV "fold.csv" are one directory entry: the fixture first shows that, then that the close refuses before
+    # either write, a new sheet and a committed one. Elsewhere it skips, or fails when HOLDSHORT_REQUIRE_CASEFOLD=1, as
+    # the case-insensitive-fs CI job (macOS) sets it.
+    def test_with_sheet_refuses_a_csv_the_filesystem_folds_into_the_sheet(self):
+        import gen_live_fill_sheet as gf
+        root = Path(self.td.name)
+        probe = root / "probe.CSV"
+        probe.write_bytes(b"probe")
+        folds = (root / "probe.csv").is_file() and os.path.samefile(probe, root / "probe.csv")
+        probe.unlink()
+        if not folds:
+            if os.environ.get("HOLDSHORT_REQUIRE_CASEFOLD") == "1":
+                self.fail(f"HOLDSHORT_REQUIRE_CASEFOLD=1, but {root} does not fold case")
+            self.skipTest(f"{root} does not fold case; the case-insensitive-fs CI job (macOS) runs this")
+        assign = {"L-001": {"arm": "B", "cell": "T-01"}}
+        entries = entries_completed_one_task()
+        with self.subTest(sheet="new"):
+            self._assert_refused_unchanged(root / "fold.CSV", entries, assign)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), [])
+        with self.subTest(sheet="committed, no new line"):
+            sheet = root / "kept.CSV"
+            sheet.write_text(json.dumps(gf.build_sheet()), encoding="utf-8")
+            self.assertEqual((root / "kept.csv").read_bytes(), sheet.read_bytes())  # one entry under both names
+            self._assert_refused_unchanged(sheet, [], assign)
+            json.loads(sheet.read_text(encoding="utf-8"))  # still the sheet, not its CSV rendering
+
     # GPT review of #203, round 4 (F2): csv_rows renders slot, repeat and every EMPTY_OBS key of each observation, but
     # the tally took an empty observation without task_id, slot, repeat, ledger_line_no, gate_runner_route,
     # rejected_by, accounting_intact or drift_flag, and a recorded one without slot, gate_runner_route, rejected_by or
