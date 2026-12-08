@@ -85,14 +85,17 @@ GENERATION_LINE_BYTES = len("generation ") + 32 + 1
 ISSUED_LINE_BYTES = len("issued ") + 32 + 1 + 64 + 1 + 64 + 1  # nonce, decision hash, auth hash, newline
 CONSUMED_LINE_BYTES = len("consumed ") + 32 + 1
 CLOSED_LINE_BYTES = len("closed ") + 32 + 1
+REPAIR_ALLOWANCE = 1  # host_watchdog.REPAIR_ALLOWANCE_DEFAULT, the allowance route.supervise runs under (a test pins it)
 # Job identity (owner decision 2026-12-08, after the double-send check of c5e4566: a policy edit gave the same job a new
 # decision hash, and after a lost response the watchdog's repair sent it again). A ledger reservation is the decision
 # hash and the decision's task id, written together under both locks before anything is issued: the task id is the
-# job, one logical send per ledger pair. A task id is dispatched again only when every earlier dispatch of it is known
-# to have stopped before its request: its authorization was issued and then closed ("closed <nonce>"), by the parent
-# when no child consumed it, or by the consuming child that refused before sending. A reservation never issued, an
-# authorization not yet consumed or closed (a child may still send it), or one consumed and not closed (sent, or its
-# outcome is unknown) blocks the task id: retries and repairs alike, while other task ids carry on.
+# job, one logical send per ledger pair. A task id is dispatched again (a repair, at most REPAIR_ALLOWANCE of them per
+# pair) only when every earlier dispatch of it is known to have stopped before its request: the child that consumed its
+# authorization closed it ("closed <nonce>") before sending, and exited CLOSED_BEFORE_SEND, the one exit the supervisor
+# is opted in to take as repairable (owner decision 2026-12-08, option c). Anything else blocks the task id: a
+# reservation never issued; an authorization not yet consumed or closed (a child may still send it); one the parent
+# closed because no child consumed it (nothing was sent, but no child proved its stop); one consumed and not closed
+# (sent, or its outcome is unknown). Retries and repairs alike are refused while other task ids carry on.
 RESPONSE_MAX_BYTES = 1024 * 1024
 REFUSAL_REASON_MAX = 4096
 REFUSAL_MAX_BYTES = 64 * 1024
@@ -196,7 +199,8 @@ def _accepts(*args, **kwargs):
 # and 9d89e01). This checks the interface, not the behaviour: a sibling is still trusted code of this checkout.
 NEEDS = {
     "route.py": {"load_host_policy": ("a synchronous function of (path)", _accepts(None)),
-                 "supervise": ("a synchronous function of (command, task_id, state, timeout)", _accepts(None, None, None, None)),
+                 "supervise": ("a synchronous function of (command, task_id, state, timeout, repair_exit_code=)",
+                               _accepts(None, None, None, None, repair_exit_code=None)),
                  "POLICY_MAX_BYTES": ("a positive int", _positive_int)},
     "brief_route.py": {"BriefError": ("an Exception subclass", _exception_type),
                        "BRIEF_MAX_BYTES": ("a positive int", _positive_int),
@@ -573,18 +577,28 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
 
 
 def _job_problem(pair, job: str, path: Path):
-    """Why the task id job may not be dispatched again from this pair (see Job identity), or None."""
+    """Why the task id job may not be dispatched again from this pair (see Job identity), or None. An earlier dispatch
+    allows a repair only when the child that consumed its authorization closed it before any request (the one result
+    the supervisor also takes as repairable, CLOSED_BEFORE_SEND); and a task id has at most REPAIR_ALLOWANCE repairs in
+    the pair, whatever watchdog state directory asks (a new one never restores the allowance)."""
     nonce_of = {d: n for n, (d, _) in pair.issued.items()}
-    for d in pair.jobs.get(job, ()):
+    prior = pair.jobs.get(job, [])
+    for d in prior:
         n = nonce_of.get(d)
-        if n is not None and n in pair.closed:
-            continue  # issued and closed before any request: known to be unsent
+        if n is not None and n in pair.consumed and n in pair.closed:
+            continue  # its child consumed it and closed it before any request: known to have sent nothing
         state = ("reserved and never issued (another dispatch may be issuing it, or stopped there)" if n is None else
+                 "closed before any child used it: nothing was sent, but only a handoff its own child closed before "
+                 "sending grants a repair" if n in pair.closed else
                  "issued and not yet used or closed (a child may still send it)" if n not in pair.consumed else
                  "used by a child that did not close it: its request may have been sent (the outcome is unknown)")
         return (f"task {job} was already dispatched from ledger {path.name}: decision {d} is {state}; a task "
                 "id is one job, and it is not dispatched again unless every earlier dispatch is known to have stopped "
                 "before its request (use a new task id for a new job; see hosts/grok/README.md)")
+    if len(prior) > REPAIR_ALLOWANCE:
+        return (f"task {job} has used its repair allowance in ledger {path.name}: {len(prior)} dispatches, each closed "
+                f"before sending (the first and {REPAIR_ALLOWANCE} repair); a new watchdog state directory does not "
+                "restore it (use a new task id for a new job; see hosts/grok/README.md)")
     return None
 
 
@@ -1087,6 +1101,11 @@ def child_verify(auth_path: Path):
 
 
 REFUSAL_FILE = "child-refusal.json"
+# The child's exit when it consumed its authorization, refused before any request and closed the authorization for
+# good, under the pair lock: the only result that proves nothing was sent. The supervisor is opted in to it
+# (route.supervise repair_exit_code, host_watchdog --repair-exit-code): only it makes the attempt repairable, and any
+# other failure (a lost response, a kill, a crash, a failed close) is terminal (owner decision 2026-12-08, option c).
+CLOSED_BEFORE_SEND = 6
 
 
 def _report_refusal(priv: Path, why: str) -> None:
@@ -1130,16 +1149,17 @@ def send_child(argv) -> int:
     auth_path = Path(argv[1])
     args, brief, dec, body, why, consumed = child_verify(auth_path)
     if why:
+        closed = False
         if consumed:  # a child that did not consume this authorization cannot speak for the one that did
             with contextlib.suppress(OSError, ValueError, KeyError, TypeError):  # unclosed: the task id stays blocked
                 auth_bytes = _read_private(auth_path, 64 * 1024)
                 auth = json.loads(auth_bytes)
-                _close(Path(auth["ledger"]), auth["ledger-generation"], auth["nonce"], auth["decision-sha256"],
-                       _sha(auth_bytes), consumed_here=True)
+                closed = _close(Path(auth["ledger"]), auth["ledger-generation"], auth["nonce"],
+                                auth["decision-sha256"], _sha(auth_bytes), consumed_here=True)
             _report_refusal(auth_path.parent, why)  # first: the diagnostic below is best effort (GPT on 26570ad, 8)
         with contextlib.suppress(OSError, ValueError):  # a stderr that fails or is closed must not lose the record
             print(shown(f"REFUSED in child: {why}; nothing sent"), file=sys.stderr)
-        return REFUSED
+        return CLOSED_BEFORE_SEND if closed else REFUSED
     response = auth_path.parent / "response.json"
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
@@ -1200,7 +1220,8 @@ def main(argv=None) -> int:
     print(shown(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} (MOCK only)"),
           flush=True)
     rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(auth)],
-                         f"grok-dispatch-{dec['task-id']}", args.state_dir / WATCHDOG_STATE, args.timeout)
+                         f"grok-dispatch-{dec['task-id']}", args.state_dir / WATCHDOG_STATE, args.timeout,
+                         repair_exit_code=CLOSED_BEFORE_SEND)
     response = auth.parent / "response.json"
     try:  # an authorization no child used is closed for good: nothing was sent, and none can be (see Job identity)
         auth_bytes = _read_private(auth, 64 * 1024)

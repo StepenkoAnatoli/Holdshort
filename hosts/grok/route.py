@@ -59,8 +59,10 @@ def run_policy_check() -> int:
         return 1
 
 
-def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30) -> int:
-    """Run a bounded command under the local supervisor (no model call)."""
+def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30,
+              repair_exit_code: int | None = None) -> int:
+    """Run a bounded command under the local supervisor (no model call). repair_exit_code: opt in to the supervisor's
+    --repair-exit-code (only that exit makes a failed attempt repairable; host_watchdog.py)."""
     if sys.stdout is not None:  # None with no stdout at all (pythonw, or fd 1 closed at start)
         sys.stdout.flush()  # the supervisor writes to the same stdout: what was printed before it must come out first
     return subprocess.call(
@@ -74,6 +76,7 @@ def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30) 
             "--timeout",
             str(timeout),
             "--cleanup-on-exit",
+            *(["--repair-exit-code", str(repair_exit_code)] if repair_exit_code is not None else []),
             "--",
             *command,
         ]

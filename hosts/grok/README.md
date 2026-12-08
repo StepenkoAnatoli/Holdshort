@@ -261,22 +261,31 @@ supervision. It does not call the xAI API and does not perform live routing.
 - Job identity: a task id is one job, sent at most once per ledger pair. The
   task id is reserved with the decision hash, under both ledger locks, before
   anything is issued, so a new decision for the same task (a policy edit
-  gives the same job a new hash) does not make it a new job. A task id is
-  dispatched again (a repair) only when every earlier dispatch of it is known
-  to have sent nothing: its authorization was closed (`closed <nonce>` in
-  `<ledger>.auth`) before any request. The parent closes an authorization no
-  child used once its child has exited; the child that used it closes it
-  when it refuses before sending. Anything else blocks the task id: a
-  reservation never issued, an authorization not yet used or closed (a child
-  may still send it), or one used and not closed. In the last case the
-  request may have reached the endpoint (a lost response, or a child killed
-  after it used the authorization). The parent then reports
+  gives the same job a new hash) does not make it a new job. Reusing a task
+  id for a different job in the same pair is refused: use a new task id for
+  a new job. (A durable dispatch id assigned when a job is admitted comes
+  later, with a real admission record; the learning-loop follow-up binds the
+  policy at queue admission.)
+- Repairs (owner decision 2026-12-08). Exactly one result makes a repair
+  eligible: the child that consumed the authorization refused before
+  sending and closed the authorization for good (`closed <nonce>` in
+  `<ledger>.auth`, under both locks), then exited 6 (`CLOSED_BEFORE_SEND`).
+  The supervisor is invoked with `--repair-exit-code 6`, so only that exit
+  grants its one repair; every other failure is terminal there (no
+  `caller may retry once`): a lost response, a killed or crashed child, or a
+  close that could not be written. The ledger enforces the same rule
+  whatever watchdog state directory asks: a task id is dispatched again only
+  when every earlier dispatch of it was closed by its own child before
+  sending, and at most once (the repair allowance); a new state directory
+  does not restore the allowance. The parent closes an authorization no
+  child used once its child has exited, so it can never be used later; that
+  dispatch sent nothing, but it grants no repair either. When an
+  authorization was used and not closed, the request may have reached the
+  endpoint: the parent reports
   `Supervised send failed: rc=…; the outcome is unknown …`, never that
   nothing was sent, and a retry or a repair of that task is refused
   (`REFUSED: OSError: task … was already dispatched …`), while other task ids
-  carry on. The supervisor (`host_watchdog.py`) still reports one repair
-  remaining after such a failure; the dispatcher refuses it. Reusing a task id
-  for a different job is refused the same way: give a new job a new task id.
+  carry on.
 - What the ledger guarantees (owner decision 2026-12-08): at most one send
   attempt per decision, and per task id, while the pair's reservation
   history is intact. A crash after the consumption can mean no send at all,
