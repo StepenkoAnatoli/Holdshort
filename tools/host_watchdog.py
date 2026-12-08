@@ -614,7 +614,7 @@ def main(argv: list[str] | None = None) -> int:
             args.cash_cap is not None and not _nonnegative_finite(args.cash_cap)):
         safe_print("host_watchdog: FAIL-CLOSED — cash values must be finite and nonnegative", file=sys.stderr)
         return 3
-    name_refused = state_name_problem(args.state)
+    name_refused = state_name_problem(args.state, default_reports=args.escalation_out is None)
     if name_refused:  # refused before the lock, so nothing is created
         safe_print(f"host_watchdog: FAIL-CLOSED — {name_refused}; nothing launched", file=sys.stderr)
         return 3
@@ -784,9 +784,14 @@ def package_path(state: Path, status: str) -> Path:
     never share a report (GPT on cf46401, 2: "work.json" and "work.state" shared one, and a long state's shortened name
     could be a shorter state's plain one; the later report replaced the earlier task's). The stem is shortened, a
     whole character at a time, until the name fits the directory's own limit (_name_max; GPT on cf46401, 6: a
-    143-byte limit). Before this the name was "<stem>.<status>.json"."""
+    143-byte limit). Before this the name was "<stem>.<status>.json". A ValueError when even no stem fits (GPT on
+    c5e4566, F5: at a 32-byte limit the needs-human suffix alone is 34 bytes); state_name_problem refuses such a
+    directory before the supervisor runs anything."""
     tail = f".{status}.{hashlib.sha256(os.fsencode(state.name)).hexdigest()[:16]}.json"
     limit = _name_max(state.parent)
+    if len(os.fsencode(tail)) > limit:
+        raise ValueError(f"the {status} report's name needs {len(os.fsencode(tail))} bytes; {state.parent} allows "
+                         f"{limit}")
     stem = state.stem
     while stem and len(os.fsencode(stem + tail)) > limit:
         stem = stem[:-1]
@@ -797,16 +802,28 @@ REPORT_STATUSES = ("blocked", "needs-human")
 _REPORT_TAIL = re.compile(r"\.(?:blocked|needs-human)\.[0-9a-f]{16}\.json\Z")  # package_path's suffix, case folded
 
 
-def state_name_problem(state: Path) -> str | None:
+def state_name_problem(state: Path, default_reports: bool = True) -> str | None:
     """Why the supervisor refuses this state's name, or None. Default reports are a reserved name space: every name
     package_path gives ends ".<status>.<16 hex>.json", and a state named so (compared after NFD normalization and case
     folding, as a case-insensitive filesystem compares names) is refused before its lock is taken, so a state is never
     a path another task's escalation replaces holding only its own lock (GPT on c5e4566, F4: "work.json"'s blocked
     report "work.blocked.c35b8a9e4d122e8c.json" was a valid state name). Shared with dispatchers that check before they
-    commit to a run (hosts/grok/dispatch.py supervisor_problem)."""
+    commit to a run (hosts/grok/dispatch.py supervisor_problem).
+    With default_reports (no --escalation-out), also a directory whose name limit cannot hold a default report of
+    either status, even with no stem (package_path's ValueError): refused before the command runs, not after it,
+    when the report is written (GPT on c5e4566, F5). The smallest limit accepted is 34 bytes, the length of
+    ".needs-human.<16 hex>.json"; the state, its lock and the 24-byte sibling must fit too, and are checked where
+    they are made."""
     if _REPORT_TAIL.search(unicodedata.normalize("NFD", state.name).casefold()):
         return (f"state file {state} is named like a default escalation report (<stem>.<status>.<16 hex>.json, "
                 "reserved for reports, which replace what is there): choose another name")
+    if default_reports:
+        for status in REPORT_STATUSES:
+            try:
+                package_path(state, status)
+            except ValueError as e:
+                return (f"the directory of state file {state} is too short for its default escalation report ({e}); "
+                        "use a directory that allows longer names, or --escalation-out")
     return None
 
 

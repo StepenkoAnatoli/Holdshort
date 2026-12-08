@@ -1309,5 +1309,47 @@ class SupervisorPreflight(unittest.TestCase):
                     r = run_watchdog(d / name, "c", "--timeout", "5", cmd=ok)
                     self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_a_directory_too_short_for_a_default_report_is_refused_before_the_command(self):
+        # GPT on c5e4566, F5: shortening the stem to nothing could still leave a report name over the directory's
+        # limit: at 32 bytes "s.json"'s needs-human report was 34 bytes, while the state, its lock and the 24-byte
+        # sibling all fit. The supervisor now refuses such a directory before the command runs; the smallest limit it
+        # accepts is the length of ".needs-human.<16 hex>.json", and there both reports are written
+        import os
+        minimum = len(os.fsencode(".needs-human." + "0" * 16 + ".json"))
+        self.assertEqual(minimum, 34)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            s, marker = d / "s.json", d / "ran"
+            cmd = [sys.executable, "-c", f"open({str(marker)!r}, 'w').close(); import sys; sys.exit(1)"]
+            for limit in (32, minimum - 1):
+                with self.subTest(limit=limit), patch.object(wd.os, "pathconf", lambda p, n: limit, create=True):
+                    for extra in ((), ("--human-requested",)):
+                        rc = wd.main(["--task-id", "t", "--state", str(s), "--timeout", "10", "--allowance", "0",
+                                      *extra, "--", *cmd])
+                        self.assertEqual(list(d.iterdir()), [])  # nothing ran, nothing was created
+                        self.assertEqual(rc, 3)
+                    self.assertIn("too short for its default escalation report", wd.state_name_problem(s))
+                    out = d / "out"  # an explicit --escalation-out needs no default name: the task runs
+                    out.mkdir()
+                    rc = wd.main(["--task-id", "t", "--state", str(s), "--timeout", "10", "--allowance", "0",
+                                  "--escalation-out", str(out / "r.json"), "--", *cmd])
+                    self.assertEqual(rc, 2)
+                    self.assertTrue(marker.exists())
+                    for f in (s, marker, out / "r.json", wd._TaskLock(s).path):
+                        f.unlink()
+                    out.rmdir()
+            with patch.object(wd.os, "pathconf", lambda p, n: minimum, create=True):
+                self.assertIsNone(wd.state_name_problem(s))
+                for status, extra in (("blocked", ()), ("needs-human", ("--human-requested",))):
+                    with self.subTest(status=status):
+                        if s.exists():
+                            s.unlink()
+                        rc = wd.main(["--task-id", "t", "--state", str(s), "--timeout", "10", "--allowance", "0",
+                                      *extra, "--", *cmd])
+                        self.assertEqual(rc, 2)
+                        report = wd.package_path(s, status)
+                        self.assertLessEqual(len(os.fsencode(report.name)), minimum)
+                        self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["status"], status)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

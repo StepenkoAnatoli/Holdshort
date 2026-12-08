@@ -3436,6 +3436,21 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         self.assertFalse(sd.exists())  # refused before the state dir is made
         self.assertIsNone(D.supervisor_problem(sd, "general-task", 30))
 
+    def test_q22_the_preflight_refuses_a_state_dir_too_short_for_a_default_report(self):
+        # GPT on c5e4566, F5: the watchdog refuses a directory whose name limit cannot hold a default report; the
+        # preflight refuses it before anything is reserved, and accepts the smallest limit the watchdog accepts
+        import os
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_c55_q22")
+        sd = self.dir / "q22-state"
+        with mock.patch.object(os, "pathconf", lambda p, n: 33, create=True):
+            problem = D.supervisor_problem(sd, "general-task", 30)
+        self.assertIsInstance(problem, str)
+        self.assertIn("too short for its default escalation report", problem)
+        self.assertFalse(sd.exists())
+        with mock.patch.object(os, "pathconf", lambda p, n: 34, create=True):
+            self.assertIsNone(D.supervisor_problem(sd, "general-task", 30))
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)

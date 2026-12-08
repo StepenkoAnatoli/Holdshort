@@ -183,7 +183,10 @@ The supervisor exits with code `2` and writes
 this change the name was `state.blocked.json`). Names ending
 `.blocked.<16 hex>.json` or `.needs-human.<16 hex>.json` are reserved for
 reports: a state named so (in any letter case) is refused with exit `3` before
-anything is created, because another task's report could replace it. The package
+anything is created, because another task's report could replace it. A state
+directory whose file names are limited to fewer than 34 bytes cannot hold a
+default report (`.needs-human.<16 hex>.json`) and is refused the same way,
+before the command runs, unless `--escalation-out` names the report. The package
 has `status: "blocked"`, `human_requested: false`, and `actions: []`. It records
 the stop without requesting human approval. Human involvement requires an
 explicit request through `--human-requested`.
