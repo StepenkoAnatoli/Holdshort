@@ -2053,7 +2053,16 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         out["probe_cleanup_refused"] = f"its probe child ended with {rc}, but {refused}: what it left may run on"
         print(json.dumps(out))
         sys.exit(0)
-    he._become_subreaper()
+    # The cleanup under test is the subreaper's: without one, _terminate_posix and _cleanup_after_exit take the path
+    # that needs no scan, which cannot clean up after a command it had to reap, and report "failed". So the case
+    # requires one, as a prerequisite: an outer policy that refused PR_SET_CHILD_SUBREAPER, or that answered the
+    # 8192-byte reads host_execution makes of /proc with EAGAIN or EIO (so that it took /proc for another PID
+    # namespace's), made B3 fail where it should skip (the break test of 652c581, H1 and H3). The runner checks this
+    # after what the probe showed of the filter, which still fails B3 on its own
+    if not he._become_subreaper():
+        out["no_subreaper"] = he._why_no_subreaper()
+        print(json.dumps(out))
+        sys.exit(0)
     # The cleanup's commands get none of case()'s pipes: a `true` found first on PATH, in a directory a child could
     # write (setup-python's bin, ~/.local/bin), ran here and handed its stdout, case()'s pipe, to a process that had
     # left the session (setsid), which wrote a passing result line after the case's own; with the filter made not to
@@ -2608,7 +2617,10 @@ class GroupIdReuse(unittest.TestCase):
                or (not r.get("trap_works") and "the trapping filter cannot be shown in force here: its probe child "
                    f"printed {probe.get('output')!r} and ended with {probe.get('returncode')} (the marker "
                    f"'opened' with this run's token, and SIGSYS, -{int(signal.SIGSYS)}, expected); something may "
-                   f"refuse or handle pidfd_send_signal before seccomp: {r}"))
+                   f"refuse or handle pidfd_send_signal before seccomp: {r}")
+               # and the case a subreaper, whose cleanup B3 checks (the break test of 652c581, H1 and H3)
+               or (r.get("no_subreaper")
+                   and f"B3's case could not become a subreaper, whose cleanup B3 checks: {r['no_subreaper']}: {r}"))
         if why:
             if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
                 self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
