@@ -67,9 +67,12 @@ class Refused(RuntimeError):
 
 
 def _git(cwd: Path, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    # Paths, ref names (`branch --merged`, `status --porcelain`) and git's messages, which echo commit subjects
+    # ("HEAD is now at ... <subject>"), are read as Python reads a path: never a decode error on a legitimate
+    # repository, and a str that compares equal to the ref or path it names (task_ids.GIT_PATH_TEXT).
     try:
         return subprocess.run(["git", *args], cwd=cwd, env=env,
-                              capture_output=True, text=True, timeout=120)
+                              capture_output=True, timeout=120, **ti.GIT_PATH_TEXT)
     except OSError as e:
         raise FailClosed(f"git unavailable ({e})") from e
 

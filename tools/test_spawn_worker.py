@@ -9,6 +9,9 @@
       branch kept for forensics) unless --allow-unmerged abandons it
   S6. cleanup of an unknown task id is REFUSED (no blind cleanup)
   S7. corrupt registry fails CLOSED (exit 2), never treated as empty
+  S11. cleanup reads a merged branch whose name is not UTF-8 (any locale)
+  S12. spawn and cleanup work on a non-ASCII repo, subject and branch in an ASCII locale (a C-locale
+       child); uncommitted work under a non-ASCII name still fails closed there
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -63,6 +66,16 @@ def _git(cwd: Path, *args: str, env: dict):
     if proc.returncode != 0:
         raise AssertionError(f"git {' '.join(args)} failed: {proc.stdout}{proc.stderr}")
     return proc
+
+
+# An ASCII locale with Python's UTF-8 fallbacks off, for a child process.
+C_LOCALE = {"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+
+
+def _c_locale(env: dict) -> dict:
+    env = dict(env, **C_LOCALE)
+    env.pop("PYTHONIOENCODING", None)
+    return env
 
 
 class SpawnWorker(unittest.TestCase):
@@ -208,6 +221,75 @@ class SpawnWorker(unittest.TestCase):
             with self.assertRaises(sw.Refused):
                 self._spawn(task_id="a3f9c1d2", shared=shared)
         self.assertFalse(self.wts.exists() and any(self.wts.iterdir()))
+
+    def _commit_and_merge(self, worktree: Path, branch: str):
+        (worktree / "out.txt").write_text("work\n")
+        _git(worktree, "add", "out.txt", env=self.env)
+        _git(worktree, "commit", "-qm", "work", env=self.env)
+        _git(self.repo, "merge", "--no-ff", "-m", "merge", branch, env=self.env)
+
+    # S11 ---------------------------------------------------------------------
+    # git writes ref names as raw bytes. cleanup decoded `git branch --merged` with the locale codec and strict
+    # errors, so any merged branch whose name is not UTF-8 (b"caf\xe9", a Latin-1 e-acute) raised
+    # UnicodeDecodeError in every locale, after the worktree was already removed: the registry kept a worker
+    # with no checkout and its merged branch was never deleted.
+    def test_s11_cleanup_reads_a_merged_branch_whose_name_is_not_utf8(self):
+        try:
+            _git(self.repo, "branch", os.fsdecode(b"caf\xe9"), env=self.env)
+        except (UnicodeError, AssertionError) as e:  # APFS refuses the loose ref's file name; Windows cannot name it
+            self.skipTest(f"this platform cannot hold a ref name that is not UTF-8 ({e!r})")
+        rec = self._spawn(task_id="a3f9c1d2")
+        self._commit_and_merge(Path(rec["path"]), rec["branch"])
+        done = sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
+        self.assertTrue(done["worktree_removed"] and done["branch_deleted"], done)
+        self.assertNotIn("a3f9c1d2", json.loads(self.reg.read_text())["workers"])
+
+    # S12 ---------------------------------------------------------------------
+    # An ASCII locale (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): an ordinary UTF-8 repository path,
+    # commit subject or branch name ("répo", "café") is not ASCII. `git worktree add` echoes the base commit's
+    # subject ("HEAD is now at ... café"), so every spawn crashed with a traceback; cleanup crashed on the merged
+    # branch list. The child runs the CLI in that locale whatever this one is.
+    def test_s12_spawn_and_cleanup_on_non_ascii_names_in_an_ascii_locale(self):
+        repo = self.tmp / os.fsdecode("r\u00e9po".encode("utf-8"))
+        _git(self.tmp, "init", "-q", "-b", "main", str(repo), env=self.env)
+        _git(repo, "config", "user.email", "t@t", env=self.env)
+        _git(repo, "config", "user.name", "t", env=self.env)
+        (repo / "f.txt").write_text("seed\n")
+        _git(repo, "add", ".", env=self.env)
+        _git(repo, "commit", "-qm", os.fsdecode("caf\u00e9 seed".encode("utf-8")), env=self.env)
+        _git(repo, "branch", os.fsdecode("caf\u00e9".encode("utf-8")), env=self.env)
+        self.repo = repo
+        brief = self.tmp / "brief.json"
+        brief.write_text(json.dumps(BRIEF), encoding="utf-8")
+        env = _c_locale(self.env)
+
+        def cli(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, str(TOOL), *args], capture_output=True, timeout=120, env=env)
+
+        def spawn(task_id: str) -> dict:
+            r = cli("spawn", "--repo", str(repo), "--wt-root", str(self.wts), "--slug", "work",
+                    "--brief", str(brief), "--profile", "prof", "--registry", str(self.reg), "--task-id", task_id)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return json.loads(r.stdout)
+
+        rec = spawn("a3f9c1d2")
+        self._commit_and_merge(Path(rec["path"]), rec["branch"])
+        r = cli("cleanup", "--repo", str(repo), "--registry", str(self.reg), "--task-id", "a3f9c1d2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(json.loads(r.stdout)["branch_deleted"], r.stdout)
+        self.assertFalse(Path(rec["path"]).exists())
+
+        # A real problem still fails closed: uncommitted work under a non-ASCII name, which git lists unquoted
+        # when core.quotePath is off, keeps the worktree.
+        rec = spawn("b4e0d2e3")
+        (Path(rec["path"]) / os.fsdecode("caf\u00e9.txt".encode("utf-8"))).write_text("unsaved\n")
+        _git(repo, "config", "core.quotePath", "false", env=self.env)
+        r = cli("cleanup", "--repo", str(repo), "--registry", str(self.reg), "--task-id", "b4e0d2e3")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(b"FAIL-CLOSED", r.stderr)
+        self.assertIn(b"uncommitted content", r.stderr)
+        self.assertNotIn(b"Traceback", r.stderr)
+        self.assertTrue(Path(rec["path"]).is_dir(), "the uncommitted work must survive the refusal")
 
 
 if __name__ == "__main__":

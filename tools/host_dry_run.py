@@ -84,9 +84,12 @@ def _env(tmp: Path) -> dict:
 
 
 def _git(cwd: Path, *args: str, env: dict) -> subprocess.CompletedProcess:
+    # `git worktree list` and `ls-files` write paths as raw bytes: read them as Python reads a path, so a run
+    # under a non-ASCII or non-UTF-8 directory never fails to decode and P3/P5 compare exact paths
+    # (task_ids.GIT_PATH_TEXT).
     try:
         return subprocess.run(["git", *args], cwd=cwd, env=env,
-                              capture_output=True, text=True, timeout=120)
+                              capture_output=True, timeout=120, **ti.GIT_PATH_TEXT)
     except OSError as e:
         raise DryRunFailed(f"fail-closed: git unavailable ({e})") from e
 

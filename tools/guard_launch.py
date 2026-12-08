@@ -53,9 +53,12 @@ class Refused(RuntimeError):
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    # `rev-parse`, `worktree list` and `branch --show-current` write paths and ref names as raw bytes: read them
+    # as Python reads a path, so a non-ASCII or non-UTF-8 repository never fails to decode (which refused the
+    # launch) and each compares exactly with the --dir and --branch it is checked against (task_ids.GIT_PATH_TEXT).
     try:
         return subprocess.run(["git", *args], cwd=cwd, capture_output=True,
-                              text=True, timeout=120)
+                              timeout=120, **ti.GIT_PATH_TEXT)
     except OSError as e:
         raise FailClosed(f"git unavailable ({e})") from e
 

@@ -53,19 +53,42 @@ class Violation(RuntimeError):
     pass
 
 
-def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
+# git's commit text (subjects, messages) is UTF-8 unless a repository says otherwise (i18n.logOutputEncoding).
+# It is only ever looked up here, never compared, so an undecodable byte reads as U+FFFD instead of raising.
+COMMIT_TEXT = {"encoding": "utf-8", "errors": "replace"}
+
+
+def _git(repo: Path, *args: str, text: dict | None = None) -> subprocess.CompletedProcess:
+    # `branch --list`, `diff --name-only -z` and `worktree list` write ref names and paths as raw bytes: read them
+    # as Python reads a path (task_ids.GIT_PATH_TEXT), so a non-ASCII or non-UTF-8 name never fails to decode and
+    # compares exactly with the --permitted prefixes and --worktree it is checked against.
     try:
         return subprocess.run(["git", *args], cwd=repo, capture_output=True,
-                              text=True, timeout=120)
+                              timeout=120, **(text or ti.GIT_PATH_TEXT))
     except OSError as e:
         raise FailClosed(f"git unavailable ({e})") from e
 
 
-def _must(repo: Path, *args: str, what: str) -> str:
-    proc = _git(repo, *args)
+def _must(repo: Path, *args: str, what: str, text: dict | None = None) -> str:
+    proc = _git(repo, *args, text=text)
     if proc.returncode != 0:
         raise FailClosed(f"{what} failed (exit {proc.returncode}): {proc.stderr.strip()}")
     return proc.stdout
+
+
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
 
 
 def expected_branch(task_id: str, slug: str) -> str:
@@ -119,7 +142,7 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
         if here[claimed] != f"refs/heads/{branch}":
             raise Violation(f"worktree {worktree!r} is not on {branch!r}")
     if merge_commit:
-        msg = _must(repo, "log", "-1", "--pretty=%H %s", merge_commit, what="merge lookup")
+        msg = _must(repo, "log", "-1", "--pretty=%H %s", merge_commit, what="merge lookup", text=COMMIT_TEXT)
         if tip not in _must(repo, "log", "--pretty=%H", merge_commit, what="merge history"):
             raise Violation(f"merge commit {merge_commit!r} does not contain {branch!r}")
     return {"task_id": task_id, "branch": branch, "base": base,
@@ -148,7 +171,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"check_provenance: FAIL-CLOSED — {e}", file=sys.stderr)
         return 2
     files = ", ".join(report["files"]) if report["files"] else "(no files changed)"
-    print(f"check_provenance: PROVED {report['branch']} touches only {args.permitted}: {files}")
+    _say(f"check_provenance: PROVED {report['branch']} touches only {args.permitted}: {files}")
     return 0
 
 

@@ -78,6 +78,14 @@ class ScopeUnreachable(RuntimeError):
     """The uniqueness scope could not be read — fail closed, do not mint blind."""
 
 
+# git writes paths and ref names as the raw bytes the filesystem and the ref store hold. Decoding them with the
+# locale codec and strict errors (text=True) raised UnicodeDecodeError on a legitimate repository: any non-ASCII
+# path or branch under an ASCII locale (LC_ALL=C with PYTHONUTF8=0), and a path whose bytes are not UTF-8 under
+# every locale. The filesystem encoding with surrogateescape is how Python itself decodes a path (os.fsdecode):
+# it never raises, and the str maps back to the same bytes, so it compares equal to what Path and os.listdir give.
+GIT_PATH_TEXT = {"encoding": sys.getfilesystemencoding(), "errors": "surrogateescape"}
+
+
 def collect_taken(repo_root: Path, registry_ids: set[str] | None = None,
                   ledger_ids: set[str] | None = None) -> set[str]:
     """Task ids already in use: registry + ledger + live worktrees/branches.
@@ -89,7 +97,7 @@ def collect_taken(repo_root: Path, registry_ids: set[str] | None = None,
     taken: set[str] = set(registry_ids or set()) | set(ledger_ids or set())
     try:
         wt = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=repo_root,
-                            capture_output=True, text=True, timeout=60)
+                            capture_output=True, timeout=60, **GIT_PATH_TEXT)
         if wt.returncode != 0:
             raise ScopeUnreachable(f"git worktree list failed: {wt.stderr.strip()}")
         for line in wt.stdout.splitlines():
@@ -98,7 +106,7 @@ def collect_taken(repo_root: Path, registry_ids: set[str] | None = None,
                 if valid(name):
                     taken.add(name)
         br = subprocess.run(["git", "branch", "--list", "sr/*/*"], cwd=repo_root,
-                            capture_output=True, text=True, timeout=60)
+                            capture_output=True, timeout=60, **GIT_PATH_TEXT)
         if br.returncode != 0:
             raise ScopeUnreachable(f"git branch --list failed: {br.stderr.strip()}")
         for line in br.stdout.splitlines():

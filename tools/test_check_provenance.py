@@ -8,6 +8,9 @@
   P5. a missing branch fails CLOSED (exit 2) — absence is never "clean"
   P6. a rebased base (base not an ancestor) is a VIOLATION — diff re-homing caught
   P7. --worktree verifies the live checkout binding; a stale path is a VIOLATION
+  P8. a repository path and a changed file whose names are not UTF-8 are proved, matched exactly
+      against --permitted, and printed on a strict UTF-8 console (any locale)
+  P9. a non-ASCII repository, file and merge subject are proved in an ASCII locale (a C-locale child)
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -62,6 +65,10 @@ def _git(cwd: Path, *args: str, env: dict):
     if proc.returncode != 0:
         raise AssertionError(f"git {' '.join(args)} failed: {proc.stdout}{proc.stderr}")
     return proc
+
+
+# An ASCII locale with Python's UTF-8 fallbacks off, for a child process.
+C_LOCALE = {"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
 
 
 class Provenance(unittest.TestCase):
@@ -166,6 +173,80 @@ class Provenance(unittest.TestCase):
         stale = self._run("--permitted", "src/", "--worktree", str(self.tmp / "nope"))
         self.assertEqual(stale.returncode, 1)
         self.assertIn("VIOLATION", stale.stderr)
+
+    def _merged_work_under(self, raw_dir: bytes, raw_file: bytes, subject: bytes):
+        """A repo and its task worktree under tmp/<raw_dir>; the branch adds src/<raw_file> and is merged into an
+        integration branch (main stays the base) by a merge commit whose subject is `subject`. Returns (repo,
+        worktree, file name, merge sha)."""
+        try:
+            parent = self.tmp / os.fsdecode(raw_dir)
+            parent.mkdir()
+        except (UnicodeError, OSError) as e:  # APFS refuses bytes that are not UTF-8; Windows cannot name them
+            self.skipTest(f"this platform cannot name a directory {raw_dir!r} ({e!r})")
+        repo, wt = parent / "repo", parent / "wt"
+        _git(parent, "init", "-q", "-b", "main", str(repo), env=self.env)
+        _git(repo, "config", "user.email", "t@t", env=self.env)
+        _git(repo, "config", "user.name", "t", env=self.env)
+        (repo / "src").mkdir()
+        (repo / "src" / "keep.py").write_text("base\n")
+        _git(repo, "add", ".", env=self.env)
+        _git(repo, "commit", "-qm", "seed", env=self.env)
+        _git(repo, "worktree", "add", "-b", BRANCH, str(wt), "main", env=self.env)
+        name = "src/" + os.fsdecode(raw_file)
+        (wt / name).write_text("work\n")
+        _git(wt, "add", ".", env=self.env)
+        _git(wt, "commit", "-qm", "work", env=self.env)
+        _git(repo, "checkout", "-q", "-b", "integration", env=self.env)
+        _git(repo, "merge", "--no-ff", "-m", os.fsdecode(subject), BRANCH, env=self.env)
+        merge = _git(repo, "rev-parse", "HEAD", env=self.env).stdout.strip()
+        return repo, wt, name, merge
+
+    # P8 ----------------------------------------------------------------------
+    # git writes paths as raw bytes. check_provenance read `diff --name-only -z` and `worktree list` with the
+    # locale codec and strict errors, so a changed file or repository path whose name is not UTF-8
+    # (b"caf\xe9", a Latin-1 e-acute) raised UnicodeDecodeError in every locale: an in-scope diff could not be
+    # proved. Read as Python reads a path, the name compares exactly with a --permitted prefix given on the
+    # command line, an out-of-scope one is still a VIOLATION, and the PROVED line that names it prints on a
+    # strict UTF-8 console (macOS) with the byte escaped.
+    def test_p8_names_that_are_not_utf8_are_proved_and_matched_exactly(self):
+        repo, wt, name, merge = self._merged_work_under(b"r\xe9po", b"caf\xe9.py", b"merge work")
+        report = cp.check(repo, task_id=TASK, branch=BRANCH, permitted=["src/"], worktree=str(wt),
+                          merge_commit=merge)
+        self.assertEqual(report["files"], [name])
+        self.assertEqual(cp.check(repo, task_id=TASK, branch=BRANCH, permitted=[name])["files"], [name])
+        with self.assertRaises(cp.Violation) as refused:
+            cp.check(repo, task_id=TASK, branch=BRANCH, permitted=["src/caf"])
+        self.assertIn(repr(name), str(refused.exception))
+        r = subprocess.run([sys.executable, str(TOOL), "--repo", str(repo), "--task-id", TASK, "--branch", BRANCH,
+                            "--permitted", "src/", "--worktree", str(wt)],
+                           capture_output=True, timeout=120, env=dict(self.env, PYTHONIOENCODING="utf-8"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, b"check_provenance: PROVED sr/a3f9c1d2/auth-refactor touches only ['src/']: "
+                                   b"src/caf\\udce9.py\n")
+
+    # P9 ----------------------------------------------------------------------
+    # An ASCII locale (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): an ordinary UTF-8 repository path,
+    # file name or merge subject ("répo", "café") is not ASCII, and the same decode crashed every check there.
+    # The child runs in that locale whatever this one is, on names the macOS filesystem can hold.
+    def test_p9_non_ascii_names_and_merge_subject_are_proved_in_an_ascii_locale(self):
+        utf8 = lambda text: text.encode("utf-8")  # noqa: E731
+        repo, wt, name, merge = self._merged_work_under(utf8("r\u00e9po"), utf8("caf\u00e9.py"),
+                                                        utf8("merge caf\u00e9 \u2014 done"))
+        env = dict(self.env, **C_LOCALE)
+        env.pop("PYTHONIOENCODING", None)
+        r = subprocess.run([sys.executable, str(TOOL), "--repo", str(repo), "--task-id", TASK, "--branch", BRANCH,
+                            "--permitted", "src/", "--worktree", str(wt), "--merge-commit", merge],
+                           capture_output=True, timeout=120, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(b"check_provenance: PROVED", r.stdout)
+        if sys.platform.startswith("linux"):  # glibc's C console writes a surrogate-escaped name's own bytes
+            self.assertIn(os.fsencode(name), r.stdout)
+        out_of_scope = subprocess.run([sys.executable, str(TOOL), "--repo", str(repo), "--task-id", TASK,
+                                       "--branch", BRANCH, "--permitted", "docs/"],
+                                      capture_output=True, timeout=120, env=env)
+        self.assertEqual(out_of_scope.returncode, 1, out_of_scope.stdout + out_of_scope.stderr)
+        self.assertIn(b"VIOLATION", out_of_scope.stderr)
+        self.assertNotIn(b"Traceback", out_of_scope.stderr)
 
 
 if __name__ == "__main__":
