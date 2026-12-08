@@ -236,7 +236,7 @@ def validate_brief(b) -> None:
     if unknown:
         raise BriefError("brief has unknown fields (default deny): " + ", ".join(unknown))
     if not isinstance(b["taskId"], str) or not TASK_ID.fullmatch(b["taskId"]):
-        raise BriefError("taskId must match [A-Za-z0-9][A-Za-z0-9._-]*")
+        raise BriefError("taskId must match [A-Za-z0-9][A-Za-z0-9._-]{0,127} (1 to 128 characters)")
     for k in ("objective", "category", "workspace"):
         if not isinstance(b[k], str) or not b[k].strip():
             raise BriefError(f"{k} must be a non-empty string")

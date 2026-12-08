@@ -2673,6 +2673,16 @@ class OwnerDecisions46fa979(BreakTest46fa979):
         dec = json.loads((self.dir / "o6-ok.json").read_text(encoding="utf-8"))
         self.assertEqual(BR.decision_bytes(dec), (self.dir / "o6-ok.json").read_bytes())  # one form, measured and written
 
+    def test_o7_the_task_id_message_states_the_128_character_limit_in_both_hosts(self):
+        b = read("brief-general.json")
+        b["taskId"] = "a" * 129
+        with self.assertRaises(BR.BriefError) as cm:
+            BR.validate_brief(b)
+        message = "taskId must match [A-Za-z0-9][A-Za-z0-9._-]{0,127} (1 to 128 characters)"
+        self.assertEqual(str(cm.exception), message)
+        mjs = (GROK.parents[0] / "claude-code" / "route.mjs").read_text(encoding="utf-8")
+        self.assertIn(f"fail('{message}')", mjs)  # the Claude Code host says the same
+
     # end of OwnerDecisions46fa979
 
 
