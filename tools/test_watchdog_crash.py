@@ -1928,7 +1928,14 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
 
         with tempfile.TemporaryFile() as child_out, tempfile.TemporaryFile() as child_err:
             child = subprocess.Popen(argv, stdout=child_out, stderr=child_err, start_new_session=True)
-            exited, in_time = ended(child.pid, time.monotonic() + seconds)
+            # A refused waitid leaves the child's exit unseen, which is reported as the group's state is, never an error
+            # that ends this case: an outer policy that refused waitid with P_PID ended it, and B3 failed "1 != 0" (the
+            # break test of 360fb6d, H1). The child is then reaped only after the scan, by its pid (wait4)
+            unseen = None
+            try:
+                exited, in_time = ended(child.pid, time.monotonic() + seconds)
+            except OSError as e:
+                exited, in_time, unseen = False, True, e
             refused = None
             try:  # the child's group: the child (unreaped) and whatever it left in it; at the timeout, the child too
                 os.killpg(child.pid, signal.SIGKILL)
@@ -1938,8 +1945,12 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 refused = f"the kill of its group was refused ({e!r})"
             blind = proc_blind()
             timed_out = None if in_time else subprocess.TimeoutExpired(argv, seconds)
-            if not exited:
-                exited, _ = ended(child.pid, time.monotonic() + 10)  # bounded: after a refused kill it may never end
+            if not exited and unseen is None:
+                try:
+                    # bounded: after a refused kill it may never end
+                    exited, _ = ended(child.pid, time.monotonic() + 10)
+                except OSError as e:
+                    unseen = e
             # still unreaped, so the group's and the session's id is the child's own (the session is read, not only the
             # group: see the docstring); bounded, as a member may never end. A scan of /proc
             # is not one snapshot: a member the kill could not reach could start a process the listing did not hold,
@@ -1991,10 +2002,18 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                         "a pid while it ran, so its session cannot be shown empty")
             else:
                 left = None
+            if unseen is not None:
+                left = f"{left}; " if left else ""
+                left += f"its exit could not be seen without reaping it (waitid was refused: {unseen!r})"
             if left:
                 refused = f"{refused}; {left}" if refused else left
             if exited:
                 child.wait()  # reaped only now, after the group signal and the check that the session is empty
+            elif unseen is not None:  # reaped now too, if it has ended; a child that runs on is left (refused says why)
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
             (out_text, out_cut), (err_text, _) = tail(child_out), tail(child_err)
             return (None if timed_out else child.returncode), out_text, err_text, timed_out, refused, out_cut
 
