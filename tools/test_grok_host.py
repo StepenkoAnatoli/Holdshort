@@ -2762,6 +2762,40 @@ class OwnerDecisions46fa979(BreakTest46fa979):
     # end of OwnerDecisions46fa979
 
 
+class GPTReview7da420c(OwnerDecisions46fa979):
+    """GPT's review of 7da420c (Convos #71)."""
+
+    def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
+        self.assertFalse(t.is_alive())
+        self.assertEqual(rc, 3, out)
+        self.assertIn("REFUSED: ", out)
+        self.assertIn(expect, out)
+        self.assertIn("No request sent; no process started.", out)
+        self.assertNotIn("Dispatching", out)
+        self.assertNotIn("Traceback", out)
+        self.assertNotIn(h, self.ledger.read_text() if self.ledger.exists() else "")
+        self.assertEqual(list(st.glob("dispatch-*")), [])
+
+    def test_q2_a_timeout_outside_float_range_is_a_clean_refusal(self):
+        # F2: an int --timeout outside float range raised OverflowError in the timeout predicate (a traceback, after
+        # nothing was reserved); the watchdog reads str(timeout) with float(), gets inf, and refuses it
+        D = _load(DISPATCH, "grok_dispatch_gpt_7da_q2")
+        brief = self.own_brief("q2")
+        h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
+        st = self.dir / "st"
+        t, rc, out = self.run_parent(D, self.dispatch_args(brief) + ["--timeout", "1" + "0" * 400])
+        self.assert_refused_before_reservation(out, rc, t, h, st, "--timeout must be > 0")
+        st.mkdir(exist_ok=True)
+        for bad in (10 ** 400, -(10 ** 400), 10 ** 5000, float("inf"), float("nan"), True):  # through the function
+            with self.subTest(bad=type(bad).__name__ + ("" if not isinstance(bad, int) or bad is True
+                                                         else f" of {bad.bit_length()} bits")):
+                why = D.supervisor_problem(st, "general-task", bad)
+                self.assertIsNotNone(why)
+                self.assertIn("--timeout", why)
+        self.assertIsNone(D.supervisor_problem(st, "general-task", 10 ** 300))  # finite as a float: accepted
+        self.assertEqual(self.mock.requests(), [])
+
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
@@ -2797,6 +2831,11 @@ for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPT
              GPTReviewBde1039, GPTReview6067c87, BreakTest46fa979):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
         setattr(OwnerDecisions46fa979, _name, None)
+
+for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32, GPTReviewEb817e9,
+             GPTReviewBde1039, GPTReview6067c87, BreakTest46fa979, OwnerDecisions46fa979):
+    for _name in [n for n in vars(_cls) if n.startswith("test_")]:
+        setattr(GPTReview7da420c, _name, None)
 
 
 if __name__ == "__main__":

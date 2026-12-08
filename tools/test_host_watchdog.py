@@ -702,5 +702,23 @@ class Watchdog(unittest.TestCase):
                 self.assertNotIn(fixture, text, "synthetic credential reached a writer")
 
 
+class SupervisorPreflight(unittest.TestCase):
+    """The predicates a dispatcher checks before it commits to a run (hosts/grok/dispatch.py supervisor_problem). GPT on
+    7da420c: they must refuse what the watchdog would refuse, in the same representation."""
+
+    def test_timeout_problem_refuses_a_number_outside_float_range_cleanly(self):
+        # F2: math.isfinite(10**400) raised OverflowError instead of refusing; the watchdog itself reads --timeout with
+        # float(), which makes such a value inf, and refuses it
+        for bad in (0, -5, 10 ** 400, -(10 ** 400), float("inf"), float("-inf"), float("nan"), None, "30"):
+            with self.subTest(bad=bad if not isinstance(bad, int) or abs(bad) < 10 ** 20 else "10**400"):
+                self.assertEqual(wd.timeout_problem(bad), "--timeout must be > 0")
+        for good in (30, 0.5, 10 ** 300, float("1" + "0" * 300)):
+            self.assertIsNone(wd.timeout_problem(good))
+        r = run_watchdog(Path(tempfile.gettempdir()) / "unused-preflight-state.json", "t",
+                         "--timeout", "1" + "0" * 400, cmd=[sys.executable, "-c", "pass"])
+        self.assertEqual(r.returncode, 3, r.stderr)  # the watchdog's own refusal of the same value: unchanged
+        self.assertIn("--timeout must be > 0", r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

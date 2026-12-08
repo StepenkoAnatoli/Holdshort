@@ -487,8 +487,9 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout):
     stopped task or an interrupted attempt refuses with exit 3 and starts no process (break test of 46fa979, H4: the
     watchdog's own exit 3 came after the reservation and the issued authorization, under the code that means
     "refused, no process started"). The watchdog's other refusals before it launches are covered too (GPT on
-    8a875d0), through its own predicates: a --timeout that is not a finite positive number (timeout_problem) and a
-    spent repair allowance with no repair pending (repair_exhausted, at the default allowance route.supervise
+    8a875d0), through its own predicates: a --timeout that is not a finite positive number (timeout_problem, given
+    the value as the watchdog parses it: route.supervise passes str(timeout), read with float(); GPT on 7da420c, F2)
+    and a spent repair allowance with no repair pending (repair_exhausted, at the default allowance route.supervise
     uses). Its remaining ones cannot arise from what route.supervise passes: an empty --task-id (always
     "grok-dispatch-<task>"), --allowance, call or cash limits, gate/non-goal/high-risk flags (none passed), no
     command (always the child). The lock is released before the reservation: a dispatch that takes it in between
@@ -502,9 +503,16 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout):
         wd = _load("host_watchdog", WATCHDOG_FILE)
     finally:
         sys.path.remove(tools)
-    prob = wd.timeout_problem(timeout)
+    try:  # the value as the watchdog reads it: route.supervise passes str(timeout), and its --timeout is float()
+        shown_timeout = str(timeout)
+        seen = float(shown_timeout)
+    except (TypeError, ValueError):  # ValueError also for an int too long for str()
+        shown_timeout, seen = "a value that is not a number", None
+    prob = wd.timeout_problem(seen)
     if prob:
-        return f"{prob} (got --timeout {timeout}); the supervisor would refuse to run the child"
+        if len(shown_timeout) > 40:
+            shown_timeout = f"a number of {len(shown_timeout)} characters"
+        return f"{prob} (got --timeout {shown_timeout}); the supervisor would refuse to run the child"
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         probe = state_dir / f".dispatch-write-check-{secrets.token_hex(8)}"

@@ -147,7 +147,7 @@ def timeout_problem(timeout: Any) -> str | None:
     before they commit to a run (hosts/grok/dispatch.py supervisor_problem)."""
     try:
         ok = math.isfinite(timeout) and timeout > 0
-    except TypeError:
+    except (TypeError, OverflowError):  # OverflowError: an int outside float range (main's own value is a float)
         ok = False
     return None if ok else "--timeout must be > 0"
 
