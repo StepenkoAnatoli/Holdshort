@@ -1711,6 +1711,16 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             cut = start > 0 or len(data) != size - start or os.fstat(fd).st_size != size
             return (CUT if cut else "") + data.decode(errors="replace"), cut
 
+        def read_all(f):  # a /proc file's content; a read that returns nothing at all (None: EAGAIN) is an error
+            # CPython's read of a file opened without buffering limits returns None, not an error, when the first
+            # read(2) answers EAGAIN: an outer filter that answered reads of 8192 bytes so made proc_blind's parse
+            # raise AttributeError, the case ended, and B3 failed with "1 != 0" where it should skip (the break test
+            # of 8462ad0, H3). As an OSError it is handled where the other read errors are
+            data = f.read()
+            if data is None:
+                raise BlockingIOError(errno.EAGAIN, f"{f.name}: the read returned nothing (EAGAIN)")
+            return data
+
         # Both fail closed: a /proc that cannot be read or parsed is one that cannot show the group empty, never an
         # empty listing, and never an error that ends this case (GPT's twenty-first review: a refused read of
         # /proc/self, of /proc/self/mountinfo or of the listing ended the case, and B3 failed with "1 != 0")
@@ -1722,7 +1732,7 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 # the case's pid can be the same number by chance, while its children's are not, and a leftover went
                 # unseen (the break test of 3667ff0, H5)
                 with open("/proc/self/status", "rb") as f:
-                    nspid = [line.split()[1:] for line in f.read().splitlines() if line.startswith(b"NSpid:")]
+                    nspid = [line.split()[1:] for line in read_all(f).splitlines() if line.startswith(b"NSpid:")]
                 if nspid != [[str(os.getpid()).encode()]]:
                     return ("this /proc is another PID namespace's" if nspid
                             else "/proc/self/status gives no NSpid, so whose PID namespace /proc shows is not known")
@@ -1730,7 +1740,7 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 # the whole table unreadable as text, so /proc read as blind and B3 skipped (failed in CI) though
                 # /proc was fine (the break test of 3667ff0, H6). Only the /proc lines are decoded
                 with open("/proc/self/mountinfo", "rb") as f:
-                    mounts = [line.partition(b" - ") for line in f.read().splitlines()]
+                    mounts = [line.partition(b" - ") for line in read_all(f).splitlines()]
                 # the mount /proc resolves to, by its device number: mountinfo's order does not say which of two proc
                 # instances stacked on /proc is on top, and its last /proc line was a plain one mounted beneath a
                 # hidepid one, which hid a root process and B3 passed (the break test of 3667ff0, H7)
@@ -1753,7 +1763,7 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
 
         def last_pid():  # the last pid this PID namespace gave out: any new process or thread in it moves it
             with open("/proc/sys/kernel/ns_last_pid", "rb") as f:
-                return int(f.read())
+                return int(read_all(f))
 
         def live_members(sid, seen):  # the session's live processes from /proc (a zombie is not one), with those in
             # SEEN still live wherever they are, and why the answer may be short
@@ -1808,7 +1818,7 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                                 break
                             try:
                                 with f:
-                                    data = f.read()
+                                    data = read_all(f)
                             except OSError as e:  # opened, then not read or not closed: read again, from a fresh open
                                 last = f"could not be read once open ({e!r})"
                                 continue
