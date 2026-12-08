@@ -2802,38 +2802,57 @@ class GroupIdReuse(unittest.TestCase):
                 self.assertEqual(read_all(f), b"".join(records))
         finally:
             sender.join(10)
-        # The bound itself: 64 MiB and then the end of file are read whole, and past 64 MiB it is EFBIG, before the end
-        # of file: the feeder holds its end open until the test has its answer. A bound in reads, none, or a larger one
-        # passed the check above (the break test of 29e724b, H3; GPT's thirty-ninth review), and so did one applied
-        # only at the end of file, which reads a file with no end without limit (the break test of 360fb6d, H2)
+        # The bound itself, read from a pipe whose write end the test holds until read_all has answered, with each
+        # read watched for an end of file (a read of 0 bytes): 64 MiB and then the end of file are read whole, and one
+        # byte more is EFBIG with no end of file read. A bound in reads, none, a larger one (the break test of
+        # 29e724b, H3; GPT's thirty-ninth review), one applied only at the end of file (the break test of 360fb6d,
+        # H2) and one a byte too large all fail it. The feeder's thread's life showed neither the exact bound nor
+        # that EFBIG came before the end of file (GPT's forty-first review); the waits here only bound the test
+        import types
 
-        def feed(w, size, hold):
-            try:
-                with open(w, "wb", buffering=0) as out:
-                    block, left = bytes(65536), size
-                    while left:
-                        left -= out.write(block[:min(left, len(block))])
-                    hold.wait(10)  # no end of file until the test has its answer, or 10 s have passed
-            except BrokenPipeError:  # read_all stopped at EFBIG, and closed its end
-                pass
-        for size in (64 << 20, (64 << 20) + 65536):
+        def read_through(size, close_after_feed):  # (what read_all gave or raised, whether it read an end of file)
             r, w = os.pipe()
-            hold = threading.Event()
-            feeder = threading.Thread(target=feed, args=(w, size, hold), daemon=True)
+            eof, outcome, answered = [], {}, threading.Event()
+
+            def watched_read(fd, n):
+                data = os.read(fd, n)
+                if not data:
+                    eof.append(fd)
+                return data
+            read_all = self.reuse_def("read_all", {"os": types.SimpleNamespace(read=watched_read), "errno": errno})
+
+            def read():
+                try:
+                    with open(r, "rb", buffering=0) as f:
+                        outcome["read"] = len(read_all(f))
+                except OSError as e:
+                    outcome["errno"] = e.errno
+                finally:
+                    answered.set()
+
+            def feed(fd=w):
+                block, left = bytes(65536), size
+                try:
+                    while left:
+                        left -= os.write(fd, block[:min(left, len(block))])
+                except BrokenPipeError:  # read_all answered, and closed its end
+                    pass
+            reader, feeder = (threading.Thread(target=t, daemon=True) for t in (read, feed))
+            reader.start()
             feeder.start()
             try:
-                with open(r, "rb", buffering=0) as f:
-                    if size == 64 << 20:
-                        hold.set()  # the end of file comes once 64 MiB is written
-                        self.assertEqual(len(read_all(f)), size)
-                    else:
-                        with self.assertRaises(OSError) as raised:
-                            read_all(f)
-                        self.assertEqual(raised.exception.errno, errno.EFBIG)
-                        self.assertTrue(feeder.is_alive(), "EFBIG came only at the end of file")
+                feeder.join(60)  # every byte written, or the reader gone
+                if close_after_feed:
+                    os.close(w)  # the end of file
+                    w = None
+                answered.wait(60)  # a reader that waits for an end of file the test does not give answers only below
             finally:
-                hold.set()
-                feeder.join(10)
+                if w is not None:
+                    os.close(w)  # releases a reader that waits for the end of file
+                reader.join(60)
+            return outcome, bool(eof)
+        self.assertEqual(read_through(64 << 20, True), ({"read": 64 << 20}, True))
+        self.assertEqual(read_through((64 << 20) + 1, False), ({"errno": errno.EFBIG}, False))
 
     @unittest.skipUnless(LINUX, "B3's case reads /proc on Linux")
     def test_b3_record_retries_stop_at_the_scans_deadline(self):
