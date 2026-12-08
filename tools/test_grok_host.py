@@ -2418,6 +2418,8 @@ class GPTReview6067c87(GPTReviewBde1039):
             "unbound partialmethod(generator)": (Methods.gm, (None, None)),
             "bound partialmethod(async)": (Methods().am, (None,)),
             "partial(object with __call__ = partialmethod(async))": (functools.partial(AsyncCall()), (None,)),
+            "unbound partialmethod(partialmethod(async))": (Methods.nested, (None, None)),  # GPT on 46fa979 (P3)
+            "bound partialmethod(partialmethod(async))": (Methods().nested, (None,)),
         }
         accepted = {
             "__call__ = partialmethod(sync)": (SyncCall(), (None,)),
