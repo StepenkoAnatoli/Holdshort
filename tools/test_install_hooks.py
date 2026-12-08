@@ -211,8 +211,8 @@ class SetupMachineSafety(unittest.TestCase):
                               "-Dest", "destination"])
         for command in launchers:
             with self.subTest(launcher=command[0]):
-                done = subprocess.run(command, cwd=self.root, env=self.env,
-                                      capture_output=True, text=True, timeout=60)
+                done = subprocess.run(command, cwd=self.root, env=self.env,  # the script's text is UTF-8
+                                      capture_output=True, text=True, encoding="utf-8", timeout=60)
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn("clone of missing-repository", done.stdout + done.stderr)
                 self.assertNotIn("wiring core.hooksPath", done.stdout + done.stderr)
@@ -238,7 +238,7 @@ class SetupMachineSafety(unittest.TestCase):
             "if '--check' in sys.argv: sys.exit(1)\n"
             "print('[REDACTED-github-pat-fine-grained]')\n", encoding="utf-8")
         done = subprocess.run(["bash", str(TOOLS / "setup_machine.sh")], cwd=self.root,
-                              env=self.env, capture_output=True, text=True, timeout=60)
+                              env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("hook did not allow a clean commit", done.stdout + done.stderr)
         self.assert_preserved()
@@ -303,7 +303,7 @@ class SetupMachineProofCause(unittest.TestCase):
         (self.root / "tools" / "install_hooks.py").write_text(
             "import pathlib, subprocess\n"
             "p = pathlib.Path('.git/hooks/pre-commit')\n"
-            f"p.write_text({hook!r})\n"
+            f"p.write_text({hook!r}, encoding='utf-8')\n"
             "p.chmod(0o755)\n"
             "subprocess.run(['git', 'config', 'core.hooksPath', '.git/hooks'], check=True)\n",
             encoding="utf-8")
@@ -311,7 +311,7 @@ class SetupMachineProofCause(unittest.TestCase):
         self.run_git("-c", "commit.gpgsign=false", "commit", "-qm", "stub hook", "--no-verify")
         self.head = self.run_git("rev-parse", "HEAD").stdout
         done = subprocess.run(["bash", str(TOOLS / "setup_machine.sh")], cwd=self.root,
-                              env=self.env, capture_output=True, text=True, timeout=120)
+                              env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=120)
         return done.returncode, done.stdout + done.stderr
 
     def assert_checkout_untouched(self):
@@ -395,8 +395,8 @@ class HookInterpreter(unittest.TestCase):
         try:
             (c["repo"] / "f.txt").write_text("x\n", encoding="utf-8")
             subprocess.run(["git", "add", "-A"], cwd=c["repo"], env=c["env"], check=True)
-            done = subprocess.run(["git", "commit", "-m", "t"], cwd=c["repo"], env=c["env"],
-                                  capture_output=True, text=True)
+            done = subprocess.run(["git", "commit", "-m", "t"], cwd=c["repo"], env=c["env"],  # the hook's text is UTF-8
+                                  capture_output=True, text=True, encoding="utf-8")
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
             self.assertTrue((c["repo"] / "gate-ran").is_file(),
                             "the hook must run the gate where only python3 exists")
@@ -411,8 +411,8 @@ class HookInterpreter(unittest.TestCase):
             (c["bin"] / "python3").unlink()
             (c["repo"] / "f.txt").write_text("x\n", encoding="utf-8")
             subprocess.run(["git", "add", "-A"], cwd=c["repo"], env=c["env"], check=True)
-            done = subprocess.run(["git", "commit", "-m", "t"], cwd=c["repo"], env=c["env"],
-                                  capture_output=True, text=True)
+            done = subprocess.run(["git", "commit", "-m", "t"], cwd=c["repo"], env=c["env"],  # the hook's text is UTF-8
+                                  capture_output=True, text=True, encoding="utf-8")
             self.assertNotEqual(done.returncode, 0, "a missing interpreter must refuse the commit")
             self.assertIn("no python3 on PATH", done.stdout + done.stderr)
             self.assertFalse((c["repo"] / "gate-ran").exists())
