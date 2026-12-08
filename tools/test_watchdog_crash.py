@@ -2132,49 +2132,68 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # children are reaped, and a child it has that has ended (a startup hook's, say) is reaped here, as the cleanup
     # reaps one, before "no child" (ECHILD) is required; such a child made B3 skip where the cleanup would have reaped
     # it and verified (the break test of 360fb6d, H4)
-    if not he._become_subreaper():
-        out["cleanup_unusable"] = f"it could not become a subreaper (host_execution: {he._why_no_subreaper()})"
-    else:
+    def ask_in_child(limit=5):  # why waitid with P_ALL cannot be asked here, from how a child asking it ends, or None
+        # The asker has no child, so its call returns at once. It holds none of case()'s pipes: one that could not be
+        # ended held case() to its 120 s timeout. It is given LIMIT seconds to end, then SIGKILL and LIMIT seconds more
+        # to be seen ended; a refused kill, or one not seen to take effect, is reported, and the asker may run on
+        # (GPT's forty-first review: the kill's refusal ended the case, and the wait after it had no bound)
         asker = os.fork()
-        if asker == 0:  # asks, and ends whatever the answer; only how it ended counts
+        if asker == 0:  # asks, and ends whatever the answer; only how it ends counts
             try:
+                for fd in (0, 1, 2):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
                 os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
             except BaseException:
                 pass
             finally:
                 os._exit(0)
-        status, asked_by = None, time.monotonic() + 5
-        while status is None and time.monotonic() < asked_by:
-            pid, st = os.waitpid(asker, os.WNOHANG)
-            if pid:
-                status = st
-            else:
+
+        def ended_by(deadline):  # the asker's wait status once it has ended (it is then reaped), or None at DEADLINE
+            while True:
+                pid, status = os.waitpid(asker, os.WNOHANG)
+                if pid:
+                    return status
+                if time.monotonic() >= deadline:
+                    return None
                 time.sleep(0.01)
+        status = ended_by(time.monotonic() + limit)
         if status is None:
-            os.kill(asker, signal.SIGKILL)
-            os.waitpid(asker, 0)
-            out["cleanup_unusable"] = ("waitid with P_ALL, whose answer the cleanup rests on, did not return in 5 s "
-                                       "in the child that asked it (a made-up EINTR, which CPython retries, holds it)")
-        elif os.WIFSIGNALED(status):
-            out["cleanup_unusable"] = ("waitid with P_ALL, whose answer the cleanup rests on, ended the child that "
-                                       f"asked it by signal {os.WTERMSIG(status)}")
-    for _ in range(100):
-        if "cleanup_unusable" in out:
-            break
-        try:
-            ended_child = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-        except ChildProcessError:  # ECHILD: no child, as required
-            break
-        except OSError as e:
-            out["cleanup_unusable"] = f"waitid with P_ALL, whose answer the cleanup rests on, was refused ({e!r})"
-            break
-        if ended_child is None:
-            out["cleanup_unusable"] = ("waitid with P_ALL answered that it has a child that has not ended (or made "
-                                       "that answer up), though both of its children are reaped")
-            break
-        os.waitpid(ended_child.si_pid, 0)  # an ended child it did not start as B3's: reaped, as the cleanup reaps one
+            why = (f"waitid with P_ALL, whose answer the cleanup rests on, did not return in {limit} s in the child "
+                   "that asked it (a made-up EINTR, which CPython retries, holds it)")
+            try:
+                os.kill(asker, signal.SIGKILL)
+            except OSError as e:
+                return f"{why}, and the kill of that child was refused ({e!r}): it may run on"
+            if ended_by(time.monotonic() + limit) is None:
+                return f"{why}, and that child was not seen to end within {limit} s of SIGKILL: it may run on"
+            return why
+        if os.WIFSIGNALED(status):
+            return ("waitid with P_ALL, whose answer the cleanup rests on, ended the child that asked it by signal "
+                    f"{os.WTERMSIG(status)}")
+        return None
+
+    def no_child_left(reaps=100):  # why the case cannot show it has no child, or None; it reaps its ended children
+        for _ in range(reaps):
+            try:
+                ended_child = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError:  # ECHILD: no child, as required
+                return None
+            except OSError as e:
+                return f"waitid with P_ALL, whose answer the cleanup rests on, was refused ({e!r})"
+            if ended_child is None:
+                return ("waitid with P_ALL answered that it has a child that has not ended (or made that answer up), "
+                        "though both of its children are reaped")
+            os.waitpid(ended_child.si_pid, 0)  # one it did not start as B3's: reaped, as the cleanup reaps one
+        return f"waitid with P_ALL still answered that it has an ended child after {reaps} were reaped"
+    if not he._become_subreaper():
+        out["cleanup_unusable"] = f"it could not become a subreaper (host_execution: {he._why_no_subreaper()})"
     else:
-        out["cleanup_unusable"] = "waitid with P_ALL still answered that it has an ended child after 100 were reaped"
+        why = ask_in_child() or no_child_left()
+        if why:
+            out["cleanup_unusable"] = why
     if "cleanup_unusable" in out:
         print(json.dumps(out))
         sys.exit(0)
@@ -2894,6 +2913,47 @@ class GroupIdReuse(unittest.TestCase):
         self.assertIn("/proc could not show processes [7] (the first: /proc/7/status could not be opened", why or "")
         self.assertIn("and the scan's 10 s ran out", why or "")
         self.assertNotIn("still lists it", why or "")
+
+    @unittest.skipUnless(LINUX, "B3's case asks waitid on Linux")
+    def test_b3_preflight_child_is_bounded_and_its_kill_may_fail(self):
+        # B3's case asks waitid with P_ALL first in a child (ask_in_child). Here its fork, waits and kill are the
+        # test's own, and its clock is moved by its sleeps: no process is made. Every outcome ends within the limit
+        # and the limit after SIGKILL, no wait blocks, and a refused kill or a child not seen to end is reported, not
+        # raised (GPT's forty-first review: a refused kill ended the case, and the wait after SIGKILL had no bound)
+        import types
+
+        def ask(answer, kill_refused=False, dies=True):  # (why, the clock at the end, the kills sent)
+            now, kills = [0.0], []
+
+            def waitpid(pid, flags):
+                self.assertEqual((pid, flags), (42, os.WNOHANG), "a wait that blocks, or not the asker's")
+                if kills:
+                    return (42, signal.SIGKILL) if dies else (0, 0)
+                return answer
+
+            def kill(pid, sig):
+                if kill_refused:
+                    raise PermissionError(errno.EPERM, "Operation not permitted")
+                kills.append((pid, sig))
+            fake_os = types.SimpleNamespace(fork=lambda: 42, waitpid=waitpid, kill=kill, WNOHANG=os.WNOHANG,
+                                            WIFSIGNALED=os.WIFSIGNALED, WTERMSIG=os.WTERMSIG)
+            clock = types.SimpleNamespace(monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
+            why = self.reuse_def("ask_in_child", {"os": fake_os, "time": clock, "signal": signal})()
+            return why, now[0], kills
+        self.assertEqual(ask((42, 0)), (None, 0.0, []))  # returned at once, as a real kernel's answer does
+        why, _, _ = ask((42, int(signal.SIGSYS)))  # ended by SIGSYS (a policy that traps the call)
+        self.assertIn(f"ended the child that asked it by signal {int(signal.SIGSYS)}", why)
+        why, at, kills = ask((0, 0))  # never returns; SIGKILL ends it
+        self.assertIn("did not return in 5 s", why)
+        self.assertNotIn("may run on", why)
+        self.assertEqual(kills, [(42, signal.SIGKILL)])
+        self.assertLess(at, 10.1)
+        why, at, kills = ask((0, 0), kill_refused=True)
+        self.assertIn("and the kill of that child was refused (PermissionError", why)
+        self.assertLess(at, 5.1)
+        why, at, kills = ask((0, 0), dies=False)  # SIGKILL sent, the child not seen to end
+        self.assertIn("not seen to end within 5 s of SIGKILL: it may run on", why)
+        self.assertLess(at, 10.1)
 
     @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
     def test_b4_linux_a_case_namespace_ends_when_its_launcher_is_killed(self):
