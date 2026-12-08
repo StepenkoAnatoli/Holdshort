@@ -2717,6 +2717,31 @@ class GroupIdReuse(unittest.TestCase):
                 self.assertEqual(read_all(f), b"".join(records))
         finally:
             sender.join(10)
+        # The bound itself: 64 MiB and then the end of file are read whole, and one byte more is EFBIG. A bound in
+        # reads, none, or a larger one passed the check above (the break test of 29e724b, H3; GPT's thirty-ninth review)
+
+        def feed(w, size):
+            try:
+                with open(w, "wb", buffering=0) as out:
+                    block, left = bytes(65536), size
+                    while left:
+                        left -= out.write(block[:min(left, len(block))])
+            except BrokenPipeError:  # read_all stopped at EFBIG, and closed its end
+                pass
+        for size in (64 << 20, (64 << 20) + 1):
+            r, w = os.pipe()
+            feeder = threading.Thread(target=feed, args=(w, size), daemon=True)
+            feeder.start()
+            try:
+                with open(r, "rb", buffering=0) as f:
+                    if size == 64 << 20:
+                        self.assertEqual(len(read_all(f)), size)
+                    else:
+                        with self.assertRaises(OSError) as raised:
+                            read_all(f)
+                        self.assertEqual(raised.exception.errno, errno.EFBIG)
+            finally:
+                feeder.join(10)
 
     @unittest.skipUnless(LINUX, "B3's case reads /proc on Linux")
     def test_b3_record_retries_stop_at_the_scans_deadline(self):
@@ -2742,6 +2767,17 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual(found, [])
         self.assertIn("/proc could not show processes [7]", why or "")
         self.assertIn("though /proc still lists it, and the scan's 10 s ran out", why or "")
+        # A record whose first open fails after the deadline makes no listing to tell whether it is gone, and is
+        # unreadable: here the first listing ends past a deadline 0.1 s away. Without that branch the record was listed
+        # again; made to take the record as gone, the session read as empty with pid 7 unseen (the break test of
+        # 29e724b, H1; GPT's thirty-ninth review)
+        listings.clear()
+        found, why = live_members(7, set(), time.monotonic() + 0.1)
+        self.assertEqual(len(listings), 1, why)
+        self.assertEqual(found, [])
+        self.assertIn("/proc could not show processes [7] (the first: /proc/7/status could not be opened", why or "")
+        self.assertIn("and the scan's 10 s ran out", why or "")
+        self.assertNotIn("still lists it", why or "")
 
     @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
     def test_b4_linux_a_case_namespace_ends_when_its_launcher_is_killed(self):
