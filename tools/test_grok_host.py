@@ -2763,7 +2763,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 
 
 class GPTReview7da420c(OwnerDecisions46fa979):
-    """GPT's reviews of 7da420c (Convos #71: q1, q2) and d081534 (Convos #73: q3, q4)."""
+    """GPT's reviews of 7da420c (Convos #71: q1, q2), d081534 (Convos #73: q3, q4) and 1d5ac28 (Convos #75: q5)."""
 
     def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
         self.assertFalse(t.is_alive())
@@ -2776,48 +2776,31 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         self.assertNotIn(h, self.ledger.read_text() if self.ledger.exists() else "")
         self.assertEqual(list(st.glob("dispatch-*")), [])
 
-    def test_q1_the_paths_the_watchdog_writes_before_the_launch_are_checked_before_the_reservation(self):
-        # F1: the preflight probed a random sibling; the watchdog writes watchdog-state.json.tmp (and renames it over the
-        # state) before it launches. A directory there passed the preflight, and the watchdog then failed after the
-        # reservation and the issued authorization; a symbolic link there was written through.
+    def test_q1_an_entry_at_the_old_fixed_temporary_name_obstructs_nothing(self):
+        # GPT on 7da420c, F1: the watchdog wrote the fixed watchdog-state.json.tmp before it launched, and a directory
+        # there failed it after the reservation (a symbolic link there was written through); the preflight then refused
+        # both. Since GPT on 1d5ac28 (F1) the watchdog writes a new, exclusively created sibling instead: neither entry
+        # is opened, the dispatch sends, and both are left as they were.
         import os
         D = _load(DISPATCH, "grok_dispatch_gpt_7da_q1")
-        st = self.dir / "st"
-        tmp = st / "watchdog-state.json.tmp"
         target = self.dir / "q1-elsewhere"
-
-        def as_directory():
-            tmp.mkdir()
-
-        def as_symlink():
-            target.write_text("keep")
-            os.symlink(target, tmp)
-        cases = {"a directory at watchdog-state.json.tmp": as_directory}
+        target.write_text("keep")
+        cases = {"a directory at watchdog-state.json.tmp": lambda tmp: tmp.mkdir()}
         if os.name != "nt":
-            cases["a symbolic link at watchdog-state.json.tmp"] = as_symlink
-        for label, prepare in cases.items():
+            cases["a symbolic link at watchdog-state.json.tmp"] = lambda tmp: os.symlink(target, tmp)
+        for n, (label, prepare) in enumerate(cases.items()):
             with self.subTest(label):
-                brief = self.own_brief(f"q1-{abs(hash(label))}")
-                h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
-                st.mkdir(exist_ok=True)
-                prepare()
-                try:
-                    t, rc, out = self.run_parent(D, self.dispatch_args(brief))
-                    self.assert_refused_before_reservation(out, rc, t, h, st, "watchdog-state.json.tmp")
-                    self.assertFalse((st / "watchdog-state.json").exists(), "the watchdog ran")
-                finally:
-                    if tmp.is_symlink():
-                        tmp.unlink()
-                    elif tmp.is_dir():
-                        tmp.rmdir()
-                if target.exists():
-                    self.assertEqual(target.read_text(), "keep")
-        self.assertEqual(self.mock.requests(), [])
-        # control: with the path clear, the same dispatcher sends
-        brief = self.own_brief("q1-control")
-        t, rc, out = self.run_parent(D, self.dispatch_args(brief))
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(len(self.mock.requests()), 1)
+                st = self.dir / f"q1-st-{n}"
+                st.mkdir()
+                tmp = st / "watchdog-state.json.tmp"
+                prepare(tmp)
+                brief = self.own_brief(f"q1-{n}")
+                t, rc, out = self.run_parent(D, self.dispatch_args(brief) + ["--state-dir", str(st)])
+                self.assertFalse(t.is_alive())
+                self.assertEqual(rc, 0, out)
+                self.assertTrue(tmp.is_symlink() or tmp.is_dir())
+                self.assertEqual(target.read_text(), "keep")
+        self.assertEqual(len(self.mock.requests()), len(cases))
 
     def test_q2_a_timeout_outside_float_range_is_a_clean_refusal(self):
         # F2: an int --timeout outside float range raised OverflowError in the timeout predicate (a traceback, after
@@ -2878,6 +2861,25 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         t, rc, out = self.run_parent(D, self.dispatch_args(brief), patches=[mock.patch.object(os, "fsync", fsync)])
         self.assert_refused_before_reservation(out, rc, t, h, st, "cannot be flushed")
         self.assertEqual(self.mock.requests(), [])
+
+    def test_q5_a_hard_link_at_the_old_temporary_name_is_never_written_through(self):
+        # GPT on 1d5ac28, F1 (P1): the watchdog opened the fixed watchdog-state.json.tmp with truncation, so a hard link
+        # there to another file had that file overwritten with the supervisor's state
+        import os
+        D = _load(DISPATCH, "grok_dispatch_gpt_1d5_q5")
+        st = self.dir / "q5-st"
+        st.mkdir()
+        other = self.dir / "q5-elsewhere.txt"
+        other.write_bytes(b"another file\n")
+        try:
+            os.link(other, st / "watchdog-state.json.tmp")
+        except OSError as e:
+            self.skipTest(f"no hard links here ({e})")
+        t, rc, out = self.run_parent(D, self.dispatch_args(self.own_brief("q5")) + ["--state-dir", str(st)])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(other.read_bytes(), b"another file\n")
+        self.assertEqual(len(self.mock.requests()), 1)
+
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch

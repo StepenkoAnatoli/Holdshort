@@ -505,11 +505,12 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout):
       as the watchdog leaves it;
     - <state>: read with the watchdog's load_state; replaced by save_state's rename (checked by state_write_problem:
       not a directory; in a sticky directory, owned as rename requires);
-    - <state>.tmp: save_state's temporary file, by state_write_problem: a regular file or absent (never followed,
-      never opened if it is a FIFO or device), opened for writing as save_state opens it but not truncated, and when
-      absent created exclusively and removed;
-    - the directory opened read-only and flushed, as save_state flushes it on POSIX, and <state>.tmp flushed
-      (state_write_problem; GPT on d081534, F2: a directory that opens can still refuse an fsync).
+    - save_state's temporary file: a new, uniquely named sibling created exclusively (GPT on 1d5ac28, F1: the fixed
+      <state>.tmp was opened with truncation, so a hard link there was written through); state_write_problem creates
+      one with the same function, flushes it and removes it. No existing file is opened for it, so nothing already in
+      the directory can block it or be written through;
+    - the directory opened read-only and flushed, as save_state flushes it on POSIX (state_write_problem; GPT on
+      d081534, F2: a directory that opens can still refuse an fsync).
     state_write_problem runs under the lock, as the watchdog saves under it. Not checked, and why: the rename itself
     (performing it would replace the state); the I/O limits of the write itself (a full disk or quota, or an I/O
     error while it writes or flushes, can still fail the watchdog's save); the escalation package
