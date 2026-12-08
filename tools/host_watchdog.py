@@ -389,14 +389,15 @@ def main(argv: list[str] | None = None) -> int:
         safe_print("host_watchdog: FAIL-CLOSED — --timeout must be > 0", file=sys.stderr)
         return 3
     for fd in args.hold_fd:  # before any state or descriptor of this process exists (GPT on 2211eb2)
-        is_open = fd >= 0
+        is_open = fd >= 3  # 0-2 are the command's stdin, stdout and stderr, never a held descriptor
         if is_open:
             try:
                 os.fstat(fd)
             except OSError:
                 is_open = False
         if not is_open:
-            safe_print("host_watchdog: FAIL-CLOSED — --hold-fd must name a descriptor this process inherited open",
+            safe_print("host_watchdog: FAIL-CLOSED — --hold-fd must name a descriptor (3 or above) this process "
+                       "inherited open",
                        file=sys.stderr)
             return 3
     if args.allowance not in (0, REPAIR_ALLOWANCE_DEFAULT):

@@ -220,8 +220,8 @@ tree has ended; the command never inherits it. A caller that passes a
 descriptor holding a `flock` keeps its lock for as long as the command's tree
 lives, even if the caller dies first (the Grok host's `run_checks.py` locks
 its workspace this way). On Windows the descriptor stays with the watchdog.
-A negative or closed descriptor fails closed (exit `3`) before any state is
-written. Each attempt in the state file records the cleanup the watchdog
+A closed descriptor, or one below 3 (stdin, stdout or stderr), fails closed
+(exit `3`) before any state is written. Each attempt in the state file records the cleanup the watchdog
 found: `exit_cleanup` after an exit, `cleanup` after a timeout.
 
 If the supervisor itself dies (killed, Ctrl-C, a lost session), the command

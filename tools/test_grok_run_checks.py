@@ -939,6 +939,28 @@ class BreakTest1e4bd27(Base):
                 self.assertFalse(self.qdir.exists() and any(self.qdir.iterdir()))
                 self.assertFalse(calls.exists())
 
+    def test_b5_the_lock_is_never_passed_on_as_a_standard_descriptor(self):
+        # H6: started with stdin closed, the workspace lock could take descriptor 0 and reach the watchdog, the keeper
+        # and the command as their stdin
+        fake, calls = self.fake_host()
+        driver = ("import importlib.util, sys\nfrom pathlib import Path\n"
+                  "spec = importlib.util.spec_from_file_location('rc_b5', sys.argv[1])\n"
+                  "rc = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(rc)\n"
+                  "rc.HERE, rc.TEST_QUARANTINE_ROOT = Path(sys.argv[2]), sys.argv[3]\n"
+                  "sys.argv = ['run_checks.py', *sys.argv[4:]]\nsys.exit(rc.main())\n")
+        # the quarantine walk's descriptors alternate, so the lock's number depends on the depth of the path: both
+        # parities, each with standard descriptors closed
+        for depth, closed in ((0, "0<&-"), (1, "0<&-"), (1, "0<&- 1>&-"), (1, "0<&- 2>&-")):
+            with self.subTest(depth=depth, closed=closed):
+                calls.unlink(missing_ok=True)
+                root = self.qroot / "deeper" if depth else self.qroot
+                root.mkdir(exist_ok=True)
+                argv = [sys.executable, "-c", driver, str(RUN_CHECKS), str(fake), str(root), "--brief",
+                        str(self.brief("python3 -m unittest")), "--state-dir", str(self.state)]
+                subprocess.run(["bash", "-c", 'exec "$@" ' + closed, "bash", *argv], capture_output=True, timeout=60)
+                fds = [json.loads(line)["hold_fd"] for line in calls.read_text().splitlines()]
+                self.assertTrue(fds and all(fd >= 3 for fd in fds), fds)
+
 
 class SymlinkedTempDir(unittest.TestCase):
     """GPT on 7519b31, P3: where the temp directory itself is reached through a symlink (macOS: /tmp, /var), the
@@ -1049,7 +1071,7 @@ class LockOutlivesTheFrontEnd(Base):
         ran = self.dir / "ran"
         closed = os.open(os.devnull, os.O_RDONLY)
         os.close(closed)
-        for fd in ("-1", str(closed)):
+        for fd in ("-1", str(closed), "0", "1", "2"):  # 0-2: standard descriptors, never a held lock (break test, H6)
             with self.subTest(fd=fd):
                 state = self.dir / f"wd-{fd}.json"
                 p = subprocess.run([sys.executable, str(self.WATCHDOG), "--task-id", "t", "--state", str(state),

@@ -367,6 +367,10 @@ def _lock_workspace(ws: Path) -> int | str | None:
     except OSError as exc:  # no lock support (ENOLCK), or a filesystem that refuses it
         os.close(fd)
         return f"the workspace {ws} cannot be locked ({exc.strerror})"
+    if fd < 3:  # started with a standard descriptor closed: never hand the lock on as a child's stdin/out/err (H6)
+        high = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)  # the same open file description, so the same lock
+        os.close(fd)
+        fd = high
     return fd
 
 
