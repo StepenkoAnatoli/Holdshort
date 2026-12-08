@@ -238,7 +238,7 @@ def load_state(path: Path, task_id: str) -> dict[str, Any]:
     if not path.exists() and not path.is_symlink():
         return {"task_id": task_id, "attempts": 0, "repairs_used": 0, "history": []}
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_state_object)
+        doc = json.loads(_read_regular_text(path), object_pairs_hook=_unique_state_object)
         _validate_state(doc, task_id)
     except Exception as e:
         raise SystemExit(f"host_watchdog: FAIL-CLOSED — state file {path} invalid ({e}); "
@@ -246,10 +246,62 @@ def load_state(path: Path, task_id: str) -> dict[str, Any]:
     return doc
 
 
-def _state_tmp(path: Path) -> Path:
-    """The temporary file save_state writes and renames over the state: one name for save_state and
-    state_write_problem."""
-    return path.with_suffix(path.suffix + ".tmp")
+def _read_regular_text(path) -> str:
+    """The text of the regular file at path, as read_text reads it, but opened without blocking and checked through
+    the descriptor it opened: a FIFO there is an OSError, not a wait for a writer (GPT on 1d5ac28, F3)."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path} is not a regular file")
+        f = os.fdopen(fd, "r", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+    with f:
+        return f.read()
+
+
+def _new_sibling(path: Path) -> tuple[int, Path]:
+    """A new, uniquely named file beside path, created exclusively (O_EXCL, never through a link) and opened for
+    writing: the descriptor and its name. No file that already exists, under any name, is opened (GPT on 1d5ac28, F1:
+    the fixed <state>.tmp was opened with truncation, so a hard link there made a save overwrite another file, or
+    the previous state in place before the rename)."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{os.urandom(8).hex()}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    return os.open(tmp, flags, 0o666), tmp
+
+
+def _write_replacing(path: Path, text: str, *, durable: bool) -> None:
+    """Write text (text mode, as write_text writes it) to a new sibling and rename it over path: path names the old
+    file or the new one, never part of either, and whatever was at path (a link, a FIFO, a file with other names) is
+    replaced, never opened. durable: the new file is flushed to disk before the rename and, on POSIX, the directory
+    after it. The sibling is removed if anything before the rename fails."""
+    fd, tmp = _new_sibling(path)
+    try:
+        f = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        os.unlink(tmp)
+        raise
+    try:
+        with f:
+            f.write(text)
+            if durable:
+                f.flush()
+                os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    if durable and os.name != "nt":
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def state_write_problem(path: Path) -> str | None:
@@ -257,53 +309,43 @@ def state_write_problem(path: Path) -> str | None:
     check before they commit to a run (hosts/grok/dispatch.py supervisor_problem): the supervisor saves its state (the
     in_flight mark) before every launch, so a failure there comes after whatever the dispatcher committed.
 
-    What save_state needs, each checked here: the directory, which must exist (save_state would create it; a
-    dispatcher creates it first); <state>.tmp, opened for writing with creation as open(tmp, "w") opens it, but not
-    truncated, and when absent created only exclusively and removed again; the rename of <state>.tmp over the state:
-    the state must not be a directory, and in a sticky directory (POSIX, not root) the caller must own the directory or
-    both the file it renames and the file it replaces; <state>.tmp flushed (save_state fsyncs it) and, on POSIX, the
-    directory opened read-only and flushed, as save_state does after the rename (GPT on d081534: a filesystem can
-    refuse a directory fsync, EINVAL, although the directory opens; an fsync changes no content).
-    Stricter than save_state in one case: a <state>.tmp that is not a regular file (a symbolic link save_state would
-    write through, a FIFO its open would block on, a directory, a device) is refused without being opened. Not checked:
-    the rename itself (performing it would replace the state), and the I/O limits of the write itself: the space it
-    needs (a full disk or quota) and an I/O error while it is written or flushed still fail save_state."""
-    tmp = _state_tmp(path)
+    save_state creates a new sibling (_new_sibling), writes and flushes it, renames it over the state and, on POSIX,
+    flushes the directory. Checked here, with the same function where one exists: the directory exists; the state is
+    not a directory (the rename would fail); in a sticky directory (POSIX, not root) the caller owns the directory or
+    the state (the rename needs one of them); a new sibling is created as save_state creates it, flushed and removed;
+    and, on POSIX, the directory is opened and flushed (GPT on d081534, F2: a filesystem can refuse a directory
+    fsync although the directory opens; an fsync changes no content). Like save_state, the check opens no file that
+    already exists, so nothing at any path can block it or be written through. Not checked: the rename itself
+    (performing it would replace the state), and the I/O limits of the write itself: the space it needs (a full disk
+    or quota) and an I/O error while it is written or flushed still fail save_state."""
     parent = path.parent
     try:
         st_dir = os.stat(parent)
         st_path = os.lstat(path) if os.path.lexists(path) else None
-        st_tmp = os.lstat(tmp) if os.path.lexists(tmp) else None
     except OSError as e:
         return f"cannot inspect {parent} ({e.strerror or e})"
     if not stat.S_ISDIR(st_dir.st_mode):
         return f"{parent} is not a directory"
     if st_path is not None and stat.S_ISDIR(st_path.st_mode):
-        return f"state file {path} is a directory; {tmp} cannot be renamed over it"
-    if st_tmp is not None and not stat.S_ISREG(st_tmp.st_mode):
-        return f"{tmp} is not a regular file; the state cannot be written through it"
-    if os.name != "nt" and os.geteuid() != 0 and st_dir.st_mode & stat.S_ISVTX and st_dir.st_uid != os.geteuid():
-        for name, st in ((tmp, st_tmp), (path, st_path)):
-            if st is not None and st.st_uid != os.geteuid():
-                return f"{name} belongs to another user in the sticky directory {parent}; it cannot be renamed or replaced"
-    flags = (os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-             | getattr(os, "O_BINARY", 0) | (os.O_EXCL if st_tmp is None else 0))
+        return f"state file {path} is a directory; the new state cannot be renamed over it"
+    if (os.name != "nt" and os.geteuid() != 0 and st_dir.st_mode & stat.S_ISVTX and st_dir.st_uid != os.geteuid()
+            and st_path is not None and st_path.st_uid != os.geteuid()):
+        return f"{path} belongs to another user in the sticky directory {parent}; it cannot be replaced"
     try:
-        fd = os.open(tmp, flags, 0o666)
+        fd, tmp = _new_sibling(path)
     except OSError as e:
-        return f"{tmp} cannot be opened for writing ({e.strerror or e})"
+        return f"a new file cannot be created beside {path} ({e.strerror or e})"
     unflushed = None
     try:
         os.fsync(fd)
     except OSError as e:
-        unflushed = f"{tmp} cannot be flushed ({e.strerror or e})"
+        unflushed = f"a new file beside {path} cannot be flushed ({e.strerror or e})"
     finally:
         os.close(fd)
-    if st_tmp is None:
-        try:
-            os.unlink(tmp)
-        except OSError as e:
-            return f"{tmp} was created by this check and cannot be removed ({e.strerror or e})"
+    try:
+        os.unlink(tmp)
+    except OSError as e:
+        return f"{tmp} was created by this check and cannot be removed ({e.strerror or e})"
     if unflushed:
         return unflushed
     if os.name != "nt":
@@ -321,22 +363,12 @@ def state_write_problem(path: Path) -> str | None:
 
 
 def save_state(path: Path, doc: dict) -> None:
-    """Write the state atomically and durably: the temporary file is flushed to disk before it replaces the state, and
-    on POSIX the directory too after the rename, so a mark such as `in_flight` survives a lost machine, not only a
-    killed process (ADR-0005). Windows cannot open a directory to flush it; there NTFS's journal keeps the rename."""
+    """Write the state atomically and durably: a new, exclusively created sibling is written and flushed to disk
+    before it replaces the state, and on POSIX the directory too after the rename, so a mark such as `in_flight`
+    survives a lost machine, not only a killed process (ADR-0005). Windows cannot open a directory to flush it; there
+    NTFS's journal keeps the rename. No existing file is opened or truncated (GPT on 1d5ac28, F1)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _state_tmp(path)
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(json.dumps(sanitize(doc), indent=2) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    tmp.replace(path)
-    if os.name != "nt":
-        fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+    _write_replacing(path, json.dumps(sanitize(doc), indent=2) + "\n", durable=True)
 
 
 def diff_hash_of(text: str) -> str:
@@ -352,7 +384,7 @@ def build_package(*, task_id: str, brief_path: str, decision_path: str, reason: 
         if not p:
             return None
         try:
-            return json.loads(Path(p).read_text(encoding="utf-8"))
+            return json.loads(_read_regular_text(p))  # never blocks on a FIFO (GPT on 1d5ac28, F3)
         except Exception:
             return {"_unparsed_path": p}
     return sanitize({
@@ -394,7 +426,17 @@ class _TaskLock:
     def acquire(self) -> str:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            f = os.fdopen(os.open(self.path, os.O_RDONLY | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o666), "rb")
+            # opened without blocking and checked through its descriptor: a FIFO there must not stall the supervisor
+            # or a dispatcher's preflight (GPT on 1d5ac28, F3)
+            flags = os.O_RDONLY | os.O_CREAT | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+            fd = os.open(self.path, flags, 0o666)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(f"{self.path} is not a regular file")
+                f = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
         except OSError as e:
             self.error = str(e)
             return self.FAILED
@@ -647,7 +689,8 @@ def _escalate(args, state: dict, reason: str, log_tail: str = "") -> int:
                         human_requested=args.human_requested)
     out = args.escalation_out or args.state.with_name(f"{args.state.stem}.{pkg['status']}.json")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(pkg, indent=2) + "\n", encoding="utf-8")
+    # replaced, never opened: a FIFO there would block the write, a link would be written through (GPT on 1d5ac28)
+    _write_replacing(out, json.dumps(pkg, indent=2) + "\n", durable=False)
     safe_print(f"host_watchdog: {pkg['status']} — {reason} (package: {out}; actions: {', '.join(pkg['actions']) or 'none'})",
           file=sys.stderr)
     return 2

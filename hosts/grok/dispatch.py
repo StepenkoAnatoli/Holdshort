@@ -368,7 +368,7 @@ def _canon(obj) -> bytes:
 
 
 @contextlib.contextmanager
-def _flocked(path: Path):
+def _flocked(path: Path, distinct_from: int | None = None):
     try:
         import fcntl
     except ImportError as exc:
@@ -377,6 +377,9 @@ def _flocked(path: Path):
     # holds no data, so removing a "stale" one while it is held let a second dispatch lock a new file and reserve
     # the same hash. After the flock the path must still name the locked file (it may have been rotated between
     # the open and the flock); otherwise the lock is dropped and taken again on the file the path now names.
+    # distinct_from: a descriptor this process already holds locked. The file opened here must not be that file under
+    # another name (a hard link): a second open file description would wait forever for the flock this process holds
+    # through the first (GPT on 1d5ac28, F2), so that is refused before the flock.
     for _ in range(LOCK_ATTEMPTS):
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600)
         try:
@@ -384,6 +387,11 @@ def _flocked(path: Path):
             prob = _ledger_file_problem(st, path)
             if prob:
                 raise OSError(prob)
+            if distinct_from is not None:
+                held = os.fstat(distinct_from)
+                if (held.st_dev, held.st_ino) == (st.st_dev, st.st_ino):
+                    raise OSError(f"ledger {path.name} is the same file as the ledger locked with it (another name for "
+                                  "it); refusing")
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
                 now = os.stat(path, follow_symlinks=False)
@@ -512,7 +520,7 @@ def _reserve(path: Path, h: str) -> bool:
     reservations still owe the auth ledger (see Capacity above) and refuses (OSError) before recording anything
     when this dispatch would not fit: a full ledger refuses here, never after the hash is reserved or the child
     started."""
-    with _flocked(path) as ledger_fd, _flocked(_auth_ledger(path)) as auth_fd:
+    with _flocked(path) as ledger_fd, _flocked(_auth_ledger(path), distinct_from=ledger_fd) as auth_fd:
         # Read the auth ledger first: which decisions were issued (by nonce), and which nonces were consumed. Every
         # record must be one this dispatcher writes, in the order it writes them; anything else means the auth
         # ledger is not this ledger's, and the accounting below could not hold (break test of 46fa979: counts over
@@ -663,15 +671,18 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout):
     - the state directory: created (parents too), as the lock and save_state would create it, and probed with an
       exclusively created, uniquely named file that is removed (this dispatcher's dispatch-<nonce> directories go
       there too);
-    - <state>.lock: taken and released with the watchdog's own _TaskLock, which creates it if absent; it stays, empty,
-      as the watchdog leaves it;
-    - <state>: read with the watchdog's load_state; replaced by save_state's rename (checked by state_write_problem:
-      not a directory; in a sticky directory, owned as rename requires);
-    - <state>.tmp: save_state's temporary file, by state_write_problem: a regular file or absent (never followed,
-      never opened if it is a FIFO or device), opened for writing as save_state opens it but not truncated, and when
-      absent created exclusively and removed;
-    - the directory opened read-only and flushed, as save_state flushes it on POSIX, and <state>.tmp flushed
-      (state_write_problem; GPT on d081534, F2: a directory that opens can still refuse an fsync).
+    - <state>.lock: taken and released with the watchdog's own _TaskLock, which creates it if absent and opens it
+      without blocking, refusing anything but a regular file (GPT on 1d5ac28, F3: a FIFO there blocked the open); it
+      stays, empty, as the watchdog leaves it;
+    - <state>: read with the watchdog's load_state, opened without blocking and refused unless a regular file (F3);
+      replaced by save_state's rename (checked by state_write_problem: not a directory; in a sticky directory, owned
+      as rename requires);
+    - save_state's temporary file: a new, uniquely named sibling created exclusively (GPT on 1d5ac28, F1: the fixed
+      <state>.tmp was opened with truncation, so a hard link there was written through); state_write_problem creates
+      one with the same function, flushes it and removes it. No existing file is opened for it, so nothing already in
+      the directory can block it or be written through;
+    - the directory opened read-only and flushed, as save_state flushes it on POSIX (state_write_problem; GPT on
+      d081534, F2: a directory that opens can still refuse an fsync).
     state_write_problem runs under the lock, as the watchdog saves under it. Not checked, and why: the rename itself
     (performing it would replace the state); the I/O limits of the write itself (a full disk or quota, or an I/O
     error while it writes or flushes, can still fail the watchdog's save); the escalation package
