@@ -1732,14 +1732,21 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             # answered EAGAIN, so proc_blind's parse raised AttributeError, the case ended, and B3 failed with "1 != 0"
             # where it should skip (the break test of 8462ad0, H3); and it returned what it had when a later read(2)
             # answered EAGAIN, so a record cut short read as the whole of it (GPT's thirty-seventh review). os.read
-            # raises BlockingIOError there instead, an OSError handled where the other read errors are
-            chunks = []
-            for _ in range(1024):  # at most 64 MiB, in reads of 64 KiB
+            # raises BlockingIOError there instead, an OSError handled where the other read errors are.
+            # The bound is 64 MiB read, not a number of reads: a /proc file gives a page or so per read(2) whatever
+            # the count (a seq_file such as mountinfo gives at most its buffer, one record when a record is over half a
+            # page), so a bound of 1,024 reads stopped a mount table of 1,100 mounts on long paths (2.3 MB) with "no end
+            # of file within 64 MiB", and B3 skipped where it should pass (the break test of 652c581, H2; GPT's
+            # thirty-eighth review)
+            chunks, size = [], 0
+            while True:
                 chunk = os.read(f.fileno(), 65536)
                 if not chunk:
                     return b"".join(chunks)
+                size += len(chunk)
+                if size > 64 << 20:
+                    raise OSError(errno.EFBIG, f"{f.name}: more than 64 MiB read, and no end of file")
                 chunks.append(chunk)
-            raise OSError(errno.EFBIG, f"{f.name}: no end of file within 64 MiB")
 
         # Both fail closed: a /proc that cannot be read or parsed is one that cannot show the group empty, never an
         # empty listing, and never an error that ends this case (GPT's twenty-first review: a refused read of
