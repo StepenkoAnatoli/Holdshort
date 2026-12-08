@@ -4947,6 +4947,19 @@ class Coord25_IntegrationOf26570ad(Base):
                     f.unlink(missing_ok=True)
                 self._refused(st / name)
 
+    def test_a_request_log_only_resembling_a_temporary_name_is_used(self):
+        # #185 (GPT on 26570ad, 9) refuses only the supervisor's exact temporary names, .hs-<SIBLING_HEX hex>.tmp; real
+        # mode's own files follow the same rule (the coordinator on the merge of cf46401)
+        for name in (".hs-requests.tmp", ".hs-0123456789abcde.tmp", ".hs-0123456789abcdefg.tmp", ".hs-0123456789ABCDEZ.tmp"):
+            with self.subTest(name):
+                shutil.rmtree(self.dir / "state", ignore_errors=True)
+                for f in (self.used, self.used.with_name(self.used.name + ".auth")):
+                    f.unlink(missing_ok=True)
+                self.log = self.dir / "state" / name
+                bp, pp, dp, _ = self.decided()
+                rc, rec, _, _ = self.dispatch(bp, pp, dp)
+                self.assertEqual((rc, len(rec.calls)), (0, 1), self.out)
+
     def test_control_a_request_log_elsewhere_in_the_state_directory_is_used(self):
         self.log = self.dir / "state" / "requests.jsonl"
         bp, pp, dp, _ = self.decided()

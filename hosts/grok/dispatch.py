@@ -730,8 +730,11 @@ def _real_files_clash(wd, state: Path, paths):
     """Why one of real mode's own files (the spend ledger, its head and lock, the request log) is one of the
     supervisor's files for this state, or None: the same comparison _ledger_clash makes for the replay ledger (#185,
     GPT on a723774, F2), applied to the files real mode writes beside it (the coordinator on the merge of 26570ad: a
-    request log named watchdog-state.json was appended to where the watchdog keeps its state)."""
-    prefix, suffix = _name_key(wd.SIBLING_PREFIX), _name_key(wd.SIBLING_SUFFIX)
+    request log named watchdog-state.json was appended to where the watchdog keeps its state). The temporary names are
+    matched exactly as _ledger_clash matches them (wd.SIBLING_PREFIX, wd.SIBLING_HEX hex digits, wd.SIBLING_SUFFIX,
+    under _name_key; #185, GPT on 26570ad, 9): a name only resembling them is real mode's to use."""
+    sibling = re.compile(re.escape(_name_key(wd.SIBLING_PREFIX)) + f"[0-9a-f]{{{wd.SIBLING_HEX}}}"
+                         + re.escape(_name_key(wd.SIBLING_SUFFIX)))
     for f in paths:
         f = Path(f)
         for own in wd.supervisor_paths(state):
@@ -739,8 +742,7 @@ def _real_files_clash(wd, state: Path, paths):
                 return (f"real mode's file {f} is the supervisor's {own.name} in {state.parent} (the same file or the "
                         "same name); keep the spend ledger and the request log apart from the --state-dir's supervisor "
                         "files")
-        key = _name_key(f.name)
-        if key.startswith(prefix) and key.endswith(suffix) and _same_dir(f.parent, state.parent):
+        if sibling.fullmatch(_name_key(f.name)) and _same_dir(f.parent, state.parent):
             return (f"real mode's file {f} is named like the supervisor's temporary files in {state.parent}; keep the "
                     "spend ledger and the request log apart from the --state-dir's supervisor files")
     return None
