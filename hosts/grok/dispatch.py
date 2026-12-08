@@ -39,6 +39,7 @@ import inspect
 import ipaddress
 import json
 import os
+import re
 import secrets
 import stat
 import sys
@@ -61,11 +62,14 @@ O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 LEDGER_MAX_BYTES = 16 * 1024 * 1024
 LEDGER_LINE_MAX = 1024
 LOCK_ATTEMPTS = 8
-# Capacity (GPT on 8734a32 and eb817e9): every reservation is a durable line in the ledger, and each later writes
-# at most one "issued" and one "consumed" line to the auth ledger. _reserve() counts, under both writer locks,
-# the bytes still owed to earlier reservations (reserved but not issued: issued + consumed; issued but not
-# consumed: consumed) and admits a new one only if the auth ledger plus all of that plus its own lines stays
-# within LEDGER_MAX_BYTES. So a dispatch once reserved never fails for room. A reservation that never completes
+HEX32 = re.compile(r"[0-9a-f]{32}")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+# Capacity (GPT on 8734a32 and eb817e9; break test of 46fa979): every reservation is a durable line in the ledger,
+# and each later writes at most one "issued" and one "consumed" line to the auth ledger. _reserve() matches, under
+# both writer locks, each reservation to its issued record and each issued nonce to its consumed record, counts
+# the bytes still owed (reserved but not issued: issued + consumed; issued but not consumed: consumed) and admits a
+# new one only if the auth ledger plus all of that plus its own lines stays within LEDGER_MAX_BYTES. An auth
+# ledger with a record that matches nothing in the ledger is refused. So a dispatch once reserved never fails for room. A reservation that never completes
 # (refused or interrupted after the reservation) keeps its claim: capacity is lost, never overcommitted.
 ISSUED_LINE_BYTES = len("issued ") + 32 + 1 + 64 + 1 + 64 + 1  # nonce, decision hash, auth hash, newline
 CONSUMED_LINE_BYTES = len("consumed ") + 32 + 1
@@ -397,22 +401,41 @@ def _reserve(path: Path, h: str) -> bool:
     when this dispatch would not fit: a full ledger refuses here, never after the hash is reserved or the child
     started."""
     with _flocked(path), _flocked(_auth_ledger(path)):
-        found, n = [], {"reserved": 0, "issued": 0, "consumed": 0}
-
-        def ledger_entry(parts):
-            n["reserved"] += 1
-            if not found and parts[:1] == [h]:
-                found.append(True)
+        # Read the auth ledger first: which decisions were issued (by nonce), and which nonces were consumed. Every
+        # record must be one this dispatcher writes, in the order it writes them; anything else means the auth
+        # ledger is not this ledger's, and the accounting below could not hold (break test of 46fa979: counts over
+        # whole files let a rotated ledger's old issued lines hide a new reservation's debt). Memory is bounded by
+        # the auth ledger's 16 MiB: at most one set entry per 42-byte record.
+        issued, consumed = {}, set()
 
         def auth_entry(parts):
-            if parts[0] in ("issued", "consumed"):
-                n[parts[0]] += 1
+            if (len(parts) == 4 and parts[0] == "issued" and HEX32.fullmatch(parts[1]) and HEX64.fullmatch(parts[2])
+                    and HEX64.fullmatch(parts[3]) and parts[1] not in issued):
+                issued[parts[1]] = parts[2]
+            elif len(parts) == 2 and parts[0] == "consumed" and parts[1] in issued and parts[1] not in consumed:
+                consumed.add(parts[1])
+            else:
+                raise OSError(f"auth ledger {_auth_ledger(path).name} has a record this dispatcher did not write "
+                              f"(or wrote twice): {' '.join(parts)[:80]!r}; refusing")
+        auth_size = _ledger_scan(_auth_ledger(path), auth_entry, terminated=True)
+        issued_for = set(issued.values())
+        found, matched, unissued = [], set(), [0]
+
+        def ledger_entry(parts):
+            if parts[:1] == [h]:
+                found.append(True)
+            if parts[0] in issued_for and parts[0] not in matched:
+                matched.add(parts[0])
+            else:  # reserved, not issued yet (or a line that is not a reservation): it may still owe both lines
+                unissued[0] += 1
         size = _ledger_scan(path, ledger_entry, terminated=True)
         if found:
             return False
-        auth_size = _ledger_scan(_auth_ledger(path), auth_entry, terminated=True)
-        owed = (max(n["reserved"] - n["issued"], 0) * (ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES)
-                + max(n["issued"] - n["consumed"], 0) * CONSUMED_LINE_BYTES)
+        if matched != issued_for:
+            raise OSError(f"auth ledger {_auth_ledger(path).name} records issues for decisions that are not reserved "
+                          f"in {path.name} (was the ledger replaced without its .auth?); refusing")
+        owed = (unissued[0] * (ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES)
+                + (len(issued) - len(consumed)) * CONSUMED_LINE_BYTES)
         if size + len(h) + 1 > LEDGER_MAX_BYTES or \
                 auth_size + owed + ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES > LEDGER_MAX_BYTES:
             raise OSError(f"ledger {path.name} is full for new dispatches (ledger {size} bytes; auth ledger {auth_size} "

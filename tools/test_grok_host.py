@@ -2198,10 +2198,11 @@ class GPTReview8734a32(GPTReview7e9564d):
         from unittest import mock
         D = _load(DISPATCH, "grok_dispatch_gpt_873_c1")
         ledger = self.dir / "c1-ledger.txt"
-        ledger.write_text("ab" * 32 + "\n")  # one earlier reservation, not issued yet: it owes 170 + 42 bytes
+        done = [(f"{i:x}" * 32, f"{i:x}" * 64) for i in (1, 2, 3)]  # three completed dispatches: (nonce, decision)
+        ledger.write_text("".join(h + "\n" for _, h in done) + "ab" * 32 + "\n")  # and one reserved, not issued yet
         auth = ledger.with_name(ledger.name + ".auth")
-        auth.write_text(("consumed " + "0" * 32 + "\n") * 3)
-        room = auth.stat().st_size + 212 + 212  # what the earlier one owes, and this dispatch's own lines
+        auth.write_text("".join(f"issued {n} {h} {'d4' * 32}\nconsumed {n}\n" for n, h in done))
+        room = auth.stat().st_size + 212 + 212  # what the reserved one owes, and this dispatch's own lines
         before = (ledger.read_bytes(), auth.read_bytes())
         brief = self.own_brief("c1")
         h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
@@ -2533,6 +2534,37 @@ class BreakTest46fa979(GPTReview6067c87):
         d.mkdir()
         with self.assertRaises(OSError):
             D._reserve(d, "ab" * 32)
+
+    def test_b3_an_auth_ledger_that_is_not_this_ledgers_is_refused_before_the_reservation(self):
+        # H3: owed bytes came from whole-file counts, so a rotated ledger's old issued lines hid a new reservation's
+        # debt, and a reserved dispatch then failed for room. Records are now matched; an auth ledger that does not
+        # belong to this ledger is refused before anything is recorded.
+        import re
+        D = _load(DISPATCH, "grok_dispatch_bt46f_b3")
+        n1, h1, n2, h2 = "1" * 32, "a" * 64, "2" * 32, "b" * 64
+        pair = lambda n, h: f"issued {n} {h} {'d4' * 32}\nconsumed {n}\n"
+        cases = {  # label: (ledger, auth ledger, expected refusal)
+            "ledger rotated, .auth kept": ("", pair(n1, h1) + pair(n2, h2), "records issues for decisions that are not reserved"),
+            "a foreign line": (h1 + "\n", pair(n1, h1) + "hello world\n", "has a record this dispatcher did not write"),
+            "a reservation line in the auth ledger": (h1 + "\n", h2 + "\n", "has a record this dispatcher did not write"),
+            "an issued nonce twice": (h1 + "\n" + h2 + "\n", f"issued {n1} {h1} {'d4' * 32}\nissued {n1} {h2} {'d4' * 32}\n",
+                                      "did not write (or wrote twice)"),
+            "consumed before issued": (h1 + "\n", f"consumed {n1}\nissued {n1} {h1} {'d4' * 32}\n", "did not write"),
+            "consumed twice": (h1 + "\n", pair(n1, h1) + f"consumed {n1}\n", "did not write (or wrote twice)"),
+        }
+        for label, (ledger_text, auth_text, expect) in cases.items():
+            with self.subTest(label):
+                ledger = self.dir / f"b3-{abs(hash(label))}.txt"
+                ledger.write_text(ledger_text)
+                auth = ledger.with_name(ledger.name + ".auth")
+                auth.write_text(auth_text)
+                with self.assertRaisesRegex(OSError, re.escape(expect)):
+                    D._reserve(ledger, "c" * 64)
+                self.assertEqual((ledger.read_text(), auth.read_text()), (ledger_text, auth_text))
+        ok = self.dir / "b3-ok.txt"  # control: the same records, belonging together, are admitted
+        ok.write_text(h1 + "\n" + h2 + "\n")
+        ok.with_name(ok.name + ".auth").write_text(pair(n1, h1) + pair(n2, h2))
+        self.assertTrue(D._reserve(ok, "c" * 64))
 
     # end of BreakTest46fa979
 
