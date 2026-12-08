@@ -32,6 +32,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -68,6 +69,22 @@ def make_app(root: Path, payloads: dict[str, bytes]) -> Path:
     for name, data in payloads.items():
         (proj / name).write_bytes(data)
     return app
+
+
+def spaced_dir(td: str) -> Path:
+    """A fixture directory whose path holds a space, as a Python installation or a temp directory can: a notifier
+    command built from such paths must quote them (GPT review of #203, round 2)."""
+    d = Path(td) / "watch fixture"
+    d.mkdir(exist_ok=True)
+    return d
+
+
+def shell_command(*argv: object) -> str:
+    """argv as one command line for the shell the watcher runs --on-new through (subprocess with shell=True):
+    /bin/sh -c on POSIX, quoted with shlex; cmd.exe /c "<command>" on Windows, quoted by list2cmdline's rules for
+    the C runtime's argument parser (Python adds the outer quotes that cmd /c strips)."""
+    args = [str(a) for a in argv]
+    return subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
 
 
 class Watcher(unittest.TestCase):
@@ -290,15 +307,16 @@ class Watcher(unittest.TestCase):
     # W10 ------------------------------------------------------------------
     def test_w10_on_new_receives_the_digest_not_the_value(self):
         with tempfile.TemporaryDirectory() as td:
-            app = make_app(Path(td), {"desktop-v2.db": b"x " + FAKE.encode()})
-            capture = Path(td) / "captured.txt"
-            helper = Path(td) / "capture.py"
+            root = spaced_dir(td)
+            app = make_app(root, {"desktop-v2.db": b"x " + FAKE.encode()})
+            capture = root / "captured.txt"
+            helper = root / "capture.py"
             helper.write_text("import os, sys\n"
                               "env = os.environ\n"
                               "open(sys.argv[1], 'w').write("
                               "env.get('WATCH_DIGEST', '') + '\\n' + env.get('WATCH_CLASS', ''))\n")
-            r = self._run(app, "--once", "--state", str(Path(td) / "s.json"),
-                          "--on-new", f'{sys.executable} {helper} {capture}')
+            r = self._run(app, "--once", "--state", str(root / "s.json"),
+                          "--on-new", shell_command(sys.executable, helper, capture))
             captured = capture.read_text()
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn(hashlib.sha256(FAKE.encode()).hexdigest(), captured)
@@ -313,16 +331,18 @@ class Watcher(unittest.TestCase):
     def test_w12_an_alert_reaches_every_channel_and_the_watch_goes_on_on_an_ascii_console(self):
         digest = hashlib.sha256(FAKE.encode()).hexdigest()
         with tempfile.TemporaryDirectory() as td:
-            app = make_app(Path(td), {"desktop-v2.db": b"x " + FAKE.encode()})
-            capture = Path(td) / "captured.txt"
-            helper = Path(td) / "capture.py"
+            root = spaced_dir(td)
+            app = make_app(root, {"desktop-v2.db": b"x " + FAKE.encode()})
+            capture = root / "captured.txt"
+            helper = root / "capture.py"
             helper.write_text("import os, sys\n"
                               "open(sys.argv[1], 'a').write(os.environ.get('WATCH_DIGEST', '') + '\\n')\n",
                               encoding="utf-8")
-            state, log = Path(td) / "s.json", Path(td) / "watch.log"
+            state, log = root / "s.json", root / "watch.log"
             r = self._run(app, "--max-scans", "2", "--poll", "0.05", "--debounce", "0", "--heartbeat", "0.1",
                           "--verbose", "--state", str(state), "--log", str(log),
-                          "--on-new", f"{sys.executable} {helper} {capture}", env={"PYTHONIOENCODING": "ascii"})
+                          "--on-new", shell_command(sys.executable, helper, capture),
+                          env={"PYTHONIOENCODING": "ascii"})
             captured = capture.read_text(encoding="utf-8") if capture.exists() else ""
             logged = log.read_text(encoding="utf-8") if log.exists() else ""
             recorded = json.loads(state.read_text(encoding="utf-8")) if state.exists() else {}
@@ -342,16 +362,17 @@ class Watcher(unittest.TestCase):
         every channel on: console, --log, --on-new and --state. Returns (result, the store as the watcher spelled
         it, the fixture's own path to it, digest, log text, notifier bytes, state)."""
         digest = hashlib.sha256(FAKE.encode()).hexdigest()
-        app = make_app(Path(td) / root_name, {"desktop-v2.db": b"x " + FAKE.encode()})
-        capture, helper = Path(td) / "captured.bin", Path(td) / "capture.py"
+        root = spaced_dir(td)
+        app = make_app(root / root_name, {"desktop-v2.db": b"x " + FAKE.encode()})
+        capture, helper = root / "captured.bin", root / "capture.py"
         helper.write_text("import os, sys\n"
                           "with open(sys.argv[1], 'ab') as out:\n"
                           "    out.write(os.environ['WATCH_DIGEST'].encode() + b' '\n"
                           "              + os.fsencode(os.environ['WATCH_STORE']) + b'\\n')\n", encoding="utf-8")
-        state, log = Path(td) / "s.json", Path(td) / "watch.log"
+        state, log = root / "s.json", root / "watch.log"
         cmd = [sys.executable, str(TOOL), "--db-dir", str(app), "--baseline", str(self.empty_baseline),
                "--max-scans", "2", "--poll", "0.05", "--debounce", "0", "--heartbeat", "0.1", "--verbose",
-               "--state", str(state), "--log", str(log), "--on-new", f"{sys.executable} {helper} {capture}"]
+               "--state", str(state), "--log", str(log), "--on-new", shell_command(sys.executable, helper, capture)]
         e = dict(os.environ)
         e.pop("FREEBUFF_APP_DB_DIR", None)
         e.update(env or {})
