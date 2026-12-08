@@ -508,6 +508,7 @@ NEEDS[WATCHDOG_FILE] = {
     "supervisor_paths": ("a synchronous function of (state)", _accepts(None)),
     "SIBLING_PREFIX": ("a str", lambda v: type(v) is str and v != ""),
     "SIBLING_SUFFIX": ("a str", lambda v: type(v) is str and v != ""),
+    "SIBLING_HEX": ("an int", lambda v: type(v) is int and v > 0),
     "repair_exhausted": ("a synchronous function of (state, allowance)", _accepts(None, None)),
     "REPAIR_ALLOWANCE_DEFAULT": ("an int", lambda v: type(v) is int and v >= 0),
 }
@@ -544,16 +545,17 @@ def _ledger_clash(wd, state: Path, ledger: Path):
     a723774, F2: a ledger naming the absent watchdog-state.json was created there by the reservation, and the
     watchdog then refused a "state" holding a decision hash, after the decision was burned). Compared with every path
     the watchdog creates or replaces (wd.supervisor_paths: the state, its lock, the default escalation packages) by
-    _one_place, and with the names of its temporary files (wd.SIBLING_PREFIX ... wd.SIBLING_SUFFIX in the state's
-    directory)."""
-    prefix, suffix = _name_key(wd.SIBLING_PREFIX), _name_key(wd.SIBLING_SUFFIX)
+    _one_place, and with the names of its temporary files in the state's directory (exactly wd.SIBLING_PREFIX,
+    wd.SIBLING_HEX hex digits, wd.SIBLING_SUFFIX, under _name_key)."""
+    sibling = re.compile(re.escape(_name_key(wd.SIBLING_PREFIX)) + f"[0-9a-f]{{{wd.SIBLING_HEX}}}"
+                         + re.escape(_name_key(wd.SIBLING_SUFFIX)))
     for led in (ledger, _auth_ledger(ledger)):
         for own in wd.supervisor_paths(state):
             if _one_place(led, own):
                 return (f"the ledger file {led} is the supervisor's {own.name} in {state.parent} (the same file or the "
                         "same name); keep the ledger apart from the --state-dir's supervisor files")
-        key = _name_key(led.name)
-        if key.startswith(prefix) and key.endswith(suffix) and _same_dir(led.parent, state.parent):
+        # exactly the supervisor's pattern (GPT on 26570ad, 9: any ".hs-...tmp" was refused, ".hs-ledger.tmp" too)
+        if sibling.fullmatch(_name_key(led.name)) and _same_dir(led.parent, state.parent):
             return (f"the ledger file {led} is named like the supervisor's temporary files in {state.parent}; keep the "
                     "ledger apart from the --state-dir's supervisor files")
     return None

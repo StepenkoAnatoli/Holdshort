@@ -261,7 +261,7 @@ def _read_regular_text(path) -> str:
         return f.read()
 
 
-SIBLING_PREFIX, SIBLING_SUFFIX = ".hs-", ".tmp"  # _new_sibling's names: SIBLING_PREFIX + 16 hex + SIBLING_SUFFIX
+SIBLING_PREFIX, SIBLING_HEX, SIBLING_SUFFIX = ".hs-", 16, ".tmp"  # _new_sibling's names: prefix, 16 hex, suffix
 NAME_MAX = 255  # bytes in one file name (ext4, APFS; NTFS allows 255 UTF-16 units, which 255 bytes never exceed)
 
 
@@ -273,7 +273,7 @@ def _new_sibling(path: Path) -> tuple[int, Path]:
     path's own name fits (GPT on a723774, F3: the pid and 16 hex appended to a 240-byte state name exceeded the 255-byte
     limit of a name). It is created owner-only (0600, narrowed further by the umask), so what is written there is
     never readable by others, even before the rename (GPT on a723774, F1)."""
-    tmp = path.with_name(f"{SIBLING_PREFIX}{os.urandom(8).hex()}{SIBLING_SUFFIX}")
+    tmp = path.with_name(f"{SIBLING_PREFIX}{os.urandom(SIBLING_HEX // 2).hex()}{SIBLING_SUFFIX}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     return os.open(tmp, flags, 0o600), tmp
 
@@ -742,8 +742,9 @@ def package_path(state: Path, status: str) -> Path:
 def supervisor_paths(state: Path) -> list[Path]:
     """The fixed paths the supervisor creates or replaces for this state: the state, its lock and the default
     escalation packages (status "blocked" or "needs-human", named by package_path). Its other files are new siblings
-    named SIBLING_PREFIX + 16 hex + SIBLING_SUFFIX in the state's directory, created exclusively. For a dispatcher
-    that must keep its own files apart from these (hosts/grok/dispatch.py supervisor_problem; GPT on a723774, F2)."""
+    named SIBLING_PREFIX + SIBLING_HEX hex digits + SIBLING_SUFFIX in the state's directory, created exclusively.
+    For a dispatcher that must keep its own files apart from these (hosts/grok/dispatch.py supervisor_problem; GPT
+    on a723774, F2)."""
     return [state, _TaskLock(state).path, package_path(state, "blocked"), package_path(state, "needs-human")]
 
 

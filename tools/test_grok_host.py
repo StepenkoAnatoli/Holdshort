@@ -2764,7 +2764,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 
 class GPTReview7da420c(OwnerDecisions46fa979):
     """GPT's reviews of 7da420c (Convos #71: q1, q2), d081534 (Convos #73: q3, q4), 1d5ac28 (Convos #75:
-    q5-q7), a723774 (Convos #77: q8, q9) and 26570ad (Convos #79: q10-q13)."""
+    q5-q7), a723774 (Convos #77: q8, q9) and 26570ad (Convos #79: q10-q14)."""
 
     def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
         self.assertFalse(t.is_alive())
@@ -3138,6 +3138,17 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                 rc = None
         self.assertEqual(json.loads((priv / D.REFUSAL_FILE).read_text())["refused-in-child"], "authorization expired")
         self.assertEqual(rc, D.REFUSED)
+
+    def test_q14_a_ledger_only_resembling_a_supervisor_temporary_name_is_used(self):
+        # GPT on 26570ad, 9: any ".hs-...tmp" name in the state directory was refused; the supervisor's own are exactly
+        # ".hs-" + 16 hex + ".tmp"
+        D = _load(DISPATCH, "grok_dispatch_gpt_265_q14")
+        st = self.dir / "q14-st"
+        st.mkdir()
+        t, rc, out = self.run_parent(D, self.dispatch_args(self.own_brief("q14"))
+                                     + ["--state-dir", str(st), "--ledger", str(st / ".hs-ledger.tmp")])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(self.mock.requests()), 1)
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
