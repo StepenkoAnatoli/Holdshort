@@ -2,14 +2,19 @@
 """Tests for tools/pilot_close.py — synthetic ledgers, no network."""
 from __future__ import annotations
 
+import contextlib
+import errno
 import importlib.util
 import json
 import io
+import os
+import stat
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from contextlib import redirect_stdout, redirect_stderr
+from unittest import mock
 
 TOOLS = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("pc", TOOLS / "pilot_close.py")
@@ -21,6 +26,69 @@ pr = importlib.util.module_from_spec(spec2)
 spec2.loader.exec_module(pr)
 
 PRICES = json.loads((TOOLS / "prices-2.json").read_text(encoding="utf-8"))
+
+
+@contextlib.contextmanager
+def disk_full_on_write(nth: int = 1, keep: int = 64):
+    """Files open as usual, but the nth text-mode file opened for writing puts down only its first `keep` characters,
+    flushes them and raises ENOSPC: an offline stand-in for a disk that fills part-way through a write."""
+    real_open = io.open
+    opened = [0]
+
+    class Failing:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def write(self, text):
+            self._fh.write(text[:keep])
+            self._fh.flush()
+            raise OSError(errno.ENOSPC, "No space left on device (injected)")
+
+        def __getattr__(self, name):
+            return getattr(self._fh, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._fh.close()
+            return False
+
+    def failing_open(file, mode="r", *args, **kwargs):
+        fh = real_open(file, mode, *args, **kwargs)
+        if any(m in mode for m in "wax") and "b" not in mode:
+            opened[0] += 1
+            if opened[0] == nth:
+                return Failing(fh)
+        return fh
+
+    with mock.patch("builtins.open", failing_open), mock.patch("io.open", failing_open):
+        yield
+
+
+def _can_symlink() -> bool:
+    """Whether this host makes a file symlink: Windows needs a privilege (or Developer Mode) for one."""
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            os.symlink(os.path.join(d, "target"), os.path.join(d, "link"))
+        except (OSError, NotImplementedError):
+            return False
+        return os.path.islink(os.path.join(d, "link"))
+
+
+NEEDS_SYMLINKS = unittest.skipUnless(_can_symlink(), "this host cannot make a symlink (Windows without the privilege "
+                                                     "or Developer Mode)")
+
+
+def csv_of(sheet_doc: dict) -> bytes:
+    """The CSV a committed sheet derives, as pilot_close writes it."""
+    import csv
+    import gen_live_fill_sheet as gf
+    out = io.StringIO(newline="")
+    w = csv.DictWriter(out, fieldnames=gf.CSV_FIELDS)
+    w.writeheader()
+    w.writerows(gf.csv_rows(sheet_doc))
+    return out.getvalue().encode("utf-8")
 
 
 def e(tid, pid, dec, in_t, out_t, cost):
@@ -123,6 +191,67 @@ class PilotCloseSheetMode(unittest.TestCase):
                 self.assertIn(b"| t\\udce9che-1 | 1 |", out)
                 heading = "**Live-fill sheet (\u00a78)** \u2014 0/20 cells filled, 1/80 observations recorded"
                 self.assertIn(heading.encode(encoding, "backslashreplace"), out)
+
+    # GPT review of #203, round 2: the sheet and its CSV were rewritten in place, so a write that failed part-way (a
+    # full disk) left a truncated, half-written file where the evidence had been. Each now goes beside its file and
+    # replaces it only once complete. A new file gets the default mode, as open() gives it.
+    def test_with_sheet_failing_mid_write_leaves_sheet_and_csv_as_they_were(self):
+        root = Path(self.td.name)
+        sheet, csv_file = root / "atomic.json", root / "atomic.csv"
+        assign = {"L-001": {"arm": "B", "cell": "T-01"}}
+        entries = entries_completed_one_task()
+        pc.build_sheet_section(entries[:1], assign, sheet)
+        if os.name == "posix":
+            umask = os.umask(0)
+            os.umask(umask)
+            for made in (sheet, csv_file):
+                self.assertEqual(stat.S_IMODE(os.stat(made).st_mode), 0o666 & ~umask, made)
+        old_sheet, old_csv = sheet.read_bytes(), csv_file.read_bytes()
+        listing = sorted(p.name for p in root.iterdir())
+        with self.subTest(failing="the sheet's write"):
+            with disk_full_on_write(1), self.assertRaises(OSError):
+                pc.build_sheet_section(entries, assign, sheet)
+            self.assertEqual((sheet.read_bytes(), csv_file.read_bytes()), (old_sheet, old_csv))
+            self.assertEqual(sorted(p.name for p in root.iterdir()), listing)
+        with self.subTest(failing="the CSV's write"):
+            with disk_full_on_write(2), self.assertRaises(OSError):
+                pc.build_sheet_section(entries, assign, sheet)
+            self.assertEqual(csv_file.read_bytes(), old_csv)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), listing)
+            replaced = json.loads(sheet.read_text(encoding="utf-8"))      # the sheet's own write completed: whole
+            self.assertEqual(len([o for o in replaced["cells"]["B|T-01"]["observations"] if o.get("task_id")]), 2)
+        # GPT review of #203, round 3: a retry on the same ledger fills nothing new (every line is in the committed
+        # sheet), and the CSV was written only with new lines, so the stale CSV stayed. It is now rebuilt from the
+        # committed sheet whenever it is missing or differs from it.
+        with self.subTest(retry="the same ledger, after the CSV's write failed"):
+            summary = pc.build_sheet_section(entries, assign, sheet)
+            self.assertEqual(summary["ledger_lines_placed"], 0)
+            self.assertEqual(csv_file.read_bytes(), csv_of(json.loads(sheet.read_text(encoding="utf-8"))))
+        with self.subTest(retry="the same ledger, with the CSV gone"):
+            csv_file.unlink()
+            pc.build_sheet_section(entries, assign, sheet)
+            self.assertEqual(csv_file.read_bytes(), csv_of(json.loads(sheet.read_text(encoding="utf-8"))))
+            self.assertEqual(sorted(p.name for p in root.iterdir()), listing)
+
+    # GPT review of #203, round 3: a symlinked sheet was read through the link but replaced at the link itself, so the
+    # real sheet kept the old evidence while the close reported success. The replace now goes to the file the link
+    # resolves to, as the in-place write it replaced did.
+    @NEEDS_SYMLINKS
+    def test_with_sheet_through_a_symlinked_sheet_updates_the_real_sheet(self):
+        root = Path(self.td.name)
+        (root / "real").mkdir()
+        target, alias = root / "real" / "sheet.json", root / "alias.json"
+        assign = {"L-001": {"arm": "B", "cell": "T-01"}}
+        entries = entries_completed_one_task()
+        pc.build_sheet_section(entries[:1], assign, target)
+        alias.symlink_to(target)
+        summary = pc.build_sheet_section(entries, assign, alias)
+        self.assertEqual(summary["ledger_lines_placed"], 1)
+        self.assertTrue(alias.is_symlink(), "the alias must still be a link")
+        self.assertEqual(alias.read_bytes(), target.read_bytes())
+        committed = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(len([o for o in committed["cells"]["B|T-01"]["observations"] if o.get("task_id")]), 2)
+        self.assertEqual(sorted(p.name for p in (root / "real").iterdir()), ["sheet.csv", "sheet.json"])
 
     def setUp(self):
         import tempfile
