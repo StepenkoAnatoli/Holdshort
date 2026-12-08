@@ -172,7 +172,7 @@ def check_integrity(sheet: dict, prices=None, *, recorded_counts=None) -> list:
                 return ["sheet evaluation plan differs from the frozen pool"]
         except (ValueError, OSError):
             return ["frozen evaluation pool cannot be validated"]
-    from gen_live_fill_sheet import ARMS, TASKS, OBS_PER_ARM, REPEATS_PER_TASK, PROFILE_BY_ARM
+    from gen_live_fill_sheet import ARMS, TASKS, OBS_PER_ARM, REPEATS_PER_TASK, PROFILE_BY_ARM, OBS_RENDERED_FIELDS
     if (set(sheet["arms"]) != set(ARMS) or set(sheet["cells"]) != {f"{arm}|{task}" for arm in ARMS for task in TASKS}
             or sheet["observations_per_arm_target"] < OBS_PER_ARM
             or type(sheet.get("repeats_per_task")) is not int
@@ -206,6 +206,13 @@ def check_integrity(sheet: dict, prices=None, *, recorded_counts=None) -> list:
         task_counts = {}
         assignment_by_task = {}
         for obs in observations:
+            # The sheet's CSV renders these keys of every observation, and the checks below do not need all of them
+            # (an empty one is matched with .get, a recorded one's fingerprint leaves some out): without this a sheet
+            # the tally accepted could not have its CSV written.
+            missing = [key for key in OBS_RENDERED_FIELDS if key not in obs] if isinstance(obs, dict) else []
+            if missing:
+                problems.append(f"{cell_id}: observation lacks {', '.join(missing)}, which its CSV row needs")
+                continue
             if empty_observation(obs):
                 if c["filled"]:
                     problems.append(f"{cell_id}: cell says filled but an observation is not measured")
