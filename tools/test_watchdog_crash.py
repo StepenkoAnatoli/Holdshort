@@ -2786,30 +2786,37 @@ class GroupIdReuse(unittest.TestCase):
                 self.assertEqual(read_all(f), b"".join(records))
         finally:
             sender.join(10)
-        # The bound itself: 64 MiB and then the end of file are read whole, and one byte more is EFBIG. A bound in
-        # reads, none, or a larger one passed the check above (the break test of 29e724b, H3; GPT's thirty-ninth review)
+        # The bound itself: 64 MiB and then the end of file are read whole, and past 64 MiB it is EFBIG, before the end
+        # of file: the feeder holds its end open until the test has its answer. A bound in reads, none, or a larger one
+        # passed the check above (the break test of 29e724b, H3; GPT's thirty-ninth review), and so did one applied
+        # only at the end of file, which reads a file with no end without limit (the break test of 360fb6d, H2)
 
-        def feed(w, size):
+        def feed(w, size, hold):
             try:
                 with open(w, "wb", buffering=0) as out:
                     block, left = bytes(65536), size
                     while left:
                         left -= out.write(block[:min(left, len(block))])
+                    hold.wait(10)  # no end of file until the test has its answer, or 10 s have passed
             except BrokenPipeError:  # read_all stopped at EFBIG, and closed its end
                 pass
-        for size in (64 << 20, (64 << 20) + 1):
+        for size in (64 << 20, (64 << 20) + 65536):
             r, w = os.pipe()
-            feeder = threading.Thread(target=feed, args=(w, size), daemon=True)
+            hold = threading.Event()
+            feeder = threading.Thread(target=feed, args=(w, size, hold), daemon=True)
             feeder.start()
             try:
                 with open(r, "rb", buffering=0) as f:
                     if size == 64 << 20:
+                        hold.set()  # the end of file comes once 64 MiB is written
                         self.assertEqual(len(read_all(f)), size)
                     else:
                         with self.assertRaises(OSError) as raised:
                             read_all(f)
                         self.assertEqual(raised.exception.errno, errno.EFBIG)
+                        self.assertTrue(feeder.is_alive(), "EFBIG came only at the end of file")
             finally:
+                hold.set()
                 feeder.join(10)
 
     @unittest.skipUnless(LINUX, "B3's case reads /proc on Linux")
