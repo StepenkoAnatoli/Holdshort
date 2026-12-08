@@ -62,7 +62,7 @@
  },
  "execution-path-sha256": {
   "calibration_store.py": "c7c96075d6a3b87c1dd2b19644fb32fb61eeca200dc16c0a446b6000b4592498",
-  "openrouter.py": "0b5344febcf74705ba1628c47401266a121a74e3eaf9d7093b7d756655275a57",
+  "openrouter.py": "b84a6d46c0627570c6a73c7753792d7f802733d426aa02454aa912e1a863c36d",
   "openrouter_calibrate.py": "c6f0110373c6da4182a2eefdaa9b7b6d7cb9c127b6e4f5c80d056c0ddc6543c9",
   "openrouter_run_policy.py": "087090bafae251ed8e922612fa3ed00416cd98938ea263ebf89ba90ad8250f1e",
   "sandbox_grade.py": "bd32d6275a30416f63a48c9492919319c3ab2dce41cd5cc8d29fb9c83da91a97"

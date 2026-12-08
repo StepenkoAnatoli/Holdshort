@@ -28,6 +28,7 @@ import hashlib
 import json
 import math
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -142,6 +143,29 @@ def _nonnegative_finite(value: Any) -> bool:
         return False
 
 
+def timeout_problem(timeout: Any) -> str | None:
+    """The --timeout refusal: a duration that is not a finite, positive number, or one longer than the executor can
+    wait out (host_execution.TIMEOUT_MAX_S). Shared with dispatchers that check before they commit to a run
+    (hosts/grok/dispatch.py supervisor_problem)."""
+    try:
+        ok = math.isfinite(timeout) and timeout > 0
+    except (TypeError, OverflowError):  # OverflowError: an int outside float range (main's own value is a float)
+        ok = False
+    if not ok:
+        return "--timeout must be > 0"
+    if timeout > host_execution.TIMEOUT_MAX_S:
+        return (f"--timeout must be at most {host_execution.TIMEOUT_MAX_S} seconds (about 49.7 days): the longest wait "
+                "the executor can make on every platform")
+    return None
+
+
+def repair_exhausted(state: dict, allowance: int) -> bool:
+    """True when the last attempt failed and no repair is left or pending: the supervisor then stops without
+    launching. Shared with dispatchers that check before they commit to a run."""
+    return (bool(state.get("history")) and state["history"][-1].get("outcome") == "failed"
+            and state["repairs_used"] >= allowance and not state.get("repair_pending", False))
+
+
 def _validate_state(doc: Any, task_id: str) -> None:
     """Validate persisted authority before it can authorize another command.
 
@@ -222,12 +246,86 @@ def load_state(path: Path, task_id: str) -> dict[str, Any]:
     return doc
 
 
+def _state_tmp(path: Path) -> Path:
+    """The temporary file save_state writes and renames over the state: one name for save_state and
+    state_write_problem."""
+    return path.with_suffix(path.suffix + ".tmp")
+
+
+def state_write_problem(path: Path) -> str | None:
+    """Why save_state(path, ...) would fail, or None, checked without writing the state. Shared with dispatchers that
+    check before they commit to a run (hosts/grok/dispatch.py supervisor_problem): the supervisor saves its state (the
+    in_flight mark) before every launch, so a failure there comes after whatever the dispatcher committed.
+
+    What save_state needs, each checked here: the directory, which must exist (save_state would create it; a
+    dispatcher creates it first); <state>.tmp, opened for writing with creation as open(tmp, "w") opens it, but not
+    truncated, and when absent created only exclusively and removed again; the rename of <state>.tmp over the state:
+    the state must not be a directory, and in a sticky directory (POSIX, not root) the caller must own the directory or
+    both the file it renames and the file it replaces; <state>.tmp flushed (save_state fsyncs it) and, on POSIX, the
+    directory opened read-only and flushed, as save_state does after the rename (GPT on d081534: a filesystem can
+    refuse a directory fsync, EINVAL, although the directory opens; an fsync changes no content).
+    Stricter than save_state in one case: a <state>.tmp that is not a regular file (a symbolic link save_state would
+    write through, a FIFO its open would block on, a directory, a device) is refused without being opened. Not checked:
+    the rename itself (performing it would replace the state), and the I/O limits of the write itself: the space it
+    needs (a full disk or quota) and an I/O error while it is written or flushed still fail save_state."""
+    tmp = _state_tmp(path)
+    parent = path.parent
+    try:
+        st_dir = os.stat(parent)
+        st_path = os.lstat(path) if os.path.lexists(path) else None
+        st_tmp = os.lstat(tmp) if os.path.lexists(tmp) else None
+    except OSError as e:
+        return f"cannot inspect {parent} ({e.strerror or e})"
+    if not stat.S_ISDIR(st_dir.st_mode):
+        return f"{parent} is not a directory"
+    if st_path is not None and stat.S_ISDIR(st_path.st_mode):
+        return f"state file {path} is a directory; {tmp} cannot be renamed over it"
+    if st_tmp is not None and not stat.S_ISREG(st_tmp.st_mode):
+        return f"{tmp} is not a regular file; the state cannot be written through it"
+    if os.name != "nt" and os.geteuid() != 0 and st_dir.st_mode & stat.S_ISVTX and st_dir.st_uid != os.geteuid():
+        for name, st in ((tmp, st_tmp), (path, st_path)):
+            if st is not None and st.st_uid != os.geteuid():
+                return f"{name} belongs to another user in the sticky directory {parent}; it cannot be renamed or replaced"
+    flags = (os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+             | getattr(os, "O_BINARY", 0) | (os.O_EXCL if st_tmp is None else 0))
+    try:
+        fd = os.open(tmp, flags, 0o666)
+    except OSError as e:
+        return f"{tmp} cannot be opened for writing ({e.strerror or e})"
+    unflushed = None
+    try:
+        os.fsync(fd)
+    except OSError as e:
+        unflushed = f"{tmp} cannot be flushed ({e.strerror or e})"
+    finally:
+        os.close(fd)
+    if st_tmp is None:
+        try:
+            os.unlink(tmp)
+        except OSError as e:
+            return f"{tmp} was created by this check and cannot be removed ({e.strerror or e})"
+    if unflushed:
+        return unflushed
+    if os.name != "nt":
+        try:
+            fd = os.open(parent, os.O_RDONLY)
+        except OSError as e:
+            return f"{parent} cannot be opened to flush the state ({e.strerror or e})"
+        try:
+            os.fsync(fd)
+        except OSError as e:
+            return f"{parent} cannot be flushed ({e.strerror or e}); save_state flushes it after every write"
+        finally:
+            os.close(fd)
+    return None
+
+
 def save_state(path: Path, doc: dict) -> None:
     """Write the state atomically and durably: the temporary file is flushed to disk before it replaces the state, and
     on POSIX the directory too after the rename, so a mark such as `in_flight` survives a lost machine, not only a
     killed process (ADR-0005). Windows cannot open a directory to flush it; there NTFS's journal keeps the rename."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = _state_tmp(path)
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(json.dumps(sanitize(doc), indent=2) + "\n")
         f.flush()
@@ -385,8 +483,9 @@ def main(argv: list[str] | None = None) -> int:
     if not args.task_id.strip():
         safe_print("host_watchdog: FAIL-CLOSED — --task-id must be nonempty", file=sys.stderr)
         return 3
-    if not math.isfinite(args.timeout) or args.timeout <= 0:
-        safe_print("host_watchdog: FAIL-CLOSED — --timeout must be > 0", file=sys.stderr)
+    timeout_refused = timeout_problem(args.timeout)
+    if timeout_refused:
+        safe_print(f"host_watchdog: FAIL-CLOSED — {timeout_refused}", file=sys.stderr)
         return 3
     for fd in args.hold_fd:  # before any state or descriptor of this process exists (GPT on 2211eb2)
         is_open = fd >= 3  # 0-2 are the command's stdin, stdout and stderr, never a held descriptor
@@ -471,9 +570,8 @@ def _run_locked(args, cmd: list[str]) -> int:
 
     # A repair grant is consumed once. Repeated invocations after a terminal
     # failure cannot launch another command under the original allowance.
-    if state.get("history") and state["history"][-1].get("outcome") == "failed":
-        if state["repairs_used"] >= args.allowance and not state.get("repair_pending", False):
-            return _escalate(args, state, "repair allowance exhausted (R01/R02/R03)")
+    if repair_exhausted(state, args.allowance):
+        return _escalate(args, state, "repair allowance exhausted (R01/R02/R03)")
     if state.get("repair_pending"):
         state["repair_pending"] = False
         save_state(args.state, state)

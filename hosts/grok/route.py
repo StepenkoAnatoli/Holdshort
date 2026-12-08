@@ -10,6 +10,9 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
+import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -47,13 +50,20 @@ _ISOLATION = frozenset({"none", "directory", "worktree+branch", "ephemeral-conta
 
 
 def run_policy_check() -> int:
-    """Validate the canonical skill before any routing decision."""
-    return subprocess.call([sys.executable, str(TOOLS / "validate_skills.py"), "--strict"])
+    """Validate the canonical skill before any routing decision. A validator that cannot be started (an OSError from
+    subprocess, such as EAGAIN from fork) is a failed check: an escaped diagnostic and status 1."""
+    try:
+        return subprocess.call([sys.executable, str(TOOLS / "validate_skills.py"), "--strict"])
+    except OSError as exc:
+        print(f"skill validation could not start: {shown(exc)}", flush=True)
+        return 1
 
 
 def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30, hold_fd: int | None = None) -> int:
     """Run a bounded command under the local supervisor (no model call). hold_fd: a descriptor the watchdog and its
     keeper keep open until the command's tree has ended (host_watchdog --hold-fd); the command never gets it."""
+    if sys.stdout is not None:  # None with no stdout at all (pythonw, or fd 1 closed at start)
+        sys.stdout.flush()  # the supervisor writes to the same stdout: what was printed before it must come out first
     hold = [] if hold_fd is None else ["--hold-fd", str(hold_fd)]
     return subprocess.call(
         [
@@ -75,22 +85,48 @@ def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30, 
 
 
 def _present(value: object) -> bool:
-    if value is None or value == "":
+    # a bare boolean or number is not an authorization, fingerprint, price list or allowance, and a blank
+    # string says nothing: all count as missing (fail-closed; break test of ccfa8ef, residual 3)
+    if value is None or isinstance(value, (bool, int, float)):
+        return False
+    if isinstance(value, str) and not value.strip():
         return False
     if isinstance(value, (dict, list, tuple)) and len(value) == 0:
         return False
     return True
 
 
+def _provided(value: object) -> bool:
+    """A required host input: _present(), and an object or list counts only if something inside it does
+    ({"x": null}, [null, " "] and {"a": {"b": false}} are missing). Inside one, a finite number is content."""
+    if isinstance(value, dict):
+        return any(_content(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_content(v) for v in value)
+    return _present(value)
+
+
+def _content(value: object) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return _provided(value)
+
+
 def _has_any(obj: object, keys: tuple[str, ...]) -> bool:
     if not isinstance(obj, dict):
         return False
-    return any(key in obj and _present(obj[key]) for key in keys)
+    return any(key in obj and _provided(obj[key]) for key in keys)
 
 
 POLICY_MAX_DEPTH = 32
 # Python 3.11+ (and 3.10.7+) refuse to convert integers over 4300 digits, but 3.10.0-3.10.6 have no limit:
-# an explicit cap makes the loader behave the same on every supported Python.
+# an explicit cap makes the loader behave the same on every supported Python. A lower limit the user sets
+# (PYTHONINTMAXSTRDIGITS, -X int_max_str_digits, from 3.10.7) also applies: int() checks it after this cap, so it
+# refuses shorter integers too (fail-closed).
 POLICY_MAX_INT_DIGITS = 4300
 
 
@@ -129,20 +165,72 @@ def _depth(obj) -> int:
     return deepest
 
 
+def _close_quietly(fd: int) -> None:
+    """Close fd, ignoring a failed close (the caller has a result or an exception that matters more)."""
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def load_host_policy(path: Path) -> tuple[dict | None, str | None]:
     """Return (policy, None) on success, or (None, error) if unusable."""
-    if not path.is_file():
-        return None, f"host policy missing: {path}"
+    # One stat(), not Path.is_file(): on 3.10-3.13 is_file() returns False for ENOENT/ENOTDIR/EBADF/ELOOP and raises
+    # other OSErrors (ENAMETOOLONG, EACCES on a parent), while from 3.14 it returns False for every OSError, so the
+    # same unreadable path would be "unreadable" on one Python and "missing" on another.
     try:
-        size = path.stat().st_size
+        st = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None, f"host policy missing: {path}"
     except OSError as exc:
         return None, f"host policy unreadable: {path}: {exc}"
+    except ValueError:  # an embedded NUL
+        return None, f"host policy missing: {path}"
+    if not stat.S_ISREG(st.st_mode):  # it exists: a directory, a device, a FIFO, a socket
+        return None, f"host policy is not a regular file: {path}"
+    size = st.st_size
     if size > POLICY_MAX_BYTES:
         return None, (
             f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path} ({size} bytes)"
         )
     try:
-        policy = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicate_keys,
+        # No file object: this function alone owns fd, and the finally below is its one close, on every path. The
+        # open is inside the try, so an exception or interrupt on any later line still reaches that close; fd stays
+        # -1 until os.open() has returned, so nothing unacquired is closed. `quiet` says whether a failed close is
+        # ignored: it is, unless the policy was read in full and within the bound, because an early result (not a
+        # regular file, would block, too large) or an exception in flight matters more than a close that fails too
+        # (EIO on a network or FUSE file system); after a full read, a failed close is reported (as unreadable,
+        # below). Not closed: an interrupt handled between os.open() returning and the store into fd, or inside the
+        # finally before its close runs, leaks the descriptor (pure Python cannot close those windows; the CLI exits
+        # on the interrupt and the OS reclaims it).
+        fd, quiet = -1, True
+        try:
+            # O_NONBLOCK: if the path became a FIFO after the checks above, open() must not wait for a writer. The
+            # descriptor's own fstat() then decides whether this is a regular file.
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None, f"host policy is not a regular file: {path}"
+            chunks, left = [], POLICY_MAX_BYTES + 1  # stat() above can be stale: never read past the bound
+            while left:
+                chunk = os.read(fd, left)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                left -= len(chunk)
+            raw = b"".join(chunks)
+            if len(raw) > POLICY_MAX_BYTES:  # grew past the bound after stat(): a refusal, like the early results
+                return None, f"host policy exceeds {POLICY_MAX_BYTES} bytes: {path}"
+            quiet = False
+        except BlockingIOError:  # O_NONBLOCK: an open (Linux: a write lease held elsewhere) or a read (a FUSE or /proc
+            # file) that would have to wait
+            return None, f"host policy unreadable: {path}: the open or read would block"
+        finally:
+            if fd >= 0:
+                if quiet:
+                    _close_quietly(fd)
+                else:
+                    os.close(fd)
+        policy = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys,
                             parse_int=_bounded_int)
     except OSError as exc:
         return None, f"host policy unreadable: {path}: {exc}"
@@ -192,7 +280,15 @@ def assess_policy(policy: dict) -> dict:
     """Fail-closed assessment. No profile is eligible in this skeleton."""
     missing = missing_host_inputs(policy)
     candidates = []
-    profiles = policy.get("profiles") if isinstance(policy.get("profiles"), list) else []
+    raw_profiles = policy.get("profiles")
+    profiles = raw_profiles if isinstance(raw_profiles, list) else []
+    # profiles that are there but cannot be assessed are said to be there, not reported as "none listed"
+    if "profiles" in policy and not isinstance(raw_profiles, list):  # an explicit null too: the policy names the field
+        profile_problem = "profiles is not a list; not assessed"
+    else:
+        skipped = sum(1 for p in profiles if not isinstance(p, dict))
+        profile_problem = (None if not skipped else "1 listed profile entry is not an object; not assessed"
+                           if skipped == 1 else f"{skipped} listed profile entries are not objects; not assessed")
     for profile in profiles:
         if not isinstance(profile, dict):
             continue
@@ -207,7 +303,8 @@ def assess_policy(policy: dict) -> dict:
         if _present(notes):
             reasons.append("profile notes: " + str(notes))
         candidates.append({
-            "id": str(profile["id"]) if _present(profile.get("id")) else "unknown",
+            # an id is reported as given (4 is an id); only a missing or blank one is unknown
+            "id": str(profile["id"]) if profile.get("id") is not None and str(profile["id"]).strip() else "unknown",
             "eligible": False,
             "reason": "; ".join(reasons),
         })
@@ -226,6 +323,7 @@ def assess_policy(policy: dict) -> dict:
         # The host's configured floor is reported separately, not as Isolation.
         "isolation_lower_bound": "none",
         "isolation_floor": isolation_floor,
+        "profile_problem": profile_problem,
         "candidates": candidates,
         "route": "blocked",
         "advisory": True,
@@ -234,10 +332,27 @@ def assess_policy(policy: dict) -> dict:
 
 
 
+def shown(value: object) -> str:
+    """A policy-controlled value as one inert line of text: every character that is not printable (newlines,
+    tabs, terminal escape sequences, Unicode line or paragraph separators, format characters) is written as its
+    escape, so policy content can never start a line of its own or forge a decision field."""
+    text = str(value)
+    # the backslash itself is escaped too, so a literal "\\n" in policy text never reads like an escaped newline
+    return "".join("\\\\" if ch == "\\" else ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii")
+                   for ch in text)
+
+
+def quoted(value: object) -> str:
+    """shown() in double quotes, with a double quote inside escaped: a policy-controlled name cannot run into the
+    fixed text around it (an id "x is eligible. Dispatch to y" stays one visibly quoted name)."""
+    return '"' + shown(value).replace('"', '\\"') + '"'
+
+
 def ineligible_closing_line(profile_ids: list[str]) -> str:
     """Fail-closed closing line from the profiles actually assessed."""
     if not profile_ids:
         return "No dispatch. No profile is eligible."
+    profile_ids = [quoted(pid) for pid in profile_ids]
     if len(profile_ids) == 1:
         return f"No dispatch. {profile_ids[0]} is not eligible."
     if len(profile_ids) == 2:
@@ -247,33 +362,34 @@ def ineligible_closing_line(profile_ids: list[str]) -> str:
 
 
 def first_failing_gate_line(policy: dict | None, policy_error: str | None = None) -> str:
-    """Presence-based first failing gate. This skeleton does not apply Gates 1-5.
+    """The first failing gate, only where this skeleton can establish it. It does not apply Gates 1-5.
 
-    Spec order (SKILL.md / spec-v2.md §4): Gate 1, then 2, then 3. Without a task
-    brief there is no acceptance contract and no verification check, so Gate 3
-    cannot pass, and Gate 4 is never reached: missing prices or allowances are
-    listed as missing inputs but are not the first failing gate. There is no
-    FirstFailingGate key in the §9 decision block; this is a reason line after it.
+    Spec order (SKILL.md / spec-v2.md §4) is Gate 1, then 2, then 3. A missing or invalid policy, or one with no
+    authorization at all, fails Gate 1, and Gate 1 is first. Anything else cannot be placed: a present authorization
+    or fingerprint is not shown to be valid (so Gates 1 and 2 are not established), and without a task brief there
+    is no acceptance contract (Gate 3). The line then says the first failing gate is not determined, and names the
+    gate that certainly fails: Gate 2 when no fingerprints are present, otherwise Gate 3. The missing inputs are
+    listed in the "Host policy:" block, not on this line.
+    There is no FirstFailingGate key in the §9 decision block; this is a reason line after it.
     """
     note = " (presence check only; this skeleton does not apply Gates 1-5)"
     if policy_error or policy is None:
-        body = "Gate 1 (permissions/privacy): host policy is missing or invalid"
-    else:
-        missing = missing_host_inputs(policy)
-        if "authorization" in missing:
-            body = "Gate 1 (permissions/privacy): no authorization in host policy"
-        elif "capability fingerprints" in missing:
-            body = "Gate 2 (capabilities): no capability fingerprints in host policy"
-        else:
-            body = ("Gate 3 (verification): no task brief, so no acceptance contract "
-                    "or verification check is defined before start")
-    return "FirstFailingGate:  " + body + note
+        return "FirstFailingGate:  Gate 1 (permissions/privacy): host policy is missing or invalid" + note
+    missing = missing_host_inputs(policy)
+    if "authorization" in missing:
+        return "FirstFailingGate:  Gate 1 (permissions/privacy): no authorization in host policy" + note
+    head = "FirstFailingGate:  not determined (presence check only; this skeleton does not apply Gates 1-5): "
+    if "capability fingerprints" in missing:
+        return (head + "Gate 2 (capabilities) fails: no capability fingerprints in host policy; "
+                "Gate 1 is not established (authorization is present but not validated)")
+    return (head + "Gate 3 (verification) fails: no task brief, so no acceptance contract or verification "
+            "check is defined before start; Gates 1-2 are not established (their inputs are present but not validated)")
 
 
 def print_assessment(assessment: dict | None, policy_error: str | None) -> None:
     print("Host policy:")
     if policy_error:
-        print(f"  error: {policy_error}")
+        print(f"  error: {shown(policy_error)}")
         print("Difficulty:        high-or-ambiguous")
         print("Route:             blocked")
         print("Profile:           none — blocked")
@@ -294,20 +410,22 @@ def print_assessment(assessment: dict | None, policy_error: str | None) -> None:
         return
 
     assert assessment is not None
-    print(f"  host: {assessment.get('host')!r}")
+    print(f"  host: {shown(assessment.get('host'))}")
     if _present(assessment.get("notes")):
-        print(f"  notes: {assessment['notes']}")
+        print(f"  notes: {shown(assessment['notes'])}")
     missing = list(assessment["missing"])
     if missing:
         print("  missing required host inputs: " + ", ".join(missing))
     if assessment.get("template"):
         print("  this file is a template only")
     if assessment.get("isolation_floor"):
-        print(f"  host isolation floor: {assessment['isolation_floor']}")
+        print(f"  host isolation floor: {shown(assessment['isolation_floor'])}")
     for candidate in assessment["candidates"]:
-        print(f"  candidate {candidate['id']}: not eligible — {candidate['reason']}")
+        print(f"  candidate {quoted(candidate['id'])}: not eligible — {shown(candidate['reason'])}")
+    if assessment.get("profile_problem"):
+        print(f"  {assessment['profile_problem']}")
     if not assessment["candidates"]:
-        print("  no profiles listed; none are eligible")
+        print("  none are eligible" if assessment.get("profile_problem") else "  no profiles listed; none are eligible")
 
     print("Difficulty:        high-or-ambiguous")
     print("Route:             blocked")
@@ -333,16 +451,24 @@ def print_assessment(assessment: dict | None, policy_error: str | None) -> None:
 
 def run_supervise_demo() -> int:
     print("Supervise demo (local host_watchdog only; not a model dispatch):")
-    with tempfile.TemporaryDirectory(prefix="grok-supervise-demo-") as directory:
-        state = Path(directory) / "state.json"
-        rc = supervise(
-            [sys.executable, "-c", "print('ok')"],
-            "grok-supervise-demo",
-            state,
-            timeout=30,
-        )
-        print(f"  supervise rc={rc}")
-        return rc
+    try:
+        with tempfile.TemporaryDirectory(prefix="grok-supervise-demo-") as directory:
+            state = Path(directory) / "state.json"
+            rc = supervise(
+                [sys.executable, "-c", "print('ok')"],
+                "grok-supervise-demo",
+                state,
+                timeout=30,
+            )
+            if rc == 0:  # host_watchdog returns 0 for a completed command whatever its exit cleanup could verify
+                print("  supervise rc=0 (the command completed; host_watchdog's \"after the command exited\" line "
+                      "on stderr says whether its cleanup was verified)")
+            else:
+                print(f"  supervise rc={rc}")
+            return rc
+    except OSError as exc:  # no temporary directory (ENOSPC, unwritable), no supervisor process, or a failed cleanup
+        print(f"  supervise demo could not run or clean up: {shown(exc)}")
+        return 1
 
 
 def _brief_module():
@@ -359,19 +485,24 @@ def run_brief(policy: dict, brief_path: Path, decision_out: Path | None) -> int:
     try:
         brief = br.load_brief(brief_path)
     except br.BriefError as exc:
-        print(f"  error: {exc}")
+        print(br.shown(f"  error: {exc}"))
         for line in br.decision_lines(br.blocked_for_brief_error(str(exc))):
             print(line)
         print(ineligible_closing_line([]))
         return 1
-    print(f"  task: {brief['taskId']} (category {brief['category']}), workspace {brief['workspace']}")
+    print(br.shown(f"  task: {brief['taskId']} (category {brief['category']}), workspace {brief['workspace']}"))
     dec = br.decide(brief, policy)
     for line in br.decision_lines(dec):
         print(line)
     if dec["route"] == "blocked":
-        print(ineligible_closing_line(list(dec["candidates"])))
+        print(ineligible_closing_line(list(dec["candidates"])))  # it escapes each id itself (shown once, not twice)
     elif decision_out is not None:
-        decision_out.write_text(json.dumps(dec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        # the bytes checked are the bytes written: write_text() would translate "\n" to "\r\n" on Windows
+        data = br.decision_bytes(dec)
+        if len(data) > br.DECISION_MAX_BYTES:  # unreachable: decide() blocks such a decision; kept as a backstop
+            print(f"  error: the decision exceeds {br.DECISION_MAX_BYTES} bytes; not written")
+            return 1
+        decision_out.write_bytes(data)
         print(f"Decision written: {decision_out}")
     return 0
 
@@ -404,6 +535,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.decision_out is not None and args.brief is None:
         parser.error("--decision-out requires --brief")
+
+    # Printed text can hold characters the stdout encoding lacks (a piped stdout on Windows without PYTHONUTF8 uses
+    # the ANSI code page, such as cp1252 or cp932): write those as escapes instead of failing in the middle of the
+    # decision block. That applies to the fixed text too: on cp932 the em dash in "none — blocked" prints as \u2014.
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(errors="backslashreplace")
 
     print("Grok / xAI host adapter skeleton.", flush=True)
     print("Implement model calls via the xAI API or Grok agent here.", flush=True)

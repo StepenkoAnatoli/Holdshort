@@ -702,5 +702,225 @@ class Watchdog(unittest.TestCase):
                 self.assertNotIn(fixture, text, "synthetic credential reached a writer")
 
 
+class SupervisorPreflight(unittest.TestCase):
+    """The predicates a dispatcher checks before it commits to a run (hosts/grok/dispatch.py supervisor_problem). GPT on
+    7da420c: they must refuse what the watchdog would refuse, by the same paths and the same representation."""
+
+    STATE = {"task_id": "t", "attempts": 0, "repairs_used": 0, "history": []}
+
+    def test_timeout_problem_refuses_a_number_outside_float_range_cleanly(self):
+        # F2: math.isfinite(10**400) raised OverflowError instead of refusing; the watchdog itself reads --timeout with
+        # float(), which makes such a value inf, and refuses it
+        for bad in (0, -5, 10 ** 400, -(10 ** 400), float("inf"), float("-inf"), float("nan"), None, "30"):
+            with self.subTest(bad=bad if not isinstance(bad, int) or abs(bad) < 10 ** 20 else "10**400"):
+                self.assertEqual(wd.timeout_problem(bad), "--timeout must be > 0")
+        for good in (30, 0.5):  # 10**300 is finite but longer than the executor can wait: refused, by the next test
+            self.assertIsNone(wd.timeout_problem(good))
+        r = run_watchdog(Path(tempfile.gettempdir()) / "unused-preflight-state.json", "t",
+                         "--timeout", "1" + "0" * 400, cmd=[sys.executable, "-c", "pass"])
+        self.assertEqual(r.returncode, 3, r.stderr)  # the watchdog's own refusal of the same value: unchanged
+        self.assertIn("--timeout must be > 0", r.stderr)
+
+    def _fixtures(self):
+        """(label, prepare(dir, state)) for the paths save_state creates or replaces before a launch."""
+        import os
+
+        def tmp_dir(d, s):
+            (d / (s.name + ".tmp")).mkdir()
+
+        def state_dir(d, s):
+            s.mkdir()
+
+        def tmp_regular(d, s):
+            (d / (s.name + ".tmp")).write_text("left by a crash")
+
+        def tmp_readonly(d, s):
+            t = d / (s.name + ".tmp")
+            t.write_text("x")
+            os.chmod(t, 0o400)
+
+        def dir_unreadable(d, s):
+            os.chmod(d, 0o300)
+
+        fx = [("fresh directory", lambda d, s: None), ("existing state", lambda d, s: s.write_text("{}")),
+              ("a leftover temporary file", tmp_regular), ("the temporary file is a directory", tmp_dir),
+              ("the state is a directory", state_dir)]
+        if os.name != "nt":
+            fx += [("a read-only leftover temporary file", tmp_readonly),
+                   ("a directory that cannot be read (its flush)", dir_unreadable)]
+        return fx
+
+    def test_state_write_problem_agrees_with_save_state(self):
+        # F1: the preflight probed a random sibling, while save_state writes <state>.tmp and renames it over the state
+        # and, on POSIX, opens the directory to flush it. For each fixture the check's verdict must be save_state's.
+        import os
+        for label, prepare in self._fixtures():
+            with self.subTest(label), tempfile.TemporaryDirectory() as td:
+                d = Path(td) / "st"
+                d.mkdir()
+                s = d / "watchdog-state.json"
+                prepare(d, s)
+                try:
+                    listing = sorted(p.name for p in d.iterdir()) if os.access(d, os.R_OK) else None
+                    tmp = d / (s.name + ".tmp")
+                    before = tmp.read_bytes() if tmp.is_file() and os.access(tmp, os.R_OK) else None
+                    problem = wd.state_write_problem(s)
+                    if listing is not None:  # the check leaves the directory as it found it
+                        self.assertEqual(sorted(p.name for p in d.iterdir()), listing)
+                    if before is not None:
+                        self.assertEqual(tmp.read_bytes(), before)  # opened for writing, never truncated
+                    try:
+                        wd.save_state(s, self.STATE)
+                        saved = None
+                    except OSError as e:
+                        saved = e
+                    self.assertEqual(problem is None, saved is None, f"check: {problem!r}; save_state: {saved!r}")
+                finally:
+                    os.chmod(d, 0o700)
+
+    @unittest.skipIf(__import__("os").name == "nt", "POSIX file types")
+    def test_state_write_problem_refuses_a_temporary_file_that_is_not_a_regular_file_without_touching_it(self):
+        # save_state's open(<state>.tmp, "w") would block on a FIFO and write through a symbolic link: the check refuses
+        # both without opening them (a stricter verdict than save_state's own; refusing before a run costs nothing)
+        import os
+        import threading
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            s = d / "watchdog-state.json"
+            tmp = d / (s.name + ".tmp")
+            os.mkfifo(tmp)
+            box = {}
+            t = threading.Thread(target=lambda: box.setdefault("p", wd.state_write_problem(s)), daemon=True)
+            t.start()
+            t.join(5)
+            self.assertFalse(t.is_alive(), "the check blocked on a FIFO")
+            self.assertIn("is not a regular file", box["p"])
+            tmp.unlink()
+            target = d / "elsewhere"
+            target.write_text("keep")
+            os.symlink(target, tmp)
+            self.assertIn("is not a regular file", wd.state_write_problem(s))
+            self.assertEqual(target.read_text(), "keep")
+            self.assertTrue(tmp.is_symlink())
+
+    @unittest.skipIf(__import__("os").name == "nt", "the sticky bit is POSIX")
+    def test_state_write_problem_refuses_a_rename_the_sticky_bit_forbids(self):
+        # rename() in a sticky directory needs the caller to own the file or the directory; ownership is faked, since
+        # only root could create another user's file, and root is exempt from the rule
+        import os
+        import stat
+        real_lstat = os.lstat
+        me = 4242
+        for owner, expect in ((me + 2, "sticky"), (me, None)):
+            with self.subTest(owner=owner), tempfile.TemporaryDirectory() as td:
+                d = Path(td)
+                s = d / "watchdog-state.json"
+                s.write_text("{}")
+                os.chmod(d, 0o1777)
+
+                def faked(real):
+                    def call(p, *a, **k):
+                        st = real(p, *a, **k)
+                        uid = me + 1 if Path(p) == d else owner if Path(p) == s else me
+                        return os.stat_result(tuple(st)[:4] + (uid,) + tuple(st)[5:10])
+                    return call
+                try:
+                    with patch.object(wd.os, "lstat", faked(real_lstat)), patch.object(wd.os, "stat", faked(os.stat)), \
+                            patch.object(wd.os, "geteuid", lambda: me):
+                        p = wd.state_write_problem(s)
+                finally:
+                    os.chmod(d, 0o700)
+                if expect is None:
+                    self.assertIsNone(p)
+                else:
+                    self.assertIn(expect, p)
+                self.assertTrue(stat.S_ISREG(real_lstat(s).st_mode))
+
+    def test_the_timeout_bound_is_the_longest_wait_the_executor_makes_on_every_platform(self):
+        # GPT on d081534, F1: a finite --timeout such as 10**300 passed the predicate, and the supervisor's wait for it
+        # (select.select on POSIX, after the reservation and the issued authorization) could not represent it
+        import math
+        import select
+        import socket
+        import threading
+        he = wd.host_execution
+        bound = he.TIMEOUT_MAX_S
+        self.assertEqual(bound, 0xFFFFFFFE // 1000 - math.ceil(he.GRACE_S))  # Windows' longest wait less one grace
+        self.assertEqual(bound, 4294965)
+        self.assertIsNone(wd.timeout_problem(bound))  # the bound itself is accepted
+        self.assertIsNone(wd.timeout_problem(30))
+        for over in (math.nextafter(bound, math.inf), bound + 1, 10 ** 300, 1e300):
+            with self.subTest(over=over if over < 1e10 else "10**300"):
+                self.assertIn(f"--timeout must be at most {bound} seconds", wd.timeout_problem(over))
+        # the preflight's verdict for 1e300 against an isolated select, on a local socket pair that is already readable
+        a, b = socket.socketpair()
+        try:
+            b.send(b"x")
+            with self.assertRaises((OverflowError, ValueError, OSError)):
+                select.select([a], [], [], 1e300)
+            # every wait the executor makes for the longest accepted timeout takes it on this platform, without
+            # blocking: select (POSIX, timeout plus one grace period), a finished thread's join (both)
+            self.assertEqual(select.select([a], [], [], bound + he.GRACE_S)[0], [a])
+        finally:
+            a.close()
+            b.close()
+        t = threading.Thread(target=lambda: None)
+        t.start()
+        t.join(bound + he.GRACE_S)
+        self.assertFalse(t.is_alive())
+        if wd.os.name == "nt":  # Popen.wait: WaitForSingleObject in milliseconds, at most 0xFFFFFFFE
+            p = subprocess.Popen([sys.executable, "-c", "pass"])
+            while p.poll() is None:
+                pass
+            p.returncode = None  # make wait() ask Windows again, with the longest timeout
+            self.assertEqual(p.wait(timeout=bound + he.GRACE_S), 0)
+            # beyond the limit the wait is not honoured: for a process still running, a wait of 2**32 milliseconds is
+            # refused (OverflowError) or ends at once (TimeoutExpired: the count wraps), where an honoured one would
+            # block for 49.7 days. CI's Windows runner did not refuse the value (run 48028514355 on 6ec6bbb).
+            live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            box = {}
+
+            def over():
+                try:
+                    live.wait(timeout=4294967.296)
+                    box["r"] = "returned"
+                except Exception as e:  # recorded, asserted below
+                    box["r"] = type(e).__name__
+            th = threading.Thread(target=over, daemon=True)
+            th.start()
+            th.join(15)
+            live.kill()
+            live.wait()
+            self.assertIn(box.get("r"), ("OverflowError", "TimeoutExpired"), "a wait beyond the limit was honoured")
+        r = run_watchdog(Path(tempfile.gettempdir()) / "unused-preflight-state.json", "t",
+                         "--timeout", str(bound + 1), cmd=[sys.executable, "-c", "pass"])
+        self.assertEqual(r.returncode, 3, r.stderr)  # the watchdog refuses it itself, before its lock or state
+        self.assertIn(f"--timeout must be at most {bound} seconds", r.stderr)
+
+    @unittest.skipIf(__import__("os").name == "nt", "save_state flushes the directory on POSIX only")
+    def test_state_write_problem_refuses_a_directory_the_filesystem_cannot_flush(self):
+        # GPT on d081534, F2: opening the directory does not show that it can be flushed; a filesystem that answers a
+        # directory fsync with EINVAL passed the check and failed save_state
+        import errno
+        import os
+        import stat
+        real = os.fsync
+
+        def fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "Invalid argument")
+            return real(fd)
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "watchdog-state.json"
+            with patch.object(wd.os, "fsync", fsync):
+                problem = wd.state_write_problem(s)
+                with self.assertRaises(OSError):
+                    wd.save_state(s, self.STATE)
+            self.assertIsNotNone(problem)
+            self.assertIn("cannot be flushed", problem)
+            s.unlink(missing_ok=True)
+            self.assertIsNone(wd.state_write_problem(s))  # control: the same directory, flushed for real
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

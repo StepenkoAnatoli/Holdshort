@@ -21,6 +21,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +30,11 @@ HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parents[1] / "tools"
 
 BRIEF_MAX_BYTES = 256 * 1024
+# a decision embeds the brief (its JSON re-encoded, so up to 6 bytes per brief byte) plus the gate walk, which
+# repeats policy text: route.py writes at most this and dispatch.py reads up to this (64 KiB refused a valid 70 KB
+# brief's). decide() blocks at Gate 1 a decision whose written form would be larger (break test of 46fa979, H6: a
+# valid 364 KB policy gave a delegate decision too large to write), so the two always agree.
+DECISION_MAX_BYTES = 8 * BRIEF_MAX_BYTES
 MAX_DEPTH = 32  # explicit: Python's recursion limit differs by version (3.10 crashed later at 990 levels)
 MAX_INT_DIGITS = 4300  # explicit: Python 3.10.0-3.10.6 have no int-to-str limit (backported in 3.10.7); same as #184
 DECISION_SCHEMA = "holdshort-grok-decision/1"
@@ -36,7 +42,8 @@ ISOLATION = ("none", "directory", "worktree+branch", "ephemeral-container")
 HUMAN_GATES = ("none", "review-before-dispatch", "review-before-merge", "approval-required")
 ALWAYS_FORBIDDEN = ("secrets", "vault-values", "local-only")
 DEFAULT_FINGERPRINT_MAX_AGE_DAYS = 30
-TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# fullmatch: "$" also matches before a trailing newline, and "task\n" then dodged excluded-tasks ["task"]
+TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")  # as route.mjs: at most 128 characters
 GATE_NAMES = {1: "permissions/privacy", 2: "capabilities", 3: "verification",
               4: "affordability", 5: "economics"}
 
@@ -68,6 +75,15 @@ def _load_patterns():
 SECRET_PATTERNS = _load_patterns()
 
 
+def shown(text) -> str:
+    """Text safe to print on one line: every non-printable character (line and paragraph separators, CR,
+    NEL, escape and other controls, lone surrogates) as its Python escape, so brief or policy text cannot
+    forge an output line or drive the terminal."""
+    # the backslash itself is doubled too (as route.shown()), so a literal "\\n" never reads like an escaped newline
+    return "".join("\\\\" if ch == "\\" else ch if ch.isprintable()
+                   else ch.encode("unicode_escape", "backslashreplace").decode("ascii") for ch in str(text))
+
+
 def canonical(obj) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -92,16 +108,61 @@ def _bounded_int(text: str) -> int:
     return int(text)
 
 
+def _read_bounded(path: Path, what: str, max_bytes: int, size: int) -> bytes:
+    """At most max_bytes + 1 bytes of the regular file at path, as route.load_host_policy reads the policy: the
+    path may have been replaced since stat() (by a FIFO, whose open() would wait for a writer: O_NONBLOCK), so the
+    descriptor's own fstat() decides, and stat()'s size may be stale or understated (procfs reports 0)."""
+    fd, quiet = -1, True  # quiet: a failing close is ignored unless the read completed within the bound
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise BriefError(f"{what} is not a regular file: {path}")
+        chunks, left = [], max_bytes + 1
+        while left:
+            chunk = os.read(fd, left)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        raw = b"".join(chunks)
+        if len(raw) > max_bytes:
+            raise BriefError(f"{what} exceeds {max_bytes} bytes: {path} (more than {max_bytes} bytes read; "
+                             f"its size was given as {size})")
+        quiet = False
+        return raw
+    except BlockingIOError:
+        raise BriefError(f"{what} unreadable: {path}: the open or read would block") from None
+    finally:
+        if fd >= 0:
+            if quiet:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            else:
+                os.close(fd)  # after a full read a failing close is reported (unreadable), as for the policy
+
+
 def load_json_bounded(path: Path, what: str, max_bytes: int):
     """Read a JSON object with a size cap, strict UTF-8, no duplicate keys, bounded depth."""
-    if not path.is_file():
-        raise BriefError(f"{what} missing: {path}")
+    # One stat(), not Path.is_file()/exists(): on 3.10-3.13 those return False for ENOENT/ENOTDIR/EBADF/ELOOP and
+    # raise other OSErrors (ENAMETOOLONG), and from 3.14 return False for every OSError, so one unreadable path
+    # (a symlink loop) would be "missing" on one Python and a traceback or "unreadable" on another (as route.py)
     try:
-        size = path.stat().st_size
-        if size > max_bytes:
-            raise BriefError(f"{what} exceeds {max_bytes} bytes: {path} ({size} bytes)")
-        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicates,
-                          parse_int=_bounded_int)
+        st = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        raise BriefError(f"{what} missing: {path}") from None
+    except OSError as exc:
+        raise BriefError(f"{what} unreadable: {path}: {exc}") from None
+    except ValueError:  # an embedded NUL
+        raise BriefError(f"{what} missing: {path}") from None
+    if not stat.S_ISREG(st.st_mode):  # it exists: a directory, a FIFO, a device, a socket
+        raise BriefError(f"{what} is not a regular file: {path}")
+    if st.st_size > max_bytes:
+        raise BriefError(f"{what} exceeds {max_bytes} bytes: {path} ({st.st_size} bytes)")
+    try:
+        raw = _read_bounded(path, what, max_bytes, st.st_size)
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_int=_bounded_int)
     except BriefError as exc:
         if str(exc).startswith("integer literal"):
             raise BriefError(f"{what} has an unusable value: {path}: {exc}") from None
@@ -174,8 +235,8 @@ def validate_brief(b) -> None:
     unknown = sorted(b.keys() - REQUIRED - OPTIONAL)
     if unknown:
         raise BriefError("brief has unknown fields (default deny): " + ", ".join(unknown))
-    if not isinstance(b["taskId"], str) or not TASK_ID.match(b["taskId"]):
-        raise BriefError("taskId must match [A-Za-z0-9][A-Za-z0-9._-]*")
+    if not isinstance(b["taskId"], str) or not TASK_ID.fullmatch(b["taskId"]):
+        raise BriefError("taskId must match [A-Za-z0-9][A-Za-z0-9._-]{0,127} (1 to 128 characters)")
     for k in ("objective", "category", "workspace"):
         if not isinstance(b[k], str) or not b[k].strip():
             raise BriefError(f"{k} must be a non-empty string")
@@ -730,6 +791,11 @@ def decide(brief: dict, policy: dict, now: datetime | None = None) -> dict:
         return _blocked_policy(brief, f"refusing to emit an invalid Brief (spec-v2 §10.1, §14): {why}")
     dec.update({"brief": sb, "brief-fingerprint": sha256_of(sb)})
     dec["decision-sha256"] = binding_hash(brief, policy, dec)
+    size = len(decision_bytes(dec))
+    if size > DECISION_MAX_BYTES:  # a delegate decision that cannot be written or read is no decision
+        return _blocked_policy(brief, f"the decision would be {size} bytes, over the {DECISION_MAX_BYTES}-byte bound "
+                                      "route.py writes and dispatch.py reads (the brief or policy text it repeats is "
+                                      "too large); default deny")
     return dec
 
 
@@ -806,6 +872,11 @@ def spec_brief_problem(sb: dict, now: datetime):
     return None
 
 
+def decision_bytes(dec: dict) -> bytes:
+    """The decision exactly as route.py writes it (and as dispatch.py then reads it)."""
+    return (json.dumps(dec, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
 def binding_hash(brief: dict, policy: dict, dec: dict) -> str:
     body = {k: v for k, v in dec.items() if k != "decision-sha256"}
     return sha256_of({"brief": brief, "policy": policy, "decision": body})
@@ -852,10 +923,14 @@ def decision_lines(dec: dict) -> list[str]:
         for pid, r in dec["candidates"].items():
             lines.append(f"  {pid}: " + (f"eligible, all-in ${r['bound']:.6f}" if r["eligible"]
                                          else f"gate {r['first-failing-gate']}: {r['reason']}"))
+    out = [shown(x) for x in lines]  # brief- and policy-derived text, one line each
     if dec.get("brief"):
-        lines.append("Brief (spec-v2 §10.1):")
-        lines.extend(json.dumps(dec["brief"], indent=2, ensure_ascii=False).splitlines())
-    return lines
+        out.append("Brief (spec-v2 §10.1):")
+        # ASCII JSON, inert by itself and parsing back unchanged: ensure_ascii escapes every control character
+        # (DEL included, as \u007f) and every non-ASCII one. Not passed through shown(): doubling its backslashes
+        # would break the JSON (break test of 993e637)
+        out.extend(json.dumps(dec["brief"], indent=2, ensure_ascii=True).splitlines())
+    return out
 
 
 def load_brief(path: Path) -> dict:
