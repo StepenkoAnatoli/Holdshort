@@ -598,13 +598,19 @@ class AuthorizationLedger:
         `journal_end` is called as journal_end(run_id, cell_id, charge), where charge is the reserve's
         nonce and this ledger's identity: only the end that follows the journaled start carrying that
         exact charge settles it, so another incarnation of the same run id never does (GPT round 8 of
-        #195, F1). A reconciled end with an unknown or over-list cost also writes a `hold` line.
+        #195, F1). It returns that end, None when a readable journal records no such end, or
+        RECOVERY_UNAVAILABLE when the journal cannot be read or trusted (any unreadable file, a row that
+        is not a journal record, a malformed end). A reconciled end with an unknown or over-list cost
+        carries its hold in the settle record it writes (GPT round 9 of #195).
 
-        With `stale_after` (and `now`), any `hold` line refuses the reservation, and so does a reserve
-        that is still unsettled, has no journaled end and was made more than `stale_after` ago (or
-        carries no time): its run stopped mid-call and what that call cost is unknown. The refusal is
-        (None, totals with a `hold` entry); a hold lifts only with a new authorization (a new
-        approved_at starts a new ledger), after the owner reconciles (GPT round 8 of #195, F3)."""
+        With `stale_after` (and `now`) the reservation is refused (None, totals with a `hold` entry:
+        `why` and `durable`) while the allowance is held. A cost hold, a settle record carrying `hold`
+        (or a legacy `hold` line), is durable: it lifts only with a new authorization (a new approved_at
+        starts a new ledger), after the owner reconciles (round 8, F3). Two holds are recomputed at
+        every reservation and clear by themselves when their cause does: an unsettled reserve whose run's
+        journal could not be read or trusted (round 10, P2), which clears once that journal reads and
+        reconciles; and an unsettled reserve with no journaled end made more than `stale_after` ago (or
+        carrying no time), which clears if that run is resumed and settles it (round 11, F2)."""
         with self._open() as handle:
             _lock(handle)
             events = self._read(handle)
@@ -635,27 +641,28 @@ class AuthorizationLedger:
 
     @staticmethod
     def _hold(events: list, now: Optional[datetime], stale_after: timedelta,
-              unavailable: frozenset = frozenset()) -> Optional[str]:
-        """Why the allowance is held, or None: a hold line, or a stale reserve with no settlement."""
+              unavailable: frozenset = frozenset()) -> Optional[dict]:
+        """The hold on the allowance, {"why", "durable"}, or None (see reserve)."""
         for event in events:
             if event["event"] == "hold" or (event["event"] == "settle" and event.get("hold") is not None):
-                return (f"run {event.get('run_id')} cell {event.get('cell_id')} reported "
-                        f"{event.get('hold', event.get('check'))} cost")
+                return {"why": f"{event.get('cell_id')} reported {event.get('hold', event.get('check'))} cost",
+                        "durable": True}
         settled = {e["nonce"] for e in events if e["event"] == "settle" and e.get("nonce")}
         for event in events:
             if event["event"] != "reserve" or (event.get("nonce") and event["nonce"] in settled):
                 continue
             if event.get("nonce") in unavailable:
-                return (f"run {event.get('run_id')} cell {event.get('cell_id')} is unsettled and its run's journal "
-                        "could not be read or trusted, so whether it journaled an unknown or over-list cost is not "
-                        "known")
+                return {"why": f"{event.get('cell_id')} is unsettled and its run's journal could not be read or "
+                               "trusted", "durable": False,
+                        "clears": "clears once that journal reads and reconciles"}
             try:
                 made = datetime.fromisoformat(event["reserved_at"])
             except (KeyError, TypeError, ValueError):
                 made = None
             if made is None or now is None or made.tzinfo is None or now - made > stale_after:
-                return (f"run {event.get('run_id')} cell {event.get('cell_id')} was reserved and has no journaled "
-                        "end: its run stopped mid-call and what it cost is unknown")
+                return {"why": f"{event.get('cell_id')} was reserved and has no journaled end (its run stopped "
+                               "mid-call)", "durable": False,
+                        "clears": "clears once that run resumes and settles it"}
         return None
 
     def _reconcile(self, handle, events: list, journal_end: Callable, unavailable: Optional[set] = None) -> list:
@@ -771,6 +778,13 @@ def guard_limits(limits: dict, totals: dict, reservation: dict, elapsed_s: float
     if elapsed_s + limits["per_call_timeout_s"] > limits["max_wall_seconds"]:
         return "max_wall_seconds"
     return None
+
+
+def _journal_record(event) -> bool:
+    """A row a journal can hold: an object with a string event; a start or end also names its cell by a string."""
+    if not isinstance(event, dict) or type(event.get("event")) is not str:
+        return False
+    return event["event"] not in ("start", "end") or type(event.get("cell_id")) is str
 
 
 def _well_formed_end(end) -> bool:
@@ -1331,9 +1345,11 @@ class Runner:
                 events = self._read_other_journal(run_id)
             except Exception:  # noqa: BLE001 - an unreadable or untrustworthy journal settles nothing, and holds
                 return RECOVERY_UNAVAILABLE
+        if not all(_journal_record(event) for event in events):
+            return RECOVERY_UNAVAILABLE  # a row that is not a journal record: the journal cannot be trusted
         started = False
         for event in events:
-            if not isinstance(event, dict) or event.get("cell_id") != cell_id:
+            if event.get("cell_id") != cell_id:
                 continue
             if event.get("event") == "start":
                 started = event.get("charge") == charge
@@ -1530,11 +1546,14 @@ class Runner:
                               f"the authorization no longer passed when the spend ledger was locked: {error}")
                     continue
                 if spent is not None and spent.get("hold"):
+                    hold = spent["hold"]
+                    remedy = ("a cost hold: reconcile with the provider's activity log, then re-approve the "
+                              "authorization (a new approved_at)" if hold["durable"] else
+                              f"recomputed each reservation; {hold['clears']}, else reconcile and re-approve")
+                    # kept within the 300 characters the journal keeps of a reason
                     self._end(base, "refused", "authorization-hold",
-                              f"the {profile['provider']} authorization's allowance is on hold ({spent['hold']}); "
-                              "its spend may be understated, so nothing more is charged to it. Reconcile against "
-                              "the provider's activity log, then re-approve the authorization (a new approved_at "
-                              "starts a new ledger)")
+                              f"{profile['provider']} allowance on hold, nothing more charged: {hold['why']} "
+                              f"({remedy})")
                     continue
                 if spent is not None:
                     self._end(base, "refused", "authorization-allowance",

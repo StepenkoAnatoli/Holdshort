@@ -948,6 +948,63 @@ class OpenRouterRun(Temp):
         self.assertTrue(all(c["reason_code"] == "authorization-hold" for c in cells), cells[0])
         self.assertIn("could not be read", cells[0]["reason"])
 
+    def test_a_journal_row_that_is_not_a_record_makes_recovery_unavailable(self):
+        """A readable journal with a matching start and then a row that is not a journal record (not an object, or an
+        object without a string event, or a start or end without a string cell id) is not "no end recorded": recovery
+        is unavailable and the young reservation holds at once (GPT round 11 of #195, F1)."""
+        real = rn.Runner._read_other_journal
+        bad_rows = [None, [], ["end"], "end", 3, 2.5, True, {}, {"cell_id": "x"}, {"event": 7},
+                    {"event": "end"}, {"event": "end", "cell_id": 7}, {"event": "start", "cell_id": None}]
+        for bad in bad_rows:
+            with self.subTest(row=repr(bad)):
+                fx = build(self, profiles=[or_profile()])
+                self.crash_mid_call(fx, "mc-run-a")  # a matching start is journaled; no end
+                sent = len(fx.http["openrouter"].requests)
+
+                def read(runner, run_id, bad=bad):
+                    return real(runner, run_id) + [copy.deepcopy(bad)]
+                with mock.patch.object(rn.Runner, "_read_other_journal", read):
+                    fx.runner(run_id="mc-run-b").run()  # the reserve is young
+                cells = fx.cells()
+                self.assertEqual(len(fx.http["openrouter"].requests), sent)
+                self.assertTrue(all(c["reason_code"] == "authorization-hold" for c in cells), cells[0])
+                self.assertIn("could not be read", cells[0]["reason"])
+
+    def test_an_unreadable_journal_hold_is_told_apart_from_a_cost_hold(self):
+        """A hold from an unreadable journal is recomputed at each reservation and clears once the journal can be read;
+        only a cost hold (an unknown or over-list cost in a settle record) needs a re-approval. The refusal says which
+        (GPT round 11 of #195, F2)."""
+        fx = build(self, profiles=[or_profile()])
+        with mock.patch.object(rn.AuthorizationLedger, "settle", side_effect=SystemExit("killed")):
+            with self.assertRaises(SystemExit):
+                fx.runner(run_id="mc-run-a").run()  # an ordinary end journaled, never settled
+
+        def unreadable(runner, run_id):
+            raise OSError("transient")
+        with mock.patch.object(rn.Runner, "_read_other_journal", unreadable):
+            fx.runner(run_id="mc-run-b").run()
+        held = fx.cells()[0]
+        self.assertEqual(held["reason_code"], "authorization-hold")
+        self.assertIn("clears once", held["reason"])
+        self.assertNotIn("re-approve", held["reason"].split("clears once")[0])
+        fx.evidence = fx.evidence.parent / "evidence-c"
+        fx.runner(run_id="mc-run-c").run()  # readable again: run a is reconciled and nothing is held
+        self.assertTrue(all(c["status"] == "completed" for c in fx.cells()), fx.cells()[0])
+        # a cost hold names the re-approval
+        def no_cost(body):
+            doc = or_doc(model=body["model"])
+            del doc["usage"]["cost"]
+            return doc
+        fx = build(self, profiles=[or_profile()], respond=no_cost)
+        fx.runner(run_id="mc-run-a").run()
+        fx.http["openrouter"].respond = lambda body: or_doc(model=body["model"])
+        fx.evidence = fx.evidence.parent / "evidence-b2"
+        fx.runner(run_id="mc-run-b").run()
+        held = fx.cells()[0]
+        self.assertEqual(held["reason_code"], "authorization-hold")
+        self.assertIn("re-approve", held["reason"])
+        self.assertNotIn("clears once", held["reason"])
+
     def test_a_journaled_number_beyond_float_range_is_malformed(self):
         """math.isfinite raises OverflowError on a huge integer; the validator calls such an end malformed (GPT round 9
         of #195, P3)."""

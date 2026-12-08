@@ -275,9 +275,18 @@ or `"over-list"`), one durable record, so every later
 reservation against that authorization, from any run, refuses
 (`authorization-hold`). So does a reserve with no journaled end once it is older
 than the call timeout plus a minute (its run stopped mid-call, cost unknown); a
-younger one may be a call still in flight in another run. A hold lifts only
-with a new authorization: reconcile against OpenRouter's activity log, then
-re-approve the record with a new `approved_at`, which starts a new ledger.
+younger one may be a call still in flight in another run. The two kinds of hold
+differ in how they lift, and the refusal says which it is:
+
+- a cost hold (an unknown or over-list cost, recorded in the settle line) is
+  durable. It lifts only with a new authorization: reconcile against
+  OpenRouter's activity log, then re-approve the record with a new
+  `approved_at`, which starts a new ledger;
+- a hold from an unsettled reserve (its run stopped mid-call, or its journal
+  could not be read or trusted, below) is recomputed at every reservation. It
+  clears by itself once that run resumes and settles the reserve, or once its
+  journal reads and reconciles; only if neither can happen does it need the
+  same reconcile and re-approval.
 
 The cell's end is journaled before the shared ledger settles it. If the run
 stops between the two, the next reservation against that authorization, from
@@ -294,7 +303,10 @@ leaves the reservation charged in full. A journal that cannot be read or trusted
 (including on Windows, which lacks the descriptor-relative opens) is "recovery
 unavailable", not "no end recorded": that run may have journaled an unknown or
 over-list cost, so its unsettled reservation holds the OpenRouter allowance at
-once rather than after the stale window.
+once rather than after the stale window. A readable journal counts as trusted
+only if every row is a journal record (an object with a string `event`, and a
+string `cell_id` on a start or end); one row that is not makes recovery
+unavailable, never "no end recorded".
 
 The residual risk is an auxiliary charge the reservation does not model (a
 plugin that ran despite the statement, say). Nothing bounds it before the call:
