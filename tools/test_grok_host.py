@@ -2774,7 +2774,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 class GPTReview7da420c(OwnerDecisions46fa979):
     """GPT's reviews of 7da420c (Convos #71: q1, q2), d081534 (Convos #73: q3, q4), 1d5ac28 (Convos #75:
     q5-q7), a723774 (Convos #77: q8, q9), 26570ad (Convos #79: q10-q14;
-    q15 pins the owner's decision on its Windows findings) and cf46401 (Convos #84: q10 restated, q16)."""
+    q15 pins the owner's decision on its Windows findings) and cf46401 (Convos #84: q10 restated, q16, q17)."""
 
     def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
         self.assertFalse(t.is_alive())
@@ -3260,6 +3260,35 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         with mock.patch.object(os, "fsync", fsync):
             self.assertTrue(D._reserve(ledger, "b" * 64))
         self.assertEqual(events, ["file"])  # an existing pair: no new names to publish
+
+    def test_q17_a_recorded_consumption_survives_a_failing_lock_release(self):
+        # GPT on cf46401, 5: with the consumed line written and flushed, an error releasing the lock made _consume raise
+        # before the child knew it had consumed; it refused without its record, and the parent knew only "rc=3"
+        import fcntl
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_cf4_q17")
+        brief = self.own_brief("q17")
+        decision = self.decision_for(brief)
+        dec = json.loads(decision.read_text(encoding="utf-8"))
+        b = json.loads(brief.read_text(encoding="utf-8"))
+        args = SimpleNamespace(real_openrouter=False, base_url=self.mock.url, brief=brief, policy=self.policy,
+                               decision=decision, ledger=self.ledger, state_dir=self.dir / "q17-state")
+        auth = D.issue(args, dec, D.payload_for(b, dec), None, generation=D._reserve(self.ledger, dec["decision-sha256"]))
+        real = fcntl.flock
+
+        def flock(fd, op):
+            if op == fcntl.LOCK_UN and "consumed " in self.ledger.with_name(self.ledger.name + ".auth").read_text():
+                raise OSError(5, "Input/output error")
+            return real(fd, op)
+        with mock.patch.object(fcntl, "flock", flock):
+            try:
+                rc = D.send_child(["--send-child", str(auth)])
+            except OSError:
+                rc = None
+        self.assertEqual(rc, D.REFUSED)
+        why = json.loads((auth.parent / D.REFUSAL_FILE).read_text())["refused-in-child"]
+        self.assertIn("consumption was recorded", why)
+        self.assertEqual(self.mock.requests(), [])
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch

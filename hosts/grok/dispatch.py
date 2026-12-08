@@ -863,9 +863,11 @@ def _record_issued(ledger: Path, generation: str, nonce: str, decision: str, aut
         _append_line(auth_path, f"issued {nonce} {decision} {auth_sha}", auth_fd)
 
 
-def _consume(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str):
+def _consume(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str,
+             appended: list | None = None):
     """Record the authorization as consumed, under both locks, in the pair of the generation it was issued in: why the
-    child must not send, or None."""
+    child must not send, or None. appended: receives True as soon as the consumed record is written and flushed, so a
+    caller still knows it consumed when releasing the locks then raises (GPT on cf46401, 5)."""
     auth_path = _auth_ledger(ledger)
     with _flocked(ledger, auth_path) as (ledger_fd, auth_fd):
         pair = _read_pair(ledger, ledger_fd, auth_fd)
@@ -876,6 +878,8 @@ def _consume(ledger: Path, generation: str, nonce: str, decision: str, auth_sha:
         if nonce in pair.consumed:
             return "authorization already used (single use)"
         _append_line(auth_path, f"consumed {nonce}", auth_fd)
+        if appended is not None:
+            appended.append(True)
     return None
 
 
@@ -898,10 +902,17 @@ def child_verify(auth_path: Path):
         if auth.get("mode") != "mock":
             return (*none, "this dispatcher sends to the loopback mock only", consumed)
         ledger = Path(auth["ledger"])
-        prob = _consume(ledger, auth["ledger-generation"], auth["nonce"], auth["decision-sha256"], _sha(auth_bytes))
+        appended = []
+        try:
+            prob = _consume(ledger, auth["ledger-generation"], auth["nonce"], auth["decision-sha256"], _sha(auth_bytes),
+                            appended)
+        except OSError as exc:
+            if not appended:  # before the consumption: not this child's to report
+                raise
+            prob = f"the consumption was recorded, then releasing the ledger locks failed ({exc})"
+        consumed = bool(appended)
         if prob:
             return (*none, prob, consumed)
-        consumed = True
         age = datetime.now(timezone.utc).timestamp() - float(auth["created-at"])
         if not (0 <= age <= min(float(auth["ttl-s"]), AUTH_TTL_S)):
             return (*none, "authorization expired", consumed)
