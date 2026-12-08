@@ -55,6 +55,20 @@ def disk_full_on_write(nth: int = 1, keep: int = 64):
         yield
 
 
+def _can_symlink() -> bool:
+    """Whether this host makes a file symlink: Windows needs a privilege (or Developer Mode) for one."""
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            os.symlink(os.path.join(d, "target"), os.path.join(d, "link"))
+        except (OSError, NotImplementedError):
+            return False
+        return os.path.islink(os.path.join(d, "link"))
+
+
+NEEDS_SYMLINKS = unittest.skipUnless(_can_symlink(), "this host cannot make a symlink (Windows without the privilege "
+                                                     "or Developer Mode)")
+
+
 PRICES = tally.load_prices()
 
 
@@ -406,6 +420,67 @@ class LiveFill(unittest.TestCase):
             if os.name == "posix":
                 self.assertEqual(stat.S_IMODE(os.stat(sheet).st_mode), 0o640)
         self.assertEqual(tally.tally_summary(after)["observations_recorded"], 2)
+
+    def _import_twice(self, sheet_arg: Path, root: Path):
+        """One import (a line) into the sheet named by sheet_arg, then a second (a further line)."""
+        ledger, mapping = root / "ledger.jsonl", root / "map.json"
+        mapping.write_text(json.dumps(self.assignments()), encoding="utf-8")
+        argv = ["--sheet", str(sheet_arg), "--import", str(ledger), "--assignments", str(mapping)]
+        for lines in ([entry()], [entry(), entry(ts=101)]):
+            ledger.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tally.main(argv), 0)
+
+    # GPT review of #203, round 3: replace_atomically read a symlinked sheet through the link but renamed the new
+    # sheet over the link itself, so the link became a separate file and every reader of the real sheet kept the old
+    # evidence while the import reported success. The replace now goes to the file the link resolves to, as the
+    # in-place write it replaced did, and the link is left as it was.
+    @NEEDS_SYMLINKS
+    def test_cli_import_through_a_symlinked_sheet_updates_the_real_sheet(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "real").mkdir()
+            target, alias = root / "real" / "sheet.json", root / "alias.json"
+            target.write_text(json.dumps(self.sheet()), encoding="utf-8")
+            alias.symlink_to(target)
+            self._import_twice(alias, root)
+            self.assertTrue(alias.is_symlink(), "the alias must still be a link")
+            self.assertEqual(os.readlink(alias), str(target))
+            self.assertEqual(alias.read_bytes(), target.read_bytes())
+            recorded = tally.tally_summary(json.loads(target.read_text(encoding="utf-8")))["observations_recorded"]
+            self.assertEqual(sorted(p.name for p in (root / "real").iterdir()), ["sheet.json"])  # no temporary file
+        self.assertEqual(recorded, 2)
+
+    # A hard-linked sheet has no one real file: a replace would give one name the new sheet and leave the other with
+    # the old one, which an in-place write never did. It is refused before anything is written.
+    def test_cli_import_refuses_a_hard_linked_sheet_and_leaves_both_names(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            sheet, other = root / "sheet.json", root / "other-name.json"
+            sheet.write_text(json.dumps(self.sheet()), encoding="utf-8")
+            os.link(sheet, other)
+            before = sheet.read_bytes()
+            ledger, mapping = root / "ledger.jsonl", root / "map.json"
+            ledger.write_text(json.dumps(entry()) + "\n", encoding="utf-8")
+            mapping.write_text(json.dumps(self.assignments()), encoding="utf-8")
+            listing = sorted(p.name for p in root.iterdir())
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(OSError, "2 hard links"):
+                tally.main(["--sheet", str(sheet), "--import", str(ledger), "--assignments", str(mapping)])
+            self.assertEqual((sheet.read_bytes(), other.read_bytes()), (before, before))
+            self.assertEqual(sorted(p.name for p in root.iterdir()), listing)
+
+    # The policy lives in four call sites through three copies (each secret check stays self-contained): they must
+    # stay one implementation.
+    def test_the_atomic_replace_copies_are_one_implementation(self):
+        import inspect
+        import check_app_db_secrets
+        import check_credential_hygiene
+        own = inspect.getsource(tally.replace_atomically)
+        for module in (check_app_db_secrets, check_credential_hygiene):
+            with self.subTest(module=module.__name__):
+                copy_ = inspect.getsource(module._replace_atomically).replace("def _replace_atomically(",
+                                                                              "def replace_atomically(", 1)
+                self.assertEqual(copy_, own)
 
 
 if __name__ == "__main__":

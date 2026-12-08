@@ -165,24 +165,38 @@ def build_sheet_section(entries, assignments: Optional[Dict[str, dict]],
         missed = [{"line": None, "task_id": None, "kind": "missing-assignments",
                    "detail": "current ledger cannot be assigned to evaluation cells"}]
 
+    # Each file is written beside itself and moved over the old one only once complete
+    # (live_fill_tally.replace_atomically), so a failed write leaves the evidence as it was. Its backslashreplace writes
+    # a lone surrogate from the ledger as its \udcXX JSON escape (the sheet reloads to the identical value; a CSV cell
+    # shows the escape); real Unicode stays UTF-8.
+    import csv as _csv
+    import io as _io
+    import live_fill_tally as lft  # noqa: E402
+
+    def csv_text(doc: dict) -> str:
+        out = _io.StringIO(newline="")
+        w = _csv.DictWriter(out, fieldnames=gf.CSV_FIELDS)
+        w.writeheader()
+        w.writerows(gf.csv_rows(doc))
+        return out.getvalue()
+
+    csv_path = sheet_path.with_suffix(".csv")
     if action == "generated-skeleton" or filled_lines:
         sheet_path.parent.mkdir(parents=True, exist_ok=True)
-        # Each file is written beside itself and moved over the old one only once complete
-        # (live_fill_tally.replace_atomically), so a failed write leaves the evidence as it was. Its backslashreplace
-        # writes a lone surrogate from the ledger as its \udcXX JSON escape (the sheet reloads to the identical value;
-        # a CSV cell shows the escape); real Unicode stays UTF-8.
-        import live_fill_tally as lft  # noqa: E402
         text = json.dumps(sheet, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
         lft.replace_atomically(sheet_path, lambda fh: fh.write(text))
-        csv_path = sheet_path.with_suffix(".csv")
-        import csv as _csv
-
-        def write_csv(fh) -> None:
-            w = _csv.DictWriter(fh, fieldnames=gf.CSV_FIELDS)
-            w.writeheader()
-            w.writerows(gf.csv_rows(sheet))
-
-        lft.replace_atomically(csv_path, write_csv, newline="")
+        rendered = csv_text(sheet)
+        lft.replace_atomically(csv_path, lambda fh: fh.write(rendered), newline="")
+    elif sheet_path.is_file():
+        # The CSV is derived from the committed sheet, so it is rebuilt whenever it is missing or differs from that
+        # sheet, not only when this close filled new lines: a close whose sheet write completed but whose CSV write
+        # failed is repaired by a retry on the same ledger, which fills nothing new. A sheet the tally refuses gets
+        # no CSV, as before.
+        committed = json.loads(sheet_path.read_text(encoding="utf-8"))
+        if not lft.check_integrity(committed, prices):
+            rendered = csv_text(committed)
+            if not csv_path.is_file() or csv_path.read_bytes() != rendered.encode("utf-8", "backslashreplace"):
+                lft.replace_atomically(csv_path, lambda fh: fh.write(rendered), newline="")
 
     import live_fill_tally as lft  # noqa: E402
     summary = lft.tally_summary(sheet, prices)

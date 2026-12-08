@@ -66,6 +66,31 @@ def disk_full_on_write(nth: int = 1, keep: int = 64):
         yield
 
 
+def _can_symlink() -> bool:
+    """Whether this host makes a file symlink: Windows needs a privilege (or Developer Mode) for one."""
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            os.symlink(os.path.join(d, "target"), os.path.join(d, "link"))
+        except (OSError, NotImplementedError):
+            return False
+        return os.path.islink(os.path.join(d, "link"))
+
+
+NEEDS_SYMLINKS = unittest.skipUnless(_can_symlink(), "this host cannot make a symlink (Windows without the privilege "
+                                                     "or Developer Mode)")
+
+
+def csv_of(sheet_doc: dict) -> bytes:
+    """The CSV a committed sheet derives, as pilot_close writes it."""
+    import csv
+    import gen_live_fill_sheet as gf
+    out = io.StringIO(newline="")
+    w = csv.DictWriter(out, fieldnames=gf.CSV_FIELDS)
+    w.writeheader()
+    w.writerows(gf.csv_rows(sheet_doc))
+    return out.getvalue().encode("utf-8")
+
+
 def e(tid, pid, dec, in_t, out_t, cost):
     return {"ts": 0.0, "task_id": tid, "attempt_no": 1, "profile_id": pid,
             "input_tokens": in_t, "output_tokens": out_t, "cost_usd": cost,
@@ -195,6 +220,38 @@ class PilotCloseSheetMode(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in root.iterdir()), listing)
             replaced = json.loads(sheet.read_text(encoding="utf-8"))      # the sheet's own write completed: whole
             self.assertEqual(len([o for o in replaced["cells"]["B|T-01"]["observations"] if o.get("task_id")]), 2)
+        # GPT review of #203, round 3: a retry on the same ledger fills nothing new (every line is in the committed
+        # sheet), and the CSV was written only with new lines, so the stale CSV stayed. It is now rebuilt from the
+        # committed sheet whenever it is missing or differs from it.
+        with self.subTest(retry="the same ledger, after the CSV's write failed"):
+            summary = pc.build_sheet_section(entries, assign, sheet)
+            self.assertEqual(summary["ledger_lines_placed"], 0)
+            self.assertEqual(csv_file.read_bytes(), csv_of(json.loads(sheet.read_text(encoding="utf-8"))))
+        with self.subTest(retry="the same ledger, with the CSV gone"):
+            csv_file.unlink()
+            pc.build_sheet_section(entries, assign, sheet)
+            self.assertEqual(csv_file.read_bytes(), csv_of(json.loads(sheet.read_text(encoding="utf-8"))))
+            self.assertEqual(sorted(p.name for p in root.iterdir()), listing)
+
+    # GPT review of #203, round 3: a symlinked sheet was read through the link but replaced at the link itself, so the
+    # real sheet kept the old evidence while the close reported success. The replace now goes to the file the link
+    # resolves to, as the in-place write it replaced did.
+    @NEEDS_SYMLINKS
+    def test_with_sheet_through_a_symlinked_sheet_updates_the_real_sheet(self):
+        root = Path(self.td.name)
+        (root / "real").mkdir()
+        target, alias = root / "real" / "sheet.json", root / "alias.json"
+        assign = {"L-001": {"arm": "B", "cell": "T-01"}}
+        entries = entries_completed_one_task()
+        pc.build_sheet_section(entries[:1], assign, target)
+        alias.symlink_to(target)
+        summary = pc.build_sheet_section(entries, assign, alias)
+        self.assertEqual(summary["ledger_lines_placed"], 1)
+        self.assertTrue(alias.is_symlink(), "the alias must still be a link")
+        self.assertEqual(alias.read_bytes(), target.read_bytes())
+        committed = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(len([o for o in committed["cells"]["B|T-01"]["observations"] if o.get("task_id")]), 2)
+        self.assertEqual(sorted(p.name for p in (root / "real").iterdir()), ["sheet.csv", "sheet.json"])
 
     def setUp(self):
         import tempfile
