@@ -2763,7 +2763,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 
 
 class GPTReview7da420c(OwnerDecisions46fa979):
-    """GPT's reviews of 7da420c (Convos #71: q1, q2), d081534 (Convos #73: q3, q4) and 1d5ac28 (Convos #75: q5, q6)."""
+    """GPT's reviews of 7da420c (Convos #71: q1, q2), d081534 (Convos #73: q3, q4) and 1d5ac28 (Convos #75: q5-q7)."""
 
     def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
         self.assertFalse(t.is_alive())
@@ -2917,6 +2917,23 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         self.assertEqual(self.ledger.read_bytes(), b"")
         self.assertEqual(self.mock.requests(), [])
 
+    def test_q7_a_fifo_at_the_supervisor_lock_or_state_is_refused_promptly(self):
+        # GPT on 1d5ac28, F3: the preflight's lock (the watchdog's _TaskLock) and state read (load_state) opened their
+        # paths with blocking opens; a FIFO with no writer at either made the dispatch wait forever
+        import os
+        if os.name == "nt":
+            self.skipTest("FIFOs are POSIX")
+        D = _load(DISPATCH, "grok_dispatch_gpt_1d5_q7")
+        for name in ("watchdog-state.json.lock", "watchdog-state.json"):
+            with self.subTest(name):
+                st = self.dir / f"q7-{name}"
+                st.mkdir()
+                os.mkfifo(st / name)
+                brief = self.own_brief(f"q7-{name}")
+                h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
+                t, rc, out = self.run_parent(D, self.dispatch_args(brief) + ["--state-dir", str(st)])
+                self.assert_refused_before_reservation(out, rc, t, h, st, "not a regular file")
+        self.assertEqual(self.mock.requests(), [])
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch

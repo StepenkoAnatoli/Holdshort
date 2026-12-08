@@ -238,12 +238,27 @@ def load_state(path: Path, task_id: str) -> dict[str, Any]:
     if not path.exists() and not path.is_symlink():
         return {"task_id": task_id, "attempts": 0, "repairs_used": 0, "history": []}
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_state_object)
+        doc = json.loads(_read_regular_text(path), object_pairs_hook=_unique_state_object)
         _validate_state(doc, task_id)
     except Exception as e:
         raise SystemExit(f"host_watchdog: FAIL-CLOSED — state file {path} invalid ({e}); "
                          "preserved for host reconciliation")
     return doc
+
+
+def _read_regular_text(path) -> str:
+    """The text of the regular file at path, as read_text reads it, but opened without blocking and checked through
+    the descriptor it opened: a FIFO there is an OSError, not a wait for a writer (GPT on 1d5ac28, F3)."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path} is not a regular file")
+        f = os.fdopen(fd, "r", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+    with f:
+        return f.read()
 
 
 def _new_sibling(path: Path) -> tuple[int, Path]:
@@ -369,7 +384,7 @@ def build_package(*, task_id: str, brief_path: str, decision_path: str, reason: 
         if not p:
             return None
         try:
-            return json.loads(Path(p).read_text(encoding="utf-8"))
+            return json.loads(_read_regular_text(p))  # never blocks on a FIFO (GPT on 1d5ac28, F3)
         except Exception:
             return {"_unparsed_path": p}
     return sanitize({
@@ -411,7 +426,17 @@ class _TaskLock:
     def acquire(self) -> str:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            f = os.fdopen(os.open(self.path, os.O_RDONLY | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o666), "rb")
+            # opened without blocking and checked through its descriptor: a FIFO there must not stall the supervisor
+            # or a dispatcher's preflight (GPT on 1d5ac28, F3)
+            flags = os.O_RDONLY | os.O_CREAT | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+            fd = os.open(self.path, flags, 0o666)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(f"{self.path} is not a regular file")
+                f = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
         except OSError as e:
             self.error = str(e)
             return self.FAILED
@@ -664,7 +689,8 @@ def _escalate(args, state: dict, reason: str, log_tail: str = "") -> int:
                         human_requested=args.human_requested)
     out = args.escalation_out or args.state.with_name(f"{args.state.stem}.{pkg['status']}.json")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(pkg, indent=2) + "\n", encoding="utf-8")
+    # replaced, never opened: a FIFO there would block the write, a link would be written through (GPT on 1d5ac28)
+    _write_replacing(out, json.dumps(pkg, indent=2) + "\n", durable=False)
     safe_print(f"host_watchdog: {pkg['status']} — {reason} (package: {out}; actions: {', '.join(pkg['actions']) or 'none'})",
           file=sys.stderr)
     return 2

@@ -968,6 +968,75 @@ class SupervisorPreflight(unittest.TestCase):
             self.assertEqual(json.loads(s.read_text(encoding="utf-8"))["attempts"], 1)
             self.assertEqual(sorted(p.name for p in d.iterdir()), sorted([s.name, tmp.name, other.name, backup.name]))
 
+    def _bounded(self, fn, seconds=10):
+        """fn() in a thread: {"r": result} or {"e": exception}; fails the test instead of hanging on a blocking open."""
+        import threading
+        box = {}
+
+        def go():
+            try:
+                box["r"] = fn()
+            except BaseException as e:  # SystemExit included: load_state reports with it
+                box["e"] = e
+        th = threading.Thread(target=go, daemon=True)
+        th.start()
+        th.join(seconds)
+        self.assertFalse(th.is_alive(), "blocked on a FIFO")
+        return box
+
+    @unittest.skipIf(__import__("os").name == "nt", "FIFOs are POSIX")
+    def test_a_fifo_at_the_lock_or_the_state_is_refused_without_blocking(self):
+        # GPT on 1d5ac28, F3: _TaskLock opened <state>.lock and load_state read the state with blocking opens; a FIFO
+        # with no writer at either path made the supervisor (and the dispatch preflight) wait forever
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "watchdog-state.json"
+            os.mkfifo(s.with_name(s.name + ".lock"))
+            lock = wd._TaskLock(s)
+            self.assertEqual(self._bounded(lock.acquire).get("r"), wd._TaskLock.FAILED)
+            self.assertIn("not a regular file", lock.error)
+            r = run_watchdog(s, "t", "--timeout", "5", cmd=[sys.executable, "-c", "pass"], timeout=30)
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertIn("cannot lock", r.stderr)
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "watchdog-state.json"
+            os.mkfifo(s)
+            e = self._bounded(lambda: wd.load_state(s, "t")).get("e")
+            self.assertIsInstance(e, SystemExit)
+            self.assertIn("not a regular file", str(e))
+            r = run_watchdog(s, "t", "--timeout", "5", cmd=[sys.executable, "-c", "pass"], timeout=30)
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertIn("invalid", r.stderr)
+
+    @unittest.skipIf(__import__("os").name == "nt", "FIFOs are POSIX")
+    def test_the_escalation_package_neither_reads_nor_writes_through_a_fifo_or_a_link(self):
+        # the same sweep for the package the supervisor writes when it stops (by default beside the state): its brief
+        # and decision were read with read_text, and the package written with write_text, both blocking on a FIFO
+        # and the write following a hard or symbolic link
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            s = d / "state.json"
+            brief = d / "brief.json"
+            os.mkfifo(brief)
+            out = d / "stop.json"
+            other = d / "elsewhere.json"
+            other.write_text("keep")
+            os.link(other, out)
+            r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", "--brief", str(brief),
+                             "--escalation-out", str(out), cmd=[sys.executable, "-c", "import sys; sys.exit(1)"],
+                             timeout=30)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["brief"], {"_unparsed_path": str(brief)})
+            self.assertEqual(other.read_text(), "keep")
+            out.unlink()
+            os.mkfifo(out)
+            s.unlink()
+            r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", "--escalation-out", str(out),
+                             cmd=[sys.executable, "-c", "import sys; sys.exit(1)"], timeout=30)
+            self.assertEqual(r.returncode, 2, r.stderr)  # the FIFO is replaced by the package, never opened
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["status"], "blocked")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

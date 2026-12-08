@@ -509,10 +509,12 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout):
     - the state directory: created (parents too), as the lock and save_state would create it, and probed with an
       exclusively created, uniquely named file that is removed (this dispatcher's dispatch-<nonce> directories go
       there too);
-    - <state>.lock: taken and released with the watchdog's own _TaskLock, which creates it if absent; it stays, empty,
-      as the watchdog leaves it;
-    - <state>: read with the watchdog's load_state; replaced by save_state's rename (checked by state_write_problem:
-      not a directory; in a sticky directory, owned as rename requires);
+    - <state>.lock: taken and released with the watchdog's own _TaskLock, which creates it if absent and opens it
+      without blocking, refusing anything but a regular file (GPT on 1d5ac28, F3: a FIFO there blocked the open); it
+      stays, empty, as the watchdog leaves it;
+    - <state>: read with the watchdog's load_state, opened without blocking and refused unless a regular file (F3);
+      replaced by save_state's rename (checked by state_write_problem: not a directory; in a sticky directory, owned
+      as rename requires);
     - save_state's temporary file: a new, uniquely named sibling created exclusively (GPT on 1d5ac28, F1: the fixed
       <state>.tmp was opened with truncation, so a hard link there was written through); state_write_problem creates
       one with the same function, flushes it and removes it. No existing file is opened for it, so nothing already in
