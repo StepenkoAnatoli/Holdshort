@@ -545,6 +545,16 @@ After GPT's forty-second review of #179 (test code only):
   - the read test's feeder writes through a descriptor of its own, which it alone closes, and the test requires both
     of its threads to end: a feeder still writing past the test's wait wrote through the end the test had released
     (R42-3)
+
+After GPT's forty-third review of #179 (test code only):
+  - the asking child asks only once stdout and stderr, case()'s pipes, are closed and shown closed (fstat answers
+    EBADF), and ends with status 3 otherwise, whatever the close answered: a made-up EBADF, or a close answered as
+    made, left the descriptor open, and under a policy that also refused the kill, held case() to its 120 s timeout
+    (finding 1)
+  - a focused test runs the asking child's own branch, with its closes, fstat, waitid and exit the test's own: the
+    fake fork returned the parent's answer only, so the child's side was untested (finding 2)
+  - a stdin the asking child cannot close does not stop it: stdin is not one of case()'s pipes, and a usable
+    preflight skipped (finding 3)
 """
 from __future__ import annotations
 
