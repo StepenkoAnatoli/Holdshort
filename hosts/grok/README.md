@@ -265,8 +265,14 @@ opt-in OpenRouter real mode described below.
       the locked directory itself (`fchdir` on that descriptor). The child
       checks that its working directory is that directory (device and
       inode), and bubblewrap binds `/proc/self/cwd`, its own working
-      directory inherited from the child, never a path that a replaced
-      workspace could take over between lookup and bind.
+      directory inherited from the child. bubblewrap reads that link as a
+      path when it starts and mounts the path later, so a workspace
+      replaced in between would be mounted. A guard therefore runs first
+      inside the sandbox, before any workspace code: once the sandbox
+      runs, `/work` no longer changes, and the guard checks its device and
+      inode against the locked directory's. Only on a match does it write
+      its start marker (the first line of stderr) and run the check;
+      otherwise nothing runs and the check has no evidence (`no-log`).
     - **Quarantine.** A check counts only once `host_watchdog`'s per-run
       state shows that the kernel confirmed its process tree gone
       (`none-left` or `verified`). A missing state is not confirmation:

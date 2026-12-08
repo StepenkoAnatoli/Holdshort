@@ -42,7 +42,8 @@ flock on the workspace directory itself, whatever the state directory: a second 
 refused (exit 2) before any check runs. Each check's host_watchdog and its keeper hold the same locked descriptor
 (--hold-fd) until the check's tree has ended, so the lock outlives this process if it dies mid-check; the check never
 gets it. The checks run in the locked directory (fchdir); the child checks its working directory is that directory
-(st_dev, st_ino) and binds /proc/self/cwd (BIND_SOURCE), never a path. Quarantine: a check counts only once
+(st_dev, st_ino) and binds /proc/self/cwd (BIND_SOURCE); GUARD, run first inside the sandbox, checks /work is that
+directory before the check runs, since bubblewrap mounts the path it read at start. Quarantine: a check counts only once
 host_watchdog's per-run state shows a kernel-confirmed cleanup (none-left, verified; a missing state is not one); a
 marker keyed to the locked directory's identity (<st_dev>-<st_ino>.json in this user's one quarantine directory,
 walked from / without following symlinks, no component changeable by another user; no flag or variable, and no
@@ -81,9 +82,10 @@ except ImportError:  # no flock (Windows): no bubblewrap there either, so no che
     fcntl = None
 
 HERE = Path(__file__).resolve().parent
-# What the child hands bubblewrap to bind as /work: bubblewrap resolves it to its own working directory, inherited from
-# the child, whose working directory the child has just checked is the locked directory. A path naming the workspace
-# would be reopened at bind time and could name a directory that replaced it (GPT on 2211eb2). The sandbox has no /proc.
+# What the child hands bubblewrap to bind as /work: its own working directory, inherited from the child, whose working
+# directory the child has just checked is the locked directory (GPT on 2211eb2). bubblewrap still reads it as a path
+# when it starts and mounts that path later, so GUARD checks /work inside the sandbox before anything runs (break test
+# of 1e4bd27). The sandbox has no /proc.
 BIND_SOURCE = Path("/proc/self/cwd")
 VERIFIED_CLEANUP = ("none-left", "verified")  # host_execution: NONE_LEFT, VERIFIED (kernel-confirmed, nothing left)
 CHECK_TIMEOUT_S = 110      # wall clock per check inside the sandbox (the watchdog's own timeout is the outer bound)
@@ -206,6 +208,24 @@ _holdshort_run()
 """
 
 
+# Run first inside the sandbox, before any workspace code: bubblewrap reads /proc/self/cwd as a path when it starts and
+# mounts that path later, so a workspace replaced in between would be mounted (break test of 1e4bd27, H1). Once the
+# sandbox runs, /work no longer changes, so its identity is checked here against the locked directory's (the first
+# argument); only then is the start marker written, as the first line of stderr, and the check run.
+GUARD = """
+import os, sys
+_want = sys.argv.pop(1)
+_st = os.stat("/work")
+if "%d:%d" % (_st.st_dev, _st.st_ino) != _want:
+    os.write(2, b"HOLDSHORT-WORK-MISMATCH\\n")
+    os._exit(96)
+os.write(2, b"HOLDSHORT-WORK-OK\\n")
+del _want, _st
+"""
+GUARD_OK = "HOLDSHORT-WORK-OK\n"
+PLAIN = GUARD + "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+
+
 def _write_new(path: Path, text: str) -> None:
     """Create path for this run only: never through a symlink, never over an existing file (O_EXCL)."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -257,13 +277,19 @@ def child(argv) -> int:
     SG = _sandbox()
     unit = _is_unittest(cmd)
     nonce = secrets.token_hex(16)
-    run_argv = ["PYTHON", "-c", RUNNER, *cmd[3:]] if unit else ["PYTHON", *cmd[1:]]
+    run_argv = ["PYTHON", "-c", GUARD + RUNNER, identity, *cmd[3:]] if unit else ["PYTHON", "-c", PLAIN, identity, *cmd[1:]]
     try:
         r = SG.run_sandboxed(run_argv, BIND_SOURCE, stdin=(nonce + "\n").encode() if unit else b"",
                              timeout=timeout)
     except SG.SandboxUnavailable as exc:
         _write_new(log, f"$ {shlex.join(cmd)}\nrun: {run_id}\nNOT RUN: no sandbox ({exc})\n")
         return 0  # recorded: judge() reads not-run from the log; the watchdog spends no repair on it
+    if not r["timed_out"] and not r["stderr"].startswith(GUARD_OK):
+        # the guard did not confirm /work is the locked workspace (or the sandbox never started the check): no evidence
+        why = ("the sandbox's /work is not the locked workspace" if r["stderr"].startswith("HOLDSHORT-WORK-MISMATCH")
+               else "the check did not start in the sandbox")
+        print(f"run_checks child: {why}; no evidence ({r['stderr'][:200]!r})", file=sys.stderr)
+        return 1
     rc = 124 if r["timed_out"] else r["rc"]
     result = "not-applicable"
     if unit:  # the verdict comes from the runner's framed line, never from text the tested code printed

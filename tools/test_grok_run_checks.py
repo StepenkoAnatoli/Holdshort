@@ -961,6 +961,47 @@ class BreakTest1e4bd27(Base):
                 fds = [json.loads(line)["hold_fd"] for line in calls.read_text().splitlines()]
                 self.assertTrue(fds and all(fd >= 3 for fd in fds), fds)
 
+    @unittest.skipUnless(SANDBOX_OK and shutil.which("strace"), "needs bubblewrap and strace")
+    def test_b6_a_workspace_replaced_while_bubblewrap_sets_up_is_never_run(self):
+        # H1: bubblewrap turns /proc/self/cwd into a path when it starts and mounts that path later; a workspace
+        # replaced in between was mounted and ran. strace delays bubblewrap's pivot_root to open that window.
+        wrap = self.dir / "bin"
+        wrap.mkdir()
+        started = self.dir / "bwrap-started"
+        (wrap / "bwrap").write_text("#!/bin/sh\n: > " + shlex.quote(str(started)) + "\nexec strace -f -o /dev/null "
+                                    "-e inject=pivot_root:delay_enter=3000000 " + shlex.quote(shutil.which("bwrap"))
+                                    + ' "$@"\n')
+        os.chmod(wrap / "bwrap", 0o755)
+        probe = "open('/work/ran', 'w').write(open('/work/id').read())\n"
+        (self.ws / "id").write_text("locked")
+        (self.ws / "probe.py").write_text(probe)
+        st = os.stat(self.ws)
+        moved = self.dir / "ws-locked"
+
+        def swap():
+            end = time.monotonic() + 30
+            while not started.exists() and time.monotonic() < end:
+                time.sleep(0.01)
+            time.sleep(1.0)  # bubblewrap has read its working directory; its pivot_root is held for 3 s
+            os.rename(self.ws, moved)
+            self.ws.mkdir()
+            (self.ws / "id").write_text("impostor")
+            (self.ws / "probe.py").write_text(probe)
+        log = self.dir / "b6.log"
+        cwd = os.getcwd()
+        os.chdir(self.ws)
+        mover = threading.Thread(target=swap)
+        mover.start()
+        try:
+            with mock.patch.dict(os.environ, {"PATH": f"{wrap}{os.pathsep}{os.environ['PATH']}"}):
+                RC.child([str(log), "30", "R1", f"{st.st_dev}:{st.st_ino}", "--", sys.executable, "probe.py"])
+        finally:
+            mover.join()
+            os.chdir(cwd)
+        self.assertTrue((self.ws / "id").read_text() == "impostor" and moved.exists(), "the swap did not happen")
+        self.assertFalse((self.ws / "ran").exists(), "the check ran in the directory that replaced the workspace")
+        self.assertNotEqual(RC.judge(["python3", "probe.py"], "R1", log)["status"], "advisory-pass")
+
 
 class SymlinkedTempDir(unittest.TestCase):
     """GPT on 7519b31, P3: where the temp directory itself is reached through a symlink (macOS: /tmp, /var), the
