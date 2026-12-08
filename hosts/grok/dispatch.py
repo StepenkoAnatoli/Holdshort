@@ -69,6 +69,7 @@ import re
 import sys
 import time
 import types
+import unicodedata
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -368,7 +369,7 @@ def _canon(obj) -> bytes:
 
 
 @contextlib.contextmanager
-def _flocked(path: Path):
+def _flocked(path: Path, distinct_from: int | None = None):
     try:
         import fcntl
     except ImportError as exc:
@@ -377,6 +378,9 @@ def _flocked(path: Path):
     # holds no data, so removing a "stale" one while it is held let a second dispatch lock a new file and reserve
     # the same hash. After the flock the path must still name the locked file (it may have been rotated between
     # the open and the flock); otherwise the lock is dropped and taken again on the file the path now names.
+    # distinct_from: a descriptor this process already holds locked. The file opened here must not be that file under
+    # another name (a hard link): a second open file description would wait forever for the flock this process holds
+    # through the first (GPT on 1d5ac28, F2), so that is refused before the flock.
     for _ in range(LOCK_ATTEMPTS):
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600)
         try:
@@ -384,6 +388,11 @@ def _flocked(path: Path):
             prob = _ledger_file_problem(st, path)
             if prob:
                 raise OSError(prob)
+            if distinct_from is not None:
+                held = os.fstat(distinct_from)
+                if (held.st_dev, held.st_ino) == (st.st_dev, st.st_ino):
+                    raise OSError(f"ledger {path.name} is the same file as the ledger locked with it (another name for "
+                                  "it); refusing")
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
                 now = os.stat(path, follow_symlinks=False)
@@ -512,7 +521,7 @@ def _reserve(path: Path, h: str) -> bool:
     reservations still owe the auth ledger (see Capacity above) and refuses (OSError) before recording anything
     when this dispatch would not fit: a full ledger refuses here, never after the hash is reserved or the child
     started."""
-    with _flocked(path) as ledger_fd, _flocked(_auth_ledger(path)) as auth_fd:
+    with _flocked(path) as ledger_fd, _flocked(_auth_ledger(path), distinct_from=ledger_fd) as auth_fd:
         # Read the auth ledger first: which decisions were issued (by nonce), and which nonces were consumed. Every
         # record must be one this dispatcher writes, in the order it writes them; anything else means the auth
         # ledger is not this ledger's, and the accounting below could not hold (break test of 46fa979: counts over
@@ -638,12 +647,61 @@ NEEDS[WATCHDOG_FILE] = {
     "load_state": ("a synchronous function of (path, task_id)", _accepts(None, None)),
     "timeout_problem": ("a synchronous function of (timeout)", _accepts(None)),
     "state_write_problem": ("a synchronous function of (path)", _accepts(None)),
+    "supervisor_paths": ("a synchronous function of (state)", _accepts(None)),
+    "SIBLING_PREFIX": ("a str", lambda v: type(v) is str and v != ""),
+    "SIBLING_SUFFIX": ("a str", lambda v: type(v) is str and v != ""),
     "repair_exhausted": ("a synchronous function of (state, allowance)", _accepts(None, None)),
     "REPAIR_ALLOWANCE_DEFAULT": ("an int", lambda v: type(v) is int and v >= 0),
 }
 
 
-def supervisor_problem(state_dir: Path, task_id: str, timeout):
+def _name_key(name: str) -> str:
+    """A file name as a case-insensitive or normalising filesystem compares it: Unicode decomposition (NFD), then case
+    folding."""
+    return unicodedata.normalize("NFD", name).casefold()
+
+
+def _same_dir(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:  # one is absent: compare where they would be
+        return _name_key(os.path.realpath(a)) == _name_key(os.path.realpath(b))
+
+
+def _one_place(a: Path, b: Path) -> bool:
+    """Whether a and b can name the same file: the same existing file (os.path.samefile, so another name for it, such
+    as a hard link, counts) or, when either is absent, the same directory and the same name under _name_key (a
+    case-insensitive or normalising filesystem would make them one). Conservative: on a case-sensitive filesystem two
+    names that differ only in case count too while either is absent."""
+    if os.path.lexists(a) and os.path.lexists(b):
+        try:
+            return os.path.samefile(a, b)
+        except OSError:  # a dangling link: compare the names
+            pass
+    return _same_dir(a.parent, b.parent) and _name_key(a.name) == _name_key(b.name)
+
+
+def _ledger_clash(wd, state: Path, ledger: Path):
+    """Why the replay ledger (or its auth ledger) is one of the supervisor's files for this state, or None (GPT on
+    a723774, F2: a ledger naming the absent watchdog-state.json was created there by the reservation, and the
+    watchdog then refused a "state" holding a decision hash, after the decision was burned). Compared with every path
+    the watchdog creates or replaces (wd.supervisor_paths: the state, its lock, the default escalation packages) by
+    _one_place, and with the names of its temporary files (wd.SIBLING_PREFIX ... wd.SIBLING_SUFFIX in the state's
+    directory)."""
+    prefix, suffix = _name_key(wd.SIBLING_PREFIX), _name_key(wd.SIBLING_SUFFIX)
+    for led in (ledger, _auth_ledger(ledger)):
+        for own in wd.supervisor_paths(state):
+            if _one_place(led, own):
+                return (f"the ledger file {led} is the supervisor's {own.name} in {state.parent} (the same file or the "
+                        "same name); keep the ledger apart from the --state-dir's supervisor files")
+        key = _name_key(led.name)
+        if key.startswith(prefix) and key.endswith(suffix) and _same_dir(led.parent, state.parent):
+            return (f"the ledger file {led} is named like the supervisor's temporary files in {state.parent}; keep the "
+                    "ledger apart from the --state-dir's supervisor files")
+    return None
+
+
+def supervisor_problem(state_dir: Path, task_id: str, timeout, ledger: Path | None = None):
     """Why the supervisor (tools/host_watchdog.py) would not start the child for this task in this state directory,
     or None. Checked before the decision is reserved, with the watchdog's own lock and state validation, so that a
     busy lock (another dispatch on the same --state-dir), a directory it cannot write, a state of another task, a
@@ -663,15 +721,20 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout):
     - the state directory: created (parents too), as the lock and save_state would create it, and probed with an
       exclusively created, uniquely named file that is removed (this dispatcher's dispatch-<nonce> directories go
       there too);
-    - <state>.lock: taken and released with the watchdog's own _TaskLock, which creates it if absent; it stays, empty,
-      as the watchdog leaves it;
-    - <state>: read with the watchdog's load_state; replaced by save_state's rename (checked by state_write_problem:
-      not a directory; in a sticky directory, owned as rename requires);
-    - <state>.tmp: save_state's temporary file, by state_write_problem: a regular file or absent (never followed,
-      never opened if it is a FIFO or device), opened for writing as save_state opens it but not truncated, and when
-      absent created exclusively and removed;
-    - the directory opened read-only and flushed, as save_state flushes it on POSIX, and <state>.tmp flushed
-      (state_write_problem; GPT on d081534, F2: a directory that opens can still refuse an fsync).
+    - <state>.lock: taken and released with the watchdog's own _TaskLock, which creates it if absent and opens it
+      without blocking and never through a link, refusing anything but a regular file (GPT on 1d5ac28, F3: a FIFO
+      there blocked the open; GPT on a723774, F4: a dangling link there had its target created); it stays, empty, as
+      the watchdog leaves it;
+    - <state>: read with the watchdog's load_state, opened without blocking and refused unless a regular file (F3);
+      replaced by save_state's rename (checked by state_write_problem: not a directory; in a sticky directory, owned
+      as rename requires);
+    - save_state's temporary file: a new, uniquely and shortly named (".hs-<16 hex>.tmp") owner-only sibling created
+      exclusively (GPT on 1d5ac28, F1: the fixed <state>.tmp was opened with truncation, so a hard link there was
+      written through; GPT on a723774, F1 and F3: mode and name length); state_write_problem creates one with the same
+      function, flushes it and removes it. No existing file is opened for it, so nothing already in the directory can
+      block it or be written through;
+    - the directory opened read-only and flushed, as save_state flushes it on POSIX (state_write_problem; GPT on
+      d081534, F2: a directory that opens can still refuse an fsync).
     state_write_problem runs under the lock, as the watchdog saves under it. Not checked, and why: the rename itself
     (performing it would replace the state); the I/O limits of the write itself (a full disk or quota, or an I/O
     error while it writes or flushes, can still fail the watchdog's save); the escalation package
@@ -679,7 +742,10 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout):
     launch are refused above, and after a launch the send has happened).
     The lock is released before the reservation: a dispatch that takes it in between still makes this one's watchdog
     stop, after the reservation, and the paths can change in between. That race remains, as #187's
-    supervisor_problem() states for the same check."""
+    supervisor_problem() states for the same check.
+
+    ledger: the replay ledger. It and its auth ledger must not be any of those files (_ledger_clash; GPT on a723774,
+    F2): the reservation would write a decision hash into a file the watchdog then reads or replaces."""
     if os.path.lexists(state_dir) and not state_dir.is_dir():
         return f"--state-dir {state_dir} exists and is not a directory"
     tools = str(HERE.parents[1] / "tools")
@@ -698,6 +764,10 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout):
         if len(shown_timeout) > 40:
             shown_timeout = f"a number of {len(shown_timeout)} characters"
         return f"{prob} (got --timeout {shown_timeout}); the supervisor would refuse to run the child"
+    if ledger is not None:
+        clash = _ledger_clash(wd, state_dir / WATCHDOG_STATE, ledger)
+        if clash:
+            return clash
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         probe = state_dir / f".dispatch-write-check-{secrets.token_hex(8)}"
@@ -1291,7 +1361,7 @@ def main(argv=None) -> int:
             except ValueError as exc:  # a secret-shaped or non-UTF-8 source
                 why = str(exc)
         if why is None:
-            why = supervisor_problem(args.state_dir, dec["task-id"], args.timeout)
+            why = supervisor_problem(args.state_dir, dec["task-id"], args.timeout, ledger=args.ledger)
         if why is None and not _reserve(args.ledger, dec["decision-sha256"]):
             why = f"decision {dec['decision-sha256']} was already used (replay refused)"
         if why is None:  # after the reservation: a failure here refuses and the hash stays used

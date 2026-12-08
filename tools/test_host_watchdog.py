@@ -742,17 +742,23 @@ class SupervisorPreflight(unittest.TestCase):
         def dir_unreadable(d, s):
             os.chmod(d, 0o300)
 
+        def dir_unwritable(d, s):
+            os.chmod(d, 0o500)
+
         fx = [("fresh directory", lambda d, s: None), ("existing state", lambda d, s: s.write_text("{}")),
               ("a leftover temporary file", tmp_regular), ("the temporary file is a directory", tmp_dir),
               ("the state is a directory", state_dir)]
         if os.name != "nt":
             fx += [("a read-only leftover temporary file", tmp_readonly),
-                   ("a directory that cannot be read (its flush)", dir_unreadable)]
+                   ("a directory that cannot be read (its flush)", dir_unreadable),
+                   ("a directory that cannot be written", dir_unwritable)]
         return fx
 
     def test_state_write_problem_agrees_with_save_state(self):
-        # F1: the preflight probed a random sibling, while save_state writes <state>.tmp and renames it over the state
-        # and, on POSIX, opens the directory to flush it. For each fixture the check's verdict must be save_state's.
+        # GPT on 7da420c, F1: the preflight probed a random sibling while save_state wrote a fixed <state>.tmp. Since
+        # GPT on 1d5ac28 (F1) save_state writes a new, exclusively created sibling and renames it over the state; the
+        # check creates one the same way. For each fixture the check's verdict must be save_state's, and an entry at
+        # the old fixed name (a leftover file, a directory, a read-only file) obstructs neither.
         import os
         for label, prepare in self._fixtures():
             with self.subTest(label), tempfile.TemporaryDirectory() as td:
@@ -779,29 +785,37 @@ class SupervisorPreflight(unittest.TestCase):
                     os.chmod(d, 0o700)
 
     @unittest.skipIf(__import__("os").name == "nt", "POSIX file types")
-    def test_state_write_problem_refuses_a_temporary_file_that_is_not_a_regular_file_without_touching_it(self):
-        # save_state's open(<state>.tmp, "w") would block on a FIFO and write through a symbolic link: the check refuses
-        # both without opening them (a stricter verdict than save_state's own; refusing before a run costs nothing)
+    def test_a_fifo_or_a_link_at_the_old_temporary_name_is_neither_opened_nor_written(self):
+        # save_state's old open(<state>.tmp, "w") would block on a FIFO there and write through a symbolic link (the
+        # check refused both). It no longer opens any existing name: the check passes, save_state succeeds, and both
+        # entries are left as they were.
         import os
+        import stat
         import threading
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             s = d / "watchdog-state.json"
             tmp = d / (s.name + ".tmp")
-            os.mkfifo(tmp)
-            box = {}
-            t = threading.Thread(target=lambda: box.setdefault("p", wd.state_write_problem(s)), daemon=True)
-            t.start()
-            t.join(5)
-            self.assertFalse(t.is_alive(), "the check blocked on a FIFO")
-            self.assertIn("is not a regular file", box["p"])
-            tmp.unlink()
             target = d / "elsewhere"
             target.write_text("keep")
-            os.symlink(target, tmp)
-            self.assertIn("is not a regular file", wd.state_write_problem(s))
-            self.assertEqual(target.read_text(), "keep")
-            self.assertTrue(tmp.is_symlink())
+            for make in (lambda: os.mkfifo(tmp), lambda: os.symlink(target, tmp)):
+                make()
+                box = {}
+
+                def both():
+                    box["p"] = wd.state_write_problem(s)
+                    wd.save_state(s, self.STATE)
+                    box["saved"] = True
+                th = threading.Thread(target=both, daemon=True)
+                th.start()
+                th.join(10)
+                self.assertFalse(th.is_alive(), "blocked on the entry at the old temporary name")
+                self.assertIsNone(box["p"])
+                self.assertTrue(box.get("saved"))
+                self.assertEqual(target.read_text(), "keep")
+                self.assertTrue(stat.S_ISFIFO(os.lstat(tmp).st_mode) or tmp.is_symlink())
+                self.assertEqual(json.loads(s.read_text(encoding="utf-8")), self.STATE)
+                tmp.unlink()
 
     @unittest.skipIf(__import__("os").name == "nt", "the sticky bit is POSIX")
     def test_state_write_problem_refuses_a_rename_the_sticky_bit_forbids(self):
@@ -920,6 +934,181 @@ class SupervisorPreflight(unittest.TestCase):
             self.assertIn("cannot be flushed", problem)
             s.unlink(missing_ok=True)
             self.assertIsNone(wd.state_write_problem(s))  # control: the same directory, flushed for real
+
+
+    def test_save_state_never_writes_through_another_name_for_an_existing_file(self):
+        # GPT on 1d5ac28, F1 (P1): save_state opened the fixed <state>.tmp with truncation. A hard link there made the
+        # save overwrite the file at the other name, or truncate the previous state in place before the rename.
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            s = d / "watchdog-state.json"
+            tmp = d / (s.name + ".tmp")
+            other = d / "elsewhere.txt"
+            other.write_bytes(b"another file\n")
+            try:
+                os.link(other, tmp)
+            except OSError as e:
+                self.skipTest(f"no hard links here ({e})")
+            self.assertIsNone(wd.state_write_problem(s))
+            wd.save_state(s, self.STATE)
+            self.assertEqual(other.read_bytes(), b"another file\n")  # the other file, byte for byte
+            self.assertEqual(tmp.read_bytes(), b"another file\n")
+            self.assertEqual(json.loads(s.read_text(encoding="utf-8")), self.STATE)
+            # the previous state, aliased at the old temporary name and kept at a third name
+            old = s.read_bytes()
+            tmp.unlink()
+            os.link(s, tmp)
+            backup = d / "state.bak"
+            os.link(s, backup)
+            self.assertIsNone(wd.state_write_problem(s))
+            wd.save_state(s, dict(self.STATE, attempts=1))
+            self.assertEqual(backup.read_bytes(), old)  # the previous state's file, byte for byte
+            self.assertEqual(tmp.read_bytes(), old)
+            self.assertEqual(json.loads(s.read_text(encoding="utf-8"))["attempts"], 1)
+            self.assertEqual(sorted(p.name for p in d.iterdir()), sorted([s.name, tmp.name, other.name, backup.name]))
+
+    def _bounded(self, fn, seconds=10):
+        """fn() in a thread: {"r": result} or {"e": exception}; fails the test instead of hanging on a blocking open."""
+        import threading
+        box = {}
+
+        def go():
+            try:
+                box["r"] = fn()
+            except BaseException as e:  # SystemExit included: load_state reports with it
+                box["e"] = e
+        th = threading.Thread(target=go, daemon=True)
+        th.start()
+        th.join(seconds)
+        self.assertFalse(th.is_alive(), "blocked on a FIFO")
+        return box
+
+    @unittest.skipIf(__import__("os").name == "nt", "FIFOs are POSIX")
+    def test_a_fifo_at_the_lock_or_the_state_is_refused_without_blocking(self):
+        # GPT on 1d5ac28, F3: _TaskLock opened <state>.lock and load_state read the state with blocking opens; a FIFO
+        # with no writer at either path made the supervisor (and the dispatch preflight) wait forever
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "watchdog-state.json"
+            os.mkfifo(s.with_name(s.name + ".lock"))
+            lock = wd._TaskLock(s)
+            self.assertEqual(self._bounded(lock.acquire).get("r"), wd._TaskLock.FAILED)
+            self.assertIn("not a regular file", lock.error)
+            r = run_watchdog(s, "t", "--timeout", "5", cmd=[sys.executable, "-c", "pass"], timeout=30)
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertIn("cannot lock", r.stderr)
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "watchdog-state.json"
+            os.mkfifo(s)
+            e = self._bounded(lambda: wd.load_state(s, "t")).get("e")
+            self.assertIsInstance(e, SystemExit)
+            self.assertIn("not a regular file", str(e))
+            r = run_watchdog(s, "t", "--timeout", "5", cmd=[sys.executable, "-c", "pass"], timeout=30)
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertIn("invalid", r.stderr)
+
+    @unittest.skipIf(__import__("os").name == "nt", "FIFOs are POSIX")
+    def test_the_escalation_package_neither_reads_nor_writes_through_a_fifo_or_a_link(self):
+        # the same sweep for the package the supervisor writes when it stops (by default beside the state): its brief
+        # and decision were read with read_text, and the package written with write_text, both blocking on a FIFO
+        # and the write following a hard or symbolic link
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            s = d / "state.json"
+            brief = d / "brief.json"
+            os.mkfifo(brief)
+            out = d / "stop.json"
+            other = d / "elsewhere.json"
+            other.write_text("keep")
+            os.link(other, out)
+            r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", "--brief", str(brief),
+                             "--escalation-out", str(out), cmd=[sys.executable, "-c", "import sys; sys.exit(1)"],
+                             timeout=30)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["brief"], {"_unparsed_path": str(brief)})
+            self.assertEqual(other.read_text(), "keep")
+            out.unlink()
+            os.mkfifo(out)
+            s.unlink()
+            r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", "--escalation-out", str(out),
+                             cmd=[sys.executable, "-c", "import sys; sys.exit(1)"], timeout=30)
+            self.assertEqual(r.returncode, 2, r.stderr)  # the FIFO is replaced by the package, never opened
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["status"], "blocked")
+
+
+    @unittest.skipIf(__import__("os").name == "nt", "POSIX modes")
+    def test_a_replaced_report_or_state_is_never_more_open_than_before(self):
+        # GPT on a723774, F1 (P1): the new sibling took the umask's mode (0644 under umask 022) and was renamed over an
+        # owner-only report, which can hold the brief, the decision and the log tail
+        import os
+        import stat
+        fail = [sys.executable, "-c", "import sys; sys.exit(1)"]
+        old_umask = os.umask(0o022)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                d = Path(td)
+                s = d / "state.json"
+                out = d / "stop.json"
+                out.write_text("{}")
+                os.chmod(out, 0o600)
+                for _ in range(2):  # the second run stops the stopped task again and replaces the report again
+                    r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", "--escalation-out", str(out),
+                                     cmd=fail)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(os.stat(s).st_mode), 0o600)  # the state: owner-only
+                os.chmod(out, 0o400)  # narrower than the default: kept
+                r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", "--escalation-out", str(out), cmd=fail)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o400)
+                default = d / "state.blocked.json"  # a new report beside the state: owner-only from the start
+                r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", cmd=fail)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(stat.S_IMODE(os.stat(default).st_mode), 0o600)
+        finally:
+            os.umask(old_umask)
+
+    @unittest.skipIf(__import__("os").name == "nt", "Windows limits the whole path, not one name")
+    def test_a_state_or_report_name_near_the_component_limit_is_written(self):
+        # GPT on a723774, F3: the temporary name appended the pid and 16 hex to the whole state name, so a 240-byte
+        # state name (its lock and report fit in 255) failed with ENAMETOOLONG
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            s = d / ("s" * 235 + ".json")  # 240 bytes; the lock is 245 and the default report 248
+            self.assertIsNone(wd.state_write_problem(s))
+            wd.save_state(s, self.STATE)
+            self.assertEqual(json.loads(s.read_text(encoding="utf-8")), self.STATE)
+            fail = [sys.executable, "-c", "import sys; sys.exit(1)"]
+            r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", cmd=fail)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertTrue((d / ("s" * 235 + ".blocked.json")).is_file())
+            out = d / ("p" * 250 + ".json")  # an explicit report name of 255 bytes
+            r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", "--escalation-out", str(out), cmd=fail)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertTrue(out.is_file())
+            self.assertEqual(sorted(p.name for p in d.iterdir() if p.name.endswith(".tmp")), [])
+
+    @unittest.skipIf(__import__("os").name == "nt", "creating a symbolic link needs a privilege on Windows")
+    def test_a_link_at_the_lock_is_refused_and_never_followed(self):
+        # GPT on a723774, F4: _TaskLock opened <state>.lock with O_CREAT through links, so a dangling symbolic link
+        # there made the supervisor (and the dispatch preflight) create its target
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            s = d / "state.json"
+            target = d / "made-through-the-link"
+            os.symlink(target, s.with_name(s.name + ".lock"))
+            lock = wd._TaskLock(s)
+            self.assertEqual(lock.acquire(), wd._TaskLock.FAILED)
+            self.assertIn("link", lock.error)
+            self.assertFalse(os.path.lexists(target))
+            r = run_watchdog(s, "t", "--timeout", "5", cmd=[sys.executable, "-c", "pass"], timeout=30)
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertFalse(os.path.lexists(target))
+            target.write_text("")  # a link to an existing file is refused too
+            self.assertEqual(wd._TaskLock(s).acquire(), wd._TaskLock.FAILED)
 
 
 if __name__ == "__main__":
