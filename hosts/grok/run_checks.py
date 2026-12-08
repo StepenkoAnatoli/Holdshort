@@ -340,22 +340,29 @@ def _quarantine_location() -> tuple[Path, tuple[str, ...]] | str:
     """(trusted base, components below it) of this user's one quarantine directory: <home>/.local/state/holdshort/grok/
     quarantine, with <home> from the password database (as openrouter.state_dir), or a problem. There is no flag or
     variable for it: one namespace per user, so every invocation on a workspace sees the same markers (GPT on d4af6e7).
-    Without a password-database entry there is no trusted home and nothing runs: $HOME is never used (GPT on 2ba4bd1)."""
+    Without a password-database entry there is no trusted home and nothing runs: $HOME is never used (GPT on 2ba4bd1).
+    The home is used exactly as the password database gives it, never resolved: _open_quarantine walks that path, so a
+    home reached through a symlink (for example /home -> /var/home) is refused, as is a path with "..", rather than
+    trusting where the link points today (GPT on 6ff831d)."""
     if TEST_QUARANTINE_ROOT is not None:
-        return Path(os.path.realpath(TEST_QUARANTINE_ROOT)), QUARANTINE_PARTS
-    try:
-        import pwd
-        home = pwd.getpwuid(os.getuid()).pw_dir
-    except (ImportError, KeyError):
-        return f"user {os.getuid()} has no home in the password database"
-    if not home or not os.path.isabs(home):
-        return f"user {os.getuid()}'s home in the password database is not an absolute path"
-    return Path(os.path.realpath(home)), (".local", "state", *QUARANTINE_PARTS)
+        base, why = str(TEST_QUARANTINE_ROOT), "the test root"
+        parts = QUARANTINE_PARTS
+    else:
+        try:
+            import pwd
+            base = pwd.getpwuid(os.getuid()).pw_dir
+        except (ImportError, KeyError):
+            return f"user {os.getuid()} has no home in the password database"
+        why, parts = f"user {os.getuid()}'s home in the password database", (".local", "state", *QUARANTINE_PARTS)
+    if not base or not os.path.isabs(base) or ".." in Path(base).parts:
+        return f"{why} ({base!r}) is not an absolute path without '..'"
+    return Path(base), parts
 
 
 def _open_quarantine(base: Path, parts: tuple[str, ...]) -> int | str:
-    """A descriptor of the quarantine directory, or a problem. The walk starts at / and opens every component with
-    O_DIRECTORY|O_NOFOLLOW (the base is already a real path, so a symlink anywhere is refused) and fstat checks each,
+    """A descriptor of the quarantine directory, or a problem. The walk starts at / and opens every component of the
+    path as given with O_DIRECTORY|O_NOFOLLOW (a symlink anywhere on it, the home included, is refused) and fstat checks
+    each,
     so no other principal can change where the walk leads (GPT on 2ba4bd1):
     - above the base: owned by root or this user, and not writable by group or others unless sticky (as /tmp is);
     - the base and below: owned by this user and not writable by group or others; the last also private (0700).
@@ -459,13 +466,20 @@ def _cleanup_of(state: Path) -> tuple[bool, str]:
         return False, "unreadable"
     try:
         record = json.loads(raw)
+    except RecursionError:  # nesting too deep to decode (GPT on 6ff831d)
+        return False, "unreadable"
     except ValueError:
         return False, "unknown"
     history = record.get("history") if isinstance(record, dict) else None
     last = history[-1] if isinstance(history, list) and history else None  # its shape first (GPT on 2ba4bd1)
-    if not isinstance(last, dict):
+    # the cleanup field the producer writes for each outcome it writes (host_watchdog: success, failed, timeout); any
+    # other or missing outcome is unknown, never read as an ordinary exit (GPT on 6ff831d)
+    outcome = last.get("outcome") if isinstance(last, dict) else None
+    field = {"success": "exit_cleanup", "failed": "exit_cleanup", "timeout": "cleanup"}.get(
+        outcome) if isinstance(outcome, str) else None
+    if field is None:
         return False, "unknown"
-    status = last.get("exit_cleanup") if last.get("outcome") != "timeout" else last.get("cleanup")
+    status = last.get(field)
     return status in VERIFIED_CLEANUP, status if isinstance(status, str) and status else "unknown"
 
 

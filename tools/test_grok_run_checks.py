@@ -435,7 +435,14 @@ class WatchdogExit(Base):
                   "    entry = {{'outcome': 'success' if RC == 0 else 'failed'}}\n"
                   "    if CLEANUP != 'absent':\n"
                   "        entry['exit_cleanup'] = CLEANUP\n"
-                  "    if CLEANUP == 'dict-history':\n"
+                  "    if CLEANUP in ('odd-outcome', 'no-outcome', 'list-outcome'):  # an outcome no producer writes\n"
+                  "        e = {{'exit_cleanup': 'none-left', 'cleanup': 'verified'}}\n"
+                  "        if CLEANUP != 'no-outcome':\n"
+                  "            e['outcome'] = 'interrupted' if CLEANUP == 'odd-outcome' else ['success']\n"
+                  "        Path(state).write_text(json.dumps({{'history': [e]}}))\n"
+                  "    elif CLEANUP == 'deep':  # nesting deep enough to exhaust the JSON decoder's recursion\n"
+                  "        Path(state).write_text('{{\"history\": ' + '[' * 200000 + ']' * 200000 + '}}')\n"
+                  "    elif CLEANUP == 'dict-history':\n"
                   "        Path(state).write_text(json.dumps({{'history': {{'outcome': 'success'}}}}))\n"
                   "    elif CLEANUP == 'bad-utf8':\n"
                   "        Path(state).write_bytes(b'{{\"history\": [\\xff]}}')\n"
@@ -651,6 +658,41 @@ class WatchdogExit(Base):
         check = rec["evidence"]["checks"][0]
         self.assertEqual((code, check["status"], check["cleanup"]), (1, "cleanup-unverified", "unknown"), check)
         self.assertTrue(self.marker().exists())
+
+    def test_q14_a_home_reached_through_a_symlink_is_refused(self):
+        # GPT on 6ff831d, F1: the home was resolved before the walk, so its own components were never checked
+        from types import SimpleNamespace
+        from unittest import mock
+        real_home = self.dir / "real-home"
+        real_home.mkdir(mode=0o700)
+        link_home = self.dir / "link-home"
+        link_home.symlink_to(real_home)
+        RC.TEST_QUARANTINE_ROOT = None
+        with mock.patch("pwd.getpwuid", return_value=SimpleNamespace(pw_dir=str(link_home))):
+            code, rec = self.run_main(0)
+        self.assertEqual((code, rec), (2, None))
+        self.assertEqual(list(real_home.iterdir()), [], "nothing is created through the symlinked home")
+        # the same for the test root
+        link_root = self.dir / "link-root"
+        link_root.symlink_to(self.qroot)
+        RC.TEST_QUARANTINE_ROOT = str(link_root)
+        code, rec = self.run_main(0)
+        self.assertEqual((code, rec), (2, None))
+
+    def test_q15_a_cleanup_under_an_unknown_outcome_is_not_confirmed(self):
+        # GPT on 6ff831d, F2: every outcome but "timeout" was read as an ordinary exit
+        for cleanup in ("odd-outcome", "no-outcome", "list-outcome"):
+            with self.subTest(cleanup=cleanup):
+                self.marker().unlink(missing_ok=True)
+                code, rec = self.run_main(0, cleanup=cleanup)
+                check = rec["evidence"]["checks"][0]
+                self.assertEqual((code, check["status"], check["cleanup"]), (1, "cleanup-unverified", "unknown"), check)
+
+    def test_q16_a_state_too_deep_to_decode_is_unreadable(self):
+        # GPT on 6ff831d, F2: the decoder's RecursionError escaped
+        code, rec = self.run_main(0, cleanup="deep")
+        check = rec["evidence"]["checks"][0]
+        self.assertEqual((code, check["status"], check["cleanup"]), (1, "cleanup-unverified", "unreadable"), check)
 
     # Two invocations on the same workspace, each in its own process and with its own state directory. A readiness
     # barrier starts both main() calls together, and the fake supervise() of whichever check starts first waits until the
