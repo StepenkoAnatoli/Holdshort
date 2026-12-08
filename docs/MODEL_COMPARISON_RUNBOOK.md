@@ -194,15 +194,140 @@ v2):
 | `deepseek-v4.1-flash-1017` | `deepseek/deepseek-v4.1-flash-1017` | `deepseek` | 0.30 / 1.20 / 0.30 |
 
 The rates are `tools/comparison/prices-openrouter.json` (revision
-`openrouter-endpoints-2026-11-30`). DeepSeek's own endpoint lists $0.30/$1.20,
-as its base rate; it also lists time-of-day overrides at $0.15/$0.60 (weekends
-and some weekday UTC windows), the figure first noted. The base rate is the
-worst case and is what the runner reserves and prices; no credit is claimed for a
-cheaper window (the row's `price_overrides_note`). Every cheaper third-party host
-of this model is quantized (fp4, fp8, mxfp4). The GPT rows carry OpenAI's
-long-context rates as `long_context` (2x input, 1.5x output, from 272,000 prompt
-tokens); this prompt is far below that. `tools/openrouter_prices.py` refuses an
-override above the base rate, a quantized endpoint and a discount. Worst case
+`openrouter-endpoints-2026-11-30`). On 2026-11-30 DeepSeek's own endpoint
+listed $0.30/$1.20 as its base rate, with time-of-day overrides at $0.15/$0.60
+(weekends and some weekday UTC windows). By 2026-12-06 the listing had been
+restated: base $0.15/$0.60, with two weekday windows (01:00-04:00 and
+06:00-10:00 UTC, Monday to Friday) at $0.30/$1.20. `tools/openrouter_prices.py` prices a row at its **dearest
+window**, rate by rate: the worst case at any hour, which is what the runner
+reserves and prices. No credit is claimed for a cheaper window, so a DeepSeek
+call outside the peak windows is priced at up to twice what it is billed (the
+billed figure is `provider_reported_cost_usd`). When a window raises a rate the
+listed base is kept as `listed_base`. The dearest window, $0.30/$1.20, equals
+the pinned row, so v4 stands. Every cheaper third-party host of this model is
+quantized (fp4, fp8, mxfp4). The GPT rows carry OpenAI's long-context rates as
+`long_context` (2x input, 1.5x output, from 272,000 prompt tokens); this prompt
+is far below that. `tools/openrouter_prices.py` refuses a quantized endpoint, a
+discount, an override that is neither long-context pricing nor a readable
+time-of-day window, any time-of-day window beside long-context pricing (how
+the two combine is not listed, and a window below the base can still exceed the
+long-context rate), a window above the base or a long-context override that does
+not restate a listed cache-write price, a recognized additive fee (`request`,
+`image`, `image_output`, `audio`, `input_audio_cache`, `internal_reasoning`,
+`web_search`) that is not zero, any other pricing field or condition besides the input,
+output, cache-write and cache-read rates and the window or long-context
+conditions whatever its value, and a cache-read rate above the row's lowest input
+rate. Every OpenRouter request disables each plugin id OpenRouter's plugins
+page names, `plugins: [{"id": "web", "enabled": false}, {"id":
+"response-healing", "enabled": false}]`, its documented per-request disable of a
+default plugin; it carries no tools or `web_search_options`, and a search variant
+such as `:online` is no model id. The other plugins on that page (PDF inputs,
+context compression, Alignment, Armor, the Pareto router) have no documented id,
+an administrator-enforced default ("Prevent overrides") blocks a request's
+disable, and no API reads plugin settings, so:
+
+- a nonzero `web_search` price still refuses (fail closed). xAI's listing (read
+  2026-12-06) lists one, so Grok cannot be priced until the owner decides
+  otherwise;
+- the OpenRouter authorization record must carry `plugin_free_workspace`:
+  `{"workspace_id": "<the run key's workspace>", "checked_at": "<instant>"}`,
+  the owner's statement that no plugin default, enforced or not, is on in that
+  workspace (Settings > Plugins). It is run-scoped: `checked_at` must be at most
+  24 hours before now and not after it, so it is written for each run (the run's
+  `max_wall_seconds` is 8 hours). Without it no OpenRouter cell is sent; another
+  provider's record may not carry it;
+- in a live run, before the first OpenRouter cell, the runner reads the run
+  key's own record (`GET https://openrouter.ai/api/v1/key`, no model call), once
+  per run; `preflight` without `--live` makes no network call and lists these
+  key checks as `unverified`. The key's credit limit is a backstop, not a hard
+  cap (OpenRouter's own measured example overshot a key limit before refusing a
+  request): `limit` must be set (null is unlimited), above 0 and no higher than
+  the authorization's `spend_allowance_usd`, and `limit_reset` must be null (a
+  resetting limit is no backstop). It is checked against the record charged at
+  the reservation as well as the cell's checks. When the read
+  carries a `workspace_id` it must equal the statement's; OpenRouter documents
+  that field only in a sample response, so when it is absent a public task set
+  runs on the statement alone and a private set refuses. A failed read refuses;
+- a cell whose provider-reported `usage.cost` is above its list-rate charge by
+  more than rounding ($0.000001 plus one part in a million) settles at the
+  reported figure (spend basis `provider-reported-over-list`, cost check
+  `over-list`), is kept unscored, and stops every OpenRouter profile of the run;
+- a sent cell with no reported cost (an answer without `usage.cost`, an HTTP
+  error answer, a connection cut after sending, or a call interrupted and found
+  on resume) is unreconciled (cost check `unknown`, reason
+  `provider-cost-unknown`): its spend is the list-rate figure or the kept
+  reservation, which may understate a charge, so every OpenRouter profile of the run stops pending
+  reconciliation against OpenRouter's activity log. An HTTP status means the
+  request was sent, and OpenRouter's pricing FAQ says an erroring attempt "is
+  not charged for its model tokens" but "auxiliary services that already ran,
+  such as web search or file parsing, may still be billed". Only a cell refused
+  before its request left is exempt.
+
+How spend is bounded, honestly: the admission bound is the runner's own. Before
+each call it reserves the call's worst case at the row's list rates against the
+authorization's allowance, and the plugin disables and the owner's statement
+are there so nothing outside the row's pricing is billed. After the call the
+reported cost is reconciled. An excess (`over-list`) or unknown cost stops every
+OpenRouter profile of the run, not only the one that incurred it: they share the
+key and the authorization's allowance, which may then be understated. The
+ledger line that settles that cell also carries the hold (`"hold": "unknown"`
+or `"over-list"`), one durable record, so every later
+reservation against that authorization, from any run, refuses
+(`authorization-hold`). So does a reserve with no journaled end once it is older
+than the call timeout plus a minute (its run stopped mid-call, cost unknown); a
+younger one may be a call still in flight in another run. The two kinds of hold
+differ in how they lift, and the refusal says which it is:
+
+- a cost hold (an unknown or over-list cost, recorded in the settle line) is
+  durable. It lifts only with a new authorization: reconcile against
+  OpenRouter's activity log, then re-approve the record with a new
+  `approved_at`, which starts a new ledger;
+- a hold from an unsettled reserve (its run stopped mid-call, or its journal
+  could not be read or trusted, below) is recomputed at every reservation. It
+  clears by itself once that run resumes and settles the reserve, or once its
+  journal reads and reconciles; only if neither can happen does it need the
+  same reconcile and re-approval.
+
+The cell's end is journaled before the shared ledger settles it. If the run
+stops between the two, the next reservation against that authorization, from
+any run, first settles that reserve from the journaled end (a `reconciled`
+settle line, carrying the hold for an unknown or over-list cost). Each start journals
+its reservation's nonce and the authorization's identity (`charge`), and only
+the end following the start with that exact charge settles it, so a later
+incarnation of the same run id never does. Another run's journal is read
+through descriptors: the guarded private root, the run directory beneath it and
+the journal beneath that, none followed through a symlink; it must be a regular
+file of at most 64 MiB (opened non-blocking, so a FIFO is refused), and only a
+well-formed end counts (a number beyond float range is malformed). Anything else
+leaves the reservation charged in full. A journal that cannot be read or trusted
+(including on Windows, which lacks the descriptor-relative opens) is "recovery
+unavailable", not "no end recorded": that run may have journaled an unknown or
+over-list cost, so its unsettled reservation holds the OpenRouter allowance at
+once rather than after the stale window. A readable journal counts as trusted
+only if every row is a journal record (an object with a string `event`, and a
+string `cell_id` on a start or end); one row that is not makes recovery
+unavailable, never "no end recorded". The run's own journal and the ledger are checked
+the same way as they are loaded: a row that is not a journal record, or a
+ledger line that is not a ledger record (an int call count, finite non-negative
+dollars), refuses the resume or the reservation and names its line, and is kept
+as found.
+
+The residual risk is an auxiliary charge the reservation does not model (a
+plugin that ran despite the statement, say). Nothing bounds it before the call:
+the runner learns of it only from the call's reported cost, afterwards. The
+key's credit limit is a backstop, not a pre-send bound on that charge:
+OpenRouter checks a request's estimate against the key's remaining credit, but
+its own measured example overshot a limit before refusing. What the backstop
+gives is a ceiling on how far such charges, together, can run past the
+allowance before OpenRouter refuses the key.
+
+A reply that shows a tool or search anyway (an output item other than a message or
+reasoning, or a nonzero web-search or server-tool counter in `usage`, such as
+the documented `usage.server_tool_use_details.web_search_requests`) is an
+identity mismatch: kept, unscored, and the profile stops; its reported cost is
+checked as above. With no cache-write price listed, each window's and the long-context
+override's write rate is the one it restates, else its own input rate, and the
+row takes the dearest. Worst case
 (`comparison_runner._reservation_usd` at the longest run id): luna $0.16,
 6.1-sol $3.06, astra $15.30, DeepSeek $0.37, **$18.87 in all**;
 `run_limits.max_usd` is 19.
@@ -258,20 +383,29 @@ gateway attestation, as with Arena: OpenRouter reports the serving provider, the
 maker does not confirm it. `usage.cost` is recorded as
 `provider_reported_cost_usd`.
 
-Re-read the prices before going live (a changed rate is a new revision and a
-new manifest):
+Re-read the prices before going live. `--check` re-reads every row of the
+pinned sheet (public, no key), writes nothing, and exits 0 only when each row is
+the same endpoint (slug, provider, dated model, tier, quantization) and no rate
+at any prompt length (input, output, cache write; dearest window; long context
+included) is above the pinned one:
+
+```bash
+python tools/openrouter_prices.py --check tools/comparison/prices-openrouter.json
+```
+
+A rate above the pinned one, a changed endpoint or a listing the reader refuses
+fails the check and needs a new sheet revision and manifest. A rate below the
+pinned one passes, and the check prints how much the pinned row overstates it.
+On 2026-12-06 all four v4 rows were within, DeepSeek at exactly its pinned
+$0.30/$1.20 (read by the reader before it refused nonzero unmodeled fields and
+cache-read rates above the input rate; run `--check` again before going live). To build a fresh sheet instead:
 
 ```bash
 python tools/openrouter_prices.py --revision openrouter-endpoints-YYYY-MM-DD \
   --row gpt-6-luna-medium=openai/gpt-6-luna@openai --row gpt-6.1-sol-medium=openai/gpt-6.1-sol@openai \
   --row gpt-6-astra-medium=openai/gpt-6-astra@openai \
   --row deepseek-v4.1-flash-1017=deepseek/deepseek-v4.1-flash-1017@deepseek --out /tmp/prices-openrouter.json
-diff <(python -m json.tool tools/comparison/prices-openrouter.json) <(python -m json.tool /tmp/prices-openrouter.json)
 ```
-
-Only `source`, `bounds_source` and the `source_sha256` values should differ;
-any rate, `endpoint_model` or `provider_name` change needs a new sheet revision
-and manifest.
 
 The held-out set (manifest-heldout-v1) may later run on OpenRouter only with
 `private_task_sets: "approved"` in its authorization record; the transport then
@@ -318,7 +452,9 @@ cap (2026-12-07). `manifest-v6.json` is v5 with the DeepSeek profile renamed
 for the GPT profiles. Everything else is v5's, the route's
 `data_collection: "allow"` and the run limits included; v5 stays
 byte-identical. The authorization's `data_collection_allowed` must list the new
-profile id. Worst case is unchanged, about $0.37 for the 10 cells. Run it as in
+profile id, and the record must carry a fresh `plugin_free_workspace` statement
+for the run key's workspace; the run key needs its own non-resetting credit
+limit no higher than `spend_allowance_usd` (section 3). Worst case is unchanged, about $0.37 for the 10 cells. Run it as in
 section 5, smoke first, with `--manifest tools/comparison/manifest-v6.json`.
 
 DeepSeek's own endpoint is listed as a provider that may train on inputs. On
@@ -473,6 +609,13 @@ Edit each provider you will run, in `tools/comparison/authorizations/<provider>.
 
 For a private (held-out) task set, the record also needs `"private_task_sets": "approved"` (section 1, "A
 private, held-out task set"); a public set needs no such field.
+
+An OpenRouter record also needs `"plugin_free_workspace": {"workspace_id": "<the run key's workspace>",
+"checked_at": "<instant>"}`, the owner's statement, written for each run (at most 24 hours old), that no plugin default,
+enforced or not, is on in that workspace (Settings > Plugins); a profile whose route allows data collection must also be
+listed in `data_collection_allowed`. The run key needs its own credit limit, never resetting and no higher than
+`spend_allowance_usd` (a backstop behind the runner's reservation); a live run, or `preflight --live`, reads it with
+`GET /api/v1/key` before the first OpenRouter cell (section 1, "manifest-v4").
 
 The endpoints are exactly `https://api.openai.com/v1/responses`,
 `https://api.arena.ai/v1/responses`, `https://openrouter.ai/api/v1/responses`, `https://api.anthropic.com` and

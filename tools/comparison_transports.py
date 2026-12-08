@@ -123,10 +123,19 @@ AUTH_FIELDS = {"schema_version", "provider", "status", "endpoint", "manifest_sha
 # (held-out) task set because it does not train on API inputs. Its only value is "approved".
 PRIVATE_SETS_FIELD = "private_task_sets"
 PRIVATE_SETS_APPROVED = "approved"
+# Required on an OpenRouter record, refused on any other: the owner's statement that NO plugin default (enforced or
+# not) is on in the OpenRouter workspace the run key belongs to, {"workspace_id": ..., "checked_at": <instant>}. Every
+# request disables the documented plugin ids (OPENROUTER_PLUGIN_IDS), but other plugins have no documented id, an
+# enforced default ("Prevent overrides") blocks a request's disable, and no API reads plugin settings, so only the
+# owner can state it. Run-scoped: checked_at is at most PLUGIN_STATEMENT_MAX_AGE before now and not after it. The
+# workspace is compared with the run key's own (openrouter_key_problems).
+PLUGIN_FREE_FIELD = "plugin_free_workspace"
+PLUGIN_STATEMENT_MAX_AGE = timedelta(hours=24)
+WORKSPACE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 # Optional, also written at run time and never committed: the profiles whose openrouter route declares
 # data_collection "allow" that the owner lets run (a list of distinct profile ids)
 DATA_COLLECTION_FIELD = "data_collection_allowed"
-OPTIONAL_AUTH_FIELDS = {PRIVATE_SETS_FIELD, DATA_COLLECTION_FIELD}
+OPTIONAL_AUTH_FIELDS = {PRIVATE_SETS_FIELD, DATA_COLLECTION_FIELD, PLUGIN_FREE_FIELD}
 COUNTERS = ua.COUNTER_FIELDS
 
 
@@ -273,7 +282,7 @@ def guard_authorization(provider: str, record, *, manifest_sha256: str, profile_
         raise TransportFailure(message, reason="authorization", sent=False, status="refused")
     if not isinstance(record, dict) or not AUTH_FIELDS <= set(record) <= AUTH_FIELDS | OPTIONAL_AUTH_FIELDS:
         refuse(f"comparison authorization must hold exactly {sorted(AUTH_FIELDS)}, plus an optional "
-               f"{PRIVATE_SETS_FIELD} and {DATA_COLLECTION_FIELD}")
+               f"{PRIVATE_SETS_FIELD} and {DATA_COLLECTION_FIELD} (and, for OpenRouter, {PLUGIN_FREE_FIELD})")
     if PRIVATE_SETS_FIELD in record and record[PRIVATE_SETS_FIELD] != PRIVATE_SETS_APPROVED:
         refuse(f"comparison authorization {PRIVATE_SETS_FIELD} must be {PRIVATE_SETS_APPROVED!r} when present")
     allowed = record.get(DATA_COLLECTION_FIELD, [])
@@ -309,6 +318,20 @@ def guard_authorization(provider: str, record, *, manifest_sha256: str, profile_
     expires = _instant(record["expires_at"], "expires_at")
     if not approved <= now < expires:
         refuse(f"comparison authorization for {provider} is not current (approved_at <= now < expires_at)")
+    if provider == "openrouter":
+        statement = record.get(PLUGIN_FREE_FIELD)
+        if not isinstance(statement, dict) or set(statement) != {"workspace_id", "checked_at"}:
+            refuse(f"OpenRouter comparison authorization must carry {PLUGIN_FREE_FIELD}: {{\"workspace_id\": ..., "
+                   "\"checked_at\": ...}, the owner's statement that no plugin default, enforced or not, is on in the "
+                   "workspace of the run key")
+        if type(statement["workspace_id"]) is not str or not WORKSPACE_ID.fullmatch(statement["workspace_id"]):
+            refuse(f"comparison authorization {PLUGIN_FREE_FIELD}.workspace_id is not a workspace id")
+        checked = _instant(statement["checked_at"], f"{PLUGIN_FREE_FIELD}.checked_at")
+        if not now - PLUGIN_STATEMENT_MAX_AGE <= checked <= now:
+            refuse(f"comparison authorization {PLUGIN_FREE_FIELD}.checked_at must be within "
+                   f"{PLUGIN_STATEMENT_MAX_AGE.total_seconds() / 3600:g} h before now (a statement for this run)")
+    elif PLUGIN_FREE_FIELD in record:
+        refuse(f"{PLUGIN_FREE_FIELD} is an OpenRouter statement; a {provider} record may not carry it")
     if private_task_set and not private_sets_approved(record):
         raise TransportFailure(private_egress_message(provider), reason="private-egress", sent=False,
                                status="refused")
@@ -643,6 +666,13 @@ def _route_problem(model, route) -> Optional[str]:
     return None
 
 
+# The plugin ids OpenRouter's plugins page names (docs/guides/features/plugins): "web" in its examples and
+# "response-healing" in its multi-plugin example. PDF inputs, context compression, Alignment, Armor and the Pareto
+# router are listed there without an id, so no request can name them; the owner's statement covers them.
+OPENROUTER_PLUGIN_IDS = ("web", "response-healing")
+OPENROUTER_KEY_ENDPOINT = "https://openrouter.ai/api/v1/key"
+
+
 def openrouter_payload(model: str, prompt: str, settings: dict, route: dict, *, private_task_set: bool = False) -> dict:
     """The OpenAI Responses payload plus OpenRouter's provider block: one first-party provider (its base slug), no
     fallback, every parameter honoured, and the route's data-collection filter ("deny" unless the route declares
@@ -661,7 +691,69 @@ def openrouter_payload(model: str, prompt: str, settings: dict, route: dict, *, 
                            "data_collection": data_collection}
     if private_task_set:
         payload["provider"]["zdr"] = True
+    # the documented per-request disable of a default plugin (docs/guides/features/plugins, "Disabling a default plugin"),
+    # for every plugin id the docs name; an enforced default, or a plugin with no documented id, is ruled out by the
+    # owner's PLUGIN_FREE_FIELD statement
+    payload["plugins"] = [{"id": plugin, "enabled": False} for plugin in OPENROUTER_PLUGIN_IDS]
     return payload
+
+
+def openrouter_key_info(key: str, *, opener=None, timeout_s: float = 30) -> dict:
+    """The run key's own record from GET /api/v1/key (docs/api-reference/limits, "Checking your limits"): its `data`
+    object. Free of model calls; the key is sent only in the Authorization header and never echoed."""
+    request = urllib.request.Request(OPENROUTER_KEY_ENDPOINT, method="GET",
+                                     headers={"authorization": f"Bearer {key}", "user-agent": USER_AGENT})
+    http = opener or dc.build_opener()
+    try:
+        with http.open(request, timeout=_timeout(timeout_s)) as response:
+            body = response.read(MAX_RESPONSE_BYTES + 1)
+        doc = json.loads(body.decode("utf-8")) if len(body) <= MAX_RESPONSE_BYTES else None
+    except urllib.error.HTTPError as error:
+        code = error.code
+        error.close()
+        raise TransportFailure(f"OpenRouter current-key read failed with status {code}", reason="key-info",
+                               sent=False, status="refused") from None
+    except (urllib.error.URLError, ValueError, UnicodeError, RecursionError, OSError, dc.DispatchRefused):
+        raise TransportFailure("OpenRouter current-key read failed", reason="key-info", sent=False,
+                               status="refused") from None
+    data = doc.get("data") if isinstance(doc, dict) else None
+    if not isinstance(data, dict):
+        raise TransportFailure("OpenRouter current-key read returned no key record", reason="key-info", sent=False,
+                               status="refused")
+    return data
+
+
+KEY_CHECKS_UNVERIFIED = ("the OpenRouter run key's credit limit and workspace are unverified: they are read (GET "
+                         "/api/v1/key) only in live mode, before the first OpenRouter cell")
+
+
+def openrouter_key_problems(info: dict, record: dict, *, private_task_set: bool) -> list:
+    """Why the run key may not carry this run. Its own credit limit is a backstop, not a hard cap: OpenRouter's own
+    measured example overshot a key limit before refusing a request. The admission bound is the runner's reservation
+    of each call's worst case against the authorization's allowance before sending. The limit must still be set,
+    never reset, and be no higher than the allowance, so an overshoot is limited; and the key must be in the workspace
+    the owner's plugin statement names. The documented key record does not describe `workspace_id` (it appears in the docs' sample
+    output only): when the read carries none, a public set runs on the statement alone and a private set refuses."""
+    problems = []
+    limit, allowance = info.get("limit"), record.get("spend_allowance_usd")
+    if (type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0
+            or type(allowance) not in (int, float) or limit > allowance):
+        problems.append(f"the OpenRouter run key must have its own credit limit, above 0 and no higher than the "
+                        f"authorization's spend_allowance_usd ({allowance!r}); its limit is {_provider_token(limit)} "
+                        "(null is unlimited): set one in OpenRouter's key settings, the backstop behind the runner's "
+                        "reservation")
+    if info.get("limit_reset") is not None:
+        problems.append(f"the OpenRouter run key's credit limit resets ({_provider_token(info.get('limit_reset'))}); a "
+                        "resetting limit is no backstop for the run: set it to never reset")
+    workspace = info.get("workspace_id")
+    stated = (record.get(PLUGIN_FREE_FIELD) or {}).get("workspace_id")
+    if workspace is None:
+        if private_task_set:
+            problems.append("the OpenRouter current-key read reports no workspace_id, so the run key cannot be shown to "
+                            f"be in the workspace {PLUGIN_FREE_FIELD} names; a private task set is refused")
+    elif type(workspace) is not str or workspace != stated:
+        problems.append(f"the OpenRouter run key belongs to another workspace than the one {PLUGIN_FREE_FIELD} names")
+    return problems
 
 
 def _model_token(value) -> str:
@@ -704,6 +796,46 @@ def serving_provider_check(doc: dict, name: str) -> Optional[str]:
     return None
 
 
+# The output items of a plain Responses answer (the live replies show only these). Anything else is a tool or search
+# call the request never asked for (an account or workspace default can turn web search on), whose charge the price
+# row does not bound, so such a reply is not a normal result.
+PLAIN_OUTPUT_ITEMS = ("message", "reasoning")
+# usage keys that name a tool or search counter. OpenRouter documents `usage.server_tool_use_details.web_search_requests`
+# (docs/guides/features/server-tools/web-search); it is not verified against a live search reply, and provider-native
+# search may report differently, so any key containing one of these, at any depth, counts when it is nonzero
+TOOL_USAGE_MARKERS = ("web_search", "server_tool")
+
+
+def _nonzero(value) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, dict):
+        return any(_nonzero(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_nonzero(v) for v in value)
+    if type(value) in (int, float):
+        return value != 0
+    return True  # a bool, a string or anything else unreadable counts as use
+
+
+def tool_use_problem(doc: dict) -> Optional[str]:
+    """Why the reply shows a tool or search call, or None."""
+    for item in doc.get("output") or []:
+        kind = item.get("type") if isinstance(item, dict) else None
+        if kind not in PLAIN_OUTPUT_ITEMS:
+            return f"the reply has a {_provider_token(kind)} output item (a tool or search the request never asked for)"
+    stack = [doc.get("usage")]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        for key, value in node.items():
+            if type(key) is str and any(m in key for m in TOOL_USAGE_MARKERS) and _nonzero(value):
+                return f"the reply's usage reports {_provider_token(key)} (a tool or search the request never asked for)"
+            stack.append(value)
+    return None
+
+
 def openrouter_identity(route: dict, *, cache_status=None) -> Callable:
     """The identity check parse_openai applies to an OpenRouter document: (identity, why) with why set on a
     mismatch."""
@@ -718,6 +850,9 @@ def openrouter_identity(route: dict, *, cache_status=None) -> Callable:
         problem = serving_provider_check(doc, route["provider_name"])
         if problem:
             return "mismatch", f"the serving provider is not {route['provider_name']}: {problem}"
+        problem = tool_use_problem(doc)
+        if problem:
+            return "mismatch", problem
         tier = doc.get("service_tier")
         if tier not in STANDARD_TIERS or type(tier) not in (str, type(None)):
             return "mismatch", f"service tier {_provider_token(tier)} is not the standard tier"

@@ -84,9 +84,11 @@ import contextlib
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import time
@@ -135,7 +137,22 @@ PROVIDER_FIELDS = {"observed_model": "whole", "reason": "per-word", "response_fi
                    "settings_echo": "whole"}
 _TOKEN_RUN = re.compile(r"[A-Za-z0-9_.:/+@-]+")
 # a router cell's provider-cost check: `ok`, or one of these, which stop the profile (Fable review S2-1, S3-1)
-ROUTER_COST_STOPS = {"unknown": "provider-cost-unknown", "over-ceiling": "provider-cost-over-ceiling"}
+ROUTER_COST_STOPS = {"unknown": "provider-cost-unknown", "over-ceiling": "provider-cost-over-ceiling",
+                     "over-list": "provider-cost-over-list"}
+# A priced OpenRouter cost check that stops the whole provider, not only the profile: its spend may be understated
+# (unknown) or shows a charge the row does not bound (over-list), and every profile of the provider shares the key and
+# the allowance. A router's cost stops stay profile-scoped: its reservation is its declared per-call ceiling.
+SHARED_ALLOWANCE_STOPS = ("unknown", "over-list")
+# What journal_end returns when another run's journal cannot be read or trusted (an unsupported descriptor-relative
+# open, a symlink, a FIFO, an oversized or corrupt file, a malformed end): unlike "no end recorded", it holds the
+# allowance at once against that run's unsettled reservation (GPT round 10 of #195, P2)
+RECOVERY_UNAVAILABLE = object()
+# Another run's journal is read for recovery only up to this size; a larger one counts as untrustworthy
+MAX_JOURNAL_BYTES = 64 * 1024 * 1024
+# A priced OpenRouter cell whose reported usage.cost exceeds its list-rate charge by more than this (absolute USD plus a
+# relative share, for rounding) was billed for something the row does not bound: it settles at the reported figure.
+OVER_LIST_TOLERANCE_USD = 1e-6
+OVER_LIST_TOLERANCE_RELATIVE = 1e-6
 # who asserts the observed model id: Arena's `model` is the gateway's report, not the serving provider's
 IDENTITY_SOURCE = {"arena": "gateway", "openai": "provider", "anthropic": "provider", "gemini": "provider",
                    "local": "provider", "openrouter": "gateway"}
@@ -440,10 +457,14 @@ class Journal:
         events = []
         for number, line in enumerate(text.splitlines(), 1):
             try:
-                events.append(json.loads(line))
+                event = json.loads(line)
             except ValueError:
                 raise RunRefused(f"run journal line {number} is corrupt; it is kept as found and the run "
                                  "cannot resume") from None
+            if not _journal_record(event):  # before anything reads it (GPT round 12 of #195, F2)
+                raise RunRefused(f"run journal line {number} is not a journal record; it is kept as found and the "
+                                 "run cannot resume")
+            events.append(event)
         self.events = events
 
     @contextlib.contextmanager
@@ -522,6 +543,9 @@ class AuthorizationLedger:
             except ValueError:
                 raise RunRefused(f"authorization ledger {self.path.name} line {number} is corrupt; it is kept "
                                  "as found and no further call is charged to this authorization") from None
+            if not _ledger_record(event):  # before the totals read it (GPT round 12 of #195, F2)
+                raise RunRefused(f"authorization ledger {self.path.name} line {number} is not a ledger record; it "
+                                 "is kept as found and no further call is charged to this authorization")
             if {k: event.get(k) for k in self.identity} != self.identity:
                 raise RunRefused(f"authorization ledger {self.path.name} line {number} names another "
                                  "authorization")
@@ -563,14 +587,48 @@ class AuthorizationLedger:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         return os.fdopen(_open_private(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND), "a+", encoding="utf-8")
 
-    def reserve(self, record: dict, run_id: str, cell_id: str, usd, current: Optional[Callable] = None) -> tuple:
+    def reserve(self, record: dict, run_id: str, cell_id: str, usd, current: Optional[Callable] = None,
+                journal_end: Optional[Callable] = None, now: Optional[datetime] = None,
+                stale_after: Optional[timedelta] = None) -> tuple:
         """(nonce, None) once the next call's worst case is charged, or (None, the totals that
         refuse it) with nothing written. `settle` names the nonce. `current`, when given, is called
         inside the lock, after the scan and before anything is written, and raises when the record
-        may no longer be charged (GPT on 747c557, F1): nothing is written then."""
+        may no longer be charged (GPT on 747c557, F1): nothing is written then.
+
+        `journal_end(run_id, cell_id)`, when given, returns that run's journaled end for a cell or
+        None. A run journals a cell's end before it settles it, so a stop between the two leaves a
+        reserve unsettled although its true spend is known. Before the totals are taken, every such
+        reserve, of any run, is settled from its journaled end (marked `reconciled`), so a charge
+        above the reservation reaches the shared allowance before anything more is admitted (GPT
+        round 7 of #195, F1). It is idempotent: a settled nonce is never settled again.
+
+        `journal_end` is called as journal_end(run_id, cell_id, charge), where charge is the reserve's
+        nonce and this ledger's identity: only the end that follows the journaled start carrying that
+        exact charge settles it, so another incarnation of the same run id never does (GPT round 8 of
+        #195, F1). It returns that end, None when a readable journal records no such end, or
+        RECOVERY_UNAVAILABLE when the journal cannot be read or trusted (any unreadable file, a row that
+        is not a journal record, a malformed end). A reconciled end with an unknown or over-list cost
+        carries its hold in the settle record it writes (GPT round 9 of #195).
+
+        With `stale_after` (and `now`) the reservation is refused (None, totals with a `hold` entry:
+        `why` and `durable`) while the allowance is held. A cost hold, a settle record carrying `hold`
+        (or a legacy `hold` line), is durable: it lifts only with a new authorization (a new approved_at
+        starts a new ledger), after the owner reconciles (round 8, F3). Two holds are recomputed at
+        every reservation and clear by themselves when their cause does: an unsettled reserve whose run's
+        journal could not be read or trusted (round 10, P2), which clears once that journal reads and
+        reconciles; and an unsettled reserve with no journaled end made more than `stale_after` ago (or
+        carrying no time), which clears if that run is resumed and settles it (round 11, F2)."""
         with self._open() as handle:
             _lock(handle)
-            totals = self.totals(self._read(handle))
+            events = self._read(handle)
+            unavailable: set = set()
+            if journal_end is not None:
+                events += self._reconcile(handle, events, journal_end, unavailable)
+            if stale_after is not None:
+                hold = self._hold(events, now, stale_after, unavailable)
+                if hold is not None:
+                    return None, {**self.totals(events), "hold": hold}
+            totals = self.totals(events)
             if current is not None:
                 current()
             allowance = record["spend_allowance_usd"]
@@ -578,16 +636,75 @@ class AuthorizationLedger:
                     allowance is not None and usd is not None and totals["usd"] + usd > allowance):
                 return None, totals
             nonce = secrets.token_hex(16)
-            self._append(handle, {"event": "reserve", "run_id": run_id, "cell_id": cell_id, "nonce": nonce,
-                                  "calls": 1, "usd": usd})
+            line = {"event": "reserve", "run_id": run_id, "cell_id": cell_id, "nonce": nonce, "calls": 1, "usd": usd}
+            if now is not None:
+                line["reserved_at"] = now.isoformat()
+            self._append(handle, line)
         return nonce, None
 
-    def settle(self, run_id: str, cell_id: str, nonce: str, calls: int, usd) -> None:
+    def charge(self, nonce: str) -> dict:
+        """What a run journals with a cell's start to bind its end to this reservation."""
+        return {"nonce": nonce, **self.identity}
+
+    @staticmethod
+    def _hold(events: list, now: Optional[datetime], stale_after: timedelta,
+              unavailable: frozenset = frozenset()) -> Optional[dict]:
+        """The hold on the allowance, {"why", "durable"}, or None (see reserve)."""
+        for event in events:
+            if event["event"] == "hold" or (event["event"] == "settle" and event.get("hold") is not None):
+                return {"why": f"{event.get('cell_id')} reported {event.get('hold', event.get('check'))} cost",
+                        "durable": True}
+        settled = {e["nonce"] for e in events if e["event"] == "settle" and e.get("nonce")}
+        for event in events:
+            if event["event"] != "reserve" or (event.get("nonce") and event["nonce"] in settled):
+                continue
+            if event.get("nonce") in unavailable:
+                return {"why": f"{event.get('cell_id')} is unsettled and its run's journal could not be read or "
+                               "trusted", "durable": False,
+                        "clears": "clears once that journal reads and reconciles"}
+            try:
+                made = datetime.fromisoformat(event["reserved_at"])
+            except (KeyError, TypeError, ValueError):
+                made = None
+            if made is None or now is None or made.tzinfo is None or now - made > stale_after:
+                return {"why": f"{event.get('cell_id')} was reserved and has no journaled end (its run stopped "
+                               "mid-call)", "durable": False,
+                        "clears": "clears once that run resumes and settles it"}
+        return None
+
+    def _reconcile(self, handle, events: list, journal_end: Callable, unavailable: Optional[set] = None) -> list:
+        settled = {e["nonce"] for e in events if e["event"] == "settle" and e.get("nonce")}
+        written = []
+        for event in events:
+            nonce = event.get("nonce")
+            if event["event"] != "reserve" or not nonce or nonce in settled:
+                continue
+            end = journal_end(event.get("run_id"), event.get("cell_id"), self.charge(nonce))
+            if end is RECOVERY_UNAVAILABLE:
+                if unavailable is not None:
+                    unavailable.add(nonce)  # charged in full, and it holds the allowance (OpenRouter)
+                continue
+            if end is None:
+                continue  # no matching end recorded: the reservation stays charged in full
+            spent = _settled(end)
+            line = {"event": "settle", "run_id": event.get("run_id"), "cell_id": event.get("cell_id"),
+                    "nonce": nonce, "calls": spent["calls"], "usd": spent["usd"], "reconciled": True}
+            if self.identity["provider"] == "openrouter" and end.get("provider_cost_check") in SHARED_ALLOWANCE_STOPS:
+                line["hold"] = end["provider_cost_check"]  # in the same record: never settled without its hold
+            self._append(handle, line)
+            written.append({**self.identity, **line})
+            settled.add(nonce)
+        return written
+
+    def settle(self, run_id: str, cell_id: str, nonce: str, calls: int, usd, hold: Optional[str] = None) -> None:
+        """Settle a reservation; with `hold` (an unknown or over-list cost check), also hold the allowance."""
         with self._open() as handle:
             _lock(handle)
             self._read(handle)
-            self._append(handle, {"event": "settle", "run_id": run_id, "cell_id": cell_id, "nonce": nonce,
-                                  "calls": calls, "usd": usd})
+            line = {"event": "settle", "run_id": run_id, "cell_id": cell_id, "nonce": nonce, "calls": calls, "usd": usd}
+            if hold is not None:
+                line["hold"] = hold  # one durable record settles the reservation and holds the allowance
+            self._append(handle, line)
 
 
 # --------------------------------------------------------------------------- pricing / limits
@@ -638,6 +755,12 @@ def _reservation_usd(row, input_bound, output_bound):
     return _usd(row, input_bound, output_bound, written)
 
 
+def over_list(reported, charged) -> bool:
+    """Whether a provider-reported cost exceeds the list-rate charge by more than rounding."""
+    return (reported is not None and charged is not None
+            and reported > charged * (1 + OVER_LIST_TOLERANCE_RELATIVE) + OVER_LIST_TOLERANCE_USD)
+
+
 def router_cost(reported, ceiling, in_t, out_t) -> tuple:
     """(usable cost or None, check) for a sent router cell: `unknown` when the report is absent or malformed, or is
     0 while the tokens are nonzero or unknown; `over-ceiling` when it exceeds the declared per-call ceiling; else
@@ -662,6 +785,101 @@ def guard_limits(limits: dict, totals: dict, reservation: dict, elapsed_s: float
     if elapsed_s + limits["per_call_timeout_s"] > limits["max_wall_seconds"]:
         return "max_wall_seconds"
     return None
+
+
+def _journal_record(event) -> bool:
+    """A row a journal can hold: an object with a string event. A start or end also names its cell by a string;
+    a start carries its cell and reservation objects, an end a spend object or none, and a run-start its manifest
+    digest, mode and start time as strings."""
+    if not isinstance(event, dict) or type(event.get("event")) is not str:
+        return False
+    kind = event["event"]
+    if kind in ("start", "end") and type(event.get("cell_id")) is not str:
+        return False
+    if kind == "start":
+        return isinstance(event.get("cell"), dict) and isinstance(event.get("reservation"), dict)
+    if kind == "end":
+        spend = event.get("spend")
+        if type(event.get("sequence")) is not int:
+            return False
+        if spend is None:
+            return True
+        if not isinstance(spend, dict):
+            return False
+        usd = spend.get("usd")
+        try:
+            usd_ok = usd is None or (type(usd) in (int, float) and math.isfinite(usd) and usd >= 0)
+        except OverflowError:
+            usd_ok = False
+        return usd_ok and all(spend.get(k) is None or (type(spend.get(k)) is int and spend[k] >= 0)
+                              for k in ("input_tokens", "output_tokens"))
+    if kind == "run-start":
+        return all(type(event.get(k)) is str for k in ("manifest_sha256", "mode", "started_at"))
+    return True
+
+
+def _ledger_record(event) -> bool:
+    """A line a ledger can hold: an object with a string event; a reserve or settle has an int call count and a
+    finite non-negative dollar figure, or none."""
+    if not isinstance(event, dict) or type(event.get("event")) is not str:
+        return False
+    if event["event"] in ("reserve", "settle"):
+        usd = event.get("usd")
+        try:
+            usd_ok = usd is None or (type(usd) in (int, float) and math.isfinite(usd) and usd >= 0)
+        except OverflowError:
+            usd_ok = False
+        return type(event.get("calls")) is int and event["calls"] >= 0 and usd_ok
+    return True
+
+
+# The journal keeps at most this many characters of a cell's reason. A refusal puts its guidance first and its
+# variable context (run, profile and cell ids) last, and only the context is shortened (GPT round 12 of #195, F1).
+REASON_LIMIT = 300
+
+
+def _fit(guidance: str, context: str) -> str:
+    room = REASON_LIMIT - len(guidance)
+    if len(context) > room:
+        context = context[:max(room - 1, 0)] + "…"
+    return guidance + context
+
+
+def hold_refusal(provider: str, hold: dict) -> str:
+    """The refusal of a reservation while the authorization's allowance is held."""
+    remedy = ("a cost hold: reconcile with the provider's activity log, then re-approve the authorization (a new "
+              "approved_at)" if hold["durable"] else
+              f"recomputed each reservation; {hold['clears']}, else reconcile and re-approve")
+    return _fit(f"{provider} allowance on hold, nothing more charged ({remedy}). Cause: ", hold["why"])
+
+
+def provider_stop_reason(provider: str, stopped: dict, check) -> str:
+    """Why a provider is stopped for the run: a shared-allowance cost check, or an early HTTP refusal."""
+    if check in SHARED_ALLOWANCE_STOPS:
+        return _fit(f"{provider} reported {ROUTER_COST_STOPS[check]}; its profiles share the key and the "
+                    "authorization's allowance, so the provider is stopped pending reconciliation and this cell was "
+                    "not sent. On: ", str(stopped.get("cell_id")))
+    return _fit(f"{provider} returned HTTP {stopped.get('http_status')} before any of its cells was answered (a "
+                "rejected key, missing credit or access); the provider is stopped for this run and this cell was not "
+                "sent. On: ", str(stopped.get("cell_id")))
+
+
+def _well_formed_end(end) -> bool:
+    """An end whose settlement can be trusted: sent is a bool and its spend dollars a finite non-negative number
+    (None only when not sent), with integer token counts."""
+    spend = end.get("spend") if isinstance(end, dict) else None
+    if type(end.get("sent") if isinstance(end, dict) else None) is not bool or not isinstance(spend, dict):
+        return False
+    usd = spend.get("usd")
+    if usd is None:
+        return not end["sent"]
+    try:
+        if type(usd) not in (int, float) or not math.isfinite(usd) or usd < 0:
+            return False
+    except OverflowError:  # an int beyond float range
+        return False
+    return all(spend.get(k) is None or (type(spend.get(k)) is int and spend[k] >= 0)
+               for k in ("input_tokens", "output_tokens"))
 
 
 def _settled(end: dict) -> dict:
@@ -711,6 +929,7 @@ class Runner:
         self.mono_fn = mono_fn or time.monotonic
         self.authorization_dir = Path(authorization_dir)
         self.transport_options = transport_options or {}
+        self._openrouter_key = None  # the run key's GET /api/v1/key record (or its failure), read once per run
         self.transport_factory = transport_factory or (self._live_transport if live else self._mock_transport)
         self.private_root = guard_private_dir(chosen_private_dir(private_dir, self.env), self.env)
         for attempt in range(1 if run_id else 10):
@@ -831,9 +1050,12 @@ class Runner:
             if problem:
                 reasons.append(problem)
         try:
-            self.authorized_record(profile, now)
+            record = self.authorized_record(profile, now)
         except ct.TransportFailure as error:
             reasons.append(str(error))
+        else:
+            if provider == "openrouter" and not problem and self.live:  # the key is read in live mode only
+                reasons.extend(self._openrouter_key_problems(record))
         # independently of the record's first failure (guard_authorization stops there), so an unqualified record
         # and the missing private-set approval are both listed, once each
         egress = self.private_egress_problem(profile)
@@ -857,6 +1079,19 @@ class Runner:
                                data_collection=(cm.route_data_collection(profile.get("route"))
                                                 if provider == "openrouter" else "deny"))
         return record
+
+    def _openrouter_key_problems(self, record: dict) -> list:
+        """The run key's credit limit and workspace (ct.openrouter_key_problems), read once per run."""
+        if self._openrouter_key is None:
+            try:
+                self._openrouter_key = ct.openrouter_key_info(
+                    self.env[ct.KEY_ENV["openrouter"]], opener=self.transport_options.get("openrouter", {}).get("opener"),
+                    timeout_s=self.manifest["run_limits"]["per_call_timeout_s"])
+            except ct.TransportFailure as error:
+                self._openrouter_key = error
+        if isinstance(self._openrouter_key, ct.TransportFailure):
+            return [str(self._openrouter_key)]
+        return ct.openrouter_key_problems(self._openrouter_key, record, private_task_set=self.private_set)
 
     def private_egress_problem(self, profile: dict) -> Optional[str]:
         """Why a private task set may not go to this profile's provider, or None: the provider's comparison
@@ -890,7 +1125,9 @@ class Runner:
         return [{"profile_id": p["profile_id"], "provider": p["provider"],
                  "key_variable": ct.KEY_ENV[p["provider"]],
                  "key_present": ct.key_value(self.env, ct.KEY_ENV[p["provider"]]) is not None,
-                 "live_blockers": self.live_blockers(p, now) + self.adapter_blockers(p)}
+                 "live_blockers": self.live_blockers(p, now) + self.adapter_blockers(p),
+                 # without --live no network call is made: the run key's limit and workspace are not read
+                 "unverified": [ct.KEY_CHECKS_UNVERIFIED] if p["provider"] == "openrouter" and not self.live else []}
                 for p in self.manifest["profiles"]]
 
     def _transport_for(self, profile: dict):
@@ -923,7 +1160,7 @@ class Runner:
 
     def _end(self, base: dict, status: str, reason_code: Optional[str], reason: Optional[str], **fields):
         event = {**base, **fields, "status": status, "reason_code": reason_code,
-                 "reason": None if reason is None else str(reason)[:300]}
+                 "reason": None if reason is None else str(reason)[:REASON_LIMIT]}
         self.journal.append(event)
         return event
 
@@ -972,8 +1209,16 @@ class Runner:
                          provider_cost_check=self._interrupted_cost_check(profile))
 
     def _interrupted_cost_check(self, profile: dict):
-        """A sent router cell that never returned has no reported cost: `unknown`, which stops the profile."""
-        return "unknown" if self.live and cm.is_router(profile) else None
+        """A sent router or priced OpenRouter cell that never returned has no reported cost: `unknown` (unreconciled),
+        which stops the profile."""
+        return "unknown" if self.live and (cm.is_router(profile) or self._reconciled(profile)) else None
+
+    @staticmethod
+    def _reconciled(profile: dict) -> bool:
+        """A priced OpenRouter profile: every sent cell's reported usage.cost is checked against its list-rate spend
+        (over-list settles at it; none is unknown), since a plugin or other charge the row does not bound would show
+        only there."""
+        return profile["provider"] == "openrouter" and not cm.is_router(profile)
 
     def _cost_check_of(self, event: dict):
         """An end's provider-cost check; an interrupted live router end journaled without one is `unknown`."""
@@ -998,11 +1243,14 @@ class Runner:
         except Exception as error:  # noqa: BLE001 - the cell stays unscorable, as at call time
             return None, error
 
-    def _call(self, cell: dict, base: dict, profile: dict, transport, prompt: str, reservation: dict, row):
+    def _call(self, cell: dict, base: dict, profile: dict, transport, prompt: str, reservation: dict, row,
+              charge: Optional[dict] = None):
         prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-        self.journal.append({"event": "start", "cell_id": base["cell_id"], "cell": cell,
-                             "started_at": self.wall_fn().isoformat(), "prompt_sha256": prompt_sha,
-                             "reservation": reservation})
+        start = {"event": "start", "cell_id": base["cell_id"], "cell": cell, "started_at": self.wall_fn().isoformat(),
+                 "prompt_sha256": prompt_sha, "reservation": reservation}
+        if charge is not None:
+            start["charge"] = charge  # binds this cell's end to the ledger reservation it settles
+        self.journal.append(start)
         started = self.wall_fn()
         t0 = self.mono_fn()
         result = failure = None
@@ -1051,6 +1299,19 @@ class Runner:
                       "output_tokens": reservation["output_tokens"] if out_t is None else out_t,
                       "usd": reported, "basis": "provider-reported"}
                      if reported is not None else {**reservation, "basis": "reservation-kept-usage-unknown"})
+        if self.live and sent and self._reconciled(profile):
+            reported = extra["provider_reported_cost_usd"]
+            if reported is None:
+                # sent with no verified cost (an answer without usage.cost, an HTTP error, a cut connection): what it
+                # was billed is unknown. OpenRouter's pricing FAQ: an erroring attempt "is not charged for its model
+                # tokens", but "auxiliary services that already ran, such as web search or file parsing, may still be
+                # billed". So the call is unreconciled and the profile stops pending reconciliation; only a call
+                # proven unsent (sent False: refused before the request left) is exempt.
+                cost_check = "unknown"
+            elif over_list(reported, spend.get("usd")):
+                # billed above what the row bounds (a plugin, say): settled at the reported figure; the profile stops
+                spend = {**spend, "usd": reported, "basis": "provider-reported-over-list"}
+                cost_check = "over-list"
         if not sent:
             spend = {"input_tokens": 0, "output_tokens": 0, "usd": 0.0, "basis": "not-sent"}
         common = dict(sent=sent, attribution=record, prompt_sha256=prompt_sha, raw_sha256=raw_sha, spend=spend,
@@ -1063,6 +1324,16 @@ class Runner:
                       provider_reported_cost_usd=extra["provider_reported_cost_usd"],
                       response_fingerprint=getattr(outcome, "fingerprint", None) if sent else None,
                       provider_cost_check=cost_check)
+        if result and cost_check == "over-list":
+            return self._end(base, "completed", ROUTER_COST_STOPS[cost_check],
+                             f"the provider-reported cost ${spend['usd']:.6f} is above the list-rate charge, so it is "
+                             "settled at the reported figure; the answer is kept privately, not scored, and the "
+                             "profile stops", score=None, **common)
+        if result and cost_check == "unknown" and not cm.is_router(profile):
+            return self._end(base, "completed", ROUTER_COST_STOPS[cost_check],
+                             "the answer carries no valid provider-reported cost, so the call is unreconciled (its "
+                             "spend is the list-rate figure); the answer is kept privately, not scored, and the "
+                             "profile stops pending reconciliation", score=None, **common)
         if result and cost_check in ROUTER_COST_STOPS:
             return self._end(base, "completed", ROUTER_COST_STOPS[cost_check],
                              "the router's provider-reported cost is "
@@ -1134,6 +1405,61 @@ class Runner:
             raise
         return self.export()
 
+    def _journal_end(self, run_id, cell_id, charge: dict):
+        """The end a reservation's run journaled for its cell; None when that journal records no end after the start
+        carrying `charge` (the reserve's nonce and the ledger's identity), so another incarnation of the run id never
+        settles it; RECOVERY_UNAVAILABLE when the journal cannot be read or trusted (see _read_other_journal) or the
+        end is malformed. Either way the reservation stays charged in full; an unavailable recovery also holds an
+        OpenRouter allowance at once (GPT round 8 of #195, F1, F2; round 10, P2)."""
+        if type(run_id) is not str or type(cell_id) is not str:
+            return RECOVERY_UNAVAILABLE
+        if run_id == self.run_id:
+            events = self.journal.events
+        else:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,79}", run_id):
+                return RECOVERY_UNAVAILABLE
+            try:
+                events = self._read_other_journal(run_id)
+            except Exception:  # noqa: BLE001 - an unreadable or untrustworthy journal settles nothing, and holds
+                return RECOVERY_UNAVAILABLE
+        if not all(_journal_record(event) for event in events):
+            return RECOVERY_UNAVAILABLE  # a row that is not a journal record: the journal cannot be trusted
+        started = False
+        for event in events:
+            if event.get("cell_id") != cell_id:
+                continue
+            if event.get("event") == "start":
+                started = event.get("charge") == charge
+            elif event.get("event") == "end" and started:
+                return event if _well_formed_end(event) else RECOVERY_UNAVAILABLE
+        return None
+
+    def _read_other_journal(self, run_id: str) -> list:
+        """Another run's journal events, read through descriptors: the guarded private root, then the run directory
+        beneath it and the journal beneath that, each opened without following a symlink (so the file read is the
+        one under the directory checked); it must be a regular file no larger than MAX_JOURNAL_BYTES, opened
+        non-blocking so a FIFO is refused, not waited on. Raises on anything else (GPT round 9 of #195, P2)."""
+        self._guard(self.private_root)
+        flags = os.O_RDONLY | _NOFOLLOW | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+        root = os.open(self.private_root, flags)
+        try:
+            run = os.open(run_id, flags, dir_fd=root)
+            try:
+                fd = os.open("journal.jsonl", os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+                             | getattr(os, "O_CLOEXEC", 0), dir_fd=run)
+            finally:
+                os.close(run)
+        finally:
+            os.close(root)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_JOURNAL_BYTES:
+                raise ValueError("not a bounded regular journal")
+            data = handle.read(MAX_JOURNAL_BYTES + 1)
+        if len(data) > MAX_JOURNAL_BYTES:
+            raise ValueError("journal exceeds its bound")
+        return [json.loads(line) for line in data.decode("utf-8").splitlines()]
+
     def ledger(self, provider: str, record: dict) -> AuthorizationLedger:
         return AuthorizationLedger(self.private_root, provider, self.manifest["manifest_sha256"],
                                    record["approved_at"], self._guard)
@@ -1146,7 +1472,13 @@ class Runner:
             if event["event"] != "end":
                 continue
             provider = event["provider"]
-            if answered_cell(event):
+            profile = self.profiles.get(event.get("profile_id"))
+            if (provider not in stops and profile is not None and self._reconciled(profile)
+                    and self._cost_check_of(event) in SHARED_ALLOWANCE_STOPS):
+                # an unreconciled or over-list cost: the provider's other profiles share the key and the
+                # authorization's allowance, which may be understated, so all of them stop (GPT round 7 of #195)
+                stops[provider] = event
+            elif answered_cell(event):
                 answered.add(provider)
             elif (event.get("http_status") in STOP_HTTP_STATUSES and provider not in answered
                   and provider not in stops):
@@ -1175,17 +1507,22 @@ class Runner:
     def _profile_stop_reason(profile_id: str, stopped: dict) -> str:
         if stopped.get("identity_check") == "mismatch":
             why = "answered as a model, or from an endpoint, other than the requested one (identity-mismatch)"
+        elif stopped.get("provider_cost_check") == "over-list" or stopped.get("reason_code") == \
+                "provider-cost-over-list":
+            why = ("reported a cost above its list-rate charge, settled at the reported figure "
+                   "(provider-cost-over-list)")
         elif stopped.get("provider_cost_check") == "over-ceiling" or stopped.get("reason_code") == \
                 "provider-cost-over-ceiling":
             why = "reported a cost over its per-call ceiling (provider-cost-over-ceiling)"
         elif (stopped.get("provider_cost_check") == "unknown" or stopped.get("reason_code") == "provider-cost-unknown"
               or stopped.get("status") == "interrupted"):
-            why = "returned no valid provider-reported cost, a router's only price basis (provider-cost-unknown)"
+            why = ("returned no valid provider-reported cost (a router's only price basis; for a priced OpenRouter "
+                   "profile, an unreconciled call) (provider-cost-unknown)")
         else:
             why = (f"returned HTTP {stopped['http_status']} before any of its cells was answered (a bad or "
                    "unsupported model id, a malformed request, or a rate limit or exhausted quota)")
-        return (f"{profile_id} {why} on {stopped['cell_id']}; the profile is stopped for this run and this cell "
-                "was not sent")
+        return _fit(f"the profile is stopped for this run and this cell was not sent: it {why}. Profile, then cell: ",
+                    f"{profile_id} on {stopped.get('cell_id')}")
 
     def _run_cells(self, ends, totals, run_start) -> None:
         stop = None
@@ -1205,9 +1542,7 @@ class Runner:
             stopped = self._provider_stops().get(profile["provider"])
             if stopped is not None:
                 self._end(base, "refused", "provider-stopped",
-                          f"{profile['provider']} returned HTTP {stopped['http_status']} on {stopped['cell_id']} "
-                          "before any of its cells was answered (a rejected key, missing credit or access); the "
-                          "provider is stopped for this run and this cell was not sent")
+                          provider_stop_reason(profile["provider"], stopped, self._cost_check_of(stopped)))
                 continue
             profile_stop = self._profile_stops().get(profile["profile_id"])
             if profile_stop is not None:
@@ -1260,23 +1595,40 @@ class Runner:
                     self._end(base, "refused", "live-preconditions",
                               f"the authorization no longer passed at the reservation: {error}")
                     continue
+                # the run key's limit and workspace against the record charged (the key read is cached per run)
+                key_problems = self._openrouter_key_problems(record) if profile["provider"] == "openrouter" else []
+                if key_problems:
+                    self._end(base, "refused", "live-preconditions",
+                              "the authorization no longer passed at the reservation: " + "; ".join(key_problems))
+                    continue
                 ledger = self.ledger(profile["provider"], record)
                 try:  # the same record, checked again inside the ledger lock: waiting for it can outlive the record
-                    nonce, spent = ledger.reserve(record, self.run_id, cell_id, reservation["usd"],
-                                                  current=lambda: self.check_record(profile, record, self.wall_fn()))
+                    holds = profile["provider"] == "openrouter"
+                    nonce, spent = ledger.reserve(
+                        record, self.run_id, cell_id, reservation["usd"],
+                        current=lambda: self.check_record(profile, record, self.wall_fn()),
+                        journal_end=self._journal_end, now=self.wall_fn(),
+                        stale_after=(timedelta(seconds=self.manifest["run_limits"]["per_call_timeout_s"] + 60)
+                                     if holds else None))
                 except ct.TransportFailure as error:
                     self._end(base, "refused", "live-preconditions",
                               f"the authorization no longer passed when the spend ledger was locked: {error}")
+                    continue
+                if spent is not None and spent.get("hold"):
+                    self._end(base, "refused", "authorization-hold", hold_refusal(profile["provider"], spent["hold"]))
                     continue
                 if spent is not None:
                     self._end(base, "refused", "authorization-allowance",
                               f"the {profile['provider']} authorization's call or spend allowance is exhausted "
                               f"({spent['calls']} calls, ${spent['usd']:.4f} charged across its runs)")
                     continue
-            end = self._call(cell, base, profile, transport, prompt, reservation, row)
+            end = self._call(cell, base, profile, transport, prompt, reservation, row,
+                             charge=ledger.charge(nonce) if ledger is not None else None)
             settled = _settled(end)
             if ledger is not None:
-                ledger.settle(self.run_id, cell_id, nonce, settled["calls"], settled["usd"])
+                check = end.get("provider_cost_check")
+                ledger.settle(self.run_id, cell_id, nonce, settled["calls"], settled["usd"],
+                              hold=check if check in SHARED_ALLOWANCE_STOPS and self._reconciled(profile) else None)
             for name in totals:
                 totals[name] += settled[name]
 
