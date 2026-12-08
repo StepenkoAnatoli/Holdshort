@@ -1351,5 +1351,78 @@ class SupervisorPreflight(unittest.TestCase):
                         self.assertLessEqual(len(os.fsencode(report.name)), minimum)
                         self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["status"], status)
 
+
+class RepairExitCode(unittest.TestCase):
+    """--repair-exit-code (owner decision 2026-12-08, option c): a caller that opts in names the one exit code that
+    proves its command sent nothing (the Grok dispatcher's child: it closed its handoff before any request). With it,
+    only that code makes a failed attempt repairable; every other failure is terminal. Without it, nothing changes.
+    These run on Linux, macOS and Windows (the watchdog-containment job)."""
+
+    CODE = 6
+
+    def exiting(self, code: int) -> list[str]:
+        return [sys.executable, "-c", f"import sys; sys.exit({code})"]
+
+    def state(self, path: Path) -> dict:
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_without_opting_in_the_code_is_an_ordinary_failure(self):
+        # the shared contract: an ordinary command exiting with the chosen code keeps today's repair behaviour
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            r = run_watchdog(s, "t", "--timeout", "30", cmd=self.exiting(self.CODE))
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("caller may retry once", r.stderr)
+            self.assertTrue(self.state(s)["repair_pending"])
+            r = run_watchdog(s, "t", "--timeout", "30", "--diff-hash", "changed", cmd=self.exiting(0))  # the repair runs
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_opted_in_only_the_named_code_grants_the_repair(self):
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", str(self.CODE), cmd=self.exiting(self.CODE))
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("caller may retry once", r.stderr)
+            self.assertTrue(self.state(s)["repair_pending"])
+
+    def test_opted_in_any_other_failure_is_terminal(self):
+        marker_cmd = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()"]
+        for code in (1, 3, 5, 7, 255):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as td:
+                s = Path(td) / "state.json"
+                r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", str(self.CODE),
+                                 cmd=self.exiting(code))
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertNotIn("caller may retry", r.stderr)
+                self.assertIn(f"outcome unknown: the command exited {code}", r.stderr)
+                st = self.state(s)
+                self.assertFalse(st["repair_pending"])
+                self.assertIn("outcome unknown", st["terminal_reason"])
+                self.assertEqual(st["repairs_used"], 0)
+                marker = Path(td) / "ran"  # and nothing runs again for the task
+                r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", str(self.CODE),
+                                 cmd=marker_cmd + [str(marker)])
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertFalse(marker.exists())
+
+    def test_opted_in_success_and_timeout_are_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", str(self.CODE), cmd=self.exiting(0))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            s2 = Path(td) / "state2.json"
+            r = run_watchdog(s2, "t", "--timeout", "1", "--repair-exit-code", str(self.CODE),
+                             cmd=[sys.executable, "-c", "import time; time.sleep(30)"])
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("wall-clock timeout", self.state(s2)["terminal_reason"])
+
+    def test_an_invalid_code_is_refused_before_anything_runs(self):
+        for bad in ("0", "256", "-1", "x"):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as td:
+                s = Path(td) / "state.json"
+                r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", bad, cmd=self.exiting(0))
+                self.assertEqual(r.returncode, 3, r.stderr)
+                self.assertEqual(list(Path(td).iterdir()), [])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

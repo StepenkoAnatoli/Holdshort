@@ -191,6 +191,13 @@ has `status: "blocked"`, `human_requested: false`, and `actions: []`. It records
 the stop without requesting human approval. Human involvement requires an
 explicit request through `--human-requested`.
 
+A host whose command can prove it sent nothing opts in with
+`--repair-exit-code N` (1 to 255): then only exit `N` makes a failed attempt
+repairable, and every other failure (another exit code, a signal, a crash)
+is terminal, because the command may have acted. Without the option, any
+failed attempt may be repaired once, as before. The Grok dispatcher opts in
+(`hosts/grok/README.md`, Job identity).
+
 Keep the state files as the record of each task. The supervisor refuses further
 execution from a terminal state. For new work, choose a new task ID and a new
 state path; do not reset or discard the old counters.
