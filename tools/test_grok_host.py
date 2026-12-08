@@ -2879,7 +2879,8 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 
 class GPTReview7da420c(OwnerDecisions46fa979):
     """GPT's reviews of 7da420c (Convos #71: q1, q2), d081534 (Convos #73: q3, q4), 1d5ac28 (Convos #75:
-    q5-q7) and a723774 (Convos #77: q8, q9)."""
+    q5-q7), a723774 (Convos #77: q8, q9) and 26570ad (Convos #79: q10-q14;
+    q15 pins the owner's decision on its Windows findings)."""
 
     def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
         self.assertFalse(t.is_alive())
@@ -3118,6 +3119,179 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         t, rc, out = self.run_parent(D, self.dispatch_args(brief) + ["--state-dir", str(st)])
         self.assert_refused_before_reservation(out, rc, t, h, st, "link")
         self.assertFalse(os.path.lexists(target))
+        self.assertEqual(self.mock.requests(), [])
+
+    def test_q10_one_issued_authorization_per_decision_even_across_a_ledger_rotation(self):
+        # GPT on 26570ad, 1 (P1): between the reservation and the issuance the reservation existed only in the ledger.
+        # Rotated meanwhile (its .auth kept), the replacement let a second dispatch reserve the same decision, and both
+        # then issued an authorization for it under two nonces.
+        import os
+        D = _load(DISPATCH, "grok_dispatch_gpt_265_q10")
+        brief = self.own_brief("q10")
+        decision = self.decision_for(brief)
+        dec = json.loads(decision.read_text(encoding="utf-8"))
+        b = json.loads(brief.read_text(encoding="utf-8"))
+        h = dec["decision-sha256"]
+        ledger = self.dir / "q10-ledger.txt"
+
+        def args(n):
+            return SimpleNamespace(real_openrouter=False, base_url=self.mock.url, brief=brief, policy=self.policy,
+                                   decision=decision, ledger=ledger, state_dir=self.dir / f"q10-state-{n}")
+        self.assertTrue(D._reserve(ledger, h))  # the first dispatch reserves
+        os.rename(ledger, ledger.with_name(ledger.name + ".1"))  # the ledger is rotated before it issues
+        self.assertTrue(D._reserve(ledger, h))  # a second dispatch reserves the same decision in the replacement
+        first = D.issue(args(1), dec, D.payload_for(b, dec), None)
+        with self.assertRaisesRegex(OSError, "already has an issued authorization"):
+            D.issue(args(2), dec, D.payload_for(b, dec), None)
+        auth = ledger.with_name(ledger.name + ".auth")
+        issued = [line.split() for line in auth.read_text().splitlines() if line.startswith("issued ")]
+        self.assertEqual([r[2] for r in issued], [h])  # at most one usable authorization
+        self.assertEqual(list((self.dir / "q10-state-2").glob("dispatch-*/auth.json")), [])
+        p = subprocess.run([sys.executable, str(DISPATCH), "--send-child", str(first)],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(self.mock.requests()), 1)
+
+    def test_q11_two_ledger_pairs_with_their_roles_reversed_do_not_deadlock(self):
+        # GPT on 26570ad, 3: two configurations can name the same two files with the ledger and auth ledger roles
+        # reversed (hard links). Each reservation took its own ledger first and waited forever for the other's.
+        import fcntl
+        import os
+        import threading
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_265_q11")
+        x = self.dir / "q11-x.txt"
+        for f in (x, x.with_name(x.name + ".auth")):
+            os.close(os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        y = self.dir / "q11-y.txt"
+        try:
+            os.link(x.with_name(x.name + ".auth"), y)  # y's ledger is x's auth ledger
+            os.link(x, y.with_name(y.name + ".auth"))  # and y's auth ledger is x's ledger
+        except OSError as e:
+            self.skipTest(f"no hard links here ({e})")
+        barrier = threading.Barrier(2)
+        real = fcntl.flock
+        mine = threading.local()
+
+        def flock(fd, op):
+            real(fd, op)
+            if op == fcntl.LOCK_EX and not getattr(mine, "first", False):
+                mine.first = True
+                try:  # both hold their first lock before either takes its second
+                    barrier.wait(timeout=2)
+                except threading.BrokenBarrierError:
+                    pass
+        box = {}
+
+        def run(name, ledger, h):
+            try:
+                box[name] = D._reserve(ledger, h)
+            except OSError as e:
+                box[name] = e
+        with mock.patch.object(fcntl, "flock", flock):
+            threads = [threading.Thread(target=run, args=("x", x, "a" * 64), daemon=True),
+                       threading.Thread(target=run, args=("y", y, "b" * 64), daemon=True)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(15)
+        self.assertFalse(any(th.is_alive() for th in threads), "two reservations deadlocked")
+        # the pairs are inconsistent: whichever reserves first wins; the other finds a foreign auth record
+        self.assertEqual(sorted(type(v).__name__ for v in box.values()), ["OSError", "bool"])
+
+    def test_q12_ledger_records_must_be_well_formed_and_unique(self):
+        # GPT on 26570ad, 7: a ledger line "<issued hash> <extra>" satisfied the match for that issuance, and a
+        # reservation recorded twice (or a line that is no hash) was counted as more debt; the dispatcher writes one
+        # hash per line and reserves each once
+        import os
+        D = _load(DISPATCH, "grok_dispatch_gpt_265_q12")
+        h1 = "1" * 64
+        auth_text = f"issued {'a' * 32} {h1} {'b' * 64}\n"
+        cases = {"an issued decision with an extra field": f"{h1} extra\n",
+                 "a reservation recorded twice": f"{h1}\n{h1}\n",
+                 "a line that is not a decision hash": f"{h1}\nnot-a-hash\n",
+                 "an upper-case hash": f"{h1}\n{'C' * 64}\n"}
+        for n, (label, primary) in enumerate(cases.items()):
+            with self.subTest(label):
+                ledger = self.dir / f"q12-{n}.txt"
+                auth = ledger.with_name(ledger.name + ".auth")
+                ledger.write_text(primary)
+                auth.write_text(auth_text)
+                for f in (ledger, auth):
+                    os.chmod(f, 0o600)
+                before = (ledger.read_bytes(), auth.read_bytes())
+                with self.assertRaisesRegex(OSError, "has a record this dispatcher did not write"):
+                    D._reserve(ledger, "2" * 64)
+                self.assertEqual((ledger.read_bytes(), auth.read_bytes()), before)
+        ok = self.dir / "q12-ok.txt"  # control: the well-formed pair is used
+        ok.write_text(f"{h1}\n")
+        ok.with_name(ok.name + ".auth").write_text(auth_text)
+        for f in (ok, ok.with_name(ok.name + ".auth")):
+            os.chmod(f, 0o600)
+        self.assertTrue(D._reserve(ok, "2" * 64))
+
+    def test_q13_a_consuming_childs_refusal_is_recorded_even_when_its_stderr_fails(self):
+        # GPT on 26570ad, 8: the child printed its refusal before recording it; a stderr that raised on that write left
+        # a consumed authorization with neither a send nor a refusal record
+        import os
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_265_q13")
+        priv = self.dir / f"dispatch-{'f' * 32}"
+        os.mkdir(priv, 0o700)
+        os.chmod(priv, 0o700)
+
+        class Broken:
+            def write(self, s):
+                raise OSError(5, "Input/output error")
+
+            def flush(self):
+                raise OSError(5, "Input/output error")
+        # #187's child_verify also returns the price planned with the body: (args, brief, dec, body, price, why,
+        # consumed)
+        refused = (None, None, None, None, None, "authorization expired", True)
+        with mock.patch.object(D, "child_verify", lambda p: refused), mock.patch.object(sys, "stderr", Broken()):
+            try:
+                rc = D.send_child(["--send-child", str(priv / "auth.json")])
+            except OSError:
+                rc = None
+        self.assertEqual(json.loads((priv / D.REFUSAL_FILE).read_text())["refused-in-child"], "authorization expired")
+        self.assertEqual(rc, D.REFUSED)
+
+    def test_q14_a_ledger_only_resembling_a_supervisor_temporary_name_is_used(self):
+        # GPT on 26570ad, 9: any ".hs-...tmp" name in the state directory was refused; the supervisor's own are exactly
+        # ".hs-" + 16 hex + ".tmp"
+        D = _load(DISPATCH, "grok_dispatch_gpt_265_q14")
+        st = self.dir / "q14-st"
+        st.mkdir()
+        t, rc, out = self.run_parent(D, self.dispatch_args(self.own_brief("q14"))
+                                     + ["--state-dir", str(st), "--ledger", str(st / ".hs-ledger.tmp")])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(self.mock.requests()), 1)
+
+    def test_q15_without_fcntl_the_dispatch_refuses_before_the_supervisor_runs(self):
+        # owner decision on GPT's Windows findings (26570ad, 2 and 5): documented as known limits of the supervisor on
+        # Windows, because this host is not exposed there. Pinned here: with no fcntl for this module (as on Windows;
+        # the supervisor's own lock still works), the dispatch refuses at its ledger lock, before the supervisor runs,
+        # and writes no state, no report and no reservation.
+        import builtins
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_265_q15")
+        real_import = builtins.__import__
+
+        def no_fcntl_here(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "fcntl" and (globals or {}).get("__name__") == D.__name__:
+                raise ImportError("No module named 'fcntl'")
+            return real_import(name, globals, locals, fromlist, level)
+        st = self.dir / "q15-st"
+        t, rc, out = self.run_parent(D, self.dispatch_args(self.own_brief("q15")) + ["--state-dir", str(st)],
+                                     patches=[mock.patch.object(builtins, "__import__", no_fcntl_here)])
+        self.assertFalse(t.is_alive())
+        self.assertEqual(rc, 3, out)
+        self.assertIn("cross-process locking (fcntl.flock) is unavailable", out)
+        self.assertIn("No request sent; no process started.", out)
+        self.assertFalse((st / "watchdog-state.json").exists())
+        self.assertEqual(sorted(p.name for p in st.iterdir()), ["watchdog-state.json.lock"])  # the preflight's lock only
+        self.assertFalse(self.ledger.exists())
         self.assertEqual(self.mock.requests(), [])
 
 

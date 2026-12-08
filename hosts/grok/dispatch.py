@@ -369,46 +369,60 @@ def _canon(obj) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
+def _names_locked(path: Path, st) -> bool:
+    try:
+        now = os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino)
+
+
 @contextlib.contextmanager
-def _flocked(path: Path, distinct_from: int | None = None):
+def _flocked(*paths: Path):
+    """Lock each ledger file and yield its verified descriptor (one path: the descriptor; several: a tuple in the order
+    of paths). Scan and append through it, never by name (GPT on 8a875d0)."""
     try:
         import fcntl
-    except ImportError as exc:
+    except ImportError as exc:  # Windows: refused here, before the reservation and before the supervisor runs
         raise OSError("cross-process locking (fcntl.flock) is unavailable; refusing") from exc
+    # So on Windows this dispatcher never reaches the supervisor's report or state writes; its preflight only takes
+    # and releases the supervisor's lock (README, "Known limits on Windows"; owner decision, 2026-12-08).
     # The lock is on the ledger file itself, not on a separate "<ledger>.lock" (break test of 46fa979): a lock file
     # holds no data, so removing a "stale" one while it is held let a second dispatch lock a new file and reserve
-    # the same hash. After the flock the path must still name the locked file (it may have been rotated between
-    # the open and the flock); otherwise the lock is dropped and taken again on the file the path now names.
-    # distinct_from: a descriptor this process already holds locked. The file opened here must not be that file under
-    # another name (a hard link): a second open file description would wait forever for the flock this process holds
-    # through the first (GPT on 1d5ac28, F2), so that is refused before the flock.
+    # the same hash. After the locks each path must still name its locked file (it may have been rotated between
+    # the open and the flock); otherwise the locks are dropped and taken again on the files the paths now name.
+    # Several files are locked in one order for every caller, by (device, inode), never by role: two dispatches whose
+    # ledger and auth ledger are the same two files with the roles reversed (hard links) would otherwise each hold one
+    # and wait forever for the other (GPT on 26570ad, 3). The same file under two of the names is refused before any
+    # flock: a second open file description would wait forever for this process's own lock (GPT on 1d5ac28, F2).
     for _ in range(LOCK_ATTEMPTS):
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600)
+        fds, sts = [], []
         try:
-            st = os.fstat(fd)
-            prob = _ledger_file_problem(st, path)
-            if prob:
-                raise OSError(prob)
-            if distinct_from is not None:
-                held = os.fstat(distinct_from)
-                if (held.st_dev, held.st_ino) == (st.st_dev, st.st_ino):
+            for path in paths:
+                fds.append(os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600))
+                st = os.fstat(fds[-1])
+                prob = _ledger_file_problem(st, path)
+                if prob:
+                    raise OSError(prob)
+                if any((s.st_dev, s.st_ino) == (st.st_dev, st.st_ino) for s in sts):
                     raise OSError(f"ledger {path.name} is the same file as the ledger locked with it (another name for "
                                   "it); refusing")
-            fcntl.flock(fd, fcntl.LOCK_EX)
+                sts.append(st)
+            locked = []
             try:
-                now = os.stat(path, follow_symlinks=False)
-            except FileNotFoundError:
-                now = None
-            if now is not None and (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
-                try:
-                    yield fd  # the verified, locked file: scan and append through it, never by name (GPT on 8a875d0)
-                finally:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                return
-            fcntl.flock(fd, fcntl.LOCK_UN)
+                for i in sorted(range(len(fds)), key=lambda i: (sts[i].st_dev, sts[i].st_ino)):
+                    fcntl.flock(fds[i], fcntl.LOCK_EX)
+                    locked.append(i)
+                if all(_names_locked(path, st) for path, st in zip(paths, sts)):
+                    yield fds[0] if len(fds) == 1 else tuple(fds)
+                    return
+            finally:
+                for i in reversed(locked):
+                    fcntl.flock(fds[i], fcntl.LOCK_UN)
         finally:
-            os.close(fd)
-    raise OSError(f"ledger {path.name} kept being replaced while it was locked; refusing")
+            for fd in fds:
+                os.close(fd)
+    raise OSError(f"ledger {paths[0].name} kept being replaced while it was locked; refusing")
 
 
 def _ledger_file_problem(st, path: Path):
@@ -517,12 +531,12 @@ def _auth_ledger(ledger: Path) -> Path:
 
 
 def _reserve(path: Path, h: str) -> bool:
-    """Atomically check and record the decision hash. False when it was already used. Under both writer locks (the
-    ledger's, then the auth ledger's: the only order either is taken in together) it counts what earlier
+    """Atomically check and record the decision hash. False when it was already used. Under both writer locks (taken
+    together by _flocked, in (device, inode) order) it counts what earlier
     reservations still owe the auth ledger (see Capacity above) and refuses (OSError) before recording anything
     when this dispatch would not fit: a full ledger refuses here, never after the hash is reserved or the child
     started."""
-    with _flocked(path) as ledger_fd, _flocked(_auth_ledger(path), distinct_from=ledger_fd) as auth_fd:
+    with _flocked(path, _auth_ledger(path)) as (ledger_fd, auth_fd):
         # Read the auth ledger first: which decisions were issued (by nonce), and which nonces were consumed. Every
         # record must be one this dispatcher writes, in the order it writes them; anything else means the auth
         # ledger is not this ledger's, and the accounting below could not hold (break test of 46fa979: counts over
@@ -544,14 +558,22 @@ def _reserve(path: Path, h: str) -> bool:
                               f"(or wrote twice): {' '.join(parts)[:80]!r}; refusing")
         auth_size = _ledger_scan(_auth_ledger(path), auth_entry, terminated=True, fd=auth_fd)
         issued_for = set(issued.values())
-        found, matched, unissued = [], set(), [0]
+        found, matched, unissued, reserved = [], set(), [0], set()
 
         def ledger_entry(parts):
-            if parts[:1] == [h]:
+            # one decision hash per line, each reserved once: the only records this dispatcher writes here. Anything
+            # else is not evidence of a reservation (GPT on 26570ad, 7: "<issued hash> <extra>" matched an issuance,
+            # and a hash recorded twice counted as more debt). Memory: one set entry per 65-byte line of the 16 MiB
+            # ledger at most.
+            if len(parts) != 1 or not HEX64.fullmatch(parts[0]) or parts[0] in reserved:
+                raise OSError(f"ledger {path.name} has a record this dispatcher did not write (or wrote twice): "
+                              f"{' '.join(parts)[:80]!r}; refusing")
+            reserved.add(parts[0])
+            if parts[0] == h:
                 found.append(True)
-            if parts[0] in issued_for and parts[0] not in matched:
+            if parts[0] in issued_for:
                 matched.add(parts[0])
-            else:  # reserved, not issued yet (or a line that is not a reservation): it may still owe both lines
+            else:  # reserved, not issued yet: it may still owe both lines
                 unissued[0] += 1
         size = _ledger_scan(path, ledger_entry, terminated=True, fd=ledger_fd)
         if found:
@@ -651,6 +673,7 @@ NEEDS[WATCHDOG_FILE] = {
     "supervisor_paths": ("a synchronous function of (state)", _accepts(None)),
     "SIBLING_PREFIX": ("a str", lambda v: type(v) is str and v != ""),
     "SIBLING_SUFFIX": ("a str", lambda v: type(v) is str and v != ""),
+    "SIBLING_HEX": ("an int", lambda v: type(v) is int and v > 0),
     "repair_exhausted": ("a synchronous function of (state, allowance)", _accepts(None, None)),
     "REPAIR_ALLOWANCE_DEFAULT": ("an int", lambda v: type(v) is int and v >= 0),
 }
@@ -687,16 +710,17 @@ def _ledger_clash(wd, state: Path, ledger: Path):
     a723774, F2: a ledger naming the absent watchdog-state.json was created there by the reservation, and the
     watchdog then refused a "state" holding a decision hash, after the decision was burned). Compared with every path
     the watchdog creates or replaces (wd.supervisor_paths: the state, its lock, the default escalation packages) by
-    _one_place, and with the names of its temporary files (wd.SIBLING_PREFIX ... wd.SIBLING_SUFFIX in the state's
-    directory)."""
-    prefix, suffix = _name_key(wd.SIBLING_PREFIX), _name_key(wd.SIBLING_SUFFIX)
+    _one_place, and with the names of its temporary files in the state's directory (exactly wd.SIBLING_PREFIX,
+    wd.SIBLING_HEX hex digits, wd.SIBLING_SUFFIX, under _name_key)."""
+    sibling = re.compile(re.escape(_name_key(wd.SIBLING_PREFIX)) + f"[0-9a-f]{{{wd.SIBLING_HEX}}}"
+                         + re.escape(_name_key(wd.SIBLING_SUFFIX)))
     for led in (ledger, _auth_ledger(ledger)):
         for own in wd.supervisor_paths(state):
             if _one_place(led, own):
                 return (f"the ledger file {led} is the supervisor's {own.name} in {state.parent} (the same file or the "
                         "same name); keep the ledger apart from the --state-dir's supervisor files")
-        key = _name_key(led.name)
-        if key.startswith(prefix) and key.endswith(suffix) and _same_dir(led.parent, state.parent):
+        # exactly the supervisor's pattern (GPT on 26570ad, 9: any ".hs-...tmp" was refused, ".hs-ledger.tmp" too)
+        if sibling.fullmatch(_name_key(led.name)) and _same_dir(led.parent, state.parent):
             return (f"the ledger file {led} is named like the supervisor's temporary files in {state.parent}; keep the "
                     "ledger apart from the --state-dir's supervisor files")
     return None
@@ -1060,10 +1084,30 @@ def issue(args, dec: dict, body: dict, price: dict | None = None) -> Path:
                     "stop-at-usd": args.policy_doc["allowances"]["stop-at-usd"], "max-tokens": body["max_tokens"]})
     auth_bytes = _canon(doc)
     _write_private(priv / "auth.json", auth_bytes)
-    auth_ledger = _auth_ledger(args.ledger)
-    with _flocked(auth_ledger) as auth_fd:
-        _append_line(auth_ledger, f"issued {nonce} {dec['decision-sha256']} {_sha(auth_bytes)}", auth_fd)
+    try:
+        _record_issued(_auth_ledger(args.ledger), nonce, dec["decision-sha256"], _sha(auth_bytes))
+    except OSError:  # nothing was issued: leave no authorization files behind
+        for name in ("auth.json", "payload.json"):
+            with contextlib.suppress(OSError):
+                (priv / name).unlink()
+        with contextlib.suppress(OSError):
+            priv.rmdir()
+        raise
     return priv / "auth.json"
+
+
+def _record_issued(auth_ledger: Path, nonce: str, decision: str, auth_sha: str) -> None:
+    """Append the issued record under the auth ledger's lock, only if no authorization was issued for this decision
+    yet: one issued authorization per decision, whatever happened to the ledger between the reservation and this
+    issuance (GPT on 26570ad, 1: rotated in between, the replacement let a second dispatch reserve the same decision
+    and both issued). The auth ledger is the durable evidence; the ledger is not consulted."""
+    with _flocked(auth_ledger) as auth_fd:
+        already = []
+        _ledger_scan(auth_ledger, lambda parts: already.append(True) if parts[:1] == ["issued"] and parts[2:3] == [
+            decision] else None, terminated=True, fd=auth_fd)
+        if already:
+            raise OSError(f"decision {decision} already has an issued authorization (one per decision); refusing")
+        _append_line(auth_ledger, f"issued {nonce} {decision} {auth_sha}", auth_fd)
 
 
 def _consume(auth_ledger: Path, nonce: str, decision: str, auth_sha: str):
@@ -1260,9 +1304,10 @@ def send_child(argv) -> int:
     # or an expired fingerprint through
     args, brief, dec, body, price, why, consumed = child_verify(auth_path)
     if why:
-        print(shown(f"REFUSED in child: {why}; nothing sent"), file=sys.stderr)
         if consumed:  # a child that did not consume this authorization cannot speak for the one that did
-            _report_refusal(auth_path.parent, why)
+            _report_refusal(auth_path.parent, why)  # first: the diagnostic below is best effort (GPT on 26570ad, 8)
+        with contextlib.suppress(OSError, ValueError):  # a stderr that fails or is closed must not lose the record
+            print(shown(f"REFUSED in child: {why}; nothing sent"), file=sys.stderr)
         return REFUSED
     response = auth_path.parent / "response.json"
     if args.real_openrouter:

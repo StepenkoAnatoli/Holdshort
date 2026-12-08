@@ -261,7 +261,8 @@ def _read_regular_text(path) -> str:
         return f.read()
 
 
-SIBLING_PREFIX, SIBLING_SUFFIX = ".hs-", ".tmp"  # _new_sibling's names: SIBLING_PREFIX + 16 hex + SIBLING_SUFFIX
+SIBLING_PREFIX, SIBLING_HEX, SIBLING_SUFFIX = ".hs-", 16, ".tmp"  # _new_sibling's names: prefix, 16 hex, suffix
+NAME_MAX = 255  # bytes in one file name (ext4, APFS; NTFS allows 255 UTF-16 units, which 255 bytes never exceed)
 
 
 def _new_sibling(path: Path) -> tuple[int, Path]:
@@ -272,7 +273,7 @@ def _new_sibling(path: Path) -> tuple[int, Path]:
     path's own name fits (GPT on a723774, F3: the pid and 16 hex appended to a 240-byte state name exceeded the 255-byte
     limit of a name). It is created owner-only (0600, narrowed further by the umask), so what is written there is
     never readable by others, even before the rename (GPT on a723774, F1)."""
-    tmp = path.with_name(f"{SIBLING_PREFIX}{os.urandom(8).hex()}{SIBLING_SUFFIX}")
+    tmp = path.with_name(f"{SIBLING_PREFIX}{os.urandom(SIBLING_HEX // 2).hex()}{SIBLING_SUFFIX}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     return os.open(tmp, flags, 0o600), tmp
 
@@ -300,7 +301,11 @@ def _write_replacing(path: Path, text: str, *, durable: bool) -> None:
     after it. The new file is owner-only (0600 at most) and no more open than the regular file it replaces (GPT on
     a723774, F1: an owner-only report became 0644 under umask 022); before, a save kept whatever mode the fixed
     temporary file was created with (the umask's), and the report kept its own. The sibling is removed if anything
-    before the rename fails."""
+    before the rename fails.
+    Known limit on Windows (owner decision, 2026-12-08; a follow-up fixes it): Windows has no POSIX modes, and the new
+    file takes the directory's inherited access-control list, so a replaced report that had a narrower one can become
+    as readable as the directory. The Grok dispatch host never reaches this on Windows: its ledger lock needs
+    fcntl.flock (hosts/grok/dispatch.py _flocked), so it refuses before the supervisor runs."""
     fd, tmp = _new_sibling(path)
     try:
         f = os.fdopen(fd, "w", encoding="utf-8")
@@ -335,10 +340,12 @@ def state_write_problem(path: Path) -> str | None:
     check before they commit to a run (hosts/grok/dispatch.py supervisor_problem): the supervisor saves its state (the
     in_flight mark) before every launch, so a failure there comes after whatever the dispatcher committed.
 
-    save_state creates a new sibling (_new_sibling), writes and flushes it, renames it over the state and, on POSIX,
-    flushes the directory. Checked here, with the same function where one exists: the directory exists; the state is
-    not a directory (the rename would fail); in a sticky directory (POSIX, not root) the caller owns the directory or
-    the state (the rename needs one of them); a new sibling is created as save_state creates it, flushed and removed;
+    save_state creates a new sibling (_new_sibling), writes it, narrows its mode to the state's (_narrow_to), flushes
+    it, renames it over the state and, on POSIX, flushes the directory. Checked here, with the same function where one
+    exists: the directory exists; the state is not a directory (the rename would fail); in a sticky directory (POSIX,
+    not root) the caller owns the directory or the state (the rename needs one of them); a new sibling is created as
+    save_state creates it, narrowed as save_state narrows it (GPT on 26570ad, 4: fchmod can be denied), flushed and
+    removed;
     and, on POSIX, the directory is opened and flushed (GPT on d081534, F2: a filesystem can refuse a directory
     fsync although the directory opens; an fsync changes no content). Like save_state, the check opens no file that
     already exists, so nothing at any path can block it or be written through. Not checked: the rename itself
@@ -363,9 +370,14 @@ def state_write_problem(path: Path) -> str | None:
         return f"a new file cannot be created beside {path} ({e.strerror or e})"
     unflushed = None
     try:
-        os.fsync(fd)
+        _narrow_to(fd, path)  # as save_state narrows its sibling to the state's mode (GPT on 26570ad, 4)
     except OSError as e:
-        unflushed = f"a new file beside {path} cannot be flushed ({e.strerror or e})"
+        unflushed = f"a new file beside {path} cannot be given the state's mode ({e.strerror or e})"
+    else:
+        try:
+            os.fsync(fd)
+        except OSError as e:
+            unflushed = f"a new file beside {path} cannot be flushed ({e.strerror or e})"
     finally:
         os.close(fd)
     try:
@@ -456,7 +468,10 @@ class _TaskLock:
             # or a dispatcher's preflight (GPT on 1d5ac28, F3). Never through a link (GPT on a723774, F4: O_CREAT
             # through a dangling symbolic link created its target): O_NOFOLLOW where the platform has it, and an lstat
             # first everywhere, which is the only check on Windows (no O_NOFOLLOW there), refusing a symbolic link or
-            # any reparse point. On Windows a link made between that lstat and the open is still followed.
+            # any reparse point. On Windows a link made between that lstat and the open is still followed: a known limit
+            # (owner decision, 2026-12-08; a follow-up opens the lock with FILE_FLAG_OPEN_REPARSE_POINT and checks the
+            # handle). The Grok dispatch host takes this lock in its preflight on Windows too, then refuses at its
+            # ledger lock (fcntl.flock, hosts/grok/dispatch.py _flocked) before the supervisor runs.
             try:
                 st = os.lstat(self.path)
             except FileNotFoundError:
@@ -717,15 +732,26 @@ def _run_locked(args, cmd: list[str]) -> int:
 
 
 def package_path(state: Path, status: str) -> Path:
-    """Where the escalation package goes without --escalation-out: beside the state, named for its stem and status."""
-    return state.with_name(f"{state.stem}.{status}.json")
+    """Where the escalation package goes without --escalation-out: beside the state, named for its stem and status.
+    A name over NAME_MAX bytes keeps as much of the stem as fits and adds 16 hex of the stem's sha256, so it stays
+    deterministic, distinct per state and within the limit (GPT on 26570ad, 6: a 249-byte state name, whose lock fits,
+    gave a 257-byte report name, and the report failed after the task had run)."""
+    name = f"{state.stem}.{status}.json"
+    if len(os.fsencode(name)) <= NAME_MAX:
+        return state.with_name(name)
+    tail = f"~{hashlib.sha256(os.fsencode(state.stem)).hexdigest()[:16]}.{status}.json"
+    stem = state.stem
+    while stem and len(os.fsencode(stem + tail)) > NAME_MAX:
+        stem = stem[:-1]
+    return state.with_name(stem + tail)
 
 
 def supervisor_paths(state: Path) -> list[Path]:
     """The fixed paths the supervisor creates or replaces for this state: the state, its lock and the default
-    escalation packages (status "blocked" or "needs-human"). Its other files are new siblings named SIBLING_PREFIX +
-    16 hex + SIBLING_SUFFIX in the state's directory, created exclusively. For a dispatcher that must keep its own
-    files apart from these (hosts/grok/dispatch.py supervisor_problem; GPT on a723774, F2)."""
+    escalation packages (status "blocked" or "needs-human", named by package_path). Its other files are new siblings
+    named SIBLING_PREFIX + SIBLING_HEX hex digits + SIBLING_SUFFIX in the state's directory, created exclusively.
+    For a dispatcher that must keep its own files apart from these (hosts/grok/dispatch.py supervisor_problem; GPT
+    on a723774, F2)."""
     return [state, _TaskLock(state).path, package_path(state, "blocked"), package_path(state, "needs-human")]
 
 

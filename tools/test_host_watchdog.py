@@ -1111,5 +1111,49 @@ class SupervisorPreflight(unittest.TestCase):
             self.assertEqual(wd._TaskLock(s).acquire(), wd._TaskLock.FAILED)
 
 
+    @unittest.skipIf(__import__("os").name == "nt", "POSIX modes")
+    def test_state_write_problem_narrows_its_sibling_as_save_state_does(self):
+        # GPT on 26570ad, 4: a 0400 state needs fchmod on the new sibling (the save keeps the mode); where fchmod is
+        # denied the preflight passed and the real save failed, after the dispatch had reserved the decision
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            wd.save_state(s, self.STATE)
+            os.chmod(s, 0o400)
+
+            def deny(fd, mode):
+                raise PermissionError(1, "Operation not permitted")
+            with patch.object(wd.os, "fchmod", deny):
+                problem = wd.state_write_problem(s)
+                with self.assertRaises(OSError):
+                    wd.save_state(s, self.STATE)
+            self.assertIsNotNone(problem)
+            self.assertIn("mode", problem)
+            self.assertIsNone(wd.state_write_problem(s))  # control: the same file, fchmod allowed
+            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["state.json"])  # no sibling left
+
+    @unittest.skipIf(__import__("os").name == "nt", "Windows limits the whole path, not one name")
+    def test_the_default_report_of_a_long_state_name_is_published(self):
+        # GPT on 26570ad, 6: a 249-byte state name (its lock is 254 bytes) gave a 257-byte default report name, and the
+        # report failed with ENAMETOOLONG after the task had run
+        import os
+        fail = [sys.executable, "-c", "import sys; sys.exit(1)"]
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / ("s" * 244 + ".json")
+            for status, extra in (("blocked", ()), ("needs-human", ("--human-requested",))):
+                with self.subTest(status):
+                    if s.exists():
+                        s.unlink()
+                    r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", *extra, cmd=fail)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    out = wd.package_path(s, status)
+                    self.assertLessEqual(len(os.fsencode(out.name)), 255)
+                    self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["status"], status)
+                    self.assertIn(out, wd.supervisor_paths(s))
+                    self.assertEqual(wd.package_path(s, status), out)  # deterministic
+            short = Path(td) / "state.json"  # a name that fits keeps its plain form
+            self.assertEqual(wd.package_path(short, "blocked").name, "state.blocked.json")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
