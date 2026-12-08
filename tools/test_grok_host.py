@@ -2695,6 +2695,38 @@ class OwnerDecisions46fa979(BreakTest46fa979):
         mjs = (GROK.parents[0] / "claude-code" / "route.mjs").read_text(encoding="utf-8")
         self.assertIn(f"fail('{message}')", mjs)  # the Claude Code host says the same
 
+    def test_o4b_the_watchdogs_other_pre_launch_refusals_are_checked_before_the_reservation(self):
+        # GPT on 8a875d0 (F1): --timeout 0, and a spent repair allowance with no repair pending, reached the reservation
+        # and the issued authorization before the watchdog refused
+        D = _load(DISPATCH, "grok_dispatch_gpt_8a8_o4b")
+        spent = {"task_id": "grok-dispatch-general-task", "attempts": 1, "repairs_used": 1,
+                 "history": [{"outcome": "failed", "ts": 1.0, "elapsed_s": 1.0, "log_tail": "", "failing_tests": [],
+                              "diff_hash": "a", "error": "failed"}]}
+        cases = {"--timeout 0": (["--timeout", "0"], None, "--timeout must be > 0"),
+                 "--timeout -5": (["--timeout", "-5"], None, "--timeout must be > 0"),
+                 "repair allowance spent": ([], spent, "repair allowance for general-task")}
+        for label, (extra, state, expect) in cases.items():
+            with self.subTest(label):
+                brief = self.own_brief(f"o4b-{abs(hash(label))}")
+                h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
+                st = self.dir / "st"
+                st.mkdir(exist_ok=True)
+                sf = st / "watchdog-state.json"
+                if state is not None:
+                    sf.write_text(json.dumps(state))
+                try:
+                    t, rc, out = self.run_parent(D, self.dispatch_args(brief) + extra)
+                finally:
+                    sf.unlink(missing_ok=True)
+                self.assertFalse(t.is_alive())
+                self.assertEqual(rc, 3, out)
+                self.assertIn("REFUSED: ", out)
+                self.assertIn(expect, out)
+                self.assertNotIn("Dispatching", out)
+                self.assertNotIn(h, self.ledger.read_text() if self.ledger.exists() else "")
+                self.assertEqual(list(st.glob("dispatch-*")), [])
+        self.assertEqual(self.mock.requests(), [])
+
     # end of OwnerDecisions46fa979
 
 

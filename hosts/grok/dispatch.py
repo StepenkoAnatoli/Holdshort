@@ -465,13 +465,28 @@ def _reserve(path: Path, h: str) -> bool:
 WATCHDOG_STATE = "watchdog-state.json"
 
 
-def supervisor_problem(state_dir: Path, task_id: str):
+WATCHDOG_FILE = str(HERE.parents[1] / "tools" / "host_watchdog.py")
+NEEDS[WATCHDOG_FILE] = {
+    "_TaskLock": ("a class", lambda v: isinstance(v, type)),
+    "load_state": ("a synchronous function of (path, task_id)", _accepts(None, None)),
+    "timeout_problem": ("a synchronous function of (timeout)", _accepts(None)),
+    "repair_exhausted": ("a synchronous function of (state, allowance)", _accepts(None, None)),
+    "REPAIR_ALLOWANCE_DEFAULT": ("an int", lambda v: type(v) is int and v >= 0),
+}
+
+
+def supervisor_problem(state_dir: Path, task_id: str, timeout):
     """Why the supervisor (tools/host_watchdog.py) would not start the child for this task in this state directory,
     or None. Checked before the decision is reserved, with the watchdog's own lock and state validation, so that a
     busy lock (another dispatch on the same --state-dir), a directory it cannot write, a state of another task, a
     stopped task or an interrupted attempt refuses with exit 3 and starts no process (break test of 46fa979, H4: the
     watchdog's own exit 3 came after the reservation and the issued authorization, under the code that means
-    "refused, no process started"). The lock is released before the reservation: a dispatch that takes it in between
+    "refused, no process started"). The watchdog's other refusals before it launches are covered too (GPT on
+    8a875d0), through its own predicates: a --timeout that is not a finite positive number (timeout_problem) and a
+    spent repair allowance with no repair pending (repair_exhausted, at the default allowance route.supervise
+    uses). Its remaining ones cannot arise from what route.supervise passes: an empty --task-id (always
+    "grok-dispatch-<task>"), --allowance, call or cash limits, gate/non-goal/high-risk flags (none passed), no
+    command (always the child). The lock is released before the reservation: a dispatch that takes it in between
     still makes this one's watchdog stop, after the reservation. That race remains, as #187's supervisor_problem()
     states for the same check."""
     if os.path.lexists(state_dir) and not state_dir.is_dir():
@@ -479,9 +494,12 @@ def supervisor_problem(state_dir: Path, task_id: str):
     tools = str(HERE.parents[1] / "tools")
     sys.path.insert(0, tools)  # the watchdog imports its sibling modules from its own directory, as when it runs
     try:
-        wd = _load("host_watchdog", str(Path(tools) / "host_watchdog.py"))
+        wd = _load("host_watchdog", WATCHDOG_FILE)
     finally:
         sys.path.remove(tools)
+    prob = wd.timeout_problem(timeout)
+    if prob:
+        return f"{prob} (got --timeout {timeout}); the supervisor would refuse to run the child"
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         probe = state_dir / f".dispatch-write-check-{secrets.token_hex(8)}"
@@ -505,6 +523,9 @@ def supervisor_problem(state_dir: Path, task_id: str):
                 "use a new --state-dir")
     if "in_flight" in state:
         return f"an earlier attempt for {task_id} in {state_dir} was interrupted; reconcile it or use a new --state-dir"
+    if wd.repair_exhausted(state, wd.REPAIR_ALLOWANCE_DEFAULT):
+        return (f"the supervisor's repair allowance for {task_id} in {state_dir} is spent (R01/R02/R03); "
+                "use a new --state-dir")
     return None
 
 
@@ -788,7 +809,7 @@ def main(argv=None) -> int:
     try:
         brief, dec, why = verify(args)
         if why is None:
-            why = supervisor_problem(args.state_dir, dec["task-id"])
+            why = supervisor_problem(args.state_dir, dec["task-id"], args.timeout)
         if why is None and not _reserve(args.ledger, dec["decision-sha256"]):
             why = f"decision {dec['decision-sha256']} was already used (replay refused)"
         if why is None:  # after the reservation: a failure here refuses and the hash stays used

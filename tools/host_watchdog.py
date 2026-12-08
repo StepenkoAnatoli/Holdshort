@@ -142,6 +142,23 @@ def _nonnegative_finite(value: Any) -> bool:
         return False
 
 
+def timeout_problem(timeout: Any) -> str | None:
+    """The --timeout refusal: a duration that is not a finite, positive number. Shared with dispatchers that check
+    before they commit to a run (hosts/grok/dispatch.py supervisor_problem)."""
+    try:
+        ok = math.isfinite(timeout) and timeout > 0
+    except TypeError:
+        ok = False
+    return None if ok else "--timeout must be > 0"
+
+
+def repair_exhausted(state: dict, allowance: int) -> bool:
+    """True when the last attempt failed and no repair is left or pending: the supervisor then stops without
+    launching. Shared with dispatchers that check before they commit to a run."""
+    return (bool(state.get("history")) and state["history"][-1].get("outcome") == "failed"
+            and state["repairs_used"] >= allowance and not state.get("repair_pending", False))
+
+
 def _validate_state(doc: Any, task_id: str) -> None:
     """Validate persisted authority before it can authorize another command.
 
@@ -381,7 +398,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.task_id.strip():
         safe_print("host_watchdog: FAIL-CLOSED — --task-id must be nonempty", file=sys.stderr)
         return 3
-    if not math.isfinite(args.timeout) or args.timeout <= 0:
+    if timeout_problem(args.timeout):
         safe_print("host_watchdog: FAIL-CLOSED — --timeout must be > 0", file=sys.stderr)
         return 3
     if args.allowance not in (0, REPAIR_ALLOWANCE_DEFAULT):
@@ -455,9 +472,8 @@ def _run_locked(args, cmd: list[str]) -> int:
 
     # A repair grant is consumed once. Repeated invocations after a terminal
     # failure cannot launch another command under the original allowance.
-    if state.get("history") and state["history"][-1].get("outcome") == "failed":
-        if state["repairs_used"] >= args.allowance and not state.get("repair_pending", False):
-            return _escalate(args, state, "repair allowance exhausted (R01/R02/R03)")
+    if repair_exhausted(state, args.allowance):
+        return _escalate(args, state, "repair allowance exhausted (R01/R02/R03)")
     if state.get("repair_pending"):
         state["repair_pending"] = False
         save_state(args.state, state)
