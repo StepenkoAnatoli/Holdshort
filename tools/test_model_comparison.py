@@ -1345,16 +1345,18 @@ class RunnerReview(Temp):
         with self.assertRaises(rn.RunRefused):
             rn.guard_private_dir(home / "priv", {"GIT_DIR": str(bare)})
 
-    def _work_tree_only_git_dir_names(self, raw: bytes) -> tuple[Path, Path]:
-        """tmp/<raw>/home with a priv directory, and a bare repository whose core.worktree is that home: only
+    def _work_tree_only_git_dir_names(self, raw: bytes, home_name: str = "home") -> tuple[Path, Path]:
+        """tmp/<raw>/<home_name> with a priv directory, and a bare repository whose core.worktree is that home: only
         GIT_DIR makes it a work tree, so the guard has to ask git (`rev-parse --show-toplevel`)."""
         if shutil.which("git") is None:
             self.skipTest("git is not installed")
         try:
-            home = self.tmp / os.fsdecode(raw) / "home"
+            home = self.tmp / os.fsdecode(raw) / home_name
             (home / "priv").mkdir(parents=True)
         except (UnicodeError, OSError) as e:  # APFS refuses bytes that are not UTF-8; Windows cannot name them
             self.skipTest(f"this platform cannot name a directory {raw!r} ({e!r})")
+        if home_name not in os.listdir(home.parent):  # Windows drops a trailing space or dot from a name
+            self.skipTest(f"this platform does not keep the name {home_name!r} as given")
         bare = self.tmp / "dotfiles.git"
         clean = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
         import subprocess
@@ -1387,6 +1389,16 @@ class RunnerReview(Temp):
         r = subprocess.run([sys.executable, "-c", child, str(TOOLS), str(home / "priv"), str(bare)],
                            capture_output=True, timeout=120, env=env)
         self.assertEqual((r.returncode, r.stdout.strip()), (0, b"refused"), r.stderr)
+
+    # git ends the work tree's path with "\n" alone. _git_toplevel stripped it, which also removed the whitespace the
+    # directory's own name ends in, after text mode had turned a "\r" in it into "\n": a work tree named "home "
+    # read as "home", which does not contain "home /priv", so the private directory inside it was allowed.
+    def test_a_git_dir_work_tree_whose_name_ends_in_whitespace_refuses(self):
+        for n, home_name in enumerate(("home ", "home\t", "home\r")):
+            with self.subTest(home=home_name):
+                home, bare = self._work_tree_only_git_dir_names(f"edge{n}".encode("ascii"), home_name)
+                with self.assertRaises(rn.RunRefused):
+                    rn.guard_private_dir(home / "priv", {"GIT_DIR": str(bare)})
 
     def test_a_deleted_run_dir_rerun_is_charged_again(self):
         fx = self.openai_only()

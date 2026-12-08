@@ -12,6 +12,7 @@
   S11. cleanup reads a merged branch whose name is not UTF-8 (any locale)
   S12. spawn and cleanup work on a non-ASCII repo, subject and branch in an ASCII locale (a C-locale
        child); uncommitted work under a non-ASCII name still fails closed there
+  S13. cleanup does not take another merged branch whose name only strips or splits to the worker's for it
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -290,6 +291,27 @@ class SpawnWorker(unittest.TestCase):
         self.assertIn(b"uncommitted content", r.stderr)
         self.assertNotIn(b"Traceback", r.stderr)
         self.assertTrue(Path(rec["path"]).is_dir(), "the uncommitted work must survive the refusal")
+
+    # S13 ---------------------------------------------------------------------
+    # cleanup read `git branch --merged` with b.strip().lstrip("*+ ") over str.splitlines(). A ref name may end in a
+    # character str.strip() removes (U+00A0, a no-break space) or hold one splitlines() breaks at (U+2028); git
+    # refuses only ASCII spaces and control characters in a ref name. Another, merged branch named so then read as
+    # the worker's: cleanup took the worker's unmerged branch for merged, `git branch -d` refused to delete it, and
+    # cleanup failed closed after the worktree was gone, leaving the registry naming a removed checkout.
+    def test_s13_another_merged_branch_is_not_read_as_the_workers(self):
+        for n, (before, after) in enumerate(((b"", b"\xc2\xa0"), (b"x\xe2\x80\xa8", b""))):
+            with self.subTest(decoy=before + b"<branch>" + after):
+                task_id = f"a3f9c1d{n}"
+                rec = self._spawn(task_id=task_id)
+                (Path(rec["path"]) / "out.txt").write_text("unmerged work\n")
+                _git(Path(rec["path"]), "add", "out.txt", env=self.env)
+                _git(Path(rec["path"]), "commit", "-qm", "work", env=self.env)
+                _git(self.repo, "branch", os.fsdecode(before + rec["branch"].encode("ascii") + after), env=self.env)
+                done = sw.cleanup(self.repo, self.reg, task_id, allow_unmerged=True, env=self.env)
+                self.assertEqual((done["abandoned"], done["branch_deleted"]), (True, False), done)
+                self.assertNotIn(task_id, json.loads(self.reg.read_text())["workers"])
+                kept = _git(self.repo, "rev-parse", "--verify", "-q", rec["branch"], env=self.env)
+                self.assertTrue(kept.stdout.strip(), "the abandoned worker's branch is kept")
 
 
 if __name__ == "__main__":

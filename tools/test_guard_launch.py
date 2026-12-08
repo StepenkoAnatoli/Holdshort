@@ -10,6 +10,9 @@
   G7. task-id without branch (or garbage id) is REFUSED, not half-checked
   G10. a repository under a directory whose name is not UTF-8 is judged, not crashed on (any locale)
   G11. a repository under a non-ASCII directory is judged in an ASCII locale (a C-locale child)
+  G12. a repository, worktree and git directory whose names begin or end in whitespace are judged
+  G13. a repository under a directory whose name holds a line separator (CR, U+2028) is judged
+  G14. a worktree on a branch that only strips to the worker's branch is REFUSED
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -68,6 +71,20 @@ def _git(cwd: Path, *args: str, env: dict):
 
 # An ASCII locale with Python's UTF-8 fallbacks off, for a child process.
 C_LOCALE = {"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+
+
+def _as_given(parent: Path, name: str) -> None:
+    """A skip where the OS does not keep a directory `name` exactly as given: Windows drops a trailing space or dot
+    from a name, and refuses control characters such as "\\r"."""
+    probe = parent / name
+    try:
+        probe.mkdir()
+        kept = name in os.listdir(parent)
+        probe.rmdir()
+    except (UnicodeError, OSError) as e:
+        raise unittest.SkipTest(f"this platform cannot name a directory {name!r} ({e!r})")
+    if not kept:
+        raise unittest.SkipTest(f"this platform does not keep the name {name!r} as given")
 
 
 class GuardLaunch(unittest.TestCase):
@@ -188,15 +205,21 @@ class GuardLaunch(unittest.TestCase):
         self.assertEqual(none.returncode, 0, none.stdout + none.stderr)
         self.assertIn("guard_launch: ALLOWED \\u2014 isolation 'none' launches in place by design", none.stdout)
 
-    def _judge_under(self, raw: bytes, env: dict) -> None:
-        """A repo and its task worktree under tmp/<raw>: the worktree is ALLOWED, the main checkout REFUSED."""
+    def _judge_under(self, raw: bytes, env: dict, repo_name: str = "repo", wt_name: str = "wt",
+                     git_dir: str = "") -> None:
+        """A repo and its task worktree under tmp/<raw>: the worktree is ALLOWED, the main checkout REFUSED. With
+        `git_dir`, the repository's git directory is tmp/<raw>/<git_dir> (`init --separate-git-dir`)."""
         try:
             parent = self.tmp / os.fsdecode(raw)
             parent.mkdir()
         except (UnicodeError, OSError) as e:  # APFS refuses bytes that are not UTF-8; Windows cannot name them
             self.skipTest(f"this platform cannot name a directory {raw!r} ({e!r})")
-        repo, wt = parent / "repo", parent / "wt"
-        _git(parent, "init", "-q", "-b", "main", str(repo), env=self.env)
+        for name in (repo_name, wt_name, git_dir):
+            if name:
+                _as_given(parent, name)
+        repo, wt = parent / repo_name, parent / wt_name
+        separate = ["--separate-git-dir", str(parent / git_dir)] if git_dir else []
+        _git(parent, "init", "-q", "-b", "main", *separate, str(repo), env=self.env)
         _git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "seed",
              env=self.env)
         _git(repo, "worktree", "add", "-b", BRANCH, str(wt), "main", env=self.env)
@@ -230,6 +253,38 @@ class GuardLaunch(unittest.TestCase):
         env = dict(self.env, **C_LOCALE)
         env.pop("PYTHONIOENCODING", None)
         self._judge_under("r\u00e9po".encode("utf-8"), env)
+
+    # G12 ---------------------------------------------------------------------
+    # git ends each path it prints with "\n" alone, and guard_launch stripped every one it read, which also removed
+    # whitespace that is part of the name. The main checkout of a repository in "repo " read as "repo", which is not
+    # the launch directory, so it was refused as a foreign checkout, not as the main one; and with its git directory
+    # in "repo.git " (`init --separate-git-dir`), the repository's own linked worktree read as foreign and was
+    # REFUSED, so `guard_launch ... && launch-agent-here` never launched the worker.
+    def test_g12_names_that_begin_or_end_in_whitespace_are_judged(self):
+        self._judge_under(b"edge", self.env, repo_name="repo ", wt_name=" wt ")
+        self._judge_under(b"edge-git-dir", self.env, repo_name="repo ", wt_name=" wt ", git_dir="repo.git ")
+
+    # G13 ---------------------------------------------------------------------
+    # guard_launch read git's output in text mode, which turns a "\r" into "\n", and split `worktree list` with
+    # str.splitlines(), which also splits at "\u2028" (and "\x85", "\x0b", ...): under a directory whose name holds
+    # one of these, the entry of the repository's own linked worktree was split mid-path, so the worktree was "not
+    # in this repo's worktree list" and REFUSED.
+    def test_g13_a_path_that_holds_a_line_separator_is_judged(self):
+        for raw in (b"line\rsep", "line\u2028sep".encode("utf-8")):
+            with self.subTest(raw=raw):
+                self._judge_under(raw, self.env)
+
+    # G14 ---------------------------------------------------------------------
+    # `branch --show-current` was stripped too, and str.strip() removes characters a ref name may end in, such as a
+    # no-break space (U+00A0: git refuses only ASCII spaces and control characters in a ref name). A worktree on
+    # "<the worker's branch><U+00A0>", another branch, read as the worker's branch and was ALLOWED.
+    def test_g14_a_worktree_on_a_branch_that_strips_to_the_workers_is_refused(self):
+        other = self.tmp / "wt-other"
+        subprocess.run(["git", "worktree", "add", "-b", os.fsdecode(BRANCH.encode("ascii") + b"\xc2\xa0"),
+                        str(other), "main"], cwd=self.repo, env=self.env, capture_output=True, check=True)
+        r = self._run(*self._base(other), "--task-id", TASK, "--branch", BRANCH)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("right worktree area, wrong task", r.stderr)
 
 
 if __name__ == "__main__":

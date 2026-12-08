@@ -7,6 +7,7 @@
   D4. the injected Brief stays out of the branch (merges never conflict on it)
   D6. the lifecycle proves under a directory whose name is not UTF-8 (any locale)
   D7. --keep under a non-ASCII directory proves in an ASCII locale (a C-locale child)
+  D8. the lifecycle proves under a directory whose name holds a line separator (CR, U+2028)
 Run as part of the regression gate (tools/run_regression.py). All fixtures are
 throwaway repos under temp dirs with isolated git config; no network, no models.
 """
@@ -184,6 +185,19 @@ class HostDryRun(unittest.TestCase):
             ledger = [json.loads(ln) for ln in
                       (keep / "outcome-ledger.jsonl").read_text(encoding="utf-8").splitlines()]
             self.assertEqual([e["outcome"] for e in ledger], ["accepted", "accepted"])
+
+    # D8 ----------------------------------------------------------------------
+    # P3 and P5 read `git worktree list` in text mode, which turns a "\r" in a path into "\n", and split it with
+    # str.splitlines(), which also splits at "\u2028" (and "\x85", "\x0b", ...): under a directory whose name holds
+    # one of these, each worktree's entry was split mid-path, so P3 failed on a lifecycle that held (and P5, which
+    # asks that no entry survive cleanup, could not have seen one that did).
+    def test_d8_proves_under_a_directory_whose_name_holds_a_line_separator(self):
+        for raw in (b"line\rsep", "line\u2028sep".encode("utf-8")):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                env = _isolated_env(tmp)
+                report = hd.run(_named(tmp, raw), env)
+                self.assertEqual(len(report["proofs"]), 5, report)
 
 
 if __name__ == "__main__":

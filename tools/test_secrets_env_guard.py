@@ -14,6 +14,7 @@ Verifies the exact invariants the secrets scan relies on:
       explicitly negated `!.env.example`
   N1-N3. a tracked file is scanned whatever bytes its name is, and the hit
       report prints on an ASCII console and on a strict UTF-8 one
+  N4. a tracked file whose whole name is whitespace is scanned
 Run as part of the regression gate (folded into tools/run_regression.py).
 """
 from __future__ import annotations
@@ -309,6 +310,19 @@ class TrackedNames(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn(b" hit(s) \xe2\x80\x94 DO NOT COMMIT; remove the credential:\n", out)
         self.assertIn(b"  k\\udce9y.txt:1: anthropic-key: ", out)
+
+    # `ls-files -z` ends each name with NUL alone. tracked_files kept a record only `if f.strip()`, which also dropped
+    # a name made only of whitespace (" ", "\t"): such a file was never scanned, and a committed key in it passed the
+    # gate (fail-open).
+    def test_n4_a_tracked_name_that_is_only_whitespace_is_scanned(self):
+        for raw_name in (b" ", b"\t"):
+            with self.subTest(name=raw_name), tempfile.TemporaryDirectory() as td:
+                root, name = self._repo_tracking(td, raw_name)
+                if name not in os.listdir(root):  # Windows drops a trailing space from a name
+                    self.skipTest(f"this platform does not keep the name {name!r} as given")
+                with mock.patch.object(cs, "ROOT", root):
+                    hits = cs.scan()
+                self.assertTrue(any(h.startswith(f"{name}:1: anthropic-key: ") for h in hits), hits)
 
 
 if __name__ == "__main__":

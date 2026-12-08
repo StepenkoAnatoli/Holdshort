@@ -53,10 +53,14 @@ def tracked_mode(root: Path) -> str | None:
 
 
 def local_config_value(key: str, root: Path) -> str | None:
-    """Repo-local config only (a global value must never count as wiring)."""
-    out = subprocess.run(["git", "config", "--local", "--get", key],
-                         cwd=root, capture_output=True, **PATH_TEXT)
-    return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else None
+    """Repo-local config only (a global value must never count as wiring).
+
+    The value is read as the bytes git holds, and only git's "\\n" after it is removed. .strip() also removed the
+    whitespace a value may end in, so a core.hooksPath of ".githooks " (a directory with no hooks in it: git runs no
+    gate) read as ".githooks" and passed; text mode turned a "\\r" in it into "\\n", with the same result."""
+    out = subprocess.run(["git", "config", "--local", "--get", key], cwd=root, capture_output=True)
+    value = (out.stdout[:-1] if out.stdout.endswith(b"\n") else out.stdout).decode(**PATH_TEXT)
+    return value if out.returncode == 0 and value else None
 
 
 def wiring_problems_for(root: Path, ci: bool = False) -> list[str]:

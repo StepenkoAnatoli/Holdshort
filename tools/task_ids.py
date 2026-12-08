@@ -86,6 +86,32 @@ class ScopeUnreachable(RuntimeError):
 GIT_PATH_TEXT = {"encoding": sys.getfilesystemencoding(), "errors": "surrogateescape"}
 
 
+# git's output is split on git's own terminators, as raw bytes, before any name is decoded. Text mode turned a "\r"
+# inside a path into "\n"; str.splitlines() also split at "\x0b", "\x0c", "\x1c"-"\x1e", "\x85", "\u2028" and
+# "\u2029"; and .strip() removed the whitespace a name may begin or end with ("repo ", " notes.md"). A path or ref
+# may hold any of these, so each changed the name it was compared with. git ends a line with "\n" alone, on Windows
+# too (it sets its standard streams to binary mode).
+def git_path(out: bytes) -> str:
+    """The one path or ref git printed on a line of its own (`rev-parse --show-toplevel`): its "\\n" removed."""
+    return (out[:-1] if out.endswith(b"\n") else out).decode(**GIT_PATH_TEXT)
+
+
+def git_lines(out: bytes) -> list[str]:
+    """Each "\\n"-terminated line of git's output (`worktree list --porcelain`), decoded as a path."""
+    return [line.decode(**GIT_PATH_TEXT) for line in out.split(b"\n")]
+
+
+def git_records(out: bytes) -> list[str]:
+    """Each NUL-terminated record of git's `-z` output, decoded as a path; only empty records are dropped."""
+    return [record.decode(**GIT_PATH_TEXT) for record in out.split(b"\0") if record]
+
+
+def git_branch_names(out: bytes) -> list[str]:
+    """The branch names `git branch` lists: each line is a two-column marker ("* " the current branch, "+ " one
+    checked out in another worktree, "  " any other) followed by the name."""
+    return [line[2:].decode(**GIT_PATH_TEXT) for line in out.split(b"\n") if line]
+
+
 def collect_taken(repo_root: Path, registry_ids: set[str] | None = None,
                   ledger_ids: set[str] | None = None) -> set[str]:
     """Task ids already in use: registry + ledger + live worktrees/branches.
@@ -97,20 +123,20 @@ def collect_taken(repo_root: Path, registry_ids: set[str] | None = None,
     taken: set[str] = set(registry_ids or set()) | set(ledger_ids or set())
     try:
         wt = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=repo_root,
-                            capture_output=True, timeout=60, **GIT_PATH_TEXT)
+                            capture_output=True, timeout=60)
         if wt.returncode != 0:
-            raise ScopeUnreachable(f"git worktree list failed: {wt.stderr.strip()}")
-        for line in wt.stdout.splitlines():
+            raise ScopeUnreachable(f"git worktree list failed: {wt.stderr.decode(**GIT_PATH_TEXT).strip()}")
+        for line in git_lines(wt.stdout):
             if line.startswith("worktree "):
-                name = Path(line.split(None, 1)[1]).name
+                name = Path(line[len("worktree "):]).name
                 if valid(name):
                     taken.add(name)
         br = subprocess.run(["git", "branch", "--list", "sr/*/*"], cwd=repo_root,
-                            capture_output=True, timeout=60, **GIT_PATH_TEXT)
+                            capture_output=True, timeout=60)
         if br.returncode != 0:
-            raise ScopeUnreachable(f"git branch --list failed: {br.stderr.strip()}")
-        for line in br.stdout.splitlines():
-            parts = line.strip().lstrip("* ").split("/")
+            raise ScopeUnreachable(f"git branch --list failed: {br.stderr.decode(**GIT_PATH_TEXT).strip()}")
+        for name in git_branch_names(br.stdout):
+            parts = name.split("/")
             if len(parts) >= 3 and parts[0] == "sr" and valid(parts[1]):
                 taken.add(parts[1])
     except OSError as e:

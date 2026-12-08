@@ -14,7 +14,9 @@ Pins the contract that makes "fresh clone enforces by default" true:
      `python`), and refuses the commit — rather than passing it — when no
      interpreter is present at all,
   7. a global core.hooksPath, or a clone path, whose bytes are not UTF-8 is
-     reported, not crashed on (git's output is read as the OS names paths).
+     reported, not crashed on (git's output is read as the OS names paths),
+  8. an effective core.hooksPath that only strips to ".githooks" (".githooks ")
+     is refused: git looks for hooks in that other directory.
 
 Run as part of the regression gate (tools/run_regression.py). Uses a throwaway
 git clone + isolated env so the developer's own repo/global config is never
@@ -258,6 +260,33 @@ class OnboardingPath(unittest.TestCase):
             self.assertIn(str(hook), err.getvalue(), "bash names the hook by the same path the tool holds")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    # git ends the value it prints with "\n" alone. install_hooks stripped the effective core.hooksPath, which also
+    # removed the whitespace it ends in, after text mode had turned a "\r" in it into "\n": with ".githooks " in
+    # effect (here from the environment's command-line config, which outranks the repo-local value just set) it
+    # claimed the gate was wired, while git looks for hooks in ".githooks " and runs no gate at all.
+    def test_an_effective_hooks_path_that_only_strips_to_githooks_is_refused(self):
+        c = _fresh_clone(self.bare)
+        try:
+            ih = _load_module()
+            orig = ih.REPO_ROOT
+            ih.REPO_ROOT = c["dst"]
+            ih.HOOK = c["dst"] / ".githooks" / "pre-commit"
+            try:
+                for value in (".githooks ", ".githooks\t", ".githooks\r"):
+                    with self.subTest(value=value):
+                        err = io.StringIO()
+                        override = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath",
+                                    "GIT_CONFIG_VALUE_0": value}
+                        with mock.patch.dict(os.environ, override), redirect_stderr(err):
+                            rc = ih.main()
+                        self.assertEqual(rc, 1, err.getvalue())
+                        self.assertIn(f"install_hooks: effective hooksPath is {value!r}, not .githooks",
+                                      err.getvalue())
+            finally:
+                ih.REPO_ROOT, ih.HOOK = orig, ih.HOOK
+        finally:
+            shutil.rmtree(c["tmp"], ignore_errors=True)
 
 
 class SetupMachineSafety(unittest.TestCase):

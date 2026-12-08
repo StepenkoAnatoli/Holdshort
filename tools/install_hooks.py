@@ -33,13 +33,14 @@ HOOK = REPO_ROOT / ".githooks" / "pre-commit"
 PATH_TEXT = {"encoding": sys.getfilesystemencoding(), "errors": "surrogateescape"}
 
 
-def git(args: list[str], cwd: Path = None) -> subprocess.CompletedProcess:
+def git(args: list[str], cwd: Path = None, raw: bool = False) -> subprocess.CompletedProcess:
     # cwd resolves the CURRENT module-level REPO_ROOT at call time: tests
     # repoint REPO_ROOT at a throwaway clone, and wiring must happen THERE,
     # not in the dev repo a def-time default would keep touching. env is
     # inherited so GIT_CONFIG_GLOBAL/SYSTEM isolation in tests propagates.
+    # raw: git's output as bytes, for a value that is compared exactly.
     return subprocess.run(["git", *args], cwd=cwd or REPO_ROOT, capture_output=True,
-                          env=os.environ, **PATH_TEXT)
+                          env=os.environ, **({} if raw else PATH_TEXT))
 
 
 def _say(text: str = "", **kw) -> None:
@@ -72,7 +73,11 @@ def main() -> int:
         print(f"install_hooks: could not set local core.hooksPath: {r.stderr}", file=sys.stderr)
         return 1
 
-    configured = git(["config", "core.hooksPath"]).stdout.strip()
+    # The effective value as the bytes git holds, with only git's "\n" after it removed. .strip() also removed the
+    # whitespace a value may end in, so ".githooks " (a directory with no hooks in it: git runs no gate) was claimed
+    # as wired; text mode turned a "\r" in it into "\n", with the same result.
+    out = git(["config", "core.hooksPath"], raw=True).stdout
+    configured = (out[:-1] if out.endswith(b"\n") else out).decode(**PATH_TEXT)
     if configured.replace("\\", "/").rstrip("/") != ".githooks":
         print(f"install_hooks: effective hooksPath is {configured!r}, not .githooks — "
               "refusing to claim success", file=sys.stderr)

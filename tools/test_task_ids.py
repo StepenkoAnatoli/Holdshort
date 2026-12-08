@@ -9,6 +9,8 @@
   T6. CLI: --validate / --branch / --mint contracts
   T7. collect_taken reads a worktree path and a branch whose bytes are not UTF-8 (any locale)
   T8. collect_taken and --mint read a non-ASCII path and branch in an ASCII locale (a C-locale child)
+  T9. collect_taken reads a worktree path that holds a line separator (CR, U+2028)
+  T10. collect_taken reads a branch checked out in another worktree (git marks it "+ ")
 Run as part of the regression gate (tools/run_regression.py).
 """
 from __future__ import annotations
@@ -216,6 +218,33 @@ class TaskIds(unittest.TestCase):
                                   capture_output=True, timeout=60, env=_c_locale(env))
             self.assertEqual(mint.returncode, 0, mint.stdout + mint.stderr)
             self.assertTrue(ti.valid(mint.stdout.decode("ascii").strip()), mint.stdout)
+
+    # T9 ----------------------------------------------------------------------
+    # `worktree list` was read in text mode, which turns a "\r" in a path into "\n", and split with
+    # str.splitlines(), which also splits at "\u2028" (and "\x85", "\x0b", ...): the entry of a worktree under a
+    # directory whose name holds one of these was split mid-path, so its id was not seen as taken (here a detached
+    # worktree, which no branch names) and could be minted again.
+    def test_t9_collect_taken_reads_a_worktree_path_that_holds_a_line_separator(self):
+        for raw in (b"line\rsep", "line\u2028sep".encode("utf-8")):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                env = _isolated_env(tmp)
+                parent = _named(tmp, raw)
+                repo = _repo_with_live_ids(parent, env, b"sr/b4e0/work")
+                _git(repo, "worktree", "add", "--detach", str(parent / ".sr-worktrees" / "c5d1"), env=env)
+                self.assertIn("c5d1", ti.collect_taken(repo, set(), set()))
+
+    # T10 ---------------------------------------------------------------------
+    # `git branch` marks a branch checked out in another worktree with "+ ", and the branch list was read with
+    # line.strip().lstrip("* "), which kept the "+": such a branch (every live worker's) never read as sr/<id>/...,
+    # so its id counted as taken only when a worktree directory happened to be named by it.
+    def test_t10_collect_taken_reads_a_branch_checked_out_in_another_worktree(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env = _isolated_env(tmp)
+            repo = _repo_with_live_ids(tmp, env, b"sr/b4e0/work")
+            _git(repo, "worktree", "add", "-b", "sr/c5d1/work", str(tmp / "elsewhere"), env=env)
+            self.assertIn("c5d1", ti.collect_taken(repo, set(), set()))
 
 
 if __name__ == "__main__":

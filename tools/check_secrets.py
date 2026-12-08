@@ -81,8 +81,10 @@ def tracked_files() -> list[str]:
     # `ls-files -z` writes each name as the raw bytes the filesystem holds. os.fsdecode is how Python itself names
     # that file. Decoding as UTF-8 with "replace" named a file that does not exist whenever the bytes were not UTF-8,
     # and under an ASCII locale (LC_ALL=C with PYTHONUTF8=0) gave a non-ASCII name the filesystem encoding cannot
-    # encode; is_file() then answered False and scan() skipped the file unscanned (fail-open).
-    return [os.fsdecode(f) for f in out.stdout.split(b"\x00") if f.strip()]
+    # encode; is_file() then answered False and scan() skipped the file unscanned (fail-open). Only the empty record
+    # after the last NUL is dropped: `if f.strip()` also dropped a tracked file whose whole name is whitespace (" "),
+    # which was never scanned.
+    return [os.fsdecode(f) for f in out.stdout.split(b"\x00") if f]
 
 
 def _utf16_order_by_nul_parity(raw: bytes) -> str:

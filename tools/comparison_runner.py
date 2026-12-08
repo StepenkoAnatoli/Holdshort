@@ -311,14 +311,17 @@ def _git_toplevel(directory: Path, env: dict):
 
     git writes the path as raw bytes: it is read as Python reads a path (the filesystem encoding with
     surrogateescape), so a work tree that is not ASCII under an ASCII locale, or not UTF-8 under any, compares
-    exactly with the private directory instead of raising UnicodeDecodeError out of the guard."""
+    exactly with the private directory instead of raising UnicodeDecodeError out of the guard. Only git's "\\n"
+    after the path is removed (git writes "\\n" alone on Windows too): .strip() also removed the space or tab a
+    directory's name may end in, and text mode turned a "\\r" into "\\n", so a private directory inside such a work
+    tree was not seen to be inside it."""
     try:
         done = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=directory, env=env,
-                              capture_output=True, timeout=10,
-                              encoding=sys.getfilesystemencoding(), errors="surrogateescape")
+                              capture_output=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return None
-    top = done.stdout.strip()
+    out = done.stdout[:-1] if done.stdout.endswith(b"\n") else done.stdout
+    top = out.decode(sys.getfilesystemencoding(), "surrogateescape")
     return Path(top).resolve() if done.returncode == 0 and top else None
 
 

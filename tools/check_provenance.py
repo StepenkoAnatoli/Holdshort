@@ -58,22 +58,26 @@ class Violation(RuntimeError):
 COMMIT_TEXT = {"encoding": "utf-8", "errors": "replace"}
 
 
-def _git(repo: Path, *args: str, text: dict | None = None) -> subprocess.CompletedProcess:
-    # `branch --list`, `diff --name-only -z` and `worktree list` write ref names and paths as raw bytes: read them
-    # as Python reads a path (task_ids.GIT_PATH_TEXT), so a non-ASCII or non-UTF-8 name never fails to decode and
-    # compares exactly with the --permitted prefixes and --worktree it is checked against.
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run(["git", *args], cwd=repo, capture_output=True,
-                              timeout=120, **(text or ti.GIT_PATH_TEXT))
+        return subprocess.run(["git", *args], cwd=repo, capture_output=True, timeout=120)
     except OSError as e:
         raise FailClosed(f"git unavailable ({e})") from e
 
 
-def _must(repo: Path, *args: str, what: str, text: dict | None = None) -> str:
-    proc = _git(repo, *args, text=text)
+def _must(repo: Path, *args: str, what: str, text: dict | None = ti.GIT_PATH_TEXT) -> str | bytes:
+    """git's output decoded with `text`, or its raw bytes when `text` is None.
+
+    `branch --list`, `diff --name-only -z` and `worktree list` write ref names and paths as raw bytes: read as
+    Python reads a path (task_ids.GIT_PATH_TEXT), a non-ASCII or non-UTF-8 name never fails to decode. The paths
+    are taken as bytes and split on git's own terminator before they are decoded (task_ids.git_records,
+    git_lines), so each compares exactly with the --permitted prefixes and --worktree it is checked against,
+    whitespace at either end of a name included."""
+    proc = _git(repo, *args)
     if proc.returncode != 0:
-        raise FailClosed(f"{what} failed (exit {proc.returncode}): {proc.stderr.strip()}")
-    return proc.stdout
+        raise FailClosed(f"{what} failed (exit {proc.returncode}): "
+                         f"{proc.stderr.decode(**ti.GIT_PATH_TEXT).strip()}")
+    return proc.stdout if text is None else proc.stdout.decode(**text)
 
 
 def _say(text: str = "", **kw) -> None:
@@ -106,10 +110,10 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
     if branch != want or not slug:
         raise Violation(f"branch {branch!r} is not sr/<task-id>/<slug> for task {task_id!r} "
                         f"(want sr/{task_id}/<slug>)")
-    branches = _must(repo, "branch", "--list", branch, what="branch lookup")
+    branches = _must(repo, "branch", "--list", branch, what="branch lookup", text=None)
     # `git branch` marks the current worktree's branch with `*` and any branch checked
-    # out in a linked worktree with `+` — strip both markers before comparing.
-    if branch not in [b.strip().lstrip("*+ ") for b in branches.splitlines()]:
+    # out in a linked worktree with `+` — git_branch_names drops that marker column.
+    if branch not in ti.git_branch_names(branches):
         raise FailClosed(f"branch {branch!r} absent — nothing to prove provenance of")
     base_sha = _must(repo, "rev-parse", "--verify", base, what="base resolve").strip()
     tip = _must(repo, "rev-parse", "--verify", branch, what="branch resolve").strip()
@@ -117,8 +121,8 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
     if mb != base_sha:
         raise Violation(f"base {base!r} is not an ancestor of {branch!r} — "
                         f"re-homing the diff base hides provenance")
-    diff = _must(repo, "diff", "--name-only", "-z", f"{mb}..{tip}", what="diff").split("\0")
-    touched = sorted(f for f in (d.strip() for d in diff) if f)
+    touched = sorted(ti.git_records(_must(repo, "diff", "--name-only", "-z", f"{mb}..{tip}", what="diff",
+                                          text=None)))
     offenders = [f for f in touched
                  if not any(f == p or f.startswith(p.rstrip("/") + "/") for p in permitted)]
     if offenders:
@@ -127,10 +131,10 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
     if worktree:
         # plain `--porcelain` (no `-z`, which older Git releases reject), parsed line by line as
         # host_dry_run.py and guard_launch.py do: an unparsed worktree can only fail the claim
-        listed = _must(repo, "worktree", "list", "--porcelain", what="worktree list")
+        listed = _must(repo, "worktree", "list", "--porcelain", what="worktree list", text=None)
         here = {}
         current = None
-        for line in listed.splitlines():
+        for line in ti.git_lines(listed):
             if line.startswith("worktree "):
                 current = os.path.normcase(os.path.normpath(line[9:]))
                 here[current] = None

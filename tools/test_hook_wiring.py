@@ -12,7 +12,9 @@ Pins the contract that "fresh clone enforces by default" stays checkable:
   * CI view still fails on a tracked-mode regression (e.g. 100644),
   * a hooksPath whose bytes are not UTF-8 is named as wrong, not crashed on,
     and the FAIL report prints on an ASCII console (LC_ALL=C) and on a
-    strict UTF-8 one.
+    strict UTF-8 one,
+  * a hooksPath that only strips to ".githooks" (".githooks ") is a FAIL:
+    git looks for hooks in that other directory.
 
 Tests manipulate a real fake repo root under a temp dir; the module under
 test takes roots as parameters so no repo state of the developer machine
@@ -209,6 +211,18 @@ class HookWiring(unittest.TestCase):
             cfg.write(b"[core]\n\thooksPath = h\xe9oks\n")
         probs = chw.wiring_problems_for(self.root, ci=False)
         self.assertIn("repo-local core.hooksPath is 'h\\udce9oks', expected '.githooks'", probs)
+
+    # git ends a config value it prints with "\n" alone. local_config_value stripped it, which also removed the
+    # whitespace the value ends in, after text mode had turned a "\r" in it into "\n": a repo-local core.hooksPath of
+    # ".githooks " read as ".githooks" and passed, while git looks for hooks in ".githooks " and runs no gate at all.
+    def test_a_hooks_path_that_only_strips_to_githooks_fails(self):
+        cfg = self.root / ".git" / "config"
+        base = cfg.read_bytes()
+        for value in (b".githooks ", b".githooks\t", b".githooks\r"):
+            with self.subTest(value=value):
+                cfg.write_bytes(base + b'[core]\n\thooksPath = "' + value + b'"\n')
+                probs = chw.wiring_problems_for(self.root, ci=False)
+                self.assertIn(f"repo-local core.hooksPath is {value.decode('ascii')!r}, expected '.githooks'", probs)
 
     def _unwired_without_hook(self, raw: bytes) -> Path:
         try:

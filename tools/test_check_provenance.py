@@ -11,6 +11,8 @@
   P8. a repository path and a changed file whose names are not UTF-8 are proved, matched exactly
       against --permitted, and printed on a strict UTF-8 console (any locale)
   P9. a non-ASCII repository, file and merge subject are proved in an ASCII locale (a C-locale child)
+  P10. changed files whose names begin or end in whitespace (or hold a CR) match --permitted exactly
+  P11. a worktree whose path holds a line separator (CR, U+2028) is proved
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -69,6 +71,18 @@ def _git(cwd: Path, *args: str, env: dict):
 
 # An ASCII locale with Python's UTF-8 fallbacks off, for a child process.
 C_LOCALE = {"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+
+
+def _as_given(parent: Path, name: str) -> None:
+    """parent/name, a file created; a skip where the OS does not keep that name exactly as given: Windows drops a
+    trailing space or dot from a name, and refuses control characters such as "\\r"."""
+    try:
+        (parent / name).write_text("doc\n")
+        kept = name in os.listdir(parent)
+    except (UnicodeError, OSError) as e:
+        raise unittest.SkipTest(f"this platform cannot name a file {name!r} ({e!r})")
+    if not kept:
+        raise unittest.SkipTest(f"this platform does not keep the name {name!r} as given")
 
 
 class Provenance(unittest.TestCase):
@@ -247,6 +261,35 @@ class Provenance(unittest.TestCase):
         self.assertEqual(out_of_scope.returncode, 1, out_of_scope.stdout + out_of_scope.stderr)
         self.assertIn(b"VIOLATION", out_of_scope.stderr)
         self.assertNotIn(b"Traceback", out_of_scope.stderr)
+
+    # P10 ---------------------------------------------------------------------
+    # git ends each `diff --name-only -z` record with NUL alone. check_provenance read the diff in text mode, which
+    # turns a "\r" in a name into "\n", and stripped every name, which also removed whitespace that is part of it:
+    # documents named " lead.md" and "trail.md " that --permitted names exactly were refused, and "README.md " (a
+    # file of its own) read as "README.md", so with only "README.md" permitted it passed unseen.
+    def test_p10_names_with_edge_whitespace_are_matched_exactly(self):
+        names = [" lead.md", "trail.md ", "line\rbreak.md"]
+        for name in names:
+            _as_given(self.wt, name)
+        self._commit("src/keep.py", "base\nchange\n")
+        self.assertEqual(cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/", *names])["files"],
+                         sorted([*names, "src/keep.py"]))
+        _as_given(self.wt, "README.md ")
+        self._commit("src/keep.py", "base\nchange\nagain\n")
+        with self.assertRaises(cp.Violation) as refused:
+            cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/", *names, "README.md"])
+        self.assertIn(": ['README.md ']", str(refused.exception))
+
+    # P11 ---------------------------------------------------------------------
+    # `worktree list` was read in text mode (a "\r" in a path became "\n") and split with str.splitlines(), which
+    # also splits at "\u2028" (and "\x85", "\x0b", ...): the entry of a worktree under a directory whose name holds
+    # one of these was split mid-path, so the live --worktree claim was "not listed", a VIOLATION.
+    def test_p11_a_worktree_whose_path_holds_a_line_separator_is_proved(self):
+        for raw in (b"line\rsep", "line\u2028sep".encode("utf-8")):
+            with self.subTest(raw=raw):
+                repo, wt, name, _ = self._merged_work_under(raw, b"work.py", b"merge work")
+                report = cp.check(repo, task_id=TASK, branch=BRANCH, permitted=["src/"], worktree=str(wt))
+                self.assertEqual((report["files"], report["worktree"]), ([name], str(wt)))
 
 
 if __name__ == "__main__":

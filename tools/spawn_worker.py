@@ -68,19 +68,20 @@ class Refused(RuntimeError):
 
 def _git(cwd: Path, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
     # Paths, ref names (`branch --merged`, `status --porcelain`) and git's messages, which echo commit subjects
-    # ("HEAD is now at ... <subject>"), are read as Python reads a path: never a decode error on a legitimate
-    # repository, and a str that compares equal to the ref or path it names (task_ids.GIT_PATH_TEXT).
+    # ("HEAD is now at ... <subject>"), are kept as raw bytes and read as Python reads a path where they are read:
+    # never a decode error on a legitimate repository, and a ref split from `branch --merged` exactly
+    # (task_ids.git_branch_names), so it compares equal only to the ref it names.
     try:
-        return subprocess.run(["git", *args], cwd=cwd, env=env,
-                              capture_output=True, timeout=120, **ti.GIT_PATH_TEXT)
+        return subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, timeout=120)
     except OSError as e:
         raise FailClosed(f"git unavailable ({e})") from e
 
 
-def _must(cwd: Path, *args: str, env: dict | None, what: str) -> str:
+def _must(cwd: Path, *args: str, env: dict | None, what: str) -> bytes:
     proc = _git(cwd, *args, env=env)
     if proc.returncode != 0:
-        raise FailClosed(f"{what} failed (exit {proc.returncode}): {proc.stderr.strip()}")
+        raise FailClosed(f"{what} failed (exit {proc.returncode}): "
+                         f"{proc.stderr.decode(**ti.GIT_PATH_TEXT).strip()}")
     return proc.stdout
 
 
@@ -212,13 +213,13 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
     # Never destroy evidence: after retracting an UNTRACKED brief a clean worktree is
     # empty-status. Anything else is uncommitted worker output (or a committed brief —
     # the harness bug host_dry_run documents) and refuses closed for the operator.
-    dirt = _must(path, "status", "--porcelain", env=env, what="worktree status")
+    dirt = _must(path, "status", "--porcelain", env=env, what="worktree status").decode(**ti.GIT_PATH_TEXT)
     if dirt.strip():
         raise FailClosed(f"worktree {path} has uncommitted content after brief retraction "
                          f"({dirt.strip()[:200]}) — commit or stash it before cleanup")
     _must(repo, "worktree", "remove", str(path), env=env, what=f"worktree remove {task_id}")
     merged = _must(repo, "branch", "--merged", base, env=env, what="merged list")
-    is_merged = branch in [b.strip().lstrip("*+ ") for b in merged.splitlines()]
+    is_merged = branch in ti.git_branch_names(merged)
     branch_deleted = False
     if is_merged:
         _must(repo, "branch", "-d", branch, env=env, what=f"branch delete {branch}")
