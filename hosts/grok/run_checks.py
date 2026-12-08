@@ -44,7 +44,8 @@ gets it. The checks run in the locked directory (fchdir); the child checks its w
 (st_dev, st_ino) and binds /proc/self/cwd (BIND_SOURCE), never a path. Quarantine: a check counts only once
 host_watchdog's per-run state shows a kernel-confirmed cleanup (none-left, verified; a missing state is not one); a
 marker keyed to the locked directory's identity (<st_dev>-<st_ino>.json in this user's one quarantine directory,
-opened component by component without following symlinks; no flag or variable) exists from before each check until
+walked from / without following symlinks, no component changeable by another user; no flag or variable, and no
+run without a password-database home) exists from before each check until
 then, and one left behind (a cleanup not confirmed: cleanup-unverified, never a pass; or a front end that died
 mid-check) refuses every later invocation on that directory, renamed or not (exit 2), until a human clears it with
 --clear-quarantine, after checking nothing from that run still runs. The state directory and outcome file may not
@@ -335,44 +336,61 @@ TEST_QUARANTINE_ROOT = None  # tests only (in-process): replaces <home>/.local/s
 QUARANTINE_PARTS = ("holdshort", "grok", "quarantine")
 
 
-def _quarantine_location() -> tuple[Path, tuple[str, ...]]:
+def _quarantine_location() -> tuple[Path, tuple[str, ...]] | str:
     """(trusted base, components below it) of this user's one quarantine directory: <home>/.local/state/holdshort/grok/
-    quarantine, with <home> from the password database (as openrouter.state_dir). There is no flag or variable for it:
-    one namespace per user, so every invocation on a workspace sees the same markers (GPT on d4af6e7). The base is
-    resolved (a system path may legitimately contain symlinks); every component below it is opened without following
-    symlinks (_open_quarantine)."""
+    quarantine, with <home> from the password database (as openrouter.state_dir), or a problem. There is no flag or
+    variable for it: one namespace per user, so every invocation on a workspace sees the same markers (GPT on d4af6e7).
+    Without a password-database entry there is no trusted home and nothing runs: $HOME is never used (GPT on 2ba4bd1)."""
     if TEST_QUARANTINE_ROOT is not None:
         return Path(os.path.realpath(TEST_QUARANTINE_ROOT)), QUARANTINE_PARTS
     try:
         import pwd
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = pwd.getpwuid(os.getuid()).pw_dir
     except (ImportError, KeyError):
-        home = Path.home()
+        return f"user {os.getuid()} has no home in the password database"
+    if not home or not os.path.isabs(home):
+        return f"user {os.getuid()}'s home in the password database is not an absolute path"
     return Path(os.path.realpath(home)), (".local", "state", *QUARANTINE_PARTS)
 
 
 def _open_quarantine(base: Path, parts: tuple[str, ...]) -> int | str:
-    """A descriptor of the quarantine directory, reached from base one component at a time: each created 0700 if
-    missing, opened O_DIRECTORY|O_NOFOLLOW (a symlink is refused) and owned by this user; the last also private. Or a
-    problem. Every marker operation goes through this descriptor, never through a path again (GPT on d4af6e7)."""
+    """A descriptor of the quarantine directory, or a problem. The walk starts at / and opens every component with
+    O_DIRECTORY|O_NOFOLLOW (the base is already a real path, so a symlink anywhere is refused) and fstat checks each,
+    so no other principal can change where the walk leads (GPT on 2ba4bd1):
+    - above the base: owned by root or this user, and not writable by group or others unless sticky (as /tmp is);
+    - the base and below: owned by this user and not writable by group or others; the last also private (0700).
+    Below the base, missing components are created 0700. Every marker operation goes through the returned descriptor,
+    never through a path again (GPT on d4af6e7)."""
+    uid = os.getuid()
+    above, below = base.parts[1:], parts
     try:
-        fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+        fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     except OSError as exc:
-        return f"{base} cannot be opened ({exc.strerror})"
-    where = base
+        return f"/ cannot be opened ({exc.strerror})"
+    where = Path("/")
     try:
-        for name in parts:
-            where = where / name
-            try:
-                os.mkdir(name, 0o700, dir_fd=fd)
-            except FileExistsError:
-                pass
-            nxt = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)
-            fd = nxt
-            if os.fstat(fd).st_uid != os.getuid():
+        steps = [(name, False) for name in above] + [(name, True) for name in below]
+        for index in range(-1, len(steps)):
+            if index >= 0:
+                name, create = steps[index]
+                where = where / name
+                if create:
+                    try:
+                        os.mkdir(name, 0o700, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                nxt = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
                 os.close(fd)
-                return f"{where} is not owned by this user"
+                fd = nxt
+            st = os.fstat(fd)
+            mode = stat.S_IMODE(st.st_mode)
+            ours = index >= len(above) - 1  # the base itself and everything below it
+            if ours and (st.st_uid != uid or mode & 0o022):
+                os.close(fd)
+                return f"{where} must be owned by this user and not writable by group or others (mode {mode:o})"
+            if not ours and (st.st_uid not in (0, uid) or (mode & 0o022 and not mode & stat.S_ISVTX)):
+                os.close(fd)
+                return f"{where} can be changed by another user (owner {st.st_uid}, mode {mode:o})"
         mode = stat.S_IMODE(os.fstat(fd).st_mode)
         if mode & 0o077:
             os.close(fd)
@@ -380,7 +398,7 @@ def _open_quarantine(base: Path, parts: tuple[str, ...]) -> int | str:
         return fd
     except OSError as exc:
         os.close(fd)
-        return f"{where} is not a directory this user owns, reached without a symlink ({exc.strerror})"
+        return f"{where} is not a directory reached without a symlink ({exc.strerror})"
 
 
 class _Marker:
@@ -440,11 +458,14 @@ def _cleanup_of(state: Path) -> tuple[bool, str]:
     except (OSError, UnicodeError):  # including a state that is not UTF-8 (GPT on d4af6e7)
         return False, "unreadable"
     try:
-        history = json.loads(raw).get("history")
-        last = history[-1]
-        status = last.get("exit_cleanup") if last.get("outcome") != "timeout" else last.get("cleanup")
-    except (ValueError, AttributeError, IndexError, TypeError):
+        record = json.loads(raw)
+    except ValueError:
         return False, "unknown"
+    history = record.get("history") if isinstance(record, dict) else None
+    last = history[-1] if isinstance(history, list) and history else None  # its shape first (GPT on 2ba4bd1)
+    if not isinstance(last, dict):
+        return False, "unknown"
+    status = last.get("exit_cleanup") if last.get("outcome") != "timeout" else last.get("cleanup")
     return status in VERIFIED_CLEANUP, status if isinstance(status, str) and status else "unknown"
 
 
@@ -482,7 +503,11 @@ def main() -> int:
     # the checks run workspace code with /work writable: evidence the host writes (logs, watchdog state, the outcome)
     # must live outside it, or that code could plant a symlink the host then writes through (GPT P1)
     ws = Path(brief["workspace"]).resolve()
-    qbase, qparts = _quarantine_location()
+    location = _quarantine_location()
+    if isinstance(location, str):
+        print(f"refusing: no trusted quarantine directory: {location}", file=sys.stderr)
+        return 2
+    qbase, qparts = location
     qdir = qbase.joinpath(*qparts)
     for what, path in (("--state-dir", a.state_dir), ("--outcome-out", out), ("the quarantine directory", qdir)):
         if path is not None and (path == ws or path.is_relative_to(ws)):

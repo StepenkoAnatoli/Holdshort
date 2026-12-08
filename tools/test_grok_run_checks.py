@@ -435,7 +435,9 @@ class WatchdogExit(Base):
                   "    entry = {{'outcome': 'success' if RC == 0 else 'failed'}}\n"
                   "    if CLEANUP != 'absent':\n"
                   "        entry['exit_cleanup'] = CLEANUP\n"
-                  "    if CLEANUP == 'bad-utf8':\n"
+                  "    if CLEANUP == 'dict-history':\n"
+                  "        Path(state).write_text(json.dumps({{'history': {{'outcome': 'success'}}}}))\n"
+                  "    elif CLEANUP == 'bad-utf8':\n"
                   "        Path(state).write_bytes(b'{{\"history\": [\\xff]}}')\n"
                   "    elif CLEANUP != 'no-state':  # host_watchdog's per-run state, as it records the attempt\n"
                   "        Path(state).write_text(json.dumps({{'history': [entry]}}))\n"
@@ -616,6 +618,38 @@ class WatchdogExit(Base):
         code, rec = self.run_main(0, cleanup="bad-utf8")
         check = rec["evidence"]["checks"][0]
         self.assertEqual((code, check["status"], check["cleanup"]), (1, "cleanup-unverified", "unreadable"), check)
+        self.assertTrue(self.marker().exists())
+
+    def test_q11_no_trusted_home_means_no_run(self):
+        # GPT on 2ba4bd1, F1: without a password-database entry the namespace fell back to $HOME
+        from unittest import mock
+        fakehome = self.dir / "fakehome"
+        fakehome.mkdir()
+        RC.TEST_QUARANTINE_ROOT = None
+        with mock.patch("pwd.getpwuid", side_effect=KeyError("no such uid")), \
+                mock.patch.dict(os.environ, {"HOME": str(fakehome)}):
+            code, rec = self.run_main(0)
+        self.assertEqual((code, rec), (2, None))
+        self.assertEqual(list(fakehome.iterdir()), [])
+
+    def test_q12_the_quarantine_path_must_not_be_writable_by_others(self):
+        # GPT on 2ba4bd1, F2: only the leaf's mode was checked; a group-writable base or ancestor was accepted
+        for where in ("base", "component"):
+            with self.subTest(where=where):
+                target = self.qroot if where == "base" else self.qroot / "holdshort"
+                target.mkdir(exist_ok=True)
+                os.chmod(target, 0o775)
+                try:
+                    code, rec = self.run_main(0)
+                finally:
+                    os.chmod(target, 0o755)
+                self.assertEqual((code, rec), (2, None))
+
+    def test_q13_a_history_that_is_not_a_list_is_unknown_not_a_crash(self):
+        # GPT on 2ba4bd1, F3
+        code, rec = self.run_main(0, cleanup="dict-history")
+        check = rec["evidence"]["checks"][0]
+        self.assertEqual((code, check["status"], check["cleanup"]), (1, "cleanup-unverified", "unknown"), check)
         self.assertTrue(self.marker().exists())
 
     # Two invocations on the same workspace, each in its own process and with its own state directory. A readiness

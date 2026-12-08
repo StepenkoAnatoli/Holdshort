@@ -271,9 +271,13 @@ opt-in OpenRouter real mode described below.
       (`~/.local/state/holdshort/grok/quarantine`, private, home from the
       password database; there is no flag or variable for it, so every
       invocation sees the same markers; tests move it in process, as they
-      move `openrouter.TEST_STATE_ROOT`). Below the home every component
-      is opened without following symlinks, and must be owned by this
-      user; the last must be private. Every marker read, write, replace
+      move `openrouter.TEST_STATE_ROOT`). Without a password-database
+      entry nothing runs (exit 2); `$HOME` is never used. The path is
+      walked from `/`, every component opened without following symlinks.
+      Above the home, each must be owned by root or this user and not
+      writable by group or others unless sticky. The home and everything
+      below it must be this user's and not writable by group or others,
+      and the last must be private. Every marker read, write, replace
       and unlink goes through that directory's descriptor. So a
       renamed or aliased workspace keeps its quarantine. The marker exists
       from before each check until that confirmation. If the cleanup is not
