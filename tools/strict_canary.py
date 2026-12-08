@@ -430,13 +430,22 @@ class StrictCanary:
             )
         self._require(200 <= status < 300, f"POST check-runs -> HTTP {status}: {payload}")
 
-        status, runs = self.api.call("GET", f"/repos/{self.repo}/commits/{head}/check-runs")
-        self._require(status == 200, f"GET commits/{head[:7]}/check-runs -> HTTP {status}")
-        green = [
-            run
-            for run in (runs.get("check_runs") or [])
-            if run.get("name") == CHECK_NAME and run.get("conclusion") == "success"
-        ]
+        # The commit's check-runs list is eventually consistent: read straight
+        # after the POST it can still miss the new run (run 47914928250 failed
+        # here twice on 2026-12-07, pre-merge and post-refresh). Poll it, as
+        # _wait_state does, and give up only once poll_timeout has passed.
+        deadline = self._monotonic() + self.poll_timeout
+        while True:
+            status, runs = self.api.call("GET", f"/repos/{self.repo}/commits/{head}/check-runs")
+            self._require(status == 200, f"GET commits/{head[:7]}/check-runs -> HTTP {status}")
+            green = [
+                run
+                for run in (_field(runs, "check_runs") or [])
+                if run.get("name") == CHECK_NAME and run.get("conclusion") == "success"
+            ]
+            if green or self._monotonic() >= deadline:
+                break
+            self._sleep(self.poll_interval)
         self._require(
             bool(green),
             f"no green {CHECK_NAME} check run on {head[:7]} after creating one — the probe "
@@ -590,7 +599,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="owner/name (default: $GITHUB_REPOSITORY or the canonical repo)")
     parser.add_argument("--run-id", default=None, help="label for the throwaway branch/PR")
     parser.add_argument("--timeout", type=float, default=240.0,
-                        help="seconds to wait for each mergeable_state transition")
+                        help="seconds to wait at each poll: a mergeable_state transition, the "
+                             "refreshed head, or a synthetic check run to be listed")
     parser.add_argument("--poll-interval", type=float, default=5.0)
     parser.add_argument("--api-root", default=API_ROOT, help="for tests/GHES")
     args = parser.parse_args(argv)

@@ -16,6 +16,9 @@ Pinned contracts:
     reaches `clean` — the refusal must be attributable to staleness;
   * the merge is never attempted unless a green required check sits on the head
     (otherwise "refused" could just mean "required check never reported");
+  * the read-back of that green check polls the eventually consistent
+    check-runs list until poll_timeout, at both the pre-merge and post-refresh
+    heads, and fails with the same message when the run never shows;
   * a step the probe needs being refused for configuration reasons (token scopes,
     or a repository policy blocking Actions-created pull requests) exits 3 as
     "cannot probe" — neither a pass nor a protection verdict;
@@ -80,6 +83,7 @@ class FakeApi:
         refresh_delay: int | None = 0,
         mergeable: bool = True,
         compare: tuple[int, int] = (3, 1),
+        check_runs_lag: dict[str, int | None] | None = None,
     ):
         self.calls: list[tuple[str, str, dict | None]] = []
         self.merge_status = merge_status
@@ -96,6 +100,11 @@ class FakeApi:
         self.refresh_delay = refresh_delay
         self.mergeable = mergeable
         self.compare = compare
+        # head -> how many check-runs listings miss the green run after it was
+        # created (GitHub's list is eventually consistent); None means it never
+        # shows up. Heads not named show it at once.
+        self.check_runs_lag = dict(check_runs_lag or {})
+        self.check_runs_gets: dict[str, int] = {}  # every listing, read-back or not
         self.refreshed = False
         self._refresh_countdown: int | None = None
         self.check_run_heads: list[str] = []
@@ -139,6 +148,11 @@ class FakeApi:
             if not self.check_runs_green:
                 return 200, {"check_runs": []}
             head = path.split("/commits/")[1].split("/check-runs")[0]
+            self.check_runs_gets[head] = self.check_runs_gets.get(head, 0) + 1
+            if head in self.check_runs_lag:
+                lag = self.check_runs_lag[head]
+                if lag is None or self.check_runs_gets[head] <= lag:
+                    return 200, {"check_runs": []}
             return 200, {
                 "check_runs": [
                     {"name": sc.CHECK_NAME, "status": "completed", "conclusion": "success", "head_sha": head}
@@ -370,6 +384,132 @@ class SafetyRules(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("not stale-with-a-commit", canary.failure)
         self.assertEqual(api.calls_matching("POST", "/pulls"), [])
+
+
+class SleepClock:
+    """A clock that moves only when the probe sleeps, so the time a poll spends
+    is exactly the sum of its sleeps and the deadline can be checked precisely."""
+
+    def __init__(self) -> None:
+        self.t = 0.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.t
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.t += seconds
+
+
+def readback_gets(api: FakeApi, head: str) -> int:
+    """How many check-runs listings of `head` the read-back made: the GETs that
+    directly follow the POST of the synthetic run for that head. (A failed
+    positive control lists the head's checks again for its message; that later
+    GET is not part of the read-back and is not counted.)"""
+    posts = [
+        i for i, (method, path, body) in enumerate(api.calls)
+        if method == "POST" and path.endswith("/check-runs") and (body or {}).get("head_sha") == head
+    ]
+    assert len(posts) == 1, f"expected one synthetic run on {head[:7]}, saw {len(posts)}"
+    count = 0
+    for method, path, _ in api.calls[posts[0] + 1:]:
+        if method == "GET" and path.endswith(f"/commits/{head}/check-runs"):
+            count += 1
+        else:
+            break
+    return count
+
+
+def run_probe_clocked(api: FakeApi) -> tuple[sc.StrictCanary, int, SleepClock]:
+    clock = SleepClock()
+    canary = sc.StrictCanary(
+        api,
+        REPO,
+        run_id="test-run",
+        poll_timeout=6.0,
+        poll_interval=1.0,
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+    )
+    return canary, canary.run(), clock
+
+
+class CheckRunReadBack(unittest.TestCase):
+    """After creating the synthetic check run the probe reads the commit's
+    check-runs list back. That list is eventually consistent: run 47914928250
+    (2026-12-07) failed once at the pre-merge read-back (46ebf73) and, on its
+    re-run, at the post-refresh one (efab7aa), each time on a single GET that ran
+    before the new run was listed. The read-back has to poll, within
+    poll_timeout, and still fail with the same message when the run never shows."""
+
+    MISSING = "after creating one"
+
+    def test_pre_merge_read_back_that_lands_on_the_third_get_passes(self):
+        api = FakeApi(check_runs_lag={HEAD1: 2})
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(readback_gets(api, HEAD1), 3)
+        self.assertIn("green-check(pre-merge)", " | ".join(canary.steps))
+        self.assertEqual(len(api.calls_matching("PUT", "/merge")), 1)
+        self.assertEqual(len(api.calls_matching("POST", "/check-runs")), 2,
+                         "polling reads the list again; it must not create more runs")
+
+    def test_pre_merge_read_back_that_never_lands_fails_after_the_timeout(self):
+        api = FakeApi(check_runs_lag={HEAD1: None})
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn(f"no green {sc.CHECK_NAME} check run on {HEAD1[:7]} {self.MISSING}", canary.failure)
+        self.assertIn("tell a stale refusal from a missing check", canary.failure)
+        # Polled at poll_interval until poll_timeout had passed, then gave up.
+        self.assertEqual(clock.sleeps, [1.0] * 6)
+        self.assertEqual(readback_gets(api, HEAD1), 7)
+        self.assertEqual(len(api.calls_matching("POST", "/check-runs")), 1)
+        # Same safety rule as before: no pull request, no merge attempt.
+        self.assertEqual(api.calls_matching("POST", "/pulls"), [])
+        self.assertEqual(api.calls_matching("PUT", "/merge"), [])
+        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+
+    def test_post_refresh_read_back_that_lands_on_the_third_get_passes(self):
+        api = FakeApi(check_runs_lag={HEAD2: 2})
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(readback_gets(api, HEAD2), 3)
+        self.assertIn("green-check(post-refresh)", " | ".join(canary.steps))
+        self.assertIn("refreshed-state", " | ".join(canary.steps))
+
+    def test_post_refresh_read_back_that_never_lands_fails_after_the_timeout(self):
+        api = FakeApi(check_runs_lag={HEAD2: None})
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn(f"no green {sc.CHECK_NAME} check run on {HEAD2[:7]} {self.MISSING}", canary.failure)
+        self.assertIn("merge-refused", " | ".join(canary.steps))
+        self.assertNotIn("refreshed-state", " | ".join(canary.steps))
+        self.assertEqual(readback_gets(api, HEAD2), 7)
+        self.assertEqual(clock.sleeps[-6:], [1.0] * 6)
+        self.assertEqual(len(api.calls_matching("PATCH", "/pulls/99")), 1)
+        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+
+    def test_read_back_does_not_sleep_when_the_run_is_listed_at_once(self):
+        api = FakeApi()
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual((readback_gets(api, HEAD1), readback_gets(api, HEAD2)), (1, 1))
+
+    def test_non_200_read_back_still_fails_at_once(self):
+        class FailingList(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "GET" and path.endswith(f"/commits/{HEAD1}/check-runs"):
+                    self.calls.append((method, path, body))
+                    return 502, {}
+                return super().call(method, path, body)
+
+        api = FailingList()
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn(f"GET commits/{HEAD1[:7]}/check-runs -> HTTP 502", canary.failure)
+        self.assertEqual(len(api.calls_matching("GET", f"/commits/{HEAD1}/check-runs")), 1)
+        self.assertEqual(clock.sleeps, [])
 
 
 class DisposableArtifacts(unittest.TestCase):
