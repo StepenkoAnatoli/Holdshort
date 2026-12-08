@@ -27,7 +27,8 @@ Pinned contracts:
     (the write is never retried), and seen to name the marker commit before
     the compare, which names that commit; malformed listing entries never raise;
   * the read-back pages through the head's runs of that name, so the probe's
-    run is found past the first page, and paging is bounded;
+    run is found past the first page, and paging is bounded: by a page cap,
+    and by the deadline, after which no further page is requested;
   * a step the probe needs being refused for configuration reasons (token scopes,
     or a repository policy blocking Actions-created pull requests) exits 3 as
     "cannot probe" — neither a pass nor a protection verdict;
@@ -230,7 +231,8 @@ class FakeApi:
                 self.check_runs_gets[head] = self.check_runs_gets.get(head, 0) + 1
             listed = list(self.listing_junk)
             listed.extend(
-                {"id": 50 + i, "name": sc.CHECK_NAME, "status": "completed",
+                # Ids from 100000 up never collide with the probe's own (1001, 1002).
+                {"id": 100000 + i, "name": sc.CHECK_NAME, "status": "completed",
                  "conclusion": "success", "head_sha": head}
                 for i in range(self.listing_filler)
             )
@@ -855,7 +857,71 @@ class ReviewRound2(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("after creating one", canary.failure)
         gets = len(api.calls_matching("GET", f"/commits/{HEAD1}/check-runs"))
-        self.assertEqual(gets, 7 * sc.CHECK_RUN_MAX_PAGES)
+        # Six polls read every page; the seventh starts at the deadline, so it
+        # reads the first page only (no page after the first past the deadline).
+        self.assertEqual(gets, 6 * sc.CHECK_RUN_MAX_PAGES + 1)
+
+
+class ReviewRound3(unittest.TestCase):
+    """GPT review of #202 at 6382cce: the page scan must stop at the deadline.
+    A page fetch takes time; once the budget is spent, no further page may be
+    requested (each could take a full HTTP timeout)."""
+
+    @staticmethod
+    def clocked(seconds_per_page: float, **kwargs):
+        clock = SleepClock()
+
+        class Slow(FakeApi):
+            def call(self, method, path, body=None):
+                result = super().call(method, path, body)
+                if method == "GET" and path.split("?")[0].endswith(f"/commits/{HEAD1}/check-runs"):
+                    clock.t += seconds_per_page
+                return result
+
+        api = Slow(**kwargs)
+        canary = sc.StrictCanary(api, REPO, run_id="t", poll_timeout=6.0, poll_interval=1.0,
+                                 sleep=clock.sleep, monotonic=clock.monotonic)
+        return api, canary, clock
+
+    def pages(self, api):
+        return [c[1] for c in api.calls_matching("GET", f"/commits/{HEAD1}/check-runs")]
+
+    def test_no_page_is_fetched_once_the_deadline_has_passed(self):
+        # Page one is full and takes 7 s of a 6 s budget; page two would hold
+        # the probe's run, but asking for it would overrun the deadline.
+        api, canary, clock = self.clocked(7.0, listing_filler=100)
+        code = canary.run()
+        self.assertEqual(code, 1)
+        self.assertIn(f"no green {sc.CHECK_NAME} check run on {HEAD1[:7]} after creating one", canary.failure)
+        pages = self.pages(api)
+        self.assertEqual(len(pages), 1, pages)
+        self.assertIn("page=1", pages[0])
+        self.assertEqual(clock.sleeps, [], "the budget was spent by the fetch, so no sleep either")
+        self.assertEqual(api.calls_matching("POST", "/pulls"), [])
+
+    def test_the_scan_stops_mid_listing_at_the_deadline(self):
+        # 3 s a page, 6 s budget, every page full: pages 1 and 2 fit (t=3, t=6),
+        # and at t=6 the deadline has passed, so page 3 is never asked for.
+        api, canary, clock = self.clocked(3.0, listing_filler=1000)
+        code = canary.run()
+        self.assertEqual(code, 1)
+        pages = self.pages(api)
+        self.assertEqual([("page=1" in pages[0]), ("page=2" in pages[1])], [True, True])
+        self.assertEqual(len(pages), 2, pages)
+
+    def test_paging_within_the_budget_still_finds_the_run(self):
+        api, canary, clock = self.clocked(2.0, listing_filler=100)
+        code = canary.run()
+        self.assertEqual(code, 0, canary.failure)
+        self.assertTrue(any("page=2" in path for path in self.pages(api)))
+
+    def test_the_first_page_is_fetched_even_with_no_budget_left(self):
+        # A poll always lists at least once; the deadline only stops the pages
+        # after the first, and the polls after the first.
+        api, canary, clock = self.clocked(7.0)
+        code = canary.run()
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(len(self.pages(api)), 1)
 
 
 class DisposableArtifacts(unittest.TestCase):

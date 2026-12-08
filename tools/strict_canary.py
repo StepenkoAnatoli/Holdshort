@@ -542,7 +542,7 @@ class StrictCanary:
         # _wait_state does, and give up only once poll_timeout has passed.
         deadline = self._monotonic() + self.poll_timeout
         while True:
-            green = self._find_created_run(head, run_id)
+            green = self._find_created_run(head, run_id, deadline)
             if green or self._monotonic() >= deadline:
                 break
             self._pause(deadline)
@@ -553,14 +553,21 @@ class StrictCanary:
         )
         self._step(f"green-check({label})", f"check run {run_id} {CHECK_NAME}=success on {head[:7]}")
 
-    def _find_created_run(self, head: str, run_id: int) -> list[dict]:
+    def _find_created_run(self, head: str, run_id: int, deadline: float) -> list[dict]:
         """One pass over the head's `regression-gate` runs, page by page, for
         the run this probe created. Only that run counts: another green run of
         the same name on the head (a stale one, another workflow's) proves
         nothing about this POST. A short page ends the listing; at most
-        CHECK_RUN_MAX_PAGES are read. A non-200 page fails at once."""
+        CHECK_RUN_MAX_PAGES are read. A non-200 page fails at once.
+
+        The first page is always read; no later page is asked for once the
+        deadline has passed, so a scan overruns the deadline by at most the
+        one request in flight (each request is bounded by the HTTP client's
+        own timeout, 30 s by default)."""
         name = urllib.parse.quote(CHECK_NAME, safe="")
         for page in range(1, CHECK_RUN_MAX_PAGES + 1):
+            if page > 1 and self._monotonic() >= deadline:
+                return []
             status, runs = self.api.call(
                 "GET",
                 f"/repos/{self.repo}/commits/{head}/check-runs?check_name={name}"
@@ -729,8 +736,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="owner/name (default: $GITHUB_REPOSITORY or the canonical repo)")
     parser.add_argument("--run-id", default=None, help="label for the throwaway branch/PR")
     parser.add_argument("--timeout", type=float, default=240.0,
-                        help="seconds to wait at each poll: a mergeable_state transition, the "
-                             "refreshed head, or a synthetic check run to be listed")
+                        help="seconds to wait at each poll: the new branch, the marker commit on it, "
+                             "a synthetic check run to be listed, a mergeable_state transition, or the "
+                             "refreshed head. A request in flight at the deadline is not cut short; "
+                             "each request has its own 30 s HTTP timeout")
     parser.add_argument("--poll-interval", type=float, default=5.0)
     parser.add_argument("--api-root", default=API_ROOT, help="for tests/GHES")
     args = parser.parse_args(argv)
