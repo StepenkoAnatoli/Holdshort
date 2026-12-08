@@ -494,6 +494,15 @@ After GPT's thirty-seventh review of #179 (test code only):
     everything returned what it had when a later read answered EAGAIN, so a record cut short read as a whole one
   - a record's retries, and the listings they make, stop at the scans' 10 s deadline (it is then unreadable): a slow
     listing and a record whose open kept failing held one scan until case()'s 120 s timeout
+
+After the break test of #179 at 652c581 (its contract probes on that delta; test code only):
+  - B3's case requires itself a subreaper before the cleanup it checks, the subreaper's, and B3 skips without one:
+    an outer policy that refused PR_SET_CHILD_SUBREAPER, or answered host_execution's 8192-byte reads of /proc with
+    EAGAIN or EIO, made the cleanup take the path that needs no scan and report "failed", and B3 failed (H1, H3)
+  - read_all's bound is 64 MiB read, not 1,024 reads: /proc gives a page or so per read, and 1,100 mounts on long
+    paths (2.3 MB of mountinfo) stopped it with "no end of file within 64 MiB" (H2; GPT's thirty-eighth review)
+  - read_all and live_members have focused tests of their own: to a read of 0 bytes, with a bound in bytes; no
+    retry past the scans' deadline (GPT's thirty-eighth review)
 """
 from __future__ import annotations
 
