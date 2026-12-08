@@ -126,6 +126,32 @@ class FakeResp:
         return False
 
 
+class LateByClock:
+    """A transport clock the test moves, and an opener that answers "late" by it: the clock stands still (so nothing
+    before the send, such as the request-log write, can race it, nor a stopped test process) until the reply is
+    produced, and then jumps past the call's deadline. Install with install(OR); the deadline is OR's own, computed
+    from this clock (the coordinator on 2bae03c: the late-reply tests depended on the wall clock)."""
+
+    def __init__(self, payload, jump=3600.0):
+        self.now, self.jump, self.calls = 1000.0, jump, []
+        self.payload = payload
+
+    def monotonic(self):
+        return self.now
+
+    def install(self, OR):
+        OR.time = SimpleNamespace(monotonic=self.monotonic, sleep=time.sleep)
+        OR.OPENER_FACTORY = self.factory
+
+    def factory(self):
+        return self
+
+    def open(self, req, timeout=None):
+        self.calls.append(SimpleNamespace(url=req.full_url, data=req.data))
+        self.now += self.jump  # the reply completes long after the deadline, by the transport's clock
+        return FakeResp(200, self.payload)
+
+
 class Recorder:
     def __init__(self, status=200, payload=None, error=None, delay=0.0):
         self.calls, self.status, self.payload, self.error, self.delay = [], status, payload, error, delay
@@ -3240,12 +3266,16 @@ class GPT13_ReviewOf849d164(Base):
             def cancel(self):
                 pass
         OR.threading = SimpleNamespace(Timer=LateTimer, Lock=_th.Lock, Thread=_th.Thread, local=_th.local)
-        OR.OPENER_FACTORY = Recorder(payload=reply(), delay=0.3).factory
+        # late by the transport's own clock, as in GPT15's n1: no wall-clock race before the send (the coordinator on
+        # 2bae03c)
+        late = LateByClock(reply())
+        late.install(OR)
         try:
             r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
-                        ledger=self.spend, request_log=self.log, kind="t", label="t", timeout=0.05)
+                        ledger=self.spend, request_log=self.log, kind="t", label="t", timeout=60)
         finally:
-            OR.threading = _th
+            OR.threading, OR.time = _th, time
+        self.assertEqual(len(late.calls), 1, "the request was not sent")
         self.assertIsNone(r["response"], "a reply that completed after the deadline was kept")
         # the worst case, or the readable usage.cost ($0.0123) when higher: a refused body still
         # proves its readable charge (GPT round 15, N1)
@@ -3424,13 +3454,17 @@ class GPT15_ReviewOf30c998f(Base):
             def cancel(self):
                 pass
         OR.threading = SimpleNamespace(Timer=LateTimer, Lock=_th.Lock, Thread=_th.Thread, local=_th.local)
-        OR.OPENER_FACTORY = Recorder(payload=reply(usage={"prompt_tokens": 10, "completion_tokens": 10, "cost": 3.0}),
-                                     delay=0.3).factory
+        # the body arrives late by the transport's own clock, which stands still until the reply: no wall-clock race
+        # with the work before the send (gate-older-toolchain on 2bae03c refused at a 0.05 s real deadline before
+        # sending), and a stopped test process cannot move it (the coordinator on 2bae03c)
+        late = LateByClock(reply(usage={"prompt_tokens": 10, "completion_tokens": 10, "cost": 3.0}))
+        late.install(OR)
         try:
             r = OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
-                        timeout=0.05)
+                        timeout=60)
         finally:
-            OR.threading = _th
+            OR.threading, OR.time = _th, time
+        self.assertEqual(len(late.calls), 1, "the request was not sent")
         self.assertIsNone(r["response"])
         self.assertGreaterEqual(r["cost-micro"], 3_000_000, "the readable $3 charge was lost with the late body")
 
