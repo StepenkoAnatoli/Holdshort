@@ -24,6 +24,7 @@ machine): the attempt's outcome is unknown, so the task stops with a terminal
 from __future__ import annotations
 
 import argparse
+import codecs
 import hashlib
 import json
 import math
@@ -58,8 +59,44 @@ def sanitize(value):
     return value
 
 
+def _console_errors(err):
+    """Encode error handler for a console line: a surrogate escape (U+DC80..U+DCFF, how Python holds a byte of a path
+    or argument that the locale cannot decode) becomes that byte again, and any other character the console cannot
+    hold becomes a backslash escape (\\u2014)."""
+    if not isinstance(err, UnicodeEncodeError):
+        raise err
+    ch = err.object[err.start]
+    if 0xDC80 <= ord(ch) <= 0xDCFF:
+        return bytes([ord(ch) - 0xDC00]), err.start + 1
+    return ascii(ch)[1:-1], err.start + 1
+
+
+codecs.register_error("host_watchdog.console", _console_errors)
+
+
 def safe_print(value, *, file=None):
-    print(sanitize(str(value)), file=file)
+    """print() of a redacted line that cannot crash on the console's encoding and does not mangle what it is given.
+
+    A line the stream can hold prints unchanged, so a UTF-8 console sees no change. Under an ASCII locale with Python's
+    UTF-8 mode off (LC_ALL=C, PYTHONUTF8=0) stdout raised UnicodeEncodeError on an em dash, and stderr (Python's fixed
+    backslashreplace) printed a non-ASCII path given on the command line as \\udcXX escapes, a name that is not the
+    file's. Such a line is written to the stream's bytes: the path's own bytes, and backslash escapes for the rest."""
+    stream = sys.stdout if file is None else file
+    text = sanitize(str(value))
+    encoding = getattr(stream, "encoding", None)
+    buffer = getattr(stream, "buffer", None)
+    if encoding and buffer is not None:
+        try:
+            text.encode(encoding)
+        except UnicodeEncodeError:
+            line = text + "\n"
+            if os.name == "nt":  # what the text layer would have done: sys.stdout and sys.stderr write \n as \r\n
+                line = line.replace("\n", os.linesep)
+            stream.flush()
+            buffer.write(line.encode(encoding, "host_watchdog.console"))
+            buffer.flush()
+            return
+    print(text, file=stream)
 
 
 # ---------------------------------------------------------------- pure policy

@@ -702,5 +702,81 @@ class Watchdog(unittest.TestCase):
                 self.assertNotIn(fixture, text, "synthetic credential reached a writer")
 
 
+
+# Child output and console lines under an ASCII locale --------------------------------------------------------------
+# LC_ALL=C with Python's UTF-8 safeguards off makes the locale codec ASCII. host_execution decoded the kept output with
+# that codec and errors="replace", so every non-ASCII character a command printed reached .stdout, .stderr, the state
+# file's log_tail and the escalation package as U+FFFD; and host_watchdog's stderr lines (Python's backslashreplace)
+# printed a path's surrogate escapes as \udcXX instead of the path's own bytes.
+ASCII_LOCALE = {"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+UTF8_LOCALE = {"PYTHONUTF8": "1"}
+import os  # noqa: E402 (here, not with the imports above, so this block stays apart from theirs)
+PRINTS = ("import os; os.write(1, b'caf\\xc3\\xa9 \\xe2\\x80\\x94 \\xe6\\x97\\xa5 ok\\n'); "
+          "os.write(2, b'err \\xc3\\xa9 \\xff \\xc3 end\\n')")
+PROBE = ("import json, sys; sys.path.insert(0, sys.argv[1]); import host_execution as he; "
+         "r = he.run([sys.executable, '-c', sys.argv[2]], 30); "
+         "print(json.dumps({'rc': r.returncode, 'out': r.stdout, 'err': r.stderr}))")
+
+
+def in_locale(argv: list, settings: dict, **kw) -> subprocess.CompletedProcess:
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("LC_", "LANG", "PYTHON"))}
+    env.update(settings)
+    return subprocess.run(argv, capture_output=True, timeout=120, env=env, cwd=REPO, **kw)
+
+
+@unittest.skipIf(sys.platform == "win32", "the C locale and its ASCII codec are POSIX's")
+class AsciiLocale(unittest.TestCase):
+
+    def probe(self, settings: dict) -> dict:
+        done = in_locale([sys.executable, "-c", PROBE, str(REPO / "tools"), PRINTS], settings)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return json.loads(done.stdout.decode("ascii").strip().splitlines()[-1])
+
+    def argument(self, arg: bytes) -> str:
+        """arg as a Python under the ASCII locale holds it in sys.argv."""
+        done = in_locale([sys.executable, "-c", "import json, sys; print(json.dumps(sys.argv[1]))", arg], ASCII_LOCALE)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return json.loads(done.stdout)
+
+    def test_l1_non_ascii_utf8_output_survives_into_stdout_and_stderr(self):
+        r = self.probe(ASCII_LOCALE)
+        self.assertEqual(r["rc"], 0)
+        self.assertEqual(r["out"], "caf\u00e9 \u2014 \u65e5 ok\n")
+        self.assertEqual(r["err"], "err \u00e9 \ufffd \ufffd end\n")
+
+    def test_l2_invalid_bytes_are_replaced_and_a_utf8_locale_is_unchanged(self):
+        expected = {"rc": 0, "out": b"caf\xc3\xa9 \xe2\x80\x94 \xe6\x97\xa5 ok\n".decode("utf-8", "replace"),
+                    "err": b"err \xc3\xa9 \xff \xc3 end\n".decode("utf-8", "replace")}
+        self.assertEqual(self.probe(UTF8_LOCALE), expected)  # what subprocess's text mode gives under UTF-8
+        self.assertEqual(self.probe(ASCII_LOCALE), expected)
+
+    def test_l3_the_watchdog_keeps_the_text_in_its_state_and_package_and_prints_what_it_was_given(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            name = b"st\xc3\xa9"  # a path whose bytes are not ASCII: under C it reaches Python as surrogate escapes
+            child = [sys.executable, "-c", PRINTS + "; raise SystemExit(1)"]
+            done = in_locale([sys.executable, str(TOOL), "--task-id", "t", "--state", bytes(root) + b"/" + name + b".json",
+                              "--timeout", "30", "--allowance", "0", "--", *child], ASCII_LOCALE)
+            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+            self.assertNotIn(b"Traceback", done.stdout + done.stderr)
+            # the path as given: its own bytes where Python holds it as surrogate escapes (Linux); on macOS, which
+            # decodes the command line as UTF-8 whatever the locale, a real non-ASCII character, escaped like the rest
+            shown = name if self.argument(name) != "st\u00e9" else b"st\\xe9"
+            self.assertIn(b"package: " + bytes(root) + b"/" + shown + b".blocked.json", done.stderr)
+            self.assertNotIn(b"\\udc", done.stderr)
+            self.assertIn(b"blocked \\u2014 ", done.stderr)  # what an ASCII console cannot hold, escaped, not dropped
+            state = json.loads(Path(os.fsdecode(bytes(root) + b"/" + name + b".json")).read_text(encoding="utf-8"))
+            package = json.loads(Path(os.fsdecode(bytes(root) + b"/" + name + b".blocked.json")).read_text(encoding="utf-8"))
+            for tail in (state["history"][0]["log_tail"], package["log_tail"]):
+                self.assertIn("caf\u00e9 \u2014 \u65e5 ok\n", tail)
+                self.assertIn("err \u00e9 \ufffd \ufffd end\n", tail)
+            # and stdout: a completed task's non-ASCII id prints as its own bytes, as it did before
+            done = in_locale([sys.executable, str(TOOL), "--task-id", b"caf\xc3\xa9", "--state", str(root / "s.json"),
+                              "--timeout", "30", "--", sys.executable, "-c", "pass"], ASCII_LOCALE)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn(b"task caf\xc3\xa9 completed", done.stdout)
+            self.assertEqual(done.stderr, b"")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

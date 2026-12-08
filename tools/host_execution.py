@@ -84,7 +84,9 @@ tools/test_watchdog_crash.py):
 
 Output: each stream is read in chunks and only its last TAIL_BYTES are kept, so memory stays bounded whatever the
 command writes. The kept bytes are decoded as subprocess's text mode decodes them (the default text encoding, errors
-replaced, universal newlines). Nothing waits without a limit: a run returns at most six grace periods after its
+replaced, universal newlines), with one exception: where that encoding is ASCII (the C locale with Python's UTF-8 mode
+off) they are decoded as UTF-8, so a non-ASCII character the command wrote is kept instead of becoming U+FFFD. Nothing
+waits without a limit: a run returns at most six grace periods after its
 deadline on POSIX (one for a late first report from the keeper, four for its SIGTERM, SIGKILL, sweep and cleanup
 report, and one in all for the keeper and the readers to finish, the keeper's own group killed after three quarters of
 it) and four on Windows (the job, the process, the readers), and a descendant that still holds a pipe after a failed
@@ -109,6 +111,7 @@ keeper and the readers to finish), within the six above.
 """
 from __future__ import annotations
 
+import codecs
 import errno
 import json
 import locale
@@ -185,8 +188,25 @@ def _text_encoding() -> str:
     return locale.getencoding() if hasattr(locale, "getencoding") else locale.getpreferredencoding(False)
 
 
+def _output_encoding() -> str:
+    """The encoding the kept output is decoded with: subprocess's text mode's, except UTF-8 where that is ASCII.
+
+    Under the C locale with Python's UTF-8 mode off (LC_ALL=C LANG=C PYTHONCOERCECLOCALE=0 PYTHONUTF8=0) the text
+    encoding is ASCII, and decoding with it and errors="replace" turned every non-ASCII character a command wrote into
+    U+FFFD in .stdout, .stderr and every log tail. UTF-8 decodes every ASCII byte as ASCII does, so a result that was
+    whole stays the same, and the bytes ASCII could only replace are kept when they are UTF-8 (what Python itself
+    chooses for the C locale unless told not to, PEP 538/540). Bytes that are not UTF-8 are still replaced, one U+FFFD
+    for each invalid sequence. Every other encoding, UTF-8 and the Windows code pages included, is used as before."""
+    encoding = _text_encoding()
+    try:
+        ascii_only = codecs.lookup(encoding).name == "ascii"
+    except LookupError:
+        ascii_only = False
+    return "utf-8" if ascii_only else encoding
+
+
 def _decode(data: bytes) -> str:
-    return data.decode(_text_encoding(), errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return data.decode(_output_encoding(), errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
 class _Tail:
