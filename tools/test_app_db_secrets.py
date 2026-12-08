@@ -181,6 +181,25 @@ class AppDbSecrets(unittest.TestCase):
             self.assertIn(expected, names)
         self.assertIn("github-oauth", names)
 
+    # A10 ------------------------------------------------------------------
+    # An ASCII console (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): the SKIP and hit headers' em dashes raised
+    # UnicodeEncodeError out of print(). A machine with no app failed the gate (exit 1 instead of the SKIP's 0), and a
+    # planted token exited 1 with no hit named. PYTHONIOENCODING=ascii gives the child that console in any locale.
+    def test_a10_skip_and_hits_print_on_an_ascii_console(self):
+        with tempfile.TemporaryDirectory() as td:
+            empty = Path(td) / "empty"
+            empty.mkdir()
+            skip = self._run(None, Path(td) / "b.json",
+                             env=self._env(USERPROFILE=str(empty), HOME=str(empty), PYTHONIOENCODING="ascii"))
+            app = make_app(Path(td), {"desktop-v2.db": b"before " + FAKE.encode() + b" after"})
+            hit = self._run(app, Path(td) / "b.json", env=self._env(PYTHONIOENCODING="ascii"))
+        self.assertEqual(skip.returncode, 0, skip.stdout + skip.stderr)
+        self.assertIn("app_db_secrets: SKIP \\u2014 no Freebuff app dir on this machine", skip.stdout)
+        self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)
+        self.assertIn("app_db_secrets: 1 NEW token-shaped hit(s) \\u2014 DO NOT COMMIT", hit.stdout)
+        self.assertIn(": github-pat-fine-grained @0x7 sha256=", hit.stdout)
+        self.assertNotIn(FAKE, hit.stdout + hit.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -478,6 +478,31 @@ class CredentialHygiene(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("legacy custody folder", r.stderr)
 
+    # C21 ------------------------------------------------------------------
+    # An ASCII console (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): the findings header's and the baseline
+    # line's em dashes raised UnicodeEncodeError out of print(). A finding still exited 1 (the traceback's code), but
+    # with none of its subjects printed, and a baseline update exited 1 after it had written the baseline.
+    # PYTHONIOENCODING=ascii gives the child that console in any locale.
+    def test_c21_findings_and_baseline_update_print_on_an_ascii_console(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            d = gh_dir(tmp)
+            lst = tmp / "listing.txt"
+            lst.write_text(listing(("git:https://example.com", "U")), encoding="utf-8")
+            env = env_for(tmp, extra={"PYTHONIOENCODING": "ascii"})
+            args = ("--store-listing", str(lst), "--gh-config-dir", str(d))
+            found = run_cli(tmp, env, *args)
+            upd = run_cli(tmp, env, *args, "--update-baseline")
+            again = run_cli(tmp, env, *args)
+        self.assertEqual(found.returncode, 1, found.stdout + found.stderr)
+        self.assertIn("credential_hygiene: 1 NEW finding(s) \\u2014 DO NOT COMMIT until triaged", found.stdout)
+        self.assertIn("stale-git-credential: git:https://example.com", found.stdout)
+        self.assertNotIn("Traceback", found.stderr)
+        self.assertEqual(upd.returncode, 0, upd.stdout + upd.stderr)
+        self.assertIn("credential_hygiene: baseline updated \\u2014 1 entry(ies) recorded in", upd.stdout)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertIn("clean (0 new findings; 1 baselined", again.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -635,6 +635,21 @@ def inspect(store_path: Path | None = None, gh_config_override: Path | None = No
             config, secret_names, secrets_desc)
 
 
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
+
+
 def run(args) -> int:
     try:
         (entries, store_desc, store_available, hosts, hosts_desc,
@@ -654,28 +669,28 @@ def run(args) -> int:
                                            else f"class={f.cls}")
                     added += 1
             save_baseline(args.baseline, baseline, args.note)
-            print(f"credential_hygiene: baseline updated — {added} entry(ies) recorded in "
-                  f"{args.baseline}")
+            _say(f"credential_hygiene: baseline updated — {added} entry(ies) recorded in "
+                 f"{args.baseline}")
             return 0
         if new:
-            print(f"credential_hygiene: {len(new)} NEW finding(s) — DO NOT COMMIT until "
-                  f"triaged (store: {store_desc}; gh config: {hosts_desc}):")
+            _say(f"credential_hygiene: {len(new)} NEW finding(s) — DO NOT COMMIT until "
+                 f"triaged (store: {store_desc}; gh config: {hosts_desc}):")
             for f in new:
                 for line in f.render():
-                    print(line)
-            print("  triage: delete/adopt the entry; if it is known and acceptable, run")
-            print("          python tools/check_credential_hygiene.py --update-baseline "
-                  "--note \"...\"")
+                    _say(line)
+            _say("  triage: delete/adopt the entry; if it is known and acceptable, run")
+            _say("          python tools/check_credential_hygiene.py --update-baseline "
+                 "--note \"...\"")
             return 1
         summary = (f"credential_hygiene: clean (0 new findings; {len(known)} baselined; "
                    f"store: {store_desc}; gh config: {hosts_desc}; secrets: {secrets_desc})")
-        print(summary)
+        _say(summary)
         for line in info:
-            print(f"  info: {line}")
+            _say(f"  info: {line}")
         if other:
             shown = ", ".join(other[:3]) + (" ..." if len(other) > 3 else "")
-            print(f"  info: {len(other)} other store entr(ies) not judged (not git:/gh: "
-                  f"targets): {shown}")
+            _say(f"  info: {len(other)} other store entr(ies) not judged (not git:/gh: "
+                 f"targets): {shown}")
         return 0
     except FailClosed as e:
         print(f"credential_hygiene: FAIL-CLOSED — {e}", file=sys.stderr)

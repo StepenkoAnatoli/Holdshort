@@ -180,18 +180,33 @@ def parse_args(argv: list[str] | None = None):
     return ap.parse_args(argv)
 
 
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
+
+
 def run(args) -> int:
     if args.db_dir is not None:
         os.environ[APP_DIR_ENV] = str(args.db_dir)
     try:
         app_dir = resolve_app_dir()
         if app_dir is None:
-            print("app_db_secrets: SKIP — no Freebuff app dir on this machine "
-                  "(expected on CI runners and fresh clones)")
+            _say("app_db_secrets: SKIP — no Freebuff app dir on this machine "
+                 "(expected on CI runners and fresh clones)")
             return 0
         stores = store_files(app_dir)
         if not stores:
-            print(f"app_db_secrets: SKIP — {app_dir} has no {STORE_GLOB} stores")
+            _say(f"app_db_secrets: SKIP — {app_dir} has no {STORE_GLOB} stores")
             return 0
         baseline = load_baseline(args.baseline)
         new_hits: list[tuple[Path, str, int, str]] = []
@@ -212,20 +227,20 @@ def run(args) -> int:
                     baseline[digest] = f"{label}; {args.note}" if args.note else label
                     added += 1
             save_baseline(args.baseline, baseline, args.note)
-            print(f"app_db_secrets: baseline updated — {added} digest(s) recorded in {args.baseline}")
+            _say(f"app_db_secrets: baseline updated — {added} digest(s) recorded in {args.baseline}")
             return 0
         if new_hits:
-            print(f"app_db_secrets: {len(new_hits)} NEW token-shaped hit(s) — DO NOT COMMIT "
-                  f"until triaged (app dir: {app_dir}):")
+            _say(f"app_db_secrets: {len(new_hits)} NEW token-shaped hit(s) — DO NOT COMMIT "
+                 f"until triaged (app dir: {app_dir}):")
             for store, name, offset, digest in new_hits[:20]:
-                print(f"  {store}: {name} @0x{offset:x} sha256={digest[:16]}...")
+                _say(f"  {store}: {name} @0x{offset:x} sha256={digest[:16]}...")
             if len(new_hits) > 20:
-                print(f"  ... and {len(new_hits) - 20} more")
-            print("  triage: remove the leak source; if the string is known/acceptable, run")
-            print("          python tools/check_app_db_secrets.py --update-baseline --note \"...\"")
+                _say(f"  ... and {len(new_hits) - 20} more")
+            _say("  triage: remove the leak source; if the string is known/acceptable, run")
+            _say("          python tools/check_app_db_secrets.py --update-baseline --note \"...\"")
             return 1
-        print(f"app_db_secrets: clean (0 new hits; {baselined} baselined in "
-              f"{len(stores)} store(s), app dir: {app_dir})")
+        _say(f"app_db_secrets: clean (0 new hits; {baselined} baselined in "
+             f"{len(stores)} store(s), app dir: {app_dir})")
         return 0
     except FailClosed as e:
         print(f"app_db_secrets: FAIL-CLOSED — {e}", file=sys.stderr)

@@ -1,4 +1,5 @@
 """Local synthetic evidence validation and sampling tests; no provider calls."""
+import contextlib
 import copy
 import csv
 import io
@@ -288,6 +289,29 @@ class LiveFill(unittest.TestCase):
                 ledger.write_text(json.dumps(entry(cost_usd=999)) + "\n", encoding="utf-8")
                 mapping.write_text(json.dumps(self.assignments()), encoding="utf-8")
                 self.assertEqual(tally.main(["--sheet", str(sheet), "--import", str(ledger), "--assignments", str(mapping), "--mode", mode]), 1)
+
+    def _main_on_ascii_console(self, argv):
+        buf = io.BytesIO()
+        console = io.TextIOWrapper(buf, encoding="ascii", errors="strict", newline="\n")
+        with contextlib.redirect_stdout(console):
+            rc = tally.main(argv)
+            console.flush()
+        return rc, buf.getvalue()
+
+    # An ASCII console (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0; the gate runs this tool there as
+    # live_fill_sheet_integrity): the gate-mode PASS line's em dash and the tally's middle dot raised
+    # UnicodeEncodeError out of print(), so a missing sheet failed the gate and a tally never returned its code
+    def test_cli_prints_on_an_ascii_console(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            rc, out = self._main_on_ascii_console(["--sheet", str(root / "absent.json"), "--mode", "gate"])
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(out, b"live_fill_tally(gate): no sheet present \\u2014 no live session state to audit; PASS\n")
+            sheet = root / "sheet.json"
+            sheet.write_text(json.dumps(self.sheet()), encoding="utf-8")
+            rc, out = self._main_on_ascii_console(["--sheet", str(sheet)])
+            self.assertEqual(rc, 0, out)
+            self.assertIn(b"\ncells filled: 0/20 \\xb7 observations recorded: 0/80\n", out)
 
 
 if __name__ == "__main__":

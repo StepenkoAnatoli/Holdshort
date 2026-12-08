@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import hashlib
+import sys
 from pathlib import Path
 from typing import Dict
 
@@ -488,6 +489,21 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
     return findings
 
 
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Tally live-fill sheet vs §8 plan")
     ap.add_argument("--sheet", default=str(Path(__file__).resolve().parent / "live_fill_sheet.json"))
@@ -530,8 +546,8 @@ def main(argv=None) -> int:
             for f in findings:
                 print("  -", f, file=__import__("sys").stderr)
         n_filled = sum(1 for c in sheet["cells"].values() if c.get("filled"))
-        print(f"import done: sheet written to {sheet_p}; findings: {len(findings)}; "
-              f"cells marked filled: {n_filled}")
+        _say(f"import done: sheet written to {sheet_p}; findings: {len(findings)}; "
+             f"cells marked filled: {n_filled}")
         if getattr(args, "mode", "full") != "gate":
             # fall through to the normal tally print so the same invocation tallies
             pass
@@ -541,7 +557,7 @@ def main(argv=None) -> int:
     p = Path(args.sheet)
     if not p.is_file():
         if getattr(args, "mode", "full") == "gate":
-            print("live_fill_tally(gate): no sheet present — no live session state to audit; PASS")
+            _say("live_fill_tally(gate): no sheet present — no live session state to audit; PASS")
             return 0
         print(f"live_fill_tally: sheet missing at {p} — run gen_live_fill_sheet.py", file=__import__("sys").stderr)
         return 2
@@ -559,22 +575,22 @@ def main(argv=None) -> int:
 
     per_arm: Dict[str, int] = {arm: 0 for arm in sheet["arms"]}
     cells_filled = 0
-    print(f"{'cell':6} {'recorded':>8} {'planned':>8} {'filled':>6}")
+    _say(f"{'cell':6} {'recorded':>8} {'planned':>8} {'filled':>6}")
     for cell_id in sorted(sheet["cells"]):
         c = sheet["cells"][cell_id]
         n = summary["per_cell"][cell_id]["recorded"]
         per_arm[c["arm"]] += n
         tag = "yes" if c.get("filled") else "no"
         cells_filled += 1 if c.get("filled") else 0
-        print(f"{cell_id:6} {n:>8} {c['planned_observations']:>8} {tag:>6}")
+        _say(f"{cell_id:6} {n:>8} {c['planned_observations']:>8} {tag:>6}")
     recorded = sum(per_arm.values())
-    print()
+    _say()
     for arm, n in per_arm.items():
         target = sheet["observations_per_arm_target"]
         status = "OK" if n >= target else f"{target - n} to go"
-        print(f"arm {arm}: {n}/{target} observations ({status})")
-    print(f"\ncells filled: {cells_filled}/{len(sheet['cells'])} · "
-          f"observations recorded: {recorded}/{target * len(per_arm)}")
+        _say(f"arm {arm}: {n}/{target} observations ({status})")
+    _say(f"\ncells filled: {cells_filled}/{len(sheet['cells'])} · "
+         f"observations recorded: {recorded}/{target * len(per_arm)}")
 
     if problems or import_findings:
         print("\nINTEGRITY VIOLATIONS:", file=__import__("sys").stderr)
