@@ -13,6 +13,7 @@
   P9. a non-ASCII repository, file and merge subject are proved in an ASCII locale (a C-locale child)
   P10. changed files whose names begin or end in whitespace (or hold a CR) match --permitted exactly
   P11. a worktree whose path holds a line separator (CR, U+2028) is proved
+  P12. a file moved from outside --permitted to inside it is a VIOLATION naming its old path (rename detection off)
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -291,6 +292,26 @@ class Provenance(unittest.TestCase):
                 report = cp.check(repo, task_id=TASK, branch=BRANCH, permitted=["src/"], worktree=str(wt))
                 self.assertEqual((report["files"], report["worktree"]), ([name], str(wt)))
 
+
+    # P12 ---------------------------------------------------------------------
+    # `git diff --name-only` detects renames (diff.renames, on by default since git 2.9) and then lists only a
+    # renamed file's new path: a branch that moved a file from outside --permitted to inside it was PROVED, and the
+    # deletion outside the scope went unseen. The diff is taken with --no-renames, so the old path is listed too.
+    # Copies are covered by the same option (diff.renames=copies); a copy deletes nothing, so its new path suffices.
+    def test_p12_a_file_moved_into_scope_is_a_violation_naming_its_old_path(self):
+        for renames in ("true", "copies"):
+            with self.subTest(diff_renames=renames):
+                _git(self.repo, "config", "diff.renames", renames, env=self.env)
+                (self.repo / "secret").mkdir(exist_ok=True)
+                (self.repo / "secret" / f"x-{renames}.txt").write_text(f"outside the scope ({renames})\n" * 8)
+                _git(self.repo, "add", ".", env=self.env)
+                _git(self.repo, "commit", "-qm", f"seed secret ({renames})", env=self.env)
+                _git(self.wt, "reset", "-q", "--hard", "main", env=self.env)
+                _git(self.wt, "mv", f"secret/x-{renames}.txt", f"src/x-{renames}.txt", env=self.env)
+                _git(self.wt, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "move in", env=self.env)
+                with self.assertRaises(cp.Violation) as refused:
+                    cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"])
+                self.assertIn(f"['secret/x-{renames}.txt']", str(refused.exception))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

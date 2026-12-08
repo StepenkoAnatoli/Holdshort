@@ -121,8 +121,11 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
     if mb != base_sha:
         raise Violation(f"base {base!r} is not an ancestor of {branch!r} — "
                         f"re-homing the diff base hides provenance")
-    touched = sorted(ti.git_records(_must(repo, "diff", "--name-only", "-z", f"{mb}..{tip}", what="diff",
-                                          text=None)))
+    # --no-renames: with rename detection (diff.renames, on by default) `--name-only` lists only a renamed file's
+    # new path, so a file moved from outside --permitted to inside it was proved and the deletion went unseen. Each
+    # side of a rename (or copy) is listed as its own path.
+    touched = sorted(ti.git_records(_must(repo, "diff", "--name-only", "--no-renames", "-z", f"{mb}..{tip}",
+                                          what="diff", text=None)))
     offenders = [f for f in touched
                  if not any(f == p or f.startswith(p.rstrip("/") + "/") for p in permitted)]
     if offenders:
