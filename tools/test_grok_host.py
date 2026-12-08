@@ -1373,7 +1373,7 @@ class BreakTest742(Dispatch):
         fut = "from __future__ import annotations\n"
         self.assertEqual(good.count(fut), 1)
         breakages = {"ModuleNotFoundError": good.replace(fut, fut + "import holdshort_bt742_no_such_module\n"),
-                     "SyntaxError": good[: len(good) // 2] + "\ndef (\n",
+                     "SyntaxError": good + "\ndef (\n",  # not a cut: where a cut lands depends on the length
                      "AttributeError": good.replace(fut, fut + "import os\nos.holdshort_bt742_no_such_attribute\n")}
         for kind, text in breakages.items():
             with self.subTest(kind):
@@ -1421,8 +1421,9 @@ class BreakTest742(Dispatch):
         out = io.StringIO()
         with mock.patch.object(R, "_brief_module", small), contextlib.redirect_stdout(out):
             rc = R.run_brief(policy, self.fix / "brief-general.json", out_file)
-        self.assertEqual(rc, 1, out.getvalue())
-        self.assertIn("the decision exceeds 1024 bytes; not written", out.getvalue())
+        self.assertEqual(rc, 0, out.getvalue())  # 46fa979 break test, H6: decide() blocks it; nothing is written
+        self.assertIn("Route:             blocked", out.getvalue())
+        self.assertIn("over the 1024-byte bound route.py writes and dispatch.py reads", out.getvalue())
         self.assertFalse(out_file.exists())
         with contextlib.redirect_stdout(io.StringIO()):  # control: the real bound writes it
             self.assertEqual(R.run_brief(policy, self.fix / "brief-general.json", out_file), 0)
@@ -1711,12 +1712,14 @@ class GPTReviewBfd78ba(Dispatch):
                     m.DECISION_MAX_BYTES = m_bound
                     return m
                 target = self.dir / f"g4-{bound}.json"
-                with mock.patch.object(R, "_brief_module", at), contextlib.redirect_stdout(io.StringIO()):
+                printed = io.StringIO()
+                with mock.patch.object(R, "_brief_module", at), contextlib.redirect_stdout(printed):
                     rc = R.run_brief(policy, brief, target)
-                self.assertEqual(rc, 0 if ok else 1)
+                self.assertEqual(rc, 0)
                 if ok:
                     self.assertEqual(target.read_bytes(), first.read_bytes())
-                else:
+                else:  # 46fa979 break test, H6: one byte over is blocked by decide(), not refused by the writer
+                    self.assertIn("Route:             blocked", printed.getvalue())
                     self.assertFalse(target.exists())
 
 
@@ -2647,6 +2650,28 @@ class OwnerDecisions46fa979(BreakTest46fa979):
         os.chmod(ok, 0o644)
         self.assertTrue(D._reserve(ok, "c" * 64))
         self.assertTrue(D._ledger_has(ok, h1))
+
+    def test_o6_a_decision_too_large_to_write_is_blocked_by_decide_not_refused_by_the_writer(self):
+        # H6: a valid 364 KB policy gave "Route: delegate" and then "the decision exceeds 2097152 bytes; not written"
+        p = json.loads(self.policy.read_text())
+        extra = json.loads(json.dumps(p["profiles"][0]))
+        extra["id"] = "mock-grok-FAKE-2"
+        extra["provider"] = "é" * 180000  # fails Gate 1; its text appears twice in the gate walk, 6 bytes per é
+        p["profiles"].append(extra)
+        pol = self.dir / "o6-policy.json"
+        pol.write_text(json.dumps(p, ensure_ascii=False), encoding="utf-8")  # 364 KB: within the 1 MiB policy bound
+        out = self.dir / "o6.decision.json"
+        r = self.route(self.fix / "brief-general.json", policy=pol, decision_out=out)
+        self.assertIn("Route:             blocked", r.stdout)
+        self.assertIn("FirstFailingGate:  Gate 1", r.stdout)
+        self.assertIn("over the 2097152-byte bound route.py writes and dispatch.py reads", r.stdout)
+        self.assertNotIn("not written", r.stdout)
+        self.assertFalse(out.exists())
+        # the same brief and the original policy still decide delegate, with the same hash as before this change
+        r2 = self.route(self.fix / "brief-general.json", decision_out=self.dir / "o6-ok.json")
+        self.assertIn("Route:             delegate", r2.stdout)
+        dec = json.loads((self.dir / "o6-ok.json").read_text(encoding="utf-8"))
+        self.assertEqual(BR.decision_bytes(dec), (self.dir / "o6-ok.json").read_bytes())  # one form, measured and written
 
     # end of OwnerDecisions46fa979
 

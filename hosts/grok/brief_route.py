@@ -30,8 +30,10 @@ HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parents[1] / "tools"
 
 BRIEF_MAX_BYTES = 256 * 1024
-# a decision embeds the brief (its JSON re-encoded, so up to 6 bytes per brief byte) plus the gate walk:
-# route.py never writes a larger one and dispatch.py reads up to this (64 KiB refused a valid 70 KB brief's)
+# a decision embeds the brief (its JSON re-encoded, so up to 6 bytes per brief byte) plus the gate walk, which
+# repeats policy text: route.py writes at most this and dispatch.py reads up to this (64 KiB refused a valid 70 KB
+# brief's). decide() blocks at Gate 1 a decision whose written form would be larger (break test of 46fa979, H6: a
+# valid 364 KB policy gave a delegate decision too large to write), so the two always agree.
 DECISION_MAX_BYTES = 8 * BRIEF_MAX_BYTES
 MAX_DEPTH = 32  # explicit: Python's recursion limit differs by version (3.10 crashed later at 990 levels)
 MAX_INT_DIGITS = 4300  # explicit: Python 3.10.0-3.10.6 have no int-to-str limit (backported in 3.10.7); same as #184
@@ -787,6 +789,11 @@ def decide(brief: dict, policy: dict, now: datetime | None = None) -> dict:
         return _blocked_policy(brief, f"refusing to emit an invalid Brief (spec-v2 §10.1, §14): {why}")
     dec.update({"brief": sb, "brief-fingerprint": sha256_of(sb)})
     dec["decision-sha256"] = binding_hash(brief, policy, dec)
+    size = len(decision_bytes(dec))
+    if size > DECISION_MAX_BYTES:  # a delegate decision that cannot be written or read is no decision
+        return _blocked_policy(brief, f"the decision would be {size} bytes, over the {DECISION_MAX_BYTES}-byte bound "
+                                      "route.py writes and dispatch.py reads (the brief or policy text it repeats is "
+                                      "too large); default deny")
     return dec
 
 
@@ -861,6 +868,11 @@ def spec_brief_problem(sb: dict, now: datetime):
     if sb["ownership"] != "worker" or sb["nested-allowed"] is not False or sb["max-nesting-depth"] != 1:
         return "ownership / nesting"
     return None
+
+
+def decision_bytes(dec: dict) -> bytes:
+    """The decision exactly as route.py writes it (and as dispatch.py then reads it)."""
+    return (json.dumps(dec, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
 def binding_hash(brief: dict, policy: dict, dec: dict) -> str:
