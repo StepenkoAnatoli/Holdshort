@@ -135,6 +135,9 @@ def csv_rows(sheet: dict) -> List[dict]:
 
 CSV_FIELDS = ["slot", "cell_id", "arm", "planned_task_id", "task_category", "repeat",
               "planned_profile"] + list(EMPTY_OBS)
+# The keys csv_rows reads of every observation, empty or recorded. build_sheet writes each one, an import keeps them
+# (it fills a copy of the empty slot), and live_fill_tally.check_integrity refuses an observation that lacks one.
+OBS_RENDERED_FIELDS = ("slot", "repeat", *EMPTY_OBS)
 
 
 def main(argv: List[str] = None) -> int:

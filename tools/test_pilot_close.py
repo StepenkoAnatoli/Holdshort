@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import errno
 import importlib.util
 import json
@@ -252,6 +253,92 @@ class PilotCloseSheetMode(unittest.TestCase):
         committed = json.loads(target.read_text(encoding="utf-8"))
         self.assertEqual(len([o for o in committed["cells"]["B|T-01"]["observations"] if o.get("task_id")]), 2)
         self.assertEqual(sorted(p.name for p in (root / "real").iterdir()), ["sheet.csv", "sheet.json"])
+
+    def _assert_refused_unchanged(self, sheet, entries, assign, refusal="are one file"):
+        """The close raises before either write: every name in the sheet's folder keeps its bytes (or stays absent),
+        a link stays the same link, and no temporary file is left."""
+        def state():
+            return {p.name: ("link", os.readlink(p)) if p.is_symlink() else ("file", p.read_bytes())
+                    for p in sheet.parent.iterdir()}
+        before = state()
+        with self.assertRaisesRegex(OSError, refusal):
+            pc.build_sheet_section(entries, assign, sheet)
+        self.assertEqual(state(), before)
+
+    # GPT review of #203, round 4 (F1): the CSV is written to the sheet's name with .csv, after the sheet. Where both
+    # names reach one file, the CSV's replace put the CSV rendering over the committed sheet and the close reported
+    # success; the next close could not parse the sheet. Each case is now refused before either write.
+    @NEEDS_SYMLINKS
+    def test_with_sheet_refuses_a_csv_linked_to_the_sheet(self):
+        root = Path(self.td.name)
+        assign = {"L-001": {"arm": "B", "cell": "T-01"}}
+        entries = entries_completed_one_task()
+        # The same ledger fills nothing new: the repair path rebuilt the CSV through the link (GPT's case). A new
+        # line: the sheet's replace completed, then the CSV's went over it.
+        for close, lines in (("no new line", entries[:1]), ("a new line", entries)):
+            with self.subTest(close=close):
+                sheet = root / f"linked-{len(lines)}.json"
+                pc.build_sheet_section(entries[:1], assign, sheet)
+                sheet.with_suffix(".csv").unlink()
+                sheet.with_suffix(".csv").symlink_to(sheet.name)
+                self._assert_refused_unchanged(sheet, lines, assign)
+        # The link dangles (no sheet yet): only realpath sees that both names reach one path, as neither exists. The
+        # generated skeleton was written there, then its CSV over it.
+        with self.subTest(close="a new sheet"):
+            (root / "fresh.csv").symlink_to("fresh.json")
+            self._assert_refused_unchanged(root / "fresh.json", entries, assign)
+
+    # The same without a symlink. A sheet named *.csv is its own CSV name (with_suffix). A hard link was already refused
+    # by replace_atomically's link-count rule at 17b4a0e; it now meets os.path.samefile first.
+    def test_with_sheet_refuses_a_csv_that_is_the_sheet(self):
+        import gen_live_fill_sheet as gf
+        root = Path(self.td.name)
+        assign = {"L-001": {"arm": "B", "cell": "T-01"}}
+        entries = entries_completed_one_task()
+        with self.subTest(sheet="named .csv, new"):
+            self._assert_refused_unchanged(root / "new.csv", entries, assign)
+        with self.subTest(sheet="named .csv, committed, no new line"):
+            (root / "committed.csv").write_text(json.dumps(gf.build_sheet()), encoding="utf-8")
+            self._assert_refused_unchanged(root / "committed.csv", [], assign)
+        for close, lines in (("no new line", entries[:1]), ("a new line", entries)):
+            with self.subTest(sheet="hard-linked", close=close):
+                sheet = root / f"hard-{len(lines)}.json"
+                pc.build_sheet_section(entries[:1], assign, sheet)
+                sheet.with_suffix(".csv").unlink()
+                os.link(sheet, sheet.with_suffix(".csv"))
+                self._assert_refused_unchanged(sheet, lines, assign, refusal="are one file|hard links")
+
+    # GPT review of #203, round 4 (F2): csv_rows renders slot, repeat and every EMPTY_OBS key of each observation, but
+    # the tally took an empty observation without task_id, slot, repeat, ledger_line_no, gate_runner_route,
+    # rejected_by, accounting_intact or drift_flag, and a recorded one without slot, gate_runner_route, rejected_by or
+    # drift_flag (its fingerprint does not cover them). Rendering the CSV then raised KeyError: on a close that filled
+    # nothing (the CSV repair), or after the sheet's replace had completed (a close that filled a line). The tally now
+    # refuses an observation without one of them, so the close writes neither file and reports the violation.
+    def test_with_sheet_refuses_an_observation_missing_a_rendered_field(self):
+        import gen_live_fill_sheet as gf
+        import live_fill_tally as lft
+        root = Path(self.td.name)
+        sheet, csv_file = root / "fields.json", root / "fields.csv"
+        assign = {"L-001": {"arm": "B", "cell": "T-01"}}
+        entries = entries_completed_one_task()
+        pc.build_sheet_section(entries[:1], assign, sheet)          # B|T-01's first slot recorded, every other empty
+        committed = json.loads(sheet.read_text(encoding="utf-8"))
+        self.assertFalse(lft.empty_observation(committed["cells"]["B|T-01"]["observations"][0]))
+        for field in ("slot", "repeat", *gf.EMPTY_OBS):                # the keys csv_rows reads of an observation
+            for kind, cell in (("empty", "A|T-01"), ("recorded", "B|T-01")):
+                for close, lines in (("no new line", entries[:1]), ("a new line", entries)):
+                    with self.subTest(field=field, observation=kind, close=close):
+                        doc = copy.deepcopy(committed)
+                        del doc["cells"][cell]["observations"][0][field]
+                        text = json.dumps(doc, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+                        sheet.write_text(text, encoding="utf-8")
+                        csv_file.unlink(missing_ok=True)
+                        summary = pc.build_sheet_section(lines, assign, sheet)
+                        self.assertFalse(summary["integrity_ok"])
+                        self.assertIn(f"{cell}: observation lacks {field}, which its CSV row needs", summary["problems"])
+                        self.assertEqual(summary["ledger_lines_placed"], 0)
+                        self.assertEqual(sheet.read_text(encoding="utf-8"), text)
+                        self.assertFalse(csv_file.exists())
 
     def setUp(self):
         import tempfile

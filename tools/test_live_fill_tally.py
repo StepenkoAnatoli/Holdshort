@@ -443,9 +443,11 @@ class LiveFill(unittest.TestCase):
             target, alias = root / "real" / "sheet.json", root / "alias.json"
             target.write_text(json.dumps(self.sheet()), encoding="utf-8")
             alias.symlink_to(target)
+            link = os.readlink(alias)       # as the OS spells it (on Windows it may carry a \\?\ prefix)
             self._import_twice(alias, root)
             self.assertTrue(alias.is_symlink(), "the alias must still be a link")
-            self.assertEqual(os.readlink(alias), str(target))
+            self.assertEqual(os.readlink(alias), link)
+            self.assertTrue(os.path.samefile(alias, target))
             self.assertEqual(alias.read_bytes(), target.read_bytes())
             recorded = tally.tally_summary(json.loads(target.read_text(encoding="utf-8")))["observations_recorded"]
             self.assertEqual(sorted(p.name for p in (root / "real").iterdir()), ["sheet.json"])  # no temporary file
@@ -468,6 +470,26 @@ class LiveFill(unittest.TestCase):
                 tally.main(["--sheet", str(sheet), "--import", str(ledger), "--assignments", str(mapping)])
             self.assertEqual((sheet.read_bytes(), other.read_bytes()), (before, before))
             self.assertEqual(sorted(p.name for p in root.iterdir()), listing)
+
+    # GPT review of #203, round 4 (F2): csv_rows reads these keys of every observation, empty or recorded, and the
+    # tally took some observations without them, so pilot_close raised KeyError rendering the CSV of a sheet the tally
+    # had accepted. The tally now refuses an observation that lacks one. Observations holding only these keys render,
+    # so the list covers every key csv_rows reads of an observation.
+    def test_the_tally_requires_every_field_the_csv_renders(self):
+        sheet = self.sheet()
+        self.assertEqual(tally.import_from_ledger(sheet, [entry()], self.assignments()), [])
+        self.assertTrue(tally.tally_summary(sheet)["integrity_ok"])
+        stripped = copy.deepcopy(sheet)
+        for cell in stripped["cells"].values():
+            cell["observations"] = [{k: o[k] for k in gen.OBS_RENDERED_FIELDS} for o in cell["observations"]]
+        self.assertEqual(len(gen.csv_rows(stripped)), 80)
+        for field in gen.OBS_RENDERED_FIELDS:
+            for kind, cell_id in (("empty", "A|T-01"), ("recorded", "B|T-01")):
+                with self.subTest(field=field, observation=kind):
+                    broken = copy.deepcopy(sheet)
+                    del broken["cells"][cell_id]["observations"][0][field]
+                    self.assertIn(f"{cell_id}: observation lacks {field}, which its CSV row needs",
+                                  tally.check_integrity(broken, PRICES))
 
     # The policy lives in four call sites through three copies (each secret check stays self-contained): they must
     # stay one implementation.

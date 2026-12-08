@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -128,6 +129,18 @@ def split_arg(s, sep=":"):
     return [x for x in s.split(sep) if x]
 
 
+def _one_file(a: Path, b: Path) -> bool:
+    """Whether names a and b reach one file: the same path once symlinks are resolved (either may not exist yet), or,
+    where both exist, one file under two names (os.path.samefile: a hard link, or two spellings a case-insensitive
+    filesystem folds together)."""
+    if os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b)):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 def build_sheet_section(entries, assignments: Optional[Dict[str, dict]],
                         sheet_path: Path, prices=None) -> dict:
     """Session-close sheet mode: regenerate/refresh the live-fill sheet from the
@@ -181,6 +194,13 @@ def build_sheet_section(entries, assignments: Optional[Dict[str, dict]],
         return out.getvalue()
 
     csv_path = sheet_path.with_suffix(".csv")
+    # The CSV is replaced after the sheet. Where both names reach one file (a sheet named *.csv, or a symlink from one
+    # name to the other), the CSV's write put the CSV rendering over the committed sheet and the close reported
+    # success. That is refused here, before either write below, as is a hard link between them (replace_atomically
+    # refuses that too, at its first write).
+    if _one_file(sheet_path, csv_path):
+        raise OSError(f"{sheet_path} and its CSV {csv_path} are one file: writing the CSV would replace the sheet, so "
+                      "neither is written")
     if action == "generated-skeleton" or filled_lines:
         sheet_path.parent.mkdir(parents=True, exist_ok=True)
         text = json.dumps(sheet, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
