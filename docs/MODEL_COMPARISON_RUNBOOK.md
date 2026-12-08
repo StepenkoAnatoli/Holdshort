@@ -392,6 +392,31 @@ Worst case at the pinned $0.30/$1.20 per Mtok, the dearest DeepSeek window, is
 about $0.37 for the 10 cells; `run_limits.max_usd` is 1. Run it as in
 section 5, smoke first, with `--manifest tools/comparison/manifest-v5.json`.
 
+### manifest-v6: DeepSeek at medium reasoning effort
+
+On 2026-12-07 v5's DeepSeek smoke cell (`mc-smoke-20261207T104831Z-ed7f11`)
+reached DeepSeek's own endpoint with identity exact, but was truncated. v5
+declares no `reasoning_effort`, so the model ran at its default, high (echoed),
+and spent 15,273 of its 16,000 output tokens reasoning before
+`max_output_tokens` cut it off. The owner chose medium effort at the same output
+cap (2026-12-07). `manifest-v6.json` is v5 with the DeepSeek profile renamed
+`deepseek-v4.1-flash-1017-medium` and `settings.reasoning_effort: "medium"`, as
+for the GPT profiles. Everything else is v5's, the route's
+`data_collection: "allow"` and the run limits included; v5 stays
+byte-identical. The authorization's `data_collection_allowed` must list the new
+profile id, and the record must carry a fresh `plugin_free_workspace` statement
+for the run key's workspace; the run key needs its own non-resetting credit
+limit no higher than `spend_allowance_usd` (section 3). Worst case is unchanged, about $0.37 for the 10 cells. Run it as in
+section 5, smoke first, with `--manifest tools/comparison/manifest-v6.json`.
+
+DeepSeek's own endpoint is listed as a provider that may train on inputs. On
+2026-12-07 a training filter in the OpenRouter account or workspace privacy
+settings hid it from the key: the keyed endpoint list lacked it while the
+unauthenticated list had it, and v5's first smoke cell
+(`mc-smoke-20261207T091443Z-d21d96`) returned HTTP 404. Allowing
+training-permitted providers there restored it. Check the keyed endpoint list
+for `deepseek/deepseek-v4.1-flash-1017` before a live run.
+
 ### A private, held-out task set
 
 The public task set is in this repository, so a model trained on it may have seen the cases and the key (see "What a
@@ -536,6 +561,13 @@ Edit each provider you will run, in `tools/comparison/authorizations/<provider>.
 
 For a private (held-out) task set, the record also needs `"private_task_sets": "approved"` (section 1, "A
 private, held-out task set"); a public set needs no such field.
+
+An OpenRouter record also needs `"plugin_free_workspace": {"workspace_id": "<the run key's workspace>",
+"checked_at": "<instant>"}`, the owner's statement, written for each run (at most 24 hours old), that no plugin default,
+enforced or not, is on in that workspace (Settings > Plugins); a profile whose route allows data collection must also be
+listed in `data_collection_allowed`. The run key needs its own credit limit, never resetting and no higher than
+`spend_allowance_usd` (a backstop behind the runner's reservation); a live run, or `preflight --live`, reads it with
+`GET /api/v1/key` before the first OpenRouter cell (section 1, "manifest-v4").
 
 The endpoints are exactly `https://api.openai.com/v1/responses`,
 `https://api.arena.ai/v1/responses`, `https://openrouter.ai/api/v1/responses`, `https://api.anthropic.com` and
