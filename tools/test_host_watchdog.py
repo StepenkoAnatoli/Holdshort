@@ -1038,5 +1038,38 @@ class SupervisorPreflight(unittest.TestCase):
             self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["status"], "blocked")
 
 
+    @unittest.skipIf(__import__("os").name == "nt", "POSIX modes")
+    def test_a_replaced_report_or_state_is_never_more_open_than_before(self):
+        # GPT on a723774, F1 (P1): the new sibling took the umask's mode (0644 under umask 022) and was renamed over an
+        # owner-only report, which can hold the brief, the decision and the log tail
+        import os
+        import stat
+        fail = [sys.executable, "-c", "import sys; sys.exit(1)"]
+        old_umask = os.umask(0o022)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                d = Path(td)
+                s = d / "state.json"
+                out = d / "stop.json"
+                out.write_text("{}")
+                os.chmod(out, 0o600)
+                for _ in range(2):  # the second run stops the stopped task again and replaces the report again
+                    r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", "--escalation-out", str(out),
+                                     cmd=fail)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(os.stat(s).st_mode), 0o600)  # the state: owner-only
+                os.chmod(out, 0o400)  # narrower than the default: kept
+                r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", "--escalation-out", str(out), cmd=fail)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o400)
+                default = d / "state.blocked.json"  # a new report beside the state: owner-only from the start
+                r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", cmd=fail)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(stat.S_IMODE(os.stat(default).st_mode), 0o600)
+        finally:
+            os.umask(old_umask)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

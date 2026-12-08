@@ -265,17 +265,37 @@ def _new_sibling(path: Path) -> tuple[int, Path]:
     """A new, uniquely named file beside path, created exclusively (O_EXCL, never through a link) and opened for
     writing: the descriptor and its name. No file that already exists, under any name, is opened (GPT on 1d5ac28, F1:
     the fixed <state>.tmp was opened with truncation, so a hard link there made a save overwrite another file, or
-    the previous state in place before the rename)."""
+    the previous state in place before the rename). It is created owner-only (0600, narrowed further by the umask), so
+    what is written there is never readable by others, even before the rename (GPT on a723774, F1)."""
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{os.urandom(8).hex()}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    return os.open(tmp, flags, 0o666), tmp
+    return os.open(tmp, flags, 0o600), tmp
+
+
+def _narrow_to(fd: int, path: Path) -> None:
+    """Narrow the new file open at fd so that it allows no more than the regular file at path, which it is about to
+    replace (a 0400 report stays 0400; the new file is already at most 0600). The mode is never widened. Not on
+    Windows, whose files have no POSIX modes."""
+    if not hasattr(os, "fchmod"):
+        return
+    try:
+        old = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISREG(old.st_mode):
+        mode = stat.S_IMODE(os.fstat(fd).st_mode)
+        if mode & ~stat.S_IMODE(old.st_mode):
+            os.fchmod(fd, mode & stat.S_IMODE(old.st_mode))
 
 
 def _write_replacing(path: Path, text: str, *, durable: bool) -> None:
     """Write text (text mode, as write_text writes it) to a new sibling and rename it over path: path names the old
     file or the new one, never part of either, and whatever was at path (a link, a FIFO, a file with other names) is
     replaced, never opened. durable: the new file is flushed to disk before the rename and, on POSIX, the directory
-    after it. The sibling is removed if anything before the rename fails."""
+    after it. The new file is owner-only (0600 at most) and no more open than the regular file it replaces (GPT on
+    a723774, F1: an owner-only report became 0644 under umask 022); before, a save kept whatever mode the fixed
+    temporary file was created with (the umask's), and the report kept its own. The sibling is removed if anything
+    before the rename fails."""
     fd, tmp = _new_sibling(path)
     try:
         f = os.fdopen(fd, "w", encoding="utf-8")
@@ -286,6 +306,7 @@ def _write_replacing(path: Path, text: str, *, durable: bool) -> None:
     try:
         with f:
             f.write(text)
+            _narrow_to(f.fileno(), path)
             if durable:
                 f.flush()
                 os.fsync(f.fileno())
