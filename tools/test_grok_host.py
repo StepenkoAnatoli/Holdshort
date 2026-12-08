@@ -2556,6 +2556,8 @@ class BreakTest46fa979(GPTReview6067c87):
                                       "did not write (or wrote twice)"),
             "consumed before issued": (h1 + "\n", f"consumed {n1}\nissued {n1} {h1} {'d4' * 32}\n", "did not write"),
             "consumed twice": (h1 + "\n", pair(n1, h1) + f"consumed {n1}\n", "did not write (or wrote twice)"),
+            # GPT on 8a875d0 (F4): one decision issued twice under two nonces (issue() runs once per reservation)
+            "one decision issued twice": (h1 + "\n", pair(n1, h1) + pair(n2, h1), "did not write (or wrote twice)"),
         }
         for label, (ledger_text, auth_text, expect) in cases.items():
             with self.subTest(label):

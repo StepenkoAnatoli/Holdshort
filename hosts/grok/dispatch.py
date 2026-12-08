@@ -425,12 +425,15 @@ def _reserve(path: Path, h: str) -> bool:
         # ledger is not this ledger's, and the accounting below could not hold (break test of 46fa979: counts over
         # whole files let a rotated ledger's old issued lines hide a new reservation's debt). Memory is bounded by
         # the auth ledger's 16 MiB: at most one set entry per 42-byte record.
-        issued, consumed = {}, set()
+        issued, consumed, issued_decisions = {}, set(), set()
 
         def auth_entry(parts):
+            # one issuance per reservation: a second issued record for the same decision, under another nonce, is
+            # one this dispatcher never writes (issue() runs once per reservation; GPT on 8a875d0)
             if (len(parts) == 4 and parts[0] == "issued" and HEX32.fullmatch(parts[1]) and HEX64.fullmatch(parts[2])
-                    and HEX64.fullmatch(parts[3]) and parts[1] not in issued):
+                    and HEX64.fullmatch(parts[3]) and parts[1] not in issued and parts[2] not in issued_decisions):
                 issued[parts[1]] = parts[2]
+                issued_decisions.add(parts[2])
             elif len(parts) == 2 and parts[0] == "consumed" and parts[1] in issued and parts[1] not in consumed:
                 consumed.add(parts[1])
             else:
