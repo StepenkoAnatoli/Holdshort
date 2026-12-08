@@ -2062,5 +2062,49 @@ class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
         self.assertEqual(self.results["spent-total-usd"], 1.0)
 
 
+class T21_AnErrorOnAnyChoiceIsNeverGraded(unittest.TestCase):
+    """#188 (the coordinator on the 2bae03c merge, point b): calibrate looked for a provider error on the first choice
+    only, so a reply whose second choice carried one was graded as a normal answer, while the spend ledger settled it
+    as a failure. Calibration now asks openrouter.provider_error(), the one predicate settlement and dispatch use, and
+    refuses a reply with several choices (one is requested; which one would be the answer?). Both are invalid-run,
+    never graded (grade_files raises in publish())."""
+    M, ERR, publish = T20_ProviderValuesCannotStopPublication.M, T20_ProviderValuesCannotStopPublication.ERR, \
+        T20_ProviderValuesCannotStopPublication.publish   # the same offline main() run, not its tests
+    STOP = {"message": {"content": "ANSWER=1"}, "finish_reason": "stop"}
+
+    def assert_never_graded(self, choices, why):
+        rc, published, _responses, settled = self.publish({"id": "gen-1", "model": self.M, "provider": "xAI",
+                                                           "choices": choices})
+        self.assertEqual((rc, published["label"]), (0, "invalid-run"))
+        for rec in published["attempts"] + published["repeats"]:
+            self.assertEqual(rec["outcome"], "invalid-run")
+            self.assertIn(why, rec["detail"])
+        self.assertTrue(C_probe_problems(published["headroom"]))
+        self.assertEqual([e["cost-micro"] for e in settled], [e["worst-case-micro"] for e in settled])
+
+    def test_b_an_error_object_on_a_later_choice_is_never_graded(self):
+        self.assert_never_graded([self.STOP, {"error": self.ERR}], "choice 1 error")
+
+    def test_b_finish_reason_error_on_a_later_choice_is_never_graded(self):
+        self.assert_never_graded([self.STOP, {"finish_reason": "error"}], "choice 1 finish_reason error")
+
+    def test_b_several_clean_choices_are_never_graded(self):
+        self.assert_never_graded([self.STOP, self.STOP], "choices")
+
+    def test_b_calibration_reads_errors_as_the_spend_ledger_does(self):
+        C = load("cal_predicate_t21", GROK / "openrouter_calibrate.py")
+        shapes = [{"error": {}}, {"error": None, "choices": [self.STOP]},
+                  {"choices": [self.STOP, {"error": {}}]}, {"choices": [{"error": "x"}]},
+                  {"choices": [self.STOP]}, {"choices": [self.STOP, {"finish_reason": "error"}]}]
+        for body in shapes:
+            with self.subTest(body=body):
+                if C.OR.provider_error(body):
+                    self.assertTrue(C._provider_error({"response": body}))
+
+
+def C_probe_problems(rec):
+    return load("cal_probe_t21", GROK / "openrouter_calibrate.py").probe_problems(rec)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

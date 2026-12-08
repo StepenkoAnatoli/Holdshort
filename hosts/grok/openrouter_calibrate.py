@@ -372,6 +372,9 @@ def _reply_content(r):
     choices = body.get("choices")
     if not isinstance(choices, list) or not choices:
         return "", "the response has no list of choices"
+    if len(choices) > 1:
+        # one choice is requested; with several, which one is the answer? Never graded (#188, the 2bae03c merge)
+        return "", f"the response has {len(choices)} choices, not the one requested"
     if not isinstance(choices[0], dict):
         return "", "the response's first choice is not an object"
     message = choices[0].get("message")
@@ -404,16 +407,24 @@ def _provider_error(r) -> str | None:
     """The provider error an HTTP 200 response reports, as short text, or None. GPT review of cb5576a: OpenRouter
     reports an error during generation in a 200 response, as a top-level error object (with no choices) or on the
     choice, next to any partial content, with finish_reason "error". Such a reply is a provider fault: never graded
-    (partial content is not the model's answer) and never read as a model failure."""
+    (partial content is not the model's answer) and never read as a model failure. Every choice is looked at, not
+    only the first, and openrouter.provider_error() is the floor (#188, the 2bae03c merge)."""
     body = r["response"]
     if not isinstance(body, dict):
         return None
-    first = _first_choice(body)
-    for where, e in (("response", body.get("error")), ("choice", first.get("error"))):
-        if e is not None:
-            return f"{where} error {_error_text(e)}"
-    if first.get("finish_reason") == "error":
-        return "finish_reason error"
+    choices = body.get("choices") if isinstance(body.get("choices"), list) else []
+    if body.get("error") is not None:
+        return f"response error {_error_text(body['error'])}"
+    for i, c in enumerate(choices):
+        if isinstance(c, dict) and c.get("error") is not None:
+            return f"choice {i} error {_error_text(c['error'])}"
+    for i, c in enumerate(choices):
+        if isinstance(c, dict) and c.get("finish_reason") == "error":
+            return f"choice {i} finish_reason error"
+    # the one predicate the spend ledger's settlement and dispatch use: calibration can never read as an answer a
+    # reply they read as failed (#188, the 2bae03c merge)
+    if OR.provider_error(body):
+        return "provider error (openrouter.provider_error)"
     return None
 
 

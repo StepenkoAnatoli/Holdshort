@@ -368,7 +368,11 @@ opt-in OpenRouter real mode described below.
     outcome classes, no silent retries), verifies every execution-path file
     against the protocol's `execution-path-sha256` and runs exactly those
     verified bytes. Raw replies are saved under the run's
-    `--out` directory so they can be re-graded later.
+    `--out` directory so they can be re-graded later. A reply is never
+    graded when the spend ledger would read it as failed: a provider error at
+    the top level or on any choice (`openrouter.provider_error()` is the
+    floor), `finish_reason` `"error"` on any choice, or more than the one
+    choice requested is `invalid-run`.
   - `sandbox_grade.py`: two sandboxed processes. Candidate code runs only in
     an executor (bubblewrap: no network, no `/proc`, read-only system, a
     seccomp filter that kills network / process-creation / tracing syscalls,
