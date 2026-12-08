@@ -1061,6 +1061,75 @@ class HttpClient(unittest.TestCase):
         with self.assertRaises(sc.TransportError):
             api.call("GET", "/repos/o/r/commits/main")
 
+    def test_failures_after_the_request_is_sent_are_transport_errors(self):
+        # urllib wraps only errors raised while sending the request in URLError;
+        # waiting for the response raises TimeoutError, RemoteDisconnected or a
+        # reset raw. Break test of #202 at 78886b4 (H1): they escaped run(), so no
+        # verdict was printed, and a timeout closing the PR skipped the branch
+        # delete in cleanup.
+        import http.client
+
+        for exc in (TimeoutError("timed out"), http.client.RemoteDisconnected("closed"),
+                    ConnectionResetError("reset"), http.client.IncompleteRead(b"")):
+            with self.subTest(exc=type(exc).__name__):
+                def responder(_request, exc=exc):
+                    raise exc
+
+                with self.assertRaises(sc.TransportError) as caught:
+                    self._client(responder).call("GET", "/repos/o/r/commits/main")
+                self.assertIn("GET /repos/o/r/commits/main", str(caught.exception))
+
+    def test_a_body_that_cannot_be_read_is_a_transport_error(self):
+        class Stalled(_Response):
+            def read(self, *args):
+                raise TimeoutError("timed out")
+
+        with self.assertRaises(sc.TransportError):
+            self._client(lambda _req: Stalled(200, b"")).call("GET", "/repos/o/r/commits/main")
+
+    def test_an_error_status_with_an_unreadable_body_keeps_its_status(self):
+        class StalledBody(io.BytesIO):
+            def read(self, *args):
+                raise TimeoutError("timed out")
+
+        def responder(request):
+            raise urllib.error.HTTPError(request.full_url, 502, "Bad Gateway", {}, StalledBody())
+
+        self.assertEqual(self._client(responder).call("GET", "/repos/o/r/x"), (502, {}))
+
+    def test_a_real_server_that_never_answers_is_a_transport_error(self):
+        # The real urllib stack against a loopback socket that accepts the
+        # connection and never answers: the read times out.
+        import socket
+        import threading
+
+        server = socket.socket()
+        self.addCleanup(server.close)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        held = []
+        accepter = threading.Thread(target=lambda: held.append(server.accept()[0]), daemon=True)
+        accepter.start()
+        self.addCleanup(lambda: [conn.close() for conn in held])
+        client = sc.GitHub("tok", api_root=f"http://127.0.0.1:{server.getsockname()[1]}", timeout=0.3)
+        with self.assertRaises(sc.TransportError):
+            client.call("GET", "/x")
+        accepter.join(5)
+
+    def test_cleanup_still_deletes_the_branch_when_closing_the_pr_fails_in_transit(self):
+        class CloseTimesOut(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "PATCH" and path.endswith("/pulls/99"):
+                    self.calls.append((method, path, body))
+                    raise sc.TransportError("PATCH /pulls/99: timed out")
+                return super().call(method, path, body)
+
+        api = CloseTimesOut(merge_status=422)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+        self.assertIn("cleanup failed", canary.failure)
+
     def test_token_travels_in_the_auth_header_only(self):
         api = self._client(lambda _req: _Response(200, b"{}"))
         api.call("GET", "/repos/o/r/commits/main")

@@ -82,6 +82,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import json
 import math
 import os
@@ -219,9 +220,21 @@ class GitHub:
             with self._opener(request, timeout=self._timeout) as response:
                 return response.status, _decode(response.read())
         except urllib.error.HTTPError as exc:
-            return exc.code, _decode(exc.read())
+            # The status was received; an error body that cannot be read is
+            # decoded as empty rather than losing the status.
+            try:
+                raw = exc.read()
+            except (OSError, http.client.HTTPException):
+                raw = b""
+            return exc.code, _decode(raw)
         except urllib.error.URLError as exc:
             raise TransportError(f"{method} {path}: {exc.reason}") from exc
+        except (OSError, http.client.HTTPException) as exc:
+            # urllib wraps only failures while sending the request; waiting for
+            # or reading the response raises TimeoutError, RemoteDisconnected,
+            # a reset or IncompleteRead as they are. They are transport failures
+            # too, so the probe still reaches a verdict and cleanup goes on.
+            raise TransportError(f"{method} {path}: {type(exc).__name__}: {exc}") from exc
 
 
 def marker_text(run_id: str) -> str:
